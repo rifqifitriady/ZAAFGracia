@@ -135,8 +135,8 @@ def start_gateway(tmp_path):
 def echo():
     servers: list[EchoServer] = []
 
-    def make(name: str = "echo-a") -> EchoServer:
-        server = EchoServer(name)
+    def make(name: str = "echo-a", quiet: bool = False) -> EchoServer:
+        server = EchoServer(name, quiet=quiet)
         servers.append(server)
         return server
 

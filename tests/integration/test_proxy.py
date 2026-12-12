@@ -6,6 +6,7 @@ import hashlib
 import os
 import socket
 import threading
+import time
 
 import httpx
 
@@ -177,7 +178,7 @@ def test_upstream_connections_are_reused(start_gateway, echo, port):
 
 
 def test_declared_body_over_limit_is_413(start_gateway, echo, port):
-    up = echo()
+    up = echo(quiet=True)
     gw = start_gateway(make_config(port, [backend("echo", up.address)], limits={"max_body_bytes": 1024}))
     with client() as c:
         r = c.post(f"{gw.url}/api", headers=HOST, content=b"x" * 2048)
@@ -186,7 +187,7 @@ def test_declared_body_over_limit_is_413(start_gateway, echo, port):
 
 
 def test_streamed_body_over_limit_is_413(start_gateway, echo, port):
-    up = echo()
+    up = echo(quiet=True)
     gw = start_gateway(make_config(port, [backend("echo", up.address)], limits={"max_body_bytes": 1024}))
 
     def chunks():
@@ -218,8 +219,6 @@ def test_max_in_flight_sheds_with_503(start_gateway, echo, port):
 
     t = threading.Thread(target=slow_call)
     t.start()
-    import time
-
     time.sleep(0.4)
     with client() as c:
         r = c.get(f"{gw.url}/api", headers=HOST)
@@ -227,6 +226,51 @@ def test_max_in_flight_sheds_with_503(start_gateway, echo, port):
     assert r.status_code == 503
     assert r.json()["code"] == "overloaded"
     assert results == [200]
+
+
+def test_in_flight_capacity_is_released_after_failures(start_gateway, echo, port):
+    """With max_in_flight=1 a leaked permit would turn every later request into 503."""
+    up = echo(quiet=True)
+    config = make_config(
+        port,
+        [backend("echo", up.address)],
+        limits={"max_in_flight": 1, "max_body_bytes": 1024},
+        timeouts={"upstream_header_ms": 500},
+    )
+    gw = start_gateway(config)
+
+    def assert_capacity_free() -> None:
+        # The permit is dropped as the request context is torn down, which can
+        # trail the client-visible response by a moment; a leak never recovers.
+        deadline = time.monotonic() + 5
+        while True:
+            with client() as c:
+                status = c.get(f"{gw.url}/api", headers=HOST).status_code
+            if status == 200 or time.monotonic() > deadline:
+                assert status == 200
+                return
+            time.sleep(0.05)
+
+    assert_capacity_free()
+    with client() as c:
+        assert c.get(f"{gw.url}/api/reset", headers=HOST).status_code == 502
+    assert_capacity_free()
+    with client() as c:
+        assert c.get(f"{gw.url}/api/slow", headers=HOST).status_code == 504
+    assert_capacity_free()
+    with client() as c:
+        assert c.post(f"{gw.url}/api", headers=HOST, content=b"x" * 2048).status_code == 413
+    assert_capacity_free()
+    # Client disconnects while the request body is still being sent.
+    with socket.create_connection(("127.0.0.1", gw.port), timeout=10) as s:
+        s.sendall(b"POST /api HTTP/1.1\r\nhost: api.localhost\r\ncontent-length: 100\r\n\r\n0123456789")
+        time.sleep(0.2)
+    assert_capacity_free()
+    # Client disconnects while the upstream is still working on the request.
+    with socket.create_connection(("127.0.0.1", gw.port), timeout=10) as s:
+        s.sendall(b"GET /api/slow HTTP/1.1\r\nhost: api.localhost\r\n\r\n")
+        time.sleep(0.2)
+    assert_capacity_free()
 
 
 def test_h2c_downstream(start_gateway, echo, port):
