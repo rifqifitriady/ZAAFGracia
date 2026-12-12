@@ -5,6 +5,7 @@ import type { Policy } from '../../contract/native-config';
 import { useDraft } from '../../draft/DraftProvider';
 import { referencingRoutes } from '../../draft/references';
 import { strings } from '../../i18n/strings';
+import { newPolicyPath, policyEditPath } from '../../paths';
 import { Badge } from '../../ui/Badge';
 import { Button } from '../../ui/Button';
 import buttonStyles from '../../ui/Button.module.css';
@@ -70,11 +71,11 @@ export function PoliciesPage() {
         title={t.title}
         actions={
           <>
-            <Link to="/policies/new/local_rate_limit" className={`${buttonStyles.button} ${buttonStyles.primary}`}>
+            <Link to={newPolicyPath('local_rate_limit')} className={`${buttonStyles.button} ${buttonStyles.primary}`}>
               <Plus aria-hidden="true" />
               {t.newRateLimit}
             </Link>
-            <Link to="/policies/new/jwt" className={`${buttonStyles.button} ${buttonStyles.secondary}`}>
+            <Link to={newPolicyPath('jwt')} className={`${buttonStyles.button} ${buttonStyles.secondary}`}>
               <Plus aria-hidden="true" />
               {t.newJwt}
             </Link>
@@ -95,7 +96,7 @@ export function PoliciesPage() {
                   {policy.kind === 'local_rate_limit' && <Badge tone="neutral">{strings.status.perNode}</Badge>}
                   <div className={r.actions}>
                     <Link
-                      to={`/policies/${policy.id}/edit`}
+                      to={policyEditPath(policy.id)}
                       className={`${buttonStyles.button} ${buttonStyles.secondary}`}
                       aria-label={`${t.edit} ${policy.id}`}
                     >

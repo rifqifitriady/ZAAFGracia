@@ -61,6 +61,11 @@
   color: #ffffff;
   cursor: pointer;
 }
+/* The global purple ring has ~2:1 contrast on the dark sidebar; match the sidebar links. */
+.closeButton:focus-visible {
+  outline: 3px solid #ffffff;
+  outline-offset: 1px;
+}
 @media (max-width: 1199px) {
   .shell {
     grid-template-columns: minmax(0, 1fr);

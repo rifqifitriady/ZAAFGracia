@@ -4,6 +4,7 @@ import type { GatewayConfig, Policy } from '../../contract/native-config';
 import { useDraft } from '../../draft/DraftProvider';
 import { idInUse } from '../../draft/references';
 import { strings } from '../../i18n/strings';
+import { isReservedId } from '../../paths';
 import { checkSchema, issuesUnder, type SchemaIssue } from '../../schema/schemaCheck';
 import { Button } from '../../ui/Button';
 import { FieldIssues } from '../../ui/FieldIssues';
@@ -96,7 +97,12 @@ function PolicyEditor() {
   const issues = show ? issuesUnder(checkSchema(candidateDraft), pointer) : [];
   const at = (name: string): SchemaIssue[] => issues.filter((i) => i.pointer === `${pointer}/${name}`);
   const duplicate = candidate.id !== '' && idInUse(draft, 'policy', candidate.id, previousId);
+  const reserved = isReservedId(candidate.id);
+  // The draft was reset while this editor was open, so saving would silently do nothing.
+  const gone = previousId !== null && !draft.spec.policies.some((p) => p.id === previousId);
   const idIssues: SchemaIssue[] = [
+    ...(gone ? [{ code: 'console.gone', pointer: `${pointer}/id`, message: t.goneFromDraft }] : []),
+    ...(reserved ? [{ code: 'console.reserved_id', pointer: `${pointer}/id`, message: t.reservedId }] : []),
     ...(duplicate ? [{ code: 'console.duplicate_id', pointer: `${pointer}/id`, message: t.duplicateId }] : []),
     ...(submitted && candidate.id === ''
       ? [{ code: 'console.id_required', pointer: `${pointer}/id`, message: t.idRequired }]
@@ -123,8 +129,15 @@ function PolicyEditor() {
     event.preventDefault();
     setSubmitted(true);
     // Only referential integrity and unrepresentable numbers block saving; schema issues are allowed.
-    if (candidate.id === '' || duplicate) {
-      blockedSubmit.block(fieldRefs.current.id ?? null, candidate.id === '' ? t.idRequired : t.duplicateId);
+    if (candidate.id === '' || duplicate || reserved || gone) {
+      const reason = gone
+        ? t.goneFromDraft
+        : reserved
+          ? t.reservedId
+          : candidate.id === ''
+            ? t.idRequired
+            : t.duplicateId;
+      blockedSubmit.block(fieldRefs.current.id ?? null, reason);
       return;
     }
     const firstBad = NUMERIC_FIELDS[original.kind].find((name) => invalidNumbers.has(name));

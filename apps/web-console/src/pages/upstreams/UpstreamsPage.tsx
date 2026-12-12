@@ -4,6 +4,7 @@ import { Link } from 'react-router';
 import { useDraft } from '../../draft/DraftProvider';
 import { referencingRoutes } from '../../draft/references';
 import { strings } from '../../i18n/strings';
+import { upstreamEditPath } from '../../paths';
 import { Button } from '../../ui/Button';
 import buttonStyles from '../../ui/Button.module.css';
 import { PageHeader } from '../../ui/PageHeader';
@@ -48,7 +49,7 @@ export function UpstreamsPage() {
                   <h2 className={r.itemTitle}>{backend.id}</h2>
                   <div className={r.actions}>
                     <Link
-                      to={`/upstreams/${backend.id}/edit`}
+                      to={upstreamEditPath(backend.id)}
                       className={`${buttonStyles.button} ${buttonStyles.secondary}`}
                       aria-label={`${t.edit} ${backend.id}`}
                     >

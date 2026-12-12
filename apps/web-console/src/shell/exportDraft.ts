@@ -11,5 +11,7 @@ export function downloadDraft(config: GatewayConfig, filename = 'gateway-draft.j
   anchor.href = url;
   anchor.download = filename;
   anchor.click();
-  URL.revokeObjectURL(url);
+  // Revoke after the browser has started the download; revoking synchronously can cancel it
+  // outside Chromium.
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

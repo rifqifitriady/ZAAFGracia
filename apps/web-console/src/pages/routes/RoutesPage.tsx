@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useDraft } from '../../draft/DraftProvider';
 import { strings } from '../../i18n/strings';
+import { routePath } from '../../paths';
 import { PageHeader } from '../../ui/PageHeader';
 import buttonStyles from '../../ui/Button.module.css';
 import { RouteInspector } from './RouteInspector';
@@ -82,7 +83,7 @@ export function RoutesPage() {
                       <tr key={route.id} className={route.id === routeId ? styles.selected : undefined}>
                         <th scope="row">
                           <Link
-                            to={`/routes/${route.id}`}
+                            to={routePath(route.id)}
                             aria-current={route.id === routeId ? 'true' : undefined}
                             className={styles.routeLink}
                           >
@@ -104,7 +105,7 @@ export function RoutesPage() {
                 {routes.map((route) => (
                   <li key={route.id} className={route.id === routeId ? styles.selected : undefined}>
                     <Link
-                      to={`/routes/${route.id}`}
+                      to={routePath(route.id)}
                       aria-current={route.id === routeId ? 'true' : undefined}
                       className={styles.routeLink}
                     >
