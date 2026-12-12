@@ -1,0 +1,73 @@
+name: Rust
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "apps/gatewayd/**"
+      - "crates/**"
+      - "contracts/config/**"
+      - "examples/standalone/**"
+      - "tests/integration/**"
+      - ".github/workflows/rust.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "apps/gatewayd/**"
+      - "crates/**"
+      - "contracts/config/**"
+      - "examples/standalone/**"
+      - "tests/integration/**"
+      - ".github/workflows/rust.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  OPENSSL_NO_VENDOR: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake libssl-dev pkg-config python3-venv
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          rustc "+$RUST_TOOLCHAIN" -Vv
+      - name: Check formatting
+        run: cargo "+$RUST_TOOLCHAIN" fmt --all -- --check
+      - name: Lint
+        run: cargo "+$RUST_TOOLCHAIN" clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo "+$RUST_TOOLCHAIN" test --workspace --locked
+      - name: Build release binary
+        run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
+      - name: End-to-end proxy tests
+        run: |
+          python3 -m venv .venv-e2e
+          .venv-e2e/bin/pip install -r tests/integration/requirements.txt
+          .venv-e2e/bin/python -m pytest tests/integration -q

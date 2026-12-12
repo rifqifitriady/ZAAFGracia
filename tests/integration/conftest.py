@@ -1,0 +1,164 @@
+"""Fixtures that run the real `gatewayd serve` binary against local upstreams."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from upstreams import EchoServer, H2cServer, ResetServer, free_port
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def gatewayd_bin() -> Path:
+    path = Path(os.environ.get("GATEWAYD_BIN", REPO / "target" / "release" / "gatewayd"))
+    if not path.exists():
+        pytest.fail(f"{path} not found; run `cargo build --release --locked -p gatewayd` first")
+    return path
+
+
+def make_config(
+    port: int,
+    backends: list[dict],
+    *,
+    http2: bool = False,
+    limits: dict | None = None,
+    timeouts: dict | None = None,
+    route_backends: list[tuple[str, int]] | None = None,
+) -> dict:
+    """A servable config: one listener, one `/api` route on host api.localhost."""
+    return {
+        "apiVersion": "gateway.example.org/v1alpha1",
+        "kind": "GatewayConfig",
+        "metadata": {"name": "e2e"},
+        "spec": {
+            "listeners": [{"id": "http", "address": f"127.0.0.1:{port}", "protocol": "HTTP", "http2": http2}],
+            "admin": {"socket_path": "/tmp/zaaf-e2e-admin.sock"},
+            "telemetry": {"metrics_address": "127.0.0.1:9090", "log_level": "info"},
+            "limits": {"max_in_flight": 64, "max_header_bytes": 32768, "max_body_bytes": 1048576, **(limits or {})},
+            "timeouts": {"connect_ms": 500, "upstream_header_ms": 3000, "idle_ms": 60000, "total_ms": 0, **(timeouts or {})},
+            "backends": backends,
+            "routes": [
+                {
+                    "id": "api",
+                    "listener_id": "http",
+                    "hostnames": ["api.localhost"],
+                    "matches": [{"path": {"type": "PathPrefix", "value": "/api"}, "methods": ["GET", "HEAD", "POST", "PUT"]}],
+                    "action": {
+                        "type": "forward",
+                        "backend_refs": [
+                            {"backend_id": b, "weight": w}
+                            for b, w in (route_backends or [(backends[0]["id"], 1)])
+                        ],
+                    },
+                    "policy_ids": [],
+                    "plugin_ids": [],
+                }
+            ],
+            "policies": [],
+            "plugins": [],
+        },
+    }
+
+
+def backend(backend_id: str, *addresses: str, protocol: str = "HTTP1") -> dict:
+    return {
+        "id": backend_id,
+        "protocol": protocol,
+        "load_balancing": "round_robin",
+        "endpoints": [{"address": a, "weight": 1} for a in addresses],
+        "tls": {"enabled": False},
+    }
+
+
+class Gateway:
+    def __init__(self, config: dict, workdir: Path):
+        self.port = int(config["spec"]["listeners"][0]["address"].rsplit(":", 1)[1])
+        self.url = f"http://127.0.0.1:{self.port}"
+        config_path = workdir / "gateway.json"
+        config_path.write_text(json.dumps(config))
+        self.log_path = workdir / "gatewayd.stderr"
+        self._log = open(self.log_path, "wb")
+        self.proc = subprocess.Popen(
+            [str(gatewayd_bin()), "serve", "--config", str(config_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=self._log,
+        )
+        # Wait for serve's own readiness line, not for a TCP connect: the
+        # startup probe sockets also accept connections. stderr goes to a file,
+        # so nothing needs draining.
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"gatewayd exited early:\n{self.log_path.read_text()}")
+            if '"event":"ready"' in self.log_path.read_text():
+                return
+            time.sleep(0.05)
+        raise RuntimeError(f"gatewayd was not ready within 40s:\n{self.log_path.read_text()}")
+
+    def access_log(self) -> list[dict]:
+        time.sleep(0.2)  # the access log is written by a background thread
+        lines = [json.loads(line) for line in self.log_path.read_text().splitlines() if line.startswith("{")]
+        return [line for line in lines if "request_id" in line]
+
+    def stop(self) -> None:
+        # SIGINT is Pingora's fast shutdown; SIGTERM waits for the grace period.
+        self.proc.send_signal(signal.SIGINT)
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        self._log.close()
+
+
+@pytest.fixture
+def start_gateway(tmp_path):
+    started: list[Gateway] = []
+
+    def start(config: dict) -> Gateway:
+        gw = Gateway(config, tmp_path)
+        started.append(gw)
+        return gw
+
+    yield start
+    for gw in started:
+        gw.stop()
+
+
+@pytest.fixture
+def echo():
+    servers: list[EchoServer] = []
+
+    def make(name: str = "echo-a", quiet: bool = False) -> EchoServer:
+        server = EchoServer(name, quiet=quiet)
+        servers.append(server)
+        return server
+
+    yield make
+    for server in servers:
+        server.close()
+
+
+@pytest.fixture
+def reset_server():
+    server = ResetServer()
+    yield server
+    server.close()
+
+
+@pytest.fixture
+def h2c_server():
+    server = H2cServer("h2-a")
+    yield server
+    server.close()
+
+
+@pytest.fixture
+def port() -> int:
+    return free_port()
