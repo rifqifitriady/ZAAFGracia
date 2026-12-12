@@ -6,14 +6,86 @@ Open-source API Gateway for VM and Kubernetes: a Rust/Pingora data plane, bounde
 
 ## Status
 
-This repository starts from the **v0.4 documentation baseline** (PRD, technical design, ADRs, implementation plan, UI/brand specs, config schema, and proto contracts). The implementation is being written fresh against these documents.
+The repository started from the **v0.4 documentation baseline** in `docs/`. The documents describe F0/F1/V1 as "tested locally": that evidence belongs to an earlier prototype. This table is the source of truth for what the code here does.
 
-The documents describe F0/F1/V1 as "tested locally": that evidence refers to an earlier prototype and **does not apply to the code in this repository**. Treat every capability in `docs/` as a target until it has code and tests here.
+| Capability | State |
+|---|---|
+| `gatewayd check`: strict parse, schema constraints, semantic compile, JSON pointer errors | Implemented (V1) |
+| `gatewayd explain`: static route selection (host, method, Exact/PathPrefix, headers, query) | Implemented (V1) |
+| `gatewayd serve`: HTTP/1.1 and h2c downstream, HTTP/1.1 and h2c upstream, weighted round-robin, connection reuse | Implemented (V2) |
+| Gateway errors 404 `no_route`, 413, 431, 502, 503 `overloaded`, 504; JSON access log on stderr | Implemented (V2) |
+| HTTPS listeners, upstream TLS, gRPC/WebSocket/SSE guarantees | Not yet (V3); `serve` refuses TLS configs |
+| JWT and local rate limit | Not yet (V4); `serve` refuses routes that bind policies |
+| Lua plugins | Not yet (V5); `serve` refuses routes that bind plugins |
+| Reload, admin socket, total request deadline | Not yet (V6/V3); reported as `NOT_ENFORCED` warnings at startup |
+| Metrics endpoint, log levels | Not yet (V7) |
+| Web console | In progress (U1, `apps/web-console`) |
+
+## Build
+
+Requires Rust 1.99.1 (pinned in `rust-toolchain.toml`), a C toolchain, CMake, pkg-config and OpenSSL 3 development files.
+
+On Ubuntu 24.04: `sudo apt-get install build-essential cmake libssl-dev pkg-config`.
+
+On macOS with Homebrew:
+
+```sh
+export OPENSSL_DIR="$(brew --prefix openssl@3)" OPENSSL_NO_VENDOR=1
+# Only if `cmake` is not on PATH:
+export CMAKE=/path/to/cmake
+```
+
+```sh
+cargo build --release --locked -p gatewayd
+```
+
+## Use
+
+```sh
+target/release/gatewayd check --config examples/standalone/gateway.json --output json
+target/release/gatewayd explain --config examples/standalone/gateway.json \
+  --host api.localhost --method GET --path /api/orders --output json
+target/release/gatewayd serve --config examples/standalone/gateway-minimal.json
+```
+
+`serve` proxies `api.localhost/api` on 127.0.0.1:8080 to 127.0.0.1:9000. `gateway.json` binds a rate-limit policy, so `serve` rejects it with `CAPABILITY_UNAVAILABLE` until V4. Exit codes: 0 success, 1 invalid configuration or unavailable capability, 2 invalid arguments, 3 I/O or runtime failure. SIGTERM drains for up to 55 s then stops (60 s total); SIGINT stops immediately.
+
+### Startup, readiness and failure behaviour
+
+- Listener ports are probed and held until just before Pingora binds. A busy or overlapping listener address (for example `0.0.0.0:P` together with `127.0.0.1:P`) fails with `LISTENER_UNAVAILABLE` and exit 3.
+- Once every listener accepts TCP connections, the gateway logs one `{"event":"ready"}` line. If that does not happen within 35 s it fails with `LISTENER_UNAVAILABLE` and exit 3.
+- A panic is fatal (exit 3, one safe log line) only before readiness and on the access-log thread. After readiness a panic drops only its own connection.
+
+### Known limitations
+
+- `timeouts.total_ms` is `NOT_ENFORCED`: Pingora 0.9.1 has no per-request deadline.
+- `upstream_header_ms` is applied as Pingora's per-read timeout, so it also bounds gaps between upstream body chunks.
+- SIGINT stops immediately without draining; only SIGTERM drains.
+- A microsecond race remains between releasing the probe sockets and Pingora's bind. Follow-up: hand the probed file descriptors to Pingora through its `ListenFds` API.
+- Upstream h2c is verified locally on macOS arm64 only until the Linux CI end-to-end run confirms it.
+
+## Test
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked -p gatewayd
+python3 -m venv .venv-e2e
+.venv-e2e/bin/pip install -r tests/integration/requirements.txt
+.venv-e2e/bin/python -m pytest tests/integration -q
+```
+
+CI runs the same steps on Linux amd64 and arm64.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
+| `apps/gatewayd/` | CLI and process lifecycle |
+| `crates/gateway-config/` | Native config parser, compiler and route matcher (no I/O) |
+| `crates/gateway-runtime/` | Snapshots, capability gate, Pingora request path |
+| `tests/integration/` | End-to-end tests against the release binary |
 | `docs/` | PRD, technical design, ADRs, implementation plan, acceptance matrix, UI and brand specs |
 | `contracts/` | Native config JSON Schema, Lua plugin manifest schema, control/plugin proto |
 | `examples/` | Standalone and Kubernetes example configurations |
