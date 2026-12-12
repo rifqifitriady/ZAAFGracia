@@ -186,6 +186,8 @@ export const strings = {
     editTitle: (id: string) => `Edit policy ${id}`,
     id: 'Policy ID',
     duplicateId: 'Another policy already uses this ID.',
+    idRequired: 'Enter a policy ID.',
+    numberInvalid: (label: string) => `${label} must be a whole number such as 10.`,
     save: 'Save to draft',
     cancel: 'Cancel',
   },
