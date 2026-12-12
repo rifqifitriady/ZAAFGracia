@@ -1,0 +1,5 @@
+[toolchain]
+# Keep local development and both Linux CI jobs on the same verified release.
+channel = "1.99.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
