@@ -1167,7 +1167,7 @@ git commit -m "feat(console): add structure-only schema check and draft provider
 - Produces:
   - `strings` (all UI copy; later tasks read `strings.routes`, `strings.routeEditor`, `strings.upstreams`, `strings.policies`).
   - UI primitives: `Badge({tone: 'neutral'|'primary'|'success'|'warning'|'danger', icon?, children})`, `Button(ButtonProps & {variant?: 'primary'|'secondary'|'quiet'|'danger'})` (React Aria button), `ConfirmDialog({isOpen,title,body,confirmLabel,cancelLabel,tone?,onConfirm,onCancel})` (role `alertdialog`), `PageHeader({title,badges?,actions?})`, `FieldIssues({id, issues})`; CSS modules `Card.module.css` (`card`, `cardHeader`, `cardTitle`), `forms.module.css` (`form, fieldset, legend, step, field, row, label, help, input, select, textarea, checkboxes, checkbox, note, formActions`), `Button.module.css` classes `button primary secondary quiet danger` (used to style `<Link>`s as buttons).
-  - Navigation: `navigation: NavEntry[]`, `isGroup`, `plannedItems(): NavItem[]` (17 planned pages; the group has 12 children); group panel id `nav-group-reverse-proxy`.
+  - Navigation: `navigation: NavEntry[]`, `isGroup`, `plannedItems(): NavItem[]` (17 planned pages; the group has 12 children); group panel id generated per Sidebar instance with `useId()` and referenced by the toggle's `aria-controls` (amended during execution: the Sidebar renders twice, persistent + drawer, so a literal id would be duplicated).
   - `appRoutes: RouteObject[]` in `src/routes.tsx` (later tasks replace this file with a version that adds their routes); `renderApp(path): { router, user, ...RenderResult }` test helper.
   - `draftToJson(config): string`, `downloadDraft(config, filename?)`.
 
@@ -5430,7 +5430,9 @@ test('the Reverse Proxy & Ingress Controller group expands to twelve children', 
   const group = nav.getByRole('button', { name: 'Reverse Proxy & Ingress Controller' });
   await group.click();
   await expect(group).toHaveAttribute('aria-expanded', 'true');
-  await expect(nav.locator('#nav-group-reverse-proxy > li')).toHaveCount(12);
+  const panelId = await group.getAttribute('aria-controls');
+  expect(panelId).toBeTruthy();
+  await expect(nav.locator(`[id="${panelId}"] > li`)).toHaveCount(12);
 });
 
 test('DT Flow is the computed UI font when installed; fallback stays readable when not', async ({ page }) => {

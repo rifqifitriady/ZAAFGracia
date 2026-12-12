@@ -1,0 +1,70 @@
+import { describe, expect, it } from 'vitest';
+import { loadExampleConfig } from '../draft/example';
+import { checkSchema, issuesUnder } from './schemaCheck';
+
+describe('checkSchema', () => {
+  it('accepts the bundled example', () => {
+    expect(checkSchema(loadExampleConfig())).toEqual([]);
+  });
+
+  it('reports a missing required field with a JSON pointer to the field', () => {
+    const config = loadExampleConfig() as unknown as { spec: { routes: Record<string, unknown>[] } };
+    delete config.spec.routes[0]!.listener_id;
+    expect(checkSchema(config)).toContainEqual({
+      code: 'schema.required',
+      pointer: '/spec/routes/0/listener_id',
+      message: 'This field is required.',
+    });
+  });
+
+  it('reports an unknown field', () => {
+    const config = loadExampleConfig() as unknown as { spec: { backends: Record<string, unknown>[] } };
+    config.spec.backends[0]!.colour = 'purple';
+    expect(checkSchema(config)).toContainEqual({
+      code: 'schema.unknown_field',
+      pointer: '/spec/backends/0/colour',
+      message: 'Unknown field "colour".',
+    });
+  });
+
+  it('reports an invalid ID pattern and a path that does not start with a slash', () => {
+    const config = loadExampleConfig();
+    config.spec.routes[0]!.id = 'Echo Route';
+    config.spec.routes[0]!.matches[0]!.path.value = 'api';
+    const pointers = checkSchema(config).map((issue) => `${issue.code} ${issue.pointer}`);
+    expect(pointers).toContain('schema.pattern /spec/routes/0/id');
+    expect(pointers).toContain('schema.pattern /spec/routes/0/matches/0/path/value');
+  });
+
+  it('reports an empty routes list as minItems', () => {
+    const config = loadExampleConfig();
+    config.spec.routes = [];
+    expect(checkSchema(config)).toContainEqual({
+      code: 'schema.min_items',
+      pointer: '/spec/routes',
+      message: 'Add at least 1 item.',
+    });
+  });
+
+  it('only reports errors from the policy branch that matches its kind', () => {
+    const config = loadExampleConfig();
+    const policy = config.spec.policies[0]!;
+    if (policy.kind !== 'local_rate_limit') throw new Error('example changed');
+    policy.burst = 0;
+    const issues = checkSchema(config);
+    expect(issues).toEqual([
+      { code: 'schema.minimum', pointer: '/spec/policies/0/burst', message: 'Value must be >= 1.' },
+    ]);
+  });
+});
+
+describe('issuesUnder', () => {
+  it('selects issues for one resource without matching sibling prefixes', () => {
+    const issues = [
+      { code: 'a', pointer: '/spec/routes/1/id', message: '' },
+      { code: 'b', pointer: '/spec/routes/10/id', message: '' },
+      { code: 'c', pointer: '/spec/routes/1', message: '' },
+    ];
+    expect(issuesUnder(issues, '/spec/routes/1').map((i) => i.code)).toEqual(['a', 'c']);
+  });
+});

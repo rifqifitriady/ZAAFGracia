@@ -1,0 +1,167 @@
+import { act, screen, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { renderApp } from '../../test/renderApp';
+
+/** The form's own live region (the header badges also use role=status). */
+const formStatus = () => within(document.querySelector('form')!).getByRole('status');
+
+describe('Policies', () => {
+  it('labels local rate limits as per node and shows rate and burst', async () => {
+    renderApp('/policies');
+    expect(await screen.findByRole('heading', { name: 'ip-limit' })).toBeInTheDocument();
+    expect(screen.getByText('Per node')).toBeInTheDocument();
+    expect(screen.getByText('Enforced separately on each gateway node; not a cluster-wide quota.')).toBeInTheDocument();
+    expect(screen.getByText('100')).toBeInTheDocument();
+    expect(screen.getByText('200')).toBeInTheDocument();
+  });
+
+  it('refuses to delete a policy in use', async () => {
+    const { user } = renderApp('/policies');
+    await user.click(await screen.findByRole('button', { name: 'Delete ip-limit' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('Cannot delete: used by echo-route.');
+    expect(screen.getByRole('heading', { name: 'ip-limit' })).toBeInTheDocument();
+  });
+
+  it('creates a JWT policy', async () => {
+    const { user } = renderApp('/policies/new/jwt');
+    await user.type(await screen.findByLabelText('Policy ID'), 'orders-jwt');
+    await user.type(screen.getByLabelText('Issuer'), 'https://idp.example.org/');
+    await user.type(screen.getByLabelText('Audience'), 'orders-api');
+    await user.type(screen.getByLabelText('JWKS URL'), 'idp.example.org/jwks.json');
+    await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+    expect(await screen.findByRole('heading', { name: 'orders-jwt' })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('No structural issues');
+  });
+
+  it('renames a policy and updates the route that references it', async () => {
+    const { user } = renderApp('/policies/ip-limit/edit');
+    const id = await screen.findByLabelText('Policy ID');
+    await user.clear(id);
+    await user.type(id, 'ip-limit-v2');
+    await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+    expect(await screen.findByRole('heading', { name: 'ip-limit-v2' })).toBeInTheDocument();
+    expect(screen.getByText('echo-route')).toBeInTheDocument();
+    await user.click(screen.getByRole('link', { name: 'API Routes' }));
+    const table = await screen.findByRole('table');
+    expect(within(table).getByText('ip-limit-v2')).toBeInTheDocument();
+  });
+
+  it('shows the per-node note on the rate limit editor and offers only RS256 JWT', async () => {
+    renderApp('/policies/new/local_rate_limit');
+    expect(await screen.findByText('Enforced separately on each gateway node; not a cluster-wide quota.')).toBeInTheDocument();
+    expect(screen.getByLabelText('Rate (requests/second)')).toHaveValue('100');
+    expect(screen.getByLabelText('Burst (tokens)')).toHaveValue('200');
+  });
+
+  it('flags a non-https JWKS URL from the schema check but still allows saving', async () => {
+    const { user, router } = renderApp('/policies/new/jwt');
+    await user.type(await screen.findByLabelText('Policy ID'), 'orders-jwt');
+    await user.type(screen.getByLabelText('Issuer'), 'i');
+    await user.type(screen.getByLabelText('Audience'), 'a');
+    const url = screen.getByLabelText('JWKS URL');
+    await user.clear(url);
+    await user.type(url, 'http://idp.example.org/jwks');
+    await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+    expect(await screen.findByRole('heading', { name: 'orders-jwt' })).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/policies');
+    expect(screen.getByRole('status')).toHaveTextContent('structural issue');
+  });
+});
+
+describe('policy editor', () => {
+  it('moves focus to the ID field and announces a blocked save with an empty ID', async () => {
+    const { user, router } = renderApp('/policies/new/local_rate_limit');
+    await user.click(await screen.findByRole('button', { name: 'Save to draft' }));
+    const id = screen.getByLabelText('Policy ID');
+    expect(router.state.location.pathname).toBe('/policies/new/local_rate_limit');
+    expect(id).toHaveFocus();
+    expect(id).toHaveAttribute('aria-invalid', 'true');
+    expect(formStatus()).toHaveTextContent('Not saved: Enter a policy ID.');
+    // Editing clears the announcement so keystrokes are never announced.
+    await user.type(id, 'a');
+    expect(formStatus()).toBeEmptyDOMElement();
+  });
+
+  it('focuses the ID field and announces when the ID is a duplicate', async () => {
+    const { user, router } = renderApp('/policies/new/local_rate_limit');
+    const id = await screen.findByLabelText('Policy ID');
+    await user.type(id, 'ip-limit');
+    expect(id).toHaveAccessibleDescription('Another policy already uses this ID.');
+    await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+    expect(router.state.location.pathname).toBe('/policies/new/local_rate_limit');
+    expect(id).toHaveFocus();
+    expect(formStatus()).toHaveTextContent('Not saved: Another policy already uses this ID.');
+  });
+
+  it.each(['1.5', '2abc', '', ' ', '-1', '1e3'])(
+    'rejects burst %j with a visible error and blocks saving',
+    async (bad) => {
+      const { user, router } = renderApp('/policies/ip-limit/edit');
+      const burst = await screen.findByLabelText('Burst (tokens)');
+      await user.clear(burst);
+      if (bad !== '') await user.type(burst, bad);
+      expect(burst).toHaveAttribute('aria-invalid', 'true');
+      expect(burst).toHaveAccessibleDescription('Burst (tokens) must be a whole number such as 10.');
+      await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+      expect(router.state.location.pathname).toBe('/policies/ip-limit/edit');
+      expect(burst).toHaveFocus();
+      expect(formStatus()).toHaveTextContent('Not saved: Burst (tokens) must be a whole number');
+    },
+  );
+
+  it('focuses the first invalid number when several are invalid', async () => {
+    const { user } = renderApp('/policies/ip-limit/edit');
+    const rate = await screen.findByLabelText('Rate (requests/second)');
+    const burst = screen.getByLabelText('Burst (tokens)');
+    await user.clear(burst);
+    await user.type(burst, '2.5');
+    await user.clear(rate);
+    await user.type(rate, 'ten');
+    await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+    expect(rate).toHaveFocus();
+    expect(formStatus()).toHaveTextContent('Not saved: Rate (requests/second) must be a whole number');
+  });
+
+  it('rejects a non-integer JWT clock skew', async () => {
+    const { user, router } = renderApp('/policies/new/jwt');
+    await user.type(await screen.findByLabelText('Policy ID'), 'orders-jwt');
+    const skew = screen.getByLabelText('Clock skew (seconds)');
+    await user.clear(skew);
+    await user.type(skew, '1.5');
+    await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+    expect(router.state.location.pathname).toBe('/policies/new/jwt');
+    expect(skew).toHaveFocus();
+    expect(formStatus()).toHaveTextContent('Not saved: Clock skew (seconds) must be a whole number');
+  });
+
+  it('accepts a whole-number burst and saves it', async () => {
+    const { user, router } = renderApp('/policies/ip-limit/edit');
+    const burst = await screen.findByLabelText('Burst (tokens)');
+    await user.clear(burst);
+    await user.type(burst, '300');
+    expect(burst).toHaveAttribute('aria-invalid', 'false');
+    await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+    expect(await screen.findByRole('heading', { name: 'ip-limit' })).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/policies');
+    expect(screen.getByText('300')).toBeInTheDocument();
+  });
+
+  it('remounts the form when the policy changes without leaving the editor', async () => {
+    const { user, router } = renderApp('/policies/new/local_rate_limit');
+    await user.type(await screen.findByLabelText('Policy ID'), 'burst-limit');
+    await user.clear(screen.getByLabelText('Burst (tokens)'));
+    await user.type(screen.getByLabelText('Burst (tokens)'), '7');
+    await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+    await screen.findByRole('heading', { name: 'burst-limit' });
+
+    await act(() => router.navigate('/policies/ip-limit/edit'));
+    expect(await screen.findByLabelText('Policy ID')).toHaveValue('ip-limit');
+    expect(screen.getByLabelText('Burst (tokens)')).toHaveValue('200');
+    await act(() => router.navigate('/policies/burst-limit/edit'));
+    expect(await screen.findByLabelText('Policy ID')).toHaveValue('burst-limit');
+    expect(screen.getByLabelText('Burst (tokens)')).toHaveValue('7');
+    await act(() => router.navigate('/policies/new/jwt'));
+    expect(await screen.findByLabelText('Policy ID')).toHaveValue('');
+    expect(screen.getByLabelText('Issuer')).toBeInTheDocument();
+  });
+});

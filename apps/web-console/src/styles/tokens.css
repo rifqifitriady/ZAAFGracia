@@ -1,0 +1,52 @@
+/* ZAAF Gracia design tokens — values copied verbatim from docs/ui/DESIGN_SYSTEM.md §2 and §4. */
+:root {
+  --color-canvas: #f6f4fb;
+  --color-surface: #ffffff;
+  --color-surface-subtle: #f0ebf9;
+  --color-sidebar-top: #35236b;
+  --color-sidebar-bottom: #24164f;
+  --color-primary: #6941c6;
+  --color-primary-hover: #5530aa;
+  --color-selection: #ede5fa;
+  --color-sidebar-selection: #5b438f;
+  --color-ink: #201a32;
+  --color-muted: #655b78;
+  --color-sidebar-muted: #d2c8e8;
+  --color-border: #e5dfef;
+  --color-control-border: #9485af;
+  --color-success: #176b4a;
+  --color-warning: #805500;
+  --color-danger: #b42336;
+
+  /* Status tints: text uses the status colour above on these backgrounds. */
+  --color-success-tint: #e3f4ec;
+  --color-warning-tint: #fbf0d9;
+  --color-danger-tint: #fbe6e9;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --radius-card: 22px;
+  --radius-control: 11px;
+  --radius-pill: 999px;
+
+  --sidebar-width: 232px;
+  --row-min-height: 52px;
+  --control-height: 42px;
+
+  --font-ui: 'DT Flow', system-ui, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+
+  --shadow-card: 0 1px 2px rgb(32 26 50 / 6%), 0 4px 16px rgb(32 26 50 / 5%);
+  --transition-fast: 150ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --transition-fast: 0ms linear;
+  }
+}
