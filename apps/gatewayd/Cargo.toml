@@ -10,4 +10,6 @@ publish.workspace = true
 [dependencies]
 clap.workspace = true
 gateway-config.workspace = true
+gateway-runtime.workspace = true
+pingora.workspace = true
 serde_json.workspace = true

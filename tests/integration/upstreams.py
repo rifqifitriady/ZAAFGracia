@@ -1,0 +1,181 @@
+"""Local upstream fixtures for the gatewayd E2E suite.
+
+Every server binds 127.0.0.1 on a free port and runs on daemon threads.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import socket
+import struct
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import h2.config
+import h2.connection
+import h2.events
+
+
+def _text(value: str | bytes) -> str:
+    return value.decode() if isinstance(value, bytes) else value
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class _EchoHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"  # keep-alive, so connection reuse is observable
+
+    def log_message(self, *args):  # keep test output quiet
+        pass
+
+    def _handle(self) -> None:
+        length = int(self.headers.get("content-length") or 0)
+        body = self.rfile.read(length) if length else b""
+        if self.path.startswith("/api/slow"):
+            time.sleep(1.5)
+        status = 200
+        if self.path.startswith("/api/status/"):
+            status = int(self.path.rsplit("/", 1)[1])
+        payload = json.dumps(
+            {
+                "upstream": self.server.name,
+                "method": self.command,
+                "path": self.path,
+                "headers": [[k.lower(), v] for k, v in self.headers.items()],
+                "body_len": len(body),
+                "body_sha256": hashlib.sha256(body).hexdigest(),
+                "client_port": self.client_address[1],
+            }
+        ).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("x-upstream", self.server.name)
+        self.send_header("x-multi-resp", "one")
+        self.send_header("x-multi-resp", "two")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(payload)
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _handle
+
+
+class _QuietServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):  # peers hang up mid-request on purpose
+        pass
+
+
+class EchoServer:
+    """HTTP/1.1 keep-alive server that echoes what it received as JSON."""
+
+    def __init__(self, name: str):
+        self.port = free_port()
+        self.httpd = _QuietServer(("127.0.0.1", self.port), _EchoHandler)
+        self.httpd.daemon_threads = True
+        self.httpd.name = name
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    @property
+    def address(self) -> str:
+        return f"127.0.0.1:{self.port}"
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class ResetServer:
+    """Accepts a connection, reads the request, then resets it (TCP RST)."""
+
+    def __init__(self):
+        self.port = free_port()
+        self.accepted = 0
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", self.port))
+        self.sock.listen()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @property
+    def address(self) -> str:
+        return f"127.0.0.1:{self.port}"
+
+    def _run(self) -> None:
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            self.accepted += 1
+            conn.recv(65536)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            conn.close()
+
+    def close(self) -> None:
+        self.sock.close()
+
+
+class H2cServer:
+    """Prior-knowledge HTTP/2 cleartext server answering every stream with JSON."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.port = free_port()
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", self.port))
+        self.sock.listen()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    @property
+    def address(self) -> str:
+        return f"127.0.0.1:{self.port}"
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn: socket.socket) -> None:
+        h2conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False))
+        h2conn.initiate_connection()
+        conn.sendall(h2conn.data_to_send())
+        requests: dict[int, dict] = {}
+        with conn:
+            while True:
+                data = conn.recv(65536)
+                if not data:
+                    return
+                for event in h2conn.receive_data(data):
+                    if isinstance(event, h2.events.RequestReceived):
+                        requests[event.stream_id] = {
+                            _text(k): _text(v) for k, v in event.headers
+                        }
+                    elif isinstance(event, h2.events.DataReceived):
+                        h2conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                    elif isinstance(event, h2.events.StreamEnded):
+                        # Emitted once per request, including bodiless ones.
+                        headers = requests.pop(event.stream_id, None)
+                        if headers is not None:
+                            self._respond(h2conn, event.stream_id, headers)
+                conn.sendall(h2conn.data_to_send())
+
+    def _respond(self, h2conn, stream_id: int, headers: dict) -> None:
+        body = json.dumps({"upstream": self.name, "protocol": "h2", "path": headers.get(":path")}).encode()
+        h2conn.send_headers(
+            stream_id,
+            [(":status", "200"), ("content-type", "application/json"), ("content-length", str(len(body)))],
+        )
+        h2conn.send_data(stream_id, body, end_stream=True)
+
+    def close(self) -> None:
+        self.sock.close()

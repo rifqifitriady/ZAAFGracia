@@ -9,7 +9,8 @@ publish.workspace = true
 
 [dependencies]
 arc-swap.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
 gateway-config.workspace = true
-
-[dev-dependencies]
+pingora.workspace = true
 serde_json.workspace = true
