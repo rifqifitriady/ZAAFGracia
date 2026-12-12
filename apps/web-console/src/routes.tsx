@@ -1,0 +1,23 @@
+import type { RouteObject } from 'react-router';
+import { DraftProvider } from './draft/DraftProvider';
+import { NotFoundPage } from './pages/NotFoundPage';
+import { OverviewPage } from './pages/OverviewPage';
+import { PlannedPage } from './pages/PlannedPage';
+import { AppShell } from './shell/AppShell';
+import { plannedItems } from './shell/nav';
+
+/** Route table shared by the browser router (main.tsx) and memory routers in tests. */
+export const appRoutes: RouteObject[] = [
+  {
+    element: (
+      <DraftProvider>
+        <AppShell />
+      </DraftProvider>
+    ),
+    children: [
+      { index: true, element: <OverviewPage /> },
+      ...plannedItems().map((item) => ({ path: item.path.slice(1), element: <PlannedPage item={item} /> })),
+      { path: '*', element: <NotFoundPage /> },
+    ],
+  },
+];

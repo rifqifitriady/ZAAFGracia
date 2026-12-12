@@ -1,0 +1,40 @@
+.banner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-6);
+  border-radius: var(--radius-card);
+  background: linear-gradient(90deg, var(--color-sidebar-top), var(--color-primary));
+  color: #ffffff;
+  font-weight: 500;
+}
+.banner p {
+  margin: 0;
+}
+.banner svg {
+  flex: none;
+}
+.intro {
+  color: var(--color-muted);
+}
+.counts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: var(--space-6);
+  margin: 0;
+}
+.count {
+  background: var(--color-surface);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+  padding: var(--space-6);
+}
+.count dt {
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.count dd {
+  margin: var(--space-1) 0 0;
+  font-size: 32px;
+  font-weight: 600;
+}
