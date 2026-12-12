@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -89,6 +89,12 @@ impl ProxyHttp for GatewayProxy {
             return respond(session, ctx, 431, "header_too_large").await;
         }
 
+        // Routing matches the raw path and the upstream receives it verbatim,
+        // so a dot segment would let the two disagree about where it points.
+        if has_dot_segment(session.req_header().uri.path()) {
+            return respond(session, ctx, 400, "bad_request").await;
+        }
+
         let Some(meta) = request_meta(session.req_header(), &self.listener_id) else {
             return respond(session, ctx, 400, "bad_request").await;
         };
@@ -161,10 +167,15 @@ impl ProxyHttp for GatewayProxy {
 
     async fn upstream_request_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_request: &mut RequestHeader,
         ctx: &mut RequestCtx,
     ) -> Result<()> {
+        let peer_ip = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|a| a.ip());
+        sanitize_forwarding_headers(upstream_request, peer_ip)?;
         upstream_request.insert_header("x-request-id", ctx.request_id.as_str())
     }
 
@@ -267,6 +278,52 @@ pub fn classify(e: &Error) -> (u16, &'static str) {
     }
 }
 
+/// Client-supplied forwarding headers are never trusted: they are removed and
+/// `x-forwarded-for` is set to the downstream peer's IP (omitted when unknown).
+fn sanitize_forwarding_headers(request: &mut RequestHeader, peer_ip: Option<IpAddr>) -> Result<()> {
+    for name in FORWARDING_HEADERS {
+        request.remove_header(name);
+    }
+    match peer_ip {
+        Some(ip) => request.insert_header("x-forwarded-for", ip.to_string()),
+        None => Ok(()),
+    }
+}
+
+const FORWARDING_HEADERS: [&str; 5] = [
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+];
+
+/// True when any segment of the raw path is `.` or `..`, including
+/// percent-encoded dots (`%2e`, any case). Nothing else is decoded.
+fn has_dot_segment(path: &str) -> bool {
+    path.split('/').any(|segment| {
+        let mut decoded = String::with_capacity(segment.len());
+        let mut rest = segment;
+        while !rest.is_empty() {
+            match rest.get(..3) {
+                Some(p) if p.eq_ignore_ascii_case("%2e") => {
+                    decoded.push('.');
+                    rest = &rest[3..];
+                }
+                _ => {
+                    let c = rest.chars().next().expect("non-empty");
+                    decoded.push(c);
+                    rest = &rest[c.len_utf8()..];
+                }
+            }
+            if decoded.len() > 2 {
+                return false;
+            }
+        }
+        decoded == "." || decoded == ".."
+    })
+}
+
 /// Writes a gateway-generated error and stops processing the request.
 async fn respond(
     session: &mut Session,
@@ -336,4 +393,84 @@ fn next_request_id() -> String {
         "{prefix:08x}{:012x}",
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{has_dot_segment, sanitize_forwarding_headers};
+    use pingora::http::RequestHeader;
+
+    #[test]
+    fn detects_literal_and_encoded_dot_segments() {
+        for path in [
+            "/api/../admin",
+            "/api/./x",
+            "/api/..",
+            "/..",
+            "/api/%2e%2e/x",
+            "/api/%2E%2E/x",
+            "/api/.%2e/x",
+            "/api/%2E./x",
+            "/api/%2e/x",
+            "/api/x/%2e%2E",
+        ] {
+            assert!(has_dot_segment(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn accepts_paths_without_dot_segments() {
+        for path in [
+            "/",
+            "/api",
+            "/api/x.y",
+            "/api/.hidden",
+            "/api/..x",
+            "/api/x..",
+            "/api/...",
+            "/api/%2e%2e%2e",
+            "/api/a%2Fb/%7euser",
+            "/api//double//slash",
+            "/api/%2",
+            "/api/é/%2ex",
+        ] {
+            assert!(!has_dot_segment(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn forwarding_headers_are_replaced_by_the_peer_ip() {
+        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        for (name, value) in [
+            ("x-forwarded-for", "6.6.6.6"),
+            ("forwarded", "for=6.6.6.6"),
+            ("x-forwarded-host", "evil"),
+            ("x-forwarded-proto", "https"),
+            ("x-real-ip", "6.6.6.6"),
+            ("x-other", "kept"),
+        ] {
+            request.append_header(name, value).unwrap();
+        }
+        request.append_header("x-forwarded-for", "7.7.7.7").unwrap();
+        sanitize_forwarding_headers(&mut request, Some("10.1.2.3".parse().unwrap())).unwrap();
+        let xff: Vec<_> = request.headers.get_all("x-forwarded-for").iter().collect();
+        assert_eq!(xff, ["10.1.2.3"]);
+        for name in [
+            "forwarded",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-real-ip",
+        ] {
+            assert!(request.headers.get(name).is_none(), "{name}");
+        }
+        assert_eq!(request.headers.get("x-other").unwrap(), "kept");
+    }
+
+    #[test]
+    fn forwarding_headers_are_removed_when_the_peer_is_unknown() {
+        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        request.append_header("x-forwarded-for", "6.6.6.6").unwrap();
+        sanitize_forwarding_headers(&mut request, None).unwrap();
+        assert!(request.headers.get("x-forwarded-for").is_none());
+    }
 }

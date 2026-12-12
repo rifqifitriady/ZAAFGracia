@@ -60,7 +60,9 @@ fn classify(error: &serde_path_to_error::Error<serde_json::Error>) -> Problem {
         );
     }
     // Never echo the offending value: it may be a credential or a path.
-    let safe = match message.split_once(", expected ") {
+    // The offending value precedes serde's trailing ", expected ..." and may
+    // itself contain that text, so split at the last occurrence.
+    let safe = match message.rsplit_once(", expected ") {
         Some((_, expected)) => format!("invalid value, expected {expected}"),
         None => "invalid value".to_string(),
     };

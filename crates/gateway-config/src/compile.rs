@@ -156,6 +156,11 @@ pub fn compile_config(
     for (i, l) in spec.listeners.iter().enumerate() {
         let pointer = format!("/spec/listeners/{i}/address");
         match l.address.parse::<SocketAddr>() {
+            Ok(address) if address.port() == 0 => problems.push(Problem::new(
+                codes::INVALID_ADDRESS,
+                pointer,
+                "listener port must be between 1 and 65535",
+            )),
             Ok(address) => {
                 if !bound.insert(address) {
                     problems.push(Problem::new(

@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use pingora::apps::HttpServerOptions;
 use pingora::proxy::ProxyServiceBuilder;
-use pingora::server::Server;
+#[cfg(unix)]
+use pingora::server::UnixShutdownSignalWatch;
 use pingora::server::configuration::ServerConf;
+use pingora::server::{RunArgs, Server, ShutdownSignal, ShutdownSignalWatch};
 
 use crate::access_log::AccessLog;
 use crate::limits::InFlight;
@@ -48,4 +51,85 @@ pub fn build_server(store: Arc<SnapshotStore>, log: AccessLog) -> Server {
         server.add_service(service);
     }
     server
+}
+
+/// Wraps a shutdown watcher so it never asks for a graceful upgrade. Pingora's
+/// default Unix watcher maps SIGQUIT to `GracefulUpgrade`, which sends the
+/// listening sockets to `ServerConf::upgrade_sock` (a world-reachable
+/// `/tmp/pingora_upgrade.sock` by default). This gateway has no upgrade
+/// handoff, so SIGQUIT is a plain graceful terminate instead.
+pub struct NoUpgradeShutdown<W>(pub W);
+
+#[async_trait]
+impl<W: ShutdownSignalWatch + Send + Sync> ShutdownSignalWatch for NoUpgradeShutdown<W> {
+    async fn recv(&self) -> ShutdownSignal {
+        match self.0.recv().await {
+            ShutdownSignal::GracefulUpgrade => ShutdownSignal::GracefulTerminate,
+            other => other,
+        }
+    }
+}
+
+/// Run arguments for `Server::run`: SIGTERM and SIGQUIT terminate gracefully,
+/// SIGINT shuts down fast, and nothing ever hands file descriptors over.
+pub fn run_args() -> RunArgs {
+    #[cfg(unix)]
+    {
+        RunArgs {
+            shutdown_signal: Box::new(NoUpgradeShutdown(UnixShutdownSignalWatch)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        RunArgs::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+
+    struct Fixed(fn() -> ShutdownSignal);
+
+    #[async_trait]
+    impl ShutdownSignalWatch for Fixed {
+        async fn recv(&self) -> ShutdownSignal {
+            (self.0)()
+        }
+    }
+
+    fn recv(signal: fn() -> ShutdownSignal) -> ShutdownSignal {
+        let watch = NoUpgradeShutdown(Fixed(signal));
+        let mut future = std::pin::pin!(watch.recv());
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(signal) => signal,
+            Poll::Pending => panic!("stub watcher is always ready"),
+        }
+    }
+
+    #[test]
+    fn graceful_upgrade_becomes_graceful_terminate() {
+        assert!(matches!(
+            recv(|| ShutdownSignal::GracefulUpgrade),
+            ShutdownSignal::GracefulTerminate
+        ));
+    }
+
+    #[test]
+    fn other_signals_pass_through() {
+        assert!(matches!(
+            recv(|| ShutdownSignal::GracefulTerminate),
+            ShutdownSignal::GracefulTerminate
+        ));
+        assert!(matches!(
+            recv(|| ShutdownSignal::FastShutdown),
+            ShutdownSignal::FastShutdown
+        ));
+    }
 }

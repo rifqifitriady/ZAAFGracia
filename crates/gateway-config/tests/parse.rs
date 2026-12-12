@@ -81,6 +81,22 @@ fn invalid_values_are_not_echoed() {
 }
 
 #[test]
+fn values_containing_the_expected_marker_are_not_echoed() {
+    let mut doc = common::minimal();
+    doc["spec"]["limits"]["max_in_flight"] = json!("a, expected LEAKED-1");
+    let (code, _, message) = only_problem(parse_config(&common::bytes(&doc)).unwrap_err());
+    assert_eq!(code, codes::INVALID_VALUE);
+    assert!(!message.contains("LEAKED"), "{message}");
+    assert!(message.contains("expected"), "{message}");
+
+    let mut doc = common::minimal();
+    doc["spec"]["listeners"][0]["protocol"] = json!("bad, expected LEAKED-2");
+    let (code, _, message) = only_problem(parse_config(&common::bytes(&doc)).unwrap_err());
+    assert_eq!(code, codes::INVALID_VALUE);
+    assert!(!message.contains("LEAKED"), "{message}");
+}
+
+#[test]
 fn rejects_wrong_api_version() {
     let mut doc = common::minimal();
     doc["apiVersion"] = json!("gateway.example.org/v2");
