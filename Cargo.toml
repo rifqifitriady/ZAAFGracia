@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "apps/gatewayd",
+    "crates/gateway-config",
 ]
 resolver = "3"
 
