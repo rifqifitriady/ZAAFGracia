@@ -64,3 +64,10 @@ jobs:
         run: cargo "+$RUST_TOOLCHAIN" clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo "+$RUST_TOOLCHAIN" test --workspace --locked
+      - name: Build release binary
+        run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
+      - name: End-to-end proxy tests
+        run: |
+          python3 -m venv .venv-e2e
+          .venv-e2e/bin/pip install -r tests/integration/requirements.txt
+          .venv-e2e/bin/python -m pytest tests/integration -q
