@@ -1,0 +1,240 @@
+mod common;
+
+use gateway_config::{
+    CompileContext, CompiledConfig, RequestMeta, RequestMetaError, compile_config, parse_config,
+    select_route,
+};
+use serde_json::{Value, json};
+
+fn compile(doc: &Value) -> CompiledConfig {
+    compile_config(
+        parse_config(&common::bytes(doc)).unwrap(),
+        &CompileContext::standalone(),
+    )
+    .unwrap()
+}
+
+fn selected<'a>(config: &'a CompiledConfig, request: &RequestMeta) -> Option<&'a str> {
+    select_route(config, request).map(|r| r.id.as_str())
+}
+
+fn get(host: &str, target: &str) -> RequestMeta {
+    RequestMeta::new(host, "GET", target).unwrap()
+}
+
+fn route(id: &str, path_type: &str, path: &str) -> Value {
+    json!({
+        "id": id,
+        "listener_id": "http",
+        "hostnames": ["api.localhost"],
+        "matches": [ { "path": { "type": path_type, "value": path }, "methods": ["GET"] } ],
+        "action": { "type": "forward", "backend_refs": [ { "backend_id": "echo", "weight": 1 } ] },
+        "policy_ids": [],
+        "plugin_ids": []
+    })
+}
+
+fn with_routes(routes: Vec<Value>) -> CompiledConfig {
+    let mut doc = common::minimal();
+    doc["spec"]["routes"] = Value::Array(routes);
+    compile(&doc)
+}
+
+#[test]
+fn path_prefix_obeys_segment_boundary() {
+    let config = compile(&common::minimal());
+    assert_eq!(
+        selected(&config, &get("api.localhost", "/api")),
+        Some("echo-route")
+    );
+    assert_eq!(
+        selected(&config, &get("api.localhost", "/api/orders")),
+        Some("echo-route")
+    );
+    assert_eq!(
+        selected(&config, &get("api.localhost", "/api/")),
+        Some("echo-route")
+    );
+    assert_eq!(selected(&config, &get("api.localhost", "/apix")), None);
+    assert_eq!(selected(&config, &get("api.localhost", "/")), None);
+}
+
+#[test]
+fn trailing_slash_in_prefix_is_ignored() {
+    let config = with_routes(vec![route("r", "PathPrefix", "/api/")]);
+    assert_eq!(selected(&config, &get("api.localhost", "/api")), Some("r"));
+    assert_eq!(selected(&config, &get("api.localhost", "/apix")), None);
+}
+
+#[test]
+fn root_prefix_matches_everything() {
+    let config = with_routes(vec![route("r", "PathPrefix", "/")]);
+    assert_eq!(selected(&config, &get("api.localhost", "/")), Some("r"));
+    assert_eq!(
+        selected(&config, &get("api.localhost", "/anything/else")),
+        Some("r")
+    );
+}
+
+#[test]
+fn exact_is_byte_equal_on_the_raw_path() {
+    let config = with_routes(vec![route("r", "Exact", "/a%2Fb")]);
+    assert_eq!(
+        selected(&config, &get("api.localhost", "/a%2Fb")),
+        Some("r")
+    );
+    assert_eq!(selected(&config, &get("api.localhost", "/a/b")), None);
+    assert_eq!(selected(&config, &get("api.localhost", "/a%2fb")), None);
+}
+
+#[test]
+fn method_must_be_listed() {
+    let config = compile(&common::minimal());
+    let delete = RequestMeta::new("api.localhost", "DELETE", "/api").unwrap();
+    let post = RequestMeta::new("api.localhost", "POST", "/api").unwrap();
+    assert_eq!(selected(&config, &delete), None);
+    assert_eq!(selected(&config, &post), Some("echo-route"));
+}
+
+#[test]
+fn host_ignores_port_case_and_trailing_dot() {
+    let config = compile(&common::minimal());
+    assert_eq!(
+        selected(&config, &get("API.localhost:8080", "/api")),
+        Some("echo-route")
+    );
+    assert_eq!(
+        selected(&config, &get("api.localhost.", "/api")),
+        Some("echo-route")
+    );
+    assert_eq!(selected(&config, &get("other.localhost", "/api")), None);
+    assert_eq!(selected(&config, &get("", "/api")), None);
+}
+
+#[test]
+fn listener_restricts_candidates() {
+    let config = compile(&common::minimal());
+    assert_eq!(
+        selected(&config, &get("api.localhost", "/api").with_listener("http")),
+        Some("echo-route")
+    );
+    assert_eq!(
+        selected(
+            &config,
+            &get("api.localhost", "/api").with_listener("other")
+        ),
+        None
+    );
+}
+
+#[test]
+fn exact_beats_prefix_then_longer_path_wins() {
+    let config = with_routes(vec![
+        route("short-prefix", "PathPrefix", "/api"),
+        route("long-prefix", "PathPrefix", "/api/orders"),
+        route("exact", "Exact", "/api/orders"),
+    ]);
+    assert_eq!(
+        selected(&config, &get("api.localhost", "/api/orders")),
+        Some("exact")
+    );
+    assert_eq!(
+        selected(&config, &get("api.localhost", "/api/orders/7")),
+        Some("long-prefix")
+    );
+    assert_eq!(
+        selected(&config, &get("api.localhost", "/api/users")),
+        Some("short-prefix")
+    );
+}
+
+#[test]
+fn more_predicates_win_then_configuration_order() {
+    let mut versioned = route("versioned", "PathPrefix", "/api");
+    versioned["matches"][0]["headers"] = json!([{ "name": "X-Version", "value": "v2" }]);
+    let config = with_routes(vec![
+        route("first", "PathPrefix", "/api"),
+        route("second", "PathPrefix", "/api"),
+        versioned,
+    ]);
+    let plain = get("api.localhost", "/api/x");
+    let v2 = get("api.localhost", "/api/x").with_header("x-version", "v2");
+    assert_eq!(selected(&config, &plain), Some("first"));
+    assert_eq!(selected(&config, &v2), Some("versioned"));
+}
+
+#[test]
+fn header_names_are_case_insensitive_values_exact_and_any_value_counts() {
+    let mut r = route("r", "PathPrefix", "/");
+    r["matches"][0]["headers"] = json!([{ "name": "X-Tenant", "value": "Blue" }]);
+    let config = with_routes(vec![r]);
+    let hit = get("api.localhost", "/")
+        .with_header("x-tenant", "red")
+        .with_header("X-TENANT", "Blue");
+    let miss = get("api.localhost", "/").with_header("x-tenant", "blue");
+    assert_eq!(selected(&config, &hit), Some("r"));
+    assert_eq!(selected(&config, &miss), None);
+}
+
+#[test]
+fn query_predicates_use_raw_encoded_pairs() {
+    let mut r = route("r", "PathPrefix", "/");
+    r["matches"][0]["query_params"] = json!([{ "name": "version", "value": "a%20b=c" }]);
+    let config = with_routes(vec![r]);
+    assert_eq!(
+        selected(&config, &get("api.localhost", "/x?y=1&version=a%20b=c")),
+        Some("r")
+    );
+    assert_eq!(
+        selected(&config, &get("api.localhost", "/x?version=a b=c")),
+        None
+    );
+    assert_eq!(selected(&config, &get("api.localhost", "/x")), None);
+}
+
+#[test]
+fn request_meta_rejects_bad_method_and_target() {
+    assert_eq!(
+        RequestMeta::new("h", "", "/").unwrap_err(),
+        RequestMetaError::InvalidMethod
+    );
+    assert_eq!(
+        RequestMeta::new("h", "GE T", "/").unwrap_err(),
+        RequestMetaError::InvalidMethod
+    );
+    assert_eq!(
+        RequestMeta::new("h", "GET", "*").unwrap_err(),
+        RequestMetaError::InvalidTarget
+    );
+    assert_eq!(
+        RequestMeta::new("h", "GET", "http://h/").unwrap_err(),
+        RequestMetaError::InvalidTarget
+    );
+}
+
+#[test]
+fn request_and_compiled_host_normalisation_agree() {
+    let mut r = route("r", "PathPrefix", "/");
+    r["hostnames"] = json!(["API.Localhost."]);
+    let config = with_routes(vec![r]);
+    for host in ["api.localhost", "API.LOCALHOST:8080", "api.localhost.:80"] {
+        assert_eq!(selected(&config, &get(host, "/")), Some("r"), "{host}");
+    }
+}
+
+#[test]
+fn global_order_is_filtered_by_listener_and_host() {
+    // The higher-precedence Exact route belongs to another host; it must not
+    // shadow the prefix route that matches this host.
+    let mut other = route("other-exact", "Exact", "/api");
+    other["hostnames"] = json!(["other.localhost"]);
+    let config = with_routes(vec![route("mine", "PathPrefix", "/api"), other]);
+    assert_eq!(
+        selected(&config, &get("api.localhost", "/api")),
+        Some("mine")
+    );
+    assert_eq!(
+        selected(&config, &get("other.localhost", "/api")),
+        Some("other-exact")
+    );
+}
