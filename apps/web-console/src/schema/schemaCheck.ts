@@ -1,0 +1,99 @@
+import Ajv2020, { type ErrorObject } from 'ajv/dist/2020';
+import schema from '../../../../contracts/config/native-v1alpha1.schema.json';
+
+/** Same shape as the Rust compiler's errors so U2 can map both onto the same fields. */
+export interface SchemaIssue {
+  code: string;
+  /** RFC 6901 JSON pointer into the draft document. */
+  pointer: string;
+  message: string;
+}
+
+// strictRequired is off: the schema's if/then blocks require properties declared on the parent.
+const ajv = new Ajv2020({ allErrors: true, strict: true, strictRequired: false });
+const validate = ajv.compile(schema);
+
+const POLICY_BRANCH = /^#\/\$defs\/policy\/oneOf\/(\d+)\//;
+const POLICY_KINDS = ['local_rate_limit', 'jwt'] as const;
+
+function valueAt(document: unknown, pointer: string): unknown {
+  if (pointer === '') return document;
+  return pointer
+    .slice(1)
+    .split('/')
+    .map((part) => part.replace(/~1/g, '/').replace(/~0/g, '~'))
+    .reduce<unknown>(
+      (node, key) => (node !== null && typeof node === 'object' ? (node as Record<string, unknown>)[key] : undefined),
+      document,
+    );
+}
+
+/** Policies are a oneOf; keep only errors from the branch that matches the policy's `kind`. */
+function relevant(error: ErrorObject, document: unknown): boolean {
+  const branch = POLICY_BRANCH.exec(error.schemaPath);
+  if (!branch) return true;
+  const policyPointer = error.instancePath.split('/').slice(0, 4).join('/');
+  const kind = (valueAt(document, policyPointer) as { kind?: unknown } | undefined)?.kind;
+  const index = POLICY_KINDS.indexOf(kind as (typeof POLICY_KINDS)[number]);
+  return index === -1 || index === Number(branch[1]);
+}
+
+function describe(error: ErrorObject): SchemaIssue {
+  const { keyword, params, instancePath } = error;
+  switch (keyword) {
+    case 'required': {
+      const property = (params as { missingProperty: string }).missingProperty;
+      return { code: 'schema.required', pointer: `${instancePath}/${property}`, message: 'This field is required.' };
+    }
+    case 'additionalProperties': {
+      const property = (params as { additionalProperty: string }).additionalProperty;
+      return {
+        code: 'schema.unknown_field',
+        pointer: `${instancePath}/${property}`,
+        message: `Unknown field "${property}".`,
+      };
+    }
+    case 'minItems': {
+      const limit = (params as { limit: number }).limit;
+      return {
+        code: 'schema.min_items',
+        pointer: instancePath,
+        message: `Add at least ${limit} item${limit === 1 ? '' : 's'}.`,
+      };
+    }
+    case 'pattern':
+      return {
+        code: 'schema.pattern',
+        pointer: instancePath,
+        message: instancePath.endsWith('/value')
+          ? 'Must start with "/".'
+          : instancePath.endsWith('/jwks_url')
+            ? 'Must be an https:// URL.'
+            : 'Use lowercase letters, digits and hyphens, starting with a letter (max 63).',
+      };
+    default:
+      return { code: `schema.${keyword}`, pointer: instancePath, message: `Value ${error.message ?? 'is invalid'}.` };
+  }
+}
+
+/** Structure-only check against the shared JSON Schema. Semantic validation belongs to the Rust compiler (U2). */
+export function checkSchema(document: unknown): SchemaIssue[] {
+  if (validate(document)) return [];
+  const seen = new Set<string>();
+  const issues: SchemaIssue[] = [];
+  for (const error of validate.errors ?? []) {
+    if (error.keyword === 'oneOf' || error.keyword === 'if' || !relevant(error, document)) continue;
+    const issue = describe(error);
+    const key = `${issue.pointer}|${issue.code}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      issues.push(issue);
+    }
+  }
+  return issues;
+}
+
+/** Issues at `pointer` or below it, e.g. issuesUnder(issues, '/spec/routes/0'). */
+export function issuesUnder(issues: SchemaIssue[], pointer: string): SchemaIssue[] {
+  return issues.filter((issue) => issue.pointer === pointer || issue.pointer.startsWith(`${pointer}/`));
+}

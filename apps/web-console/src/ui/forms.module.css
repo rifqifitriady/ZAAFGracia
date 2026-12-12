@@ -1,0 +1,92 @@
+.form {
+  display: grid;
+  gap: var(--space-6);
+}
+.fieldset {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  padding: var(--space-6);
+  margin: 0;
+  display: grid;
+  gap: var(--space-4);
+  background: var(--color-surface);
+}
+.legend {
+  font-weight: 600;
+  font-size: 18px;
+  padding: 0 var(--space-2);
+}
+.step {
+  color: var(--color-muted);
+  font-weight: 500;
+  margin-right: var(--space-2);
+}
+.field {
+  display: grid;
+  gap: var(--space-1);
+}
+.row {
+  display: grid;
+  gap: var(--space-4);
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+}
+.label {
+  font-weight: 500;
+  font-size: 14px;
+}
+.help {
+  color: var(--color-muted);
+  font-size: 13px;
+}
+.input,
+.select,
+.textarea {
+  min-height: var(--control-height);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  width: 100%;
+}
+.textarea {
+  min-height: 88px;
+  resize: vertical;
+}
+.input[aria-invalid='true'],
+.select[aria-invalid='true'],
+.textarea[aria-invalid='true'] {
+  border-color: var(--color-danger);
+}
+.checkboxes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-4);
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 24px;
+}
+.checkbox input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--color-primary);
+}
+.note {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-control);
+  background: var(--color-warning-tint);
+  color: var(--color-warning);
+  font-size: 14px;
+}
+.formActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}

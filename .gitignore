@@ -14,3 +14,9 @@ api-gateway-mvp-documentation-v0.4.zip
 # Python
 .venv*/
 __pycache__/
+
+# Web console
+apps/web-console/node_modules/
+apps/web-console/dist/
+apps/web-console/test-results/
+apps/web-console/playwright-report/

@@ -1,0 +1,10 @@
+.issues {
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--color-danger);
+  font-size: 13px;
+}
+.issues li::before {
+  content: '⚠ ';
+}
