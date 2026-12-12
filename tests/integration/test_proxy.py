@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import socket
 import threading
@@ -386,3 +387,18 @@ def test_listener_in_use_exits_3_with_clear_error(tmp_path, echo, port):
     stderr = done.stderr.decode()
     assert "LISTENER_UNAVAILABLE" in stderr and "/spec/listeners/0/address" in stderr
     assert "panicked" not in stderr
+
+
+def test_serve_logs_ready_once_listeners_accept_connections(start_gateway, echo, port):
+    up = echo()
+    gw = start_gateway(make_config(port, [backend("echo", up.address)]))
+    deadline = time.monotonic() + 10
+    while True:
+        lines = [json.loads(l) for l in gw.log_path.read_text().splitlines() if l.startswith("{")]
+        events = [l.get("event") for l in lines]
+        if "ready" in events or time.monotonic() > deadline:
+            break
+        time.sleep(0.05)
+    assert events.count("ready") == 1, events
+    assert events.index("starting") < events.index("ready"), events
+    assert "runtime_panic" not in events

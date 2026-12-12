@@ -9,7 +9,7 @@ mod server;
 mod snapshot;
 mod weighted;
 
-pub use access_log::AccessLog;
+pub use access_log::{ACCESS_LOG_THREAD, AccessLog};
 pub use capability::{
     CAPABILITY_UNAVAILABLE, NOT_ENFORCED, startup_warnings, unavailable_capabilities,
 };
