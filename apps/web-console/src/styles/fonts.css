@@ -1,0 +1,33 @@
+/*
+ * DT Flow is loaded only from the viewer's installed fonts. No font binaries are
+ * shipped (redistribution rights are not yet available). Fallback: system-ui.
+ * local() names were verified against the installed OTF files (full name, then PostScript name).
+ */
+@font-face {
+  font-family: 'DT Flow';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: local('DT Flow Regular'), local('DTFlow-Regular');
+}
+@font-face {
+  font-family: 'DT Flow';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: local('DT Flow Medium'), local('DTFlow-Medium');
+}
+@font-face {
+  font-family: 'DT Flow';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: local('DT Flow Semibold'), local('DTFlow-Semibold');
+}
+@font-face {
+  font-family: 'DT Flow';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: local('DT Flow Bold'), local('DTFlow-Bold');
+}
