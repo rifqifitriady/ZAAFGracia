@@ -5,6 +5,7 @@ import type { Backend, GatewayConfig } from '../../contract/native-config';
 import { useDraft } from '../../draft/DraftProvider';
 import { idInUse } from '../../draft/references';
 import { strings } from '../../i18n/strings';
+import { isReservedId } from '../../paths';
 import { isWholeNumber } from '../routes/routeForm';
 import { checkSchema, issuesUnder, type SchemaIssue } from '../../schema/schemaCheck';
 import { Button } from '../../ui/Button';
@@ -112,7 +113,12 @@ function UpstreamEditor() {
   const at = (suffix: string): SchemaIssue[] =>
     issues.filter((i) => i.pointer === `${pointer}${suffix}` || i.pointer.startsWith(`${pointer}${suffix}/`));
   const duplicate = candidate.id !== '' && idInUse(draft, 'backend', candidate.id, previousId);
+  const reserved = isReservedId(candidate.id);
+  // The draft was reset while this editor was open, so saving would silently do nothing.
+  const gone = previousId !== null && !draft.spec.backends.some((b) => b.id === previousId);
   const idIssues: SchemaIssue[] = [
+    ...(gone ? [{ code: 'console.gone', pointer: `${pointer}/id`, message: t.goneFromDraft }] : []),
+    ...(reserved ? [{ code: 'console.reserved_id', pointer: `${pointer}/id`, message: t.reservedId }] : []),
     ...(duplicate ? [{ code: 'console.duplicate_id', pointer: `${pointer}/id`, message: t.duplicateId }] : []),
     ...(submitted && candidate.id === ''
       ? [{ code: 'console.id_required', pointer: `${pointer}/id`, message: t.idRequired }]
@@ -139,8 +145,15 @@ function UpstreamEditor() {
     event.preventDefault();
     setSubmitted(true);
     // Only referential integrity and unrepresentable numbers block saving; schema issues are allowed.
-    if (candidate.id === '' || duplicate) {
-      blockedSubmit.block(idRef.current, candidate.id === '' ? t.idRequired : t.duplicateId);
+    if (candidate.id === '' || duplicate || reserved || gone) {
+      const reason = gone
+        ? t.goneFromDraft
+        : reserved
+          ? t.reservedId
+          : candidate.id === ''
+            ? t.idRequired
+            : t.duplicateId;
+      blockedSubmit.block(idRef.current, reason);
       return;
     }
     const badWeight = weightInvalid.indexOf(true);

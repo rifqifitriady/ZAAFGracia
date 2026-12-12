@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
 
@@ -158,4 +159,77 @@ test('reduced motion removes transitions', async ({ page }) => {
   if (isNarrow(page)) await openNav(page);
   const duration = await link.evaluate((el) => getComputedStyle(el).transitionDuration);
   expect(duration.split(',').every((d) => parseFloat(d) === 0)).toBe(true);
+});
+
+interface ExportedDraft {
+  spec: { routes: Array<{ id: string; action: { backend_refs: Array<{ weight: number }> } }> };
+}
+
+async function exportedDraft(page: Page): Promise<{ name: string; json: ExportedDraft }> {
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Export JSON' }).click(),
+  ]);
+  const path = await download.path();
+  return { name: download.suggestedFilename(), json: JSON.parse(readFileSync(path, 'utf8')) as ExportedDraft };
+}
+
+test('Export JSON downloads the draft, reflecting an edit', async ({ page }) => {
+  await page.goto('/');
+  const before = await exportedDraft(page);
+  expect(before.name).toBe('gateway-draft.json');
+  expect(before.json.spec.routes[0]!.id).toBe('echo-route');
+  expect(before.json.spec.routes[0]!.action.backend_refs[0]!.weight).not.toBe(3);
+
+  await page.goto('/routes/echo-route/edit');
+  await page.getByLabel('Weight').fill('3');
+  await page.getByRole('button', { name: 'Save to draft' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'API Routes' })).toBeVisible();
+
+  const after = await exportedDraft(page);
+  const expected = structuredClone(before.json);
+  expected.spec.routes[0]!.action.backend_refs[0]!.weight = 3;
+  expect(after.json).toEqual(expected);
+});
+
+test('Export JSON does not revoke the object URL synchronously after the click', async ({ page }) => {
+  await page.addInitScript(() => {
+    const w = window as unknown as { __revokedDuringClick: boolean; __inClick: boolean };
+    w.__revokedDuringClick = false;
+    const click = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) {
+      w.__inClick = true;
+      try {
+        click.call(this);
+      } finally {
+        // Revoking before the call stack unwinds can cancel the download in non-Chromium browsers.
+        queueMicrotask(() => (w.__inClick = false));
+      }
+    };
+    const revoke = URL.revokeObjectURL.bind(URL);
+    URL.revokeObjectURL = (url: string) => {
+      if (w.__inClick) w.__revokedDuringClick = true;
+      revoke(url);
+    };
+  });
+  await page.goto('/');
+  await exportedDraft(page);
+  expect(await page.evaluate(() => (window as unknown as { __revokedDuringClick: boolean }).__revokedDuringClick)).toBe(false);
+});
+
+test('drawer close button shows a high-contrast focus ring (below 1200 px)', async ({ page }) => {
+  test.skip(!isNarrow(page), 'Persistent sidebar at this width');
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Open navigation' }).click();
+  const close = page.getByRole('button', { name: 'Close navigation' });
+  await close.focus();
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Tab');
+  const ring = await close.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return { color: style.outlineColor, width: style.outlineWidth, active: el.matches(':focus-visible') };
+  });
+  expect(ring.active).toBe(true);
+  expect(ring.color).toBe('rgb(255, 255, 255)');
+  expect(ring.width).toBe('3px');
 });

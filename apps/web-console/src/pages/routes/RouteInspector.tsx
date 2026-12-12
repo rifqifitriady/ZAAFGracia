@@ -4,6 +4,7 @@ import { Link, useNavigate } from 'react-router';
 import type { Route } from '../../contract/native-config';
 import { useDraft } from '../../draft/DraftProvider';
 import { strings } from '../../i18n/strings';
+import { routeEditPath } from '../../paths';
 import { issuesUnder } from '../../schema/schemaCheck';
 import { Badge } from '../../ui/Badge';
 import { Button } from '../../ui/Button';
@@ -28,7 +29,7 @@ export function RouteInspector({ route }: { route: Route | undefined }) {
 
   if (!route) {
     return (
-      <aside className={styles.inspector} aria-label="Route inspector">
+      <aside className={styles.inspector} aria-label={strings.routes.inspectorLabel}>
         <p className={styles.empty}>{strings.routes.inspectorEmpty}</p>
       </aside>
     );
@@ -44,7 +45,7 @@ export function RouteInspector({ route }: { route: Route | undefined }) {
           {route.id}
         </h2>
         <div className={styles.actions}>
-          <Link to={`/routes/${route.id}/edit`} className={`${buttonStyles.button} ${buttonStyles.secondary}`}>
+          <Link to={routeEditPath(route.id)} className={`${buttonStyles.button} ${buttonStyles.secondary}`}>
             <Pencil aria-hidden="true" />
             {strings.routes.edit}
           </Link>

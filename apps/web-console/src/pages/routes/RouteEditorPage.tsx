@@ -3,6 +3,7 @@ import { Navigate, useNavigate, useParams } from 'react-router';
 import { useDraft } from '../../draft/DraftProvider';
 import { idInUse } from '../../draft/references';
 import { strings } from '../../i18n/strings';
+import { isReservedId, routePath } from '../../paths';
 import { checkSchema, issuesUnder, type SchemaIssue } from '../../schema/schemaCheck';
 import { Button } from '../../ui/Button';
 import { FieldIssues } from '../../ui/FieldIssues';
@@ -62,6 +63,9 @@ function RouteEditor() {
   const routePointer = `/spec/routes/${index}`;
   const issues = issuesUnder(checkSchema(candidateDraft), routePointer);
   const duplicate = candidate.id !== '' && idInUse(draft, 'route', candidate.id, previousId);
+  const reserved = isReservedId(candidate.id);
+  // The draft was reset while this editor was open, so saving would silently do nothing.
+  const gone = previousId !== null && !draft.spec.routes.some((r) => r.id === previousId);
   const weightInvalid = !isWholeNumber(form.weight);
   // A non-integer weight cannot be stored in the draft, so it is reported and blocks saving.
   const dirty = JSON.stringify(candidate) !== JSON.stringify(original) || form.weight !== toForm(original).weight;
@@ -69,6 +73,12 @@ function RouteEditor() {
   // Issues for a field regardless of visibility, console-level checks first.
   const allFieldIssues = (field: keyof RouteForm): SchemaIssue[] => {
     const own: SchemaIssue[] = [];
+    if (field === 'id' && gone) {
+      own.push({ code: 'console.gone', pointer: `${routePointer}/id`, message: t.goneFromDraft });
+    }
+    if (field === 'id' && reserved) {
+      own.push({ code: 'console.reserved_id', pointer: `${routePointer}/id`, message: t.reservedId });
+    }
     if (field === 'id' && duplicate) {
       own.push({ code: 'console.duplicate_id', pointer: `${routePointer}/id`, message: t.duplicateId });
     }
@@ -109,7 +119,7 @@ function RouteEditor() {
       ['weight', weightRef.current],
     ];
     for (const [field, element] of blocking) {
-      const blocked = field === 'id' ? candidate.id === '' || duplicate : weightInvalid;
+      const blocked = field === 'id' ? candidate.id === '' || duplicate || reserved || gone : weightInvalid;
       if (blocked) {
         // Focus the first invalid field so its error is read, and announce why nothing was saved.
         blockedSubmit.block(element, allFieldIssues(field)[0]?.message ?? '');
@@ -117,7 +127,7 @@ function RouteEditor() {
       }
     }
     dispatch({ type: 'upsertRoute', previousId, route: candidate });
-    setSavedTo(`/routes/${candidate.id}`);
+    setSavedTo(routePath(candidate.id));
   };
 
   const idIssues = fieldIssues('id');
@@ -319,7 +329,7 @@ function RouteEditor() {
         </fieldset>
 
         <div className={f.formActions}>
-          <Button variant="secondary" onPress={() => navigate(isNew ? '/routes' : `/routes/${original.id}`)}>
+          <Button variant="secondary" onPress={() => navigate(isNew ? '/routes' : routePath(original.id))}>
             {t.cancel}
           </Button>
           <Button variant="primary" type="submit">

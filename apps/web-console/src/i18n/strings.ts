@@ -2,6 +2,9 @@
  * English UI copy. Every user-visible string lives here so an Indonesian catalogue can be added
  * later without touching components. Strings marked VERBATIM come from the spec/design docs.
  */
+/** `new` is part of the console's own create URLs (see src/paths.ts). */
+const RESERVED_ID = 'The ID "new" is reserved by the console. Choose another ID.';
+
 export const strings = {
   product: 'ZAAF Gracia',
   productSubtitle: 'API Gateway console',
@@ -72,6 +75,7 @@ export const strings = {
     noResults: 'No routes match the current search and filter.',
     columns: { route: 'Route', hostnames: 'Hostnames', match: 'Match', methods: 'Methods', upstream: 'Upstream', policies: 'Policies' },
     inspectorEmpty: 'Select a route to see how requests flow through it.',
+    inspectorLabel: 'Route inspector',
     requestPath: 'Request path',
     listener: 'Listener',
     match: 'Match',
@@ -114,6 +118,8 @@ export const strings = {
     extraBackends: (count: number) =>
       `This route has ${count} upstream references. The editor changes the first one; the others are kept unchanged.`,
     duplicateId: 'Another route already uses this ID.',
+    reservedId: RESERVED_ID,
+    goneFromDraft: 'This route is no longer in the draft (the draft was reset). Create it again from the routes page.',
     weightInvalid: 'Weight must be a whole number such as 1 or 10.',
     save: 'Save to draft',
     cancel: 'Cancel',
@@ -151,6 +157,8 @@ export const strings = {
     tlsEnabled: 'Use TLS to this upstream',
     serverName: 'TLS server name',
     duplicateId: 'Another upstream already uses this ID.',
+    reservedId: RESERVED_ID,
+    goneFromDraft: 'This upstream is no longer in the draft (the draft was reset). Create it again from the upstreams page.',
     weightInvalid: 'Weight must be a whole number such as 1 or 10.',
     idRequired: 'Enter an upstream ID.',
     save: 'Save to draft',
@@ -186,6 +194,8 @@ export const strings = {
     editTitle: (id: string) => `Edit policy ${id}`,
     id: 'Policy ID',
     duplicateId: 'Another policy already uses this ID.',
+    reservedId: RESERVED_ID,
+    goneFromDraft: 'This policy is no longer in the draft (the draft was reset). Create it again from the policies page.',
     idRequired: 'Enter a policy ID.',
     numberInvalid: (label: string) => `${label} must be a whole number such as 10.`,
     save: 'Save to draft',
