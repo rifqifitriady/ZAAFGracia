@@ -93,20 +93,104 @@ fn rejects_wrong_api_version() {
 fn rejects_unknown_policy_kind() {
     let mut doc = common::minimal();
     doc["spec"]["policies"] = json!([{ "id": "p", "kind": "cors" }]);
-    let (code, pointer, _) = only_problem(parse_config(&common::bytes(&doc)).unwrap_err());
+    let (code, pointer, message) = only_problem(parse_config(&common::bytes(&doc)).unwrap_err());
     assert_eq!(code, codes::INVALID_VALUE);
     assert_eq!(pointer, "/spec/policies/0/kind");
+    assert!(!message.contains("cors"), "{message}");
+}
+
+fn jwt_example() -> serde_json::Value {
+    let path = format!(
+        "{}/../../examples/standalone/gateway-jwt.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn policy_problem(doc: &serde_json::Value) -> (String, String, String) {
+    only_problem(parse_config(&common::bytes(doc)).unwrap_err())
 }
 
 #[test]
 fn rejects_unknown_field_inside_policy() {
-    let mut doc = common::minimal();
-    doc["spec"]["policies"] = json!([{
-        "id": "p", "kind": "local_rate_limit", "rate_per_second": 1, "burst": 1, "key": "client_ip", "extra": 1
-    }]);
-    let (code, _, message) = only_problem(parse_config(&common::bytes(&doc)).unwrap_err());
+    let mut doc = jwt_example();
+    doc["spec"]["policies"][1]["extra"] = json!(1);
+    let (code, pointer, message) = policy_problem(&doc);
     assert_eq!(code, codes::UNKNOWN_FIELD);
+    assert_eq!(pointer, "/spec/policies/1/extra");
     assert_eq!(message, "unknown field `extra`");
+}
+
+#[test]
+fn policy_wrong_type_points_at_field() {
+    let mut doc = jwt_example();
+    doc["spec"]["policies"][1]["burst"] = json!("s3cr3t-token");
+    let (code, pointer, message) = policy_problem(&doc);
+    assert_eq!(code, codes::INVALID_VALUE);
+    assert_eq!(pointer, "/spec/policies/1/burst");
+    assert!(!message.contains("s3cr3t"), "{message}");
+}
+
+#[test]
+fn policy_invalid_enum_value_points_at_field() {
+    let mut doc = jwt_example();
+    doc["spec"]["policies"][1]["key"] = json!("s3cr3t-key");
+    let (code, pointer, message) = policy_problem(&doc);
+    assert_eq!(code, codes::INVALID_VALUE);
+    assert_eq!(pointer, "/spec/policies/1/key");
+    assert!(!message.contains("s3cr3t"), "{message}");
+}
+
+#[test]
+fn policy_missing_field_points_at_field() {
+    let mut doc = jwt_example();
+    doc["spec"]["policies"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("burst");
+    let (code, pointer, _) = policy_problem(&doc);
+    assert_eq!(code, codes::MISSING_FIELD);
+    assert_eq!(pointer, "/spec/policies/1/burst");
+}
+
+#[test]
+fn policy_unknown_field_in_jwt_variant_points_at_field() {
+    let mut doc = jwt_example();
+    doc["spec"]["policies"][0]["extra"] = json!(1);
+    let (code, pointer, _) = policy_problem(&doc);
+    assert_eq!(code, codes::UNKNOWN_FIELD);
+    assert_eq!(pointer, "/spec/policies/0/extra");
+}
+
+#[test]
+fn policy_missing_kind_points_at_kind() {
+    let mut doc = jwt_example();
+    doc["spec"]["policies"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("kind");
+    let (code, pointer, _) = policy_problem(&doc);
+    assert_eq!(code, codes::MISSING_FIELD);
+    assert_eq!(pointer, "/spec/policies/1/kind");
+}
+
+#[test]
+fn policy_non_string_kind_points_at_kind() {
+    let mut doc = jwt_example();
+    doc["spec"]["policies"][1]["kind"] = json!(7);
+    let (code, pointer, _) = policy_problem(&doc);
+    assert_eq!(code, codes::INVALID_VALUE);
+    assert_eq!(pointer, "/spec/policies/1/kind");
+}
+
+#[test]
+fn policy_must_be_an_object() {
+    let mut doc = jwt_example();
+    doc["spec"]["policies"][1] = json!("s3cr3t");
+    let (code, pointer, message) = policy_problem(&doc);
+    assert_eq!(code, codes::INVALID_VALUE);
+    assert_eq!(pointer, "/spec/policies/1");
+    assert!(!message.contains("s3cr3t"), "{message}");
 }
 
 #[test]

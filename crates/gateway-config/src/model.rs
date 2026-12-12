@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::nested;
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeConfig {
@@ -255,13 +257,57 @@ pub struct BackendRef {
     pub weight: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind")]
 pub enum Policy {
     #[serde(rename = "local_rate_limit")]
     LocalRateLimit(LocalRateLimit),
     #[serde(rename = "jwt")]
     Jwt(JwtPolicy),
+}
+
+/// Reads `kind` first, then deserializes the matching struct on its own so the
+/// error path below `/spec/policies/N` survives (serde's internally tagged
+/// enums buffer the object and lose it). See `crate::error::nested`.
+impl<'de> Deserialize<'de> for Policy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        use serde_json::Value;
+
+        const KINDS: &[&str] = &["local_rate_limit", "jwt"];
+
+        let Value::Object(mut object) = Value::deserialize(deserializer)? else {
+            return Err(D::Error::custom("invalid value, expected a policy object"));
+        };
+        let kind = match object.remove("kind") {
+            None => return Err(D::Error::missing_field("kind")),
+            Some(Value::String(kind)) => kind,
+            Some(_) => {
+                return Err(D::Error::custom(nested(
+                    "/kind",
+                    "invalid value, expected a string",
+                )));
+            }
+        };
+        let value = Value::Object(object);
+        match kind.as_str() {
+            "local_rate_limit" => from_value(value).map(Policy::LocalRateLimit),
+            "jwt" => from_value(value).map(Policy::Jwt),
+            other => Err(nested(
+                "/kind",
+                &D::Error::unknown_variant(other, KINDS).to_string(),
+            )),
+        }
+        .map_err(D::Error::custom)
+    }
+}
+
+fn from_value<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, String> {
+    serde_path_to_error::deserialize(value).map_err(|error| {
+        let pointer = crate::error::pointer_from_path(error.path());
+        let message = error.inner().to_string();
+        nested(&pointer, &message)
+    })
 }
 
 impl Policy {

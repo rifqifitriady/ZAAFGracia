@@ -81,3 +81,36 @@ impl std::error::Error for ConfigError {}
 pub(crate) fn escape_token(token: &str) -> String {
     token.replace('~', "~0").replace('/', "~1")
 }
+
+/// Marker joining a nested pointer to a message when a hand-written
+/// `Deserialize` has to report an error below the position serde_path_to_error
+/// can see. The parser decodes it in `split_nested`.
+const NESTED: char = '\u{1f}';
+
+/// Encodes `pointer` (relative to the value being deserialized) and `message`
+/// into one error string for `serde::de::Error::custom`.
+pub(crate) fn nested(pointer: &str, message: &str) -> String {
+    format!("{NESTED}{pointer}{NESTED}{message}")
+}
+
+/// Inverse of [`nested`]: `(relative pointer, message)`, or `("", message)`
+/// when the error carries no nested pointer.
+pub(crate) fn split_nested(raw: &str) -> (&str, &str) {
+    raw.strip_prefix(NESTED)
+        .and_then(|rest| rest.split_once(NESTED))
+        .unwrap_or(("", raw))
+}
+
+/// Renders a serde_path_to_error path as an RFC 6901 pointer.
+pub(crate) fn pointer_from_path(path: &serde_path_to_error::Path) -> String {
+    use serde_path_to_error::Segment;
+    let mut pointer = String::new();
+    for segment in path.iter() {
+        match segment {
+            Segment::Seq { index } => pointer.push_str(&format!("/{index}")),
+            Segment::Map { key } => pointer.push_str(&format!("/{}", escape_token(key))),
+            Segment::Enum { .. } | Segment::Unknown => {}
+        }
+    }
+    pointer
+}
