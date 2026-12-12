@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Navigate, useNavigate, useParams } from 'react-router';
 import { useDraft } from '../../draft/DraftProvider';
 import { idInUse } from '../../draft/references';
@@ -9,11 +9,13 @@ import { FieldIssues } from '../../ui/FieldIssues';
 import f from '../../ui/forms.module.css';
 import { PageHeader } from '../../ui/PageHeader';
 import { UnsavedChangesGuard } from '../../ui/UnsavedChangesGuard';
+import { useBlockedSubmit } from '../../ui/useBlockedSubmit';
 import {
   ALL_METHODS,
   draftWithRoute,
   fieldForPointer,
   fromForm,
+  isWholeNumber,
   newRoute,
   toForm,
   type Method,
@@ -22,7 +24,13 @@ import {
 
 const t = strings.routeEditor;
 
+/** Keyed by route so going straight from one edit URL to another remounts the form. */
 export function RouteEditorPage() {
+  const { routeId } = useParams();
+  return <RouteEditor key={routeId === undefined ? 'new' : `edit:${routeId}`} />;
+}
+
+function RouteEditor() {
   const { routeId } = useParams();
   const { draft, dispatch } = useDraft();
   const navigate = useNavigate();
@@ -36,6 +44,9 @@ export function RouteEditorPage() {
   const [form, setForm] = useState<RouteForm | null>(() => (original ? toForm(original) : null));
   const [touched, setTouched] = useState<Set<keyof RouteForm>>(() => new Set());
   const [submitted, setSubmitted] = useState(false);
+  const idRef = useRef<HTMLInputElement>(null);
+  const weightRef = useRef<HTMLInputElement>(null);
+  const blockedSubmit = useBlockedSubmit();
   // Navigate only after the guard has re-rendered with saving complete, so it does not block.
   const [savedTo, setSavedTo] = useState<string | null>(null);
   useEffect(() => {
@@ -51,17 +62,39 @@ export function RouteEditorPage() {
   const routePointer = `/spec/routes/${index}`;
   const issues = issuesUnder(checkSchema(candidateDraft), routePointer);
   const duplicate = candidate.id !== '' && idInUse(draft, 'route', candidate.id, previousId);
-  const dirty = JSON.stringify(candidate) !== JSON.stringify(original);
+  const weightInvalid = !isWholeNumber(form.weight);
+  // A non-integer weight cannot be stored in the draft, so it is reported and blocks saving.
+  const dirty = JSON.stringify(candidate) !== JSON.stringify(original) || form.weight !== toForm(original).weight;
 
+  // Issues for a field regardless of visibility, console-level checks first.
+  const allFieldIssues = (field: keyof RouteForm): SchemaIssue[] => {
+    const own: SchemaIssue[] = [];
+    if (field === 'id' && duplicate) {
+      own.push({ code: 'console.duplicate_id', pointer: `${routePointer}/id`, message: t.duplicateId });
+    }
+    if (field === 'weight' && weightInvalid) {
+      own.push({
+        code: 'console.invalid_weight',
+        pointer: `${routePointer}/action/backend_refs/0/weight`,
+        message: t.weightInvalid,
+      });
+    }
+    // The console message replaces the schema message for the same field (e.g. weight).
+    const schema =
+      field === 'weight' && weightInvalid
+        ? []
+        : issues.filter((issue) => fieldForPointer(routePointer, issue.pointer) === field);
+    return [...own, ...schema];
+  };
   const visible = (field: keyof RouteForm) => submitted || !isNew || touched.has(field);
-  const fieldIssues = (field: keyof RouteForm): SchemaIssue[] =>
-    visible(field) ? issues.filter((issue) => fieldForPointer(routePointer, issue.pointer) === field) : [];
+  const fieldIssues = (field: keyof RouteForm): SchemaIssue[] => (visible(field) ? allFieldIssues(field) : []);
   const describedBy = (field: keyof RouteForm, help?: string) =>
     [help, fieldIssues(field).length > 0 ? `${field}-issues` : undefined].filter(Boolean).join(' ') || undefined;
 
   const update = <K extends keyof RouteForm>(field: K, value: RouteForm[K]) => {
     setForm({ ...form, [field]: value });
     setTouched(new Set(touched).add(field));
+    blockedSubmit.clear();
   };
 
   const toggle = (list: string[], value: string) =>
@@ -71,19 +104,29 @@ export function RouteEditorPage() {
     event.preventDefault();
     setSubmitted(true);
     // Only referential integrity blocks saving. Schema issues are allowed in a draft.
-    if (candidate.id === '' || duplicate) return;
+    const blocking: Array<[keyof RouteForm, HTMLInputElement | null]> = [
+      ['id', idRef.current],
+      ['weight', weightRef.current],
+    ];
+    for (const [field, element] of blocking) {
+      const blocked = field === 'id' ? candidate.id === '' || duplicate : weightInvalid;
+      if (blocked) {
+        // Focus the first invalid field so its error is read, and announce why nothing was saved.
+        blockedSubmit.block(element, allFieldIssues(field)[0]?.message ?? '');
+        return;
+      }
+    }
     dispatch({ type: 'upsertRoute', previousId, route: candidate });
     setSavedTo(`/routes/${candidate.id}`);
   };
 
-  const idIssues: SchemaIssue[] = duplicate
-    ? [{ code: 'console.duplicate_id', pointer: `${routePointer}/id`, message: t.duplicateId }, ...fieldIssues('id')]
-    : fieldIssues('id');
+  const idIssues = fieldIssues('id');
 
   return (
     <>
       <PageHeader title={isNew ? t.createTitle : t.editTitle(original.id)} />
       <form className={f.form} onSubmit={onSubmit} noValidate>
+        {blockedSubmit.status}
         <fieldset className={f.fieldset}>
           <legend className={f.legend}>
             <span className={f.step}>1</span>
@@ -96,6 +139,7 @@ export function RouteEditorPage() {
               </label>
               <input
                 id="route-id"
+                ref={idRef}
                 className={f.input}
                 value={form.id}
                 aria-invalid={idIssues.length > 0}
@@ -237,6 +281,7 @@ export function RouteEditorPage() {
               </label>
               <input
                 id="route-weight"
+                ref={weightRef}
                 className={f.input}
                 inputMode="numeric"
                 value={form.weight}

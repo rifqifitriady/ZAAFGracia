@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Route } from '../../contract/native-config';
 import { loadExampleConfig } from '../../draft/example';
 import { checkSchema } from '../../schema/schemaCheck';
-import { draftWithRoute, fieldForPointer, fromForm, newRoute, toForm, type RouteForm } from './routeForm';
+import { draftWithRoute, fieldForPointer, fromForm, isWholeNumber, newRoute, toForm, type RouteForm } from './routeForm';
 
 const config = loadExampleConfig();
 const echo = config.spec.routes[0]!;
@@ -49,5 +49,19 @@ describe('routeForm', () => {
     expect(fieldForPointer(base, '/spec/routes/1/action/backend_refs/0/weight')).toBe('weight');
     expect(fieldForPointer(base, '/spec/routes/1/policy_ids/0')).toBe('policyIds');
     expect(fieldForPointer(base, '/spec/routes/1/plugin_ids')).toBe('form');
+  });
+
+  it('accepts only whole decimal integers as a weight', () => {
+    expect(isWholeNumber('3')).toBe(true);
+    expect(isWholeNumber('0')).toBe(true);
+    for (const bad of ['1.5', '2abc', '', ' ', '-1', '+1', '1e3', ' 3', '0x10']) expect(isWholeNumber(bad)).toBe(false);
+  });
+
+  it('maps a valid weight and never coerces an invalid one', () => {
+    expect(fromForm({ ...toForm(echo), weight: '3' }, echo).action.backend_refs[0]!.weight).toBe(3);
+    // An invalid weight leaves the original value in place; the editor blocks saving it.
+    expect(fromForm({ ...toForm(echo), weight: '1.5' }, echo).action.backend_refs[0]!.weight).toBe(
+      echo.action.backend_refs[0]!.weight,
+    );
   });
 });

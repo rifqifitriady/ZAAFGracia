@@ -1,6 +1,9 @@
-import { screen, within } from '@testing-library/react';
+import { act, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { renderApp } from '../../test/renderApp';
+
+/** The form's own live region (the header badges also use role=status). */
+const formStatus = () => within(document.querySelector('form')!).getByRole('status');
 
 describe('route editor', () => {
   it('creates a route through the four steps and shows it in the inspector', async () => {
@@ -29,6 +32,65 @@ describe('route editor', () => {
     expect(screen.getByLabelText('Hostnames')).toHaveAccessibleDescription(/Add at least 1 item/);
   });
 
+  it('moves focus to the ID field and announces a blocked save', async () => {
+    const { user } = renderApp('/routes/new');
+    await user.click(await screen.findByRole('button', { name: 'Save to draft' }));
+    const id = screen.getByLabelText('Route ID');
+    expect(id).toHaveFocus();
+    expect(id).toHaveAccessibleDescription(/Use lowercase letters/);
+    expect(formStatus()).toHaveTextContent(/^Not saved: Use lowercase letters/);
+    // Editing clears the announcement so keystrokes are never announced.
+    await user.type(id, 'a');
+    expect(formStatus()).toBeEmptyDOMElement();
+  });
+
+  it('focuses the ID field and announces when the ID is a duplicate', async () => {
+    const { user } = renderApp('/routes/new');
+    const id = await screen.findByLabelText('Route ID');
+    await user.type(id, 'echo-route');
+    await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+    expect(id).toHaveFocus();
+    expect(formStatus()).toHaveTextContent('Not saved: Another route already uses this ID.');
+  });
+
+  it.each(['1.5', '2abc', '', ' ', '-1'])('rejects weight %j with a visible error and blocks saving', async (bad) => {
+    const { user, router } = renderApp('/routes/echo-route/edit');
+    const weight = await screen.findByLabelText('Weight');
+    await user.clear(weight);
+    if (bad !== '') await user.type(weight, bad);
+    expect(weight).toHaveAttribute('aria-invalid', 'true');
+    expect(weight).toHaveAccessibleDescription('Weight must be a whole number such as 1 or 10.');
+    await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+    expect(router.state.location.pathname).toBe('/routes/echo-route/edit');
+    expect(weight).toHaveFocus();
+    expect(formStatus()).toHaveTextContent('Not saved: Weight must be a whole number');
+  });
+
+  it('accepts a whole-number weight and saves it', async () => {
+    const { user, router } = renderApp('/routes/echo-route/edit');
+    const weight = await screen.findByLabelText('Weight');
+    await user.clear(weight);
+    await user.type(weight, '3');
+    expect(weight).toHaveAttribute('aria-invalid', 'false');
+    await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+    await screen.findByRole('complementary', { name: 'echo-route' });
+    expect(router.state.location.pathname).toBe('/routes/echo-route');
+  });
+
+  it('remounts the form when the route changes without leaving the editor', async () => {
+    const { user, router } = renderApp('/routes/new');
+    await user.type(await screen.findByLabelText('Route ID'), 'orders');
+    await user.type(screen.getByLabelText('Hostnames'), 'shop.localhost');
+    await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+    await screen.findByRole('complementary', { name: 'orders' });
+
+    await act(() => router.navigate('/routes/echo-route/edit'));
+    expect(await screen.findByLabelText('Route ID')).toHaveValue('echo-route');
+    await act(() => router.navigate('/routes/orders/edit'));
+    expect(await screen.findByLabelText('Route ID')).toHaveValue('orders');
+    expect(screen.getByLabelText('Hostnames')).toHaveValue('shop.localhost');
+  });
+
   it('rejects a duplicate route ID', async () => {
     const { user, router } = renderApp('/routes/new');
     await user.type(await screen.findByLabelText('Route ID'), 'echo-route');
@@ -55,6 +117,7 @@ describe('route editor', () => {
     const dialog = await screen.findByRole('alertdialog', { name: 'Discard unsaved changes?' });
     await user.click(within(dialog).getByRole('button', { name: 'Keep editing' }));
     expect(router.state.location.pathname).toBe('/routes/echo-route/edit');
+    expect(screen.getByLabelText('Hostnames')).toHaveValue('api.localhost\nb.localhost');
 
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
     await user.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Discard changes' }));
