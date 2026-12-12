@@ -3,6 +3,8 @@ import { DraftProvider } from './draft/DraftProvider';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { PlannedPage } from './pages/PlannedPage';
+import { PoliciesPage } from './pages/policies/PoliciesPage';
+import { PolicyEditorPage } from './pages/policies/PolicyEditorPage';
 import { RouteEditorPage } from './pages/routes/RouteEditorPage';
 import { RoutesPage } from './pages/routes/RoutesPage';
 import { UpstreamEditorPage } from './pages/upstreams/UpstreamEditorPage';
@@ -27,6 +29,9 @@ export const appRoutes: RouteObject[] = [
       { path: 'upstreams', element: <UpstreamsPage /> },
       { path: 'upstreams/new', element: <UpstreamEditorPage /> },
       { path: 'upstreams/:upstreamId/edit', element: <UpstreamEditorPage /> },
+      { path: 'policies', element: <PoliciesPage /> },
+      { path: 'policies/new/:kind', element: <PolicyEditorPage /> },
+      { path: 'policies/:policyId/edit', element: <PolicyEditorPage /> },
       ...plannedItems().map((item) => ({ path: item.path.slice(1), element: <PlannedPage item={item} /> })),
       { path: '*', element: <NotFoundPage /> },
     ],
