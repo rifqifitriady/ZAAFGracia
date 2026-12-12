@@ -41,7 +41,7 @@ Everything else in the PRD (V3–V8, M2–M4, U2–U4, E*, R*) is out of scope f
 
 ### 3.2 Routing semantics (V1)
 
-- Host: lowercased, port stripped, exact hostname match; a route with no hostnames matches any host.
+- Host: lowercased, port stripped, exact hostname match; every route lists at least one hostname (schema `minItems: 1`), so there is no catch-all host in v1alpha1.
 - Path: `Exact` is byte-equal on the raw (not re-decoded) path; `PathPrefix /api` matches `/api` and `/api/...` but not `/apix`. A trailing slash in a PathPrefix value is ignored (`/api/` behaves as `/api`); prefix `/` matches every path.
 - Methods, `headers` (case-insensitive name, exact value) and `query_params` (raw percent-encoded form, as in TECHNICAL_DESIGN §4) must all match.
 - Tie-break, deterministic: Exact before PathPrefix, then longer path, then more header/query predicates, then config order.
@@ -67,14 +67,14 @@ Exit codes: 0 success; 1 config/validation (including `CAPABILITY_UNAVAILABLE`);
 
 A gateway must never look like it enforces a policy it does not run. `examples/standalone/gateway-minimal.json` (no policies, no plugins) is added as the servable example.
 
-Fields present in the config but not yet served are reported once at startup as warnings, not silently ignored: `admin.socket_path` (V6), `telemetry.metrics_address` (V7), and any limit from 3.5 that V2 cannot enforce.
+Fields present in the config but not yet served are reported once at startup as warnings, not silently ignored: `admin.socket_path` (V6), `telemetry.metrics_address` (V7), and `timeouts.total_ms` (`NOT_ENFORCED`: Pingora 0.9.1 has no per-request deadline).
 
 ### 3.5 Request path (V2)
 
 1. `new_ctx`: load the current `Arc<Snapshot>` once; generate a request ID.
 2. `request_filter`: enforce `limits.max_in_flight` (503 `overloaded`); build `RequestMeta`; `select_route`; no match → 404 `{"code":"no_route","request_id":…}`.
-3. `upstream_peer`: pick the endpoint by round-robin within the route's backend (weights honoured) from the same snapshot; apply `timeouts.connect_ms`, `upstream_header_ms`, `idle_ms`, `total_ms`.
-4. Request body: streamed, never fully buffered; `limits.max_body_bytes` enforced by counting bytes (413 before the response is committed). `max_header_bytes` is enforced if Pingora 0.9.1 exposes the setting; otherwise it is listed in the startup warning and closed in V7.
+3. `upstream_peer`: pick the endpoint by round-robin within the route's backend (weights honoured) from the same snapshot; apply `timeouts.connect_ms`, `upstream_header_ms`, `idle_ms`. Pingora applies `upstream_header_ms` to every upstream read, so it also bounds gaps between body chunks; V3 revisits this for SSE/WebSocket.
+4. Request body: streamed, never fully buffered; `limits.max_body_bytes` enforced by counting bytes (413 before the response is committed). `max_header_bytes` is enforced by the gateway (431), because Pingora's own header limit is a fixed 1 MiB.
 5. `fail_to_proxy`: connect refused / reset / invalid upstream response → 502 `upstream_unavailable`/`upstream_invalid`; timeout → 504 `upstream_timeout`. Valid upstream statuses, including upstream 404/500, pass through unchanged. Gateway-generated error bodies carry `code` and `request_id` and never upstream details.
 6. `logging`: one JSON line per request to stderr: request_id, route_id, status, error code, durations. No query string, credentials, cookies or bodies.
 7. Retries are off. Client-supplied `X-Forwarded-For`/`Forwarded` are not trusted (no trusted-proxy config exists yet).
@@ -82,13 +82,13 @@ Fields present in the config but not yet served are reported once at startup as 
 ### 3.6 Protocols in V2
 
 - Downstream HTTP/1.1; HTTP/2 cleartext (h2c) when `listener.http2: true`.
-- Upstream HTTP/1.1. Upstream HTTP/2 without TLS is attempted only if Pingora 0.9.1 supports h2c to peers; the plan contains a spike test, and the result decides whether `HTTP2` backends are accepted by `serve`.
+- Upstream HTTP/1.1. Upstream HTTP/2 without TLS (h2c) is supported by Pingora 0.9.1 (verified while planning), so `serve` accepts `HTTP2` backends; if `test_h2c_upstream` fails on a CI platform, `serve` refuses them instead.
 - Preserve multi-value headers, body bytes and query string; HEAD/204/304 send no content.
 - TLS, gRPC, WebSocket and SSE are V3.
 
 ### 3.7 Lifecycle
 
-SIGTERM/SIGINT trigger Pingora graceful shutdown with a 60-second limit. Full drain behaviour and reload are V6. No blocking file I/O on the request path.
+SIGTERM triggers Pingora graceful shutdown: 55 s grace plus 5 s final shutdown, within the 60-second limit (Pingora always waits the full grace period). SIGINT stops immediately. Full drain behaviour and reload are V6. No blocking file I/O on the request path.
 
 ### 3.8 Testing and CI for A
 
