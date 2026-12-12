@@ -10,6 +10,10 @@ This repository starts from the **v0.4 documentation baseline** (PRD, technical 
 
 The documents describe F0/F1/V1 as "tested locally": that evidence refers to an earlier prototype and **does not apply to the code in this repository**. Treat every capability in `docs/` as a target until it has code and tests here.
 
+| Component | State |
+|---|---|
+| Web console U1 (`apps/web-console`) | Prototype: edits one in-memory draft of the example config; structure-only schema check; not connected to a gateway. Validate/Explain/Apply disabled (need U2/U3). |
+
 ## Layout
 
 | Path | Contents |
