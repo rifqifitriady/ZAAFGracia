@@ -2,6 +2,7 @@
 members = [
     "apps/gatewayd",
     "crates/gateway-config",
+    "crates/gateway-runtime",
 ]
 resolver = "3"
 
