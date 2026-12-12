@@ -1,10 +1,21 @@
+mod check;
+mod cli;
+mod config_file;
+mod exit;
+mod explain;
+mod output;
+
+use std::process::ExitCode;
+
 use clap::Parser;
 
-/// ZAAF Gracia API Gateway data plane.
-#[derive(Parser)]
-#[command(name = "gatewayd", version, about)]
-struct Cli {}
+use crate::cli::{Cli, Command};
 
-fn main() {
-    let _cli = Cli::parse();
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let code = match cli.command {
+        Command::Check(args) => check::run(&args),
+        Command::Explain(args) => explain::run(&args),
+    };
+    ExitCode::from(code)
 }

@@ -1,0 +1,96 @@
+use gateway_config::{Problem, RequestMeta, select_route};
+use serde_json::{Value, json};
+
+use crate::cli::{ExplainArgs, Output};
+use crate::{config_file, exit, output};
+
+pub const INVALID_REQUEST: &str = "INVALID_REQUEST";
+pub const UNKNOWN_LISTENER: &str = "UNKNOWN_LISTENER";
+
+pub fn run(args: &ExplainArgs) -> u8 {
+    let config = match config_file::load(&args.config) {
+        Ok(config) => config,
+        Err(error) => {
+            output::problems(args.output, &error.problems);
+            return error.exit_code;
+        }
+    };
+    let request = match build_request(args) {
+        Ok(request) => request,
+        Err(problem) => {
+            output::problems(args.output, &[problem]);
+            return exit::USAGE;
+        }
+    };
+    if let Some(listener) = &args.listener
+        && !config.listeners.iter().any(|l| &l.id == listener)
+    {
+        let problem = Problem::new(UNKNOWN_LISTENER, "", "no listener has this ID");
+        output::problems(args.output, &[problem]);
+        return exit::USAGE;
+    }
+
+    let route = select_route(&config, &request);
+    match args.output {
+        Output::Json => output::json(&match route {
+            Some(route) => json!({
+                "matched": true,
+                "evaluation_scope": "static-routing-only",
+                "listener_id": route.listener_id,
+                "route_id": route.id,
+                "action": {
+                    "type": "forward",
+                    "backend_refs": route.backend_refs.iter().map(|b| json!({
+                        "backend_id": b.backend_id,
+                        "weight": b.weight,
+                    })).collect::<Vec<Value>>(),
+                },
+                "policy_ids": route.policy_ids,
+                "plugin_ids": route.plugin_ids,
+            }),
+            None => json!({
+                "matched": false,
+                "evaluation_scope": "static-routing-only",
+                "listener_id": Value::Null,
+                "route_id": Value::Null,
+                "action": Value::Null,
+            }),
+        }),
+        Output::Text => match route {
+            Some(route) => {
+                let targets: Vec<String> = route
+                    .backend_refs
+                    .iter()
+                    .map(|b| format!("{} (weight {})", b.backend_id, b.weight))
+                    .collect();
+                println!(
+                    "route `{}` on listener `{}` -> forward to {}",
+                    route.id,
+                    route.listener_id,
+                    targets.join(", ")
+                );
+                println!("static routing only: policies and plugins were not evaluated");
+            }
+            None => println!(
+                "no route matches {} {} {}",
+                args.method, args.host, args.path
+            ),
+        },
+    }
+    exit::OK
+}
+
+fn build_request(args: &ExplainArgs) -> Result<RequestMeta, Problem> {
+    let mut request = RequestMeta::new(&args.host, &args.method, &args.path)
+        .map_err(|e| Problem::new(INVALID_REQUEST, "", e.to_string()))?;
+    for header in &args.headers {
+        let (name, value) = header.split_once(':').ok_or_else(|| {
+            Problem::new(INVALID_REQUEST, "", "--header must look like `Name: Value`")
+        })?;
+        request = request.with_header(name.trim(), value.trim());
+    }
+    if let Some(listener) = &args.listener {
+        request = request.with_listener(listener.clone());
+    }
+    Ok(request)
+}
