@@ -1,0 +1,11 @@
+[package]
+name = "gatewayd"
+description = "ZAAF Gracia API Gateway data plane"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
