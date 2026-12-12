@@ -1,7 +1,5 @@
-use serde_path_to_error::Segment;
-
 use crate::duplicate::find_duplicate_key;
-use crate::error::{ConfigError, Problem, codes, escape_token};
+use crate::error::{ConfigError, Problem, codes, escape_token, pointer_from_path, split_nested};
 use crate::model::NativeConfig;
 use crate::structure;
 
@@ -41,29 +39,20 @@ pub fn parse_config(bytes: &[u8]) -> Result<NativeConfig, ConfigError> {
 }
 
 fn classify(error: &serde_path_to_error::Error<serde_json::Error>) -> Problem {
-    let mut pointer = String::new();
-    for segment in error.path().iter() {
-        match segment {
-            Segment::Seq { index } => pointer.push_str(&format!("/{index}")),
-            Segment::Map { key } => pointer.push_str(&format!("/{}", escape_token(key))),
-            Segment::Enum { .. } | Segment::Unknown => {}
-        }
-    }
+    let mut pointer = pointer_from_path(error.path());
     let raw = error.inner().to_string();
-    let message = raw
-        .split(" at line ")
-        .next()
-        .unwrap_or(raw.as_str())
-        .to_string();
+    let raw = raw.split(" at line ").next().unwrap_or(raw.as_str());
+    let (nested_pointer, message) = split_nested(raw);
+    pointer.push_str(nested_pointer);
 
-    if let Some(field) = backticked(&message, "unknown field `") {
+    if let Some(field) = backticked(message, "unknown field `") {
         return Problem::new(
             codes::UNKNOWN_FIELD,
             pointer,
             format!("unknown field `{field}`"),
         );
     }
-    if let Some(field) = backticked(&message, "missing field `") {
+    if let Some(field) = backticked(message, "missing field `") {
         return Problem::new(
             codes::MISSING_FIELD,
             format!("{pointer}/{}", escape_token(field)),
