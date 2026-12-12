@@ -1,0 +1,56 @@
+name: web-console
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/web-console/**'
+      - 'contracts/config/**'
+      - 'examples/standalone/**'
+      - 'docs/ui/DESIGN_SYSTEM.md'
+      - '.github/workflows/web.yml'
+  pull_request:
+    paths:
+      - 'apps/web-console/**'
+      - 'contracts/config/**'
+      - 'examples/standalone/**'
+      - 'docs/ui/DESIGN_SYSTEM.md'
+      - '.github/workflows/web.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  web-console:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apps/web-console
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          package_json_file: apps/web-console/package.json
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/web-console/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check:types
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm test
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test:e2e
+        env:
+          CI: 'true'
+      - name: Upload browser screenshots and report
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: web-console-e2e
+          path: |
+            apps/web-console/test-results/
+            apps/web-console/playwright-report/
+          retention-days: 14
