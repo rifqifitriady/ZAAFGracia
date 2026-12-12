@@ -10,6 +10,14 @@ pub mod codes {
     pub const MISSING_FIELD: &str = "MISSING_FIELD";
     pub const INVALID_VALUE: &str = "INVALID_VALUE";
     pub const SCHEMA_VIOLATION: &str = "SCHEMA_VIOLATION";
+    pub const DUPLICATE_ID: &str = "DUPLICATE_ID";
+    pub const UNKNOWN_REFERENCE: &str = "UNKNOWN_REFERENCE";
+    pub const DUPLICATE_REFERENCE: &str = "DUPLICATE_REFERENCE";
+    pub const INVALID_ADDRESS: &str = "INVALID_ADDRESS";
+    pub const ADDRESS_CONFLICT: &str = "ADDRESS_CONFLICT";
+    pub const INVALID_HOSTNAME: &str = "INVALID_HOSTNAME";
+    pub const INVALID_MATCH: &str = "INVALID_MATCH";
+    pub const MISSING_DEPENDENCY: &str = "MISSING_DEPENDENCY";
 }
 
 /// One problem found in a configuration document.

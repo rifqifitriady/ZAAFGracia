@@ -1,0 +1,508 @@
+//! Semantic compilation: resolves references, validates addresses and match
+//! predicates, and precomputes the deterministic route precedence order.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv6Addr, SocketAddr};
+
+use crate::error::{ConfigError, Problem, codes};
+use crate::model::*;
+
+/// Inputs that change how a configuration compiles. Standalone file mode is
+/// the only context in V2; managed and Kubernetes contexts come later.
+#[derive(Debug, Clone, Default)]
+pub struct CompileContext {
+    _private: (),
+}
+
+impl CompileContext {
+    pub fn standalone() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledConfig {
+    pub name: String,
+    /// The validated source document, kept for capability checks and limits.
+    pub native: NativeConfig,
+    pub listeners: Vec<CompiledListener>,
+    pub backends: Vec<CompiledBackend>,
+    pub routes: Vec<CompiledRoute>,
+    /// `(route index, match index)` pairs, highest precedence first:
+    /// Exact before PathPrefix, then longer path, then more header and
+    /// query predicates, then configuration order. `select_route` walks it.
+    pub order: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledListener {
+    pub id: String,
+    pub address: SocketAddr,
+    pub protocol: ListenerProtocol,
+    pub http2: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledBackend {
+    pub id: String,
+    pub protocol: BackendProtocol,
+    pub tls_enabled: bool,
+    pub endpoints: Vec<CompiledEndpoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledEndpoint {
+    /// Hostname, IPv4 literal, or IPv6 literal without brackets.
+    pub host: String,
+    pub port: u16,
+    pub weight: u64,
+}
+
+impl CompiledEndpoint {
+    /// `host:port`, with brackets around IPv6 literals.
+    pub fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledRoute {
+    pub id: String,
+    pub listener_id: String,
+    /// Lowercase, without ports.
+    pub hostnames: Vec<String>,
+    pub matches: Vec<CompiledMatch>,
+    pub backend_refs: Vec<CompiledBackendRef>,
+    pub policy_ids: Vec<String>,
+    pub plugin_ids: Vec<String>,
+    pub total_timeout_ms: Option<u64>,
+    pub max_body_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledBackendRef {
+    pub backend_index: usize,
+    pub backend_id: String,
+    pub weight: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledMatch {
+    pub path: PathRule,
+    pub methods: Vec<Method>,
+    /// Lowercase header name and exact value.
+    pub headers: Vec<(String, String)>,
+    /// Raw (percent-encoded) query name and value.
+    pub query: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathRule {
+    Exact(String),
+    /// Normalised without a trailing slash, except the root prefix `/`.
+    Prefix(String),
+}
+
+impl PathRule {
+    fn rank(&self) -> (u8, usize) {
+        match self {
+            PathRule::Exact(p) => (1, p.len()),
+            PathRule::Prefix(p) => (0, p.len()),
+        }
+    }
+}
+
+/// Compiles a parsed configuration. Collects every semantic problem rather
+/// than stopping at the first one.
+pub fn compile_config(
+    config: NativeConfig,
+    _context: &CompileContext,
+) -> Result<CompiledConfig, ConfigError> {
+    let mut problems = Vec::new();
+    let spec = &config.spec;
+
+    let listener_ids = unique_ids(
+        spec.listeners.iter().map(|l| l.id.as_str()),
+        "/spec/listeners",
+        &mut problems,
+    );
+    let backend_ids = unique_ids(
+        spec.backends.iter().map(|b| b.id.as_str()),
+        "/spec/backends",
+        &mut problems,
+    );
+    unique_ids(
+        spec.routes.iter().map(|r| r.id.as_str()),
+        "/spec/routes",
+        &mut problems,
+    );
+    let policy_ids = unique_ids(
+        spec.policies.iter().map(Policy::id),
+        "/spec/policies",
+        &mut problems,
+    );
+    let plugin_ids = unique_ids(
+        spec.plugins.iter().map(|p| p.id.as_str()),
+        "/spec/plugins",
+        &mut problems,
+    );
+
+    let mut listeners = Vec::new();
+    let mut bound: HashSet<SocketAddr> = HashSet::new();
+    for (i, l) in spec.listeners.iter().enumerate() {
+        let pointer = format!("/spec/listeners/{i}/address");
+        match l.address.parse::<SocketAddr>() {
+            Ok(address) => {
+                if !bound.insert(address) {
+                    problems.push(Problem::new(
+                        codes::ADDRESS_CONFLICT,
+                        pointer,
+                        "another listener already binds this address",
+                    ));
+                }
+                listeners.push(CompiledListener {
+                    id: l.id.clone(),
+                    address,
+                    protocol: l.protocol,
+                    http2: l.http2,
+                });
+            }
+            Err(_) => problems.push(Problem::new(
+                codes::INVALID_ADDRESS,
+                pointer,
+                "listener address must be an IP literal and port, for example 127.0.0.1:8080",
+            )),
+        }
+    }
+
+    let mut backends = Vec::new();
+    for (i, b) in spec.backends.iter().enumerate() {
+        let mut endpoints = Vec::new();
+        for (j, e) in b.endpoints.iter().enumerate() {
+            match parse_host_port(&e.address) {
+                Some((host, port)) => endpoints.push(CompiledEndpoint {
+                    host,
+                    port,
+                    weight: e.weight,
+                }),
+                None => problems.push(Problem::new(
+                    codes::INVALID_ADDRESS,
+                    format!("/spec/backends/{i}/endpoints/{j}/address"),
+                    "endpoint address must be host:port with a port between 1 and 65535",
+                )),
+            }
+        }
+        backends.push(CompiledBackend {
+            id: b.id.clone(),
+            protocol: b.protocol,
+            tls_enabled: b.tls.enabled,
+            endpoints,
+        });
+    }
+
+    let mut routes = Vec::new();
+    for (i, r) in spec.routes.iter().enumerate() {
+        let p = format!("/spec/routes/{i}");
+        if !listener_ids.contains_key(r.listener_id.as_str()) {
+            problems.push(unknown_reference(format!("{p}/listener_id"), "listener"));
+        }
+        let mut hostnames = Vec::new();
+        for (j, h) in r.hostnames.iter().enumerate() {
+            match normalise_route_hostname(h) {
+                Ok(h) => hostnames.push(h),
+                Err(message) => problems.push(Problem::new(
+                    codes::INVALID_HOSTNAME,
+                    format!("{p}/hostnames/{j}"),
+                    message,
+                )),
+            }
+        }
+        let mut matches = Vec::new();
+        for (j, m) in r.matches.iter().enumerate() {
+            matches.push(compile_match(m, &format!("{p}/matches/{j}"), &mut problems));
+        }
+        let mut backend_refs = Vec::new();
+        for (j, b) in r.action.backend_refs.iter().enumerate() {
+            match backend_ids.get(b.backend_id.as_str()) {
+                Some(&backend_index) => backend_refs.push(CompiledBackendRef {
+                    backend_index,
+                    backend_id: b.backend_id.clone(),
+                    weight: b.weight,
+                }),
+                None => problems.push(unknown_reference(
+                    format!("{p}/action/backend_refs/{j}/backend_id"),
+                    "backend",
+                )),
+            }
+        }
+        check_refs(
+            &r.policy_ids,
+            &policy_ids,
+            &format!("{p}/policy_ids"),
+            "policy",
+            &mut problems,
+        );
+        check_refs(
+            &r.plugin_ids,
+            &plugin_ids,
+            &format!("{p}/plugin_ids"),
+            "plugin",
+            &mut problems,
+        );
+        routes.push(CompiledRoute {
+            id: r.id.clone(),
+            listener_id: r.listener_id.clone(),
+            hostnames,
+            matches,
+            backend_refs,
+            policy_ids: r.policy_ids.clone(),
+            plugin_ids: r.plugin_ids.clone(),
+            total_timeout_ms: r.total_timeout_ms,
+            max_body_bytes: r.max_body_bytes,
+        });
+    }
+
+    if !spec.plugins.is_empty() {
+        if spec.plugin_root.is_none() {
+            problems.push(Problem::new(
+                codes::MISSING_DEPENDENCY,
+                "/spec/plugin_root",
+                "required when plugins are configured",
+            ));
+        }
+        if spec.lua_executor.is_none() {
+            problems.push(Problem::new(
+                codes::MISSING_DEPENDENCY,
+                "/spec/lua_executor",
+                "required when plugins are configured",
+            ));
+        }
+    }
+
+    ConfigError::from_problems(problems)?;
+
+    let mut order: Vec<(usize, usize)> = routes
+        .iter()
+        .enumerate()
+        .flat_map(|(r, route)| (0..route.matches.len()).map(move |m| (r, m)))
+        .collect();
+    // Exact before PathPrefix, then longer path, then more header/query
+    // predicates, then configuration order (the sort is stable).
+    order.sort_by_key(|&(r, m)| {
+        let rule = &routes[r].matches[m];
+        let (exact, len) = rule.path.rank();
+        let predicates = rule.headers.len() + rule.query.len();
+        std::cmp::Reverse((exact, len, predicates))
+    });
+
+    Ok(CompiledConfig {
+        name: config.metadata.name.clone(),
+        native: config,
+        listeners,
+        backends,
+        routes,
+        order,
+    })
+}
+
+fn unique_ids<'a>(
+    ids: impl Iterator<Item = &'a str>,
+    collection: &str,
+    problems: &mut Vec<Problem>,
+) -> HashMap<&'a str, usize> {
+    let mut index = HashMap::new();
+    for (i, id) in ids.enumerate() {
+        if index.contains_key(id) {
+            problems.push(Problem::new(
+                codes::DUPLICATE_ID,
+                format!("{collection}/{i}/id"),
+                "id is already used by another item in this list",
+            ));
+        } else {
+            index.insert(id, i);
+        }
+    }
+    index
+}
+
+fn unknown_reference(pointer: String, what: &str) -> Problem {
+    Problem::new(
+        codes::UNKNOWN_REFERENCE,
+        pointer,
+        format!("refers to a {what} that does not exist"),
+    )
+}
+
+fn check_refs(
+    refs: &[String],
+    known: &HashMap<&str, usize>,
+    pointer: &str,
+    what: &str,
+    problems: &mut Vec<Problem>,
+) {
+    let mut seen = HashSet::new();
+    for (j, id) in refs.iter().enumerate() {
+        if !known.contains_key(id.as_str()) {
+            problems.push(unknown_reference(format!("{pointer}/{j}"), what));
+        } else if !seen.insert(id.as_str()) {
+            problems.push(Problem::new(
+                codes::DUPLICATE_REFERENCE,
+                format!("{pointer}/{j}"),
+                format!("{what} is listed more than once"),
+            ));
+        }
+    }
+}
+
+fn compile_match(m: &RouteMatch, pointer: &str, problems: &mut Vec<Problem>) -> CompiledMatch {
+    let value = &m.path.value;
+    if value
+        .chars()
+        .any(|c| c == '?' || c == '#' || c.is_whitespace() || c.is_control())
+    {
+        problems.push(Problem::new(
+            codes::INVALID_MATCH,
+            format!("{pointer}/path/value"),
+            "path must not contain `?`, `#`, whitespace or control characters",
+        ));
+    }
+    let path = match m.path.kind {
+        PathMatchType::Exact => PathRule::Exact(value.clone()),
+        PathMatchType::PathPrefix => {
+            let trimmed = value.trim_end_matches('/');
+            PathRule::Prefix(if trimmed.is_empty() {
+                "/".into()
+            } else {
+                trimmed.into()
+            })
+        }
+    };
+    let mut headers = Vec::new();
+    for (k, h) in m.headers.iter().enumerate() {
+        if !h.name.bytes().all(is_tchar) {
+            problems.push(Problem::new(
+                codes::INVALID_MATCH,
+                format!("{pointer}/headers/{k}/name"),
+                "header name must be an HTTP token",
+            ));
+        }
+        if h.value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            problems.push(Problem::new(
+                codes::INVALID_MATCH,
+                format!("{pointer}/headers/{k}/value"),
+                "header value must not contain CR, LF or NUL",
+            ));
+        }
+        headers.push((h.name.to_ascii_lowercase(), h.value.clone()));
+    }
+    let mut query = Vec::new();
+    for (k, q) in m.query_params.iter().enumerate() {
+        if q.name
+            .chars()
+            .any(|c| matches!(c, '&' | '=' | '#') || c.is_whitespace() || c.is_control())
+        {
+            problems.push(Problem::new(
+                codes::INVALID_MATCH,
+                format!("{pointer}/query_params/{k}/name"),
+                "query name must be percent-encoded: no `&`, `=`, `#` or whitespace",
+            ));
+        }
+        if q.value
+            .chars()
+            .any(|c| matches!(c, '&' | '#') || c.is_whitespace() || c.is_control())
+        {
+            problems.push(Problem::new(
+                codes::INVALID_MATCH,
+                format!("{pointer}/query_params/{k}/value"),
+                "query value must be percent-encoded: no `&`, `#` or whitespace",
+            ));
+        }
+        query.push((q.name.clone(), q.value.clone()));
+    }
+    CompiledMatch {
+        path,
+        methods: m.methods.clone(),
+        headers,
+        query,
+    }
+}
+
+/// RFC 9110 `tchar`.
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn normalise_route_hostname(raw: &str) -> Result<String, &'static str> {
+    let host = raw.to_ascii_lowercase();
+    if host.contains('*') {
+        return Err("wildcard hostnames are not supported");
+    }
+    if host.contains(':') {
+        return Err("hostname must not include a port or be an IPv6 literal");
+    }
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    let valid = !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+    if valid {
+        Ok(host.to_string())
+    } else {
+        Err("hostname must be DNS labels of letters, digits and hyphens")
+    }
+}
+
+/// Parses `host:port` where host is a DNS name, IPv4 literal or bracketed
+/// IPv6 literal. Returns the host without brackets.
+pub(crate) fn parse_host_port(raw: &str) -> Option<(String, u16)> {
+    let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:")?;
+        host.parse::<Ipv6Addr>().ok()?;
+        (host.to_string(), port)
+    } else {
+        let (host, port) = raw.rsplit_once(':')?;
+        let ok = !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        if !ok {
+            return None;
+        }
+        (host.to_ascii_lowercase(), port)
+    };
+    let port: u16 = port.parse().ok()?;
+    (port != 0).then_some((host, port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_host_port;
+
+    #[test]
+    fn host_port_forms() {
+        assert_eq!(
+            parse_host_port("127.0.0.1:9000"),
+            Some(("127.0.0.1".into(), 9000))
+        );
+        assert_eq!(
+            parse_host_port("Echo.Internal:80"),
+            Some(("echo.internal".into(), 80))
+        );
+        assert_eq!(parse_host_port("[::1]:8080"), Some(("::1".into(), 8080)));
+        assert_eq!(parse_host_port("::1:8080"), None);
+        assert_eq!(parse_host_port("127.0.0.1"), None);
+        assert_eq!(parse_host_port("127.0.0.1:0"), None);
+        assert_eq!(parse_host_port("127.0.0.1:65536"), None);
+        assert_eq!(parse_host_port("http://x:80"), None);
+        assert_eq!(parse_host_port("x/y:80"), None);
+    }
+}

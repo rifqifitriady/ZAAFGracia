@@ -1,0 +1,262 @@
+mod common;
+
+use gateway_config::{CompileContext, ConfigError, PathRule, codes, compile_config, parse_config};
+use serde_json::{Value, json};
+
+fn compile(doc: &Value) -> Result<gateway_config::CompiledConfig, ConfigError> {
+    let native = parse_config(&common::bytes(doc)).expect("document must parse");
+    compile_config(native, &CompileContext::standalone())
+}
+
+fn codes_and_pointers(err: ConfigError) -> Vec<(&'static str, String)> {
+    err.problems
+        .into_iter()
+        .map(|p| (p.code, p.pointer))
+        .collect()
+}
+
+#[test]
+fn compiles_minimal_config() {
+    let compiled = compile(&common::minimal()).unwrap();
+    assert_eq!(compiled.name, "test");
+    assert_eq!(compiled.listeners[0].address.to_string(), "127.0.0.1:8080");
+    assert_eq!(
+        compiled.backends[0].endpoints[0].authority(),
+        "127.0.0.1:9000"
+    );
+    let route = &compiled.routes[0];
+    assert_eq!(route.hostnames, ["api.localhost"]);
+    assert_eq!(route.matches[0].path, PathRule::Prefix("/api".into()));
+    assert_eq!(route.backend_refs[0].backend_index, 0);
+}
+
+#[test]
+fn compiles_every_shipped_example() {
+    for name in ["gateway.json", "gateway-jwt.json", "gateway-lua.json"] {
+        let path = format!(
+            "{}/../../examples/standalone/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let native = parse_config(&std::fs::read(path).unwrap()).unwrap();
+        compile_config(native, &CompileContext::standalone())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+#[test]
+fn rejects_duplicate_ids_at_second_occurrence() {
+    let mut doc = common::minimal();
+    let backend = doc["spec"]["backends"][0].clone();
+    doc["spec"]["backends"]
+        .as_array_mut()
+        .unwrap()
+        .push(backend);
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [(codes::DUPLICATE_ID, "/spec/backends/1/id".to_string())]
+    );
+}
+
+#[test]
+fn rejects_unknown_references() {
+    let mut doc = common::minimal();
+    doc["spec"]["routes"][0]["listener_id"] = json!("other");
+    doc["spec"]["routes"][0]["action"]["backend_refs"][0]["backend_id"] = json!("missing");
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["nope"]);
+    doc["spec"]["routes"][0]["plugin_ids"] = json!(["nada"]);
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [
+            (
+                codes::UNKNOWN_REFERENCE,
+                "/spec/routes/0/listener_id".to_string()
+            ),
+            (
+                codes::UNKNOWN_REFERENCE,
+                "/spec/routes/0/action/backend_refs/0/backend_id".to_string()
+            ),
+            (
+                codes::UNKNOWN_REFERENCE,
+                "/spec/routes/0/policy_ids/0".to_string()
+            ),
+            (
+                codes::UNKNOWN_REFERENCE,
+                "/spec/routes/0/plugin_ids/0".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn rejects_policy_listed_twice() {
+    let mut doc = common::minimal();
+    doc["spec"]["policies"] = json!([{
+        "id": "limit", "kind": "local_rate_limit", "rate_per_second": 1, "burst": 1, "key": "client_ip"
+    }]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["limit", "limit"]);
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [(
+            codes::DUPLICATE_REFERENCE,
+            "/spec/routes/0/policy_ids/1".to_string()
+        )]
+    );
+}
+
+#[test]
+fn rejects_bad_listener_address_and_conflicts() {
+    let mut doc = common::minimal();
+    let mut second = doc["spec"]["listeners"][0].clone();
+    second["id"] = json!("http-2");
+    doc["spec"]["listeners"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    let mut third = doc["spec"]["listeners"][0].clone();
+    third["id"] = json!("http-3");
+    third["address"] = json!("localhost:8080");
+    doc["spec"]["listeners"].as_array_mut().unwrap().push(third);
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [
+            (
+                codes::ADDRESS_CONFLICT,
+                "/spec/listeners/1/address".to_string()
+            ),
+            (
+                codes::INVALID_ADDRESS,
+                "/spec/listeners/2/address".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn rejects_bad_endpoint_address() {
+    let mut doc = common::minimal();
+    doc["spec"]["backends"][0]["endpoints"][0]["address"] = json!("http://127.0.0.1:9000");
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [(
+            codes::INVALID_ADDRESS,
+            "/spec/backends/0/endpoints/0/address".to_string()
+        )]
+    );
+}
+
+#[test]
+fn rejects_wildcard_and_port_hostnames() {
+    let mut doc = common::minimal();
+    doc["spec"]["routes"][0]["hostnames"] =
+        json!(["*.example.com", "api.localhost:8080", "Ok.Example.COM."]);
+    let err = compile(&doc).unwrap_err();
+    assert_eq!(
+        codes_and_pointers(err),
+        [
+            (
+                codes::INVALID_HOSTNAME,
+                "/spec/routes/0/hostnames/0".to_string()
+            ),
+            (
+                codes::INVALID_HOSTNAME,
+                "/spec/routes/0/hostnames/1".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn normalises_hostnames_and_prefixes() {
+    let mut doc = common::minimal();
+    doc["spec"]["routes"][0]["hostnames"] = json!(["Ok.Example.COM."]);
+    doc["spec"]["routes"][0]["matches"][0]["path"]["value"] = json!("/api/");
+    let compiled = compile(&doc).unwrap();
+    assert_eq!(compiled.routes[0].hostnames, ["ok.example.com"]);
+    assert_eq!(
+        compiled.routes[0].matches[0].path,
+        PathRule::Prefix("/api".into())
+    );
+}
+
+#[test]
+fn root_prefix_stays_root() {
+    let mut doc = common::minimal();
+    doc["spec"]["routes"][0]["matches"][0]["path"]["value"] = json!("/");
+    let compiled = compile(&doc).unwrap();
+    assert_eq!(
+        compiled.routes[0].matches[0].path,
+        PathRule::Prefix("/".into())
+    );
+}
+
+#[test]
+fn rejects_unsafe_match_predicates() {
+    let mut doc = common::minimal();
+    doc["spec"]["routes"][0]["matches"][0]["path"]["value"] = json!("/api?x=1");
+    doc["spec"]["routes"][0]["matches"][0]["headers"] =
+        json!([{ "name": "x version", "value": "a\r\nb" }]);
+    doc["spec"]["routes"][0]["matches"][0]["query_params"] =
+        json!([{ "name": "a=b", "value": "c&d" }]);
+    let m = "/spec/routes/0/matches/0";
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [
+            (codes::INVALID_MATCH, format!("{m}/path/value")),
+            (codes::INVALID_MATCH, format!("{m}/headers/0/name")),
+            (codes::INVALID_MATCH, format!("{m}/headers/0/value")),
+            (codes::INVALID_MATCH, format!("{m}/query_params/0/name")),
+            (codes::INVALID_MATCH, format!("{m}/query_params/0/value")),
+        ]
+    );
+}
+
+#[test]
+fn plugins_require_root_and_executor() {
+    let mut doc = common::minimal();
+    doc["spec"]["plugins"] = json!([{ "id": "p", "bundle": "add-header", "config": {} }]);
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [
+            (codes::MISSING_DEPENDENCY, "/spec/plugin_root".to_string()),
+            (codes::MISSING_DEPENDENCY, "/spec/lua_executor".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn precedence_order_is_exact_then_longer_path_then_predicates_then_config_order() {
+    let mut doc = common::minimal();
+    let base = doc["spec"]["routes"][0].clone();
+    let route = |id: &str, path_type: &str, path: &str, headers: Value| {
+        let mut r = base.clone();
+        r["id"] = json!(id);
+        r["matches"] = json!([{
+            "path": { "type": path_type, "value": path },
+            "methods": ["GET"],
+            "headers": headers
+        }]);
+        r
+    };
+    doc["spec"]["routes"] = json!([
+        route("short", "PathPrefix", "/api", json!([])),
+        route("exact", "Exact", "/api/x", json!([])),
+        route("long", "PathPrefix", "/api/x", json!([])),
+        route(
+            "short-header",
+            "PathPrefix",
+            "/api",
+            json!([{ "name": "x-v", "value": "2" }])
+        ),
+        route("short-again", "PathPrefix", "/api", json!([])),
+    ]);
+    let compiled = compile(&doc).unwrap();
+    let ids: Vec<&str> = compiled
+        .order
+        .iter()
+        .map(|&(r, _)| compiled.routes[r].id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["exact", "long", "short-header", "short", "short-again"]
+    );
+}
