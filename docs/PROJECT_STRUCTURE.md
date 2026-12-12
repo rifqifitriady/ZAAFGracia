@@ -1,0 +1,107 @@
+# Struktur project dan kepemilikan modul
+
+Monorepo dipilih agar perubahan kontrak Rust, Lua, Python, dan contoh dapat direview bersama. Project ini tidak mengubah kumpulan skill pada workspace induk. Pembaruan dokumentasi 12 Desember 2026 mengikuti PRD v0.4, UI ungu/DT Flow dan task U/E; path target tetap dibedakan dari file yang sudah ada.
+
+## Struktur yang sudah dibuat
+
+```text
+api-gateway-mvp/
+├── README.md
+├── Cargo.toml / Cargo.lock / rust-toolchain.toml
+├── .github/workflows/rust.yml
+├── .editorconfig
+├── .gitignore
+├── apps/
+│   ├── gatewayd/{Cargo.toml,src/,tests/,README.md}
+│   └── web-console/README.md  # konsep tersedia, source frontend belum dibuat
+├── crates/
+│   ├── gateway-config/{Cargo.toml,src/,tests/,README.md}
+│   ├── gateway-runtime/{Cargo.toml,src/lib.rs,README.md}
+│   ├── gateway-policy/{Cargo.toml,src/lib.rs,README.md}
+│   ├── gateway-lua/{Cargo.toml,src/lib.rs,README.md}
+│   └── gateway-telemetry/{Cargo.toml,src/lib.rs,README.md}
+├── python/
+│   ├── control-plane/README.md
+│   ├── controller/README.md
+│   └── plugin-server/README.md
+├── experiments/pingora-spike/{Cargo.toml,src/,README.md}
+├── contracts/
+│   ├── config/native-v1alpha1.schema.json
+│   ├── config/lua-plugin-v1.schema.json
+│   └── proto/gateway/{control,plugin}/v1/*.proto
+├── plugins/lua/add-header/{manifest.json,plugin.lua}
+├── examples/
+│   ├── standalone/{gateway.json,gateway-lua.json,gateway-jwt.json}
+│   └── kubernetes/gateway-api-demo.json
+├── deploy/{vm,kubernetes}/
+├── tests/{contract,integration,protocol,kubernetes}/README.md
+├── tools/check_blueprint.py
+├── artifacts/README.md
+└── docs/
+    ├── README.md
+    ├── PRD.md
+    ├── CAPABILITY_GAP_ANALYSIS.md
+    ├── SCREENSHOT_COVERAGE_V0.3.md
+    ├── REVERSE_PROXY_INGRESS.md
+    ├── research/GATEWAY_VENDOR_REVIEW_2026-12-12.md
+    ├── ui/REVERSE_PROXY_INGRESS_MENU.md
+    ├── DOCUMENTATION_CHANGELOG.md
+    ├── ui/{WEB_CONSOLE_DESIGN.md,DESIGN_SYSTEM.md,concepts/}
+    ├── TECHNICAL_DESIGN.md
+    ├── IMPLEMENTATION_PLAN.md
+    ├── ACCEPTANCE_MATRIX.md
+    ├── PROJECT_STRUCTURE.md
+    ├── REFERENCES.md
+    └── adr/DECISIONS.md
+```
+
+Cargo workspace, parser/compiler/matcher `gateway-config`, CLI `gatewayd check/explain`, serta proxy eksperimen Pingora/Lua sudah diimplementasikan. Library policy, runtime produksi, Lua produksi dan telemetry baru berupa entrypoint terdokumentasi. Direktori Python masih berupa scaffold tanggung jawab. Aplikasi Python, command produksi `gatewayd serve`, image container dan Helm chart belum tersedia.
+
+## Peta source yang dibuat saat implementasi
+
+Semua path berikut relatif terhadap root project. Path ini adalah peta target keseluruhan; file F0/F1/V1 sudah tersedia, sementara file dari task berikutnya tetap kontrak handoff untuk implementation plan.
+
+| Modul | File target | Tanggung jawab / batas |
+|---|---|---|
+| Workspace | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | Exact dependency dan toolchain; tidak menambah semua feature TLS |
+| Binary | `apps/gatewayd/Cargo.toml`, `apps/gatewayd/src/{main,cli,lifecycle,admin}.rs` | Wiring dan proses; algoritma routing tidak berada di CLI |
+| Config | `crates/gateway-config/Cargo.toml`, `crates/gateway-config/src/{lib,model,error,parse,compile,route,runtime_ir}.rs` | Native config → compiled/runtime model; bebas Pingora/Lua |
+| Policy | `crates/gateway-policy/Cargo.toml`, `crates/gateway-policy/src/{lib,identity,jwt,jwks,rate_limit,decision}.rs` | Native policy dan state; JWT fetcher terpisah dari pure evaluation |
+| Runtime | `crates/gateway-runtime/Cargo.toml`, `crates/gateway-runtime/src/{lib,proxy,context,snapshot,upstream,tls,distribution,python_plugin}.rs` | Adapter Pingora, resource registry dan bounded I/O |
+| Lua | `crates/gateway-lua/Cargo.toml`, `crates/gateway-lua/src/{lib,manifest,executor,capability,output}.rs` | Executor, budget, SDK output; tanpa route mutation |
+| Telemetry | `crates/gateway-telemetry/Cargo.toml`, `crates/gateway-telemetry/src/{lib,metrics,logs,redaction}.rs` | Observability dan redaction; tidak menyimpan credential |
+| Web console | `apps/web-console/{package.json,src/,tests/}` | U1–U4; browser UI, design tokens/DT Flow mapping, forms, diff dan capability-aware state; source belum dibuat |
+| Local console | `python/local-console/` | U2; adapter opsional tanpa PostgreSQL, subprocess Rust bounded dan draft versioned; source belum dibuat |
+| Ekstensi | Config/schema/IR + policy/runtime adapters dan CP/UI sesuai E1–E5 | CORS/transform/IP, identity, health, cache, OpenAPI; file dan field baru hanya setelah implementasi+test |
+| CP | `python/control-plane/pyproject.toml`, `python/control-plane/src/gateway_control/{app,settings,auth,rbac,models,repository,validation,publication,distribution,audit}.py` | Admin dan state managed; plugin tidak berjalan di proses ini |
+| Quota service opsional | `python/quota-service/`, quota RPC contract+Rust runtime adapter, migrations/tests | E8; proses admission terpisah dari CP, PostgreSQL authority hanya bila consumer-cluster quota diaktifkan; belum dibuat |
+| Operations/cloud/SDK | `deploy/` HA/HPA, `docs/runbooks/`, integration/exporter/SDK adapter paths | E9–E13; path rinci dipin pada task; bukan cloud provisioning atau SaaS yang tersedia |
+| Reverse proxy source/model | provider event/registry, file/Docker/Swarm adapters, native schema/IR/source types | R1/R2; target only, preserve pure compiler and one owner |
+| Ingress/migration | controller Ingress/IngressClass/EndpointSlice adapters, own policy CRD/ExtensionRef and importer | R3; target only, no vendor CRD ownership claim |
+| Edge transport/issuer | service graph/chain/ForwardAuth/transport adapters, cert resolver, optional L4/QUIC adapter paths | R4–R7; code not yet created; pin dependency/TLS boundary during feasibility |
+| CP schema | `python/control-plane/migrations/0001_initial.sql` | Revision, node, audit dan outbox; transaksi publish |
+| Controller | `python/controller/pyproject.toml`, `python/controller/src/gateway_controller/{main,watch,queue,leader,reconcile,translate,permissions,status,distribution}.py` | Adapter Kubernetes, tanpa PostgreSQL wajib |
+| Plugin server | `python/plugin-server/pyproject.toml`, `python/plugin-server/src/gateway_plugin_server/{main,server,limits,loader}.py` | Runtime plugin terpisah, tanpa DB/admin credential |
+| Generated contracts | `contracts/generated/{rust,python}/` | Hasil protoc/codegen dari file proto; dihasilkan konsisten di CI |
+| Linux packaging | `deploy/vm/{gatewayd.service,install.sh,uninstall.sh}` | User, directories, permissions, lifecycle; uninstall tidak menghapus config tanpa opsi eksplisit |
+| Container | `deploy/Dockerfile.gatewayd`, `deploy/Dockerfile.control-plane`, `deploy/Dockerfile.controller` | Non-root multi-stage build dengan base image terpin |
+| Kubernetes | `deploy/kubernetes/base/{deployment,service,rbac,controller}.yaml`, `deploy/helm/` | Preview pre-provisioned, kemudian packaging setelah uji |
+| CI | `.github/workflows/{rust,python,contracts,protocol,kubernetes,release}.yml` | Pemeriksaan sesuai scope, tidak melewati gate konformansi |
+
+## Kepemilikan dan interface
+
+- Rust data-plane owner: binary, config, runtime, policy, Lua, telemetry.
+- Python management owner: CP, publikasi, auth admin, distributor, migrasi.
+- Kubernetes owner: reconcile, dependency graph, permissions, status dan suite.
+- Frontend/local console owner: app shell, token dan DT Flow, forms/a11y, local adapter U2 dan state sinkron dengan backend.
+- Quality/release owner: contract matrix, protocol fixtures, failure tests, artefak.
+
+Ini peran, bukan asumsi jumlah orang. Satu orang dapat memegang beberapa peran. Contract change harus memperbarui produsen dan konsumen dalam satu perubahan yang dapat direview.
+
+Library yang dipisahkan hanya yang memiliki batas konkret. Tidak ada service terpisah untuk router, policy engine, logger, atau compiler. Integrasi eksternal menggunakan typed result dan deadline, bukan abstraction layer untuk setiap function.
+
+Acuan visual: [UI/UX](ui/WEB_CONSOLE_DESIGN.md), [design system](ui/DESIGN_SYSTEM.md), [konsep v2](ui/concepts/zaaf-gracia-routes-purple-v2.png). Font binary tidak berada dalam repo. Penambahan UI tidak mengubah arah dependency compiler Rust atau membuat Python wajib bagi standalone CLI.
+
+E7 memerlukan model/migration environment/artifact/promotion pada CP dan UI; E8 consumer/plan/subscription/ledger serta quota service optional. K8s-native tetap tanpa CP database wajib; quota cluster menambahkan dependency sendiri bila dipilih. [Cakupan v0.3](SCREENSHOT_COVERAGE_V0.3.md).
+
+Reverse proxy views R8 memakai app-console canonical resource IDs/ETags dan shared source registry; tidak ada kedua route/upstream database. Lihat [workstream](REVERSE_PROXY_INGRESS.md) dan [menu](ui/REVERSE_PROXY_INGRESS_MENU.md). Additional adapter packages/processes hanya dibuat bila gate dan boundary membutuhkannya.

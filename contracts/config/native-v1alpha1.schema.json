@@ -1,0 +1,682 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gateway.example.org/schemas/native-v1alpha1.schema.json",
+  "title": "GatewayConfig native v1alpha1 — MVP design contract",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "const": "gateway.example.org/v1alpha1"
+    },
+    "kind": {
+      "const": "GatewayConfig"
+    },
+    "metadata": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}$"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "spec": {
+      "type": "object",
+      "properties": {
+        "listeners": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/listener"
+          },
+          "minItems": 1
+        },
+        "admin": {
+          "type": "object",
+          "properties": {
+            "socket_path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "socket_path"
+          ],
+          "additionalProperties": false
+        },
+        "telemetry": {
+          "type": "object",
+          "properties": {
+            "metrics_address": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "log_level": {
+              "enum": [
+                "error",
+                "warn",
+                "info",
+                "debug"
+              ]
+            }
+          },
+          "required": [
+            "metrics_address",
+            "log_level"
+          ],
+          "additionalProperties": false
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "max_in_flight": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000
+            },
+            "max_header_bytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 1048576
+            },
+            "max_body_bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1073741824
+            }
+          },
+          "required": [
+            "max_in_flight",
+            "max_header_bytes",
+            "max_body_bytes"
+          ],
+          "additionalProperties": false
+        },
+        "timeouts": {
+          "type": "object",
+          "properties": {
+            "connect_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 60000
+            },
+            "upstream_header_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 300000
+            },
+            "idle_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 86400000
+            },
+            "total_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 86400000
+            }
+          },
+          "required": [
+            "connect_ms",
+            "upstream_header_ms",
+            "idle_ms",
+            "total_ms"
+          ],
+          "additionalProperties": false
+        },
+        "backends": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/backend"
+          },
+          "minItems": 1
+        },
+        "routes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/route"
+          },
+          "minItems": 1
+        },
+        "policies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/policy"
+          },
+          "minItems": 0
+        },
+        "plugins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/plugin"
+          },
+          "minItems": 0
+        },
+        "plugin_root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "lua_executor": {
+          "type": "object",
+          "properties": {
+            "threads": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 64
+            },
+            "queue_capacity": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4096
+            },
+            "queue_timeout_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            }
+          },
+          "required": [
+            "threads",
+            "queue_capacity",
+            "queue_timeout_ms"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "listeners",
+        "admin",
+        "telemetry",
+        "limits",
+        "timeouts",
+        "backends",
+        "routes",
+        "policies",
+        "plugins"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "listener": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}$"
+        },
+        "address": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "protocol": {
+          "enum": [
+            "HTTP",
+            "HTTPS"
+          ]
+        },
+        "http2": {
+          "type": "boolean"
+        },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "certificate_file": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "private_key_file": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "certificate_file",
+            "private_key_file"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "address",
+        "protocol",
+        "http2"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "protocol": {
+                "const": "HTTPS"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "tls"
+            ]
+          }
+        }
+      ]
+    },
+    "backend": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}$"
+        },
+        "protocol": {
+          "enum": [
+            "HTTP1",
+            "HTTP2"
+          ]
+        },
+        "load_balancing": {
+          "const": "round_robin"
+        },
+        "endpoints": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "address": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
+              },
+              "weight": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10000
+              }
+            },
+            "required": [
+              "address",
+              "weight"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1
+        },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "server_name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "ca_file": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "enabled"
+          ],
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "server_name"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "protocol",
+        "load_balancing",
+        "endpoints",
+        "tls"
+      ],
+      "additionalProperties": false
+    },
+    "route": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}$"
+        },
+        "listener_id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}$"
+        },
+        "hostnames": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "minItems": 1
+        },
+        "matches": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "Exact",
+                      "PathPrefix"
+                    ]
+                  },
+                  "value": {
+                    "type": "string",
+                    "pattern": "^/",
+                    "maxLength": 2048
+                  }
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              "methods": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "GET",
+                    "HEAD",
+                    "POST",
+                    "PUT",
+                    "PATCH",
+                    "DELETE",
+                    "OPTIONS",
+                    "CONNECT",
+                    "TRACE"
+                  ]
+                },
+                "minItems": 1,
+                "uniqueItems": true
+              },
+              "headers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "value": {
+                      "type": "string",
+                      "minLength": 0,
+                      "maxLength": 1024
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "value"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 0
+              },
+              "query_params": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "value": {
+                      "type": "string",
+                      "minLength": 0,
+                      "maxLength": 1024
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "value"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 0
+              }
+            },
+            "required": [
+              "path",
+              "methods"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1
+        },
+        "action": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "forward"
+            },
+            "backend_refs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "backend_id": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,62}$"
+                  },
+                  "weight": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10000
+                  }
+                },
+                "required": [
+                  "backend_id",
+                  "weight"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 1
+            }
+          },
+          "required": [
+            "type",
+            "backend_refs"
+          ],
+          "additionalProperties": false
+        },
+        "policy_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,62}$"
+          },
+          "minItems": 0
+        },
+        "plugin_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,62}$"
+          },
+          "minItems": 0
+        },
+        "total_timeout_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400000
+        },
+        "max_body_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1073741824
+        }
+      },
+      "required": [
+        "id",
+        "listener_id",
+        "hostnames",
+        "matches",
+        "action",
+        "policy_ids",
+        "plugin_ids"
+      ],
+      "additionalProperties": false
+    },
+    "policy": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "kind": {
+              "const": "local_rate_limit"
+            },
+            "rate_per_second": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000
+            },
+            "burst": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000
+            },
+            "key": {
+              "enum": [
+                "client_ip",
+                "jwt_subject"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "rate_per_second",
+            "burst",
+            "key"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "kind": {
+              "const": "jwt"
+            },
+            "algorithm": {
+              "const": "RS256"
+            },
+            "issuer": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "audience": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "jwks_url": {
+              "type": "string",
+              "pattern": "^https://",
+              "maxLength": 2048
+            },
+            "refresh_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600
+            },
+            "max_stale_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 86400
+            },
+            "clock_skew_seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 30
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "algorithm",
+            "issuer",
+            "audience",
+            "jwks_url",
+            "refresh_seconds",
+            "max_stale_seconds",
+            "clock_skew_seconds"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "plugin": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}$"
+        },
+        "bundle": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}$"
+        },
+        "config": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "bundle",
+        "config"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

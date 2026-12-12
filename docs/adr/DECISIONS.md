@@ -1,0 +1,135 @@
+# Architecture Decision Records — baseline
+
+Baseline 10 Desember 2026; diperbarui 12 Desember 2026. F0/F1/V1 telah diuji lokal. Keputusan runtime/managed/Kubernetes tetap rancangan untuk tahap berikutnya; tidak semua gate telah dijalankan.
+
+## ADR-001 — data plane terpisah dari pengelolaan
+
+**Context:** personal/VM membutuhkan instalasi sederhana; perusahaan membutuhkan pengelolaan lintas node.
+
+**Decision:** Rust/Pingora DP dapat berjalan sendiri. Python CP tidak berada pada jalur wajib request. Controller dan plugin Python merupakan proses terpisah.
+
+**Alternatives:** seluruh sistem Rust mengurangi variasi runtime tetapi memperbesar kebutuhan kemampuan Rust; Python proxy utama mempercepat eksperimen namun menambah pekerjaan jalur data untuk target ini.
+
+**Consequences:** tiga ekosistem dependency dan kontrak lintas bahasa harus dipelihara. **Revisit:** tim tidak mampu menjaga tiga ecosystem atau biaya integrasi melebihi manfaatnya.
+
+## ADR-002 — Pingora dengan satu backend TLS
+
+**Context:** gateway membutuhkan connection pool, streaming dan lifecycle proxy.
+
+**Decision:** baseline evaluasi Pingora 0.9.0 dengan OpenSSL; pilih patch yang lolos pemeriksaan dependency pada F0. Satu backend TLS per build.
+
+**Alternatives:** Hyper memberi kendali lebih rinci dengan lebih banyak pekerjaan proxy; mengganti fondasi sebelum spike menambah risiko tanpa bukti.
+
+**Consequences:** native TLS dependency ikut menjadi bagian packaging dan patching. **Revisit:** F1 gagal memenuhi protokol/TLS wajib atau ada blocker keamanan yang tak dapat ditangani.
+
+## ADR-003 — Lua terbatas dan plugin Python eksternal
+
+**Context:** plugin perlu fleksibel tanpa membuat gateway menjadi arbitrary-code hosting platform.
+
+**Decision:** M1 Lua 5.4 header-only pada bounded dedicated executor untuk administrator tepercaya. Python plugin M2 out-of-process, metadata-only default.
+
+**Alternatives:** shared global Lua VM lebih sederhana tetapi menserialisasi request; embedded CPython memperbesar coupling; semua plugin eksternal menambah RPC untuk kasus ringan.
+
+**Consequences:** native-call preemption bukan jaminan sandbox; kode tak tepercaya memerlukan desain isolasi baru. **Revisit:** kebutuhan public multi-tenant plugin atau workload CPU-heavy.
+
+## ADR-004 — satu runtime IR dan kepemilikan konfigurasi
+
+**Context:** file, Admin API dan Gateway API memiliki model pengguna berbeda.
+
+**Decision:** adapter input berbeda menghasilkan runtime IR berversi yang sama, dengan validator/acceptance Rust sebagai batas akhir. Satu source owner per deployment set.
+
+**Alternatives:** runtime berbeda per deployment mempermudah awal tetapi menciptakan divergence; dual-write K8s+DB menambah konflik sumber.
+
+**Consequences:** serializer, capability dan source provenance harus diuji lintas bahasa. **Revisit:** kebutuhan federation yang memang memiliki conflict-resolution model eksplisit.
+
+## ADR-005 — full snapshot dan monotonik generation
+
+**Context:** distribusi perlu sederhana dan dapat dipulihkan setelah disconnect.
+
+**Decision:** full snapshot, ACK after activation, generation monoton dan epoch fencing. Rollback membuat generation baru. Atomicity hanya per node.
+
+**Alternatives:** delta update sejak awal menambah dependency/order/recovery complexity; global atomic commit mengurangi availability dan belum diperlukan.
+
+**Consequences:** bandwidth/config prep berpotensi lebih besar; active generation node harus terlihat. **Revisit:** ukuran/frekuensi konfigurasi menjadi bottleneck terukur.
+
+## ADR-006 — standalone tanpa storage eksternal wajib
+
+**Context:** pengguna personal tidak semestinya memasang database untuk meneruskan satu API.
+
+**Decision:** local rate limit dan file configuration pada M1; PostgreSQL hanya managed CP. Distributed quota bukan scope wajib MVP.
+
+**Alternatives:** shared store sejak awal menyederhanakan counter global tetapi menambah dependensi untuk semua pengguna.
+
+**Consequences:** local limit secara eksplisit per node. **Update v0.3:** strict consumer quota kini ADR-012/E8 sebagai komponen optional dengan store dan fail policy sendiri; M1 local tetap tanpa store wajib.
+
+## ADR-007 — Kubernetes preview dengan DP pre-provisioned
+
+**Context:** route semantics dan permission membutuhkan validasi sebelum membuat cloud provisioning layer.
+
+**Decision:** M3 memakai DP Deployment/Service yang disiapkan operator, ClusterIP backend dan preview feature matrix. M4 melengkapi feature/provisioning yang diperlukan profil conformance.
+
+**Alternatives:** provisioning semua cloud sejak awal meningkatkan scope; hanya menerima CRD tanpa status yang benar menyesatkan pengguna.
+
+**Consequences:** preview tidak diklaim full conformant; headless/ExternalName belum didukung. **Revisit:** feedback operator atau tuntutan profil conformance yang dipilih.
+
+## ADR-008 — native JSON lebih dahulu
+
+**Context:** kontrak konfigurasi harus dapat diverifikasi lintas bahasa dan diubah secara terkontrol.
+
+**Decision:** JSON + JSON Schema untuk native M1; Kubernetes tetap menggunakan resource API-nya. YAML convenience dapat ditambahkan kemudian melalui parser ketat dengan semantik JSON yang sama.
+
+**Alternatives:** YAML sejak awal lebih familiar bagi operator tetapi menambah alias/duplicate-key/parser divergence yang perlu ditangani.
+
+**Consequences:** contoh native kurang singkat tetapi validasi lebih langsung. **Revisit:** usability test menunjukkan format menjadi hambatan nyata.
+
+## ADR-009 — browser console opsional, desain ungu dan DT Flow
+
+**Context:** pengguna meminta ZAAF Gracia dapat dikelola melalui browser dan memilih referensi dashboard ungu serta keluarga font DT.
+
+**Decision:** U1–U4 memakai [UI/UX](../ui/WEB_CONSOLE_DESIGN.md), [design system](../ui/DESIGN_SYSTEM.md) dan konsep v2. Target React/TypeScript/Vite dan Python API same-origin; adapter lokal U2 tidak memerlukan PostgreSQL. Compiler Rust tetap otoritatif; UI tidak wajib untuk mode file/CLI. DT Flow 400/500/600/700, dengan fallback usable; asset redistribusi belum dibundel.
+
+**Alternatives:** templates Python/HTMX mengurangi toolchain frontend namun membutuhkan perancangan state editor/diff tersendiri; GUI setelah semua runtime selesai menunda pengujian UX. Referensi pengguna menggantikan tema harbor blue/IBM Plex lama.
+
+**Consequences:** tambahan frontend toolchain, font loading, a11y dan browser tests. PNG konsep bukan bukti aplikasi/font aktual. K8s-owned resources read-only; active hanya sesudah ACK. **Revisit:** pengalaman pengguna menunjukkan editor/form terlalu kompleks atau build frontend sulit dipelihara.
+
+## ADR-010 — perluasan PRD melalui tranche dan capability gate
+
+**Context:** materi pengguna mengidentifikasi auth/security/cache/transform/analytics yang belum menjadi requirement eksplisit; memasukkan semuanya ke M1 memperluas risiko rilis pertama.
+
+**Decision:** PRD v0.2 menambah FR-25–40/NFR-11–12, task U1–U4/E1–E6. M1.1 dan M2-extension adalah urutan opt-in tanpa tanggal; BC-01–08 tetap studi. Semua field baru memakai schema/IR/capability+tests; schema sekarang tetap strict. JWT/HTTP/auth dipadankan sumber primer, bukan mengikuti peringkat atau simplifikasi poster.
+
+**Alternatives:** semua kemampuan mandatory M1 menunda manfaat standalone; mengabaikan semua poster membiarkan kebutuhan umum tidak tercatat.
+
+**Consequences:** acceptance/roadmap lebih luas tetapi dapat ditelusuri, tanpa mengubah bukti F0/F1/V1 atau menyamakan studi E6 dengan shipping fitur. **Revisit:** hasil discovery, tim dan profil pengguna menuntut reprioritisasi; ubah PRD/task/matrix bersama.
+
+## ADR-011 — environment promotion dengan artifact dan target ownership
+
+**Decision:** E7/FR-41/42 memisahkan immutable release artifact dari rendered target snapshot. Target mapping/secret references, approval/hash, If-Match dan capability preflight mengikat promotion. Rollback generation baru; K8s melalui owner manifest/GitOps, bukan CP dual write. **Trade-off:** lebih banyak metadata dibanding copy config; mencegah cross-env secret/counter leaks dan approval drift. **Revisit:** kebutuhan lintas-region/global atomic rollout memerlukan protokol baru, bukan klaim implicit.
+
+## ADR-012 — consumer quota authority opsional dengan strict profile
+
+**Decision:** BC-04 dipromosikan ke E8/FR-43/44/45. Consumer ID stabil, quota group/UTC windows, admission ledger+atomic shared counters, dedicated optional service terpisah dari CP. Strict profile memerlukan verified durable/fenced store dan fail-closed pada uncertainty; async store bukan strict. Local M1 tetap tanpa store dan initial-B process restart bukan reset consumer period quota. **Trade-off:** shared authority menambah latency/availability dependency dan perlu benchmark; tidak menjanjikan exactly-once backend. **Alternatives:** local counters per pod lebih sederhana tetapi mengalikan quota; cached leases memberi throughput namun perlu kontrak overshoot terpisah. **Revisit:** evidence menunjukkan throughput butuh reservation/batching dengan accounting protocol yang diuji.
+
+## ADR-013 — HA/autoscaling sebagai profil operasi dengan failure model
+
+**Decision:** E9/FR-46–48 memisahkan DP HA, management/store authority dan horizontal scaling. LB/readiness/warm-up/drain, fencing, topology/HPA dan VM external scaler wajib diuji pada profil yang diklaim. Targets NFR-13/16 adalah lab, bukan SLA. **Trade-off:** replica count tidak cukup; deployment operator harus menyediakan headroom/LB/DB/secrets. **Revisit:** multi-region, active-active authority atau zero connection loss menjadi kebutuhan eksplisit.
+
+## ADR-014 — integrasi AWS, SDK/security dan hosted sebagai capability terpisah
+
+**Decision:** E10–E13/FR-49–57 menambah IAM-aware/Cognito/Lambda+SQS/CloudWatch, SDK export, WAF/JSON body dan hosted metering optional. Trusted IAM ingress tidak diklaim verifier native semua SigV4; backend SDK credentials scoped. BC-03 kini E12; lifecycle/hosted BC-07 kini E7/E13, portal tetap studi. **Trade-off:** supported subsets perlu live fixtures dan tooling lifecycle; M1/standalone tidak menerima dependensi cloud/billing. **Revisit:** feedback adopsi dan hasil security/interop gate.
+
+## ADR-015 — owner-delegated providers dan restrictive revocation registry
+
+**Context:** dynamic discovery menggabungkan event dari source berbeda, sementara whole-config rejection bisa menahan izin yang seharusnya dicabut. **Decision:** tetap satu owner per set; declared provider bundle mendelegasikan limited scope, qualified IDs dan collision rejection. Security-critical revoke dicatat monotonic restrictive dependency registry (deny-only) sebelum upstream, sampai higher valid authorized snapshot merekonsiliasi. **Consequences:** delta source/runtime state perlu R1/R3 tests, termasuk old-event/restart/lease fencing dan same-snapshot request semantics; tidak ada automatic last-writer-wins atau CP/K8s dual write. **Revisit:** federation yang memerlukan multi-writer conflict resolution merupakan desain terpisah.
+
+## ADR-016 — protocol profiles dan single TLS backend tetap invariant
+
+**Decision:** L4 TCP/UDP R6, QUIC/gRPC-Web R7 dan certificate automation R5 memiliki feasibility/security/resource gates. Pinned Pingora HTTP probes tidak membuktikan protocol baru. Bila diperlukan, dedicated Rust adapter/process ditentukan lewat ADR lanjutan dengan TLS/cert/identity/trusted-hop boundary, bukan memasang TLS backend kedua diam-diam. **Trade-off:** runtime/deployment bisa lebih kompleks; capability tidak dipublikasikan sebelum interop tests. Passthrough tidak memeriksa JWT/header/body HTTP; 0-RTT write replay tidak default.
+
+## ADR-017 — satu model untuk API Management dan Reverse Proxy menu
+
+**Decision:** exact group **Reverse Proxy & Ingress Controller** +12 child views adalah context UI atas canonical resources yang sama. Route/service IDs, ETags, validation/source ownership dan apply/ACK sama. **Consequences:** separate navigation bukan separate gateway/config database; source-owned resources read-only, protocol-incompatible policy binding ditolak; U/R8 browser evidence sebelum mengklaim menu aktif. **Revisit:** persona testing dapat menyederhanakan submenu tanpa mengubah authority.
+
+## ADR-018 — adopsi capability dari vendor, bukan janji parity seluruh produk
+
+**Decision:** review primary docs membedakan Kong OSS/Enterprise/Konnect, Tyk Gateway/platform components, Apigee/hybrid/entitlements, Traefik Proxy/Hub. R1–R8 mengadopsi networking/control patterns yang relevan; BC-09–14 menahan APIM/graph/events/AI/plugin ABI untuk discovery. Tidak menyalin source/vendor schema atau mewarisi performance/compliance claims. **Consequences:** edition/protocol/provider compatibility ledger dan pinned version evidence menjadi acceptance. M1 tidak dibebani seluruh feature catalog.
