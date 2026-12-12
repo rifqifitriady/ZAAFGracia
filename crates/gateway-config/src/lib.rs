@@ -7,6 +7,8 @@ mod duplicate;
 mod error;
 mod model;
 mod parse;
+mod request;
+mod route;
 mod structure;
 
 pub use compile::{
@@ -16,3 +18,5 @@ pub use compile::{
 pub use error::{ConfigError, Problem, codes};
 pub use model::*;
 pub use parse::parse_config;
+pub use request::{RequestMeta, RequestMetaError};
+pub use route::select_route;
