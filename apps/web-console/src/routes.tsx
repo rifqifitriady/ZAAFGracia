@@ -3,6 +3,7 @@ import { DraftProvider } from './draft/DraftProvider';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { PlannedPage } from './pages/PlannedPage';
+import { RouteEditorPage } from './pages/routes/RouteEditorPage';
 import { RoutesPage } from './pages/routes/RoutesPage';
 import { AppShell } from './shell/AppShell';
 import { plannedItems } from './shell/nav';
@@ -18,7 +19,9 @@ export const appRoutes: RouteObject[] = [
     children: [
       { index: true, element: <OverviewPage /> },
       { path: 'routes', element: <RoutesPage /> },
+      { path: 'routes/new', element: <RouteEditorPage /> },
       { path: 'routes/:routeId', element: <RoutesPage /> },
+      { path: 'routes/:routeId/edit', element: <RouteEditorPage /> },
       ...plannedItems().map((item) => ({ path: item.path.slice(1), element: <PlannedPage item={item} /> })),
       { path: '*', element: <NotFoundPage /> },
     ],
