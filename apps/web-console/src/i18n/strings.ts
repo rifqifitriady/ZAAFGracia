@@ -151,6 +151,8 @@ export const strings = {
     tlsEnabled: 'Use TLS to this upstream',
     serverName: 'TLS server name',
     duplicateId: 'Another upstream already uses this ID.',
+    weightInvalid: 'Weight must be a whole number such as 1 or 10.',
+    idRequired: 'Enter an upstream ID.',
     save: 'Save to draft',
     cancel: 'Cancel',
   },
