@@ -245,7 +245,7 @@ Release stabil membutuhkan semua requirement pada scope release lulus, tidak ada
 
 Keputusan pengguna: nama **ZAAF Gracia**, open-source untuk perusahaan/komunitas/personal, deployment VM dan Kubernetes, UI browser dengan referensi ungu dan DT Flow. Linux menjadi target deployment utama; plugin hanya dari administrator tepercaya; satu domain administrasi per deployment. UI U1/U2 dapat dimulai setelah fondasi V1, sejajar pengembangan runtime, tanpa membuat browser/Python wajib untuk file/CLI. Jumlah anggota tim, tanggal release, nama/domain publik, dan anggaran belum diberikan, sehingga kalender dan biaya tidak diestimasi sebagai komitmen.
 
-Lisensi kode orisinal yang direkomendasikan: Apache-2.0. Keputusan lisensi final dibuat sebelum publikasi; source Tyk/Kong tidak disalin ke paket ini. Adoption measurement menggunakan uji pengguna dan laporan sukarela; telemetry produk ke vendor tidak aktif secara default.
+Lisensi kode orisinal: **GPL-3.0** (diputuskan pengguna 12 Desember 2026 saat repository dibuat; menggantikan rekomendasi awal Apache-2.0); source Tyk/Kong tidak disalin ke paket ini. Adoption measurement menggunakan uji pengguna dan laporan sukarela; telemetry produk ke vendor tidak aktif secara default.
 
 ## 10. Semantik referensi dan provenance requirements
 
