@@ -1,4 +1,4 @@
-import { screen, within } from '@testing-library/react';
+import { act, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { strings } from '../i18n/strings';
 import { renderApp } from '../test/renderApp';
@@ -61,6 +61,29 @@ describe('app shell', () => {
     expect(within(main).queryByRole('button')).toBeNull();
     // The group is expanded and the child marked current when a child page is open.
     expect(screen.getByRole('link', { name: /^TCP & UDP Routers/ })).toHaveAttribute('aria-current', 'page');
+  });
+
+  it('lets the user collapse the group while a child route is active', async () => {
+    const { user } = renderApp('/reverse-proxy/tcp-udp-routers');
+    const nav = await screen.findByRole('navigation', { name: strings.nav.main });
+    const group = within(nav).getByRole('button', { name: 'Reverse Proxy & Ingress Controller' });
+    expect(group).toHaveAttribute('aria-expanded', 'true');
+    await user.click(group);
+    expect(group).toHaveAttribute('aria-expanded', 'false');
+    expect(within(nav).queryByRole('link', { name: /^TCP & UDP Routers/ })).toBeNull();
+    await user.click(group);
+    expect(group).toHaveAttribute('aria-expanded', 'true');
+    expect(within(nav).getByRole('link', { name: /^TCP & UDP Routers/ })).toBeInTheDocument();
+  });
+
+  it('expands the group when navigating into a child route', async () => {
+    const { router } = renderApp('/upstreams');
+    const nav = await screen.findByRole('navigation', { name: strings.nav.main });
+    const group = within(nav).getByRole('button', { name: 'Reverse Proxy & Ingress Controller' });
+    expect(group).toHaveAttribute('aria-expanded', 'false');
+    await act(() => router.navigate('/reverse-proxy/tcp-udp-routers'));
+    expect(group).toHaveAttribute('aria-expanded', 'true');
+    expect(within(nav).getByRole('link', { name: /^TCP & UDP Routers/ })).toBeInTheDocument();
   });
 
   it('marks the active top-level item', async () => {

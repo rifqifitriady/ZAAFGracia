@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronRight } from 'lucide-react';
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { NavLink, useLocation } from 'react-router';
 import { strings } from '../i18n/strings';
 import { isGroup, navigation, type NavEntry, type NavGroup, type NavItem } from './nav';
@@ -24,10 +24,15 @@ function ItemLink({ item, onNavigate }: { item: NavItem; onNavigate?: () => void
 function Group({ group, onNavigate }: { group: NavGroup; onNavigate?: () => void }) {
   const { pathname } = useLocation();
   const containsActive = pathname.startsWith(group.basePath);
-  const [open, setOpen] = useState(containsActive);
-  const expanded = open || containsActive;
+  const [expanded, setExpanded] = useState(containsActive);
+  const [wasActive, setWasActive] = useState(containsActive);
+  // Entering a child route auto-expands the group; afterwards the user's toggle always wins.
+  if (containsActive !== wasActive) {
+    setWasActive(containsActive);
+    if (containsActive) setExpanded(true);
+  }
   const Icon = group.icon;
-  const panelId = 'nav-group-reverse-proxy';
+  const panelId = useId();
   return (
     <li>
       <button
@@ -35,7 +40,7 @@ function Group({ group, onNavigate }: { group: NavGroup; onNavigate?: () => void
         className={`${styles.link} ${styles.groupToggle} ${containsActive ? styles.groupActive : ''}`}
         aria-expanded={expanded}
         aria-controls={panelId}
-        onClick={() => setOpen(!expanded)}
+        onClick={() => setExpanded(!expanded)}
       >
         <Icon aria-hidden="true" className={styles.icon} />
         <span className={styles.label}>{group.label}</span>
