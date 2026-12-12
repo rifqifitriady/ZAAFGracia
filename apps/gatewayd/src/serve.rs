@@ -1,9 +1,12 @@
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use gateway_config::{CompiledListener, Problem};
 use gateway_runtime::{
-    AccessLog, Snapshot, SnapshotStore, build_server, startup_warnings, unavailable_capabilities,
+    ACCESS_LOG_THREAD, AccessLog, Snapshot, SnapshotStore, build_server, startup_warnings,
+    unavailable_capabilities,
 };
 use pingora::server::RunArgs;
 use serde_json::json;
@@ -46,28 +49,134 @@ fn probe_listeners(listeners: &[CompiledListener]) -> Result<Vec<TcpListener>, P
     Ok(held)
 }
 
-/// Pingora binds listeners inside spawned tokio tasks and `expect`s the result,
-/// so a late bind failure would panic a task that tokio swallows, leaving a
-/// running process with a dead listener. A process-wide hook turns any panic
-/// into a logged exit with `exit::IO`. Unlike `panic = "abort"` it works in
-/// debug builds (the CLI tests) and also runs for panics on other threads. The
-/// line carries only the source location, never the panic payload.
+/// While true (from hook installation until the listeners accept connections)
+/// any panic terminates the process. Cleared by the readiness thread.
+static FATAL: AtomicBool = AtomicBool::new(false);
+
+/// Pingora has no panic containment of its own, but tokio contains panics in
+/// request tasks (the connection is dropped, the process lives). That is the
+/// behaviour wanted once serving: Pingora and h2 have panics reachable from
+/// client or upstream input, and exiting on them would turn one bad request
+/// into a full outage. During startup the opposite holds: Pingora binds
+/// listeners in spawned tokio tasks and `expect`s the result, so a bind failure
+/// would panic a task that tokio swallows, leaving a running process with a
+/// dead listener. The hook therefore always logs one safe JSON line and exits
+/// with `exit::IO` only while `FATAL` is set (or on the access-log thread, see
+/// below). Unlike `panic = "abort"` it behaves identically in debug builds
+/// (the CLI tests). The line never carries the panic payload.
 fn install_panic_hook() {
+    FATAL.store(true, Ordering::SeqCst);
     std::panic::set_hook(Box::new(|info| {
         use std::io::Write;
+        // The access-log writer is ours, not request-driven, and cannot panic
+        // in normal operation. If it ever dies the gateway would silently stop
+        // producing access logs, so that is treated as fatal in every phase.
+        let on_access_log_thread = std::thread::current().name() == Some(ACCESS_LOG_THREAD);
+        let fatal = FATAL.load(Ordering::SeqCst) || on_access_log_thread;
         let location = info
             .location()
-            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .map(|l| format!("{}:{}", safe_source_path(l.file()), l.line()))
             .unwrap_or_default();
         let line = json!({
             "level": "error",
             "event": "runtime_panic",
             "location": location,
-            "message": "the gateway hit an unrecoverable runtime error and is exiting"
+            "fatal": fatal,
+            "message": if fatal {
+                "the gateway hit an unrecoverable runtime error and is exiting"
+            } else {
+                "a request task panicked; its connection was dropped and the gateway keeps serving"
+            }
         });
         let _ = writeln!(std::io::stderr(), "{line}");
-        std::process::exit(i32::from(exit::IO));
+        if fatal {
+            std::process::exit(i32::from(exit::IO));
+        }
     }));
+}
+
+/// Reduces a panic source path to what is safe to log. Dependency sources have
+/// absolute paths under the builder's home directory
+/// (`/home/u/.cargo/registry/src/index.crates.io-x/pingora-core-0.9.1/src/a.rs`),
+/// so only the part from the crate directory onward is kept.
+fn safe_source_path(file: &str) -> String {
+    for marker in ["/registry/src/", "/git/checkouts/"] {
+        if let Some((_, rest)) = file.split_once(marker) {
+            let skip = if marker == "/git/checkouts/" { 2 } else { 1 };
+            let parts: Vec<&str> = rest.split('/').collect();
+            return parts[skip.min(parts.len())..].join("/");
+        }
+    }
+    if file.starts_with('/') || file.contains(":\\") {
+        // Some other absolute path (a path dependency or an out-of-tree build):
+        // keep it only from a known workspace directory, else the file name.
+        for dir in ["/crates/", "/apps/"] {
+            if let Some(i) = file.rfind(dir) {
+                return file[i + 1..].to_string();
+            }
+        }
+        return file.rsplit(['/', '\\']).next().unwrap_or("").to_string();
+    }
+    file.to_string()
+}
+
+/// How long the readiness check waits for the listeners. It must exceed
+/// Pingora's retry budget for a busy address (30 attempts, one second apart).
+const READY_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// The address a local client can use to reach a listener: wildcard binds are
+/// reached through loopback of the same family.
+fn connect_target(address: SocketAddr) -> SocketAddr {
+    let ip = match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, address.port())
+}
+
+/// Polls until every address accepts a TCP connection or `timeout` passes.
+fn wait_for_listeners(addresses: &[SocketAddr], timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut pending: Vec<SocketAddr> = addresses.iter().copied().map(connect_target).collect();
+    loop {
+        pending.retain(|a| TcpStream::connect_timeout(a, Duration::from_millis(200)).is_err());
+        if pending.is_empty() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Ends the startup phase once every listener accepts connections: logs
+/// `event=ready` and lets request-path panics stop being fatal. If they never
+/// do (Pingora gave up binding), reports `LISTENER_UNAVAILABLE` and exits.
+fn spawn_readiness(addresses: Vec<SocketAddr>) {
+    std::thread::Builder::new()
+        .name("readiness".into())
+        .spawn(move || {
+            if wait_for_listeners(&addresses, READY_TIMEOUT) {
+                eprintln!(
+                    "{}",
+                    json!({ "level": "info", "event": "ready", "listeners": addresses.len() })
+                );
+                FATAL.store(false, Ordering::SeqCst);
+            } else {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "error",
+                        "code": LISTENER_UNAVAILABLE,
+                        "message": "listeners did not accept connections after startup"
+                    })
+                );
+                std::process::exit(i32::from(exit::IO));
+            }
+        })
+        .expect("spawn readiness thread");
 }
 
 /// True when binding both addresses would contend for the same port on the
@@ -114,6 +223,7 @@ pub fn run(args: &ServeArgs) -> u8 {
         }
     };
 
+    let addresses: Vec<SocketAddr> = config.listeners.iter().map(|l| l.address).collect();
     let listeners: Vec<_> = config
         .listeners
         .iter()
@@ -133,13 +243,16 @@ pub fn run(args: &ServeArgs) -> u8 {
         json!({ "level": "info", "event": "starting", "generation": 1, "listeners": listeners })
     );
     drop(probes);
+    spawn_readiness(addresses);
     server.run(RunArgs::default());
     exit::OK
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{install_panic_hook, overlaps};
+    use super::{
+        FATAL, connect_target, install_panic_hook, overlaps, safe_source_path, wait_for_listeners,
+    };
 
     fn addr(s: &str) -> std::net::SocketAddr {
         s.parse().unwrap()
@@ -160,8 +273,19 @@ mod tests {
 
     const CHILD_ENV: &str = "GATEWAYD_PANIC_HOOK_CHILD";
 
-    /// Runs only inside the child process spawned by the test below.
+    /// Runs `test` (an `#[ignore]`d re-exec helper below) in a child process.
+    fn run_child(test: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--ignored", "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap()
+    }
+
+    /// Re-exec helpers: they run only in the child spawned by `run_child`.
+    /// Startup phase: a panic on another thread must end the process.
     #[test]
+    #[ignore = "re-exec helper for panic_hook_exits_3_with_one_safe_line"]
     fn panic_hook_child() {
         if std::env::var_os(CHILD_ENV).is_none() {
             return;
@@ -174,16 +298,117 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(30));
     }
 
+    /// Serving phase: a request-path panic is logged but the process lives.
+    #[test]
+    #[ignore = "re-exec helper for panic_hook_after_ready_does_not_exit"]
+    fn panic_hook_ready_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        install_panic_hook();
+        FATAL.store(false, std::sync::atomic::Ordering::SeqCst);
+        let joined = std::thread::spawn(|| panic!("secret-payload-must-not-be-logged")).join();
+        assert!(joined.is_err());
+        println!("SURVIVED");
+    }
+
+    /// Serving phase, but on the access-log thread: still fatal.
+    #[test]
+    #[ignore = "re-exec helper for panic_hook_access_log_thread_is_always_fatal"]
+    fn panic_hook_access_log_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        install_panic_hook();
+        FATAL.store(false, std::sync::atomic::Ordering::SeqCst);
+        std::thread::Builder::new()
+            .name(gateway_runtime::ACCESS_LOG_THREAD.into())
+            .spawn(|| panic!("secret-payload-must-not-be-logged"))
+            .unwrap()
+            .join()
+            .ok();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+
     #[test]
     fn panic_hook_exits_3_with_one_safe_line() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "serve::tests::panic_hook_child", "--nocapture"])
-            .env(CHILD_ENV, "1")
-            .output()
-            .unwrap();
+        let out = run_child("serve::tests::panic_hook_child");
         assert_eq!(out.status.code(), Some(3));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("\"event\":\"runtime_panic\""), "{stderr}");
+        assert!(stderr.contains("\"fatal\":true"), "{stderr}");
         assert!(!stderr.contains("secret-payload"), "{stderr}");
+        assert_eq!(stderr.lines().filter(|l| l.starts_with('{')).count(), 1);
+    }
+
+    #[test]
+    fn panic_hook_after_ready_does_not_exit() {
+        let out = run_child("serve::tests::panic_hook_ready_child");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("SURVIVED"));
+        assert!(stderr.contains("\"event\":\"runtime_panic\""), "{stderr}");
+        assert!(stderr.contains("\"fatal\":false"), "{stderr}");
+        assert!(!stderr.contains("secret-payload"), "{stderr}");
+        assert_eq!(stderr.lines().filter(|l| l.starts_with('{')).count(), 1);
+    }
+
+    #[test]
+    fn panic_hook_access_log_thread_is_always_fatal() {
+        let out = run_child("serve::tests::panic_hook_access_log_child");
+        assert_eq!(out.status.code(), Some(3));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("\"fatal\":true"), "{stderr}");
+        assert!(!stderr.contains("secret-payload"), "{stderr}");
+    }
+
+    #[test]
+    fn source_paths_drop_the_home_directory() {
+        assert_eq!(
+            safe_source_path(
+                "/Users/me/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/pingora-core-0.9.1/src/services/listening.rs"
+            ),
+            "pingora-core-0.9.1/src/services/listening.rs"
+        );
+        assert_eq!(
+            safe_source_path("/home/me/.cargo/git/checkouts/dep-abc123/f00d/src/lib.rs"),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            safe_source_path("/home/me/work/gracia/crates/gateway-runtime/src/proxy.rs"),
+            "crates/gateway-runtime/src/proxy.rs"
+        );
+        assert_eq!(safe_source_path("/home/me/other/x.rs"), "x.rs");
+        assert_eq!(
+            safe_source_path("apps/gatewayd/src/serve.rs"),
+            "apps/gatewayd/src/serve.rs"
+        );
+    }
+
+    #[test]
+    fn wildcard_listeners_are_probed_through_loopback() {
+        assert_eq!(connect_target(addr("0.0.0.0:80")), addr("127.0.0.1:80"));
+        assert_eq!(connect_target(addr("[::]:80")), addr("[::1]:80"));
+        assert_eq!(connect_target(addr("10.1.2.3:80")), addr("10.1.2.3:80"));
+    }
+
+    #[test]
+    fn readiness_waits_for_every_listener() {
+        use std::time::Duration;
+        let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let both = [a.local_addr().unwrap(), b.local_addr().unwrap()];
+        assert!(wait_for_listeners(&both, Duration::from_secs(5)));
+
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let start = std::time::Instant::now();
+        assert!(!wait_for_listeners(
+            &[both[0], closed],
+            Duration::from_millis(300)
+        ));
+        assert!(start.elapsed() >= Duration::from_millis(300));
     }
 }
