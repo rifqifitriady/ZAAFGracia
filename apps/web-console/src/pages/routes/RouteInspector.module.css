@@ -1,0 +1,83 @@
+.inspector {
+  background: var(--color-surface);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+  padding: var(--space-6);
+  min-width: 0;
+}
+.empty {
+  color: var(--color-muted);
+  margin: 0;
+}
+.head {
+  display: grid;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+.title {
+  font-size: 20px;
+  overflow-wrap: anywhere;
+}
+.actions {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.sectionTitle {
+  font-size: 15px;
+  color: var(--color-muted);
+  font-weight: 500;
+  margin: var(--space-4) 0 var(--space-3);
+}
+.flow {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  justify-items: stretch;
+}
+.step {
+  border: 1px solid var(--color-border);
+  border-left: 4px solid var(--color-primary);
+  border-radius: var(--radius-control);
+  padding: var(--space-3) var(--space-4);
+  background: var(--color-surface);
+}
+.stepLabel {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-primary-hover);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.stepBody {
+  display: grid;
+  gap: 2px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.meta {
+  color: var(--color-muted);
+}
+.flow {
+  gap: var(--space-6);
+}
+/* Arrow between steps; decorative, so it is drawn with CSS rather than markup. */
+.step + .step {
+  position: relative;
+}
+.step + .step::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: calc(-1 * var(--space-6) + 4px);
+  height: calc(var(--space-6) - 8px);
+  border-left: 2px solid var(--color-control-border);
+}
+.issues ul {
+  margin: 0;
+  padding-left: var(--space-4);
+  color: var(--color-danger);
+  font-size: 14px;
+}

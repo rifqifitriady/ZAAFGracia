@@ -1,0 +1,138 @@
+import { Pencil, Trash2, TriangleAlert } from 'lucide-react';
+import { useState, type ReactNode } from 'react';
+import { Link, useNavigate } from 'react-router';
+import type { Route } from '../../contract/native-config';
+import { useDraft } from '../../draft/DraftProvider';
+import { strings } from '../../i18n/strings';
+import { issuesUnder } from '../../schema/schemaCheck';
+import { Badge } from '../../ui/Badge';
+import { Button } from '../../ui/Button';
+import buttonStyles from '../../ui/Button.module.css';
+import { ConfirmDialog } from '../../ui/ConfirmDialog';
+import { matchSummary, routeIndex, routeMethods } from './routeView';
+import styles from './RouteInspector.module.css';
+
+function Step({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <li className={styles.step}>
+      <span className={styles.stepLabel}>{label}</span>
+      <div className={styles.stepBody}>{children}</div>
+    </li>
+  );
+}
+
+export function RouteInspector({ route }: { route: Route | undefined }) {
+  const { draft, issues, dispatch } = useDraft();
+  const navigate = useNavigate();
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  if (!route) {
+    return (
+      <aside className={styles.inspector} aria-label="Route inspector">
+        <p className={styles.empty}>{strings.routes.inspectorEmpty}</p>
+      </aside>
+    );
+  }
+
+  const listener = draft.spec.listeners.find((l) => l.id === route.listener_id);
+  const routeIssues = issuesUnder(issues, `/spec/routes/${routeIndex(draft, route.id)}`);
+
+  return (
+    <aside className={styles.inspector} aria-labelledby="inspector-heading">
+      <div className={styles.head}>
+        <h2 id="inspector-heading" className={styles.title}>
+          {route.id}
+        </h2>
+        <div className={styles.actions}>
+          <Link to={`/routes/${route.id}/edit`} className={`${buttonStyles.button} ${buttonStyles.secondary}`}>
+            <Pencil aria-hidden="true" />
+            {strings.routes.edit}
+          </Link>
+          <Button variant="danger" onPress={() => setConfirmDelete(true)}>
+            <Trash2 aria-hidden="true" />
+            {strings.routes.delete}
+          </Button>
+        </div>
+      </div>
+
+      <h3 className={styles.sectionTitle}>{strings.routes.requestPath}</h3>
+      <ol className={styles.flow}>
+        <Step label={strings.routes.listener}>
+          <span className="mono">{route.listener_id}</span>
+          {listener && <span className={styles.meta}> · {listener.protocol} {listener.address}</span>}
+        </Step>
+        <Step label={strings.routes.match}>
+          <span>{route.hostnames.join(', ')}</span>
+          <span className="mono">
+            {routeMethods(route).join(', ')} {matchSummary(route.matches[0])}
+          </span>
+        </Step>
+        <Step label={strings.routes.policies}>
+          {route.policy_ids.length === 0 ? (
+            <span className={styles.meta}>{strings.routes.noPolicies}</span>
+          ) : (
+            route.policy_ids.map((id) => {
+              const policy = draft.spec.policies.find((p) => p.id === id);
+              return (
+                <span key={id}>
+                  <span className="mono">{id}</span>
+                  {policy && (
+                    <span className={styles.meta}>
+                      {' '}
+                      · {policy.kind === 'jwt' ? strings.policies.kindJwt : strings.policies.kindRateLimit}
+                    </span>
+                  )}
+                </span>
+              );
+            })
+          )}
+        </Step>
+        <Step label={strings.routes.upstream}>
+          {route.action.backend_refs.map((ref) => {
+            const backend = draft.spec.backends.find((b) => b.id === ref.backend_id);
+            return (
+              <span key={ref.backend_id}>
+                <span className="mono">{ref.backend_id}</span>
+                {backend ? (
+                  <span className={styles.meta}> · {backend.endpoints.map((e) => e.address).join(', ')}</span>
+                ) : (
+                  <Badge tone="danger" icon={<TriangleAlert aria-hidden="true" />}>
+                    {strings.missingUpstream}
+                  </Badge>
+                )}
+              </span>
+            );
+          })}
+        </Step>
+      </ol>
+
+      {routeIssues.length > 0 && (
+        <section className={styles.issues}>
+          <h3 className={styles.sectionTitle}>{strings.routes.issuesHeading}</h3>
+          <ul>
+            {routeIssues.map((issue) => (
+              <li key={`${issue.pointer}-${issue.code}`}>
+                <code>{issue.pointer}</code> {issue.message}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <ConfirmDialog
+        isOpen={confirmDelete}
+        title={strings.routes.deleteConfirmTitle(route.id)}
+        body={strings.routes.deleteConfirmBody}
+        confirmLabel={strings.routes.delete}
+        cancelLabel={strings.actions.cancel}
+        tone="danger"
+        onCancel={() => setConfirmDelete(false)}
+        onConfirm={() => {
+          setConfirmDelete(false);
+          dispatch({ type: 'deleteRoute', id: route.id });
+          navigate('/routes');
+        }}
+      />
+    </aside>
+  );
+}
