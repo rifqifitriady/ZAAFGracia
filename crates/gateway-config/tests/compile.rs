@@ -132,6 +132,19 @@ fn rejects_bad_listener_address_and_conflicts() {
 }
 
 #[test]
+fn rejects_listener_port_zero() {
+    let mut doc = common::minimal();
+    doc["spec"]["listeners"][0]["address"] = json!("127.0.0.1:0");
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [(
+            codes::INVALID_ADDRESS,
+            "/spec/listeners/0/address".to_string()
+        )]
+    );
+}
+
+#[test]
 fn rejects_bad_endpoint_address() {
     let mut doc = common::minimal();
     doc["spec"]["backends"][0]["endpoints"][0]["address"] = json!("http://127.0.0.1:9000");

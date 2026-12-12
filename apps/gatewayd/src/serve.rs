@@ -5,10 +5,9 @@ use std::time::{Duration, Instant};
 
 use gateway_config::{CompiledListener, Problem};
 use gateway_runtime::{
-    ACCESS_LOG_THREAD, AccessLog, Snapshot, SnapshotStore, build_server, startup_warnings,
-    unavailable_capabilities,
+    ACCESS_LOG_THREAD, AccessLog, Snapshot, SnapshotStore, build_server, run_args,
+    startup_warnings, unavailable_capabilities,
 };
-use pingora::server::RunArgs;
 use serde_json::json;
 
 use crate::cli::ServeArgs;
@@ -244,7 +243,7 @@ pub fn run(args: &ServeArgs) -> u8 {
     );
     drop(probes);
     spawn_readiness(addresses);
-    server.run(RunArgs::default());
+    server.run(run_args());
     exit::OK
 }
 

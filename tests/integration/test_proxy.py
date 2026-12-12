@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import signal
 import socket
 import threading
 import time
 
 import httpx
+import pytest
 
 from conftest import backend, make_config
 from upstreams import free_port
@@ -54,8 +56,8 @@ def test_raw_path_and_query_reach_upstream_unmodified(start_gateway, echo, port)
     up = echo()
     gw = start_gateway(make_config(port, [backend("echo", up.address)]))
     targets = [
-        "/api/a%2Fb/%7euser/%2e%2e/x?q=%2e%2e%2F&r=a+b&s=%41",
-        "/api/../api/./x",
+        "/api/a%2Fb/%7euser/x%2e%2e/y.?q=%2e%2e%2F&r=a+b&s=%41",
+        "/api/.hidden/..x/x..?q=/../",
         "/api//double//slash?",
         "/api/x?a=1&a=2&%7e=%7E",
     ]
@@ -69,6 +71,47 @@ def test_raw_path_and_query_reach_upstream_unmodified(start_gateway, echo, port)
         import json
 
         assert json.loads(body)["path"] == target, target
+
+
+DOT_SEGMENT_TARGETS = [
+    "/api/../admin",
+    "/api/../api/./x",
+    "/api/./x",
+    "/api/%2e%2e/admin",
+    "/api/%2E%2E/admin",
+    "/api/.%2E/admin",
+    "/api/%2e./admin",
+    "/api/%2e/x",
+    "/api/x/..",
+    "/api/x/%2e%2E?q=1",
+    "/api/..?q=1",
+]
+
+
+def test_dot_segments_are_rejected_with_400(start_gateway, echo, port):
+    """A dot segment (literal or percent-encoded) could let routing and the
+    backend disagree about the path, so the gateway refuses it."""
+    up = echo()
+    gw = start_gateway(make_config(port, [backend("echo", up.address)]))
+    for target in DOT_SEGMENT_TARGETS:
+        reply = raw_exchange(
+            gw.port,
+            f"GET {target} HTTP/1.1\r\nhost: api.localhost\r\nconnection: close\r\n\r\n".encode(),
+        )
+        head, _, body = reply.partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.1 400"), (target, head)
+        assert b"content-type: application/json" in head.lower(), (target, head)
+        parsed = json.loads(body)
+        assert parsed["code"] == "bad_request" and parsed["request_id"], (target, parsed)
+
+
+def test_dot_segments_are_rejected_over_h2c(start_gateway, echo, port):
+    up = echo()
+    gw = start_gateway(make_config(port, [backend("echo", up.address)], http2=True))
+    for target in ("/api/../admin", "/api/%2e%2e/admin", "/api/.%2E/x"):
+        status, body = h2c_get(gw.port, target)
+        assert status == 400, target
+        assert json.loads(body)["code"] == "bad_request"
 
 
 def test_multi_value_headers_survive_both_directions(start_gateway, echo, port):
@@ -296,7 +339,7 @@ def test_h2c_upstream(start_gateway, h2c_server, port):
 
 def test_h2c_upstream_receives_raw_path_and_query(start_gateway, h2c_server, port):
     gw = start_gateway(make_config(port, [backend("h2", h2c_server.address, protocol="HTTP2")]))
-    target = "/api/a%2Fb/%7e/%2e%2e?q=%2F&r=a+b"
+    target = "/api/a%2Fb/%7e/x%2e%2e?q=%2F&r=a+b"
     reply = raw_exchange(
         gw.port,
         f"GET {target} HTTP/1.1\r\nhost: api.localhost\r\nconnection: close\r\n\r\n".encode(),
@@ -360,7 +403,7 @@ def test_h2c_downstream_raw_path_reaches_upstream_unmodified(start_gateway, echo
 
     up = echo()
     gw = start_gateway(make_config(port, [backend("echo", up.address)], http2=True))
-    target = "/api/a%2Fb/%7e/%2e%2e?q=%2F&r=a+b"
+    target = "/api/a%2Fb/%7e/x%2e%2e?q=%2F&r=a+b"
     status, body = h2c_get(gw.port, target)
     assert status == 200
     assert json.loads(body)["path"] == target
@@ -402,3 +445,54 @@ def test_serve_logs_ready_once_listeners_accept_connections(start_gateway, echo,
     assert events.count("ready") == 1, events
     assert events.index("starting") < events.index("ready"), events
     assert "runtime_panic" not in events
+
+
+def test_client_forwarding_headers_are_replaced_not_trusted(start_gateway, echo, port):
+    up = echo()
+    gw = start_gateway(make_config(port, [backend("echo", up.address)]))
+    spoofed = [
+        ("host", "api.localhost"),
+        ("x-forwarded-for", "6.6.6.6"),
+        ("x-forwarded-for", "7.7.7.7"),
+        ("forwarded", "for=6.6.6.6;proto=https"),
+        ("x-forwarded-host", "evil.example"),
+        ("x-forwarded-proto", "https"),
+        ("x-real-ip", "6.6.6.6"),
+    ]
+    with client() as c:
+        r = c.get(f"{gw.url}/api/xff", headers=spoofed)
+    seen = r.json()["headers"]
+    assert [v for k, v in seen if k == "x-forwarded-for"] == ["127.0.0.1"]
+    for name in ("forwarded", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"):
+        assert [v for k, v in seen if k == name] == [], name
+
+
+def test_sigquit_does_not_hand_listeners_to_the_upgrade_socket(start_gateway, echo, port):
+    """Pingora maps SIGQUIT to a graceful upgrade that sends the listening
+    fds to /tmp/pingora_upgrade.sock. The gateway must never do that."""
+    upgrade_sock = "/tmp/pingora_upgrade.sock"
+    if os.path.exists(upgrade_sock):
+        pytest.skip(f"{upgrade_sock} already exists on this machine")
+    up = echo()
+    gw = start_gateway(make_config(port, [backend("echo", up.address)]))
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(upgrade_sock)
+    server.listen()
+    server.settimeout(3)
+    try:
+        gw.proc.send_signal(signal.SIGQUIT)
+        try:
+            conn, _ = server.accept()
+        except TimeoutError:
+            pass
+        else:
+            conn.close()
+            pytest.fail("gatewayd tried to hand its listening sockets to the upgrade socket")
+        # Graceful terminate: still serving during the grace period.
+        assert gw.proc.poll() is None
+    finally:
+        # The grace period cannot be interrupted; do not wait it out.
+        gw.proc.kill()
+        gw.proc.wait()
+        server.close()
+        os.unlink(upgrade_sock)

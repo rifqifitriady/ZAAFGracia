@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import signal
-import socket
 import subprocess
 import time
 from pathlib import Path
@@ -91,16 +90,17 @@ class Gateway:
             stdout=subprocess.DEVNULL,
             stderr=self._log,
         )
-        deadline = time.monotonic() + 10
+        # Wait for serve's own readiness line, not for a TCP connect: the
+        # startup probe sockets also accept connections. stderr goes to a file,
+        # so nothing needs draining.
+        deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"gatewayd exited early:\n{self.log_path.read_text()}")
-            try:
-                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
+            if '"event":"ready"' in self.log_path.read_text():
                 return
-            except OSError:
-                time.sleep(0.05)
-        raise RuntimeError("gatewayd did not start listening within 10s")
+            time.sleep(0.05)
+        raise RuntimeError(f"gatewayd was not ready within 40s:\n{self.log_path.read_text()}")
 
     def access_log(self) -> list[dict]:
         time.sleep(0.2)  # the access log is written by a background thread
