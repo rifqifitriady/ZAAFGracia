@@ -1,0 +1,9 @@
+# macOS
+.DS_Store
+
+# Local reference material (not part of the codebase)
+api-gateway-mvp-documentation-v0.4/
+api-gateway-mvp-documentation-v0.4.zip
+
+# Logs
+*.log
