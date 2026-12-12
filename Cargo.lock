@@ -112,6 +112,8 @@ name = "gatewayd"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "gateway-config",
+ "serde_json",
 ]
 
 [[package]]
