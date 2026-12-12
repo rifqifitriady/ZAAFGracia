@@ -85,6 +85,11 @@ export const strings = {
     issuesHeading: 'Schema issues for this route',
   },
 
+  form: {
+    // Announced (polite) after a save is blocked; `reason` is the first blocking field error.
+    saveBlocked: (reason: string) => `Not saved: ${reason}`,
+  },
+
   routeEditor: {
     createTitle: 'New route',
     editTitle: (id: string) => `Edit route ${id}`,
@@ -109,6 +114,7 @@ export const strings = {
     extraBackends: (count: number) =>
       `This route has ${count} upstream references. The editor changes the first one; the others are kept unchanged.`,
     duplicateId: 'Another route already uses this ID.',
+    weightInvalid: 'Weight must be a whole number such as 1 or 10.',
     save: 'Save to draft',
     cancel: 'Cancel',
     unsavedTitle: 'Discard unsaved changes?',

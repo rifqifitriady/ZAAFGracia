@@ -44,15 +44,21 @@ export function toForm(route: Route): RouteForm {
   };
 }
 
+/** True only for whole decimal integers such as `0` or `10`: no sign, fraction, exponent, spaces or text. */
+export function isWholeNumber(text: string): boolean {
+  return /^\d+$/.test(text);
+}
+
 /**
  * Applies the form to the original route. Matches and backend refs beyond the first,
- * plugin_ids and optional fields are preserved unchanged. Numbers that do not parse are
- * kept as NaN-free integers where possible; invalid values surface through the schema check.
+ * plugin_ids and optional fields are preserved unchanged. A weight that is not a whole
+ * number is never coerced: the original weight is kept here and the editor reports the
+ * field error and blocks saving (see `isWholeNumber`).
  */
 export function fromForm(form: RouteForm, original: Route): Route {
   const [firstMatch, ...otherMatches] = original.matches;
   const [, ...otherRefs] = original.action.backend_refs;
-  const weight = Number.parseInt(form.weight, 10);
+  const weight = isWholeNumber(form.weight) ? Number(form.weight) : original.action.backend_refs[0]?.weight ?? 0;
   const match: RouteMatch = {
     ...firstMatch,
     path: { type: form.pathType, value: form.pathValue },
@@ -69,7 +75,7 @@ export function fromForm(form: RouteForm, original: Route): Route {
     matches: [match, ...otherMatches],
     action: {
       ...original.action,
-      backend_refs: [{ backend_id: form.backendId, weight: Number.isNaN(weight) ? 0 : weight }, ...otherRefs],
+      backend_refs: [{ backend_id: form.backendId, weight }, ...otherRefs],
     },
     policy_ids: form.policyIds,
   };
