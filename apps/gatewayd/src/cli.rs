@@ -16,6 +16,8 @@ pub enum Command {
     Check(CheckArgs),
     /// Show which route a request would select, without contacting upstreams.
     Explain(ExplainArgs),
+    /// Validate the configuration, then proxy traffic until SIGTERM or SIGINT.
+    Serve(ServeArgs),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -54,6 +56,16 @@ pub struct ExplainArgs {
     /// Only consider routes attached to this listener ID.
     #[arg(long)]
     pub listener: Option<String>,
+    #[arg(long, value_enum, default_value_t)]
+    pub output: Output,
+}
+
+#[derive(Args)]
+pub struct ServeArgs {
+    /// Path to the native JSON configuration.
+    #[arg(long)]
+    pub config: PathBuf,
+    /// Format of startup errors.
     #[arg(long, value_enum, default_value_t)]
     pub output: Output,
 }
