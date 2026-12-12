@@ -1,0 +1,177 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+
+fn gatewayd(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_gatewayd"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// Like `gatewayd`, but kills the process after 20 s so that a gateway that
+/// wrongly starts serving fails the test instead of hanging it.
+fn gatewayd_with_timeout(args: &[&str]) -> Output {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gatewayd"))
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    child.wait_with_output().unwrap()
+}
+
+fn example(name: &str) -> String {
+    format!(
+        "{}/../../examples/standalone/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+fn stdout_json(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn temp_config(name: &str, doc: &Value) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("serve_cli");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, serde_json::to_vec(doc).unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn serve_refuses_policies_it_cannot_enforce() {
+    let out = gatewayd(&[
+        "serve",
+        "--config",
+        &example("gateway.json"),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stdout_json(&out),
+        json!({ "valid": false, "errors": [{
+            "code": "CAPABILITY_UNAVAILABLE",
+            "pointer": "/spec/routes/0/policy_ids",
+            "message": "JWT and rate-limit policies are not enforced by this build (planned for V4); remove them to serve"
+        }]})
+    );
+}
+
+#[test]
+fn serve_refuses_lua_plugins() {
+    let out = gatewayd(&[
+        "serve",
+        "--config",
+        &example("gateway-lua.json"),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let pointers: Vec<String> = stdout_json(&out)["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["pointer"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        pointers,
+        ["/spec/routes/0/policy_ids", "/spec/routes/0/plugin_ids"]
+    );
+}
+
+#[test]
+fn serve_reports_busy_listener_address() {
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway-minimal.json")).unwrap()).unwrap();
+    doc["spec"]["listeners"][0]["address"] = json!(busy.local_addr().unwrap().to_string());
+    let path = temp_config("busy.json", &doc);
+    let out = gatewayd_with_timeout(&[
+        "serve",
+        "--config",
+        path.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        stdout_json(&out)["errors"][0],
+        json!({
+            "code": "LISTENER_UNAVAILABLE",
+            "pointer": "/spec/listeners/0/address",
+            "message": "cannot bind listener: address in use"
+        })
+    );
+}
+
+#[test]
+fn serve_reports_unresolvable_endpoint() {
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway-minimal.json")).unwrap()).unwrap();
+    let free = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    doc["spec"]["listeners"][0]["address"] = json!(free.to_string());
+    doc["spec"]["backends"][0]["endpoints"][0]["address"] = json!("does-not-exist.invalid:80");
+    let path = temp_config("unresolvable.json", &doc);
+    let out = gatewayd_with_timeout(&[
+        "serve",
+        "--config",
+        path.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        stdout_json(&out)["errors"][0]["code"],
+        "ENDPOINT_UNRESOLVED"
+    );
+}
+
+/// Two listeners whose addresses overlap (wildcard + specific, same port) must
+/// be reported as a startup error with exit code 3, not as a panic.
+#[test]
+fn serve_reports_overlapping_listener_addresses() {
+    let free = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway-minimal.json")).unwrap()).unwrap();
+    let mut second = doc["spec"]["listeners"][0].clone();
+    doc["spec"]["listeners"][0]["address"] = json!(format!("0.0.0.0:{free}"));
+    second["id"] = json!("http-local");
+    second["address"] = json!(format!("127.0.0.1:{free}"));
+    doc["spec"]["listeners"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    let path = temp_config("overlap.json", &doc);
+    let out = gatewayd_with_timeout(&[
+        "serve",
+        "--config",
+        path.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    let error = &stdout_json(&out)["errors"][0];
+    assert_eq!(error["code"], "LISTENER_UNAVAILABLE");
+    assert_eq!(error["pointer"], "/spec/listeners/1/address");
+}

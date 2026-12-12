@@ -1,0 +1,370 @@
+//! Serde model of `contracts/config/native-v1alpha1.schema.json`.
+//!
+//! Every struct denies unknown fields. Value constraints that serde cannot
+//! express (patterns, ranges, lengths) are checked in `structure.rs`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::nested;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeConfig {
+    #[serde(rename = "apiVersion")]
+    pub api_version: ApiVersion,
+    pub kind: Kind,
+    pub metadata: Metadata,
+    pub spec: Spec,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum ApiVersion {
+    #[serde(rename = "gateway.example.org/v1alpha1")]
+    V1Alpha1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum Kind {
+    GatewayConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Metadata {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spec {
+    pub listeners: Vec<Listener>,
+    pub admin: Admin,
+    pub telemetry: Telemetry,
+    pub limits: Limits,
+    pub timeouts: Timeouts,
+    pub backends: Vec<Backend>,
+    pub routes: Vec<Route>,
+    pub policies: Vec<Policy>,
+    pub plugins: Vec<Plugin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lua_executor: Option<LuaExecutor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Listener {
+    pub id: String,
+    pub address: String,
+    pub protocol: ListenerProtocol,
+    pub http2: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<ListenerTls>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum ListenerProtocol {
+    #[serde(rename = "HTTP")]
+    Http,
+    #[serde(rename = "HTTPS")]
+    Https,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenerTls {
+    pub certificate_file: String,
+    pub private_key_file: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admin {
+    pub socket_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Telemetry {
+    pub metrics_address: String,
+    pub log_level: LogLevel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub max_in_flight: u64,
+    pub max_header_bytes: u64,
+    pub max_body_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timeouts {
+    pub connect_ms: u64,
+    pub upstream_header_ms: u64,
+    pub idle_ms: u64,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Backend {
+    pub id: String,
+    pub protocol: BackendProtocol,
+    pub load_balancing: LoadBalancing,
+    pub endpoints: Vec<Endpoint>,
+    pub tls: BackendTls,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum BackendProtocol {
+    #[serde(rename = "HTTP1")]
+    Http1,
+    #[serde(rename = "HTTP2")]
+    Http2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum LoadBalancing {
+    #[serde(rename = "round_robin")]
+    RoundRobin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Endpoint {
+    pub address: String,
+    pub weight: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendTls {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub id: String,
+    pub listener_id: String,
+    pub hostnames: Vec<String>,
+    pub matches: Vec<RouteMatch>,
+    pub action: RouteAction,
+    pub policy_ids: Vec<String>,
+    pub plugin_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_body_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteMatch {
+    pub path: PathMatch,
+    pub methods: Vec<Method>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<NameValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_params: Vec<NameValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathMatch {
+    #[serde(rename = "type")]
+    pub kind: PathMatchType,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum PathMatchType {
+    Exact,
+    PathPrefix,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[allow(clippy::upper_case_acronyms)]
+pub enum Method {
+    GET,
+    HEAD,
+    POST,
+    PUT,
+    PATCH,
+    DELETE,
+    OPTIONS,
+    CONNECT,
+    TRACE,
+}
+
+impl Method {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::GET => "GET",
+            Method::HEAD => "HEAD",
+            Method::POST => "POST",
+            Method::PUT => "PUT",
+            Method::PATCH => "PATCH",
+            Method::DELETE => "DELETE",
+            Method::OPTIONS => "OPTIONS",
+            Method::CONNECT => "CONNECT",
+            Method::TRACE => "TRACE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NameValue {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteAction {
+    #[serde(rename = "type")]
+    pub kind: ActionType,
+    pub backend_refs: Vec<BackendRef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum ActionType {
+    #[serde(rename = "forward")]
+    Forward,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendRef {
+    pub backend_id: String,
+    pub weight: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind")]
+pub enum Policy {
+    #[serde(rename = "local_rate_limit")]
+    LocalRateLimit(LocalRateLimit),
+    #[serde(rename = "jwt")]
+    Jwt(JwtPolicy),
+}
+
+/// Reads `kind` first, then deserializes the matching struct on its own so the
+/// error path below `/spec/policies/N` survives (serde's internally tagged
+/// enums buffer the object and lose it). See `crate::error::nested`.
+impl<'de> Deserialize<'de> for Policy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        use serde_json::Value;
+
+        const KINDS: &[&str] = &["local_rate_limit", "jwt"];
+
+        let Value::Object(mut object) = Value::deserialize(deserializer)? else {
+            return Err(D::Error::custom("invalid value, expected a policy object"));
+        };
+        let kind = match object.remove("kind") {
+            None => return Err(D::Error::missing_field("kind")),
+            Some(Value::String(kind)) => kind,
+            Some(_) => {
+                return Err(D::Error::custom(nested(
+                    "/kind",
+                    "invalid value, expected a string",
+                )));
+            }
+        };
+        let value = Value::Object(object);
+        match kind.as_str() {
+            "local_rate_limit" => from_value(value).map(Policy::LocalRateLimit),
+            "jwt" => from_value(value).map(Policy::Jwt),
+            other => Err(nested(
+                "/kind",
+                &D::Error::unknown_variant(other, KINDS).to_string(),
+            )),
+        }
+        .map_err(D::Error::custom)
+    }
+}
+
+fn from_value<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, String> {
+    serde_path_to_error::deserialize(value).map_err(|error| {
+        let pointer = crate::error::pointer_from_path(error.path());
+        let message = error.inner().to_string();
+        nested(&pointer, &message)
+    })
+}
+
+impl Policy {
+    pub fn id(&self) -> &str {
+        match self {
+            Policy::LocalRateLimit(p) => &p.id,
+            Policy::Jwt(p) => &p.id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalRateLimit {
+    pub id: String,
+    pub rate_per_second: u64,
+    pub burst: u64,
+    pub key: RateLimitKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitKey {
+    ClientIp,
+    JwtSubject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JwtPolicy {
+    pub id: String,
+    pub algorithm: JwtAlgorithm,
+    pub issuer: String,
+    pub audience: String,
+    pub jwks_url: String,
+    pub refresh_seconds: u64,
+    pub max_stale_seconds: u64,
+    pub clock_skew_seconds: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum JwtAlgorithm {
+    RS256,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plugin {
+    pub id: String,
+    pub bundle: String,
+    pub config: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaExecutor {
+    pub threads: u64,
+    pub queue_capacity: u64,
+    pub queue_timeout_ms: u64,
+}

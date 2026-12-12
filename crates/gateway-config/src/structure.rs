@@ -1,0 +1,288 @@
+//! Value constraints from the JSON Schema that serde types cannot express:
+//! identifier patterns, string lengths, numeric ranges, array sizes,
+//! uniqueness and conditional requirements. Every problem uses code
+//! `SCHEMA_VIOLATION`.
+
+use std::collections::HashSet;
+
+use crate::error::{Problem, codes};
+use crate::model::*;
+
+pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
+    let mut c = Checker::default();
+    c.identifier("/metadata/name", &config.metadata.name);
+    let spec = &config.spec;
+
+    c.min_items("/spec/listeners", spec.listeners.len(), 1);
+    for (i, l) in spec.listeners.iter().enumerate() {
+        let p = format!("/spec/listeners/{i}");
+        c.identifier(&format!("{p}/id"), &l.id);
+        c.length(&format!("{p}/address"), &l.address, 1, 255);
+        if l.protocol == ListenerProtocol::Https && l.tls.is_none() {
+            c.problem(&format!("{p}/tls"), "required when protocol is HTTPS");
+        }
+        if let Some(tls) = &l.tls {
+            c.length(
+                &format!("{p}/tls/certificate_file"),
+                &tls.certificate_file,
+                1,
+                512,
+            );
+            c.length(
+                &format!("{p}/tls/private_key_file"),
+                &tls.private_key_file,
+                1,
+                512,
+            );
+        }
+    }
+
+    c.length("/spec/admin/socket_path", &spec.admin.socket_path, 1, 512);
+    c.length(
+        "/spec/telemetry/metrics_address",
+        &spec.telemetry.metrics_address,
+        1,
+        512,
+    );
+
+    c.range(
+        "/spec/limits/max_in_flight",
+        spec.limits.max_in_flight,
+        1,
+        1_000_000,
+    );
+    c.range(
+        "/spec/limits/max_header_bytes",
+        spec.limits.max_header_bytes,
+        1024,
+        1_048_576,
+    );
+    c.range(
+        "/spec/limits/max_body_bytes",
+        spec.limits.max_body_bytes,
+        0,
+        1_073_741_824,
+    );
+
+    c.range(
+        "/spec/timeouts/connect_ms",
+        spec.timeouts.connect_ms,
+        1,
+        60_000,
+    );
+    c.range(
+        "/spec/timeouts/upstream_header_ms",
+        spec.timeouts.upstream_header_ms,
+        1,
+        300_000,
+    );
+    c.range(
+        "/spec/timeouts/idle_ms",
+        spec.timeouts.idle_ms,
+        1,
+        86_400_000,
+    );
+    c.range(
+        "/spec/timeouts/total_ms",
+        spec.timeouts.total_ms,
+        0,
+        86_400_000,
+    );
+
+    c.min_items("/spec/backends", spec.backends.len(), 1);
+    for (i, b) in spec.backends.iter().enumerate() {
+        let p = format!("/spec/backends/{i}");
+        c.identifier(&format!("{p}/id"), &b.id);
+        c.min_items(&format!("{p}/endpoints"), b.endpoints.len(), 1);
+        for (j, e) in b.endpoints.iter().enumerate() {
+            c.length(&format!("{p}/endpoints/{j}/address"), &e.address, 1, 255);
+            c.range(&format!("{p}/endpoints/{j}/weight"), e.weight, 1, 10_000);
+        }
+        if b.tls.enabled && b.tls.server_name.is_none() {
+            c.problem(
+                &format!("{p}/tls/server_name"),
+                "required when tls.enabled is true",
+            );
+        }
+        if let Some(name) = &b.tls.server_name {
+            c.length(&format!("{p}/tls/server_name"), name, 1, 255);
+        }
+        if let Some(ca) = &b.tls.ca_file {
+            c.length(&format!("{p}/tls/ca_file"), ca, 1, 512);
+        }
+    }
+
+    c.min_items("/spec/routes", spec.routes.len(), 1);
+    for (i, r) in spec.routes.iter().enumerate() {
+        let p = format!("/spec/routes/{i}");
+        c.identifier(&format!("{p}/id"), &r.id);
+        c.identifier(&format!("{p}/listener_id"), &r.listener_id);
+        c.min_items(&format!("{p}/hostnames"), r.hostnames.len(), 1);
+        for (j, h) in r.hostnames.iter().enumerate() {
+            c.length(&format!("{p}/hostnames/{j}"), h, 1, 255);
+        }
+        c.min_items(&format!("{p}/matches"), r.matches.len(), 1);
+        for (j, m) in r.matches.iter().enumerate() {
+            let mp = format!("{p}/matches/{j}");
+            if !m.path.value.starts_with('/') {
+                c.problem(&format!("{mp}/path/value"), "must start with `/`");
+            }
+            c.length(&format!("{mp}/path/value"), &m.path.value, 1, 2048);
+            c.min_items(&format!("{mp}/methods"), m.methods.len(), 1);
+            let mut seen = HashSet::new();
+            for (k, method) in m.methods.iter().enumerate() {
+                if !seen.insert(*method) {
+                    c.problem(&format!("{mp}/methods/{k}"), "methods must be unique");
+                }
+            }
+            for (k, h) in m.headers.iter().enumerate() {
+                c.length(&format!("{mp}/headers/{k}/name"), &h.name, 1, 128);
+                c.length(&format!("{mp}/headers/{k}/value"), &h.value, 0, 1024);
+            }
+            for (k, q) in m.query_params.iter().enumerate() {
+                c.length(&format!("{mp}/query_params/{k}/name"), &q.name, 1, 128);
+                c.length(&format!("{mp}/query_params/{k}/value"), &q.value, 0, 1024);
+            }
+        }
+        c.min_items(
+            &format!("{p}/action/backend_refs"),
+            r.action.backend_refs.len(),
+            1,
+        );
+        for (j, b) in r.action.backend_refs.iter().enumerate() {
+            c.identifier(
+                &format!("{p}/action/backend_refs/{j}/backend_id"),
+                &b.backend_id,
+            );
+            c.range(
+                &format!("{p}/action/backend_refs/{j}/weight"),
+                b.weight,
+                1,
+                10_000,
+            );
+        }
+        for (j, id) in r.policy_ids.iter().enumerate() {
+            c.identifier(&format!("{p}/policy_ids/{j}"), id);
+        }
+        for (j, id) in r.plugin_ids.iter().enumerate() {
+            c.identifier(&format!("{p}/plugin_ids/{j}"), id);
+        }
+        if let Some(v) = r.total_timeout_ms {
+            c.range(&format!("{p}/total_timeout_ms"), v, 0, 86_400_000);
+        }
+        if let Some(v) = r.max_body_bytes {
+            c.range(&format!("{p}/max_body_bytes"), v, 0, 1_073_741_824);
+        }
+    }
+
+    for (i, policy) in spec.policies.iter().enumerate() {
+        let p = format!("/spec/policies/{i}");
+        c.identifier(&format!("{p}/id"), policy.id());
+        match policy {
+            Policy::LocalRateLimit(l) => {
+                c.range(
+                    &format!("{p}/rate_per_second"),
+                    l.rate_per_second,
+                    1,
+                    1_000_000,
+                );
+                c.range(&format!("{p}/burst"), l.burst, 1, 1_000_000);
+            }
+            Policy::Jwt(j) => {
+                c.length(&format!("{p}/issuer"), &j.issuer, 1, 512);
+                c.length(&format!("{p}/audience"), &j.audience, 1, 512);
+                if !j.jwks_url.starts_with("https://") {
+                    c.problem(&format!("{p}/jwks_url"), "must start with `https://`");
+                }
+                c.length(&format!("{p}/jwks_url"), &j.jwks_url, 0, 2048);
+                c.range(&format!("{p}/refresh_seconds"), j.refresh_seconds, 1, 3600);
+                c.range(
+                    &format!("{p}/max_stale_seconds"),
+                    j.max_stale_seconds,
+                    1,
+                    86_400,
+                );
+                c.range(
+                    &format!("{p}/clock_skew_seconds"),
+                    j.clock_skew_seconds,
+                    0,
+                    30,
+                );
+            }
+        }
+    }
+
+    for (i, plugin) in spec.plugins.iter().enumerate() {
+        let p = format!("/spec/plugins/{i}");
+        c.identifier(&format!("{p}/id"), &plugin.id);
+        c.identifier(&format!("{p}/bundle"), &plugin.bundle);
+    }
+    if let Some(root) = &spec.plugin_root {
+        c.length("/spec/plugin_root", root, 1, 512);
+    }
+    if let Some(lua) = &spec.lua_executor {
+        c.range("/spec/lua_executor/threads", lua.threads, 1, 64);
+        c.range(
+            "/spec/lua_executor/queue_capacity",
+            lua.queue_capacity,
+            1,
+            4096,
+        );
+        c.range(
+            "/spec/lua_executor/queue_timeout_ms",
+            lua.queue_timeout_ms,
+            1,
+            1000,
+        );
+    }
+    c.problems
+}
+
+#[derive(Default)]
+struct Checker {
+    problems: Vec<Problem>,
+}
+
+impl Checker {
+    fn problem(&mut self, pointer: &str, message: &str) {
+        self.problems
+            .push(Problem::new(codes::SCHEMA_VIOLATION, pointer, message));
+    }
+
+    /// `^[a-z][a-z0-9-]{0,62}$`
+    fn identifier(&mut self, pointer: &str, value: &str) {
+        let bytes = value.as_bytes();
+        let ok = !bytes.is_empty()
+            && bytes.len() <= 63
+            && bytes[0].is_ascii_lowercase()
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+        if !ok {
+            self.problem(
+                pointer,
+                "must match ^[a-z][a-z0-9-]{0,62}$ (lowercase letter, then up to 62 lowercase letters, digits or hyphens)",
+            );
+        }
+    }
+
+    /// Length in Unicode scalar values, as JSON Schema counts it.
+    fn length(&mut self, pointer: &str, value: &str, min: usize, max: usize) {
+        let len = value.chars().count();
+        if len < min || len > max {
+            self.problem(pointer, &format!("length must be between {min} and {max}"));
+        }
+    }
+
+    fn range(&mut self, pointer: &str, value: u64, min: u64, max: u64) {
+        if value < min || value > max {
+            self.problem(pointer, &format!("must be between {min} and {max}"));
+        }
+    }
+
+    fn min_items(&mut self, pointer: &str, len: usize, min: usize) {
+        if len < min {
+            self.problem(pointer, &format!("must contain at least {min} item(s)"));
+        }
+    }
+}

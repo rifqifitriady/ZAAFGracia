@@ -8,6 +8,13 @@ api-gateway-mvp-documentation-v0.4.zip
 # Logs
 *.log
 
+# Rust build output
+/target/
+
+# Python
+.venv*/
+__pycache__/
+
 # Web console
 apps/web-console/node_modules/
 apps/web-console/dist/
