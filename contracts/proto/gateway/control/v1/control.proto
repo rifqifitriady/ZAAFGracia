@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+package gateway.control.v1;
+
+// Design contract. Generated code is produced during task C2.
+// Client certificate identity authorizes node_id/deployment_set_id; payload
+// fields alone never authorize a deployment set or a new epoch.
+service ConfigurationService {
+  rpc Connect(stream NodeMessage) returns (stream ControlMessage);
+}
+
+message NodeMessage {
+  oneof payload {
+    Hello hello = 1;
+    ApplyResult apply_result = 2;
+    Heartbeat heartbeat = 3;
+  }
+}
+
+message ControlMessage {
+  oneof payload {
+    Snapshot snapshot = 1;
+    Heartbeat heartbeat = 2;
+  }
+}
+
+message Hello {
+  string node_id = 1;
+  string deployment_set_id = 2;
+  string runtime_version = 3;
+  repeated string supported_payload_formats = 4;
+  repeated string capabilities = 5;
+  Revision active_revision = 6;
+}
+
+message Revision {
+  string source_id = 1;
+  string epoch = 2;
+  uint64 generation = 3;
+  string snapshot_id = 4;
+  bytes payload_sha256 = 5;
+}
+
+message Snapshot {
+  string deployment_set_id = 1;
+  Revision revision = 2;
+  // gateway.runtime/v1alpha1+json; native config has a different API version.
+  string payload_format = 3;
+  bytes runtime_config_json = 4;
+  repeated string required_capabilities = 5;
+  repeated SecretMaterial secrets = 6;
+  // Zero means no route-snapshot TTL only if an operator explicitly allows it.
+  uint64 max_stale_seconds = 7;
+  string minimum_runtime_version = 8;
+}
+
+message SecretMaterial {
+  string secret_id = 1;
+  string version = 2;
+  string media_type = 3;
+  // Sensitive. In-memory by default; never log or put in plaintext snapshots.
+  bytes value = 4;
+  // Runtime payload references this digest/version; verify before activation.
+  bytes sha256 = 5;
+}
+
+enum ApplyStatus {
+  APPLY_STATUS_UNSPECIFIED = 0;
+  APPLY_STATUS_ACK = 1;
+  APPLY_STATUS_NACK = 2;
+}
+
+message ApplyError {
+  string code = 1;
+  string pointer = 2;
+  // Sanitized diagnostic: no token, private key, or entire input payload.
+  string message = 3;
+}
+
+message ApplyResult {
+  string node_id = 1;
+  string attempted_snapshot_id = 2;
+  ApplyStatus status = 3;
+  Revision active_revision = 4;
+  repeated ApplyError errors = 5;
+}
+
+message Heartbeat {
+  uint64 sequence = 1;
+}

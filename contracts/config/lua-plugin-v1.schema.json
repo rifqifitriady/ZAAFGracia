@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gateway.example.org/schemas/lua-plugin-v1.schema.json",
+  "title": "Lua plugin SDK v1 manifest",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,62}$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "sdk_version": {
+      "const": "gateway.lua/v1"
+    },
+    "entrypoint": {
+      "const": "plugin.lua"
+    },
+    "hooks": {
+      "type": "array",
+      "items": {
+        "const": "before_upstream"
+      },
+      "minItems": 1,
+      "maxItems": 1,
+      "uniqueItems": true
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "const": "request.headers.write"
+      },
+      "minItems": 1,
+      "maxItems": 1,
+      "uniqueItems": true
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "max_instructions": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "max_memory_bytes": {
+          "type": "integer",
+          "minimum": 65536,
+          "maximum": 8388608
+        },
+        "max_execution_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        }
+      },
+      "required": [
+        "max_instructions",
+        "max_memory_bytes",
+        "max_execution_ms"
+      ],
+      "additionalProperties": false
+    },
+    "config_schema": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "id",
+    "version",
+    "sdk_version",
+    "entrypoint",
+    "hooks",
+    "capabilities",
+    "limits",
+    "config_schema"
+  ],
+  "additionalProperties": false
+}

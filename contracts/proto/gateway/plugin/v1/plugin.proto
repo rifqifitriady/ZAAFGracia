@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package gateway.plugin.v1;
+
+// BEFORE_UPSTREAM only for M2. Body and credentials are absent by default.
+service PluginService {
+  rpc Execute(ExecuteRequest) returns (ExecuteResponse);
+}
+
+enum Phase {
+  PHASE_UNSPECIFIED = 0;
+  PHASE_BEFORE_UPSTREAM = 1;
+}
+
+message Header {
+  string name = 1;
+  repeated bytes values = 2;
+}
+
+message ExecuteRequest {
+  string sdk_version = 1;
+  string request_id = 2;
+  string route_id = 3;
+  string plugin_id = 4;
+  Phase phase = 5;
+  string method = 6;
+  // Path only, without raw query string; bounded and normalized by gateway.
+  string path = 7;
+  repeated Header allowed_headers = 8;
+  bytes plugin_config_json = 9;
+  // Remaining local budget; enforce an RPC deadline as well.
+  uint32 remaining_timeout_ms = 10;
+}
+
+enum MutationOperation {
+  MUTATION_OPERATION_UNSPECIFIED = 0;
+  MUTATION_OPERATION_SET = 1;
+  MUTATION_OPERATION_REMOVE = 2;
+}
+
+message HeaderMutation {
+  MutationOperation operation = 1;
+  string name = 2;
+  repeated bytes values = 3;
+}
+
+message ContinueAction {
+  repeated HeaderMutation request_header_mutations = 1;
+}
+
+message RejectAction {
+  uint32 http_status = 1;
+  bytes body = 2;
+  repeated Header headers = 3;
+}
+
+message ExecuteResponse {
+  oneof action {
+    ContinueAction continue_action = 1;
+    RejectAction reject_action = 2;
+  }
+}

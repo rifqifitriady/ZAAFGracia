@@ -1,0 +1,51 @@
+# Changelog dokumentasi
+
+## v0.4 — 12 Desember 2026
+
+- Review empat vendor Kong/Tyk/Apigee/Traefik menggunakan primary docs, membedakan product families/OSS/commercial/add-ons; tidak mengklaim benchmark atau feature parity.
+- Tambah FR-58–85, NFR-17–21 dan R1–R8: **85 FR/21 NFR (106 total), 44 task**. BC-09–14 mencatat discovery portal/catalog/governance/GraphQL/events/AI/plugin ABI.
+- Exact menu **Reverse Proxy & Ingress Controller** +12 submenu; API Routes/HTTP Routers dan Upstreams/Services memakai shared IDs/source/validator/runtime. Palette ungu/DT Flow tetap sama; belum UI yang beroperasi.
+- Provider bundle/authority, file watch, Docker/Swarm, Ingress/IngressClass/EndpointSlice, Gateway API profiles/extension, middleware/service graphs, forward auth, cert automation, transport, safe retry, TCP/UDP/QUIC/gRPC-Web serta source topology mempunyai capability/test gates masing-masing.
+- Monotonic restrictive dependency denial melindungi revoke dari invalid unrelated object; multi-provider tidak menjadi dual writer. Cert HA tidak memakai shared acme file; L4/QUIC tidak diwarisi F1 HTTP probes. M1 tetap baseline semula.
+- PRD/roadmap/technical/acceptance/UI/index/ADR/references/module handoffs sinkron; runtime/contracts fixtures tetap tidak diubah. Checker task vocabulary kini termasuk R.
+
+## v0.3 — 12 Desember 2026
+
+- Dua screenshot tambahan (S7/S8) ditelusurkan per item pada SCREENSHOT_COVERAGE_V0.3.md. Fungsi inti yang sudah ada tetap dipakai; gap vendor menjadi profile requirement tanpa klaim AWS parity otomatis.
+- Tambah FR-41–57 dan NFR-13–16: **57 FR/16 NFR**, total73 requirement. Tambah E7–E13: total36 task. Burst lokal V4/FR-07 diperjelas; tidak mengubah implementation/schema sekarang.
+- Environment/promotion: artifact immutable, reviewed target mapping, secret/capability preflight, approvals/ETag, audit/canary/ACK, K8s source owner dan rollback generation baru.
+- Consumer usage plans/quota: stable identity, UTC day/month, atomic authoritative admission, rate/burst scope, rotation/scale/restart tidak reset quota; 429 budget vs503 unavailable; strict durability/fencing/fail-closed.
+- Operations+: data/control plane HA, failure-domain/LB/readiness/warm-up/drain, leader/DB fencing, HPA min/max/stabilization dan VM external-scaler lifecycle. NFR target lab, bukan SLA.
+- E10–E13 mencakup IAM-aware/Cognito/Lambda+SQS/CloudWatch, OpenAPI export+TS/Python client SDK, WAF+JSON body transform, dan hosted/metering opsional setelah v1.0.
+- BC-03/04 dan sebagian BC-07 dipromosikan ke requirement; sisa backlog masih E6. UI, README, struktur, references, ADR, roadmap dan acceptance diperbarui. Bukti runtime historis tetap tidak diubah.
+
+## v0.2 — 12 Desember 2026
+
+Permintaan pengguna: perbarui seluruh dokumen dengan UI/UX terbaru, konsep desain, color palette dan DT font; pelajari enam poster dan tambahkan feature/capability yang belum ada pada PRD.
+
+### Produk dan fitur
+
+- PRD naik dari 24 FR/10 NFR menjadi **40 FR/12 NFR**; 16 FR dan dua NFR baru.
+- Tambahan: console/design system, semantik HTTP/error, CORS, transform/version routing, request limits, API key lifecycle, opaque-token/IdP integration, coarse authz, IP/CIDR, client mTLS, health/breaker, cache lokal, analytics integrations, OpenAPI dan interoperability guides.
+- FR-06 diperkuat untuk JWT algorithm/key/type verification dan batas revocation. Delapan BC mencatat Basic legacy, signatures, WAF, distributed quota, translation, BFF, portal dan shared cache untuk studi E6.
+- M1 tetap standalone pertama; M1.1/M2-extension adalah tranche opt-in setelah dependensi, bukan tanggal komitmen atau gate M1 tambahan untuk semua fitur.
+- 52 requirements dipetakan pada acceptance matrix; task U1–U4 dan E1–E6 membawa total task menjadi 29. Checker task vocabulary diperluas agar U/E ikut diverifikasi.
+
+### UI/UX
+
+- Arah aktif: sidebar ungu gelap, workspace lavender terang, kartu putih, tabel/detail dan DT Flow 400/500/600/700.
+- Konsep v2 disertakan dalam project. Design system memuat palet, hierarchy font, spacing/radius, komponen/state, responsive, accessibility dan font-loading gates.
+- UI draft/active/ACK, preview/disconnected, capability-gating dan K8s read-only diperjelas. Tidak ada fake telemetry atau apply sukses pada konsep.
+- File font lokal tidak dibundel sebagai binary open-source; gambar konsep tidak diklaim sebagai bukti font aktual.
+
+### Dokumen yang diselaraskan
+
+README dan indeks, PRD, gap analysis, technical design, implementation plan, acceptance matrix, project structure, references, ADR, UI/UX/design system, current module/deploy/test/example README serta progress pointer. Historic task reports/artifacts tetap mempertahankan hasil yang tercatat.
+
+### Koreksi semantik
+
+If-Match gagal memakai 412, sedangkan konflik domain dapat 409. 304 diperlakukan sebagai conditional response tanpa content; status upstream dipertahankan. JWT decode bukan verification; OAuth/IdP/access/ID/refresh token dibedakan. Next.js route handler/database bisnis tetap backend, bukan runtime gateway.
+
+### Batas bukti
+
+Tidak menambah implementasi runtime/frontend atau mengklaim ulang pengujian Rust/wire. Schema/proto dan fixture tetap sesuai implementasi yang tersedia; field ekstensi baru belum ditambahkan. Pemeriksaan dokumentasi terbaru dan review konsistensi disimpan di [artifacts](../artifacts/README.md). [Indeks paket](README.md).
