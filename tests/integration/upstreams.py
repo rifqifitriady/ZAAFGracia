@@ -34,9 +34,29 @@ class _EchoHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # keep test output quiet
         pass
 
-    def _handle(self) -> None:
+    def _read_body(self) -> bytes:
+        if "chunked" in (self.headers.get("transfer-encoding") or "").lower():
+            body = b""
+            while True:
+                size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                if size == 0:
+                    while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+                        pass  # trailers
+                    return body
+                body += self.rfile.read(size)
+                self.rfile.readline()  # CRLF after the chunk
         length = int(self.headers.get("content-length") or 0)
-        body = self.rfile.read(length) if length else b""
+        return self.rfile.read(length) if length else b""
+
+    def _handle(self) -> None:
+        # The whole body (chunked or not) is read before replying, so a reply
+        # proves the gateway forwarded the complete request.
+        body = self._read_body()
+        if self.path.startswith("/api/reset"):  # abort the connection with a TCP RST
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.close_connection = True
+            self.connection.close()
+            return
         if self.path.startswith("/api/slow"):
             time.sleep(1.5)
         status = 200
@@ -67,16 +87,20 @@ class _EchoHandler(BaseHTTPRequestHandler):
 
 
 class _QuietServer(ThreadingHTTPServer):
-    def handle_error(self, request, client_address):  # peers hang up mid-request on purpose
+    """Silences socketserver tracebacks for tests where the gateway hangs up on
+    the upstream mid-request on purpose (413)."""
+
+    def handle_error(self, request, client_address):
         pass
 
 
 class EchoServer:
     """HTTP/1.1 keep-alive server that echoes what it received as JSON."""
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, quiet: bool = False):
         self.port = free_port()
-        self.httpd = _QuietServer(("127.0.0.1", self.port), _EchoHandler)
+        server_class = _QuietServer if quiet else ThreadingHTTPServer
+        self.httpd = server_class(("127.0.0.1", self.port), _EchoHandler)
         self.httpd.daemon_threads = True
         self.httpd.name = name
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
