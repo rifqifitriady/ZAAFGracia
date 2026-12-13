@@ -4,6 +4,7 @@ mod config_file;
 mod exit;
 mod explain;
 mod output;
+mod sd_notify;
 mod serve;
 
 use std::process::ExitCode;
