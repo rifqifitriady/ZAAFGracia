@@ -24,7 +24,9 @@ pub use capability::{
     telemetry_warnings, unavailable_capabilities,
 };
 pub use deadline::{DEADLINE_EXCEEDED, Deadline};
-pub use events::{Level, NoTelemetry, Telemetry, emit, emit_lifecycle, level, set_level};
+pub use events::{
+    Level, NoTelemetry, Telemetry, emit, emit_lifecycle, install_sink, level, set_level,
+};
 pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefresher};
 pub use lifecycle::Lifecycle;
 pub use limits::{InFlight, InFlightPermit, request_head_bytes};

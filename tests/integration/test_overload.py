@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from conftest import backend, gatewayd_bin, make_config
+from test_policy import jwks, jwt_policy, policy_config, signing_key, trust  # noqa: F401
 
 HOST = {"host": "api.localhost"}
 
@@ -180,6 +181,48 @@ def test_an_unread_stderr_pipe_drops_log_lines_but_keeps_serving(tmp_path, echo,
             # Logging trouble must not change readiness: still alive, still serving.
             assert proc.poll() is None
             assert c.get(f"http://127.0.0.1:{port}/api/after", headers=HOST).status_code == 200
+    finally:
+        guard.cancel()
+        proc.kill()
+        proc.wait()
+        proc.stderr.close()
+
+
+def test_an_unread_stderr_pipe_keeps_jwks_fresh(tmp_path, echo, port, jwks, trust, signing_key):
+    """Event lines go through the bounded log queue, so a stderr nobody reads
+    cannot stall the JWKS refresher (which would end in fail-closed 503s)."""
+    config = policy_config(port, echo().address, [jwt_policy(jwks.url, refresh_seconds=1, max_stale_seconds=4)], ["jwt"])
+    path = tmp_path / "gateway.json"
+    path.write_text(json.dumps(config))
+    proc = subprocess.Popen(
+        [str(gatewayd_bin()), "serve", "--config", str(path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env={**os.environ, **trust},
+    )
+    guard = threading.Timer(120, proc.kill)
+    guard.start()
+    try:
+        metrics_url = None
+        for raw in proc.stderr:  # read only until ready, then never again
+            line = json.loads(raw) if raw.startswith(b"{") else {}
+            if line.get("event") == "starting":
+                metrics_url = f"http://{line['metrics_address']}/metrics"
+            if line.get("event") == "ready":
+                break
+        assert metrics_url, "the gateway never became ready"
+        auth = {**HOST, "authorization": f"Bearer {signing_key.token('alice')}"}
+        base = f"http://127.0.0.1:{port}"
+        with httpx.Client(timeout=10) as c:
+            wait_until(lambda: c.get(f"{base}/api/x", headers=auth).status_code == 200, 20, "the token was never accepted")
+            # Far more log bytes than the pipe and the queue hold.
+            for i in range(6000):
+                c.get(f"{base}/nope/{i}", headers=HOST)
+            for _ in range(8):
+                time.sleep(1)
+                age = sample(c.get(metrics_url).text, 'gatewayd_jwks_age_seconds{policy="jwt"}')
+                assert age is not None and age < 4, f"the JWKS went stale: {age}"
+                assert c.get(f"{base}/api/x", headers=auth).status_code == 200
     finally:
         guard.cancel()
         proc.kill()
