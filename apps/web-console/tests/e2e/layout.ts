@@ -42,3 +42,16 @@ export async function expectDraftBarClear(page: Page) {
   }
   expect(await checks.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 }
+
+/** Every overview KPI card keeps its label and value inside its own box. */
+export async function expectKpiCardsContainText(page: Page) {
+  const cards = await page.getByRole('main').locator('dl').first().locator(':scope > div').all();
+  expect(cards.length).toBe(5);
+  for (const card of cards) {
+    const outer = await box(card);
+    for (const part of [card.locator('dt'), card.locator('dd')]) {
+      expect(inside(await box(part), outer), `${await card.locator('dt').textContent()} fits its card`).toBe(true);
+      expect(await part.evaluate((el) => el.scrollWidth <= el.clientWidth + 0.5)).toBe(true);
+    }
+  }
+}

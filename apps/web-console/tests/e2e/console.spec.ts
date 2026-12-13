@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
-import { expectDraftBarClear } from './layout';
+import { expectDraftBarClear, expectKpiCardsContainText } from './layout';
 
 const WCAG_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
 
@@ -74,6 +74,12 @@ test('the overflow check detects a too-wide element, even under overflow-x: clip
     document.body.style.overflowX = 'clip';
   });
   expect(await horizontalOverflow(page)).toBeGreaterThan(0);
+});
+
+test('each KPI card keeps its label and value inside the card', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
+  await expectKpiCardsContainText(page);
 });
 
 test('the draft bar keeps its checks clear of its actions', async ({ page }) => {

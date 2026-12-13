@@ -22,25 +22,31 @@
   margin: 0;
 }
 .kpi {
+  /* Each card lays itself out by its own width (see the container query below). */
+  container-type: inline-size;
   position: relative;
   display: grid;
   align-content: center;
-  justify-items: end;
   gap: var(--space-1);
   min-height: 128px;
-  padding: var(--space-5) var(--space-5) var(--space-5) 88px;
+  padding: var(--space-5);
   border-radius: var(--radius-card);
   background: var(--tone);
   color: var(--color-on-dark);
   box-shadow: var(--shadow-card);
 }
+.kpi dt,
+.kpi dd {
+  justify-self: end;
+  margin-left: 72px;
+  text-align: right;
+}
 .kpi dt {
   font-size: 15px;
   font-weight: 500;
-  text-align: right;
 }
 .kpi dd {
-  margin: 0;
+  margin-block: 0;
   font-size: 40px;
   font-weight: 600;
   line-height: 1;
@@ -62,6 +68,28 @@
 .kpiTile svg {
   width: 24px;
   height: 24px;
+}
+/* A narrow card (five in a row at 1200 px, two in a row on phones) stacks: tile, label, value. */
+@container (max-width: 199px) {
+  .kpi dt,
+  .kpi dd {
+    justify-self: start;
+    margin-left: 0;
+    text-align: left;
+  }
+  .kpi dt {
+    margin-top: 60px;
+    overflow-wrap: anywhere;
+  }
+  .kpi dd {
+    font-size: 32px;
+  }
+  .kpiTile {
+    top: var(--space-5);
+    translate: none;
+    width: 44px;
+    height: 44px;
+  }
 }
 .intro {
   margin: var(--space-3) 0 var(--space-6);
@@ -341,26 +369,6 @@ a.changeId:hover {
   }
   .kpi:last-child:nth-child(odd) {
     grid-column: span 2;
-  }
-  .kpi {
-    min-height: 112px;
-    padding: var(--space-4);
-    justify-items: start;
-    align-content: end;
-    padding-top: 72px;
-  }
-  .kpi dt {
-    text-align: left;
-  }
-  .kpi dd {
-    font-size: 32px;
-  }
-  .kpiTile {
-    top: var(--space-4);
-    left: var(--space-4);
-    translate: none;
-    width: 44px;
-    height: 44px;
   }
   .pair {
     grid-template-columns: minmax(0, 1fr);

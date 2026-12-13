@@ -77,6 +77,10 @@
   color: var(--color-muted);
   font-size: 14px;
 }
+/* Wraps onto two short lines rather than squeezing the workspace context beside it. */
+.exampleText {
+  max-width: 20ch;
+}
 .popover {
   min-width: 220px;
   padding: var(--space-2);
