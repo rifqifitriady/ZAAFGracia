@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use gateway_config::{CompiledListener, Problem};
 use gateway_runtime::{
-    ACCESS_LOG_THREAD, AccessLog, Snapshot, SnapshotStore, build_server, run_args,
-    startup_warnings, unavailable_capabilities,
+    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, Snapshot, SnapshotStore, TLS_UNAVAILABLE,
+    build_server, listener_tls, run_args, startup_warnings, unavailable_capabilities,
 };
 use serde_json::json;
 
@@ -186,6 +186,21 @@ fn overlaps(a: SocketAddr, b: SocketAddr) -> bool {
         && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
 }
 
+/// Exit code for a startup problem: unreadable files and unresolvable
+/// endpoints are I/O (3); unusable TLS material is configuration (1).
+fn exit_code(problem: &Problem) -> u8 {
+    match problem.code {
+        TLS_UNAVAILABLE | ENDPOINT_UNRESOLVED => exit::IO,
+        _ => exit::CONFIG,
+    }
+}
+
+fn fail(args: &ServeArgs, problem: Problem) -> u8 {
+    let code = exit_code(&problem);
+    output::problems(args.output, &[problem]);
+    code
+}
+
 pub fn run(args: &ServeArgs) -> u8 {
     let config = match config_file::load(&args.config) {
         Ok(config) => config,
@@ -206,6 +221,12 @@ pub fn run(args: &ServeArgs) -> u8 {
             json!({ "level": "warn", "code": warning.code, "pointer": warning.pointer, "message": warning.message })
         );
     }
+
+    // Certificates and keys are checked before any socket is bound.
+    let tls = match listener_tls(&config.listeners) {
+        Ok(tls) => tls,
+        Err(problem) => return fail(args, problem),
+    };
 
     install_panic_hook();
 
@@ -230,13 +251,10 @@ pub fn run(args: &ServeArgs) -> u8 {
         .collect();
     let snapshot = match Snapshot::prepare(config, 1) {
         Ok(snapshot) => snapshot,
-        Err(problem) => {
-            output::problems(args.output, &[problem]);
-            return exit::IO;
-        }
+        Err(problem) => return fail(args, problem),
     };
     let store = Arc::new(SnapshotStore::new(snapshot));
-    let server = build_server(store, AccessLog::start(ACCESS_LOG_CAPACITY));
+    let server = build_server(store, AccessLog::start(ACCESS_LOG_CAPACITY), tls);
     eprintln!(
         "{}",
         json!({ "level": "info", "event": "starting", "generation": 1, "listeners": listeners })

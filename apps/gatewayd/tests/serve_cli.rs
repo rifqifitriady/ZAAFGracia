@@ -175,3 +175,59 @@ fn serve_reports_overlapping_listener_addresses() {
     assert_eq!(error["code"], "LISTENER_UNAVAILABLE");
     assert_eq!(error["pointer"], "/spec/listeners/1/address");
 }
+
+/// The minimal example with a free listener port and an HTTPS listener whose
+/// certificate and key files are `cert` and `key`.
+fn https_doc(cert: &Path, key: &Path) -> Value {
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway-minimal.json")).unwrap()).unwrap();
+    let free = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    doc["spec"]["listeners"][0]["address"] = json!(free.to_string());
+    doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+    doc["spec"]["listeners"][0]["tls"] = json!({
+        "certificate_file": cert.to_str().unwrap(),
+        "private_key_file": key.to_str().unwrap(),
+    });
+    doc
+}
+
+#[test]
+fn serve_reports_missing_listener_certificate_with_exit_3() {
+    let missing = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-such-cert.pem");
+    let path = temp_config("tls-missing.json", &https_doc(&missing, &missing));
+    let out = gatewayd_with_timeout(&[
+        "serve",
+        "--config",
+        path.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    let error = &stdout_json(&out)["errors"][0];
+    assert_eq!(error["code"], "TLS_UNAVAILABLE");
+    assert_eq!(error["pointer"], "/spec/listeners/0/tls/certificate_file");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("no-such-cert"));
+}
+
+#[test]
+fn serve_reports_unusable_listener_certificate_with_exit_1() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("serve_cli");
+    std::fs::create_dir_all(&dir).unwrap();
+    let garbage = dir.join("garbage.pem");
+    std::fs::write(&garbage, "not a certificate").unwrap();
+    let path = temp_config("tls-garbage.json", &https_doc(&garbage, &garbage));
+    let out = gatewayd_with_timeout(&[
+        "serve",
+        "--config",
+        path.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let error = &stdout_json(&out)["errors"][0];
+    assert_eq!(error["code"], "TLS_INVALID");
+    assert_eq!(error["pointer"], "/spec/listeners/0/tls/certificate_file");
+}
