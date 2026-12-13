@@ -161,6 +161,18 @@ fn cache_serves_keys_until_max_stale_then_fails_closed() {
 }
 
 #[test]
+fn refresh_is_due_before_keys_go_stale() {
+    // max_stale below refresh: refetch when the keys would go stale, not
+    // only at the refresh interval, so a healthy issuer never yields 503.
+    let cache = JwksCache::new(300, 60);
+    let t0 = Instant::now();
+    cache.store(one_key_set(), t0);
+    assert!(!cache.refresh_due(t0 + Duration::from_secs(59)));
+    assert!(cache.refresh_due(t0 + Duration::from_secs(60)));
+    assert!(cache.keys(t0 + Duration::from_secs(60)).is_some());
+}
+
+#[test]
 fn refresh_is_due_after_the_refresh_interval() {
     let cache = JwksCache::new(300, 900);
     let t0 = Instant::now();
