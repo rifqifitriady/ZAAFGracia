@@ -3,6 +3,8 @@
 //! A gateway must never look like it protects a route with a policy it does
 //! not run, so `serve` refuses configurations that bind unavailable
 //! capabilities, and warns about configured values it does not apply yet.
+//! Every capability a route can bind (JWT and rate-limit policies, Lua
+//! plugins) is enforced by this build, so nothing is refused today.
 
 use gateway_config::{CompiledConfig, ListenerProtocol, Problem};
 
@@ -10,20 +12,12 @@ pub const CAPABILITY_UNAVAILABLE: &str = "CAPABILITY_UNAVAILABLE";
 pub const NOT_ENFORCED: &str = "NOT_ENFORCED";
 
 /// Problems that make the configuration unservable by this build.
-pub fn unavailable_capabilities(config: &CompiledConfig) -> Vec<Problem> {
-    let mut problems = Vec::new();
-    let mut add = |pointer: String, message: &str| {
-        problems.push(Problem::new(CAPABILITY_UNAVAILABLE, pointer, message));
-    };
-    for (i, r) in config.routes.iter().enumerate() {
-        if !r.plugin_ids.is_empty() {
-            add(
-                format!("/spec/routes/{i}/plugin_ids"),
-                "Lua plugins are not available in this build (planned for V5); remove them to serve",
-            );
-        }
-    }
-    problems
+///
+/// Empty since V5: JWT and rate-limit policies (V4) and Lua plugins (V5)
+/// are all enforced. Kept so `serve` and `check` stay ready for the next
+/// capability that compiles before it can be enforced.
+pub fn unavailable_capabilities(_config: &CompiledConfig) -> Vec<Problem> {
+    Vec::new()
 }
 
 /// Configured values that are accepted but not applied yet.
@@ -80,12 +74,18 @@ pub fn startup_warnings(config: &CompiledConfig) -> Vec<Problem> {
             ));
         }
     }
-    for i in 0..spec.plugins.len() {
-        warnings.push(Problem::new(
-            NOT_ENFORCED,
-            format!("/spec/plugins/{i}"),
-            "plugin is defined but not bound to any route and is not loaded",
-        ));
+    for (i, plugin) in spec.plugins.iter().enumerate() {
+        if !config
+            .routes
+            .iter()
+            .any(|r| r.plugin_ids.contains(&plugin.id))
+        {
+            warnings.push(Problem::new(
+                NOT_ENFORCED,
+                format!("/spec/plugins/{i}"),
+                "plugin is defined but not bound to any route and is not loaded",
+            ));
+        }
     }
     warnings
 }

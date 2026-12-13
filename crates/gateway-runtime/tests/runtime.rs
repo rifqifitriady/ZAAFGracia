@@ -1,7 +1,7 @@
 use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
 use gateway_runtime::{
-    CAPABILITY_UNAVAILABLE, ENDPOINT_UNRESOLVED, NOT_ENFORCED, Snapshot, SnapshotStore,
-    StaleGeneration, startup_warnings, unavailable_capabilities,
+    ENDPOINT_UNRESOLVED, NOT_ENFORCED, Snapshot, SnapshotStore, StaleGeneration, startup_warnings,
+    unavailable_capabilities,
 };
 use serde_json::{Value, json};
 
@@ -28,11 +28,32 @@ fn minimal_example_is_servable() {
 }
 
 #[test]
-fn policies_are_servable_and_plugins_are_refused() {
-    assert!(unavailable_capabilities(&compile(&example("gateway-jwt.json"))).is_empty());
-    let lua = unavailable_capabilities(&compile(&example("gateway-lua.json")));
-    assert!(lua.iter().all(|p| p.code == CAPABILITY_UNAVAILABLE));
-    assert_eq!(pointers(&lua), ["/spec/routes/0/plugin_ids"]);
+fn every_example_is_servable() {
+    for name in [
+        "gateway.json",
+        "gateway-minimal.json",
+        "gateway-jwt.json",
+        "gateway-lua.json",
+    ] {
+        let unavailable = unavailable_capabilities(&compile(&example(name)));
+        assert!(
+            unavailable.is_empty(),
+            "{name}: {:?}",
+            pointers(&unavailable)
+        );
+    }
+}
+
+#[test]
+fn plugins_on_routes_are_servable_and_only_unbound_plugins_warn() {
+    let mut doc = example("gateway-lua.json");
+    let config = compile(&doc);
+    assert!(unavailable_capabilities(&config).is_empty());
+    assert!(!pointers(&startup_warnings(&config)).contains(&"/spec/plugins/0"));
+
+    doc["spec"]["routes"][0]["plugin_ids"] = json!([]);
+    let unbound = startup_warnings(&compile(&doc));
+    assert!(pointers(&unbound).contains(&"/spec/plugins/0"));
 }
 
 #[test]
