@@ -54,6 +54,8 @@ pub struct RequestCtx {
     error: Option<&'static str>,
     body_limit: u64,
     body_bytes: u64,
+    /// The request opens a long-lived stream (see `is_stream_request`).
+    stream: bool,
     _permit: Option<InFlightPermit>,
 }
 
@@ -74,6 +76,7 @@ impl ProxyHttp for GatewayProxy {
             error: None,
             body_limit,
             body_bytes: 0,
+            stream: false,
             _permit: None,
         }
     }
@@ -110,6 +113,13 @@ impl ProxyHttp for GatewayProxy {
         if let Some(route_limit) = route.max_body_bytes {
             ctx.body_limit = ctx.body_limit.min(route_limit);
         }
+        ctx.stream = is_stream_request(session.req_header());
+        if ctx.stream {
+            // Pingora's 60 s default would end a quiet WebSocket client
+            // early. No-op for HTTP/2 downstreams, which have no read timeout.
+            let idle = snapshot.config().native.spec.timeouts.stream_idle();
+            session.set_read_timeout(Some(Duration::from_millis(idle)));
+        }
 
         let declared = session
             .req_header()
@@ -125,11 +135,15 @@ impl ProxyHttp for GatewayProxy {
 
     async fn request_body_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         body: &mut Option<Bytes>,
         _end_of_stream: bool,
         ctx: &mut RequestCtx,
     ) -> Result<()> {
+        // After a 101 the bytes are WebSocket frames, not a request body.
+        if session.was_upgraded() {
+            return Ok(());
+        }
         if let Some(chunk) = body {
             ctx.body_bytes += chunk.len() as u64;
             if ctx.body_bytes > ctx.body_limit {
@@ -152,14 +166,33 @@ impl ProxyHttp for GatewayProxy {
         let upstream = snapshot.pick(&snapshot.config().routes[index]);
         let timeouts = snapshot.config().native.spec.timeouts;
 
-        let mut peer = HttpPeer::new(upstream.address, false, String::new());
-        peer.options.connection_timeout = Some(Duration::from_millis(timeouts.connect_ms));
-        peer.options.read_timeout = Some(Duration::from_millis(timeouts.upstream_header_ms));
-        peer.options.idle_timeout = Some(Duration::from_millis(timeouts.idle_ms));
-        if upstream.backend.protocol == BackendProtocol::Http2 {
-            // Plaintext peer with H2-only ALPN: Pingora speaks h2c.
-            peer.options.alpn = ALPN::H2;
+        let tls = upstream.backend.tls.as_ref();
+        let sni = tls.map(|t| t.server_name.clone()).unwrap_or_default();
+        if !tls_sni_is_valid(tls.is_some(), &sni) {
+            // Pingora's connector skips verification on an empty SNI.
+            return Error::e_explain(ErrorType::InternalError, "TLS backend without an SNI");
         }
+        let mut peer = HttpPeer::new(upstream.address, tls.is_some(), sni);
+        peer.options.connection_timeout = Some(Duration::from_millis(timeouts.connect_ms));
+        // Pingora 0.9.1 applies one read timeout to the response head and to
+        // every body read, fixed before the request is sent, so a stream
+        // request gets the stream idle limit for both.
+        let read_ms = if ctx.stream {
+            timeouts.stream_idle()
+        } else {
+            timeouts.upstream_header_ms
+        };
+        peer.options.read_timeout = Some(Duration::from_millis(read_ms));
+        peer.options.idle_timeout = Some(Duration::from_millis(timeouts.idle_ms));
+        // `verify_cert` and `verify_hostname` keep Pingora's default (true);
+        // a non-empty SNI is what turns verification on.
+        peer.options.ca = upstream.ca.cloned();
+        peer.group_key = upstream.pool_key;
+        peer.options.alpn = match upstream.backend.protocol {
+            // Plaintext peer with H2-only ALPN: Pingora speaks h2c.
+            BackendProtocol::Http2 => ALPN::H2,
+            BackendProtocol::Http1 => ALPN::H1,
+        };
         ctx.backend_id = Some(upstream.backend.id.clone());
         ctx.upstream = Some(upstream.address);
         Ok(Box::new(peer))
@@ -252,6 +285,12 @@ impl ProxyHttp for GatewayProxy {
     }
 }
 
+/// A TLS peer needs a non-empty SNI: Pingora's connector turns certificate
+/// and hostname verification off when the SNI is empty.
+fn tls_sni_is_valid(tls: bool, sni: &str) -> bool {
+    !tls || !sni.is_empty()
+}
+
 /// Maps a proxy failure to the gateway status and error code.
 /// Status 0 means the client is gone and no response can be written.
 pub fn classify(e: &Error) -> (u16, &'static str) {
@@ -260,6 +299,10 @@ pub fn classify(e: &Error) -> (u16, &'static str) {
     match e.etype() {
         HTTPStatus(413) => (413, "body_too_large"),
         HTTPStatus(code) => (*code, "gateway_error"),
+        TLSHandshakeFailure | InvalidCert | HandshakeError | TLSWantX509Lookup if upstream => {
+            (502, "upstream_tls")
+        }
+        TLSHandshakeTimedout if upstream => (504, "upstream_timeout"),
         ConnectTimedout | ReadTimedout | WriteTimedout if upstream => (504, "upstream_timeout"),
         ConnectRefused | ConnectNoRoute | ConnectError | SocketError | ConnectionClosed
         | ReadError | WriteError
@@ -299,13 +342,19 @@ const FORWARDING_HEADERS: [&str; 5] = [
 ];
 
 /// True when any segment of the raw path is `.` or `..`, including
-/// percent-encoded dots (`%2e`, any case). Nothing else is decoded.
+/// percent-encoded dots (`%2e`, any case). A `;` parameter (`..;x`, also as
+/// `%3b`) ends the segment, as servlet containers treat it. Nothing else is
+/// decoded.
 fn has_dot_segment(path: &str) -> bool {
     path.split('/').any(|segment| {
         let mut decoded = String::with_capacity(segment.len());
         let mut rest = segment;
         while !rest.is_empty() {
+            if rest.starts_with(';') {
+                break;
+            }
             match rest.get(..3) {
+                Some(p) if p.eq_ignore_ascii_case("%3b") => break,
                 Some(p) if p.eq_ignore_ascii_case("%2e") => {
                     decoded.push('.');
                     rest = &rest[3..];
@@ -348,6 +397,33 @@ async fn respond(
         session.write_response_body(Some(body), true).await?;
     }
     Ok(true)
+}
+
+/// True when the request asks for a long-lived stream: a WebSocket upgrade
+/// (`Upgrade: websocket`), a gRPC call (`content-type: application/grpc*`)
+/// or an SSE subscription (`Accept: text/event-stream`). Decided from the
+/// request because the upstream read timeout is fixed before it is sent.
+fn is_stream_request(request: &RequestHeader) -> bool {
+    let values = |name: &'static str| {
+        request
+            .headers
+            .get_all(name)
+            .into_iter()
+            .filter_map(|v| v.to_str().ok())
+    };
+    let has_token = |name: &'static str, token: &str| {
+        values(name).any(|v| {
+            v.split(',').any(|item| {
+                let media = item.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case(token)
+            })
+        })
+    };
+    let grpc = values("content-type").next().is_some_and(|v| {
+        v.get(..16)
+            .is_some_and(|p| p.eq_ignore_ascii_case("application/grpc"))
+    });
+    has_token("upgrade", "websocket") || grpc || has_token("accept", "text/event-stream")
 }
 
 fn request_meta(request: &RequestHeader, listener_id: &str) -> Option<RequestMeta> {
@@ -397,8 +473,72 @@ fn next_request_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_dot_segment, sanitize_forwarding_headers};
+    use super::{
+        classify, has_dot_segment, is_stream_request, sanitize_forwarding_headers, tls_sni_is_valid,
+    };
     use pingora::http::RequestHeader;
+    use pingora::{Error, ErrorType};
+
+    fn request(headers: &[(&str, &str)]) -> RequestHeader {
+        let mut request = RequestHeader::build("GET", b"/api", None).unwrap();
+        for (name, value) in headers {
+            request.append_header(name.to_string(), *value).unwrap();
+        }
+        request
+    }
+
+    #[test]
+    fn stream_requests_are_websocket_grpc_or_sse() {
+        for headers in [
+            &[("upgrade", "websocket"), ("connection", "upgrade")][..],
+            &[("upgrade", "WebSocket")],
+            &[("upgrade", "h2c, websocket")],
+            &[("content-type", "application/grpc")],
+            &[("content-type", "application/grpc+proto")],
+            &[("content-type", "Application/GRPC-web")],
+            &[("accept", "text/event-stream")],
+            &[("accept", "text/html, Text/Event-Stream;q=0.9")],
+        ] {
+            assert!(is_stream_request(&request(headers)), "{headers:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_requests_are_not_streams() {
+        for headers in [
+            &[][..],
+            &[("accept", "application/json")],
+            &[("accept", "text/event-streamx")],
+            &[("content-type", "application/json")],
+            &[("content-type", "application/grp")],
+            &[("upgrade", "h2c")],
+            &[("x-upgrade", "websocket")],
+        ] {
+            assert!(!is_stream_request(&request(headers)), "{headers:?}");
+        }
+    }
+
+    #[test]
+    fn upstream_tls_failures_are_502_upstream_tls() {
+        for etype in [
+            ErrorType::TLSHandshakeFailure,
+            ErrorType::InvalidCert,
+            ErrorType::HandshakeError,
+            ErrorType::TLSWantX509Lookup,
+        ] {
+            let e = Error::explain(etype, "handshake").into_up();
+            assert_eq!(classify(&e), (502, "upstream_tls"));
+        }
+        let timeout = Error::explain(ErrorType::TLSHandshakeTimedout, "slow").into_up();
+        assert_eq!(classify(&timeout), (504, "upstream_timeout"));
+    }
+
+    #[test]
+    fn tls_peer_requires_a_non_empty_sni() {
+        assert!(!tls_sni_is_valid(true, ""));
+        assert!(tls_sni_is_valid(true, "echo.internal"));
+        assert!(tls_sni_is_valid(false, ""));
+    }
 
     #[test]
     fn detects_literal_and_encoded_dot_segments() {
@@ -413,6 +553,13 @@ mod tests {
             "/api/%2E./x",
             "/api/%2e/x",
             "/api/x/%2e%2E",
+            "/api/..;/admin",
+            "/api/..;jsessionid=x/admin",
+            "/api/.;x/y",
+            "/api/%2e%2e;x/admin",
+            "/api/..%3b/admin",
+            "/api/..%3B/admin",
+            "/api/x/..;",
         ] {
             assert!(has_dot_segment(path), "{path}");
         }
@@ -433,6 +580,11 @@ mod tests {
             "/api//double//slash",
             "/api/%2",
             "/api/é/%2ex",
+            "/api/a;b/c",
+            "/api/;/x",
+            "/api/...;x",
+            "/api/x..;y",
+            "/api/%3b../x",
         ] {
             assert!(!has_dot_segment(path), "{path}");
         }
