@@ -1,4 +1,5 @@
 mod admin;
+mod admin_client;
 mod check;
 mod cli;
 mod config_file;
@@ -20,6 +21,8 @@ fn main() -> ExitCode {
         Command::Check(args) => check::run(&args),
         Command::Explain(args) => explain::run(&args),
         Command::Serve(args) => serve::run(&args),
+        Command::Reload(args) => admin_client::run(&args, "POST", "/v1/reload"),
+        Command::Status(args) => admin_client::run(&args, "GET", "/v1/status"),
     };
     ExitCode::from(code)
 }
