@@ -76,10 +76,10 @@
   overflow-x: auto;
   padding: 0 var(--space-2) var(--space-3);
   margin: 0 calc(-1 * var(--space-2));
-  filter: drop-shadow(0 1px 1px rgb(32 26 50 / 5%)) drop-shadow(0 6px 14px rgb(32 26 50 / 6%));
+  filter: var(--shadow-ticket);
 }
 .table {
-  --notch: 9px;
+  --notch: var(--ticket-notch);
   width: 100%;
   border-collapse: separate;
   border-spacing: 0 var(--space-3);
@@ -158,10 +158,10 @@
   margin: 0;
   padding: 0;
   gap: var(--space-3);
-  filter: drop-shadow(0 1px 1px rgb(32 26 50 / 5%)) drop-shadow(0 6px 14px rgb(32 26 50 / 6%));
+  filter: var(--shadow-ticket);
 }
 .cards li {
-  --notch: 9px;
+  --notch: var(--ticket-notch);
   display: grid;
   gap: var(--space-1);
   padding: var(--space-4) var(--space-6);

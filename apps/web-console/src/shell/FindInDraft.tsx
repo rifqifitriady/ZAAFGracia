@@ -69,7 +69,8 @@ export function FindInDraft() {
       selectedKey={null}
       onSelectionChange={open}
       menuTrigger="input"
-      allowsEmptyCollection
+      // The empty state shows only while there is a query, so clearing the query after a pick closes the list.
+      allowsEmptyCollection={needle !== ''}
     >
       <Label className="visually-hidden">{strings.shell.find}</Label>
       <div className={styles.field}>
