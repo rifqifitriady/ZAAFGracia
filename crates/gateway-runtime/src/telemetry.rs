@@ -1,14 +1,14 @@
-//! The `Telemetry` used by `gatewayd serve`: metrics plus event lines.
+//! The `Telemetry` used by `gatewayd serve`: it feeds the metrics registry.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gateway_telemetry::{Metrics, Observation, StreamGuard};
-use serde_json::json;
 
-use crate::events::{Level, Telemetry, emit};
+use crate::events::Telemetry;
 
-/// Feeds the metrics registry and writes reload-related events.
+/// Feeds the metrics registry. The reload work (V6) writes the `state_reset`
+/// and `generation_drained` event lines itself, so those hooks stay no-ops.
 pub struct GatewayTelemetry {
     metrics: Arc<Metrics>,
 }
@@ -29,22 +29,6 @@ impl Telemetry for GatewayTelemetry {
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64());
         self.metrics.reload_result(result, now);
-    }
-
-    fn state_reset(&self, kind: &'static str, id: &str) {
-        emit(
-            Level::Info,
-            "state_reset",
-            json!({ "kind": kind, "id": id }),
-        );
-    }
-
-    fn generation_drained(&self, generation: u64) {
-        emit(
-            Level::Info,
-            "generation_drained",
-            json!({ "generation": generation }),
-        );
     }
 
     fn retained_generations(&self, count: u64) {
