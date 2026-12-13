@@ -94,7 +94,7 @@ def backend(backend_id: str, *addresses: str, protocol: str = "HTTP1", tls: dict
 
 
 class Gateway:
-    def __init__(self, config: dict, workdir: Path):
+    def __init__(self, config: dict, workdir: Path, env: dict[str, str] | None = None):
         listener = config["spec"]["listeners"][0]
         self.port = int(listener["address"].rsplit(":", 1)[1])
         scheme = "https" if listener["protocol"] == "HTTPS" else "http"
@@ -107,6 +107,7 @@ class Gateway:
             [str(gatewayd_bin()), "serve", "--config", str(config_path)],
             stdout=subprocess.DEVNULL,
             stderr=self._log,
+            env={**os.environ, **(env or {})},
         )
         # Wait for serve's own readiness line, not for a TCP connect: the
         # startup probe sockets also accept connections. stderr goes to a file,
@@ -139,8 +140,8 @@ class Gateway:
 def start_gateway(tmp_path):
     started: list[Gateway] = []
 
-    def start(config: dict) -> Gateway:
-        gw = Gateway(config, tmp_path)
+    def start(config: dict, env: dict[str, str] | None = None) -> Gateway:
+        gw = Gateway(config, tmp_path, env)
         started.append(gw)
         return gw
 
