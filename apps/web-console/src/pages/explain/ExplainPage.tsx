@@ -1,3 +1,4 @@
+import { CircleCheck } from 'lucide-react';
 import { useId, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router';
 import { ApiError, endsSession } from '../../api/client';
@@ -6,6 +7,7 @@ import { useDraft } from '../../draft/DraftProvider';
 import { strings } from '../../i18n/strings';
 import { useLocalSync } from '../../local/LocalSync';
 import { routePath } from '../../paths';
+import { Badge } from '../../ui/Badge';
 import { Button } from '../../ui/Button';
 import f from '../../ui/forms.module.css';
 import { PageHeader } from '../../ui/PageHeader';
@@ -56,7 +58,7 @@ export function ExplainPage() {
     return (
       <>
         <PageHeader title={t.title} />
-        <p>{t.requiresLocal}</p>
+        <p className={styles.intro}>{t.requiresLocal}</p>
       </>
     );
   }
@@ -82,7 +84,9 @@ export function ExplainPage() {
   return (
     <>
       <PageHeader title={t.title} />
-      <p className={styles.note}>{t.intro}</p>
+      <p className={styles.intro}>{t.intro}</p>
+      <div className={styles.layout}>
+      <div className={styles.formColumn}>
       <form className={f.form} onSubmit={onSubmit} noValidate>
         <fieldset className={f.fieldset}>
           <legend className="visually-hidden">{t.title}</legend>
@@ -162,18 +166,23 @@ export function ExplainPage() {
       </form>
 
       {outcome.kind === 'error' && (
-        <p role="alert" className={styles.error}>
+        <p role="alert" className={styles.formError}>
           {outcome.message}
         </p>
       )}
-      <div aria-live="polite">
-        {outcome.kind === 'done' &&
+      </div>
+      <div aria-live="polite" className={styles.answer}>
+        {outcome.kind === 'done' ? (
           // A result describes one saved version; once the draft moves on it is not shown.
-          (outcome.result.version === local.serverVersion && local.saveStatus === 'saved' ? (
+          outcome.result.version === local.serverVersion && local.saveStatus === 'saved' ? (
             <ExplainResult id={resultId} result={outcome.result} />
           ) : (
-            <p className={styles.note}>{t.stale}</p>
-          ))}
+            <p className={styles.waiting}>{t.stale}</p>
+          )
+        ) : (
+          <p className={styles.waiting}>{t.waiting}</p>
+        )}
+      </div>
       </div>
     </>
   );
@@ -183,12 +192,12 @@ function ExplainResult({ id, result }: { id: string; result: ExplainResponse }) 
   return (
     <section className={styles.result} aria-labelledby={id}>
       <h2 id={id}>{t.resultHeading}</h2>
-      <p className={styles.note}>
+      <p className={styles.resultNote}>
         {t.noTraffic} {t.forVersion(result.version)}.
       </p>
       {!result.valid ? (
         <>
-          <p className={styles.error}>{t.invalidDraft}</p>
+          <p className={styles.resultError}>{t.invalidDraft}</p>
           <ul>
             {result.errors.map((e, index) => (
               <li key={`${index}-${e.pointer}-${e.code}`}>
@@ -200,6 +209,12 @@ function ExplainResult({ id, result }: { id: string; result: ExplainResponse }) 
       ) : !result.matched || !result.route_id ? (
         <p>{t.noMatch}</p>
       ) : (
+        <>
+        <p>
+          <Badge tone="success" icon={<CircleCheck aria-hidden="true" />}>
+            {t.matched}
+          </Badge>
+        </p>
         <dl className={styles.facts}>
           <dt>{t.route}</dt>
           <dd>
@@ -216,6 +231,7 @@ function ExplainResult({ id, result }: { id: string; result: ExplainResponse }) 
               .join(', ')}
           </dd>
         </dl>
+        </>
       )}
     </section>
   );

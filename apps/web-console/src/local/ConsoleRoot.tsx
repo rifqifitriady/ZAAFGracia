@@ -9,6 +9,7 @@ import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { createUnsavedForms, UnsavedFormsContext } from '../ui/unsavedForms';
 import styles from './AuthPage.module.css';
+import { AuthLayout } from './AuthLayout';
 import { ChangePasswordPage } from './ChangePasswordPage';
 import { LocalSyncProvider } from './LocalSync';
 import { LoginPage } from './LoginPage';
@@ -220,14 +221,14 @@ function LocalConsole({ api }: { api: ConsoleApi }) {
   switch (mode.kind) {
     case 'checking':
       page = (
-        <main className={styles.page}>
+        <AuthLayout>
           <div className={styles.card}>
             <h1 className={styles.title}>{strings.local.checkingTitle}</h1>
             <p role="status" className={styles.intro}>
               {strings.local.connecting}
             </p>
           </div>
-        </main>
+        </AuthLayout>
       );
       break;
     case 'example':
@@ -301,7 +302,7 @@ function FailedPage({ message, onRetry }: { message: string; onRetry: () => Prom
     }
   };
   return (
-    <main className={styles.page}>
+    <AuthLayout>
       <div className={styles.card}>
         <h1 className={styles.title}>{strings.local.failedTitle}</h1>
         <p role="alert" className={styles.error}>
@@ -311,6 +312,6 @@ function FailedPage({ message, onRetry }: { message: string; onRetry: () => Prom
           {retrying ? strings.local.retrying : strings.local.retry}
         </Button>
       </div>
-    </main>
+    </AuthLayout>
   );
 }

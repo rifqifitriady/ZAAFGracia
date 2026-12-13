@@ -303,6 +303,7 @@ export const strings = {
   auth: {
     signInTitle: 'Sign in to ZAAF Gracia',
     signInIntro: 'Local console administrator.',
+    panelNote: 'Local console, served on 127.0.0.1 only',
     username: 'Username',
     password: 'Password',
     signIn: 'Sign in',
@@ -371,6 +372,7 @@ export const strings = {
     submit: 'Explain request',
     running: 'Explaining…',
     noTraffic: 'No traffic was sent. This is a static evaluation of the draft.',
+    waiting: 'The route the draft selects appears here after you explain a request.',
     resultHeading: 'Result',
     forVersion: (version: number) => `Draft version ${version}`,
     matched: 'Matched',

@@ -5,6 +5,7 @@ import { strings } from '../i18n/strings';
 import { Button } from '../ui/Button';
 import f from '../ui/forms.module.css';
 import styles from './AuthPage.module.css';
+import { AuthLayout } from './AuthLayout';
 import { changePasswordFailure, type AuthFailure, type PasswordField } from './authErrors';
 import { MAX_PASSWORD_LENGTH } from './LoginPage';
 import { useLockout } from './useLockout';
@@ -80,9 +81,8 @@ export function ChangePasswordPage({
   });
 
   return (
-    <main className={styles.page}>
+    <AuthLayout>
       <form className={styles.card} onSubmit={onSubmit}>
-        <p className={styles.brand}>{strings.product}</p>
         <h1 ref={headingRef} tabIndex={-1} className={styles.title}>
           {t.changeTitle}
         </h1>
@@ -145,6 +145,6 @@ export function ChangePasswordPage({
           {strings.local.logout}
         </Button>
       </form>
-    </main>
+    </AuthLayout>
   );
 }
