@@ -90,7 +90,12 @@ pub fn validate(
     }
     if let Some(typ) = header.get("typ") {
         let typ = typ.as_str().ok_or(JwtError::UnsupportedType)?;
-        let typ = typ.strip_prefix("application/").unwrap_or(typ);
+        // Media types are case-insensitive (RFC 7515 section 4.1.9).
+        const PREFIX: &str = "application/";
+        let typ = match typ.get(..PREFIX.len()) {
+            Some(prefix) if prefix.eq_ignore_ascii_case(PREFIX) => &typ[PREFIX.len()..],
+            _ => typ,
+        };
         if !(typ.eq_ignore_ascii_case("jwt") || typ.eq_ignore_ascii_case("at+jwt")) {
             return Err(JwtError::UnsupportedType);
         }
@@ -142,16 +147,23 @@ pub fn validate(
     if numeric_date(&claims, "iat")?.is_some_and(|iat| iat > now + skew) {
         return Err(JwtError::IssuedInFuture);
     }
+    // Later steps may carry the subject into headers or log lines, so control
+    // characters (CR, LF, NUL, tab, DEL and the C1 range) are refused.
     let subject = claims
         .get("sub")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.len() <= MAX_SUBJECT_BYTES)
+        .filter(|s| !s.chars().any(char::is_control))
         .ok_or(JwtError::MissingSubject)?;
     Ok(Claims {
         subject: subject.to_string(),
     })
 }
 
+/// A base64url JSON object. A member name that appears twice resolves to
+/// its last value (RFC 7515 section 4 permits this); the signature covers
+/// the exact bytes, so only the issuer can produce such a token. Rejecting
+/// duplicates would need a direct `serde` dependency for a custom visitor.
 fn json_object(segment: &str) -> Result<Map<String, Value>, JwtError> {
     let bytes = URL_SAFE_NO_PAD
         .decode(segment)
