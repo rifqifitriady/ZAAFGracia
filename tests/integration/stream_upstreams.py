@@ -18,13 +18,16 @@ GRPC_SERVICE = "zaaf.test.Echo"
 
 
 class GrpcUpstream:
-    """`/zaaf.test.Echo/{Unary,ClientStream,ServerStream,Bidi,Hang}`.
+    """`/zaaf.test.Echo/{Unary,ClientStream,ServerStream,StreamThenFail,Bidi,Hang}`.
 
     - Unary echoes the request; `fail` aborts with NOT_FOUND; `sleep:<ms>`
       waits first. The deadline the server saw is appended to `deadlines`.
     - ClientStream joins every request message.
     - ServerStream sends `msg-0..msg-<n-1>` for request `<n>`, `gap` seconds
       apart, with trailing metadata `x-stream-trailer: done`.
+    - StreamThenFail sends `before-failure`, then ends with RESOURCE_EXHAUSTED
+      "quota used up" and trailing metadata `x-stream-trailer: after-data`
+      (status in trailers after DATA, not Trailers-Only).
     - Bidi echoes each message as it arrives.
     - Hang sets `hang_started`, waits until the call is cancelled, then sets
       `cancelled`.
@@ -41,6 +44,7 @@ class GrpcUpstream:
             "Unary": grpc.unary_unary_rpc_method_handler(self._unary),
             "ClientStream": grpc.stream_unary_rpc_method_handler(self._client_stream),
             "ServerStream": grpc.unary_stream_rpc_method_handler(self._server_stream),
+            "StreamThenFail": grpc.unary_stream_rpc_method_handler(self._stream_then_fail),
             "Bidi": grpc.stream_stream_rpc_method_handler(self._bidi),
             "Hang": grpc.unary_unary_rpc_method_handler(self._hang),
         }
@@ -76,6 +80,12 @@ class GrpcUpstream:
             if i:
                 time.sleep(self.gap)
             yield f"msg-{i}".encode()
+
+    def _stream_then_fail(self, request: bytes, context: grpc.ServicerContext):
+        context.set_trailing_metadata((("x-stream-trailer", "after-data"),))
+        context.set_code(grpc.StatusCode.RESOURCE_EXHAUSTED)
+        context.set_details("quota used up")
+        yield b"before-failure"
 
     def _bidi(self, requests, context):
         for message in requests:
