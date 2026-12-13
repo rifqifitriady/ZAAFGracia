@@ -273,3 +273,68 @@ fn precedence_order_is_exact_then_longer_path_then_predicates_then_config_order(
         ["exact", "long", "short-header", "short", "short-again"]
     );
 }
+
+#[test]
+fn https_listener_keeps_its_tls_files() {
+    let mut doc = common::minimal();
+    doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+    doc["spec"]["listeners"][0]["tls"] =
+        json!({ "certificate_file": "/etc/gw/cert.pem", "private_key_file": "/etc/gw/key.pem" });
+    let compiled = compile(&doc).unwrap();
+    let tls = compiled.listeners[0].tls.as_ref().unwrap();
+    assert_eq!(tls.certificate_file, "/etc/gw/cert.pem");
+    assert_eq!(tls.private_key_file, "/etc/gw/key.pem");
+}
+
+#[test]
+fn http_listener_has_no_tls_even_with_a_tls_block() {
+    let mut doc = common::minimal();
+    doc["spec"]["listeners"][0]["tls"] =
+        json!({ "certificate_file": "c.pem", "private_key_file": "k.pem" });
+    assert!(compile(&doc).unwrap().listeners[0].tls.is_none());
+}
+
+#[test]
+fn backend_tls_compiles_lowercase_server_name_and_ca_file() {
+    let mut doc = common::minimal();
+    doc["spec"]["backends"][0]["tls"] =
+        json!({ "enabled": true, "server_name": "Echo.Internal", "ca_file": "/etc/gw/ca.pem" });
+    let compiled = compile(&doc).unwrap();
+    assert_eq!(
+        compiled.backends[0].tls,
+        Some(gateway_config::CompiledBackendTls {
+            server_name: "echo.internal".into(),
+            ca_file: Some("/etc/gw/ca.pem".into()),
+        })
+    );
+}
+
+#[test]
+fn disabled_backend_tls_compiles_to_none() {
+    let mut doc = common::minimal();
+    doc["spec"]["backends"][0]["tls"] = json!({ "enabled": false, "server_name": "echo.internal" });
+    assert_eq!(compile(&doc).unwrap().backends[0].tls, None);
+}
+
+#[test]
+fn backend_server_name_must_be_a_dns_name() {
+    for name in [
+        "echo.internal:443",
+        "*.internal",
+        "bad_name.internal",
+        "[::1]",
+    ] {
+        let mut doc = common::minimal();
+        doc["spec"]["backends"][0]["tls"] = json!({ "enabled": true, "server_name": name });
+        let err = compile(&doc).unwrap_err();
+        assert_eq!(
+            codes_and_pointers(err.clone()),
+            [(
+                codes::INVALID_HOSTNAME,
+                "/spec/backends/0/tls/server_name".to_string()
+            )],
+            "{name}"
+        );
+        assert!(!err.problems[0].message.contains(name), "{name}");
+    }
+}

@@ -24,7 +24,7 @@ pub fn unavailable_capabilities(config: &CompiledConfig) -> Vec<Problem> {
         }
     }
     for (i, b) in config.backends.iter().enumerate() {
-        if b.tls_enabled {
+        if b.tls.is_some() {
             add(
                 format!("/spec/backends/{i}/tls/enabled"),
                 "upstream TLS is not available in this build (planned for V3)",
