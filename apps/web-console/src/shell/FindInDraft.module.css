@@ -1,0 +1,105 @@
+.find {
+  min-width: 0;
+}
+.field {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height);
+  padding: 0 var(--space-4) 0 var(--space-5);
+  /* A control boundary needs 3:1 (DESIGN_SYSTEM §2): control-border, not the separator colour. */
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  transition: border-color var(--transition-fast);
+}
+.field:hover {
+  border-color: var(--color-primary);
+}
+.field:focus-within {
+  border-color: var(--color-primary);
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+}
+.input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--color-ink);
+}
+/* The field draws the focus ring for its input. */
+.input:focus-visible {
+  outline: none;
+}
+.input::placeholder {
+  color: var(--color-muted);
+  opacity: 1;
+}
+.icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--color-muted);
+}
+.popover {
+  width: var(--trigger-width);
+  min-width: 260px;
+  max-width: calc(100vw - var(--space-8));
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+}
+.list {
+  display: grid;
+  gap: 2px;
+  max-height: 320px;
+  overflow-y: auto;
+  outline: none;
+}
+.item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  cursor: pointer;
+  outline: none;
+}
+.item[data-focused] {
+  background: var(--color-selection);
+}
+.item[data-focus-visible] {
+  outline: 2px solid var(--color-primary);
+  outline-offset: -2px;
+}
+.kind {
+  grid-row: span 2;
+  align-self: center;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-subtle);
+  color: var(--color-muted);
+  font-size: 12px;
+  line-height: 1.8;
+}
+.itemId {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.detail {
+  color: var(--color-muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.empty {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  color: var(--color-muted);
+}
+.placeholder {
+  color: var(--color-muted);
+}

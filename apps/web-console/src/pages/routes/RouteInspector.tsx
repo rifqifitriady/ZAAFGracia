@@ -1,4 +1,4 @@
-import { Pencil, Trash2, TriangleAlert } from 'lucide-react';
+import { ArrowRight, Pencil, Trash2, TriangleAlert, Waypoints } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router';
 import type { Route } from '../../contract/native-config';
@@ -14,11 +14,15 @@ import { ConfirmDialog } from '../../ui/ConfirmDialog';
 import { matchSummary, routeIndex, routeMethods } from './routeView';
 import styles from './RouteInspector.module.css';
 
+/** One stage of the request path; the list is ordered, so the position number is shown. */
 function Step({ label, children }: { label: string; children: ReactNode }) {
   return (
     <li className={styles.step}>
-      <span className={styles.stepLabel}>{label}</span>
-      <div className={styles.stepBody}>{children}</div>
+      <span className={styles.stepNumber} aria-hidden="true" />
+      <div className={styles.stepText}>
+        <span className={styles.stepLabel}>{label}</span>
+        <div className={styles.stepBody}>{children}</div>
+      </div>
     </li>
   );
 }
@@ -32,6 +36,9 @@ export function RouteInspector({ route }: { route: Route | undefined }) {
   if (!route) {
     return (
       <aside className={styles.inspector} aria-label={strings.routes.inspectorLabel}>
+        <span className={styles.emptyIcon} aria-hidden="true">
+          <Waypoints />
+        </span>
         <p className={styles.empty}>{strings.routes.inspectorEmpty}</p>
       </aside>
     );
@@ -47,11 +54,12 @@ export function RouteInspector({ route }: { route: Route | undefined }) {
           {route.id}
         </h2>
         <div className={styles.actions}>
-          <Link to={routeEditPath(route.id)} className={`${buttonStyles.button} ${buttonStyles.secondary}`}>
+          <Link to={routeEditPath(route.id)} className={`${buttonStyles.button} ${styles.editButton}`}>
             <Pencil aria-hidden="true" />
             {strings.routes.edit}
+            <ArrowRight aria-hidden="true" />
           </Link>
-          <Button variant="danger" onPress={() => setConfirmDelete(true)}>
+          <Button variant="danger" className={styles.deleteButton} onPress={() => setConfirmDelete(true)}>
             <Trash2 aria-hidden="true" />
             {strings.routes.delete}
           </Button>
