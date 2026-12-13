@@ -63,6 +63,15 @@ fn accepts_access_token_type_and_audience_lists() {
     let mut c = claims();
     c["aud"] = json!(["billing", "orders"]);
     assert!(check(&f, &common::sign(&h, &c, &f.key)).is_ok());
+    // Media types are case-insensitive, the `application/` prefix included.
+    for typ in [
+        "Application/JWT",
+        "APPLICATION/at+jwt",
+        "application/at+JWT",
+    ] {
+        h["typ"] = json!(typ);
+        assert!(check(&f, &common::sign(&h, &c, &f.key)).is_ok(), "{typ}");
+    }
     h.as_object_mut().unwrap().remove("typ");
     assert!(check(&f, &common::sign(&h, &c, &f.key)).is_ok());
 }
@@ -206,6 +215,18 @@ fn issuer_and_audience_come_from_the_policy() {
         check(&f, &common::sign(&header(), &c, &f.key)),
         Err(JwtError::WrongAudience)
     );
+    let mut c = claims();
+    c["aud"] = json!([]);
+    assert_eq!(
+        check(&f, &common::sign(&header(), &c, &f.key)),
+        Err(JwtError::WrongAudience)
+    );
+    let mut c = claims();
+    c["iss"] = json!("https://issuer.example.test/");
+    assert_eq!(
+        check(&f, &common::sign(&header(), &c, &f.key)),
+        Err(JwtError::WrongIssuer)
+    );
 }
 
 #[test]
@@ -252,6 +273,25 @@ fn not_before_and_issued_at_honour_clock_skew() {
 }
 
 #[test]
+fn numeric_dates_may_be_fractional_but_must_be_finite() {
+    let f = fixture();
+    let mut c = claims();
+    c["exp"] = json!(NOW as f64 + 0.5);
+    assert!(check(&f, &common::sign(&header(), &c, &f.key)).is_ok());
+    // 1e400 overflows f64: the payload is not valid JSON for the parser.
+    let raw = br#"{"iss":"https://issuer.example.test","aud":"orders","sub":"u","exp":1e400}"#;
+    let input = format!(
+        "{}.{}",
+        common::b64(&serde_json::to_vec(&header()).unwrap()),
+        common::b64(raw)
+    );
+    let mut signer = Signer::new(MessageDigest::sha256(), &f.key).unwrap();
+    signer.update(input.as_bytes()).unwrap();
+    let token = format!("{input}.{}", common::b64(&signer.sign_to_vec().unwrap()));
+    assert_eq!(check(&f, &token), Err(JwtError::Malformed));
+}
+
+#[test]
 fn requires_a_subject() {
     let f = fixture();
     let mut c = claims();
@@ -265,22 +305,34 @@ fn requires_a_subject() {
         check(&f, &common::sign(&header(), &c, &f.key)),
         Err(JwtError::MissingSubject)
     );
+    // Later steps may put the subject in headers or logs.
+    for sub in ["user\r\nx-admin: 1", "a\u{0}b", "tab\there", "del\u{7f}"] {
+        c["sub"] = json!(sub);
+        assert_eq!(
+            check(&f, &common::sign(&header(), &c, &f.key)),
+            Err(JwtError::MissingSubject),
+            "{sub:?}"
+        );
+    }
+    c["sub"] = json!("user@example.test ünïcode");
+    assert!(check(&f, &common::sign(&header(), &c, &f.key)).is_ok());
 }
 
 #[test]
 fn rejects_malformed_tokens() {
     let f = fixture();
     let good = common::sign(&header(), &claims(), &f.key);
-    for bad in [
-        "".to_string(),
-        "a.b".to_string(),
-        format!("{good}.extra"),
-        good.replacen('.', "=.", 1),
-        "!!!.e30.AAAA".to_string(),
-        "e30.e30.AAAA".to_string(),
-        "a".repeat(MAX_TOKEN_BYTES + 1),
+    for (bad, expected) in [
+        ("".to_string(), JwtError::Malformed),
+        ("a.b".to_string(), JwtError::Malformed),
+        (format!("{good}.extra"), JwtError::Malformed),
+        (good.replacen('.', "=.", 1), JwtError::Malformed),
+        ("!!!.e30.AAAA".to_string(), JwtError::Malformed),
+        // `e30` is `{}`: a header without `alg`.
+        ("e30.e30.AAAA".to_string(), JwtError::UnsupportedAlgorithm),
+        ("a".repeat(MAX_TOKEN_BYTES + 1), JwtError::Malformed),
     ] {
-        assert!(check(&f, &bad).is_err(), "{bad}");
+        assert_eq!(check(&f, &bad), Err(expected), "{bad}");
     }
 }
 
