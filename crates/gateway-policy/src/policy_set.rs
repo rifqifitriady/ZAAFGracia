@@ -167,9 +167,12 @@ impl PolicySet {
                         .client_ip
                         .map_or_else(|| "unknown".to_string(), |ip| ip.to_string()),
                     // compile_config guarantees a JWT policy on the route.
+                    // The subject is scoped by the policy that validated it,
+                    // so equal `sub` values of different issuers never share
+                    // a bucket. Policy ids cannot contain NUL.
                     RateLimitKey::JwtSubject => identity
                         .as_ref()
-                        .map(|i| i.subject.clone())
+                        .map(|i| format!("{}\u{0}{}", i.policy_id, i.subject))
                         .ok_or(Rejection::InvalidToken)?,
                 };
                 if let Admission::Limited { retry_after_secs } = limiter.check(&key, now.monotonic)
