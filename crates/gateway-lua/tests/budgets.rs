@@ -169,6 +169,76 @@ fn everyday_library_calls_still_work() {
 }
 
 #[test]
+fn common_patterns_work_on_header_sized_values() {
+    // 8 KiB values with realistic content, the size of a large header. Every
+    // pattern runs in its own invocation, so that each one has the whole 10 ms
+    // deadline to itself (the content cases at this size are also proven
+    // without any timing pressure by a unit test in `natives`).
+    let prelude = "local words = ('text/html, application/xhtml+xml;  q=0.9, image/avif, */*; q=0.8 '):rep(200):sub(1, 8188)\n\
+         local padded = '  ' .. words .. '  '\n\
+         local ua = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.109 Safari/537.36, '):rep(80):sub(1, 8192)\n\
+         local kv = 'session=' .. ('eyJhbGciOiJSUzI1NiJ9.AbCdEf-0123456789_'):rep(300):sub(1, 8184)\n";
+    // Expected values counted independently: the trim removes the 2 + 2
+    // padding spaces; the 8 KiB UA has 2123 bytes that are not `%w`.
+    let cases = [
+        ("#padded:match('^%s*(.-)%s*$')", "8188"),
+        (
+            "(function() local k, v = kv:match('^(%w+)=(.*)$') return k .. ' ' .. #v end)()",
+            "session 8184",
+        ),
+        (
+            "(function() local a, b = ua:match('(%d+)%.(%d+)') return a .. ' ' .. b end)()",
+            "5 0",
+        ),
+        (
+            "(function() local r, n = ua:gsub('[^%w]', '_') return #r .. ' ' .. n end)()",
+            "8192 2123",
+        ),
+        ("tostring(ua:find('Chrome/120', 1, true))", "72"),
+        ("tostring(ua:gsub('[^%w]', '_'):find('[^%w_]'))", "nil"),
+    ];
+    for (expr, expected) in cases {
+        let script = set_out(&format!(
+            "(function()\n{prelude} return tostring({expr}) end)()"
+        ));
+        assert_eq!(out(common::run_once(&script)), expected, "{expr}");
+    }
+}
+
+#[test]
+fn the_example_plugin_handles_header_sized_requests() {
+    let root = format!("{}/../../plugins/lua", env!("CARGO_MANIFEST_DIR"));
+    let bundle = load_bundle(
+        &resolve_root(std::path::Path::new(&root)).unwrap(),
+        "add-header",
+    )
+    .unwrap();
+    let config = ExecutorConfig {
+        threads: 1,
+        queue_capacity: 4,
+        queue_timeout: Duration::from_secs(5),
+    };
+    let exec = LuaExecutor::start(config, &[bundle]).unwrap();
+    let big = "v".repeat(8192);
+    let headers: Vec<(String, &str)> = (0..8)
+        .map(|i| (format!("x-big-{i}"), big.as_str()))
+        .collect();
+    let input = gateway_lua::PluginInput::new(
+        "GET",
+        "/",
+        "r",
+        "req",
+        headers.iter().map(|(n, v)| (n.as_str(), *v)),
+    );
+    let result = exec
+        .call(0, input, Arc::new(json!({ "value": "zaaf" })))
+        .blocking_result()
+        .unwrap();
+    assert_eq!(out(Ok(result.clone())), "zaaf");
+    assert_eq!(result[0].name, "x-gateway");
+}
+
+#[test]
 fn oversized_library_work_is_refused() {
     assert_budget(&[
         // Output over 64 KiB.
@@ -192,6 +262,30 @@ fn library_callbacks_stay_under_the_budget() {
 }
 
 #[test]
+fn base_and_math_functions_as_callbacks_end_at_the_deadline() {
+    // `s:gsub('', f)` calls `f` once per byte of a 64 KiB string, and
+    // `table.sort(t, f)` once per comparison. A C function such as `tostring`
+    // does not run Lua instructions, so only its own deadline check ends the
+    // loop.
+    let cases = [
+        "local s = ('x'):rep(65536) s:gsub('', tostring)",
+        "local s = ('x'):rep(65536) s:gsub('', rawlen)",
+        "local s = ('x'):rep(65536) s:gsub('', type)",
+        "local s = ('x'):rep(65536) s:gsub('', math.type)",
+        "local t = {} for i = 1, 16384 do t[i] = i end table.sort(t, rawequal)",
+    ];
+    for body in cases {
+        let started = Instant::now();
+        assert_budget(&[body]);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{body}: took {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
 fn nested_library_calls_are_bounded() {
     // Each level is a library call that calls back into Lua; the nesting
     // limit ends it long before Lua's C stack limit would.
@@ -209,9 +303,10 @@ fn memory_pressure_hits_the_memory_limit() {
 #[test]
 fn slow_native_calls_hit_the_deadline() {
     // Every iteration is a handful of instructions around a library call
-    // that is allowed but slow (about 1 ms). The instruction budget alone
-    // would let this run for many seconds; the 10 ms deadline ends it.
-    let script = hook("local s = string.rep('a', 60000) while true do s:find('[%d]') end");
+    // that is allowed (a `natives` test checks that) but slow, about 0.3 ms.
+    // The instruction budget alone would let this run for many seconds; the
+    // 10 ms deadline ends it.
+    let script = hook("local s = string.rep('a', 60000) while true do s:find('%d') end");
     let started = Instant::now();
     assert_eq!(fails_then_recovers(&script), PluginFailure::Budget);
     assert!(
