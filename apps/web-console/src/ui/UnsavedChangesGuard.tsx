@@ -2,12 +2,15 @@ import { useEffect } from 'react';
 import { useBlocker } from 'react-router';
 import { strings } from '../i18n/strings';
 import { ConfirmDialog } from './ConfirmDialog';
+import { useRegisterUnsavedForm } from './unsavedForms';
 
 /**
- * Blocks in-app navigation (and warns on tab close) while a form has unsaved edits.
+ * Blocks in-app navigation (and warns on tab close) while a form has unsaved edits. In the local
+ * console it also registers the form, so logging out asks first.
  * Requires a data router (createBrowserRouter / createMemoryRouter).
  */
 export function UnsavedChangesGuard({ when }: { when: boolean }) {
+  useRegisterUnsavedForm(when);
   const blocker = useBlocker(
     ({ currentLocation, nextLocation }) => when && currentLocation.pathname !== nextLocation.pathname,
   );

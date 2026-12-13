@@ -8,6 +8,7 @@ import { useLocalSession } from '../local/session';
 import { Badge, type BadgeTone } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
+import { useUnsavedForms } from '../ui/unsavedForms';
 import { downloadDraft } from './exportDraft';
 import styles from './Header.module.css';
 
@@ -64,9 +65,23 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
   const local = useLocalSync();
   const navigate = useNavigate();
   const [confirmReset, setConfirmReset] = useState(false);
+  const forms = useUnsavedForms();
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [confirmLogout, setConfirmLogout] = useState(false);
   const reset = local
     ? { label: strings.local.resetToBase, title: strings.local.resetConfirmTitle, body: strings.local.resetConfirmBody }
     : { label: strings.actions.resetToExample, title: strings.actions.resetConfirmTitle, body: strings.actions.resetConfirmBody };
+
+  // Save waiting edits first; if they cannot be saved (conflict, error) or a form is still open with
+  // edits, ask before throwing them away.
+  const logout = async () => {
+    if (!session) return;
+    setLoggingOut(true);
+    const saved = !local || local.saveStatus === 'saved' || (await local.flush()) !== null;
+    setLoggingOut(false);
+    if (saved && !forms?.any()) session.logout();
+    else setConfirmLogout(true);
+  };
 
   return (
     <header className={styles.header}>
@@ -88,7 +103,7 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
         {session && (
           <div className={styles.session}>
             <span>{strings.local.signedInAs(session.user)}</span>
-            <Button variant="quiet" onPress={session.logout}>
+            <Button variant="quiet" isPending={loggingOut} onPress={() => void logout()}>
               <LogOut aria-hidden="true" />
               {strings.local.logout}
             </Button>
@@ -170,6 +185,19 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
         onConfirm={() => {
           dispatch({ type: 'reset' });
           setConfirmReset(false);
+        }}
+      />
+      <ConfirmDialog
+        isOpen={confirmLogout}
+        title={strings.local.logoutConfirmTitle}
+        body={strings.local.logoutConfirmBody}
+        confirmLabel={strings.local.logoutConfirm}
+        cancelLabel={strings.local.logoutCancel}
+        tone="danger"
+        onCancel={() => setConfirmLogout(false)}
+        onConfirm={() => {
+          setConfirmLogout(false);
+          session?.logout();
         }}
       />
     </header>

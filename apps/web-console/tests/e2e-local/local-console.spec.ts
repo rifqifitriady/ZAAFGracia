@@ -107,3 +107,23 @@ test('two tabs editing the same draft get the conflict banner', async ({ browser
   await expect(second.getByText('first-tab.localhost').first()).toBeVisible();
   await context.close();
 });
+
+test('a session that ends mid-edit keeps the edit and saves it after signing in again', async ({ page, context }) => {
+  await signedIn(page);
+  await page.goto('/routes/echo-route/edit');
+  await expect(page.getByLabel('Hostnames', { exact: true })).toBeVisible();
+  await context.clearCookies();
+
+  await page.getByLabel('Hostnames', { exact: true }).fill('kept.localhost');
+  await page.getByRole('button', { name: 'Save to draft' }).click();
+  await expect(page.getByText('Your session ended. Sign in again; your unsaved changes are kept.')).toBeVisible();
+  await expectNoAxeViolations(page);
+
+  await page.getByLabel('Username', { exact: true }).fill('admin');
+  await page.getByLabel('Password', { exact: true }).fill(NEW_PASSWORD);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Draft:' })).toContainText('Saved');
+  const saved = await (await page.request.get('/api/console/draft')).json();
+  expect(saved.draft.spec.routes[0].hostnames).toEqual(['kept.localhost']);
+  await expect(page.getByText('kept.localhost').first()).toBeVisible();
+});

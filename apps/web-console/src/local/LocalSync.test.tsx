@@ -24,12 +24,12 @@ function Probe({ onRender }: { onRender: (handles: Handles) => void }) {
   return null;
 }
 
-function setup(api = fakeApi()) {
+function setup(api = fakeApi(), onUnsavedChange?: (unsaved: boolean) => void) {
   let handles!: Handles;
   const example = loadExampleConfig();
   render(
     <DraftProvider initialConfig={example} base={loadExampleConfig()}>
-      <LocalSyncProvider api={api} initialVersion={1}>
+      <LocalSyncProvider api={api} initialVersion={1} onUnsavedChange={onUnsavedChange}>
         <Probe onRender={(h) => (handles = h)} />
       </LocalSyncProvider>
     </DraftProvider>,
@@ -150,5 +150,45 @@ describe('local draft sync', () => {
     expect(api.putDraft).toHaveBeenCalledTimes(1);
     expect(api.explain).toHaveBeenCalledWith({ host: 'a.localhost', method: 'GET', path: '/api', headers: [] });
     expect(answer).toMatchObject({ matched: true, route_id: 'echo-route' });
+  });
+
+  it('warns before the tab closes while edits are not saved', async () => {
+    const api = fakeApi();
+    api.putDraft
+      .mockImplementationOnce(async () => ({ version: 2 }))
+      .mockRejectedValueOnce(new ApiError(412, 'version_conflict', 'Changed', {}));
+    const { setHost, wait } = setup(api);
+    const unload = () => {
+      const event = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(unload()).toBe(false);
+    setHost('a.localhost');
+    expect(unload()).toBe(true);
+    await wait(AUTOSAVE_DELAY_MS);
+    expect(unload()).toBe(false);
+    setHost('b.localhost');
+    await wait(AUTOSAVE_DELAY_MS);
+    expect(unload()).toBe(true); // in conflict: never saved
+  });
+
+  it('keeps edits unsaved, not failed, when the session ends during a save', async () => {
+    const api = fakeApi();
+    api.putDraft.mockRejectedValueOnce(new ApiError(401, 'unauthenticated', 'Sign in to use the console.', {}));
+    const reports: boolean[] = [];
+    const { now, setHost, wait } = setup(api, (unsaved) => reports.push(unsaved));
+    setHost('a.localhost');
+    await wait(AUTOSAVE_DELAY_MS);
+    expect(api.putDraft).toHaveBeenCalledTimes(1);
+    expect(now().sync.saveStatus).toBe('pending');
+    expect(now().sync.saveError).toBeNull();
+    expect(reports.at(-1)).toBe(true);
+    // After sign-in the save is replayed with the same If-Match.
+    await act(() => now().sync.flush());
+    expect(api.putDraft).toHaveBeenCalledTimes(2);
+    expect(api.putDraft.mock.calls[1]![1]).toBe(1);
+    expect(now().sync.saveStatus).toBe('saved');
+    expect(reports.at(-1)).toBe(false);
   });
 });

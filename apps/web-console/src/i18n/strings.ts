@@ -217,6 +217,10 @@ export const strings = {
     connecting: 'Connecting to the local console…',
     loadFailed: (message: string) => `The local console could not load the draft: ${message}`,
     retry: 'Try again',
+    logoutConfirmTitle: 'Log out with unsaved changes?',
+    logoutConfirmBody: 'You have unsaved changes. Log out and discard them?',
+    logoutConfirm: 'Log out and discard',
+    logoutCancel: 'Stay signed in',
   },
 
   auth: {
@@ -229,6 +233,7 @@ export const strings = {
     invalidCredentials: 'Incorrect username or password.',
     locked: (seconds: number) => `Too many failed attempts. Try again in ${seconds} seconds.`,
     sessionEnded: 'Your session ended. Sign in again.',
+    sessionEndedKept: 'Your session ended. Sign in again; your unsaved changes are kept.',
     changeTitle: 'Change the default password',
     changeIntro: 'The console stays locked until the default password is replaced.',
     currentPassword: 'Current password',

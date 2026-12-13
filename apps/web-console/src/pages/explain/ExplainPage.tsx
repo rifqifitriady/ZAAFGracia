@@ -1,6 +1,6 @@
 import { useId, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router';
-import { ApiError } from '../../api/client';
+import { ApiError, endsSession } from '../../api/client';
 import type { ExplainHeader, ExplainRequest, ExplainResponse } from '../../api/types';
 import { useDraft } from '../../draft/DraftProvider';
 import { strings } from '../../i18n/strings';
@@ -74,7 +74,8 @@ export function ExplainPage() {
     try {
       setOutcome({ kind: 'done', result: await local.explain(request) });
     } catch (error) {
-      setOutcome({ kind: 'error', message: failureMessage(error) });
+      // A lost session is handled by sign-in; the form is kept for after it.
+      setOutcome(endsSession(error) ? { kind: 'idle' } : { kind: 'error', message: failureMessage(error) });
     }
   };
 
