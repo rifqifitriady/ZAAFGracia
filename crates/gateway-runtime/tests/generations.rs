@@ -1,9 +1,11 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
 use gateway_runtime::{
     DRAIN_GRACE, Drain, Generation, GenerationTracker, Lifecycle, RETAINED_LIMIT, Snapshot,
+    Telemetry, spawn_janitor,
 };
 use serde_json::Value;
 
@@ -96,6 +98,128 @@ fn more_than_the_retained_limit_starts_the_drain_of_the_oldest() {
         .collect();
     assert_eq!(draining, [1]);
     assert_eq!(pins[0].drain().deadline(), Some(now + DRAIN_GRACE));
+}
+
+#[test]
+fn unpinned_retired_generations_do_not_start_the_drain_of_a_pinned_one() {
+    let tracker = GenerationTracker::new(generation(1));
+    // Only generation 1 is pinned (a long-lived WebSocket).
+    let pin = tracker_active(&tracker);
+    for n in 2..=(RETAINED_LIMIT as u64 + 2) {
+        tracker.activate(generation(n), Instant::now());
+    }
+    let retained = tracker.retained();
+    assert_eq!(retained.len(), RETAINED_LIMIT + 1, "none swept yet");
+    assert!(
+        retained.iter().all(|r| !r.draining),
+        "only one retired generation is pinned: {retained:?}"
+    );
+    assert_eq!(pin.drain().deadline(), None);
+}
+
+#[test]
+fn pinned_generations_beyond_the_limit_drain_oldest_first() {
+    let tracker = GenerationTracker::new(generation(1));
+    let mut pins = vec![tracker_active(&tracker)];
+    for n in 2..=(RETAINED_LIMIT as u64 + 3) {
+        tracker.activate(generation(n), Instant::now());
+        pins.push(tracker_active(&tracker));
+    }
+    // Generations 1..=5 retired and pinned, 6 active: 1 and 2 are beyond the
+    // newest three.
+    let draining: Vec<u64> = tracker
+        .retained()
+        .iter()
+        .filter(|r| r.draining)
+        .map(|r| r.generation)
+        .collect();
+    assert_eq!(draining, [1, 2]);
+}
+
+/// Records `(generation, thread name)` of every drained generation. The first
+/// `panics` calls panic after recording nothing.
+struct Spy {
+    drained: Mutex<Vec<(u64, String)>>,
+    panics: Mutex<u32>,
+    panicked: AtomicBool,
+}
+
+impl Spy {
+    fn new(panics: u32) -> Arc<Self> {
+        Arc::new(Self {
+            drained: Mutex::new(Vec::new()),
+            panics: Mutex::new(panics),
+            panicked: AtomicBool::new(false),
+        })
+    }
+
+    fn drained(&self) -> Vec<(u64, String)> {
+        self.drained.lock().unwrap().clone()
+    }
+}
+
+impl Telemetry for Spy {
+    fn generation_drained(&self, generation: u64) {
+        {
+            let mut panics = self.panics.lock().unwrap();
+            if *panics > 0 {
+                *panics -= 1;
+                self.panicked.store(true, Ordering::SeqCst);
+                drop(panics);
+                panic!("telemetry hook exploded");
+            }
+        }
+        let name = std::thread::current().name().unwrap_or("").to_string();
+        self.drained.lock().unwrap().push((generation, name));
+    }
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_janitor_drops_a_retired_generation_only_after_its_last_pin() {
+    let tracker = Arc::new(GenerationTracker::new(generation(1)));
+    let spy = Spy::new(0);
+    spawn_janitor(Arc::clone(&tracker), spy.clone()).unwrap();
+    let pin = tracker_active(&tracker);
+    tracker.activate(generation(2), Instant::now());
+    // Two janitor ticks pass while the request still pins generation 1.
+    std::thread::sleep(2 * gateway_runtime::JANITOR_TICK + Duration::from_millis(200));
+    assert!(spy.drained().is_empty(), "swept while pinned");
+    assert_eq!(tracker.retained().len(), 1);
+    // The request finishes on a worker thread; the janitor does the drop.
+    std::thread::Builder::new()
+        .name("worker".into())
+        .spawn(move || drop(pin))
+        .unwrap()
+        .join()
+        .unwrap();
+    wait_until("the janitor to drain generation 1", || {
+        !spy.drained().is_empty()
+    });
+    assert_eq!(spy.drained(), [(1, "generations".to_string())]);
+    assert!(tracker.retained().is_empty());
+    assert_eq!(tracker.active_snapshot().generation(), 2);
+}
+
+#[test]
+fn a_panicking_telemetry_hook_does_not_stop_the_janitor() {
+    let tracker = Arc::new(GenerationTracker::new(generation(1)));
+    let spy = Spy::new(1);
+    spawn_janitor(Arc::clone(&tracker), spy.clone()).unwrap();
+    tracker.activate(generation(2), Instant::now());
+    wait_until("the hook to panic", || spy.panicked.load(Ordering::SeqCst));
+    // The next retired generation must still be swept and reported.
+    tracker.activate(generation(3), Instant::now());
+    wait_until("generation 2 to drain", || !spy.drained().is_empty());
+    assert_eq!(spy.drained(), [(2, "generations".to_string())]);
+    assert!(tracker.retained().is_empty());
 }
 
 /// The active snapshot, as a request would pin it.
