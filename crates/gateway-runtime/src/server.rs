@@ -59,7 +59,7 @@ pub fn build_server(
     server.bootstrap();
 
     let snapshot = store.load();
-    let in_flight = InFlight::new(snapshot.config().native.spec.limits.max_in_flight);
+    let in_flight = InFlight::new();
     assert_eq!(
         tls.len(),
         snapshot.config().listeners.len(),
