@@ -1,5 +1,5 @@
 import { ArrowRight, CircleCheck, Download, Menu, RotateCcw, TriangleAlert, Unplug } from 'lucide-react';
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { useDraft } from '../draft/DraftProvider';
 import { strings } from '../i18n/strings';
@@ -8,9 +8,12 @@ import { Badge, type BadgeTone } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { downloadDraft } from './exportDraft';
-import { FindInDraft } from './FindInDraft';
+import { FindPlaceholder } from './FindPlaceholder';
 import { UserMenu } from './UserMenu';
 import styles from './Header.module.css';
+
+// The combobox brings React Aria's collection code (~130 kB); load it in its own chunk.
+const FindInDraft = lazy(() => import('./FindInDraft').then((module) => ({ default: module.FindInDraft })));
 
 const saveTone: Record<SaveStatus, BadgeTone> = {
   saved: 'success',
@@ -100,7 +103,9 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
           </div>
         </div>
         <div className={styles.find}>
-          <FindInDraft />
+          <Suspense fallback={<FindPlaceholder />}>
+            <FindInDraft />
+          </Suspense>
         </div>
         <div className={styles.user}>
           <UserMenu />

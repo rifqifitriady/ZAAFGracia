@@ -67,7 +67,7 @@ export function RoutesPage() {
             <p className={styles.empty}>{strings.routes.noResults}</p>
           ) : (
             <>
-              <div className={styles.tableWrap} role="region" aria-label={strings.routes.title} tabIndex={0}>
+              <div className={styles.tableWrap} role="region" aria-label={strings.routes.tableRegion} tabIndex={0}>
                 <table className={styles.table}>
                   <thead>
                     <tr>

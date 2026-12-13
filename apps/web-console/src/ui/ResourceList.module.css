@@ -18,8 +18,8 @@
   border-radius: var(--radius-card);
   background: var(--color-surface);
   mask:
-    radial-gradient(circle var(--notch) at 0 50%, transparent 98%, #000) left / 51% 100% no-repeat,
-    radial-gradient(circle var(--notch) at 100% 50%, transparent 98%, #000) right / 51% 100% no-repeat;
+    radial-gradient(circle var(--notch) at 0 50%, transparent 98%, black) left / 51% 100% no-repeat,
+    radial-gradient(circle var(--notch) at 100% 50%, transparent 98%, black) right / 51% 100% no-repeat;
 }
 .ticket {
   display: grid;
@@ -103,11 +103,6 @@
   gap: var(--space-3);
   flex-wrap: wrap;
   margin-bottom: var(--space-5);
-}
-.count {
-  margin: 0;
-  color: var(--color-muted);
-  font-size: 14px;
 }
 @media (max-width: 1023px) {
   .item {

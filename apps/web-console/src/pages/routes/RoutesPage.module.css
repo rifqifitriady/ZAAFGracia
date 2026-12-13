@@ -105,12 +105,12 @@
 .table tbody tr > :first-child {
   padding-left: var(--space-6);
   border-radius: var(--radius-card) 0 0 var(--radius-card);
-  mask: radial-gradient(circle var(--notch) at 0 50%, transparent 98%, #000);
+  mask: radial-gradient(circle var(--notch) at 0 50%, transparent 98%, black);
 }
 .table tbody tr > :last-child {
   padding-right: var(--space-6);
   border-radius: 0 var(--radius-card) var(--radius-card) 0;
-  mask: radial-gradient(circle var(--notch) at 100% 50%, transparent 98%, #000);
+  mask: radial-gradient(circle var(--notch) at 100% 50%, transparent 98%, black);
 }
 /* The selected row is inverted (Smart Home). */
 .table tbody tr.selected > * {
@@ -169,8 +169,8 @@
   background: var(--color-surface);
   font-size: 14px;
   mask:
-    radial-gradient(circle var(--notch) at 0 50%, transparent 98%, #000) left / 51% 100% no-repeat,
-    radial-gradient(circle var(--notch) at 100% 50%, transparent 98%, #000) right / 51% 100% no-repeat;
+    radial-gradient(circle var(--notch) at 0 50%, transparent 98%, black) left / 51% 100% no-repeat,
+    radial-gradient(circle var(--notch) at 100% 50%, transparent 98%, black) right / 51% 100% no-repeat;
 }
 .cards li.selected {
   background: var(--color-primary);

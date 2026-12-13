@@ -127,6 +127,7 @@ export const strings = {
   routes: {
     title: 'API Routes',
     newRoute: 'New route',
+    tableRegion: 'API Routes table',
     search: 'Search routes',
     methodFilter: 'Method',
     allMethods: 'All methods',
