@@ -50,26 +50,6 @@ fn temp_config(name: &str, doc: &Value) -> PathBuf {
 }
 
 #[test]
-fn serve_refuses_policies_it_cannot_enforce() {
-    let out = gatewayd(&[
-        "serve",
-        "--config",
-        &example("gateway.json"),
-        "--output",
-        "json",
-    ]);
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(
-        stdout_json(&out),
-        json!({ "valid": false, "errors": [{
-            "code": "CAPABILITY_UNAVAILABLE",
-            "pointer": "/spec/routes/0/policy_ids",
-            "message": "JWT and rate-limit policies are not enforced by this build (planned for V4); remove them to serve"
-        }]})
-    );
-}
-
-#[test]
 fn serve_refuses_lua_plugins() {
     let out = gatewayd(&[
         "serve",
@@ -85,10 +65,7 @@ fn serve_refuses_lua_plugins() {
         .iter()
         .map(|e| e["pointer"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(
-        pointers,
-        ["/spec/routes/0/policy_ids", "/spec/routes/0/plugin_ids"]
-    );
+    assert_eq!(pointers, ["/spec/routes/0/plugin_ids"]);
 }
 
 #[test]

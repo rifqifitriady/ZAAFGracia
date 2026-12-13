@@ -94,7 +94,7 @@ def backend(backend_id: str, *addresses: str, protocol: str = "HTTP1", tls: dict
 
 
 class Gateway:
-    def __init__(self, config: dict, workdir: Path):
+    def __init__(self, config: dict, workdir: Path, env: dict[str, str] | None = None):
         listener = config["spec"]["listeners"][0]
         self.port = int(listener["address"].rsplit(":", 1)[1])
         scheme = "https" if listener["protocol"] == "HTTPS" else "http"
@@ -107,6 +107,7 @@ class Gateway:
             [str(gatewayd_bin()), "serve", "--config", str(config_path)],
             stdout=subprocess.DEVNULL,
             stderr=self._log,
+            env={**os.environ, **(env or {})},
         )
         # Wait for serve's own readiness line, not for a TCP connect: the
         # startup probe sockets also accept connections. stderr goes to a file,
@@ -120,10 +121,22 @@ class Gateway:
             time.sleep(0.05)
         raise RuntimeError(f"gatewayd was not ready within 40s:\n{self.log_path.read_text()}")
 
-    def access_log(self) -> list[dict]:
-        time.sleep(0.2)  # the access log is written by a background thread
+    def _access_lines(self) -> list[dict]:
         lines = [json.loads(line) for line in self.log_path.read_text().splitlines() if line.startswith("{")]
         return [line for line in lines if "request_id" in line]
+
+    def access_log(self, until=None, timeout: float = 20.0) -> list[dict]:
+        """Access-log entries once `until(entries)` holds (default: at least
+        one entry). The log is written by a background thread, so poll for
+        the expected line instead of sleeping a fixed time; on timeout the
+        entries seen so far are returned and the caller's assertion fails."""
+        until = until or (lambda entries: len(entries) >= 1)
+        deadline = time.monotonic() + timeout
+        while True:
+            entries = self._access_lines()
+            if until(entries) or time.monotonic() >= deadline:
+                return entries
+            time.sleep(0.05)
 
     def stop(self) -> None:
         # SIGINT is Pingora's fast shutdown; SIGTERM waits for the grace period.
@@ -139,8 +152,8 @@ class Gateway:
 def start_gateway(tmp_path):
     started: list[Gateway] = []
 
-    def start(config: dict) -> Gateway:
-        gw = Gateway(config, tmp_path)
+    def start(config: dict, env: dict[str, str] | None = None) -> Gateway:
+        gw = Gateway(config, tmp_path, env)
         started.append(gw)
         return gw
 

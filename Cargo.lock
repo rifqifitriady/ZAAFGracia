@@ -625,6 +625,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gateway-policy"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "gateway-config",
+ "openssl",
+ "serde_json",
+]
+
+[[package]]
 name = "gateway-runtime"
 version = "0.1.0"
 dependencies = [
@@ -632,9 +642,11 @@ dependencies = [
  "async-trait",
  "bytes",
  "gateway-config",
+ "gateway-policy",
  "openssl",
  "pingora",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
