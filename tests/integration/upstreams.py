@@ -14,6 +14,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import h2.config
 import h2.connection
@@ -59,6 +60,9 @@ class _EchoHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.connection.close()
             return
+        if self.path.startswith("/api/events"):
+            self._events()
+            return
         if self.path.startswith("/api/slow"):
             time.sleep(1.5)
         status = 200
@@ -87,6 +91,25 @@ class _EchoHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(payload)
+
+    def _events(self) -> None:
+        """Server-sent events `one`, `two`, `three`, `gap_ms` apart (query
+        parameter, default 1200), as a chunked `text/event-stream`."""
+        query = parse_qs(urlsplit(self.path).query)
+        gap = int(query.get("gap_ms", ["1200"])[0]) / 1000
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("cache-control", "no-cache")
+        self.send_header("transfer-encoding", "chunked")
+        self.end_headers()
+        for i, name in enumerate(("one", "two", "three")):
+            if i:
+                time.sleep(gap)
+            event = f"data: {name}\n\n".encode()
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(event), event))
+            self.wfile.flush()
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _handle
 

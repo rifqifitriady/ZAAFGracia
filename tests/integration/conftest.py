@@ -12,9 +12,16 @@ from pathlib import Path
 import pytest
 
 from pki import TestCa
+from stream_upstreams import WebSocketUpstream
 from upstreams import EchoServer, H2cServer, ResetServer, free_port
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+# Stream tests: a gap between reads longer than upstream_header_ms must
+# survive on a stream, and a stream silent for longer than stream_idle_ms
+# must end.
+STREAM_TIMEOUTS = {"upstream_header_ms": 500, "stream_idle_ms": 2500}
 
 
 def gatewayd_bin() -> Path:
@@ -176,3 +183,10 @@ def port() -> int:
 @pytest.fixture
 def ca(tmp_path) -> TestCa:
     return TestCa(tmp_path)
+
+
+@pytest.fixture
+def ws_upstream():
+    server = WebSocketUpstream()
+    yield server
+    server.close()
