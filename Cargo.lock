@@ -637,6 +637,7 @@ dependencies = [
  "mlua",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

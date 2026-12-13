@@ -1,9 +1,15 @@
-//! Shared helpers: throwaway bundle directories.
+//! Shared helpers: throwaway bundle directories and a one-bundle executor.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use gateway_lua::{
+    Bundle, ExecutorConfig, HeaderMutation, LuaExecutor, PluginFailure, PluginInput, load_bundle,
+    resolve_root,
+};
 use serde_json::{Value, json};
 
 /// A directory under the system temp dir, removed on drop.
@@ -56,4 +62,63 @@ pub fn write_bundle(root: &Path, id: &str, manifest: &Value, script: &str) {
     )
     .unwrap();
     std::fs::write(dir.join("plugin.lua"), script).unwrap();
+}
+
+/// Loads one bundle with the default manifest and `script`.
+pub fn bundle(script: &str) -> Bundle {
+    let dir = TempDir::new();
+    write_bundle(dir.path(), "p", &manifest("p"), script);
+    load_bundle(&resolve_root(dir.path()).unwrap(), "p").unwrap()
+}
+
+pub fn executor(script: &str, threads: usize, queue_capacity: usize) -> LuaExecutor {
+    let config = ExecutorConfig {
+        threads,
+        queue_capacity,
+        queue_timeout: Duration::from_secs(5),
+    };
+    LuaExecutor::start(config, &[bundle(script)]).unwrap()
+}
+
+pub fn input() -> PluginInput {
+    PluginInput::new(
+        "GET",
+        "/api/orders?secret=1",
+        "orders",
+        "req-1",
+        [
+            ("Accept", "application/json"),
+            ("x-tag", "a"),
+            ("x-tag", "b"),
+            ("Authorization", "Bearer secret-token"),
+            ("cookie", "session=secret"),
+            ("proxy-authorization", "Basic secret"),
+        ],
+    )
+}
+
+pub fn run(executor: &LuaExecutor, config: Value) -> Result<Vec<HeaderMutation>, PluginFailure> {
+    executor
+        .call(0, input(), Arc::new(config))
+        .blocking_result()
+}
+
+/// Runs `script` once on a fresh one-thread executor with `{}` as config.
+pub fn run_once(script: &str) -> Result<Vec<HeaderMutation>, PluginFailure> {
+    run(&executor(script, 1, 4), json!({}))
+}
+
+/// A script whose before_upstream sets `x-out` to the string `expr`
+/// evaluates to (in Lua, with `ctx` and `config` in scope).
+pub fn set_out(expr: &str) -> String {
+    format!(
+        "return {{ before_upstream = function(ctx, config)\n  return {{ request_header_mutations = {{ {{ op = \"set\", name = \"x-out\", values = {{ {expr} }} }} }} }}\nend }}\n"
+    )
+}
+
+/// The single value of the single mutation.
+pub fn out(result: Result<Vec<HeaderMutation>, PluginFailure>) -> String {
+    let mutations = result.expect("plugin call succeeded");
+    assert_eq!(mutations.len(), 1, "{mutations:?}");
+    mutations[0].values.join(",")
 }
