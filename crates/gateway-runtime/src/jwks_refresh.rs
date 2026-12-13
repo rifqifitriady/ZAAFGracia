@@ -106,11 +106,7 @@ async fn refresh_loop(source: JwksSource, connector: Arc<Connector>, stop: Arc<A
         if now >= next_attempt && source.cache.refresh_due(now) {
             // A panic inside one fetch ends that task only, not the thread.
             let fetch = tokio::spawn(fetch(Arc::clone(&connector), source.url.clone()));
-            let outcome = match tokio::time::timeout(FETCH_TIMEOUT, fetch).await {
-                Ok(Ok(outcome)) => outcome,
-                Ok(Err(_)) => Err("internal"),
-                Err(_) => Err("timeout"),
-            };
+            let outcome = bounded(fetch, FETCH_TIMEOUT).await;
             match outcome {
                 Ok(keys) => {
                     let count = keys.len();
@@ -130,6 +126,23 @@ async fn refresh_loop(source: JwksSource, connector: Arc<Connector>, stop: Arc<A
             source.cache.clear_early_request();
         }
         tokio::time::sleep(TICK).await;
+    }
+}
+
+/// Waits for `task` at most `limit`. A task that overruns is aborted:
+/// dropping a `JoinHandle` only detaches the task, which would leave the
+/// fetch (and its socket) running, so overlapping fetches would pile up.
+async fn bounded<T>(
+    mut task: tokio::task::JoinHandle<Result<T, &'static str>>,
+    limit: Duration,
+) -> Result<T, &'static str> {
+    match tokio::time::timeout(limit, &mut task).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) => Err("internal"),
+        Err(_) => {
+            task.abort();
+            Err("timeout")
+        }
     }
 }
 
@@ -218,4 +231,69 @@ async fn fetch_from(
         body.extend_from_slice(&chunk);
     }
     KeySet::parse(&body).map_err(|_| Failure::Response("invalid_jwks"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+    }
+
+    #[test]
+    fn a_task_that_overruns_is_aborted_not_detached() {
+        runtime().block_on(async {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let guard = DropFlag(Arc::clone(&dropped));
+            let task = tokio::spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+                Ok::<(), &'static str>(())
+            });
+            // Let the task start so it owns the guard.
+            tokio::task::yield_now().await;
+            let outcome = bounded(task, Duration::from_millis(50)).await;
+            assert_eq!(outcome, Err("timeout"));
+            tokio::task::yield_now().await;
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "the timed-out task must be cancelled"
+            );
+        });
+    }
+
+    #[test]
+    fn a_task_that_finishes_in_time_returns_its_outcome() {
+        runtime().block_on(async {
+            let ok = tokio::spawn(async { Ok::<u8, &'static str>(7) });
+            assert_eq!(bounded(ok, Duration::from_secs(5)).await, Ok(7));
+            let failed = tokio::spawn(async { Err::<u8, &'static str>("http") });
+            assert_eq!(bounded(failed, Duration::from_secs(5)).await, Err("http"));
+        });
+    }
+
+    #[test]
+    fn a_panicking_task_is_reported_as_internal() {
+        runtime().block_on(async {
+            let task = tokio::spawn(async {
+                if true {
+                    panic!("fetch panicked");
+                }
+                Ok::<(), &'static str>(())
+            });
+            assert_eq!(bounded(task, Duration::from_secs(5)).await, Err("internal"));
+        });
+    }
 }
