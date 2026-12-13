@@ -13,7 +13,8 @@ use crate::metrics::Metrics;
 pub const METRICS_THREAD: &str = "metrics";
 /// Largest request head accepted.
 const MAX_HEAD_BYTES: usize = 8192;
-/// Read and write timeout per scrape connection.
+/// Budget per scrape connection for reading the head and writing the reply
+/// together (the drain after the reply has its own).
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// Most bytes read and discarded after a reply before the connection closes.
 const MAX_DRAIN_BYTES: usize = 64 * 1024;
@@ -64,15 +65,41 @@ fn serve(listener: TcpListener, metrics: Arc<Metrics>) {
 }
 
 fn handle(mut stream: TcpStream, metrics: &Metrics) -> io::Result<()> {
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    let response = match read_head(&mut stream)? {
-        Some(head) => respond(&head, metrics),
-        None => Response::text(431, "Request Header Fields Too Large", "head too large\n"),
+    // One budget for reading the head and writing the reply. A timeout per
+    // read() or write() restarts on every byte, so a client trickling bytes
+    // could hold the only serving thread for hours.
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let response = match read_head(&mut stream, deadline)? {
+        Head::Complete(head) => respond(&head, metrics),
+        Head::BareLf => Response::text(400, "Bad Request", "bad request\n"),
+        Head::TooLarge => {
+            Response::text(431, "Request Header Fields Too Large", "head too large\n")
+        }
     };
-    stream.write_all(&response.bytes())?;
-    stream.flush()?;
+    write_all_by(&mut stream, &response.bytes(), deadline)?;
     drain_and_close(&mut stream);
+    Ok(())
+}
+
+/// Time left until `deadline`; `TimedOut` once it has passed.
+fn time_left(deadline: Instant) -> io::Result<Duration> {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(left) if !left.is_zero() => Ok(left),
+        _ => Err(io::ErrorKind::TimedOut.into()),
+    }
+}
+
+/// `write_all` within `deadline` in total, not per `write()` call.
+fn write_all_by(stream: &mut TcpStream, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    while !bytes.is_empty() {
+        stream.set_write_timeout(Some(time_left(deadline)?))?;
+        match stream.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
     Ok(())
 }
 
@@ -88,10 +115,10 @@ fn drain_and_close(stream: &mut TcpStream) {
     let mut drained = 0;
     let mut buf = [0u8; 4096];
     while drained < MAX_DRAIN_BYTES {
-        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+        let Ok(left) = time_left(deadline) else {
             break;
         };
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+        if stream.set_read_timeout(Some(left)).is_err() {
             break;
         }
         match stream.read(&mut buf) {
@@ -101,24 +128,51 @@ fn drain_and_close(stream: &mut TcpStream) {
     }
 }
 
-/// Reads until the blank line that ends the head. `None` when the head is
-/// larger than `MAX_HEAD_BYTES`.
-fn read_head(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
+enum Head {
+    Complete(Vec<u8>),
+    /// A line ended in a bare LF: refused rather than guessed at.
+    BareLf,
+    /// Larger than `MAX_HEAD_BYTES`.
+    TooLarge,
+}
+
+/// Reads until the blank line that ends the head, within `deadline` in
+/// total.
+fn read_head(stream: &mut TcpStream, deadline: Instant) -> io::Result<Head> {
     let mut head = Vec::with_capacity(512);
     let mut buf = [0u8; 1024];
     loop {
-        if head.windows(4).any(|w| w == b"\r\n\r\n") {
-            return Ok(Some(head));
+        if let Some(end) = head_end(&head) {
+            return Ok(if end {
+                Head::Complete(head)
+            } else {
+                Head::BareLf
+            });
         }
         if head.len() > MAX_HEAD_BYTES {
-            return Ok(None);
+            return Ok(Head::TooLarge);
         }
+        stream.set_read_timeout(Some(time_left(deadline)?))?;
         let n = stream.read(&mut buf)?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         head.extend_from_slice(&buf[..n]);
     }
+}
+
+/// `Some(true)` once `head` holds a CRLF blank line, `Some(false)` as soon
+/// as a line ends in a bare LF, `None` while more bytes are needed.
+fn head_end(head: &[u8]) -> Option<bool> {
+    for (i, _) in head.iter().enumerate().filter(|(_, b)| **b == b'\n') {
+        if i == 0 || head[i - 1] != b'\r' {
+            return Some(false);
+        }
+        if head[i + 1..].starts_with(b"\r\n") {
+            return Some(true);
+        }
+    }
+    None
 }
 
 struct Response {
@@ -247,6 +301,52 @@ mod tests {
         assert!(out.starts_with("HTTP/1.1 200"), "{out}");
         // Bounded by the per-connection read timeout, with slack for slow CI.
         assert!(started.elapsed() < IO_TIMEOUT * 4);
+    }
+
+    #[test]
+    fn a_trickling_client_is_cut_off_after_the_connection_budget() {
+        let s = server();
+        let mut trickler = TcpStream::connect(s.address()).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        // One byte every 500 ms, never a blank line: each read() returns
+        // well within IO_TIMEOUT, so only a per-connection budget ends it.
+        let feeder = std::thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                if trickler.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(200)); // the trickler is served first
+        let started = Instant::now();
+        let mut scrape = TcpStream::connect(s.address()).unwrap();
+        // The scraper gives up after the bound, so a regression fails here
+        // instead of hanging the test run.
+        scrape.set_read_timeout(Some(IO_TIMEOUT * 3)).unwrap();
+        scrape.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
+        let mut out = String::new();
+        let read = scrape.read_to_string(&mut out);
+        let waited = started.elapsed();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        feeder.join().unwrap();
+        assert!(
+            read.is_ok(),
+            "scrape got no reply within {waited:?}: {read:?}"
+        );
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        assert!(waited < IO_TIMEOUT * 3, "scrape waited {waited:?}");
+    }
+
+    #[test]
+    fn bare_lf_heads_get_400_at_once() {
+        let s = server();
+        let started = Instant::now();
+        let out = exchange(s.address(), b"GET /metrics HTTP/1.1\n\n");
+        assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+        // Not after the read timeout: the head ended at the bare blank line.
+        assert!(started.elapsed() < IO_TIMEOUT, "{:?}", started.elapsed());
     }
 
     #[test]
