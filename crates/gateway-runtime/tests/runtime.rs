@@ -38,17 +38,31 @@ fn policies_and_plugins_on_routes_are_refused() {
 }
 
 #[test]
-fn tls_is_refused_until_v3() {
+fn https_listeners_are_servable() {
     let mut doc = example("gateway-minimal.json");
     doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
     doc["spec"]["listeners"][0]["tls"] =
         json!({ "certificate_file": "c.pem", "private_key_file": "k.pem" });
+    assert!(unavailable_capabilities(&compile(&doc)).is_empty());
+}
+
+#[test]
+fn upstream_tls_is_still_refused() {
+    let mut doc = example("gateway-minimal.json");
     doc["spec"]["backends"][0]["tls"] = json!({ "enabled": true, "server_name": "echo.internal" });
-    let problems = unavailable_capabilities(&compile(&doc));
     assert_eq!(
-        pointers(&problems),
-        ["/spec/listeners/0/protocol", "/spec/backends/0/tls/enabled"]
+        pointers(&unavailable_capabilities(&compile(&doc))),
+        ["/spec/backends/0/tls/enabled"]
     );
+}
+
+#[test]
+fn tls_block_on_an_http_listener_is_reported_not_enforced() {
+    let mut doc = example("gateway-minimal.json");
+    doc["spec"]["listeners"][0]["tls"] =
+        json!({ "certificate_file": "c.pem", "private_key_file": "k.pem" });
+    let warnings = startup_warnings(&compile(&doc));
+    assert!(pointers(&warnings).contains(&"/spec/listeners/0/tls"));
 }
 
 #[test]
