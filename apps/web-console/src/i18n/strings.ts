@@ -260,6 +260,7 @@ export const strings = {
     reload: 'Reload server draft',
     overwrite: 'Keep my changes and overwrite',
     errorTitle: (message: string) => `The draft could not be saved: ${message}`,
+    resolveFailed: (message: string) => `Could not load the server draft: ${message}`,
     retry: 'Retry saving',
   },
 

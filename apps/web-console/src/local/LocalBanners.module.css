@@ -44,3 +44,7 @@
   color: var(--color-muted);
   font-size: 13px;
 }
+.banner .failure {
+  flex-basis: 100%;
+  font-weight: 600;
+}
