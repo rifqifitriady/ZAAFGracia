@@ -152,14 +152,20 @@ impl ProxyHttp for GatewayProxy {
         let upstream = snapshot.pick(&snapshot.config().routes[index]);
         let timeouts = snapshot.config().native.spec.timeouts;
 
-        let mut peer = HttpPeer::new(upstream.address, false, String::new());
+        let tls = upstream.backend.tls.as_ref();
+        let sni = tls.map(|t| t.server_name.clone()).unwrap_or_default();
+        let mut peer = HttpPeer::new(upstream.address, tls.is_some(), sni);
         peer.options.connection_timeout = Some(Duration::from_millis(timeouts.connect_ms));
         peer.options.read_timeout = Some(Duration::from_millis(timeouts.upstream_header_ms));
         peer.options.idle_timeout = Some(Duration::from_millis(timeouts.idle_ms));
-        if upstream.backend.protocol == BackendProtocol::Http2 {
+        // `verify_cert` and `verify_hostname` keep Pingora's default (true);
+        // a non-empty SNI is what turns verification on.
+        peer.options.ca = upstream.ca.cloned();
+        peer.options.alpn = match upstream.backend.protocol {
             // Plaintext peer with H2-only ALPN: Pingora speaks h2c.
-            peer.options.alpn = ALPN::H2;
-        }
+            BackendProtocol::Http2 => ALPN::H2,
+            BackendProtocol::Http1 => ALPN::H1,
+        };
         ctx.backend_id = Some(upstream.backend.id.clone());
         ctx.upstream = Some(upstream.address);
         Ok(Box::new(peer))
@@ -260,6 +266,10 @@ pub fn classify(e: &Error) -> (u16, &'static str) {
     match e.etype() {
         HTTPStatus(413) => (413, "body_too_large"),
         HTTPStatus(code) => (*code, "gateway_error"),
+        TLSHandshakeFailure | InvalidCert | HandshakeError | TLSWantX509Lookup if upstream => {
+            (502, "upstream_tls")
+        }
+        TLSHandshakeTimedout if upstream => (504, "upstream_timeout"),
         ConnectTimedout | ReadTimedout | WriteTimedout if upstream => (504, "upstream_timeout"),
         ConnectRefused | ConnectNoRoute | ConnectError | SocketError | ConnectionClosed
         | ReadError | WriteError
@@ -397,8 +407,24 @@ fn next_request_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_dot_segment, sanitize_forwarding_headers};
+    use super::{classify, has_dot_segment, sanitize_forwarding_headers};
     use pingora::http::RequestHeader;
+    use pingora::{Error, ErrorType};
+
+    #[test]
+    fn upstream_tls_failures_are_502_upstream_tls() {
+        for etype in [
+            ErrorType::TLSHandshakeFailure,
+            ErrorType::InvalidCert,
+            ErrorType::HandshakeError,
+            ErrorType::TLSWantX509Lookup,
+        ] {
+            let e = Error::explain(etype, "handshake").into_up();
+            assert_eq!(classify(&e), (502, "upstream_tls"));
+        }
+        let timeout = Error::explain(ErrorType::TLSHandshakeTimedout, "slow").into_up();
+        assert_eq!(classify(&timeout), (504, "upstream_timeout"));
+    }
 
     #[test]
     fn detects_literal_and_encoded_dot_segments() {

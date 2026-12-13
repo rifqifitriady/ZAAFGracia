@@ -8,10 +8,12 @@ from __future__ import annotations
 import hashlib
 import json
 import socket
+import ssl
 import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import h2.config
 import h2.connection
@@ -71,6 +73,9 @@ class _EchoHandler(BaseHTTPRequestHandler):
                 "body_len": len(body),
                 "body_sha256": hashlib.sha256(body).hexdigest(),
                 "client_port": self.client_address[1],
+                "alpn": self.connection.selected_alpn_protocol()
+                if isinstance(self.connection, ssl.SSLSocket)
+                else None,
             }
         ).encode()
         self.send_response(status)
@@ -95,12 +100,22 @@ class _QuietServer(ThreadingHTTPServer):
 
 
 class EchoServer:
-    """HTTP/1.1 keep-alive server that echoes what it received as JSON."""
+    """HTTP/1.1 keep-alive server that echoes what it received as JSON.
 
-    def __init__(self, name: str, quiet: bool = False):
+    With `tls=(cert_file, key_file)` it serves HTTPS, offers ALPN `h2` and
+    `http/1.1`, and reports the protocol the client chose as `alpn`."""
+
+    def __init__(self, name: str, quiet: bool = False, tls: tuple[Path, Path] | None = None):
         self.port = free_port()
-        server_class = _QuietServer if quiet else ThreadingHTTPServer
+        server_class = _QuietServer if quiet or tls else ThreadingHTTPServer
         self.httpd = server_class(("127.0.0.1", self.port), _EchoHandler)
+        if tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*tls)
+            context.set_alpn_protocols(["h2", "http/1.1"])
+            # Failed handshakes (the tests that expect the gateway to refuse
+            # this certificate) surface in accept() and are ignored there.
+            self.httpd.socket = context.wrap_socket(self.httpd.socket, server_side=True)
         self.httpd.daemon_threads = True
         self.httpd.name = name
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()

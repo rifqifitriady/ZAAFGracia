@@ -38,22 +38,13 @@ fn policies_and_plugins_on_routes_are_refused() {
 }
 
 #[test]
-fn https_listeners_are_servable() {
+fn https_listeners_and_upstream_tls_are_servable() {
     let mut doc = example("gateway-minimal.json");
     doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
     doc["spec"]["listeners"][0]["tls"] =
         json!({ "certificate_file": "c.pem", "private_key_file": "k.pem" });
-    assert!(unavailable_capabilities(&compile(&doc)).is_empty());
-}
-
-#[test]
-fn upstream_tls_is_still_refused() {
-    let mut doc = example("gateway-minimal.json");
     doc["spec"]["backends"][0]["tls"] = json!({ "enabled": true, "server_name": "echo.internal" });
-    assert_eq!(
-        pointers(&unavailable_capabilities(&compile(&doc))),
-        ["/spec/backends/0/tls/enabled"]
-    );
+    assert!(unavailable_capabilities(&compile(&doc)).is_empty());
 }
 
 #[test]

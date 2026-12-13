@@ -88,3 +88,62 @@ def test_unusable_listener_certificate_exits_1_before_binding(echo, ca, tmp_path
     assert error == {"code": "TLS_INVALID", "pointer": pointer, "message": message}
     assert b'"event":"starting"' not in result.stderr
     assert port_is_free(port)
+
+
+def upstream_tls(server_name: str, ca_file=None) -> dict:
+    tls = {"enabled": True, "server_name": server_name}
+    if ca_file:
+        tls["ca_file"] = str(ca_file)
+    return tls
+
+
+def test_upstream_tls_with_custom_ca_and_http1_alpn(start_gateway, echo, ca, port):
+    cert = ca.issue("upstream", ["echo.upstream.test"])
+    up = echo(tls=(cert.cert_file, cert.key_file))
+    gw = start_gateway(
+        make_config(port, [backend("echo", up.address, tls=upstream_tls("echo.upstream.test", ca.ca_file))])
+    )
+    with httpx.Client(timeout=10) as c:
+        r = c.get(f"{gw.url}/api/secure", headers=HOST)
+    assert r.status_code == 200
+    seen = r.json()
+    assert seen["path"] == "/api/secure"
+    # The upstream offers h2 and http/1.1; an HTTP1 backend must only offer http/1.1.
+    assert seen["alpn"] == "http/1.1"
+
+
+def test_upstream_hostname_mismatch_is_502_upstream_tls(start_gateway, echo, ca, port):
+    cert = ca.issue("upstream", ["echo.upstream.test"])
+    up = echo(tls=(cert.cert_file, cert.key_file))
+    gw = start_gateway(
+        make_config(port, [backend("echo", up.address, tls=upstream_tls("other.upstream.test", ca.ca_file))])
+    )
+    with httpx.Client(timeout=10) as c:
+        r = c.get(f"{gw.url}/api/x", headers=HOST)
+    assert r.status_code == 502
+    assert r.json()["code"] == "upstream_tls"
+    assert gw.access_log()[-1]["error"] == "upstream_tls"
+
+
+def test_upstream_signed_by_an_untrusted_ca_is_502_upstream_tls(start_gateway, echo, ca, tmp_path, port):
+    cert = ca.issue("upstream", ["echo.upstream.test"])
+    up = echo(tls=(cert.cert_file, cert.key_file))
+    other = TestCa(tmp_path, name="Other CA")
+    gw = start_gateway(
+        make_config(port, [backend("echo", up.address, tls=upstream_tls("echo.upstream.test", other.ca_file))])
+    )
+    with httpx.Client(timeout=10) as c:
+        r = c.get(f"{gw.url}/api/x", headers=HOST)
+    assert r.status_code == 502
+    assert r.json()["code"] == "upstream_tls"
+
+
+def test_upstream_private_ca_is_untrusted_without_ca_file(start_gateway, echo, ca, port):
+    """Without `ca_file` the system trust store applies, which does not know the test CA."""
+    cert = ca.issue("upstream", ["echo.upstream.test"])
+    up = echo(tls=(cert.cert_file, cert.key_file))
+    gw = start_gateway(make_config(port, [backend("echo", up.address, tls=upstream_tls("echo.upstream.test"))]))
+    with httpx.Client(timeout=10) as c:
+        r = c.get(f"{gw.url}/api/x", headers=HOST)
+    assert r.status_code == 502
+    assert r.json()["code"] == "upstream_tls"
