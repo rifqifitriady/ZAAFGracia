@@ -21,11 +21,11 @@ def test_405_carries_the_allow_header(make_client) -> None:
 def test_unexpected_errors_are_a_generic_500_problem(make_client) -> None:
     app = make_client().app
 
-    @app.get("/api/boom")
+    @app.post("/api/boom")  # a GET added now would sit behind the console's catch-all route
     def boom() -> None:
         raise RuntimeError("secret detail /etc/passwd")
 
-    response = TestClient(app, base_url=BASE_URL, raise_server_exceptions=False).get("/api/boom")
+    response = TestClient(app, base_url=BASE_URL, raise_server_exceptions=False).post("/api/boom", headers=CSRF)
     assert response.status_code == 500
     assert response.headers["content-type"] == "application/problem+json"
     body = response.json()
