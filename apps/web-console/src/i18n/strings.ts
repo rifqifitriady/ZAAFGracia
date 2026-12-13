@@ -303,6 +303,7 @@ export const strings = {
     upstreams: 'Upstreams',
     weight: (weight: number) => `weight ${weight}`,
     invalidDraft: 'The draft has validation errors, so it cannot be explained. Fix them first.',
+    stale: 'The draft changed after this result. Explain the request again to see the current answer.',
     invalidHeader: (line: string) => `"${line}" is not in the form Name: Value.`,
     requiresLocal: 'Explain needs the local console (U2). Start zaaf-console to use it.',
   },

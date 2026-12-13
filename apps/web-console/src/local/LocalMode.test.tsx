@@ -1,6 +1,6 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import type { UserEvent } from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ApiError, type ConsoleApi } from '../api/client';
 import type { ExplainResponse, ValidationResult } from '../api/types';
 import { draftResponse, fakeApi, LOCAL_CONTEXT } from '../test/fakeApi';
@@ -282,5 +282,39 @@ describe('local console mode', () => {
       s.textContent?.includes('Rust compiler — static validation'),
     )!;
     await waitFor(() => expect(status).toHaveTextContent('No errors'));
+  });
+
+  it('drops a Rust error from a field once its value is changed in the open editor', async () => {
+    const api = fakeApi();
+    api.validate.mockResolvedValue({ version: 1, valid: false, errors: [PATH_ERROR] });
+    const { user, router } = renderApp('/', api);
+    await user.click(await screen.findByRole('button', { name: 'Validate' }));
+    await screen.findByRole('region', { name: 'Rust compiler — static validation results' });
+
+    await router.navigate('/routes/echo-route/edit');
+    const path = await screen.findByLabelText('Path');
+    expect(path).toHaveAttribute('aria-invalid', 'true');
+    await user.clear(path);
+    await user.type(path, '/ok');
+    expect(path).not.toHaveAttribute('aria-invalid', 'true');
+    expect(path).not.toHaveAccessibleDescription(/Rust compiler:/);
+  });
+
+  it('lists repeated Rust errors without duplicate React keys', async () => {
+    const api = fakeApi();
+    api.validate.mockResolvedValue({ version: 1, valid: false, errors: [PATH_ERROR, PATH_ERROR] });
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const { user, router } = renderApp('/', api);
+      await user.click(await screen.findByRole('button', { name: 'Validate' }));
+      const results = await screen.findByRole('region', { name: 'Rust compiler — static validation results' });
+      expect(within(results).getAllByRole('listitem')).toHaveLength(2);
+      await router.navigate('/routes/echo-route/edit');
+      expect(await screen.findByLabelText('Path')).toHaveAttribute('aria-invalid', 'true');
+      const keyWarnings = consoleError.mock.calls.filter((call) => String(call[0]).includes('same key'));
+      expect(keyWarnings).toEqual([]);
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 });

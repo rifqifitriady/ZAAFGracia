@@ -8,7 +8,7 @@ import { idInUse } from '../../draft/references';
 import { strings } from '../../i18n/strings';
 import { isReservedId } from '../../paths';
 import { isWholeNumber } from '../routes/routeForm';
-import { checkSchema, issuesUnder, type SchemaIssue } from '../../schema/schemaCheck';
+import { checkSchema, issuesUnder, unchangedIssues, type SchemaIssue } from '../../schema/schemaCheck';
 import { Button } from '../../ui/Button';
 import { FieldIssues } from '../../ui/FieldIssues';
 import f from '../../ui/forms.module.css';
@@ -111,7 +111,9 @@ function UpstreamEditor() {
   const candidateDraft = withBackend(draft, previousId, candidate);
   const pointer = `/spec/backends/${candidateDraft.spec.backends.indexOf(candidate)}`;
   const show = submitted || !isNew;
-  const issues = show ? issuesUnder([...checkSchema(candidateDraft), ...rustIssues], pointer) : [];
+  const issues = show
+    ? issuesUnder([...checkSchema(candidateDraft), ...unchangedIssues(rustIssues, draft, candidateDraft)], pointer)
+    : [];
   const at = (suffix: string): SchemaIssue[] =>
     issues.filter((i) => i.pointer === `${pointer}${suffix}` || i.pointer.startsWith(`${pointer}${suffix}/`));
   const duplicate = candidate.id !== '' && idInUse(draft, 'backend', candidate.id, previousId);
