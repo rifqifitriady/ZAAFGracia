@@ -2,10 +2,13 @@
 //! the hook the reload work (V6) reports through without depending on the
 //! telemetry work (V7).
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use gateway_telemetry::{Observation, StreamGuard};
 use serde_json::{Map, Value};
+
+use crate::access_log::AccessLog;
 
 /// Severity of an event line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,12 +69,30 @@ pub fn level() -> Level {
     }
 }
 
+/// Where `emit` writes once installed: the bounded access-log queue, so a
+/// stderr nobody reads can never block the thread that reports an event
+/// (the JWKS refresher, and later the reload thread).
+static SINK: OnceLock<AccessLog> = OnceLock::new();
+
+/// Routes `emit` through `log`. The first call wins; later calls do nothing.
+/// Before it, `emit` writes straight to stderr.
+pub fn install_sink(log: AccessLog) {
+    let _ = SINK.set(log);
+}
+
 /// Writes `{"level": .., "event": .., ..fields}` as one line on stderr when
 /// `level` passes `telemetry.log_level`. `fields` must be a JSON object;
-/// other values are ignored.
+/// other values are ignored. Once `install_sink` has run the line goes
+/// through the bounded access-log queue (drops are counted in
+/// `gatewayd_access_log_dropped_total`); `emit_lifecycle` always writes
+/// directly.
 pub fn emit(level: Level, event: &str, fields: Value) {
     if level <= self::level() {
-        eprintln!("{}", line(level, event, fields));
+        let line = line(level, event, fields);
+        match SINK.get() {
+            Some(sink) => sink.record(&line),
+            None => eprintln!("{line}"),
+        }
     }
 }
 

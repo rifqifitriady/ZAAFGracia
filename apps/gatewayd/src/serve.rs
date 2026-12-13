@@ -8,8 +8,8 @@ use gateway_config::{CompiledConfig, CompiledListener, Problem, codes};
 use gateway_runtime::{
     ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, GatewayTelemetry, JwksRefresher,
     PLUGIN_UNAVAILABLE, PluginSet, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE,
-    build_server, emit_lifecycle, install_pingora_log, listener_tls, run_args, set_level,
-    startup_warnings, unavailable_capabilities,
+    build_server, emit_lifecycle, install_pingora_log, install_sink, listener_tls, run_args,
+    set_level, startup_warnings, unavailable_capabilities,
 };
 use gateway_telemetry::{Metrics, MetricsServer};
 use serde_json::json;
@@ -204,8 +204,8 @@ fn start_admin(_config: &CompiledConfig) -> Result<(), Problem> {
     Ok(())
 }
 
-/// Applies `log_level`, routes Pingora's own log through the access-log
-/// queue, and opens the metrics endpoint. Binding happens here, before
+/// Applies `log_level`, routes Pingora's own log and the event lines through
+/// the access-log queue, and opens the metrics endpoint. Binding happens here, before
 /// traffic, so a busy address fails startup with `METRICS_UNAVAILABLE`.
 fn start_telemetry(
     config: &CompiledConfig,
@@ -214,6 +214,9 @@ fn start_telemetry(
     let telemetry = &config.native.spec.telemetry;
     set_level(telemetry.log_level.into());
     install_pingora_log(log.clone());
+    // Events written by background threads (the JWKS refresher) share the
+    // bounded queue, so an unread stderr cannot stall them.
+    install_sink(log.clone());
     let pointer = "/spec/telemetry/metrics_address";
     let address: SocketAddr = telemetry.metrics_address.parse().map_err(|_| {
         Problem::new(
