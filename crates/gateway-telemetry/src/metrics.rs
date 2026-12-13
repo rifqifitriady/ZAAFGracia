@@ -10,10 +10,20 @@ use std::time::Duration;
 use crate::observation::{Observation, PluginOutcome, PolicyOutcome};
 use crate::redaction::label_value;
 
-/// Most labelled series kept across all families. New label sets beyond it
-/// are counted under the `OTHER` route or backend label instead.
+/// Most labelled series kept across all families, a hard bound. New label
+/// sets beyond `MAX_SERIES - OVERFLOW_RESERVE` are counted under the `OTHER`
+/// route or backend label instead. A route that already has series keeps
+/// them, but a new status class or error for it then goes to `OTHER`, so
+/// `requests_total` and `request_duration_seconds_count` for that route can
+/// disagree once the budget is used up.
 pub const MAX_SERIES: usize = 1024;
-/// Route or backend label used once `MAX_SERIES` is reached.
+/// Label sets kept free for `OTHER` series, so overflow does not take the
+/// total past `MAX_SERIES`. Overflow sets differ only by closed enums
+/// (status class, error code, reason), so this is far more than they need;
+/// should it ever run out, an observation whose `OTHER` set does not exist
+/// yet is left out of that family (the access log still has the request).
+const OVERFLOW_RESERVE: usize = 64;
+/// Route or backend label used once the series budget is reached.
 pub const OTHER: &str = "_other";
 /// Route label of requests that matched no route.
 pub const UNMATCHED: &str = "_none";
@@ -92,24 +102,30 @@ struct Inner {
     labelled_sources: Vec<LabelledSource>,
 }
 
-/// Returns the map entry for `key`, or for `overflow` once `MAX_SERIES`
-/// label sets exist. `series` counts label sets across all families.
+/// Returns the map entry for `key`, or for `overflow()` once the regular
+/// budget (`MAX_SERIES - OVERFLOW_RESERVE`) is used up; `None` when even the
+/// overflow set would be a new series past `MAX_SERIES`. `series` counts
+/// label sets across all families.
 fn slot<'m, K: Ord, V>(
     map: &'m mut BTreeMap<K, V>,
     key: K,
-    overflow: K,
+    overflow: impl FnOnce() -> K,
     series: &mut usize,
     new: impl FnOnce() -> V,
-) -> &'m mut V {
-    let key = if map.contains_key(&key) || *series < MAX_SERIES {
+) -> Option<&'m mut V> {
+    let key = if map.contains_key(&key) || *series < MAX_SERIES - OVERFLOW_RESERVE {
         key
     } else {
+        let overflow = overflow();
+        if !map.contains_key(&overflow) && *series >= MAX_SERIES {
+            return None;
+        }
         overflow
     };
     if !map.contains_key(&key) {
         *series += 1;
     }
-    map.entry(key).or_insert_with(new)
+    Some(map.entry(key).or_insert_with(new))
 }
 
 /// The process-wide metrics registry.
@@ -146,9 +162,13 @@ impl Metrics {
 
     /// Records one finished request.
     pub fn observe(&self, obs: &Observation<'_>) {
+        // Allocated before the lock: observe runs on the proxy's workers.
         let route = obs.route_id.unwrap_or(UNMATCHED).to_string();
+        let backend = obs.backend_id.zip(obs.upstream_time);
+        let backend = backend.map(|(b, time)| (b.to_string(), time));
         let class = status_class(obs.status);
         let error = obs.error.unwrap_or("none");
+        let other = || OTHER.to_string();
         let mut inner = self.lock();
         let Inner {
             series,
@@ -162,67 +182,66 @@ impl Metrics {
             plugin_failures,
             ..
         } = &mut *inner;
-        *slot(
+        if let Some(count) = slot(
             requests,
             (route.clone(), class, error),
-            (OTHER.to_string(), class, error),
+            || (other(), class, error),
             series,
             || 0,
-        ) += 1;
-        slot(
-            request_duration,
-            route.clone(),
-            OTHER.to_string(),
-            series,
-            || Histogram::new(&DURATION_BUCKETS),
-        )
-        .observe(obs.duration);
+        ) {
+            *count += 1;
+        }
+        if let Some(h) = slot(request_duration, route.clone(), other, series, || {
+            Histogram::new(&DURATION_BUCKETS)
+        }) {
+            h.observe(obs.duration);
+        }
         if let Some(pre) = obs.pre_upstream {
             stage_pre_upstream
                 .get_or_insert_with(|| Histogram::new(&STAGE_BUCKETS))
                 .observe(pre);
         }
-        if let (Some(backend), Some(time)) = (obs.backend_id, obs.upstream_time) {
-            slot(
-                upstream_time,
-                backend.to_string(),
-                OTHER.to_string(),
-                series,
-                || Histogram::new(&DURATION_BUCKETS),
-            )
-            .observe(time);
+        if let Some((backend, time)) = backend
+            && let Some(h) = slot(upstream_time, backend, other, series, || {
+                Histogram::new(&DURATION_BUCKETS)
+            })
+        {
+            h.observe(time);
         }
         if obs.error == Some("overloaded") {
             *overload += 1;
         }
-        match obs.policy {
-            Some(PolicyOutcome::AuthRejected { reason }) => {
-                *slot(
-                    auth_rejections,
-                    (route.clone(), reason),
-                    (OTHER.to_string(), reason),
-                    series,
-                    || 0,
-                ) += 1;
-            }
+        let count = match obs.policy {
+            Some(PolicyOutcome::AuthRejected { reason }) => slot(
+                auth_rejections,
+                (route.clone(), reason),
+                || (other(), reason),
+                series,
+                || 0,
+            ),
             Some(PolicyOutcome::RateLimited) => {
-                *slot(rate_limited, route.clone(), OTHER.to_string(), series, || 0) += 1;
+                slot(rate_limited, route.clone(), other, series, || 0)
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(count) = count {
+            *count += 1;
         }
         let failure = match obs.plugin {
             Some(PluginOutcome::Failed { code }) => Some(code),
             Some(PluginOutcome::Overloaded) => Some("plugin_overloaded"),
             _ => None,
         };
-        if let Some(code) = failure {
-            *slot(
+        if let Some(code) = failure
+            && let Some(count) = slot(
                 plugin_failures,
                 (route, code),
-                (OTHER.to_string(), code),
+                || (other(), code),
                 series,
                 || 0,
-            ) += 1;
+            )
+        {
+            *count += 1;
         }
     }
 
@@ -245,7 +264,9 @@ impl Metrics {
     }
 
     /// Drops every series whose route label `keep` rejects (`_none` and
-    /// `_other` are always kept). Called after a reload removed routes.
+    /// `_other` are always kept), freeing room under `MAX_SERIES`. V6 calls
+    /// it with `retain_backends` after a reload, once the old generation has
+    /// drained: a request still running on it would recreate a pruned series.
     pub fn retain_routes(&self, keep: &dyn Fn(&str) -> bool) {
         let kept = |route: &str| route == UNMATCHED || route == OTHER || keep(route);
         let mut inner = self.lock();
@@ -265,6 +286,17 @@ impl Metrics {
             + inner.rate_limited.len()
             + inner.plugin_failures.len();
         inner.series -= before - after;
+    }
+
+    /// Drops every `upstream_response_seconds` series whose backend label
+    /// `keep` rejects (`_other` is always kept), freeing room under
+    /// `MAX_SERIES`. V6 calls it next to `retain_routes`, after the old
+    /// generation has drained.
+    pub fn retain_backends(&self, keep: &dyn Fn(&str) -> bool) {
+        let mut inner = self.lock();
+        let before = inner.upstream_time.len();
+        inner.upstream_time.retain(|b, _| b == OTHER || keep(b));
+        inner.series -= before - inner.upstream_time.len();
     }
 
     /// Adds an unlabelled gauge read at scrape time.
@@ -597,8 +629,7 @@ mod tests {
             let route: &'static str = Box::leak(route.clone().into_boxed_str());
             m.observe(&obs(Some(route), 200));
         }
-        // Each request adds a requests_total and a duration series.
-        assert!(m.series() <= MAX_SERIES + 2, "{}", m.series());
+        assert!(m.series() <= MAX_SERIES, "{}", m.series());
         let text = m.render();
         assert!(text.contains("route=\"_other\""));
         assert!(!text.contains(&format!("route=\"r{}\"", 2 * MAX_SERIES - 1)));
@@ -615,6 +646,61 @@ mod tests {
         let text = m.render();
         assert!(!text.contains("route=\"old\""));
         assert!(text.contains("route=\"new\""));
+    }
+
+    fn leak(s: String) -> &'static str {
+        Box::leak(s.into_boxed_str())
+    }
+
+    #[test]
+    fn removed_backends_are_pruned() {
+        let m = Metrics::new("t");
+        for i in 0..1100 {
+            m.observe(&Observation {
+                backend_id: Some(leak(format!("b{i}"))),
+                upstream_time: Some(Duration::from_millis(1)),
+                ..obs(Some("api"), 200)
+            });
+        }
+        let full = m.series();
+        assert!(m.render().contains("backend=\"_other\""));
+        m.retain_backends(&|b| b == "b0" || b == "b1");
+        assert!(m.series() < full / 2, "{} of {full}", m.series());
+        let text = m.render();
+        assert!(!text.contains("backend=\"b2\""));
+        assert!(text.contains("backend=\"b1\""));
+        // The freed room is usable again: a new route gets its own series.
+        m.observe(&obs(Some("fresh"), 200));
+        assert!(m.render().contains("route=\"fresh\""));
+    }
+
+    #[test]
+    fn the_series_cap_is_a_hard_bound() {
+        let m = Metrics::new("t");
+        let statuses = [200, 301, 404, 503, 101];
+        let errors = ["none", "a", "b", "c", "d", "e", "f", "g"];
+        for i in 0..2 * MAX_SERIES {
+            let route = leak(format!("r{i}"));
+            for status in statuses {
+                for error in errors {
+                    m.observe(&Observation {
+                        error: Some(error),
+                        ..obs(Some(route), status)
+                    });
+                }
+            }
+        }
+        assert!(m.series() <= MAX_SERIES, "{}", m.series());
+        let text = m.render();
+        let labelled = text
+            .lines()
+            .filter(|l| l.starts_with("gatewayd_requests_total{"))
+            .count();
+        assert!(labelled > 0 && labelled <= MAX_SERIES);
+        // Overflow traffic is still counted, under `_other`.
+        assert!(text.contains(
+            "gatewayd_requests_total{route=\"_other\",status_class=\"5xx\",error=\"g\"}"
+        ));
     }
 
     #[test]
