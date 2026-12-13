@@ -154,6 +154,10 @@ impl ProxyHttp for GatewayProxy {
 
         let tls = upstream.backend.tls.as_ref();
         let sni = tls.map(|t| t.server_name.clone()).unwrap_or_default();
+        if !tls_sni_is_valid(tls.is_some(), &sni) {
+            // Pingora's connector skips verification on an empty SNI.
+            return Error::e_explain(ErrorType::InternalError, "TLS backend without an SNI");
+        }
         let mut peer = HttpPeer::new(upstream.address, tls.is_some(), sni);
         peer.options.connection_timeout = Some(Duration::from_millis(timeouts.connect_ms));
         peer.options.read_timeout = Some(Duration::from_millis(timeouts.upstream_header_ms));
@@ -161,6 +165,7 @@ impl ProxyHttp for GatewayProxy {
         // `verify_cert` and `verify_hostname` keep Pingora's default (true);
         // a non-empty SNI is what turns verification on.
         peer.options.ca = upstream.ca.cloned();
+        peer.group_key = upstream.pool_key;
         peer.options.alpn = match upstream.backend.protocol {
             // Plaintext peer with H2-only ALPN: Pingora speaks h2c.
             BackendProtocol::Http2 => ALPN::H2,
@@ -256,6 +261,12 @@ impl ProxyHttp for GatewayProxy {
             "duration_ms": ctx.started.elapsed().as_secs_f64() * 1000.0,
         }));
     }
+}
+
+/// A TLS peer needs a non-empty SNI: Pingora's connector turns certificate
+/// and hostname verification off when the SNI is empty.
+fn tls_sni_is_valid(tls: bool, sni: &str) -> bool {
+    !tls || !sni.is_empty()
 }
 
 /// Maps a proxy failure to the gateway status and error code.
@@ -407,7 +418,7 @@ fn next_request_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify, has_dot_segment, sanitize_forwarding_headers};
+    use super::{classify, has_dot_segment, sanitize_forwarding_headers, tls_sni_is_valid};
     use pingora::http::RequestHeader;
     use pingora::{Error, ErrorType};
 
@@ -424,6 +435,13 @@ mod tests {
         }
         let timeout = Error::explain(ErrorType::TLSHandshakeTimedout, "slow").into_up();
         assert_eq!(classify(&timeout), (504, "upstream_timeout"));
+    }
+
+    #[test]
+    fn tls_peer_requires_a_non_empty_sni() {
+        assert!(!tls_sni_is_valid(true, ""));
+        assert!(tls_sni_is_valid(true, "echo.internal"));
+        assert!(tls_sni_is_valid(false, ""));
     }
 
     #[test]

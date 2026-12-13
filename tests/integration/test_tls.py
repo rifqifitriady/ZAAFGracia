@@ -147,3 +147,32 @@ def test_upstream_private_ca_is_untrusted_without_ca_file(start_gateway, echo, c
         r = c.get(f"{gw.url}/api/x", headers=HOST)
     assert r.status_code == 502
     assert r.json()["code"] == "upstream_tls"
+
+
+def test_pooled_upstream_connections_are_not_shared_across_trust_roots(start_gateway, echo, ca, tmp_path, port):
+    """Two backends with the same address and SNI but different `ca_file` must not
+    reuse each other's verified keep-alive connections."""
+    cert = ca.issue("upstream", ["echo.upstream.test"])
+    up = echo(tls=(cert.cert_file, cert.key_file))
+    other = TestCa(tmp_path, name="Other CA")
+    config = make_config(
+        port,
+        [
+            backend("trusted", up.address, tls=upstream_tls("echo.upstream.test", ca.ca_file)),
+            backend("untrusting", up.address, tls=upstream_tls("echo.upstream.test", other.ca_file)),
+        ],
+    )
+    route = config["spec"]["routes"][0]
+    second = json.loads(json.dumps(route))
+    second["id"] = "other"
+    second["matches"][0]["path"]["value"] = "/other"
+    second["action"]["backend_refs"] = [{"backend_id": "untrusting", "weight": 1}]
+    config["spec"]["routes"].append(second)
+    gw = start_gateway(config)
+    with httpx.Client(timeout=10) as c:
+        # Warm the pool: the trusted backend leaves a verified keep-alive connection.
+        for _ in range(2):
+            assert c.get(f"{gw.url}/api/x", headers=HOST).status_code == 200
+        r = c.get(f"{gw.url}/other/x", headers=HOST)
+    assert r.status_code == 502
+    assert r.json()["code"] == "upstream_tls"
