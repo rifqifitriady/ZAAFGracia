@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiError, BackendUnavailable, createHttpConsoleApi } from './client';
+import { ApiError, BackendUnavailable, createHttpConsoleApi, NoAnswer } from './client';
 
 function respond(status: number, body: unknown, type = 'application/json') {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -42,11 +42,27 @@ describe('console API client', () => {
     expect((error as ApiError).body.current_version).toBe(7);
   });
 
-  it('treats a network failure or an HTML answer as no backend', async () => {
-    const offline = createHttpConsoleApi(vi.fn().mockRejectedValue(new TypeError('fetch failed')));
-    await expect(offline.getSession()).rejects.toBeInstanceOf(BackendUnavailable);
+  it('treats only a non-JSON answer below 500 as no backend', async () => {
     const spa = createHttpConsoleApi(vi.fn().mockResolvedValue(new Response('<!doctype html>', { status: 200 })));
     await expect(spa.getSession()).rejects.toBeInstanceOf(BackendUnavailable);
+    const notFound = createHttpConsoleApi(
+      vi.fn().mockResolvedValue(new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain' } })),
+    );
+    await expect(notFound.getSession()).rejects.toBeInstanceOf(BackendUnavailable);
+  });
+
+  it('reports no answer and a non-JSON server error as failures, not as no backend', async () => {
+    const offline = createHttpConsoleApi(vi.fn().mockRejectedValue(new TypeError('fetch failed')));
+    const noAnswer = await offline.getSession().catch((e: unknown) => e);
+    expect(noAnswer).toBeInstanceOf(NoAnswer);
+    expect(noAnswer).not.toBeInstanceOf(BackendUnavailable);
+
+    const proxy = createHttpConsoleApi(
+      vi.fn().mockResolvedValue(new Response('<h1>Bad Gateway</h1>', { status: 502, headers: { 'content-type': 'text/html' } })),
+    );
+    const badGateway = await proxy.getSession().catch((e: unknown) => e);
+    expect(badGateway).toBeInstanceOf(ApiError);
+    expect(badGateway).toMatchObject({ status: 502, code: 'http_error', message: 'The local console answered with HTTP 502.' });
   });
 
   it('resolves logout (204) without a body', async () => {
@@ -62,7 +78,7 @@ describe('console API client', () => {
       ),
     );
     const lockout = await createHttpConsoleApi(locked).login('admin', 'x').catch((e: unknown) => e);
-    expect(lockout).toMatchObject({ status: 429, code: 'login_locked', message: 'Try again in 30 seconds.' });
+    expect(lockout).toMatchObject({ status: 429, code: 'login_locked', message: 'Try again in 30 seconds.', retryAfter: 30 });
     expect((lockout as ApiError).body.retry_after).toBe(30);
 
     const invalid = vi.fn().mockResolvedValue(
@@ -84,5 +100,25 @@ describe('console API client', () => {
       .explain({ host: 'a', method: 'GET', path: '/', headers: [] })
       .catch((e: unknown) => e);
     expect(large).toMatchObject({ status: 413, code: 'request_too_large' });
+  });
+
+  it('reads Retry-After only when it is a number of seconds', async () => {
+    const answer = (retryAfter: string) =>
+      createHttpConsoleApi(
+        vi.fn().mockResolvedValue(
+          new Response(JSON.stringify({ code: 'login_locked' }), {
+            status: 429,
+            headers: { 'content-type': 'application/problem+json', 'Retry-After': retryAfter },
+          }),
+        ),
+      )
+        .login('admin', 'x')
+        .then(
+          () => null,
+          (e: unknown) => e as ApiError,
+        );
+    expect((await answer('7'))?.retryAfter).toBe(7);
+    expect((await answer('soon'))?.retryAfter).toBeNull();
+    expect((await answer('Wed, 21 Oct 2026 07:28:00 GMT'))?.retryAfter).toBeNull();
   });
 });

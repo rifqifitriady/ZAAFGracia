@@ -1,3 +1,4 @@
+import { strings } from '../i18n/strings';
 import type {
   ConsoleContext,
   DraftResponse,
@@ -7,25 +8,47 @@ import type {
   ValidationResult,
 } from './types';
 
-/** An RFC 9457 Problem Details answer from the local console API. */
+/**
+ * An error answer from the local console API: RFC 9457 Problem Details, or (code `http_error`) a
+ * server error that is not JSON, such as a proxy's 502 page.
+ */
 export class ApiError extends Error {
   constructor(
     readonly status: number,
     readonly code: string,
     message: string,
     readonly body: Record<string, unknown>,
+    /** Seconds from the Retry-After header; null when absent or not a number of seconds. */
+    readonly retryAfter: number | null = null,
   ) {
     super(message);
     this.name = 'ApiError';
   }
 }
 
-/** No local console API answered (for example `pnpm dev` alone): the app stays in example mode. */
+/**
+ * Something that is not the local console API answered: a non-JSON answer below 500, which is what
+ * `pnpm dev` alone gives (its 200 HTML page). Only the first session check turns this into example mode.
+ */
 export class BackendUnavailable extends Error {
   constructor() {
-    super('The local console API is not available.');
+    super(strings.api.unavailable);
     this.name = 'BackendUnavailable';
   }
+}
+
+/** The request got no answer at all (server stopped, connection refused). Never example mode. */
+export class NoAnswer extends Error {
+  constructor() {
+    super(strings.api.noAnswer);
+    this.name = 'NoAnswer';
+  }
+}
+
+/** Retry-After in delay-seconds form; an HTTP date or garbage gives null. */
+function retryAfterSeconds(header: string | null): number | null {
+  if (header === null || !/^\s*\d+\s*$/.test(header)) return null;
+  return Number(header);
 }
 
 /** True when the answer means this browser's session is gone (expired, or the password must change). */
@@ -66,14 +89,20 @@ export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...ar
         body,
       });
     } catch {
-      throw new BackendUnavailable();
+      throw new NoAnswer();
     }
     if (response.status === 204) return undefined as T;
-    if (!JSON_TYPE.test(response.headers.get('content-type') ?? '')) throw new BackendUnavailable();
+    const retryAfter = retryAfterSeconds(response.headers.get('retry-after'));
+    if (!JSON_TYPE.test(response.headers.get('content-type') ?? '')) {
+      if (response.status >= 500) {
+        throw new ApiError(response.status, 'http_error', strings.api.httpError(response.status), {}, retryAfter);
+      }
+      throw new BackendUnavailable();
+    }
     const data = (await response.json()) as Record<string, unknown>;
     if (!response.ok) {
-      const message = String(data.detail ?? data.title ?? `HTTP ${response.status}`);
-      throw new ApiError(response.status, String(data.code ?? 'http_error'), message, data);
+      const message = String(data.detail ?? data.title ?? strings.api.httpError(response.status));
+      throw new ApiError(response.status, String(data.code ?? 'http_error'), message, data, retryAfter);
     }
     return data as T;
   }

@@ -32,6 +32,12 @@ test('first sign-in forces the default password to be changed', async ({ page })
   await expect(page.getByRole('heading', { level: 1, name: 'Sign in to ZAAF Gracia' })).toBeVisible();
   await expectNoAxeViolations(page);
 
+  await signIn(page, 'not-the-password');
+  await expect(page.getByRole('alert')).toContainText('Incorrect username or password.');
+  await expect(page.getByLabel('Username', { exact: true })).toBeFocused();
+  await expect(page.getByLabel('Username', { exact: true })).toHaveAttribute('aria-invalid', 'true');
+  await expectNoAxeViolations(page);
+
   await signIn(page, 'admin123');
   await expect(page.getByRole('heading', { level: 1, name: 'Change the default password' })).toBeVisible();
   await expectNoAxeViolations(page);

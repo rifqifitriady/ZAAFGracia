@@ -202,6 +202,13 @@ export const strings = {
     cancel: 'Cancel',
   },
 
+  // Errors from the local console API client (src/api/client.ts).
+  api: {
+    unavailable: 'The local console API is not available.',
+    noAnswer: 'The local console did not answer. Check that zaaf-console is still running.',
+    httpError: (status: number) => `The local console answered with HTTP ${status}.`,
+  },
+
   // Local console mode (U2): served by zaaf-console with gatewayd behind it.
   local: {
     // VERBATIM (docs/superpowers/specs/2026-12-13-core-v3-and-console-u2-design.md §4.6)
@@ -214,9 +221,12 @@ export const strings = {
     resetToBase: 'Reset to base file',
     resetConfirmTitle: 'Reset the draft to the base file?',
     resetConfirmBody: 'All changes in this draft will be lost. The base file itself is not changed.',
-    connecting: 'Connecting to the local console…',
-    loadFailed: (message: string) => `The local console could not load the draft: ${message}`,
+    checkingTitle: 'Opening the local console',
+    connecting: 'Checking the session and loading the draft…',
+    failedTitle: 'The local console did not load',
+    loadFailed: (message: string) => `The local console could not be loaded: ${message}`,
     retry: 'Try again',
+    retrying: 'Trying again…',
     logoutConfirmTitle: 'Log out with unsaved changes?',
     logoutConfirmBody: 'You have unsaved changes. Log out and discard them?',
     logoutConfirm: 'Log out and discard',
@@ -231,7 +241,9 @@ export const strings = {
     signIn: 'Sign in',
     signingIn: 'Signing in…',
     invalidCredentials: 'Incorrect username or password.',
-    locked: (seconds: number) => `Too many failed attempts. Try again in ${seconds} seconds.`,
+    locked: (seconds: number) => `Too many failed attempts. Try again in ${seconds} second${seconds === 1 ? '' : 's'}.`,
+    invalidSignInRequest: 'Enter a username of at most 128 characters and a password of at most 1024 characters.',
+    invalidPasswordRequest: 'Fill in all three passwords; each can be at most 1024 characters long.',
     sessionEnded: 'Your session ended. Sign in again.',
     sessionEndedKept: 'Your session ended. Sign in again; your unsaved changes are kept.',
     changeTitle: 'Change the default password',

@@ -103,7 +103,7 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
         {session && (
           <div className={styles.session}>
             <span>{strings.local.signedInAs(session.user)}</span>
-            <Button variant="quiet" isPending={loggingOut} onPress={() => void logout()}>
+            <Button variant="quiet" isDisabled={loggingOut} onPress={() => void logout()}>
               <LogOut aria-hidden="true" />
               {strings.local.logout}
             </Button>
