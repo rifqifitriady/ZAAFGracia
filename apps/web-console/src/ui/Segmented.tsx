@@ -35,7 +35,12 @@ export function Segmented<T extends string>({
             onChange={() => onChange(option.value)}
           />
           {option.label}
-          {option.count !== undefined && <span className={styles.count}>{option.count}</span>}
+          {option.count !== undefined && (
+            <>
+              {' '}
+              <span className={styles.count}>{option.count}</span>
+            </>
+          )}
         </label>
       ))}
     </fieldset>

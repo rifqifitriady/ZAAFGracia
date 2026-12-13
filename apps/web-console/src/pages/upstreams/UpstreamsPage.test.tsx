@@ -1,6 +1,9 @@
 import { act, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import { loadExampleConfig } from '../../draft/example';
 import { renderApp } from '../../test/renderApp';
+import { renderWithDraft } from '../../test/renderWithDraft';
+import { UpstreamsPage } from './UpstreamsPage';
 
 /** The form's own live region (the header badges also use role=status). */
 const formStatus = () => within(document.querySelector('form')!).getByRole('status');
@@ -113,5 +116,27 @@ describe('upstream editor', () => {
     await act(() => router.navigate('/upstreams/orders/edit'));
     expect(await screen.findByLabelText('Upstream ID')).toHaveValue('orders');
     expect(screen.getByLabelText('Address 1')).toHaveValue('127.0.0.1:9100');
+  });
+});
+
+describe('Upstreams filter', () => {
+  it('counts and filters upstreams by whether a route uses them', async () => {
+    const draft = loadExampleConfig();
+    draft.spec.backends.push({ ...structuredClone(draft.spec.backends[0]!), id: 'spare' });
+    const { user } = renderWithDraft(<UpstreamsPage />, draft);
+    expect(screen.getByRole('radio', { name: 'All 2' })).toBeChecked();
+    expect(screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent)).toEqual(['echo', 'spare']);
+
+    await user.click(screen.getByRole('radio', { name: 'Unused 1' }));
+    expect(screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent)).toEqual(['spare']);
+    await user.click(screen.getByRole('radio', { name: 'In use 1' }));
+    expect(screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent)).toEqual(['echo']);
+  });
+
+  it('says so when no upstream matches, without an empty list', async () => {
+    const { user } = renderWithDraft(<UpstreamsPage />, loadExampleConfig());
+    await user.click(screen.getByRole('radio', { name: 'Unused 0' }));
+    expect(screen.getByText('No upstreams match this filter.')).toBeInTheDocument();
+    expect(screen.queryByRole('list')).toBeNull();
   });
 });
