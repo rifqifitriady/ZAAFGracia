@@ -1,0 +1,137 @@
+"""Append-only audit log of applies (STATE_DIR/audit.jsonl), 10 MiB x 5 files, each line hash-chained.
+
+The chain detects edits and deletions inside the kept files; it is not a security boundary (whoever can
+write the state dir can rewrite the chain). Records never hold config bodies, passwords, session ids or
+messages that carry values.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+AUDIT_FILE = "audit.jsonl"
+MAX_FILE_BYTES = 10 * 1024 * 1024
+KEEP_FILES = 5  # audit.jsonl plus audit.jsonl.1 .. .4
+GENESIS = "0" * 64
+
+
+def _canonical(record: dict[str, Any]) -> bytes:
+    return json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def _line_hash(record_without_hash: dict[str, Any]) -> str:
+    return hashlib.sha256(_canonical(record_without_hash)).hexdigest()
+
+
+class AuditLog:
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        max_bytes: int = MAX_FILE_BYTES,
+        keep: int = KEEP_FILES,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._path = state_dir / AUDIT_FILE
+        self._max_bytes = max_bytes
+        self._keep = keep
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._last_hash, self._next_seq = self._tail()
+
+    def _files_oldest_first(self) -> list[Path]:
+        rotated = [self._path.with_name(f"{AUDIT_FILE}.{i}") for i in range(self._keep - 1, 0, -1)]
+        return [p for p in [*rotated, self._path] if p.exists()]
+
+    def _tail(self) -> tuple[str, int]:
+        for path in reversed(self._files_oldest_first()):
+            lines = path.read_bytes().splitlines()
+            if lines:
+                last = json.loads(lines[-1])
+                return last["hash"], last["seq"] + 1
+        return GENESIS, 1
+
+    def append(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Adds `seq`, `ts_ms`, `prev_hash` and `hash`, appends one line and fsyncs it."""
+        with self._lock:
+            entry = {**record, "seq": self._next_seq, "ts_ms": int(self._clock() * 1000), "prev_hash": self._last_hash}
+            entry["hash"] = _line_hash(entry)
+            line = _canonical(entry) + b"\n"
+            if self._path.exists() and self._path.stat().st_size + len(line) > self._max_bytes:
+                self._rotate()
+            fd = os.open(self._path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, line)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            self._last_hash = entry["hash"]
+            self._next_seq += 1
+            return entry
+
+    def _rotate(self) -> None:
+        oldest = self._path.with_name(f"{AUDIT_FILE}.{self._keep - 1}")
+        oldest.unlink(missing_ok=True)
+        for i in range(self._keep - 2, 0, -1):
+            source = self._path.with_name(f"{AUDIT_FILE}.{i}")
+            if source.exists():
+                os.replace(source, self._path.with_name(f"{AUDIT_FILE}.{i + 1}"))
+        os.replace(self._path, self._path.with_name(f"{AUDIT_FILE}.1"))
+
+    def records(self) -> Iterator[dict[str, Any]]:
+        """Every kept record, newest first."""
+        for path in reversed(self._files_oldest_first()):
+            for line in reversed(path.read_bytes().splitlines()):
+                yield json.loads(line)
+
+    def verify(self) -> bool:
+        """True when every kept line hashes correctly and links to the line before it.
+
+        The first kept line may point at a rotated-away predecessor, so its prev_hash is not checked."""
+        previous: str | None = None
+        try:
+            for path in self._files_oldest_first():
+                for line in path.read_bytes().splitlines():
+                    entry = json.loads(line)
+                    claimed = entry.pop("hash", None)
+                    if claimed != _line_hash(entry):
+                        return False
+                    if previous is not None and entry["prev_hash"] != previous:
+                        return False
+                    previous = claimed
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False  # a garbled line is a failed verification, not a crash
+        return True
+
+    def query(
+        self, *, kind: str | None = None, state: str | None = None, limit: int = 50, before: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Outcome records (no `started` halves), newest first, filtered and paged by `seq`."""
+        limit = max(1, min(limit, 200))
+        found: list[dict[str, Any]] = []
+        for record in self.records():
+            if record.get("phase") == "started":
+                continue
+            if before is not None and record["seq"] >= before:
+                continue
+            if kind is not None and record.get("kind") != kind:
+                continue
+            if state is not None and record.get("state") != state:
+                continue
+            found.append(record)
+            if len(found) == limit:
+                break
+        return found
+
+    def find_outcome(self, operation_id: str) -> dict[str, Any] | None:
+        for record in self.records():
+            if record.get("operation_id") == operation_id and record.get("phase") == "finished":
+                return record
+        return None
