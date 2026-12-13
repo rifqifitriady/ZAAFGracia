@@ -59,7 +59,7 @@
 /* Draft bar: what the checks say about the draft, and what can be done with it. */
 .draftBar {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--space-4) var(--space-6);
   padding: var(--space-4) var(--space-5);
@@ -86,7 +86,7 @@
   display: flex;
   align-items: flex-start;
   justify-content: flex-end;
-  gap: var(--space-3) var(--space-5);
+  gap: var(--space-3) var(--space-4);
   flex-wrap: wrap;
 }
 .actionGroup {
