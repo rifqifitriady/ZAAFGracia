@@ -417,10 +417,10 @@ mod tests {
         let both = [a.local_addr().unwrap(), b.local_addr().unwrap()];
         assert!(wait_for_listeners(&both, Duration::from_secs(5)));
 
-        let closed = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        // Port 0 never accepts a connection, a source port is never 0, and no
+        // parallel test can bind it. A freed ephemeral port would race with
+        // other tests and, on Linux, with TCP simultaneous open.
+        let closed: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
         let start = std::time::Instant::now();
         assert!(!wait_for_listeners(
             &[both[0], closed],
