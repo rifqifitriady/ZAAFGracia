@@ -190,15 +190,19 @@ impl JwksCache {
     }
 
     /// True when the refresher should fetch at `now`: nothing fetched yet,
-    /// the refresh interval has passed, or an early refresh was requested.
-    /// After a failed fetch the caller retries on its own schedule.
+    /// the refresh interval or `max_stale_seconds` (whichever is shorter)
+    /// has passed, or an early refresh was requested. Refreshing no later
+    /// than `max_stale` keeps a healthy issuer from going stale when
+    /// `max_stale_seconds < refresh_seconds`. After a failed fetch the
+    /// caller retries on its own schedule.
     pub fn refresh_due(&self, now: Instant) -> bool {
+        let interval = self.refresh.min(self.max_stale);
         let state = self.state();
         state.early_requested
             || state
                 .current
                 .as_ref()
-                .is_none_or(|(_, fetched)| now.saturating_duration_since(*fetched) >= self.refresh)
+                .is_none_or(|(_, fetched)| now.saturating_duration_since(*fetched) >= interval)
     }
 
     /// Asks for one early refresh because a token named an unknown `kid`.
