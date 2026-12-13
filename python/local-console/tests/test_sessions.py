@@ -41,3 +41,35 @@ def test_delete_and_delete_all(clock: FakeClock) -> None:
     assert store.get(b.id) is not None
     store.delete_all()
     assert store.get(b.id) is None
+
+
+def test_get_unknown_id_returns_none_and_delete_unknown_id_is_a_noop(clock: FakeClock) -> None:
+    store = SessionStore(clock)
+    assert store.get("no-such-session") is None
+    store.delete("no-such-session")  # must not raise
+
+
+def test_create_sweeps_abandoned_sessions(clock: FakeClock) -> None:
+    store = SessionStore(clock)
+    abandoned = store.create("admin")
+    clock.advance(31 * 60)  # idle past 30 min, never looked up again
+    fresh = store.create("admin")
+    assert abandoned.id not in store._sessions
+    assert fresh.id in store._sessions
+
+
+def test_create_sweeps_sessions_past_absolute_lifetime(clock: FakeClock) -> None:
+    store = SessionStore(clock)
+    old = store.create("admin")
+    for _ in range(31):  # active every 15 min up to 7 h 45 min, so never idle
+        clock.advance(15 * 60)
+        assert store.get(old.id) is not None
+    clock.advance(15 * 60)  # now exactly 8 h old but only 15 min idle
+    store.create("admin")
+    assert old.id not in store._sessions
+
+
+def test_default_clock_is_wall_clock() -> None:
+    import time
+
+    assert SessionStore()._clock is time.time
