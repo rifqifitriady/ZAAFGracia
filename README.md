@@ -44,6 +44,10 @@ export CMAKE=/path/to/cmake
 cargo build --release --locked -p gatewayd
 ```
 
+## Install on a VM
+
+Release tarballs for Ubuntu 24.04 (amd64, arm64) are attached to each GitHub release with `SHA256SUMS`, CycloneDX SBOMs and a build-provenance attestation. Extract one and run `sudo ./deploy/vm/install.sh`; see [docs/runbooks/vm.md](docs/runbooks/vm.md), [upgrade.md](docs/runbooks/upgrade.md) and [rollback.md](docs/runbooks/rollback.md). For local development without root use `examples/standalone/gateway-dev.json`. The container recipe is `deploy/Dockerfile.gatewayd` (no image is published).
+
 ## Use
 
 ```sh
@@ -102,6 +106,8 @@ Web console: see [apps/web-console/README.md](apps/web-console/README.md) (`pnpm
 | `crates/gateway-config/` | Native config parser, compiler and route matcher (no I/O) |
 | `crates/gateway-runtime/` | Snapshots, capability gate, Pingora request path |
 | `tests/integration/` | End-to-end tests against the release binary |
+| `deploy/` | VM install scripts, systemd unit, container recipe, packaging and install tests |
+| `docs/runbooks/` | Operator runbooks: VM install, upgrade, rollback, release |
 | `docs/` | PRD, technical design, ADRs, implementation plan, acceptance matrix, UI and brand specs |
 | `contracts/` | Native config JSON Schema, Lua plugin manifest schema, control/plugin proto |
 | `examples/` | Standalone and Kubernetes example configurations |
