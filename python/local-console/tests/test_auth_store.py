@@ -4,6 +4,7 @@ import stat
 from pathlib import Path
 
 import pytest
+from argon2 import PasswordHasher
 from conftest import FAST_HASHER, NEW_PASSWORD
 
 from zaaf_console.auth_store import (
@@ -76,3 +77,35 @@ def test_reset_restores_default_and_forces_change(store: AuthStore) -> None:
     store.reset()
     assert store.user().must_change_password is True
     assert store.verify("admin", "admin123") is not None
+
+
+def test_lone_surrogates_are_rejected_not_raised(store: AuthStore) -> None:
+    assert store.verify("admin", "bad\ud800password") is None
+    assert store.verify("ad\udc80min", "admin123") is None
+    assert store.verify("ad\udc80min", "bad\ud800password") is None
+
+
+def test_surrogate_in_current_password_is_an_invalid_current_password(store: AuthStore) -> None:
+    with pytest.raises(InvalidCurrentPassword):
+        store.change_password("bad\ud800password", NEW_PASSWORD)
+
+
+def test_surrogate_in_new_password_is_a_policy_error(store: AuthStore) -> None:
+    with pytest.raises(PasswordPolicyError, match="invalid characters"):
+        store.change_password("admin123", "long enough \ud800 password")
+    assert store.verify("admin", "admin123") is not None  # nothing was written
+
+
+def test_surrogate_password_still_runs_the_hash_check(tmp_path: Path) -> None:
+    class CountingHasher(PasswordHasher):
+        calls = 0
+
+        def verify(self, hash: str | bytes, password: str | bytes) -> bool:  # noqa: A002
+            CountingHasher.calls += 1
+            return super().verify(hash, password)
+
+    counting = CountingHasher(time_cost=1, memory_cost=8, parallelism=1)
+    store = AuthStore.open(tmp_path, counting)
+    CountingHasher.calls = 0
+    assert store.verify("admin", "bad\ud800password") is None
+    assert CountingHasher.calls == 2  # the failed str attempt plus the bytes fallback that pays the hash cost

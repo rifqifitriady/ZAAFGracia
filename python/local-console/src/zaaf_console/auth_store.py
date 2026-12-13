@@ -58,7 +58,7 @@ class AuthStore:
         """Returns the user when both match. The hash is always checked, so timing does not reveal the username."""
         record = read_json(self._path)
         password_ok = self._password_matches(record["password_hash"], password)
-        name_ok = hmac.compare_digest(username.encode("utf-8"), record["username"].encode("utf-8"))
+        name_ok = hmac.compare_digest(_as_bytes(username), record["username"].encode("utf-8"))
         if not (password_ok and name_ok):
             return None
         return User(record["username"], bool(record["must_change_password"]))
@@ -67,6 +67,10 @@ class AuthStore:
         record = read_json(self._path)
         if not self._password_matches(record["password_hash"], current_password):
             raise InvalidCurrentPassword()
+        try:
+            new_password.encode("utf-8")
+        except UnicodeError:  # a lone surrogate cannot be hashed
+            raise PasswordPolicyError("The new password contains invalid characters.") from None
         if len(new_password) < MIN_PASSWORD_LENGTH:
             raise PasswordPolicyError(f"The new password must be at least {MIN_PASSWORD_LENGTH} characters long.")
         # Explicit, so a future change to the minimum length can never allow the default again.
@@ -82,6 +86,14 @@ class AuthStore:
             return self._hasher.verify(password_hash, password)
         except (VerificationError, InvalidHashError):
             return False
+        except UnicodeError:
+            # A lone surrogate cannot be encoded. Still pay for one hash check, so the response time
+            # looks like any other wrong password, and never match: a stored hash is always of valid text.
+            try:
+                self._hasher.verify(password_hash, _as_bytes(password))
+            except (VerificationError, InvalidHashError):
+                pass
+            return False
 
     def _write(self, password_hash: str, *, must_change_password: bool) -> None:
         write_json_private(
@@ -92,3 +104,8 @@ class AuthStore:
                 "must_change_password": must_change_password,
             },
         )
+
+
+def _as_bytes(text: str) -> bytes:
+    """UTF-8 bytes of `text`, tolerating lone surrogates (those bytes are not valid UTF-8, so never equal real input)."""
+    return text.encode("utf-8", "surrogatepass")

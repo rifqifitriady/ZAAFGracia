@@ -17,6 +17,7 @@ MAX_TRACKED_USERNAMES = 1024
 class _Entry:
     failures: int = 0
     locked_until: float = 0.0
+    last_failure: float = 0.0
 
 
 class LoginThrottle:
@@ -40,17 +41,30 @@ class LoginThrottle:
 
     def record_failure(self, username: str) -> None:
         with self._lock:
+            now = self._clock()
             if len(self._entries) >= MAX_TRACKED_USERNAMES:
-                now = self._clock()
-                self._entries = {k: e for k, e in self._entries.items() if e.locked_until > now}
-            entry = self._entries.setdefault(_key(username), _Entry())
+                # Only entries that are neither locked nor recent may go. Dropping a recent partial
+                # count would let an attacker reset a username's count by flooding other usernames.
+                # Memory stays bounded by the rate of failed (argon2-verified) sign-ins: at most
+                # that many entries can be younger than LOCK_SECONDS.
+                self._entries = {k: e for k, e in self._entries.items() if not _is_stale(e, now)}
+            key = _key(username)
+            entry = self._entries.get(key)
+            if entry is None or _is_stale(entry, now):
+                entry = self._entries[key] = _Entry()
             entry.failures += 1
+            entry.last_failure = now
             if entry.failures >= MAX_FAILURES:
-                entry.locked_until = self._clock() + LOCK_SECONDS
+                entry.locked_until = now + LOCK_SECONDS
 
     def record_success(self, username: str) -> None:
         with self._lock:
             self._entries.pop(_key(username), None)
+
+
+def _is_stale(entry: _Entry, now: float) -> bool:
+    """True when the entry is not locked and its last failure is at least LOCK_SECONDS old."""
+    return entry.locked_until <= now and now - entry.last_failure >= LOCK_SECONDS
 
 
 def _key(username: str) -> str:
