@@ -1,10 +1,13 @@
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use gateway_config::{CompiledBackend, CompiledConfig, CompiledRoute, Problem};
 
+use crate::tls::{CaBundle, backend_cas};
 use crate::weighted::WeightedCursor;
 
 pub const ENDPOINT_UNRESOLVED: &str = "ENDPOINT_UNRESOLVED";
@@ -20,6 +23,10 @@ pub struct Snapshot {
     backend_cursors: Vec<WeightedCursor>,
     /// Resolved socket address per backend endpoint.
     addresses: Vec<Vec<SocketAddr>>,
+    /// Trusted CAs per backend (`None`: plaintext or system trust store).
+    cas: Vec<Option<CaBundle>>,
+    /// Connection-pool group per backend, see `pool_keys`.
+    pool_keys: Vec<u64>,
 }
 
 /// The upstream chosen for one request.
@@ -27,12 +34,23 @@ pub struct Snapshot {
 pub struct Upstream<'a> {
     pub backend: &'a CompiledBackend,
     pub address: SocketAddr,
+    /// The backend's `ca_file` bundle; `None` means the system trust store.
+    pub ca: Option<&'a CaBundle>,
+    /// Splits Pingora's upstream connection pool per backend and trust root
+    /// (`HttpPeer::group_key`). Pingora's pool key ignores `options.ca`, so
+    /// without this a connection verified against one backend's CA could be
+    /// reused by another backend with the same address and SNI.
+    pub pool_key: u64,
 }
 
 impl Snapshot {
-    /// Resolves every endpoint once, before traffic, so the request path
-    /// never performs DNS lookups. Blocking: call at startup only.
+    /// Loads every backend CA bundle and resolves every endpoint once, before
+    /// traffic, so the request path never reads files or performs DNS
+    /// lookups. Blocking: call at startup only. Errors carry
+    /// `TLS_UNAVAILABLE`, `TLS_INVALID` or `ENDPOINT_UNRESOLVED`.
     pub fn prepare(config: CompiledConfig, generation: u64) -> Result<Self, Problem> {
+        let cas = backend_cas(&config.backends)?;
+        let pool_keys = pool_keys(&config.backends, &cas);
         let mut addresses = Vec::new();
         for (i, backend) in config.backends.iter().enumerate() {
             let mut resolved = Vec::new();
@@ -73,6 +91,8 @@ impl Snapshot {
             route_cursors,
             backend_cursors,
             addresses,
+            cas,
+            pool_keys,
         })
     }
 
@@ -93,8 +113,28 @@ impl Snapshot {
         Upstream {
             backend: &self.config.backends[index],
             address: self.addresses[index][endpoint],
+            ca: self.cas[index].as_ref(),
+            pool_key: self.pool_keys[index],
         }
     }
+}
+
+/// One connection-pool group per backend: a deterministic hash of the backend
+/// id and its CA certificates, so a reload that changes a backend's trust
+/// roots also stops reusing connections verified against the old ones.
+fn pool_keys(backends: &[CompiledBackend], cas: &[Option<CaBundle>]) -> Vec<u64> {
+    backends
+        .iter()
+        .zip(cas)
+        .map(|(backend, ca)| {
+            let mut hasher = DefaultHasher::new();
+            backend.id.hash(&mut hasher);
+            for cert in ca.iter().flat_map(|bundle| bundle.iter()) {
+                cert.to_der().unwrap_or_default().hash(&mut hasher);
+            }
+            hasher.finish()
+        })
+        .collect()
 }
 
 /// Holder of the active snapshot. Readers never block; publishing is

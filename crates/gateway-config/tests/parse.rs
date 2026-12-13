@@ -258,3 +258,29 @@ fn negative_numbers_are_invalid_values() {
     assert_eq!(code, codes::INVALID_VALUE);
     assert_eq!(pointer, "/spec/timeouts/connect_ms");
 }
+
+#[test]
+fn stream_idle_ms_is_optional_and_defaults_to_five_minutes() {
+    let config = parse_config(&common::bytes(&common::minimal())).unwrap();
+    assert_eq!(config.spec.timeouts.stream_idle_ms, None);
+    assert_eq!(config.spec.timeouts.stream_idle(), 300_000);
+    assert_eq!(gateway_config::DEFAULT_STREAM_IDLE_MS, 300_000);
+
+    let mut doc = common::minimal();
+    doc["spec"]["timeouts"]["stream_idle_ms"] = json!(1000);
+    let config = parse_config(&common::bytes(&doc)).unwrap();
+    assert_eq!(config.spec.timeouts.stream_idle(), 1000);
+}
+
+#[test]
+fn stream_idle_ms_out_of_range_is_a_schema_violation() {
+    for value in [999, 86_400_001] {
+        let mut doc = common::minimal();
+        doc["spec"]["timeouts"]["stream_idle_ms"] = json!(value);
+        let (code, pointer, message) =
+            only_problem(parse_config(&common::bytes(&doc)).unwrap_err());
+        assert_eq!(code, codes::SCHEMA_VIOLATION);
+        assert_eq!(pointer, "/spec/timeouts/stream_idle_ms");
+        assert_eq!(message, "must be between 1000 and 86400000");
+    }
+}

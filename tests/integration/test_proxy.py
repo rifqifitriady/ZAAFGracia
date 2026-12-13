@@ -85,6 +85,12 @@ DOT_SEGMENT_TARGETS = [
     "/api/x/..",
     "/api/x/%2e%2E?q=1",
     "/api/..?q=1",
+    "/api/..;/admin",
+    "/api/..;jsessionid=x/admin",
+    "/api/.;x/y",
+    "/api/%2e%2e;x/admin",
+    "/api/..%3b/admin",
+    "/api/x/..;",
 ]
 
 
