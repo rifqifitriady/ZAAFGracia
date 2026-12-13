@@ -19,7 +19,7 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | Upstream TLS: SNI = `server_name`, chain and hostname always verified, `ca_file` or the system trust store, ALPN from `backend.protocol`; failures are 502 `upstream_tls` | Implemented (V3) |
 | gRPC (unary, client, server and bidi streaming; status, trailers, `grpc-timeout` and cancellation forwarded), WebSocket, SSE; `timeouts.stream_idle_ms` (default 300000) for streams. gRPC needs an `http2: true` listener (h2c, or h2 via ALPN on HTTPS) and an `HTTP2` backend. WebSocket is HTTP/1.1 `Upgrade: websocket` only: Pingora 0.9.1 forwards no other upgrade (no RFC 8441 WebSocket over HTTP/2) | Implemented (V3) |
 | JWT and local rate limit | Not yet (V4); `serve` refuses routes that bind policies |
-| Lua plugins | Not yet (V5); `serve` refuses routes that bind plugins |
+| Lua header plugins (SDK `gateway.lua/v1`): bundles under `plugin_root` loaded and compiled at startup (`PLUGIN_UNAVAILABLE` exit 3, `PLUGIN_INVALID` exit 1, before binding); `before_upstream` set/append/remove of non-protected request headers on a bounded executor (`lua_executor`); 503 `plugin_overloaded`, 500 `plugin_failed` | Implemented (V5) |
 | Reload and admin socket | Not yet (V6); `admin.socket_path` is reported as a `NOT_ENFORCED` warning at startup |
 | Total request deadline (`timeouts.total_ms`) | Not yet; reported as `NOT_ENFORCED` when greater than 0 |
 | Metrics endpoint, log levels | Not yet (V7); `telemetry.metrics_address` and `log_level` are reported as `NOT_ENFORCED` |
@@ -57,6 +57,7 @@ target/release/gatewayd serve --config examples/standalone/gateway-minimal.json
 ### Startup, readiness and failure behaviour
 
 - Listener certificates and keys and upstream `ca_file` bundles are read once at startup. A missing or unreadable file fails with `TLS_UNAVAILABLE` (exit 3); a file that is not PEM, a key that does not match its certificate, or an expired listener certificate fails with `TLS_INVALID` (exit 1). Expiry is checked for listener certificates only: certificates in a `ca_file` are not checked at startup, so an expired CA fails later at handshake time as 502 `upstream_tls`. Use absolute paths for `certificate_file`, `private_key_file` and `ca_file`: relative paths are resolved against gatewayd's working directory (not the config file's directory), and under systemd that is `/`, so a relative path fails with `TLS_UNAVAILABLE`. Listener files are loaded before any socket is bound. Private keys must be unencrypted PEM: a passphrase-protected key is not supported and fails with `TLS_INVALID`. `check` validates their shape only and never reads them. Replacing a certificate requires a restart (hot reload is planned for V6).
+- Plugins bound by a route are loaded once at startup, before any socket is bound: `plugin_root` (relative paths resolve against the configuration file's directory) must be a directory; each bundle is `plugin_root/<bundle>/manifest.json` plus `plugin.lua`, with no symbolic links inside the root. A missing or unreadable file fails with `PLUGIN_UNAVAILABLE` (exit 3); an invalid manifest, a script that does not compile (bytecode is refused), or a plugin `config` that does not match the bundle's `config_schema` fails with `PLUGIN_INVALID` (exit 1, pointer into `/spec/plugins/N`). Unbound plugins are not loaded and are reported as `NOT_ENFORCED`. Replacing a bundle requires a restart (hot reload is planned for V6).
 - Listener ports are probed and held until just before Pingora binds. A busy or overlapping listener address (for example `0.0.0.0:P` together with `127.0.0.1:P`) fails with `LISTENER_UNAVAILABLE` and exit 3.
 - Once every listener accepts TCP connections, the gateway logs one `{"event":"ready"}` line. If that does not happen within 35 s it fails with `LISTENER_UNAVAILABLE` and exit 3.
 - A panic is fatal (exit 3, one safe log line) only before readiness and on the access-log thread. After readiness a panic drops only its own connection.
@@ -73,6 +74,9 @@ target/release/gatewayd serve --config examples/standalone/gateway-minimal.json
 - A microsecond race remains between releasing the probe sockets and Pingora's bind. Follow-up: hand the probed file descriptors to Pingora through its `ListenFds` API.
 - Pingora 0.9.1 has no read timeout on HTTP/2 downstream request bodies (h2c, or h2 over TLS); a trickling body holds an in-flight slot until the upstream read timeout fires (`upstream_header_ms`, or `stream_idle_ms` for stream requests).
 - Path hygiene models one level of percent-decoding: `%2e` forms and `;`/`%3b` parameter forms of dot segments are rejected with 400, but double-encoded forms such as `%252e` and backslashes are forwarded raw.
+- Lua plugins are trusted administrator code (ADR-003). Each call runs in a fresh environment without `pcall`/`xpcall`, metatables, coroutines, `io`, `os`, `package`, `debug`, `require`, `load`, `print`, `collectgarbage` or `string.dump`, under the bundle manifest's `limits` (at most 10 ms, 100 000 VM instructions and 8 MiB). Budgets are checked every 1 000 instructions, so one long native library call (for example a pathological string pattern) can overrun the deadline; the memory limit still bounds it.
+- Plugins see the method, the path without its query, the route and request ids, and every request header except `authorization`, `proxy-authorization` and `cookie`. They can only set, append or remove non-protected request headers (not `host`, framing or hop-by-hop headers, credentials, `forwarded`, `x-forwarded-*`, `x-real-ip` or `x-request-id`), with visible-ASCII values. A route's plugins run in `plugin_ids` order after routing, and each sees the original request. A failing plugin answers 500 `plugin_failed` and the upstream is not called; a full executor queue, or a call that waited longer than `queue_timeout_ms`, answers 503 `plugin_overloaded`.
+- Each executor thread keeps one Lua state per loaded bundle, so Lua memory is bounded by `threads × bundles × max_memory_bytes`.
 
 ## Test
 
@@ -98,11 +102,13 @@ Web console: see [apps/web-console/README.md](apps/web-console/README.md) (`pnpm
 | `apps/gatewayd/` | CLI and process lifecycle |
 | `apps/web-console/` | Browser console prototype (U1) |
 | `crates/gateway-config/` | Native config parser, compiler and route matcher (no I/O) |
+| `crates/gateway-lua/` | Lua plugin bundles, sandbox and bounded executor (no Pingora) |
 | `crates/gateway-runtime/` | Snapshots, capability gate, Pingora request path |
 | `tests/integration/` | End-to-end tests against the release binary |
 | `docs/` | PRD, technical design, ADRs, implementation plan, acceptance matrix, UI and brand specs |
 | `contracts/` | Native config JSON Schema, Lua plugin manifest schema, control/plugin proto |
 | `examples/` | Standalone and Kubernetes example configurations |
+| `plugins/lua/` | Example Lua plugin bundles (`add-header`) |
 | `assets/brand/` | Logo |
 
 Start with [docs/PRD.md](docs/PRD.md), then [docs/TECHNICAL_DESIGN.md](docs/TECHNICAL_DESIGN.md) and [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
