@@ -80,6 +80,9 @@ pub struct PolicySet {
 }
 
 /// Deterministic hash of a policy's settings (its canonical JSON form).
+/// `DefaultHasher` is stable within one build, which is all an in-process
+/// reload comparison needs; its algorithm may change between Rust releases,
+/// so the value must not be persisted or compared across binaries.
 pub fn policy_fingerprint(policy: &Policy) -> u64 {
     let mut hasher = DefaultHasher::new();
     serde_json::to_string(policy)
@@ -145,6 +148,9 @@ impl PolicySet {
 
     /// Evaluates the policies a route binds. `Ok` carries the validated
     /// identity when the route has a JWT policy. Unknown ids fail closed.
+    /// Rate limits are checked in the order the route lists them, and each
+    /// spends its token before the next is checked: a request refused by a
+    /// later limit has still spent a token of the earlier ones.
     pub fn evaluate(
         &self,
         policy_ids: &[String],

@@ -1,10 +1,10 @@
 mod common;
 
 use std::net::IpAddr;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use gateway_config::{JwtAlgorithm, JwtPolicy, LocalRateLimit, Policy, RateLimitKey};
-use gateway_policy::{KeySet, Now, PolicySet, Rejection, RequestFacts};
+use gateway_policy::{KeySet, Now, PolicySet, Rejection, RequestFacts, policy_fingerprint};
 use openssl::pkey::{PKey, Private};
 use serde_json::json;
 
@@ -264,7 +264,16 @@ fn rejections_map_to_status_code_and_headers() {
         Rejection::MissingToken.headers(),
         [("www-authenticate", "Bearer".to_string())]
     );
+    assert_eq!(Rejection::InvalidToken.status(), 401);
     assert_eq!(Rejection::InvalidToken.code(), "unauthorized");
+    assert_eq!(
+        Rejection::InvalidToken.headers(),
+        [(
+            "www-authenticate",
+            "Bearer error=\"invalid_token\"".to_string()
+        )]
+    );
+    assert_eq!(Rejection::KeysUnavailable.headers(), []);
     assert_eq!(Rejection::KeysUnavailable.status(), 503);
     assert_eq!(Rejection::KeysUnavailable.code(), "jwks_unavailable");
     let limited = Rejection::RateLimited {
@@ -272,7 +281,6 @@ fn rejections_map_to_status_code_and_headers() {
     };
     assert_eq!((limited.status(), limited.code()), (429, "rate_limited"));
     assert_eq!(limited.headers(), [("retry-after", "3".to_string())]);
-    let _ = SystemTime::now();
 }
 
 #[test]
@@ -282,4 +290,46 @@ fn fingerprint_changes_only_with_the_settings() {
     assert_eq!(a.fingerprint("jwt"), b.fingerprint("jwt"));
     assert_ne!(a.fingerprint("ip"), b.fingerprint("ip"));
     assert_eq!(a.fingerprint("ghost"), None);
+}
+
+#[test]
+fn fingerprint_covers_every_setting() {
+    type Change<T> = (&'static str, fn(&mut T));
+    let Policy::Jwt(base) = jwt_policy() else {
+        unreachable!()
+    };
+    let fp = |p: &JwtPolicy| policy_fingerprint(&Policy::Jwt(p.clone()));
+    let changes: [Change<JwtPolicy>; 7] = [
+        ("id", |p| p.id = "other".into()),
+        ("issuer", |p| p.issuer.push('/')),
+        ("audience", |p| p.audience = "billing".into()),
+        ("jwks_url", |p| p.jwks_url.push_str("?v=2")),
+        ("refresh_seconds", |p| p.refresh_seconds += 1),
+        ("max_stale_seconds", |p| p.max_stale_seconds += 1),
+        ("clock_skew_seconds", |p| p.clock_skew_seconds += 1),
+    ];
+    for (name, change) in changes {
+        let mut p = base.clone();
+        change(&mut p);
+        assert_ne!(fp(&base), fp(&p), "{name}");
+    }
+    let Policy::LocalRateLimit(base) = limit("ip", RateLimitKey::ClientIp, 5) else {
+        unreachable!()
+    };
+    let fl = |l: &LocalRateLimit| policy_fingerprint(&Policy::LocalRateLimit(l.clone()));
+    let changes: [Change<LocalRateLimit>; 4] = [
+        ("id", |l| l.id = "other".into()),
+        ("rate_per_second", |l| l.rate_per_second += 1),
+        ("burst", |l| l.burst += 1),
+        ("key", |l| l.key = RateLimitKey::JwtSubject),
+    ];
+    for (name, change) in changes {
+        let mut l = base.clone();
+        change(&mut l);
+        assert_ne!(fl(&base), fl(&l), "{name}");
+    }
+    // Same settings, separate sets: same fingerprint.
+    let a = PolicySet::new(&[jwt_policy()]);
+    let b = PolicySet::new(&[jwt_policy()]);
+    assert_eq!(a.fingerprint("jwt"), b.fingerprint("jwt"));
 }
