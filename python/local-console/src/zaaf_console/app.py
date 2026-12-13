@@ -85,6 +85,8 @@ def _mount_console(app: FastAPI, static_dir: Path | None) -> None:
         try:
             candidate = (root / path).resolve()
             if path and candidate.is_relative_to(root) and candidate.is_file():
+                if candidate == root / "index.html":  # the entry point must never be cached, same as the fallback
+                    return FileResponse(candidate, headers={"Cache-Control": "no-store"})
                 return FileResponse(candidate)
         except (OSError, ValueError):  # NUL byte or an over-long name: not a file, so the SPA answers
             pass

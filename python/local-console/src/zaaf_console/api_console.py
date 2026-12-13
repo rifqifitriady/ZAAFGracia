@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from zaaf_console.api_auth import active_session, services
 from zaaf_console.diff import diff
@@ -18,7 +20,9 @@ from zaaf_console.sessions import Session
 
 router = APIRouter(prefix="/api/console", dependencies=[Depends(active_session)])
 
-_ETAG = re.compile(r'^"(\d{1,18})"$')
+# No leading zeros: "01" is not the version 1 the server issued.
+_ETAG = re.compile(r'^"(0|[1-9][0-9]{0,17})"$')
+MAX_EXPLAIN_BYTES = 64 * 1024
 # A configuration is a few levels deep. A cap keeps json, json.dumps and diff far from Python's recursion limit.
 MAX_DRAFT_DEPTH = 64
 HTTP_TOKEN = r"^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}$"
@@ -60,22 +64,26 @@ def etag(version: int) -> str:
     return f'"{version}"'
 
 
-async def _read_bounded(request: Request, limit: int) -> bytes:
+async def _read_bounded(request: Request, limit: int, too_large: Callable[[], Problem]) -> bytes:
     declared = request.headers.get("content-length")
     if declared is not None and declared.isdigit() and int(declared) > limit:
-        raise _too_large()
+        raise too_large()
     chunks: list[bytes] = []
     total = 0
     async for chunk in request.stream():
         total += len(chunk)
         if total > limit:
-            raise _too_large()
+            raise too_large()
         chunks.append(chunk)
     return b"".join(chunks)
 
 
-def _too_large() -> Problem:
+def _draft_too_large() -> Problem:
     return Problem(413, "draft_too_large", f"The draft is larger than {MAX_DOCUMENT_BYTES} bytes.")
+
+
+def _explain_too_large() -> Problem:
+    return Problem(413, "request_too_large", f"The request is larger than {MAX_EXPLAIN_BYTES} bytes.")
 
 
 def _gatewayd_problem(error: GatewaydError) -> Problem:
@@ -117,7 +125,7 @@ async def put_draft(request: Request, response: Response) -> dict[str, Any]:
     if_match = request.headers.get("if-match")
     if if_match is None:
         raise Problem(428, "precondition_required", "Send If-Match with the draft version you edited.")
-    body = await _read_bounded(request, MAX_DOCUMENT_BYTES)
+    body = await _read_bounded(request, MAX_DOCUMENT_BYTES, _draft_too_large)
     try:
         document = parse_json(body)  # refuses NaN and Infinity; ValueError covers bad UTF-8 and bad JSON
     except (ValueError, RecursionError):
@@ -159,7 +167,14 @@ async def validate(request: Request) -> dict[str, Any]:
 
 
 @router.post("/explain")
-async def explain(request: Request, body: ExplainBody) -> dict[str, Any]:
+async def explain(request: Request) -> dict[str, Any]:
+    # The body is read here, not declared as a parameter: FastAPI would parse it before the session gate runs.
+    raw = await _read_bounded(request, MAX_EXPLAIN_BYTES, _explain_too_large)
+    try:
+        body = ExplainBody.model_validate_json(raw)
+    except ValidationError as error:
+        # Same shape as FastAPI's own body errors, so the Problem handler answers 400 invalid_request.
+        raise RequestValidationError([{**e, "loc": ("body", *e["loc"])} for e in error.errors()]) from None
     svc = services(request)
     draft = svc.drafts.get()
     explain_input = ExplainInput(
@@ -182,7 +197,7 @@ async def explain(request: Request, body: ExplainBody) -> dict[str, Any]:
         )
     if result.exit_code == 1:
         return _validation(draft.version, result)
-    return {"version": draft.version, "valid": True, **result.payload}
+    return {**result.payload, "version": draft.version, "valid": True}
 
 
 @router.get("/diff")

@@ -104,6 +104,14 @@ def test_put_with_stale_or_unusable_if_match_is_412(client, stale) -> None:
     assert response.json()["current_version"] == 2
 
 
+@pytest.mark.parametrize("sloppy", ['"01"', '"001"', '"+1"', '"1",', '" 1"'])
+def test_put_if_match_must_be_the_exact_etag_the_server_issued(client, sloppy: str) -> None:
+    response = put_draft(client, broken_example(), sloppy)  # the current version is 1
+    assert response.status_code == 412
+    assert response.json()["code"] == "version_conflict"
+    assert client.get("/api/console/draft").json()["version"] == 1
+
+
 def test_put_rejects_bodies_over_4_mib(client) -> None:
     big = {"padding": "x" * (4 * 1024 * 1024)}
     response = put_draft(client, big, 1)
@@ -315,13 +323,68 @@ def test_every_console_route_is_locked_while_the_default_password_is_set(make_cl
 
 def test_gate_runs_before_the_body_is_read(make_client) -> None:
     client = make_client()
+    headers = {**CSRF, "If-Match": '"1"', "Content-Type": "application/json"}
     for method, path in (("PUT", "/api/console/draft"), ("POST", "/api/console/explain")):
-        response = client.request(method, path, content=b"{nope", headers={**CSRF, "If-Match": '"1"'})
+        response = client.request(method, path, content=b"{nope", headers=headers)
         assert response.status_code == 401, (method, path)
     sign_in(client)
     for method, path in (("PUT", "/api/console/draft"), ("POST", "/api/console/explain")):
-        response = client.request(method, path, content=b"{nope", headers={**CSRF, "If-Match": '"1"'})
+        response = client.request(method, path, content=b"{nope", headers=headers)
         assert response.status_code == 403, (method, path)
+
+
+def test_the_gate_answers_before_an_oversized_explain_body_is_read(make_client) -> None:
+    client = make_client()
+    headers = {**CSRF, "Content-Type": "application/json"}
+    response = client.post("/api/console/explain", content=b'"' + b"x" * (1024 * 1024) + b'"', headers=headers)
+    assert response.status_code == 401
+
+
+def test_explain_rejects_bodies_over_64_kib(client) -> None:
+    body = json.dumps({"host": "a", "method": "GET", "path": "/", "pad": "x" * (64 * 1024)}).encode()
+    response = client.post("/api/console/explain", content=body, headers={**CSRF, "Content-Type": "application/json"})
+    assert response.status_code == 413
+    assert response.json()["code"] == "request_too_large"
+
+
+def test_explain_rejects_a_streamed_body_over_64_kib(client) -> None:
+    def chunks():
+        for _ in range(3):
+            yield b" " * (32 * 1024)
+
+    response = client.post("/api/console/explain", content=chunks(), headers={**CSRF, "Content-Type": "application/json"})
+    assert response.status_code == 413
+    assert response.json()["code"] == "request_too_large"
+
+
+@pytest.mark.parametrize("body", [b"{nope", b"", b"[1]", b"\xff", b"null"])
+def test_explain_malformed_bodies_are_400_invalid_request(client, body: bytes) -> None:
+    response = client.post("/api/console/explain", content=body, headers={**CSRF, "Content-Type": "application/json"})
+    assert (response.status_code, response.json()["code"]) == (400, "invalid_request")
+
+
+def test_explain_cannot_have_version_or_valid_overridden_by_gatewayd(make_client, fake_gatewayd) -> None:
+    script = 'print(json.dumps({"version": 999, "valid": False, "route": "r"}))'
+    client = make_client(gatewayd=GatewaydRunner(fake_gatewayd(script)))
+    sign_in_and_change_password(client)
+    body = client.post(
+        "/api/console/explain", json={"host": "a", "method": "GET", "path": "/"}, headers=CSRF
+    ).json()
+    assert (body["version"], body["valid"], body["route"]) == (1, True, "r")
+
+
+def test_put_streaming_body_over_4_mib_is_413_without_content_length(client) -> None:
+    def chunks():
+        for _ in range(5):
+            yield b" " * (1024 * 1024)
+
+    response = client.put(
+        "/api/console/draft", content=chunks(), headers={**CSRF, "If-Match": '"1"', "Content-Type": "application/json"}
+    )
+    assert "content-length" not in response.request.headers
+    assert response.status_code == 413
+    assert response.json()["code"] == "draft_too_large"
+    assert client.get("/api/console/draft").json()["version"] == 1
 
 
 def test_the_gate_is_a_router_level_dependency() -> None:

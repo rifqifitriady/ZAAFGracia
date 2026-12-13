@@ -84,7 +84,9 @@ class GatewaydRunner:
             config = workdir / "config.json"
             fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as handle:
-                handle.write(json.dumps(document).encode("utf-8"))
+                # Compact and unescaped: escaping could push a draft under the 4 MiB cap past gatewayd's own limit.
+                text = json.dumps(document, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                handle.write(text.encode("utf-8"))
             argv = [str(self._binary), subcommand, f"--config={config}", "--output=json", *extra]
             stdout, exit_code = await self._execute(argv)
         finally:

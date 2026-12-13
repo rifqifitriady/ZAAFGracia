@@ -25,6 +25,13 @@ def test_spa_routes_fall_back_to_index_html(make_client, dist: Path) -> None:
         assert response.headers["cache-control"] == "no-store"
 
 
+def test_index_html_requested_directly_is_never_cached(make_client, dist: Path) -> None:
+    response = make_client(static_dir=dist).get("/index.html")
+    assert response.status_code == 200
+    assert "<title>console</title>" in response.text
+    assert response.headers["cache-control"] == "no-store"
+
+
 def test_assets_are_served(make_client, dist: Path) -> None:
     response = make_client(static_dir=dist).get("/assets/app.js")
     assert response.text == "console.log(1)"
