@@ -73,13 +73,14 @@ def make_config(
     }
 
 
-def backend(backend_id: str, *addresses: str, protocol: str = "HTTP1") -> dict:
+def backend(backend_id: str, *addresses: str, protocol: str = "HTTP1", tls: dict | None = None) -> dict:
+    """`tls` is the backend's `tls` object; plaintext when omitted."""
     return {
         "id": backend_id,
         "protocol": protocol,
         "load_balancing": "round_robin",
         "endpoints": [{"address": a, "weight": 1} for a in addresses],
-        "tls": {"enabled": False},
+        "tls": tls or {"enabled": False},
     }
 
 
@@ -143,8 +144,8 @@ def start_gateway(tmp_path):
 def echo():
     servers: list[EchoServer] = []
 
-    def make(name: str = "echo-a", quiet: bool = False) -> EchoServer:
-        server = EchoServer(name, quiet=quiet)
+    def make(name: str = "echo-a", quiet: bool = False, tls: tuple[Path, Path] | None = None) -> EchoServer:
+        server = EchoServer(name, quiet=quiet, tls=tls)
         servers.append(server)
         return server
 

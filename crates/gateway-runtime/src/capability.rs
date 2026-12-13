@@ -15,16 +15,6 @@ pub fn unavailable_capabilities(config: &CompiledConfig) -> Vec<Problem> {
     let mut add = |pointer: String, message: &str| {
         problems.push(Problem::new(CAPABILITY_UNAVAILABLE, pointer, message));
     };
-    for (i, b) in config.backends.iter().enumerate() {
-        if b.tls.is_some() {
-            add(
-                format!("/spec/backends/{i}/tls/enabled"),
-                "upstream TLS is not available in this build (planned for V3)",
-            );
-        }
-        // Plaintext upstream HTTP/2 (h2c) is supported: Pingora 0.9.1 speaks
-        // h2c to a plaintext peer whose ALPN is H2. Proven by the E2E suite.
-    }
     for (i, r) in config.routes.iter().enumerate() {
         if !r.policy_ids.is_empty() {
             add(

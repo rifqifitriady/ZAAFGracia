@@ -231,3 +231,35 @@ fn serve_reports_unusable_listener_certificate_with_exit_1() {
     assert_eq!(error["code"], "TLS_INVALID");
     assert_eq!(error["pointer"], "/spec/listeners/0/tls/certificate_file");
 }
+
+#[test]
+fn serve_reports_unusable_upstream_ca_file_with_exit_1() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("serve_cli");
+    std::fs::create_dir_all(&dir).unwrap();
+    let garbage = dir.join("garbage-ca.pem");
+    std::fs::write(&garbage, "not a bundle").unwrap();
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway-minimal.json")).unwrap()).unwrap();
+    let free = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    doc["spec"]["listeners"][0]["address"] = json!(free.to_string());
+    doc["spec"]["backends"][0]["tls"] = json!({
+        "enabled": true,
+        "server_name": "echo.internal",
+        "ca_file": garbage.to_str().unwrap(),
+    });
+    let path = temp_config("tls-bad-ca.json", &doc);
+    let out = gatewayd_with_timeout(&[
+        "serve",
+        "--config",
+        path.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let error = &stdout_json(&out)["errors"][0];
+    assert_eq!(error["code"], "TLS_INVALID");
+    assert_eq!(error["pointer"], "/spec/backends/0/tls/ca_file");
+}
