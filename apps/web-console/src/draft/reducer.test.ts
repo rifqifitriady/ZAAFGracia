@@ -117,3 +117,25 @@ describe('idInUse', () => {
     expect(idInUse(draft, 'route', 'echo-route', 'echo-route')).toBe(false);
   });
 });
+
+describe('local console additions', () => {
+  it('starts dirty when the server draft differs from the base', () => {
+    const base = loadExampleConfig();
+    const draft = loadExampleConfig();
+    draft.spec.routes[0]!.hostnames = ['other.localhost'];
+    const state = initialDraftState(base, draft);
+    expect(state.dirty).toBe(true);
+    expect(state.draft).not.toBe(draft);
+  });
+
+  it('replaces the whole draft with a copy and bumps the version', () => {
+    const state = fresh();
+    const server = loadExampleConfig();
+    server.spec.routes = [];
+    const next = draftReducer(state, { type: 'replace', draft: server });
+    expect(next.draft.spec.routes).toEqual([]);
+    expect(next.draft).not.toBe(server);
+    expect(next.version).toBe(1);
+    expect(next.dirty).toBe(true);
+  });
+});

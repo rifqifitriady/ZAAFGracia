@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useConsoleApi } from '../api/ApiContext';
 import { ApiError, BackendUnavailable, type ConsoleApi } from '../api/client';
 import type { ConsoleContext, DraftResponse, SessionInfo } from '../api/types';
@@ -8,6 +8,7 @@ import { AppShell } from '../shell/AppShell';
 import { Button } from '../ui/Button';
 import styles from './AuthPage.module.css';
 import { ChangePasswordPage } from './ChangePasswordPage';
+import { LocalSyncProvider } from './LocalSync';
 import { LoginPage } from './LoginPage';
 import { LocalSessionContext } from './session';
 
@@ -60,8 +61,35 @@ async function initialMode(api: ConsoleApi): Promise<Mode> {
   }
 }
 
+/** A session that ends mid-use (expired, or `zaaf-console reset-password`) returns to sign-in. */
+function guardSession(api: ConsoleApi, onLost: (next: Mode) => void): ConsoleApi {
+  const wrap =
+    <A extends unknown[], R>(call: (...args: A) => Promise<R>) =>
+    async (...args: A): Promise<R> => {
+      try {
+        return await call(...args);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) onLost({ kind: 'signedOut', notice: strings.auth.sessionEnded });
+        if (error instanceof ApiError && error.code === 'password_change_required') onLost({ kind: 'mustChange' });
+        throw error;
+      }
+    };
+  return {
+    getSession: wrap(api.getSession),
+    login: wrap(api.login),
+    logout: wrap(api.logout),
+    changePassword: wrap(api.changePassword),
+    getContext: wrap(api.getContext),
+    getDraft: wrap(api.getDraft),
+    putDraft: wrap(api.putDraft),
+    validate: wrap(api.validate),
+    explain: wrap(api.explain),
+  };
+}
+
 function LocalConsole({ api }: { api: ConsoleApi }) {
   const [mode, setMode] = useState<Mode>({ kind: 'checking' });
+  const guarded = useMemo(() => guardSession(api, setMode), [api]);
 
   useEffect(() => {
     let active = true;
@@ -111,7 +139,9 @@ function LocalConsole({ api }: { api: ConsoleApi }) {
       return (
         <LocalSessionContext.Provider value={{ user: mode.context.user, context: mode.context, logout }}>
           <DraftProvider initialConfig={mode.draft.draft} base={mode.draft.base}>
-            <AppShell />
+            <LocalSyncProvider api={guarded} initialVersion={mode.draft.version}>
+              <AppShell />
+            </LocalSyncProvider>
           </DraftProvider>
         </LocalSessionContext.Provider>
       );

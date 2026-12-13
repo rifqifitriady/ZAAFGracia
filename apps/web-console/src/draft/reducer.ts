@@ -19,7 +19,9 @@ export type DraftAction =
   | { type: 'deleteBackend'; id: string }
   | { type: 'upsertPolicy'; previousId: string | null; policy: Policy }
   | { type: 'deletePolicy'; id: string }
-  | { type: 'reset' };
+  | { type: 'reset' }
+  /** Replace the whole draft, e.g. with the server copy after a save conflict. */
+  | { type: 'replace'; draft: GatewayConfig };
 
 export function initialDraftState(base: GatewayConfig, draft: GatewayConfig = base): DraftState {
   return { base, draft: structuredClone(draft), version: 0, dirty: !sameConfig(draft, base) };
@@ -47,6 +49,9 @@ export function draftReducer(state: DraftState, action: DraftAction): DraftState
   switch (action.type) {
     case 'reset':
       return { ...state, draft: structuredClone(state.base), version: state.version + 1, dirty: false };
+
+    case 'replace':
+      return commit(state, structuredClone(action.draft));
 
     case 'upsertRoute': {
       if (idInUse(draft, 'route', action.route.id, action.previousId)) return state;

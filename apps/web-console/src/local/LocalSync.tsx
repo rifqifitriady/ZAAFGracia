@@ -1,0 +1,201 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { ApiError, type ConsoleApi } from '../api/client';
+import type { ExplainRequest, ExplainResponse, ValidationResult } from '../api/types';
+import { useDraft } from '../draft/DraftProvider';
+import { strings } from '../i18n/strings';
+import type { SchemaIssue } from '../schema/schemaCheck';
+
+/** Wait after the last edit before the draft is sent to the server. */
+export const AUTOSAVE_DELAY_MS = 800;
+
+export type SaveStatus = 'saved' | 'pending' | 'saving' | 'conflict' | 'error';
+
+export type ValidationState =
+  | { state: 'idle' }
+  | { state: 'running' }
+  | { state: 'done'; result: ValidationResult }
+  | { state: 'failed'; message: string };
+
+export interface LocalSync {
+  saveStatus: SaveStatus;
+  /** Why the last save failed (status 'error'). */
+  saveError: string | null;
+  /** The server version the browser's draft is based on. */
+  serverVersion: number;
+  /** Saves now if needed. Resolves with the saved version, or null after a conflict or error. */
+  flush: () => Promise<number | null>;
+  reloadServerDraft: () => Promise<void>;
+  overwriteServerDraft: () => Promise<void>;
+  validation: ValidationState;
+  /** True when `validation` is a result for exactly the draft the browser shows. */
+  validationIsCurrent: boolean;
+  validate: () => Promise<void>;
+  /** Rust compiler errors for the current draft only; empty when the result is stale. */
+  rustIssues: SchemaIssue[];
+  /** Saves, then asks gatewayd explain about the saved draft. */
+  explain: (request: ExplainRequest) => Promise<ExplainResponse>;
+}
+
+const LocalSyncContext = createContext<LocalSync | null>(null);
+
+/** Null in example mode. */
+export function useLocalSync(): LocalSync | null {
+  return useContext(LocalSyncContext);
+}
+
+/** Rust compiler errors to merge with schema issues in editors (empty in example mode or when stale). */
+export function useRustIssues(): SchemaIssue[] {
+  return useLocalSync()?.rustIssues ?? EMPTY;
+}
+const EMPTY: SchemaIssue[] = [];
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+interface Server {
+  version: number;
+  /** JSON of the draft as stored on the server at `version`. */
+  json: string;
+}
+
+/**
+ * Keeps the server draft in step with the browser draft: debounced PUT with If-Match, a conflict
+ * state on 412 that never discards local input, and validation results tied to a version.
+ */
+export function LocalSyncProvider({
+  api,
+  initialVersion,
+  children,
+}: {
+  api: ConsoleApi;
+  initialVersion: number;
+  children: ReactNode;
+}) {
+  const { draft, dispatch } = useDraft();
+  const draftJson = useMemo(() => JSON.stringify(draft), [draft]);
+  const [server, setServer] = useState<Server>(() => ({ version: initialVersion, json: draftJson }));
+  const [phase, setPhase] = useState<'idle' | 'saving' | 'conflict' | 'error'>('idle');
+  const [failure, setFailure] = useState<{ json: string; message: string } | null>(null);
+  const [validation, setValidation] = useState<ValidationState>({ state: 'idle' });
+
+  // Mutable mirror for the async save loop; written only in effects and callbacks.
+  const sync = useRef({ server: { version: initialVersion, json: draftJson }, conflict: false, inFlight: null as Promise<boolean> | null });
+  const latestJson = useRef(draftJson);
+  useEffect(() => {
+    latestJson.current = draftJson;
+  }, [draftJson]);
+
+  const adopt = useCallback((next: Server) => {
+    sync.current.server = next;
+    setServer(next);
+  }, []);
+
+  const save = useCallback(async (): Promise<number | null> => {
+    for (;;) {
+      const state = sync.current;
+      if (state.inFlight) {
+        await state.inFlight;
+        continue;
+      }
+      if (state.conflict) return null;
+      const json = latestJson.current;
+      if (json === state.server.json) return state.server.version;
+      state.inFlight = (async () => {
+        setPhase('saving');
+        try {
+          const { version } = await api.putDraft(json, state.server.version);
+          adopt({ version, json });
+          setFailure(null);
+          setPhase('idle');
+          return true;
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 412) {
+            state.conflict = true;
+            setPhase('conflict');
+          } else {
+            setFailure({ json, message: describe(error) });
+            setPhase('error');
+          }
+          return false;
+        }
+      })();
+      const ok = await state.inFlight;
+      state.inFlight = null;
+      if (!ok) return null;
+    }
+  }, [api, adopt]);
+
+  // Autosave: one save AUTOSAVE_DELAY_MS after the last change. A failed save is retried on the
+  // next change (or with Retry), not in a loop.
+  useEffect(() => {
+    if (phase === 'saving' || phase === 'conflict' || draftJson === server.json) return;
+    if (phase === 'error' && failure?.json === draftJson) return;
+    const timer = setTimeout(() => void save(), AUTOSAVE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [draftJson, server.json, phase, failure, save]);
+
+  const reloadServerDraft = useCallback(async () => {
+    const fresh = await api.getDraft();
+    sync.current.conflict = false;
+    adopt({ version: fresh.version, json: JSON.stringify(fresh.draft) });
+    setPhase('idle');
+    dispatch({ type: 'replace', draft: fresh.draft });
+  }, [api, adopt, dispatch]);
+
+  const overwriteServerDraft = useCallback(async () => {
+    const fresh = await api.getDraft();
+    sync.current.conflict = false;
+    adopt({ version: fresh.version, json: JSON.stringify(fresh.draft) });
+    setPhase('idle');
+    await save();
+  }, [api, adopt, save]);
+
+  const validate = useCallback(async () => {
+    setValidation({ state: 'running' });
+    const version = await save();
+    if (version === null) return setValidation({ state: 'failed', message: strings.validation.notSaved });
+    try {
+      setValidation({ state: 'done', result: await api.validate() });
+    } catch (error) {
+      setValidation({ state: 'failed', message: describe(error) });
+    }
+  }, [api, save]);
+
+  const explain = useCallback(
+    async (request: ExplainRequest) => {
+      if ((await save()) === null) throw new Error(strings.validation.notSaved);
+      return api.explain(request);
+    },
+    [api, save],
+  );
+
+  const synced = draftJson === server.json;
+  const validationIsCurrent = validation.state === 'done' && synced && validation.result.version === server.version;
+  const rustIssues = useMemo<SchemaIssue[]>(
+    () =>
+      validationIsCurrent && validation.state === 'done'
+        ? validation.result.errors.map((e) => ({ ...e, source: 'rust' as const }))
+        : EMPTY,
+    [validation, validationIsCurrent],
+  );
+  const saveStatus: SaveStatus = phase !== 'idle' ? phase : synced ? 'saved' : 'pending';
+
+  const value = useMemo<LocalSync>(
+    () => ({
+      saveStatus,
+      saveError: phase === 'error' ? (failure?.message ?? null) : null,
+      serverVersion: server.version,
+      flush: save,
+      reloadServerDraft,
+      overwriteServerDraft,
+      validation,
+      validationIsCurrent,
+      validate,
+      rustIssues,
+      explain,
+    }),
+    [saveStatus, phase, failure, server.version, save, reloadServerDraft, overwriteServerDraft, validation, validationIsCurrent, validate, rustIssues, explain],
+  );
+  return <LocalSyncContext.Provider value={value}>{children}</LocalSyncContext.Provider>;
+}
