@@ -121,10 +121,22 @@ class Gateway:
             time.sleep(0.05)
         raise RuntimeError(f"gatewayd was not ready within 40s:\n{self.log_path.read_text()}")
 
-    def access_log(self) -> list[dict]:
-        time.sleep(0.2)  # the access log is written by a background thread
+    def _access_lines(self) -> list[dict]:
         lines = [json.loads(line) for line in self.log_path.read_text().splitlines() if line.startswith("{")]
         return [line for line in lines if "request_id" in line]
+
+    def access_log(self, until=None, timeout: float = 20.0) -> list[dict]:
+        """Access-log entries once `until(entries)` holds (default: at least
+        one entry). The log is written by a background thread, so poll for
+        the expected line instead of sleeping a fixed time; on timeout the
+        entries seen so far are returned and the caller's assertion fails."""
+        until = until or (lambda entries: len(entries) >= 1)
+        deadline = time.monotonic() + timeout
+        while True:
+            entries = self._access_lines()
+            if until(entries) or time.monotonic() >= deadline:
+                return entries
+            time.sleep(0.05)
 
     def stop(self) -> None:
         # SIGINT is Pingora's fast shutdown; SIGTERM waits for the grace period.
