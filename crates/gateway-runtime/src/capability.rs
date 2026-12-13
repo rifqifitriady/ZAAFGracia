@@ -16,12 +16,6 @@ pub fn unavailable_capabilities(config: &CompiledConfig) -> Vec<Problem> {
         problems.push(Problem::new(CAPABILITY_UNAVAILABLE, pointer, message));
     };
     for (i, r) in config.routes.iter().enumerate() {
-        if !r.policy_ids.is_empty() {
-            add(
-                format!("/spec/routes/{i}/policy_ids"),
-                "JWT and rate-limit policies are not enforced by this build (planned for V4); remove them to serve",
-            );
-        }
         if !r.plugin_ids.is_empty() {
             add(
                 format!("/spec/routes/{i}/plugin_ids"),
@@ -73,12 +67,18 @@ pub fn startup_warnings(config: &CompiledConfig) -> Vec<Problem> {
             ));
         }
     }
-    for i in 0..spec.policies.len() {
-        warnings.push(Problem::new(
-            NOT_ENFORCED,
-            format!("/spec/policies/{i}"),
-            "policy is defined but not bound to any route and is not loaded",
-        ));
+    for (i, policy) in spec.policies.iter().enumerate() {
+        if !spec
+            .routes
+            .iter()
+            .any(|r| r.policy_ids.iter().any(|id| id == policy.id()))
+        {
+            warnings.push(Problem::new(
+                NOT_ENFORCED,
+                format!("/spec/policies/{i}"),
+                "policy is not bound to any route and is not loaded",
+            ));
+        }
     }
     for i in 0..spec.plugins.len() {
         warnings.push(Problem::new(
