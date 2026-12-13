@@ -324,6 +324,9 @@ fn backend_server_name_must_be_a_dns_name() {
         "bad_name.internal",
         "[::1]",
         "10.0.0.1",
+        "127.1",
+        "0x7f.1",
+        "2130706433",
     ] {
         let mut doc = common::minimal();
         doc["spec"]["backends"][0]["tls"] = json!({ "enabled": true, "server_name": name });
@@ -390,16 +393,64 @@ fn jwt_subject_limit_needs_a_jwt_policy_on_the_route() {
 }
 
 #[test]
+fn a_policy_listed_twice_is_reported_once() {
+    let mut doc = common::minimal();
+    doc["spec"]["policies"] = json!([jwt_policy("jwt")]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["jwt", "jwt"]);
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [(
+            codes::DUPLICATE_REFERENCE,
+            "/spec/routes/0/policy_ids/1".to_string()
+        )]
+    );
+    doc["spec"]["policies"] = json!([limit_policy("by-sub", "jwt_subject")]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["by-sub", "by-sub"]);
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [
+            (
+                codes::DUPLICATE_REFERENCE,
+                "/spec/routes/0/policy_ids/1".to_string()
+            ),
+            (
+                codes::MISSING_DEPENDENCY,
+                "/spec/routes/0/policy_ids/0".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
 fn jwks_url_must_be_https_with_a_dns_host() {
     for bad in [
         "https://10.0.0.1/jwks",
         "https://[::1]/jwks",
+        "https://[::1]:443/jwks",
         "https://user@issuer.example.test/jwks",
+        "https://@issuer.example.test/jwks",
         "https://issuer.example.test/jwks#frag",
         "https://issuer.example.test:0/jwks",
         "https://issuer.example.test:99999/jwks",
+        "https://issuer.example.test:/jwks",
+        "https://issuer.example.test:+443/jwks",
+        "https://issuer.example.test:-1/jwks",
+        "https://issuer.example.test: 443/jwks",
         "https://*.example.test/jwks",
         "https:///jwks",
+        "https://:443/jwks",
+        // Hosts that resolvers read as IPv4 addresses.
+        "https://127.1/jwks",
+        "https://2130706433/jwks",
+        "https://0x7f.1/jwks",
+        "https://0x7f000001/jwks",
+        "https://0177.0.0.1/jwks",
+        "https://127.0.0.1./jwks",
+        "https://idp.0x/jwks",
+        // Non-ASCII anywhere, the path and query included.
+        "https://issuer.example.test/jwks/\u{fc}",
+        "https://issuer.example.test/jwks?tenant=\u{e9}",
+        "https://b\u{fc}cher.example.test/jwks",
     ] {
         let mut doc = common::minimal();
         let mut policy = jwt_policy("jwt");
@@ -442,4 +493,11 @@ fn jwks_url_parts() {
         Some("/?tenant=a".into())
     );
     assert_eq!(parse_jwks_url("http://idp.test/jwks"), None);
+    assert_eq!(parse_jwks_url("HTTPS://idp.test/jwks"), None);
+    assert_eq!(parse_jwks_url("https://idp.test:+443/jwks"), None);
+    // Numeric labels other than the last are ordinary DNS names.
+    assert_eq!(
+        parse_jwks_url("https://1.0x2.idp.test/jwks").map(|u| u.host),
+        Some("1.0x2.idp.test".into())
+    );
 }

@@ -2,7 +2,7 @@
 //! predicates, and precomputes the deterministic route precedence order.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv6Addr, SocketAddr};
 
 use crate::error::{ConfigError, Problem, codes};
 use crate::model::*;
@@ -424,11 +424,16 @@ fn check_policy_binding(
     problems: &mut Vec<Problem>,
 ) {
     let pointer = format!("/spec/routes/{index}/policy_ids");
+    // Each distinct policy counts once; a repeat is DUPLICATE_REFERENCE.
+    let mut seen = HashSet::new();
     let bound: Vec<(usize, &Policy)> = route
         .policy_ids
         .iter()
         .enumerate()
-        .filter_map(|(j, id)| known.get(id.as_str()).map(|&p| (j, &spec.policies[p])))
+        .filter_map(|(j, id)| {
+            let &p = known.get(id.as_str())?;
+            seen.insert(p).then(|| (j, &spec.policies[p]))
+        })
         .collect();
     let jwt_count = bound
         .iter()
@@ -466,11 +471,14 @@ pub struct JwksUrl {
 }
 
 /// Parses a `jwks_url`. Only `https` URLs with a DNS host name are accepted:
-/// no IP literal (certificate host checks are DNS-only), no user info and no
-/// fragment.
+/// no IP literal (certificate host checks are DNS-only), no user info, no
+/// fragment, and ASCII only (non-ASCII must be percent-encoded).
 pub fn parse_jwks_url(raw: &str) -> Option<JwksUrl> {
     let rest = raw.strip_prefix("https://")?;
-    if rest.contains('#') || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if !rest.is_ascii()
+        || rest.contains('#')
+        || rest.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return None;
     }
     let split = rest.find(['/', '?']).unwrap_or(rest.len());
@@ -479,7 +487,10 @@ pub fn parse_jwks_url(raw: &str) -> Option<JwksUrl> {
         return None;
     }
     let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (host, port.parse::<u16>().ok().filter(|p| *p != 0)?),
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, port.parse::<u16>().ok().filter(|p| *p != 0)?)
+        }
+        Some(_) => return None,
         None => (authority, 443),
     };
     let host = normalise_sni(host).ok()?;
@@ -599,11 +610,20 @@ fn normalise_route_hostname(raw: &str) -> Result<String, &'static str> {
 }
 
 /// SNI is a DNS name only (RFC 6066 forbids IP literals, and OpenSSL host
-/// matching checks DNS names), so dotted IPv4 literals are refused on top of
-/// the route-hostname rules.
+/// matching checks DNS names), so IPv4 literals are refused on top of the
+/// route-hostname rules. That includes the short, decimal, octal and hex
+/// forms resolvers accept (`127.1`, `2130706433`, `0x7f.1`): like the WHATWG
+/// URL standard, a host whose last label is all digits or `0x` plus hex
+/// digits is an IPv4 address, never a DNS name (no top-level domain is
+/// numeric). Numeric labels elsewhere, as in `1.idp.test`, stay valid.
 fn normalise_sni(raw: &str) -> Result<String, &'static str> {
     let host = normalise_route_hostname(raw)?;
-    if host.parse::<Ipv4Addr>().is_ok() {
+    let last = host.rsplit('.').next().unwrap_or_default();
+    let decimal = last.bytes().all(|b| b.is_ascii_digit());
+    let hex = last
+        .strip_prefix("0x")
+        .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
+    if decimal || hex {
         return Err("server_name must not be an IP address");
     }
     Ok(host)
