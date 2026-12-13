@@ -66,6 +66,9 @@ class _EchoHandler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/drip"):
             self._drip()
             return
+        if self.path.startswith("/api/big"):
+            self._big()
+            return
         if self.path.startswith("/api/slow"):
             time.sleep(1.5)
         status = 200
@@ -133,6 +136,21 @@ class _EchoHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def _big(self) -> None:
+        """`bytes` (query parameter) of zeros with a content-length, written in
+        64 KiB pieces; a client that stops reading stalls the writes."""
+        size = int(parse_qs(urlsplit(self.path).query).get("bytes", ["0"])[0])
+        self.send_response(200)
+        self.send_header("content-type", "application/octet-stream")
+        self.send_header("content-length", str(size))
+        self.end_headers()
+        piece = b"\0" * 65536
+        try:
+            for start in range(0, size, len(piece)):
+                self.wfile.write(piece[: size - start])
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
 
