@@ -10,6 +10,7 @@ import subprocess
 import time
 
 import httpx
+import pytest
 
 from conftest import backend, gatewayd_bin, make_config
 from test_lua import SLOW, set_header, with_plugin, write_bundle
@@ -324,17 +325,33 @@ def test_plugin_queue_depth_gauge_exists_without_plugins(start_gateway, echo, po
 
 
 def test_upstream_responses_count_status_class_per_backend(start_gateway, echo, port):
-    gw = start_gateway(make_config(port, [backend("echo", echo().address)]))
+    gw = start_gateway(make_config(port, [backend("echo", echo().address)], limits={"max_body_bytes": 1024}))
     with httpx.Client(timeout=10) as c:
         for path in ("/api/a", "/api/b", "/api/status/301", "/api/status/404", "/api/status/503"):
             c.get(f"{gw.url}{path}", headers=HOST)
         c.get(f"{gw.url}/api/reset", headers=HOST)  # upstream resets the connection
         c.get(f"{gw.url}/nope", headers=HOST)  # no route: no backend, no series
+        # A chunked body over max_body_bytes is refused after a backend was chosen.
+        chunks = (b"y" * 512 for _ in range(8))
+        assert c.post(f"{gw.url}/api/c", headers=HOST, content=chunks).status_code == 413
+    # A client that gives up on a slow upstream is not a backend error.
+    with pytest.raises(httpx.TimeoutException):
+        httpx.get(f"{gw.url}/api/slow", headers=HOST, timeout=0.3)
+    has_error = lambda t, err: any(
+        l.startswith("gatewayd_requests_total{") and f'error="{err}"' in l for l in t.splitlines()
+    )
     series = lambda cls: f'gatewayd_upstream_responses_total{{backend="echo",status_class="{cls}"}}'
-    text = scrape_until(gw, lambda t: sample(t, series("error")) == 1 and sample(t, series("5xx")) == 1)
+    text = scrape_until(
+        gw,
+        lambda t: sample(t, series("error")) == 1
+        and sample(t, series("5xx")) == 1
+        and has_error(t, "client_closed")
+        and has_error(t, "body_too_large"),
+    )
+    assert has_error(text, "client_closed") and has_error(text, "body_too_large")
     assert sample(text, series("2xx")) == 2
     assert sample(text, series("3xx")) == 1
     assert sample(text, series("4xx")) == 1
     assert sample(text, series("5xx")) == 1
-    assert sample(text, series("error")) == 1
+    assert sample(text, series("error")) == 1  # the reset only: not the abort or the 413
     assert "backend=\"_none\"" not in text

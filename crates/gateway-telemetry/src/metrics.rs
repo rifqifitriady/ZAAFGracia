@@ -214,7 +214,7 @@ impl Metrics {
         // Allocated before the lock: observe runs on the proxy's workers.
         let route = obs.route_id.unwrap_or(UNMATCHED).to_string();
         let response_backend = obs.backend_id.map(|b| b.to_string());
-        let upstream_class = upstream_status_class(obs.upstream_status);
+        let upstream_class = upstream_status_class(obs.upstream_status, obs.error);
         let backend = obs.backend_id.zip(obs.upstream_time);
         let backend = backend.map(|(b, time)| (b.to_string(), time));
         let class = status_class(obs.status);
@@ -261,6 +261,7 @@ impl Metrics {
             h.observe(time);
         }
         if let Some(backend) = response_backend
+            && let Some(upstream_class) = upstream_class
             && let Some(count) = slot(
                 upstream_responses,
                 (backend, upstream_class),
@@ -489,7 +490,7 @@ impl Metrics {
         labelled_counters(
             &mut out,
             "upstream_responses_total",
-            "Upstream outcomes by backend and status class (2xx, 3xx, 4xx, 5xx, error).",
+            "Upstream outcomes by backend and status class (2xx, 3xx, 4xx, 5xx; error = no response because of a connect, TLS, timeout or protocol failure or the total deadline).",
             &inner
                 .upstream_responses
                 .iter()
@@ -620,15 +621,24 @@ fn status_class(status: Option<u16>) -> &'static str {
 }
 
 /// Closed class of what a backend answered: the status class of its
-/// response, or `error` when it gave none (connect, reset, timeout). 1xx
-/// (an upgrade's 101) counts as `2xx`: the upstream accepted the request.
-fn upstream_status_class(status: Option<u16>) -> &'static str {
+/// response, or `error` when it gave none because of an upstream failure
+/// (`upstream_*` codes, or the total deadline). 1xx (an upgrade's 101)
+/// counts as `2xx`: the upstream accepted the request. A request that ended
+/// for a client-side or gateway reason without an upstream response
+/// (`client_closed`, `body_too_large`, a drained generation) is not an
+/// upstream outcome and gets no sample.
+fn upstream_status_class(status: Option<u16>, error: Option<&str>) -> Option<&'static str> {
     match status {
-        Some(100..=299) => "2xx",
-        Some(300..=399) => "3xx",
-        Some(400..=499) => "4xx",
-        Some(500..=599) => "5xx",
-        _ => "error",
+        Some(100..=299) => Some("2xx"),
+        Some(300..=399) => Some("3xx"),
+        Some(400..=499) => Some("4xx"),
+        Some(500..=599) => Some("5xx"),
+        _ => match error {
+            Some(code) if code.starts_with("upstream_") || code == "deadline_exceeded" => {
+                Some("error")
+            }
+            _ => None,
+        },
     }
 }
 
@@ -878,7 +888,10 @@ mod tests {
             m.observe(&one("a", status));
         }
         m.observe(&one("a", Some(503)));
-        m.observe(&one("a", None));
+        m.observe(&Observation {
+            error: Some("upstream_unavailable"),
+            ..one("a", None)
+        });
         m.observe(&one("b", Some(200)));
         m.observe(&obs(Some("api"), 404)); // no backend chosen: not counted
         let text = m.render();
@@ -900,6 +913,35 @@ mod tests {
         assert_eq!(
             text.matches("gatewayd_upstream_responses_total{").count(),
             6
+        );
+    }
+
+    #[test]
+    fn client_outcomes_are_not_backend_errors() {
+        let m = Metrics::new("t");
+        let one = |error: &'static str| Observation {
+            backend_id: Some("b"),
+            upstream_status: None,
+            error: Some(error),
+            ..obs(Some("api"), 503)
+        };
+        for error in ["client_closed", "body_too_large", "generation_drained"] {
+            m.observe(&one(error));
+        }
+        assert!(!m.render().contains("gatewayd_upstream_responses_total{"));
+        for error in [
+            "upstream_unavailable",
+            "upstream_timeout",
+            "upstream_tls",
+            "upstream_invalid",
+            "deadline_exceeded",
+        ] {
+            m.observe(&one(error));
+        }
+        assert!(
+            m.render().contains(
+                "gatewayd_upstream_responses_total{backend=\"b\",status_class=\"error\"} 5"
+            )
         );
     }
 
