@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from pki import TestCa
-from stream_upstreams import WebSocketUpstream
+from stream_upstreams import GrpcUpstream, WebSocketUpstream
 from upstreams import EchoServer, H2cServer, ResetServer, free_port
 
 REPO = Path(__file__).resolve().parents[2]
@@ -40,9 +40,11 @@ def make_config(
     timeouts: dict | None = None,
     route_backends: list[tuple[str, int]] | None = None,
     tls: dict | None = None,
+    path_prefix: str = "/api",
 ) -> dict:
-    """A servable config: one listener, one `/api` route on host api.localhost.
-    `tls` (certificate_file, private_key_file) makes the listener HTTPS."""
+    """A servable config: one listener, one route for `path_prefix` on host
+    api.localhost. `tls` (certificate_file, private_key_file) makes the
+    listener HTTPS."""
     listener = {"id": "http", "address": f"127.0.0.1:{port}", "protocol": "HTTP", "http2": http2}
     if tls:
         listener.update(protocol="HTTPS", tls=tls)
@@ -62,7 +64,7 @@ def make_config(
                     "id": "api",
                     "listener_id": "http",
                     "hostnames": ["api.localhost"],
-                    "matches": [{"path": {"type": "PathPrefix", "value": "/api"}, "methods": ["GET", "HEAD", "POST", "PUT"]}],
+                    "matches": [{"path": {"type": "PathPrefix", "value": path_prefix}, "methods": ["GET", "HEAD", "POST", "PUT"]}],
                     "action": {
                         "type": "forward",
                         "backend_refs": [
@@ -183,6 +185,20 @@ def port() -> int:
 @pytest.fixture
 def ca(tmp_path) -> TestCa:
     return TestCa(tmp_path)
+
+
+@pytest.fixture
+def grpc_upstream():
+    servers: list[GrpcUpstream] = []
+
+    def make(**kwargs) -> GrpcUpstream:
+        server = GrpcUpstream(**kwargs)
+        servers.append(server)
+        return server
+
+    yield make
+    for server in servers:
+        server.close()
 
 
 @pytest.fixture
