@@ -660,6 +660,8 @@ dependencies = [
  "gateway-config",
  "gateway-lua",
  "gateway-policy",
+ "gateway-telemetry",
+ "log",
  "openssl",
  "pingora",
  "serde_json",
@@ -680,6 +682,7 @@ dependencies = [
  "clap",
  "gateway-config",
  "gateway-runtime",
+ "gateway-telemetry",
  "pingora",
  "serde_json",
 ]
