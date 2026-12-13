@@ -53,6 +53,11 @@ pub trait Telemetry: Send + Sync {
     fn state_reset(&self, _kind: &'static str, _id: &str) {}
     /// Every request pinned to `generation` has finished.
     fn generation_drained(&self, _generation: u64) {}
+    /// A reload published `config` (V7 prunes removed routes and applies the
+    /// log level here).
+    fn config_published(&self, _config: &gateway_config::CompiledConfig) {}
+    /// Number of retired configuration generations still held.
+    fn retained_generations(&self, _count: u64) {}
 }
 
 /// The `Telemetry` used when nothing is wired in.

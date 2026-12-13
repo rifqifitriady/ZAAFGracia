@@ -12,6 +12,7 @@ mod limits;
 mod plugin_step;
 mod policy_step;
 mod proxy;
+mod reload;
 mod restart;
 mod server;
 mod snapshot;
@@ -34,6 +35,10 @@ pub use lifecycle::{Drain, GENERATION_DRAINED, Lifecycle};
 pub use limits::{InFlight, InFlightPermit, request_head_bytes};
 pub use plugin_step::{PLUGIN_INVALID, PLUGIN_UNAVAILABLE, PluginSet};
 pub use proxy::{GatewayProxy, RequestCtx, classify};
+pub use reload::{
+    ActiveInfo, JWKS_PREFETCH, Loaded, Loader, PREPARE_TIMEOUT, PrepareFn, ReloadOutcome,
+    ReloadReport, Reloader, ReloaderParts, Trigger,
+};
 pub use restart::{RESTART_REQUIRED, restart_required};
 pub use server::{
     GRACE_PERIOD_SECONDS, NoUpgradeShutdown, SHUTDOWN_TIMEOUT_SECONDS, ServerHooks, build_server,

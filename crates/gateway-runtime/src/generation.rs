@@ -183,6 +183,7 @@ pub fn spawn_janitor(
                     );
                     telemetry.generation_drained(number);
                 }
+                telemetry.retained_generations(tracker.retained().len() as u64);
             }
         })
         .map(|_| ())
