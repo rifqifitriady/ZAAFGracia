@@ -49,6 +49,7 @@ const pages = [
   { name: 'upstreams', path: '/upstreams', heading: 'Upstreams' },
   { name: 'policies', path: '/policies', heading: 'Policies' },
   { name: 'planned-gateway-api', path: '/reverse-proxy/gateway-api', heading: 'Gateway API' },
+  { name: 'traffic-map', path: '/traffic', heading: 'Traffic map' },
 ];
 
 for (const { name, path, heading } of pages) {
@@ -60,6 +61,32 @@ for (const { name, path, heading } of pages) {
     await screenshot(page, name);
   });
 }
+
+test('traffic map: keyboard reaches the route node and opens the inspector; phones get the list', async ({ page }) => {
+  await page.goto('/traffic');
+  await expect(page.getByRole('heading', { level: 1, name: 'Traffic map' })).toBeVisible();
+  await expect(page.getByRole('note')).toContainText(
+    'Live traffic appears when the console is connected to a running gateway with telemetry (V7 + U3)',
+  );
+  const list = page.getByRole('region', { name: 'Topology as a list' });
+  await expect(list.getByRole('link', { name: 'echo-route' })).toBeVisible();
+  const diagram = page.getByRole('region', { name: 'Traffic map diagram' });
+  if ((page.viewportSize()?.width ?? 0) < 768) {
+    await expect(diagram).toBeHidden();
+    return;
+  }
+  const routeNode = diagram.getByRole('link', { name: 'Route echo-route' });
+  await expect(routeNode).toBeVisible();
+  // Tab from the scrollable diagram region onto the first node link.
+  await diagram.focus();
+  await page.keyboard.press('Tab');
+  await expect(routeNode).toBeFocused();
+  // The focus ring is drawn around the node.
+  const ring = routeNode.locator('rect').first();
+  expect(await ring.evaluate((el) => getComputedStyle(el).opacity)).toBe('1');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('complementary', { name: 'echo-route' })).toBeVisible();
+});
 
 test('the overflow check detects a too-wide element, even under overflow-x: clip', async ({ page }) => {
   await page.goto('/');

@@ -53,12 +53,14 @@ export function trafficFixture(): GatewayConfig {
       jwks_url: 'https://idp.example.org/jwks.json',
       refresh_seconds: 300,
       max_stale_seconds: 900,
-      clock_skew_seconds: 60,
+      clock_skew_seconds: 30,
     },
     { id: 'per-user', kind: 'local_rate_limit', rate_per_second: 10, burst: 20, key: 'jwt_subject' },
     { id: 'per-ip', kind: 'local_rate_limit', rate_per_second: 100, burst: 200, key: 'client_ip' },
   ];
   config.spec.plugins = [{ id: 'add-header', bundle: 'add-header', config: {} }];
+  config.spec.plugin_root = '/etc/zaaf/plugins';
+  config.spec.lua_executor = { threads: 2, queue_capacity: 64, queue_timeout_ms: 50 };
   const route = config.spec.routes[0]!;
   config.spec.routes = [
     {

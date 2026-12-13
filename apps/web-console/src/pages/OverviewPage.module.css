@@ -246,6 +246,19 @@ a.changeId:hover {
   width: 22px;
   height: 22px;
 }
+.trafficLink {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+  color: var(--color-primary-hover);
+  font-size: 14px;
+  font-weight: 500;
+}
+.trafficLink svg {
+  width: 16px;
+  height: 16px;
+}
 .trafficLead {
   margin: 0 0 var(--space-1);
   font-weight: 500;
