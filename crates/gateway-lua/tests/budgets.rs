@@ -262,6 +262,30 @@ fn library_callbacks_stay_under_the_budget() {
 }
 
 #[test]
+fn base_and_math_functions_as_callbacks_end_at_the_deadline() {
+    // `s:gsub('', f)` calls `f` once per byte of a 64 KiB string, and
+    // `table.sort(t, f)` once per comparison. A C function such as `tostring`
+    // does not run Lua instructions, so only its own deadline check ends the
+    // loop.
+    let cases = [
+        "local s = ('x'):rep(65536) s:gsub('', tostring)",
+        "local s = ('x'):rep(65536) s:gsub('', rawlen)",
+        "local s = ('x'):rep(65536) s:gsub('', type)",
+        "local s = ('x'):rep(65536) s:gsub('', math.type)",
+        "local t = {} for i = 1, 16384 do t[i] = i end table.sort(t, rawequal)",
+    ];
+    for body in cases {
+        let started = Instant::now();
+        assert_budget(&[body]);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{body}: took {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
 fn nested_library_calls_are_bounded() {
     // Each level is a library call that calls back into Lua; the nesting
     // limit ends it long before Lua's C stack limit would.
