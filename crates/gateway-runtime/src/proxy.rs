@@ -382,7 +382,13 @@ impl ProxyHttp for GatewayProxy {
             request_id: &ctx.request_id,
             generation: ctx.snapshot.generation(),
             listener_id: &self.listener_id,
-            protocol: if session.is_http2() { "h2" } else { "http/1.1" },
+            protocol: if session.is_http2() {
+                "h2"
+            } else if request.version == pingora::http::Version::HTTP_10 {
+                "http/1.0"
+            } else {
+                "http/1.1"
+            },
             tls: session.digest().is_some_and(|d| d.ssl_digest.is_some()),
             client_ip: session
                 .client_addr()

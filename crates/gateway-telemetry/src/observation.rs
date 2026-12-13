@@ -8,7 +8,7 @@ pub struct Observation<'a> {
     pub request_id: &'a str,
     pub generation: u64,
     pub listener_id: &'a str,
-    /// `http/1.1` or `h2`.
+    /// `http/1.0`, `http/1.1` or `h2`.
     pub protocol: &'static str,
     pub tls: bool,
     pub client_ip: Option<IpAddr>,
