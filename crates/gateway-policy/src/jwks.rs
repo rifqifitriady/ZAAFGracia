@@ -190,13 +190,15 @@ impl JwksCache {
     }
 
     /// True when the refresher should fetch at `now`: nothing fetched yet,
-    /// the refresh interval or `max_stale_seconds` (whichever is shorter)
-    /// has passed, or an early refresh was requested. Refreshing no later
-    /// than `max_stale` keeps a healthy issuer from going stale when
-    /// `max_stale_seconds < refresh_seconds`. After a failed fetch the
+    /// the refresh interval or three quarters of `max_stale_seconds`
+    /// (whole seconds, at least 1 s, whichever is shorter) has passed, or an
+    /// early refresh was requested. Starting the fetch before `max_stale`
+    /// keeps it from being in flight exactly as the keys go stale when
+    /// `max_stale_seconds <= refresh_seconds`. After a failed fetch the
     /// caller retries on its own schedule.
     pub fn refresh_due(&self, now: Instant) -> bool {
-        let interval = self.refresh.min(self.max_stale);
+        let stale_margin = Duration::from_secs((self.max_stale.as_secs() * 3 / 4).max(1));
+        let interval = self.refresh.min(stale_margin);
         let state = self.state();
         state.early_requested
             || state
