@@ -86,7 +86,7 @@ describe('local console mode', () => {
     await user.clear(hostnames);
     await user.type(hostnames, 'other.localhost');
     await user.click(screen.getByRole('button', { name: 'Save to draft' }));
-    const banner = await screen.findByRole('alert', {}, { timeout: 3000 });
+    const banner = await screen.findByRole('alert');
     expect(banner).toHaveTextContent('This draft was changed in another tab or window.');
     expect(within(banner).getByRole('button', { name: 'Keep my changes and overwrite' })).toBeInTheDocument();
     const server = draftResponse(3);
@@ -105,7 +105,7 @@ describe('local console mode', () => {
     api.putDraft.mockRejectedValueOnce(new ApiError(412, 'version_conflict', 'Changed', { current_version: 3 }));
     const { user } = renderApp('/routes/echo-route/edit', api);
     await saveHostname(user, 'other.localhost');
-    const banner = await screen.findByRole('alert', {}, { timeout: 3000 });
+    const banner = await screen.findByRole('alert');
     api.getDraft.mockRejectedValueOnce(new Error('connection refused'));
     const reload = within(banner).getByRole('button', { name: 'Reload server draft' });
     await user.click(reload);
@@ -124,7 +124,7 @@ describe('local console mode', () => {
     api.putDraft.mockRejectedValueOnce(new Error('disk full'));
     const { user } = renderApp('/routes/echo-route/edit', api);
     await saveHostname(user, 'other.localhost');
-    const banner = await screen.findByRole('alert', {}, { timeout: 3000 });
+    const banner = await screen.findByRole('alert');
     expect(banner).toHaveTextContent('The draft could not be saved: disk full');
     await user.click(within(banner).getByRole('button', { name: 'Retry saving' }));
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
@@ -145,12 +145,12 @@ describe('local console mode', () => {
     const { user } = renderApp('/routes/echo-route/edit', api);
     await saveHostname(user, 'other.localhost');
     expect(
-      await screen.findByText('Your session ended. Sign in again; your unsaved changes are kept.', {}, { timeout: 3000 }),
+      await screen.findByText('Your session ended. Sign in again; your unsaved changes are kept.'),
     ).toBeInTheDocument();
     expect(api.getDraft).toHaveBeenCalledTimes(1);
 
     await signInAgain(user);
-    await waitFor(() => expect(api.putDraft).toHaveBeenCalledTimes(2), { timeout: 3000 });
+    await waitFor(() => expect(api.putDraft).toHaveBeenCalledTimes(2));
     const [json, ifMatch] = api.putDraft.mock.calls[1]!;
     expect(ifMatch).toBe(1);
     expect(hostnameSent(json)).toEqual(['other.localhost']);
@@ -168,7 +168,7 @@ describe('local console mode', () => {
     const { user } = renderApp('/routes/echo-route/edit', api);
     await saveHostname(user, 'other.localhost');
     await signInAgain(user);
-    const banner = await screen.findByRole('alert', {}, { timeout: 3000 });
+    const banner = await screen.findByRole('alert');
     expect(banner).toHaveTextContent('This draft was changed in another tab or window.');
     expect(api.putDraft.mock.calls[1]![1]).toBe(1);
     expect(screen.getAllByText('other.localhost').length).toBeGreaterThan(0);
@@ -240,7 +240,7 @@ describe('local console mode', () => {
     const { user } = renderApp('/routes/echo-route/edit', api);
     await saveHostname(user, 'other.localhost');
     expect(
-      await screen.findByRole('heading', { level: 1, name: 'Change the default password' }, { timeout: 3000 }),
+      await screen.findByRole('heading', { level: 1, name: 'Change the default password' }),
     ).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Log out' }));
     expect(await screen.findByRole('alertdialog', { name: 'Log out with unsaved changes?' })).toBeInTheDocument();

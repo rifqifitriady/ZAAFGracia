@@ -216,7 +216,7 @@ describe('local console session gate', () => {
     const message = await screen.findByText('Too many failed attempts. Try again in 1 second.');
     await waitFor(() => expect(message).toHaveFocus());
     expect(screen.getByRole('button', { name: 'Sign in' })).toBeDisabled();
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in' })).toBeEnabled(), { timeout: 3000 });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in' })).toBeEnabled());
   });
 
   it('keeps the sign-in button busy until the console has loaded', async () => {
