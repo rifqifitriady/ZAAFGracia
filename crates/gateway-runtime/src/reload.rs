@@ -1,0 +1,348 @@
+//! Atomic reload (spec §3.1): load → capability gate → restart check →
+//! prepare on its own thread with a deadline → JWKS prefetch → publish →
+//! retire. Never runs on a Pingora worker. Any failure before publish keeps
+//! the active generation.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use gateway_config::{CompiledConfig, Problem};
+use serde_json::json;
+
+use crate::capability::{startup_warnings, unavailable_capabilities};
+use crate::events::{Level, Telemetry, emit};
+use crate::generation::{GenerationTracker, Prepared, wait_for_jwks};
+use crate::restart::restart_required;
+use crate::snapshot::{Snapshot, SnapshotStore};
+
+/// Longest a prepare may take before the reload reports `timeout`.
+pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest a reload waits for new JWKS caches before publishing anyway.
+pub const JWKS_PREFETCH: Duration = Duration::from_secs(5);
+
+/// A configuration file read and compiled for a reload.
+pub struct Loaded {
+    pub config: CompiledConfig,
+    /// Lower-case hex SHA-256 of the file bytes.
+    pub sha256: String,
+}
+
+/// Reads and compiles the configuration file.
+pub type Loader = dyn Fn(&Path) -> Result<Loaded, Vec<Problem>> + Send + Sync;
+
+/// Prepares a configuration as a generation, given the active snapshot.
+pub type PrepareFn =
+    dyn Fn(CompiledConfig, u64, &Path, &Arc<Snapshot>) -> Result<Prepared, Problem> + Send + Sync;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    Admin,
+    Signal,
+}
+
+impl Trigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Trigger::Admin => "admin",
+            Trigger::Signal => "sighup",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ReloadOutcome {
+    Applied {
+        generation: u64,
+        previous: u64,
+        changed: bool,
+        warnings: Vec<Problem>,
+    },
+    /// The file is unreadable or invalid, or preparing it failed.
+    Invalid(Vec<Problem>),
+    RestartRequired(Vec<Problem>),
+    /// Another reload is running (admin reloads do not wait).
+    Busy,
+    NotReady,
+    ShuttingDown,
+    Timeout,
+    Internal,
+}
+
+impl ReloadOutcome {
+    /// Closed set: `ok`, `invalid`, `restart_required`, `busy`, `not_ready`,
+    /// `shutting_down`, `timeout`, `internal`.
+    pub fn result(&self) -> &'static str {
+        match self {
+            ReloadOutcome::Applied { .. } => "ok",
+            ReloadOutcome::Invalid(_) => "invalid",
+            ReloadOutcome::RestartRequired(_) => "restart_required",
+            ReloadOutcome::Busy => "busy",
+            ReloadOutcome::NotReady => "not_ready",
+            ReloadOutcome::ShuttingDown => "shutting_down",
+            ReloadOutcome::Timeout => "timeout",
+            ReloadOutcome::Internal => "internal",
+        }
+    }
+
+    pub fn problems(&self) -> &[Problem] {
+        match self {
+            ReloadOutcome::Invalid(problems) | ReloadOutcome::RestartRequired(problems) => problems,
+            _ => &[],
+        }
+    }
+}
+
+/// The outcome of the last reload that ran (not `busy`).
+#[derive(Debug, Clone)]
+pub struct ReloadReport {
+    pub at_ms: u64,
+    pub trigger: Trigger,
+    pub result: &'static str,
+    pub problems: Vec<Problem>,
+}
+
+/// The active generation as `/v1/status` reports it.
+#[derive(Debug, Clone)]
+pub struct ActiveInfo {
+    pub generation: u64,
+    pub config_sha256: String,
+    pub activated_at_ms: u64,
+}
+
+pub struct ReloaderParts {
+    /// The canonical configuration path (fixed at startup).
+    pub path: PathBuf,
+    pub loader: Box<Loader>,
+    pub prepare: Box<PrepareFn>,
+    pub prepare_timeout: Duration,
+    pub store: Arc<SnapshotStore>,
+    pub tracker: Arc<GenerationTracker>,
+    pub telemetry: Arc<dyn Telemetry>,
+    /// Set by the readiness thread once every listener accepts.
+    pub ready: Arc<AtomicBool>,
+    /// Set when a shutdown signal arrived.
+    pub shutting_down: Arc<AtomicBool>,
+    pub initial_sha256: String,
+}
+
+struct State {
+    active: ActiveInfo,
+    last: Option<ReloadReport>,
+}
+
+pub struct Reloader {
+    path: PathBuf,
+    config_dir: PathBuf,
+    loader: Box<Loader>,
+    prepare: Arc<PrepareFn>,
+    prepare_timeout: Duration,
+    store: Arc<SnapshotStore>,
+    tracker: Arc<GenerationTracker>,
+    telemetry: Arc<dyn Telemetry>,
+    ready: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
+    running: Mutex<()>,
+    state: Mutex<State>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+enum PrepareError {
+    Timeout,
+    Panicked,
+}
+
+impl Reloader {
+    pub fn new(parts: ReloaderParts) -> Self {
+        let config_dir = parts
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let generation = parts.store.load().generation();
+        Self {
+            path: parts.path,
+            config_dir,
+            loader: parts.loader,
+            prepare: Arc::from(parts.prepare),
+            prepare_timeout: parts.prepare_timeout,
+            store: parts.store,
+            tracker: parts.tracker,
+            telemetry: parts.telemetry,
+            ready: parts.ready,
+            shutting_down: parts.shutting_down,
+            running: Mutex::new(()),
+            state: Mutex::new(State {
+                active: ActiveInfo {
+                    generation,
+                    config_sha256: parts.initial_sha256,
+                    activated_at_ms: now_ms(),
+                },
+                last: None,
+            }),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn active(&self) -> ActiveInfo {
+        self.lock_state().active.clone()
+    }
+
+    pub fn last(&self) -> Option<ReloadReport> {
+        self.lock_state().last.clone()
+    }
+
+    pub fn tracker(&self) -> &Arc<GenerationTracker> {
+        &self.tracker
+    }
+
+    /// Runs one reload. With `wait` false (admin) a running reload makes this
+    /// one `Busy`; with `wait` true (SIGHUP) it runs after the running one.
+    pub fn reload(&self, trigger: Trigger, wait: bool) -> ReloadOutcome {
+        if !self.ready.load(Ordering::SeqCst) {
+            return self.finish(trigger, ReloadOutcome::NotReady);
+        }
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return self.finish(trigger, ReloadOutcome::ShuttingDown);
+        }
+        let _running = if wait {
+            self.running.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match self.running.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::WouldBlock) => return ReloadOutcome::Busy,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            }
+        };
+        let outcome = self.run();
+        self.finish(trigger, outcome)
+    }
+
+    fn run(&self) -> ReloadOutcome {
+        let loaded = match (self.loader)(&self.path) {
+            Ok(loaded) => loaded,
+            Err(problems) => return ReloadOutcome::Invalid(problems),
+        };
+        let unavailable = unavailable_capabilities(&loaded.config);
+        if !unavailable.is_empty() {
+            return ReloadOutcome::Invalid(unavailable);
+        }
+        let active = self.store.load();
+        let restart = restart_required(active.config(), &loaded.config);
+        if !restart.is_empty() {
+            return ReloadOutcome::RestartRequired(restart);
+        }
+        let warnings = startup_warnings(&loaded.config);
+        let previous = active.generation();
+        let prepared = match self.prepare_with_deadline(loaded.config, previous + 1, active) {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(problem)) => return ReloadOutcome::Invalid(vec![problem]),
+            Err(PrepareError::Timeout) => return ReloadOutcome::Timeout,
+            Err(PrepareError::Panicked) => return ReloadOutcome::Internal,
+        };
+        wait_for_jwks(&prepared.generation, JWKS_PREFETCH);
+        let snapshot = Arc::clone(&prepared.generation.snapshot);
+        if self.store.publish_shared(Arc::clone(&snapshot)).is_err() {
+            return ReloadOutcome::Internal;
+        }
+        self.tracker.activate(prepared.generation, Instant::now());
+        for reset in &prepared.resets {
+            emit(
+                Level::Info,
+                "state_reset",
+                json!({ "kind": reset.kind, "id": reset.id }),
+            );
+            self.telemetry.state_reset(reset.kind, &reset.id);
+        }
+        self.telemetry.config_published(snapshot.config());
+        self.telemetry
+            .retained_generations(self.tracker.retained().len() as u64);
+        let mut state = self.lock_state();
+        let changed = state.active.config_sha256 != loaded.sha256;
+        state.active = ActiveInfo {
+            generation: snapshot.generation(),
+            config_sha256: loaded.sha256,
+            activated_at_ms: now_ms(),
+        };
+        ReloadOutcome::Applied {
+            generation: snapshot.generation(),
+            previous,
+            changed,
+            warnings,
+        }
+    }
+
+    /// Runs `prepare` on its own thread and waits at most `prepare_timeout`.
+    /// A timed-out prepare keeps running; its result is dropped on its thread.
+    fn prepare_with_deadline(
+        &self,
+        config: CompiledConfig,
+        generation: u64,
+        active: Arc<Snapshot>,
+    ) -> Result<Result<Prepared, Problem>, PrepareError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let prepare = Arc::clone(&self.prepare);
+        let dir = self.config_dir.clone();
+        std::thread::Builder::new()
+            .name("reload-prepare".into())
+            .spawn(move || {
+                let _ = tx.send(prepare(config, generation, &dir, &active));
+            })
+            .map_err(|_| PrepareError::Panicked)?;
+        match rx.recv_timeout(self.prepare_timeout) {
+            Ok(result) => Ok(result),
+            Err(RecvTimeoutError::Timeout) => Err(PrepareError::Timeout),
+            Err(RecvTimeoutError::Disconnected) => Err(PrepareError::Panicked),
+        }
+    }
+
+    /// Records the outcome, logs one `reload` event and reports the result.
+    fn finish(&self, trigger: Trigger, outcome: ReloadOutcome) -> ReloadOutcome {
+        let result = outcome.result();
+        let problems: Vec<_> = outcome
+            .problems()
+            .iter()
+            .map(|p| json!({ "code": p.code, "pointer": p.pointer }))
+            .collect();
+        let mut fields =
+            json!({ "trigger": trigger.as_str(), "result": result, "problems": problems });
+        if let ReloadOutcome::Applied {
+            generation,
+            previous,
+            changed,
+            ..
+        } = &outcome
+        {
+            fields["generation"] = json!(generation);
+            fields["previous"] = json!(previous);
+            fields["changed"] = json!(changed);
+        }
+        let level = if matches!(outcome, ReloadOutcome::Applied { .. }) {
+            Level::Info
+        } else {
+            Level::Warn
+        };
+        emit(level, "reload", fields);
+        if !matches!(outcome, ReloadOutcome::Busy) {
+            self.telemetry.reload_result(result);
+            self.lock_state().last = Some(ReloadReport {
+                at_ms: now_ms(),
+                trigger,
+                result,
+                problems: outcome.problems().to_vec(),
+            });
+        }
+        outcome
+    }
+}
