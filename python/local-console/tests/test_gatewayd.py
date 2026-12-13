@@ -146,3 +146,21 @@ def test_missing_binary_is_unavailable(tmp_path: Path) -> None:
     with pytest.raises(GatewaydError) as error:
         run(GatewaydRunner(tmp_path / "missing").check({}))
     assert error.value.kind == "unavailable"
+
+
+def test_config_is_compact_utf8_and_not_escaped(fake_gatewayd: Callable[[str], Path], tmp_path: Path) -> None:
+    record = tmp_path / "config.bin"
+    fake = fake_gatewayd(
+        f"""
+config = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--config="))
+open({str(record)!r}, "wb").write(open(config, "rb").read())
+print(json.dumps({{"valid": True}}))
+"""
+    )
+    run(GatewaydRunner(fake).check({"a": [1, 2], "name": "caf\u00e9 \u2603"}))
+    assert record.read_bytes() == '{"a":[1,2],"name":"café ☃"}'.encode()
+
+
+def test_non_finite_numbers_are_never_written(fake_gatewayd: Callable[[str], Path]) -> None:
+    with pytest.raises(ValueError):
+        run(GatewaydRunner(fake_gatewayd('print("{}")')).check({"x": float("nan")}))
