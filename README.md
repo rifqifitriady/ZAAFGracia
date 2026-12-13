@@ -97,7 +97,8 @@ Web console: see [apps/web-console/README.md](apps/web-console/README.md) (`pnpm
 | Path | Contents |
 |---|---|
 | `apps/gatewayd/` | CLI and process lifecycle |
-| `apps/web-console/` | Browser console prototype (U1) |
+| `apps/web-console/` | Browser console: U1 example mode alone, U2 local console when served by `zaaf-console` |
+| `python/local-console/` | `zaaf-console`: local console backend (FastAPI, 127.0.0.1 only) |
 | `crates/gateway-config/` | Native config parser, compiler and route matcher (no I/O) |
 | `crates/gateway-runtime/` | Snapshots, capability gate, Pingora request path |
 | `tests/integration/` | End-to-end tests against the release binary |

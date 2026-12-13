@@ -51,12 +51,16 @@ Exit codes: 0 success, 1 unusable `--config`, 2 invalid arguments (including a n
   at most and 30 minutes idle. Restarting `zaaf-console` signs everyone out.
 - Forgotten password: run
   `zaaf-console reset-password --state-dir DIR`; the next sign-in uses `admin123` and must change it.
+  Browsers that are already signed in stay signed in, but can only change the password.
 
 ## Draft and API
 
 The draft is `STATE_DIR/draft.json` (mode 0600, replaced atomically) with a version that is also
 the ETag. `PUT /api/console/draft` needs `If-Match` (428 without it, 412 when stale) and accepts
 at most 4 MiB.
+
+The draft is kept across restarts. It is not replaced when `--config` changes: use **Reset to base**
+in the console, or a separate `--state-dir` per configuration.
 
 | Method and path | Result |
 |---|---|

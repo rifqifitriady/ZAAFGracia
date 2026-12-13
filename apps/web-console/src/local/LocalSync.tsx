@@ -197,23 +197,38 @@ export function LocalSyncProvider({
   const reloadServerDraft = useCallback(() => resolve('server'), [resolve]);
   const overwriteServerDraft = useCallback(() => resolve('mine'), [resolve]);
 
+  // An answer about a newer version than this tab knows means the server draft moved on elsewhere:
+  // show the conflict now, not after the next edit's 412. This tab's own saves update
+  // `sync.current.server` through `adopt`, so only a write from somewhere else gets here.
+  const serverMovedOn = useCallback((version: number) => {
+    const state = sync.current;
+    if (version > state.server.version && !state.conflict) {
+      state.conflict = true;
+      setPhase('conflict');
+    }
+  }, []);
+
   const validate = useCallback(async () => {
     setValidation({ state: 'running' });
     const version = await save();
     if (version === null) return setValidation({ state: 'failed', message: strings.validation.notSaved });
     try {
-      setValidation({ state: 'done', result: await api.validate() });
+      const result = await api.validate();
+      setValidation({ state: 'done', result });
+      serverMovedOn(result.version);
     } catch (error) {
       setValidation(endsSession(error) ? { state: 'idle' } : { state: 'failed', message: describe(error) });
     }
-  }, [api, save]);
+  }, [api, save, serverMovedOn]);
 
   const explain = useCallback(
     async (request: ExplainRequest) => {
       if ((await save()) === null) throw new Error(strings.validation.notSaved);
-      return api.explain(request);
+      const result = await api.explain(request);
+      serverMovedOn(result.version);
+      return result;
     },
-    [api, save],
+    [api, save, serverMovedOn],
   );
 
   const synced = draftJson === server.json;
