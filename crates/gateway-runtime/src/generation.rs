@@ -4,6 +4,7 @@
 //! final drop (which joins Lua executor and JWKS refresh threads) runs on the
 //! janitor thread, never on a Pingora worker.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -127,14 +128,20 @@ impl GenerationTracker {
     }
 
     /// Makes `next` the active generation (after `SnapshotStore::publish_shared`)
-    /// and retires the previous one. Every retired generation beyond the newest
-    /// `RETAINED_LIMIT` gets a drain deadline `now + DRAIN_GRACE`.
+    /// and retires the previous one. Of the retired generations a request still
+    /// pins, every one beyond the newest `RETAINED_LIMIT` gets a drain deadline
+    /// `now + DRAIN_GRACE`. Unpinned ones (waiting for the janitor) do not count.
     pub fn activate(&self, next: Generation, now: Instant) {
         let mut state = self.lock();
         let previous = std::mem::replace(&mut state.active, next);
         state.retired.push(previous);
-        let excess = state.retired.len().saturating_sub(RETAINED_LIMIT);
-        for generation in &state.retired[..excess] {
+        let pinned: Vec<&Generation> = state
+            .retired
+            .iter()
+            .filter(|g| Arc::strong_count(&g.snapshot) > 1)
+            .collect();
+        let excess = pinned.len().saturating_sub(RETAINED_LIMIT);
+        for generation in &pinned[..excess] {
             generation.snapshot.drain().start(now + DRAIN_GRACE);
         }
     }
@@ -181,10 +188,25 @@ pub fn spawn_janitor(
                         "generation_drained",
                         json!({ "generation": number }),
                     );
-                    telemetry.generation_drained(number);
+                    guarded("generation_drained", || {
+                        telemetry.generation_drained(number)
+                    });
                 }
-                telemetry.retained_generations(tracker.retained().len() as u64);
+                guarded("retained_generations", || {
+                    telemetry.retained_generations(tracker.retained().len() as u64)
+                });
             }
         })
         .map(|_| ())
+}
+
+/// Runs a telemetry hook; a panic in it is logged and must not end the janitor.
+fn guarded(hook: &'static str, call: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(call)).is_err() {
+        emit(
+            Level::Error,
+            "telemetry_hook_panicked",
+            json!({ "hook": hook }),
+        );
+    }
 }
