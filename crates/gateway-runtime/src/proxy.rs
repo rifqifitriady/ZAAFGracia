@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use bytes::Bytes;
 use gateway_config::{BackendProtocol, RequestMeta, select_route};
+use gateway_policy::Identity;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::protocols::ALPN;
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
@@ -16,6 +17,7 @@ use serde_json::json;
 
 use crate::access_log::AccessLog;
 use crate::limits::{InFlight, InFlightPermit, request_head_bytes};
+use crate::policy_step;
 use crate::snapshot::{Snapshot, SnapshotStore};
 
 /// Pingora adapter for one listener. Every request pins one snapshot in
@@ -56,6 +58,8 @@ pub struct RequestCtx {
     body_bytes: u64,
     /// The request opens a long-lived stream (see `is_stream_request`).
     stream: bool,
+    /// Set by the policy step when the route's JWT policy accepted the token.
+    identity: Option<Identity>,
     _permit: Option<InFlightPermit>,
 }
 
@@ -77,6 +81,7 @@ impl ProxyHttp for GatewayProxy {
             body_limit,
             body_bytes: 0,
             stream: false,
+            identity: None,
             _permit: None,
         }
     }
@@ -129,6 +134,19 @@ impl ProxyHttp for GatewayProxy {
             .and_then(|v| v.trim().parse::<u64>().ok());
         if declared.is_some_and(|len| len > ctx.body_limit) {
             return respond(session, ctx, 413, "body_too_large").await;
+        }
+
+        let client_ip = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|a| a.ip());
+        match policy_step::enforce(&snapshot, route, session.req_header(), client_ip) {
+            Ok(identity) => ctx.identity = identity,
+            Err(rejection) => {
+                let headers = rejection.headers();
+                return respond_with(session, ctx, rejection.status(), rejection.code(), &headers)
+                    .await;
+            }
         }
         Ok(false)
     }
@@ -280,6 +298,7 @@ impl ProxyHttp for GatewayProxy {
             "upstream": ctx.upstream.map(|a| a.to_string()),
             "status": status,
             "error": error,
+            "jwt_policy": ctx.identity.as_ref().map(|i| i.policy_id.as_str()),
             "duration_ms": ctx.started.elapsed().as_secs_f64() * 1000.0,
         }));
     }
@@ -380,6 +399,17 @@ async fn respond(
     status: u16,
     code: &'static str,
 ) -> Result<bool> {
+    respond_with(session, ctx, status, code, &[]).await
+}
+
+/// `respond` with extra response headers (`WWW-Authenticate`, `Retry-After`).
+async fn respond_with(
+    session: &mut Session,
+    ctx: &mut RequestCtx,
+    status: u16,
+    code: &'static str,
+    headers: &[(&'static str, String)],
+) -> Result<bool> {
     ctx.error = Some(code);
     let body = Bytes::from(json!({ "code": code, "request_id": ctx.request_id }).to_string());
     let head_only = session.req_header().method == "HEAD";
@@ -388,6 +418,9 @@ async fn respond(
     response.insert_header("content-length", body.len().to_string())?;
     response.insert_header("cache-control", "no-store")?;
     response.insert_header("x-request-id", ctx.request_id.as_str())?;
+    for (name, value) in headers {
+        response.insert_header(*name, value.as_str())?;
+    }
     // The request body may be unread; never reuse the connection.
     session.set_keepalive(None);
     session

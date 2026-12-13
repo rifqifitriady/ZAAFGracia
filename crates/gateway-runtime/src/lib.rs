@@ -4,6 +4,7 @@
 mod access_log;
 mod capability;
 mod limits;
+mod policy_step;
 mod proxy;
 mod server;
 mod snapshot;

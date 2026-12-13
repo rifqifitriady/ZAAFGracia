@@ -28,13 +28,33 @@ fn minimal_example_is_servable() {
 }
 
 #[test]
-fn policies_and_plugins_on_routes_are_refused() {
+fn policies_are_servable_and_plugins_are_refused() {
+    assert!(unavailable_capabilities(&compile(&example("gateway-jwt.json"))).is_empty());
     let lua = unavailable_capabilities(&compile(&example("gateway-lua.json")));
     assert!(lua.iter().all(|p| p.code == CAPABILITY_UNAVAILABLE));
-    assert_eq!(
-        pointers(&lua),
-        ["/spec/routes/0/policy_ids", "/spec/routes/0/plugin_ids"]
-    );
+    assert_eq!(pointers(&lua), ["/spec/routes/0/plugin_ids"]);
+}
+
+#[test]
+fn bound_policies_are_prepared_and_unbound_ones_warned() {
+    let mut doc = example("gateway-jwt.json");
+    let mut spare = doc["spec"]["policies"][0].clone();
+    spare["id"] = json!("spare-jwt");
+    doc["spec"]["policies"].as_array_mut().unwrap().push(spare);
+    let config = compile(&doc);
+    let warnings = startup_warnings(&config);
+    assert!(pointers(&warnings).contains(&"/spec/policies/2"));
+    assert!(!pointers(&warnings).contains(&"/spec/policies/0"));
+    let snapshot = Snapshot::prepare(config, 1).unwrap();
+    let sources: Vec<String> = snapshot
+        .policies()
+        .jwks_sources()
+        .into_iter()
+        .map(|s| s.policy_id)
+        .collect();
+    assert_eq!(sources, ["jwt-orders"]);
+    assert!(snapshot.policies().fingerprint("ip-limit").is_some());
+    assert!(snapshot.policies().fingerprint("spare-jwt").is_none());
 }
 
 #[test]
