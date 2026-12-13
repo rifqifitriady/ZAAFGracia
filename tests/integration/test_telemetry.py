@@ -95,6 +95,20 @@ def test_access_log_lines_have_schema_1_fields(start_gateway, echo, port):
     assert line["policy"] is None and line["plugin"] is None
 
 
+def test_access_log_reports_http_1_0(start_gateway, echo, port):
+    up = echo()
+    gw = start_gateway(make_config(port, [backend("echo", up.address)]))
+    with socket.create_connection(("127.0.0.1", gw.port), timeout=10) as conn:
+        conn.sendall(b"GET /api/old HTTP/1.0\r\nhost: api.localhost\r\n\r\n")
+        reply = b""
+        while chunk := conn.recv(65536):
+            reply += chunk
+    assert reply.startswith(b"HTTP/1."), reply[:80]
+    lines = gw.access_log(until=lambda entries: any(e["path"] == "/api/old" for e in entries))
+    line = next(e for e in lines if e["path"] == "/api/old")
+    assert line["protocol"] == "http/1.0"
+
+
 def test_warn_level_logs_only_non_success(start_gateway, echo, port):
     up = echo()
     gw = start_gateway(make_config(port, [backend("echo", up.address)], telemetry={"log_level": "warn"}))
