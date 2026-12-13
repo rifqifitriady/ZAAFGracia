@@ -265,6 +265,17 @@ fn a_full_queue_answers_overloaded_without_running() {
 }
 
 #[test]
+fn async_results_come_from_the_worker() {
+    let exec = executor(&set_out("'done'"), 1, 4);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let call = exec.call(0, input(), Arc::new(json!({})));
+    assert_eq!(out(runtime.block_on(call.result())), "done");
+}
+
+#[test]
 fn calls_that_waited_past_the_queue_timeout_are_overloaded() {
     let script = "return { before_upstream = function() while true do end end }";
     let config = ExecutorConfig {

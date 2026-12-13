@@ -3,11 +3,14 @@
 //! `submit` never blocks: a full queue hands the job straight back. A job
 //! that waited longer than the queue timeout is expired instead of run. On
 //! drop the queue closes, queued jobs are still delivered (run or expired),
-//! and the threads are joined.
+//! and the threads are joined, waiting at most the join timeout. A thread
+//! still busy after that (a job that never ends) is detached with a warning
+//! on stderr instead of hanging the caller; it ends by itself once its job
+//! returns and the queue is drained.
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -27,28 +30,38 @@ struct Queued<J> {
 pub(crate) struct Pool<J> {
     sender: Option<SyncSender<Queued<J>>>,
     threads: Vec<JoinHandle<()>>,
+    /// Each thread sends its index here when it leaves its loop. (In a
+    /// mutex only so that the pool is `Sync`; just `drop` reads it.)
+    exited: Mutex<Receiver<usize>>,
+    join_timeout: Duration,
 }
 
 impl<J: Send + 'static> Pool<J> {
     /// One thread per worker, named `{name}-{index}`. `capacity` is the
-    /// number of jobs that may wait; it must be at least 1.
+    /// number of jobs that may wait; it must be at least 1. Dropping the
+    /// pool waits at most `join_timeout` for the threads to finish.
     pub(crate) fn start<W: Worker<J>>(
         name: &str,
         workers: Vec<W>,
         capacity: usize,
         queue_timeout: Duration,
+        join_timeout: Duration,
     ) -> io::Result<Self> {
         let (sender, receiver) = sync_channel::<Queued<J>>(capacity.max(1));
         let receiver = Arc::new(Mutex::new(receiver));
+        let (exit_sender, exited) = channel();
         let mut pool = Self {
             sender: Some(sender),
             threads: Vec::with_capacity(workers.len()),
+            exited: Mutex::new(exited),
+            join_timeout,
         };
         for (i, worker) in workers.into_iter().enumerate() {
             let receiver = Arc::clone(&receiver);
+            let exit = exit_sender.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("{name}-{i}"))
-                .spawn(move || work(worker, &receiver, queue_timeout))?;
+                .spawn(move || work(worker, &receiver, queue_timeout, i, &exit))?;
             pool.threads.push(handle);
         }
         Ok(pool)
@@ -73,18 +86,48 @@ impl<J: Send + 'static> Pool<J> {
 impl<J> Drop for Pool<J> {
     fn drop(&mut self) {
         self.sender.take();
-        for handle in self.threads.drain(..) {
-            let _ = handle.join();
+        let deadline = Instant::now() + self.join_timeout;
+        let exited = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+        let mut finished = vec![false; self.threads.len()];
+        let mut waiting = self.threads.len();
+        while waiting > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match exited.recv_timeout(left) {
+                Ok(i) => {
+                    finished[i] = true;
+                    waiting -= 1;
+                }
+                Err(_) => break, // timed out
+            }
+        }
+        for (handle, finished) in self.threads.drain(..).zip(finished) {
+            if finished || handle.is_finished() {
+                // The thread has left its loop: joining it is immediate.
+                let _ = handle.join();
+            } else {
+                eprintln!(
+                    "warning: worker thread {} did not stop within {} ms; detaching it",
+                    handle.thread().name().unwrap_or("?"),
+                    self.join_timeout.as_millis()
+                );
+            }
         }
     }
 }
 
-fn work<J, W: Worker<J>>(mut worker: W, receiver: &Mutex<Receiver<Queued<J>>>, timeout: Duration) {
+fn work<J, W: Worker<J>>(
+    mut worker: W,
+    receiver: &Mutex<Receiver<Queued<J>>>,
+    timeout: Duration,
+    index: usize,
+    exit: &Sender<usize>,
+) {
     loop {
         // Only the thread holding the lock waits in `recv`; the others wait
         // for the lock. Either way an idle worker takes the next job.
         let next = receiver.lock().unwrap_or_else(|e| e.into_inner()).recv();
         let Ok(queued) = next else {
+            let _ = exit.send(index);
             return; // queue closed and drained
         };
         if queued.enqueued.elapsed() > timeout {
@@ -100,7 +143,12 @@ fn work<J, W: Worker<J>>(mut worker: W, receiver: &Mutex<Receiver<Queued<J>>>, t
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::{Sender, channel};
+    use std::sync::mpsc::RecvTimeoutError;
+
+    /// Join timeout for pools whose jobs all end.
+    const JOIN: Duration = Duration::from_secs(60);
+    /// Generous bound for answers that should come at once.
+    const ANSWER: Duration = Duration::from_secs(30);
 
     /// A job that announces it started, optionally blocks until released,
     /// then reports how it ended.
@@ -156,7 +204,7 @@ mod tests {
 
     #[test]
     fn a_full_queue_hands_the_job_back() {
-        let pool = Pool::start("t", vec![TestWorker], 1, Duration::from_secs(60)).unwrap();
+        let pool = Pool::start("t", vec![TestWorker], 1, Duration::from_secs(60), JOIN).unwrap();
         let (done, results) = channel();
         let (running, started, release) = blocking(&done);
         assert!(pool.submit(running).is_ok());
@@ -176,7 +224,7 @@ mod tests {
 
     #[test]
     fn a_job_that_waited_too_long_is_expired_not_run() {
-        let pool = Pool::start("t", vec![TestWorker], 4, Duration::from_millis(20)).unwrap();
+        let pool = Pool::start("t", vec![TestWorker], 4, Duration::from_millis(20), JOIN).unwrap();
         let (done, results) = channel();
         let (blocker, started, release) = blocking(&done);
         assert!(pool.submit(blocker).is_ok());
@@ -190,7 +238,7 @@ mod tests {
 
     #[test]
     fn a_panicking_job_does_not_kill_the_worker() {
-        let pool = Pool::start("t", vec![TestWorker], 4, Duration::from_secs(60)).unwrap();
+        let pool = Pool::start("t", vec![TestWorker], 4, Duration::from_secs(60), JOIN).unwrap();
         let (done, results) = channel();
         let (failed_tx, failed_rx) = channel::<&'static str>();
         let panicking = Job {
@@ -201,11 +249,48 @@ mod tests {
         };
         assert!(pool.submit(panicking).is_ok());
         assert!(pool.submit(quick(&done)).is_ok());
-        assert_eq!(results.recv().unwrap(), "ran");
-        assert!(
-            failed_rx.recv().is_err(),
+        assert_eq!(results.recv_timeout(ANSWER), Ok("ran"));
+        assert_eq!(
+            failed_rx.recv_timeout(ANSWER),
+            Err(RecvTimeoutError::Disconnected),
             "the panicked job's reply channel is dropped"
         );
+    }
+
+    #[test]
+    fn drop_detaches_a_worker_that_never_finishes() {
+        let (done, results) = channel();
+        let (stuck, started, release) = blocking(&done);
+        let (dropped_tx, dropped_rx) = channel();
+        let dropper = std::thread::spawn(move || {
+            let pool = Pool::start(
+                "t",
+                vec![TestWorker, TestWorker],
+                4,
+                Duration::from_secs(60),
+                Duration::from_millis(50),
+            )
+            .unwrap();
+            assert!(pool.submit(stuck).is_ok());
+            started.recv().unwrap();
+            assert!(pool.submit(quick(&done)).is_ok());
+            drop(pool);
+            let _ = dropped_tx.send(());
+        });
+        assert_eq!(
+            dropped_rx.recv_timeout(ANSWER),
+            Ok(()),
+            "dropping the pool must not wait for a stuck job"
+        );
+        dropper.join().unwrap();
+        assert_eq!(
+            results.recv_timeout(ANSWER),
+            Ok("ran"),
+            "the healthy worker drained the queue"
+        );
+        // Let the detached thread finish.
+        release.send(()).unwrap();
+        assert_eq!(results.recv_timeout(ANSWER), Ok("ran"));
     }
 
     #[test]
@@ -217,6 +302,7 @@ mod tests {
                 vec![TestWorker, TestWorker],
                 8,
                 Duration::from_secs(60),
+                JOIN,
             )
             .unwrap();
             for _ in 0..5 {
