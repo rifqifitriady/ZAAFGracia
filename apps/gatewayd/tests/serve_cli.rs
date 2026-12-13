@@ -69,26 +69,58 @@ fn serve_refuses_policies_it_cannot_enforce() {
     );
 }
 
+/// The Lua example without its policy, with `plugin_root` set to `root`.
+fn lua_config(root: &str) -> Value {
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway-lua.json")).unwrap()).unwrap();
+    doc["spec"]["routes"][0]["policy_ids"] = json!([]);
+    doc["spec"]["policies"] = json!([]);
+    doc["spec"]["plugin_root"] = json!(root);
+    doc
+}
+
+fn repo_plugins() -> String {
+    format!("{}/../../plugins/lua", env!("CARGO_MANIFEST_DIR"))
+}
+
 #[test]
-fn serve_refuses_lua_plugins() {
-    let out = gatewayd(&[
+fn serve_reports_a_missing_plugin_root_before_binding() {
+    let path = temp_config("lua-missing-root.json", &lua_config("no-such-plugins"));
+    let out = gatewayd_with_timeout(&[
         "serve",
         "--config",
-        &example("gateway-lua.json"),
+        path.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    let error = &stdout_json(&out)["errors"][0];
+    assert_eq!(error["code"], "PLUGIN_UNAVAILABLE");
+    assert_eq!(error["pointer"], "/spec/plugin_root");
+    assert!(
+        !error["message"]
+            .as_str()
+            .unwrap()
+            .contains("no-such-plugins")
+    );
+}
+
+#[test]
+fn serve_checks_plugin_config_against_the_bundle_schema() {
+    let mut doc = lua_config(&repo_plugins());
+    doc["spec"]["plugins"][0]["config"] = json!({ "value": "" });
+    let path = temp_config("lua-bad-config.json", &doc);
+    let out = gatewayd_with_timeout(&[
+        "serve",
+        "--config",
+        path.to_str().unwrap(),
         "--output",
         "json",
     ]);
     assert_eq!(out.status.code(), Some(1));
-    let pointers: Vec<String> = stdout_json(&out)["errors"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["pointer"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(
-        pointers,
-        ["/spec/routes/0/policy_ids", "/spec/routes/0/plugin_ids"]
-    );
+    let error = &stdout_json(&out)["errors"][0];
+    assert_eq!(error["code"], "PLUGIN_INVALID");
+    assert_eq!(error["pointer"], "/spec/plugins/0/config/value");
 }
 
 #[test]

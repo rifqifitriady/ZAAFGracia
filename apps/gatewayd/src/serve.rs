@@ -1,12 +1,14 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gateway_config::{CompiledListener, Problem};
 use gateway_runtime::{
-    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, Snapshot, SnapshotStore, TLS_UNAVAILABLE,
-    build_server, listener_tls, run_args, startup_warnings, unavailable_capabilities,
+    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, PLUGIN_UNAVAILABLE, PluginSet, Snapshot,
+    SnapshotStore, TLS_UNAVAILABLE, build_server, listener_tls, run_args, startup_warnings,
+    unavailable_capabilities,
 };
 use serde_json::json;
 
@@ -187,10 +189,10 @@ fn overlaps(a: SocketAddr, b: SocketAddr) -> bool {
 }
 
 /// Exit code for a startup problem: unreadable files and unresolvable
-/// endpoints are I/O (3); unusable TLS material is configuration (1).
+/// endpoints are I/O (3); unusable TLS material or plugins are configuration (1).
 fn exit_code(problem: &Problem) -> u8 {
     match problem.code {
-        TLS_UNAVAILABLE | ENDPOINT_UNRESOLVED => exit::IO,
+        TLS_UNAVAILABLE | ENDPOINT_UNRESOLVED | PLUGIN_UNAVAILABLE => exit::IO,
         _ => exit::CONFIG,
     }
 }
@@ -228,6 +230,18 @@ pub fn run(args: &ServeArgs) -> u8 {
         Err(problem) => return fail(args, problem),
     };
 
+    // Plugin bundles are read and compiled, and the Lua executor started,
+    // before any socket is bound. `plugin_root` is relative to the file.
+    let config_dir = args
+        .config
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let plugins = match PluginSet::prepare(&config, config_dir) {
+        Ok(plugins) => plugins.map(Arc::new),
+        Err(problem) => return fail(args, problem),
+    };
+
     install_panic_hook();
 
     // Fail fast with a clear error if a listener address cannot be bound.
@@ -250,7 +264,7 @@ pub fn run(args: &ServeArgs) -> u8 {
         .map(|l| json!({ "id": l.id, "address": l.address.to_string(), "http2": l.http2 }))
         .collect();
     let snapshot = match Snapshot::prepare(config, 1) {
-        Ok(snapshot) => snapshot,
+        Ok(snapshot) => snapshot.with_plugins(plugins),
         Err(problem) => return fail(args, problem),
     };
     let store = Arc::new(SnapshotStore::new(snapshot));

@@ -28,13 +28,24 @@ fn minimal_example_is_servable() {
 }
 
 #[test]
-fn policies_and_plugins_on_routes_are_refused() {
+fn policies_on_routes_are_refused() {
     let lua = unavailable_capabilities(&compile(&example("gateway-lua.json")));
     assert!(lua.iter().all(|p| p.code == CAPABILITY_UNAVAILABLE));
-    assert_eq!(
-        pointers(&lua),
-        ["/spec/routes/0/policy_ids", "/spec/routes/0/plugin_ids"]
-    );
+    assert_eq!(pointers(&lua), ["/spec/routes/0/policy_ids"]);
+}
+
+#[test]
+fn plugins_on_routes_are_servable_and_only_unbound_plugins_warn() {
+    let mut doc = example("gateway-lua.json");
+    doc["spec"]["routes"][0]["policy_ids"] = json!([]);
+    doc["spec"]["policies"] = json!([]);
+    let config = compile(&doc);
+    assert!(unavailable_capabilities(&config).is_empty());
+    assert!(!pointers(&startup_warnings(&config)).contains(&"/spec/plugins/0"));
+
+    doc["spec"]["routes"][0]["plugin_ids"] = json!([]);
+    let unbound = startup_warnings(&compile(&doc));
+    assert!(pointers(&unbound).contains(&"/spec/plugins/0"));
 }
 
 #[test]
