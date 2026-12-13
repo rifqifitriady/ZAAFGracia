@@ -46,7 +46,9 @@ fn line(level: Level, event: &str, fields: Value) -> Value {
 /// a no-op default so callers never depend on which build implements it.
 pub trait Telemetry: Send + Sync {
     /// A reload finished; `result` is a closed set (`ok`, `invalid`,
-    /// `restart_required`, `timeout`, `internal`).
+    /// `restart_required`, `not_ready`, `shutting_down`, `timeout`,
+    /// `internal`). A `busy` answer is not a reload that ran and is never
+    /// reported here.
     fn reload_result(&self, _result: &'static str) {}
     /// Per-config state of `kind` (`rate_limit`, `jwks`, `lua_pool`) with
     /// this id was reset by a reload.

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, TryLockError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gateway_config::{CompiledConfig, Problem};
@@ -63,7 +64,8 @@ pub enum ReloadOutcome {
     /// The file is unreadable or invalid, or preparing it failed.
     Invalid(Vec<Problem>),
     RestartRequired(Vec<Problem>),
-    /// Another reload is running (admin reloads do not wait).
+    /// Another reload is running (admin reloads do not wait), or an earlier
+    /// prepare that timed out has not finished yet.
     Busy,
     NotReady,
     ShuttingDown,
@@ -145,6 +147,10 @@ pub struct Reloader {
     ready: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
     running: Mutex<()>,
+    /// The thread of a prepare that outlived its deadline. While it runs,
+    /// every reload is `busy`: at most one such thread exists, it never
+    /// overlaps another prepare, and it cannot pin old generations for long.
+    stuck_prepare: Mutex<Option<JoinHandle<()>>>,
     state: Mutex<State>,
 }
 
@@ -156,7 +162,8 @@ fn now_ms() -> u64 {
 }
 
 enum PrepareError {
-    Timeout,
+    /// The prepare thread is still running.
+    Timeout(JoinHandle<()>),
     Panicked,
 }
 
@@ -180,6 +187,7 @@ impl Reloader {
             ready: parts.ready,
             shutting_down: parts.shutting_down,
             running: Mutex::new(()),
+            stuck_prepare: Mutex::new(None),
             state: Mutex::new(State {
                 active: ActiveInfo {
                     generation,
@@ -221,15 +229,40 @@ impl Reloader {
         } else {
             match self.running.try_lock() {
                 Ok(guard) => guard,
-                Err(TryLockError::WouldBlock) => return ReloadOutcome::Busy,
+                Err(TryLockError::WouldBlock) => {
+                    return self.finish(trigger, ReloadOutcome::Busy);
+                }
                 Err(TryLockError::Poisoned(e)) => e.into_inner(),
             }
         };
+        // A reload that waited for the lock may have waited past SIGTERM.
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return self.finish(trigger, ReloadOutcome::ShuttingDown);
+        }
         let outcome = self.run();
         self.finish(trigger, outcome)
     }
 
+    /// True while a prepare that timed out is still running.
+    fn prepare_is_stuck(&self) -> bool {
+        let mut stuck = self.stuck_prepare.lock().unwrap_or_else(|e| e.into_inner());
+        match stuck.as_ref() {
+            Some(handle) if !handle.is_finished() => true,
+            Some(_) => {
+                // Finished: reap it (this does not block).
+                if let Some(handle) = stuck.take() {
+                    let _ = handle.join();
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
     fn run(&self) -> ReloadOutcome {
+        if self.prepare_is_stuck() {
+            return ReloadOutcome::Busy;
+        }
         let loaded = match (self.loader)(&self.path) {
             Ok(loaded) => loaded,
             Err(problems) => return ReloadOutcome::Invalid(problems),
@@ -248,14 +281,33 @@ impl Reloader {
         let prepared = match self.prepare_with_deadline(loaded.config, previous + 1, active) {
             Ok(Ok(prepared)) => prepared,
             Ok(Err(problem)) => return ReloadOutcome::Invalid(vec![problem]),
-            Err(PrepareError::Timeout) => return ReloadOutcome::Timeout,
+            Err(PrepareError::Timeout(handle)) => {
+                *self.stuck_prepare.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                return ReloadOutcome::Timeout;
+            }
             Err(PrepareError::Panicked) => return ReloadOutcome::Internal,
         };
         wait_for_jwks(&prepared.generation, JWKS_PREFETCH);
+        // Shutdown may have started during the prepare and the JWKS wait.
+        // `prepared` is dropped here, on the reload thread.
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return ReloadOutcome::ShuttingDown;
+        }
         let snapshot = Arc::clone(&prepared.generation.snapshot);
         if self.store.publish_shared(Arc::clone(&snapshot)).is_err() {
             return ReloadOutcome::Internal;
         }
+        // Report the new generation before anything that could panic runs.
+        let changed = {
+            let mut state = self.lock_state();
+            let changed = state.active.config_sha256 != loaded.sha256;
+            state.active = ActiveInfo {
+                generation: snapshot.generation(),
+                config_sha256: loaded.sha256,
+                activated_at_ms: now_ms(),
+            };
+            changed
+        };
         self.tracker.activate(prepared.generation, Instant::now());
         for reset in &prepared.resets {
             emit(
@@ -268,13 +320,6 @@ impl Reloader {
         self.telemetry.config_published(snapshot.config());
         self.telemetry
             .retained_generations(self.tracker.retained().len() as u64);
-        let mut state = self.lock_state();
-        let changed = state.active.config_sha256 != loaded.sha256;
-        state.active = ActiveInfo {
-            generation: snapshot.generation(),
-            config_sha256: loaded.sha256,
-            activated_at_ms: now_ms(),
-        };
         ReloadOutcome::Applied {
             generation: snapshot.generation(),
             previous,
@@ -284,7 +329,8 @@ impl Reloader {
     }
 
     /// Runs `prepare` on its own thread and waits at most `prepare_timeout`.
-    /// A timed-out prepare keeps running; its result is dropped on its thread.
+    /// A timed-out prepare keeps running (its result is dropped on its thread);
+    /// its handle goes back to the caller, which refuses reloads until it ends.
     fn prepare_with_deadline(
         &self,
         config: CompiledConfig,
@@ -294,15 +340,18 @@ impl Reloader {
         let (tx, rx) = mpsc::sync_channel(1);
         let prepare = Arc::clone(&self.prepare);
         let dir = self.config_dir.clone();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("reload-prepare".into())
             .spawn(move || {
                 let _ = tx.send(prepare(config, generation, &dir, &active));
             })
             .map_err(|_| PrepareError::Panicked)?;
         match rx.recv_timeout(self.prepare_timeout) {
-            Ok(result) => Ok(result),
-            Err(RecvTimeoutError::Timeout) => Err(PrepareError::Timeout),
+            Ok(result) => {
+                let _ = handle.join();
+                Ok(result)
+            }
+            Err(RecvTimeoutError::Timeout) => Err(PrepareError::Timeout(handle)),
             Err(RecvTimeoutError::Disconnected) => Err(PrepareError::Panicked),
         }
     }
@@ -334,6 +383,7 @@ impl Reloader {
             Level::Warn
         };
         emit(level, "reload", fields);
+        // A `busy` answer is logged but is not a reload that ran.
         if !matches!(outcome, ReloadOutcome::Busy) {
             self.telemetry.reload_result(result);
             self.lock_state().last = Some(ReloadReport {
