@@ -79,6 +79,32 @@ fn serve_reports_a_missing_plugin_root_before_binding() {
 }
 
 #[test]
+fn serve_resolves_plugin_root_against_the_real_file_of_a_symlinked_config() {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("serve_cli_symlink");
+    let _ = std::fs::remove_dir_all(&base);
+    let (real, link) = (base.join("real"), base.join("link"));
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::create_dir_all(&link).unwrap();
+    // `plugins` exists only next to the real file.
+    std::os::unix::fs::symlink(repo_plugins(), real.join("plugins")).unwrap();
+    // An invalid plugin config ends the start quickly, once the bundle is found.
+    let mut doc = lua_config("plugins");
+    doc["spec"]["plugins"][0]["config"] = json!({ "value": "" });
+    std::fs::write(real.join("gateway.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
+    std::os::unix::fs::symlink(real.join("gateway.json"), link.join("gateway.json")).unwrap();
+    let out = gatewayd_with_timeout(&[
+        "serve",
+        "--config",
+        link.join("gateway.json").to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    let error = &stdout_json(&out)["errors"][0];
+    assert_eq!(error["code"], "PLUGIN_INVALID", "{error}");
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
 fn serve_checks_plugin_config_against_the_bundle_schema() {
     let mut doc = lua_config(&repo_plugins());
     doc["spec"]["plugins"][0]["config"] = json!({ "value": "" });
