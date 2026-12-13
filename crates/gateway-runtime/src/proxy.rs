@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use bytes::Bytes;
 use gateway_config::{BackendProtocol, RequestMeta, select_route};
-use gateway_policy::Identity;
-use gateway_telemetry::{Observation, StreamGuard, access_line};
+use gateway_policy::{Identity, Rejection};
+use gateway_telemetry::{Observation, PluginOutcome, PolicyOutcome, StreamGuard, access_line};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::protocols::ALPN;
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
@@ -70,6 +70,10 @@ pub struct RequestCtx {
     header_mutations: Vec<gateway_lua::HeaderMutation>,
     /// Set by the policy step when the route's JWT policy accepted the token.
     identity: Option<Identity>,
+    /// What the route's native policies decided; `None` when it binds none.
+    policy_outcome: Option<PolicyOutcome>,
+    /// What the route's Lua plugins did; `None` when it binds none.
+    plugin_outcome: Option<PluginOutcome>,
     /// Reload drain checks (V6).
     lifecycle: Lifecycle,
     /// Total request deadline (V7).
@@ -105,6 +109,8 @@ impl ProxyHttp for GatewayProxy {
             stream: false,
             header_mutations: Vec::new(),
             identity: None,
+            policy_outcome: None,
+            plugin_outcome: None,
             lifecycle: Lifecycle,
             deadline: Deadline::none(),
             pre_upstream: None,
@@ -180,9 +186,11 @@ impl ProxyHttp for GatewayProxy {
             .client_addr()
             .and_then(|a| a.as_inet())
             .map(|a| a.ip());
+        ctx.policy_outcome = (!route.policy_ids.is_empty()).then_some(PolicyOutcome::Allowed);
         match policy_step::enforce(&snapshot, route, session.req_header(), client_ip) {
             Ok(identity) => ctx.identity = identity,
             Err(rejection) => {
+                ctx.policy_outcome = Some(policy_outcome(&rejection));
                 let headers = rejection.headers();
                 return respond_with(session, ctx, rejection.status(), rejection.code(), &headers)
                     .await;
@@ -197,6 +205,13 @@ impl ProxyHttp for GatewayProxy {
             &ctx.request_id,
         )
         .await;
+        if !route.plugin_ids.is_empty() {
+            ctx.plugin_outcome = Some(match &plugins {
+                Ok(_) => PluginOutcome::Applied,
+                Err((_, "plugin_overloaded")) => PluginOutcome::Overloaded,
+                Err((_, code)) => PluginOutcome::Failed { code },
+            });
+        }
         match plugins {
             Ok(mutations) => ctx.header_mutations = mutations,
             Err((status, code)) => return respond(session, ctx, status, code).await,
@@ -410,13 +425,23 @@ impl ProxyHttp for GatewayProxy {
             stream: ctx.stream,
             deadline_exceeded: error == Some(DEADLINE_EXCEEDED),
             jwt_policy: ctx.identity.as_ref().map(|i| i.policy_id.as_str()),
-            policy: None,
-            plugin: None,
+            policy: ctx.policy_outcome,
+            plugin: ctx.plugin_outcome,
         };
         self.telemetry.observe(&obs);
         if let Some(line) = access_line(events::level().into(), &obs) {
             self.log.record(&line);
         }
+    }
+}
+
+/// Closed-set metric label for a V4 rejection.
+fn policy_outcome(rejection: &Rejection) -> PolicyOutcome {
+    match rejection {
+        Rejection::MissingToken => PolicyOutcome::AuthRejected { reason: "missing" },
+        Rejection::InvalidToken => PolicyOutcome::AuthRejected { reason: "invalid" },
+        Rejection::KeysUnavailable => PolicyOutcome::Unavailable,
+        Rejection::RateLimited { .. } => PolicyOutcome::RateLimited,
     }
 }
 
