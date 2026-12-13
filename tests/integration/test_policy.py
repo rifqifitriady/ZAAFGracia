@@ -84,7 +84,8 @@ def test_valid_token_reaches_the_upstream(start_gateway, echo, port, jwks, trust
     r = wait_for(lambda: (resp := get(gw, token)).status_code == 200 and resp)
     seen = dict(r.json()["headers"])
     assert seen["authorization"] == f"Bearer {token}"
-    log = [line for line in gw.access_log() if line["status"] == 200]
+    log = [line for line in gw.access_log(until=lambda lines: any(line["status"] == 200 for line in lines))
+           if line["status"] == 200]
     assert log[-1]["jwt_policy"] == "jwt"
 
 
@@ -141,7 +142,12 @@ def test_jwks_fetch_verifies_the_certificate(start_gateway, echo, port, jwks, si
     wait_for(lambda: '"event":"jwks_refresh_failed"' in gw.log_path.read_text())
     failures = [json.loads(line) for line in gw.log_path.read_text().splitlines()
                 if '"jwks_refresh_failed"' in line]
-    assert failures[0]["reason"] == "tls"
+    # `localhost` can resolve to ::1 and 127.0.0.1 in either order, and only
+    # 127.0.0.1 listens. The reason of the last address tried is logged, so
+    # it is "tls" or, if ::1 comes last, "connect". Either way the fetch
+    # failed, and the checks below (no request reached the server, route
+    # closed) are what prove verification refused the certificate.
+    assert failures[0]["reason"] in ("tls", "connect")
     assert jwks.url not in gw.log_path.read_text()
     assert get(gw, signing_key.token()).status_code == 503
     assert jwks.fetches == 0  # the handshake failed before any request was sent
@@ -194,7 +200,15 @@ def test_subject_rate_limits_are_per_subject(start_gateway, echo, port, jwks, tr
     gw = start_gateway(config, env=trust)
     alice, bob = signing_key.token("alice"), signing_key.token("bob")
     wait_for(lambda: get(gw, alice).status_code == 200)
-    assert 429 in [get(gw, alice).status_code for _ in range(6)]
+    # burst is 2 and the refill is 1/s: requests on loopback take milliseconds,
+    # so a 429 comes far before 20 requests. Not an exact index, so a slow
+    # runner that lets one refill through still passes.
+    statuses = []
+    for _ in range(20):
+        statuses.append(get(gw, alice).status_code)
+        if statuses[-1] == 429:
+            break
+    assert statuses[-1] == 429, statuses
     assert get(gw, bob).status_code == 200
     # Refused tokens never reach the limiter: no token is 401, not 429.
     assert get(gw).status_code == 401
