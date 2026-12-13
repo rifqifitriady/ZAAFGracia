@@ -199,6 +199,56 @@ fn subject_limits_are_per_subject() {
 }
 
 #[test]
+fn subject_limits_are_per_issuer() {
+    // One jwt_subject limit shared by routes with different JWT policies:
+    // `alice` at issuer B must not spend the bucket of `alice` at issuer A.
+    let policy = |id: &str, issuer: &str| {
+        Policy::Jwt(JwtPolicy {
+            id: id.into(),
+            algorithm: JwtAlgorithm::RS256,
+            issuer: issuer.into(),
+            audience: "orders".into(),
+            jwks_url: format!("{issuer}/jwks"),
+            refresh_seconds: 300,
+            max_stale_seconds: 900,
+            clock_skew_seconds: 30,
+        })
+    };
+    let (key_a, key_b) = (common::rsa_key(2048), common::rsa_key(2048));
+    let t0 = Instant::now();
+    let set = PolicySet::new(&[
+        policy("a", "https://a.example.test"),
+        policy("b", "https://b.example.test"),
+        limit("sub", RateLimitKey::JwtSubject, 1),
+    ]);
+    for source in set.jwks_sources() {
+        let key = if source.policy_id == "a" {
+            &key_a
+        } else {
+            &key_b
+        };
+        let keys = KeySet::parse(&common::jwks(&[common::jwk(key, "k1")])).unwrap();
+        source.cache.store(keys, t0);
+    }
+    let token = |key: &PKey<Private>, issuer: &str| {
+        let header = json!({ "alg": "RS256", "kid": "k1" });
+        let claims = json!({ "iss": issuer, "aud": "orders", "sub": "alice", "exp": NOW + 300 });
+        format!("Bearer {}", common::sign(&header, &claims, key))
+    };
+    let alice_b = token(&key_b, "https://b.example.test");
+    let alice_a = token(&key_a, "https://a.example.test");
+    assert!(eval(&set, &["b", "sub"], &[alice_b.as_str()], now(t0)).is_ok());
+    assert_eq!(
+        eval(&set, &["a", "sub"], &[alice_a.as_str()], now(t0)),
+        Ok(Some("alice".into()))
+    );
+    assert!(matches!(
+        eval(&set, &["b", "sub"], &[alice_b.as_str()], now(t0)),
+        Err(Rejection::RateLimited { .. })
+    ));
+}
+
+#[test]
 fn unknown_policy_id_fails_closed() {
     let set = PolicySet::new(&[]);
     assert_eq!(
