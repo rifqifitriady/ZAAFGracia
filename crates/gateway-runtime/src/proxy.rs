@@ -17,6 +17,7 @@ use serde_json::json;
 
 use crate::access_log::AccessLog;
 use crate::limits::{InFlight, InFlightPermit, request_head_bytes};
+use crate::plugin_step;
 use crate::policy_step;
 use crate::snapshot::{Snapshot, SnapshotStore};
 
@@ -58,6 +59,8 @@ pub struct RequestCtx {
     body_bytes: u64,
     /// The request opens a long-lived stream (see `is_stream_request`).
     stream: bool,
+    /// Validated header mutations from the route's plugins.
+    header_mutations: Vec<gateway_lua::HeaderMutation>,
     /// Set by the policy step when the route's JWT policy accepted the token.
     identity: Option<Identity>,
     _permit: Option<InFlightPermit>,
@@ -81,6 +84,7 @@ impl ProxyHttp for GatewayProxy {
             body_limit,
             body_bytes: 0,
             stream: false,
+            header_mutations: Vec::new(),
             identity: None,
             _permit: None,
         }
@@ -147,6 +151,19 @@ impl ProxyHttp for GatewayProxy {
                 return respond_with(session, ctx, rejection.status(), rejection.code(), &headers)
                     .await;
             }
+        }
+
+        // Lua plugins run last, after routing and policies (spec V5 §2).
+        let plugins = plugin_step::run(
+            snapshot.plugins(),
+            route,
+            session.req_header(),
+            &ctx.request_id,
+        )
+        .await;
+        match plugins {
+            Ok(mutations) => ctx.header_mutations = mutations,
+            Err((status, code)) => return respond(session, ctx, status, code).await,
         }
         Ok(false)
     }
@@ -227,6 +244,7 @@ impl ProxyHttp for GatewayProxy {
             .and_then(|a| a.as_inet())
             .map(|a| a.ip());
         sanitize_forwarding_headers(upstream_request, peer_ip)?;
+        plugin_step::apply(upstream_request, &ctx.header_mutations)?;
         upstream_request.insert_header("x-request-id", ctx.request_id.as_str())
     }
 

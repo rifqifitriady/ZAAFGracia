@@ -1,0 +1,21 @@
+{
+  "id": "add-header",
+  "version": "0.1.0",
+  "sdk_version": "gateway.lua/v1",
+  "entrypoint": "plugin.lua",
+  "hooks": ["before_upstream"],
+  "capabilities": ["request.headers.write"],
+  "limits": {
+    "max_instructions": 100000,
+    "max_memory_bytes": 8388608,
+    "max_execution_ms": 10
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "value": { "type": "string", "minLength": 1, "maxLength": 128 }
+    },
+    "required": ["value"],
+    "additionalProperties": false
+  }
+}

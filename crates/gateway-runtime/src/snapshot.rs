@@ -8,6 +8,7 @@ use arc_swap::ArcSwap;
 use gateway_config::{CompiledBackend, CompiledConfig, CompiledRoute, Policy, Problem};
 use gateway_policy::PolicySet;
 
+use crate::plugin_step::PluginSet;
 use crate::tls::{CaBundle, backend_cas};
 use crate::weighted::WeightedCursor;
 
@@ -28,6 +29,8 @@ pub struct Snapshot {
     cas: Vec<Option<CaBundle>>,
     /// Connection-pool group per backend, see `pool_keys`.
     pool_keys: Vec<u64>,
+    /// Bound Lua plugins and their executor; `None` when no route binds one.
+    plugins: Option<Arc<PluginSet>>,
     /// State of every policy bound to a route (JWKS caches, rate-limit
     /// buckets). Owned by the snapshot, never process-global.
     policies: Arc<PolicySet>,
@@ -98,8 +101,20 @@ impl Snapshot {
             addresses,
             cas,
             pool_keys,
+            plugins: None,
             policies,
         })
+    }
+
+    /// Attaches the plugin set prepared for this configuration
+    /// (`PluginSet::prepare`).
+    pub fn with_plugins(mut self, plugins: Option<Arc<PluginSet>>) -> Self {
+        self.plugins = plugins;
+        self
+    }
+
+    pub fn plugins(&self) -> Option<&PluginSet> {
+        self.plugins.as_deref()
     }
 
     pub fn generation(&self) -> u64 {

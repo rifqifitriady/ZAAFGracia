@@ -5,6 +5,7 @@ mod access_log;
 mod capability;
 mod jwks_refresh;
 mod limits;
+mod plugin_step;
 mod policy_step;
 mod proxy;
 mod server;
@@ -18,6 +19,7 @@ pub use capability::{
 };
 pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefresher};
 pub use limits::{InFlight, InFlightPermit, request_head_bytes};
+pub use plugin_step::{PLUGIN_INVALID, PLUGIN_UNAVAILABLE, PluginSet};
 pub use proxy::{GatewayProxy, RequestCtx, classify};
 pub use server::{
     GRACE_PERIOD_SECONDS, NoUpgradeShutdown, SHUTDOWN_TIMEOUT_SECONDS, build_server, run_args,
