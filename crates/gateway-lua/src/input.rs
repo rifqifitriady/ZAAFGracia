@@ -23,7 +23,8 @@ impl PluginInput {
         request_id: &str,
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Self {
-        let path = path.split('?').next().unwrap_or("/");
+        let path = path.split_once('?').map_or(path, |(path, _query)| path);
+        let path = if path.is_empty() { "/" } else { path };
         let headers = headers
             .into_iter()
             .map(|(name, value)| (name.to_ascii_lowercase(), value.to_string()))

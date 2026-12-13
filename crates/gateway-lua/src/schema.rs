@@ -8,7 +8,9 @@
 //! `items`, `minItems`, `maxItems`, plus the annotations `title`,
 //! `description` and `$comment`.
 
-use serde_json::{Map, Value};
+use std::cmp::Ordering;
+
+use serde_json::{Map, Number, Value};
 
 const MAX_SCHEMA_DEPTH: usize = 16;
 
@@ -105,15 +107,15 @@ fn validate_at(schema: &Map<String, Value>, value: &Value, at: String) -> Result
             return fail();
         }
     }
-    if let Some(n) = value.as_f64()
+    if let Value::Number(n) = value
         && (schema
             .get("minimum")
-            .and_then(Value::as_f64)
-            .is_some_and(|m| n < m)
+            .and_then(Value::as_number)
+            .is_some_and(|m| compare(n, m) == Some(Ordering::Less))
             || schema
                 .get("maximum")
-                .and_then(Value::as_f64)
-                .is_some_and(|m| n > m))
+                .and_then(Value::as_number)
+                .is_some_and(|m| compare(n, m) == Some(Ordering::Greater)))
     {
         return fail();
     }
@@ -159,6 +161,30 @@ fn validate_at(schema: &Map<String, Value>, value: &Value, at: String) -> Result
     Ok(())
 }
 
+/// Orders two JSON numbers exactly when both are integers (no rounding
+/// through `f64` above 2^53), and as `f64` otherwise.
+fn compare(a: &Number, b: &Number) -> Option<Ordering> {
+    match (a.as_i64(), b.as_i64(), a.as_u64(), b.as_u64()) {
+        (Some(x), Some(y), _, _) => Some(x.cmp(&y)),
+        (_, _, Some(x), Some(y)) => Some(x.cmp(&y)),
+        // One side is a negative i64 and the other a u64 above i64::MAX.
+        (Some(_), None, None, Some(_)) => Some(Ordering::Less),
+        (None, Some(_), Some(_), None) => Some(Ordering::Greater),
+        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
+    }
+}
+
+/// One RFC 6901 reference token. Control characters are written as `\u{..}`
+/// so a config key can never inject a line break into a printed pointer.
 fn escape(token: &str) -> String {
-    token.replace('~', "~0").replace('/', "~1")
+    let mut out = String::with_capacity(token.len());
+    for c in token.chars() {
+        match c {
+            '~' => out.push_str("~0"),
+            '/' => out.push_str("~1"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }

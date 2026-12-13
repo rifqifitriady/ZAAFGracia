@@ -110,6 +110,69 @@ fn scripts_that_do_not_compile_or_are_too_large_are_invalid() {
     assert_eq!(kind(&dir, "p"), BundleErrorKind::Invalid);
 }
 
+#[test]
+fn a_script_that_does_not_fit_the_memory_limit_says_so() {
+    let dir = TempDir::new();
+    let mut m = manifest("p");
+    m["limits"] =
+        json!({"max_instructions": 1000, "max_memory_bytes": 65536, "max_execution_ms": 10});
+    let entries = "1,".repeat(24 * 1024);
+    let script =
+        format!("local t = {{{entries}}}\nreturn {{ before_upstream = function() return t end }}");
+    write_bundle(dir.path(), "p", &m, &script);
+    let error = load(&dir, "p").expect_err("must not load");
+    assert_eq!(error.kind, BundleErrorKind::Invalid);
+    assert!(
+        error.message.contains("max_memory_bytes"),
+        "{}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("does not compile"),
+        "{}",
+        error.message
+    );
+    // A real syntax error still says so.
+    write_bundle(dir.path(), "q", &manifest("q"), "return {");
+    let error = load(&dir, "q").expect_err("must not load");
+    assert!(
+        error.message.contains("does not compile"),
+        "{}",
+        error.message
+    );
+}
+
+/// A real Lua 5.4 binary chunk (the output of `string.dump`).
+fn real_bytecode() -> Vec<u8> {
+    let lua = mlua::Lua::new();
+    let dumped: mlua::LuaString = lua
+        .load("return string.dump(function() return { before_upstream = function() return {} end } end)")
+        .eval()
+        .unwrap();
+    let bytes = dumped.as_bytes().to_vec();
+    // The signature plus the version and format bytes of a genuine chunk.
+    assert_eq!(&bytes[..6], b"\x1bLuaT\0");
+    // Control: the chunk is accepted when binary chunks are allowed, so the
+    // loader's refusal below is a defence, not a malformed input.
+    lua.load(&bytes)
+        .set_mode(mlua::chunk::ChunkMode::Binary)
+        .into_function()
+        .expect("the dumped chunk loads as binary");
+    bytes
+}
+
+#[test]
+fn precompiled_lua_bytecode_is_refused() {
+    let bytes = real_bytecode();
+    let dir = TempDir::new();
+    write_bundle(dir.path(), "p", &manifest("p"), SCRIPT);
+    std::fs::write(dir.path().join("p/plugin.lua"), &bytes).unwrap();
+    let error = load(&dir, "p").expect_err("bytecode must not load");
+    assert_eq!(error.kind, BundleErrorKind::Invalid);
+    // Two layers refuse it: the UTF-8 check (bytecode is not text) and the
+    // sandbox's text-only chunk mode. Removing both makes this test fail.
+}
+
 #[cfg(unix)]
 #[test]
 fn symbolic_links_inside_the_root_are_refused() {
@@ -190,4 +253,77 @@ fn plugin_config_is_checked_against_the_schema() {
     // (the TempDir above is dropped after loading; the bundle is in memory)
     let big = config(json!({"blob": "x".repeat(70 * 1024)}));
     assert!(check_config(&loose.unwrap(), &big).is_err());
+}
+
+fn loaded_with_schema(schema: Value) -> (TempDir, gateway_lua::Bundle) {
+    let dir = TempDir::new();
+    let mut m = manifest("p");
+    m["config_schema"] = schema;
+    write_bundle(dir.path(), "p", &m, SCRIPT);
+    let bundle = load(&dir, "p").unwrap();
+    (dir, bundle)
+}
+
+fn config_of(text: &str) -> Map<String, Value> {
+    serde_json::from_str(text).unwrap()
+}
+
+#[test]
+fn integer_bounds_are_compared_exactly() {
+    let (_dir, bundle) = loaded_with_schema(json!({
+        "type": "object",
+        "properties": {
+            "hi": {"type": "integer", "maximum": 9007199254740992u64},
+            "lo": {"type": "integer", "minimum": -9007199254740992i64},
+            "big": {"type": "integer", "maximum": 18446744073709551614u64},
+            "ratio": {"type": "number", "minimum": 0.5, "maximum": 2}
+        }
+    }));
+    let check = |text: &str| check_config(&bundle, &config_of(text)).map_err(|e| e.1);
+    assert!(check(r#"{"hi": 9007199254740992}"#).is_ok());
+    assert_eq!(check(r#"{"hi": 9007199254740993}"#), Err("/hi".to_string()));
+    assert!(check(r#"{"lo": -9007199254740992}"#).is_ok());
+    assert_eq!(
+        check(r#"{"lo": -9007199254740993}"#),
+        Err("/lo".to_string())
+    );
+    assert!(check(r#"{"big": 18446744073709551614}"#).is_ok());
+    assert_eq!(
+        check(r#"{"big": 18446744073709551615}"#),
+        Err("/big".to_string())
+    );
+    assert!(check(r#"{"hi": -1}"#).is_ok());
+    // Floats and mixed integer/float bounds still work.
+    assert!(check(r#"{"ratio": 0.5}"#).is_ok());
+    assert!(check(r#"{"ratio": 2}"#).is_ok());
+    assert_eq!(check(r#"{"ratio": 0.4}"#), Err("/ratio".to_string()));
+    assert_eq!(check(r#"{"ratio": 2.5}"#), Err("/ratio".to_string()));
+}
+
+#[test]
+fn control_characters_in_config_keys_never_reach_the_pointer_raw() {
+    let (_dir, bundle) = loaded_with_schema(json!({
+        "type": "object",
+        "properties": {"a\nb": {"type": "string"}, "need\rme": {}},
+        "required": ["need\rme"],
+        "additionalProperties": false
+    }));
+    let pointer = |text: &str| check_config(&bundle, &config_of(text)).unwrap_err().1;
+    let missing = pointer("{}");
+    assert_eq!(missing, "/need\\u{d}me");
+    let extra = pointer(r#"{"need\rme": 1, "x\nFAKE LOG\u007f": 1}"#);
+    assert_eq!(extra, "/x\\u{a}FAKE LOG\\u{7f}");
+    let wrong_type = pointer(r#"{"need\rme": 1, "a\nb": 1}"#);
+    assert_eq!(wrong_type, "/a\\u{a}b");
+    for p in [missing, extra, wrong_type] {
+        assert!(!p.chars().any(char::is_control), "{p:?}");
+    }
+    // Ordinary escaping is unchanged.
+    let (_d, plain) = loaded_with_schema(json!({"type": "object", "additionalProperties": false}));
+    assert_eq!(
+        check_config(&plain, &config_of(r#"{"a/b~c": 1}"#))
+            .unwrap_err()
+            .1,
+        "/a~1b~0c"
+    );
 }
