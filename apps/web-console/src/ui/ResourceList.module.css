@@ -1,34 +1,73 @@
+/*
+ * Upstream and policy lists as "tickets" (Flight): separate white cards with a half-circle notch on
+ * each side. The notches are cut with a mask, so the list's drop-shadow follows them.
+ */
 .list {
   list-style: none;
   margin: 0;
   padding: 0;
   display: grid;
   gap: var(--space-4);
+  filter: drop-shadow(0 1px 1px rgb(32 26 50 / 5%)) drop-shadow(0 8px 18px rgb(32 26 50 / 6%));
 }
 .item {
-  background: var(--color-surface);
-  border-radius: var(--radius-card);
-  box-shadow: var(--shadow-card);
-  padding: var(--space-6);
+  --notch: 10px;
   display: grid;
   gap: var(--space-3);
+  padding: var(--space-5) var(--space-8);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  mask:
+    radial-gradient(circle var(--notch) at 0 50%, transparent 98%, #000) left / 51% 100% no-repeat,
+    radial-gradient(circle var(--notch) at 100% 50%, transparent 98%, #000) right / 51% 100% no-repeat;
 }
-.itemHeader {
+.ticket {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) minmax(0, 2.4fr) auto;
+  align-items: center;
+  gap: var(--space-4) var(--space-8);
+}
+.identity {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: var(--space-3);
-  flex-wrap: wrap;
+  min-width: 0;
+}
+.tile {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-tile);
+  background: var(--color-selection);
+  color: var(--color-primary-hover);
+}
+.tile svg {
+  width: 20px;
+  height: 20px;
+}
+.titleBlock {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
 }
 .itemTitle {
-  font-size: 19px;
+  font-size: 18px;
   overflow-wrap: anywhere;
+}
+.chips {
+  display: flex;
+  gap: var(--space-1);
+  flex-wrap: wrap;
 }
 .facts {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
   gap: var(--space-3) var(--space-6);
   margin: 0;
+  padding-left: var(--space-6);
+  border-left: 1px dashed var(--color-border);
 }
 .facts dt {
   color: var(--color-muted);
@@ -42,6 +81,12 @@
   display: flex;
   gap: var(--space-2);
   flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.note {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 14px;
 }
 .blocked {
   margin: 0;
@@ -50,4 +95,33 @@
 }
 .empty {
   color: var(--color-muted);
+}
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-5);
+}
+.count {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 14px;
+}
+@media (max-width: 1023px) {
+  .item {
+    padding: var(--space-5) var(--space-6);
+  }
+  .ticket {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .facts {
+    padding: var(--space-4) 0 0;
+    border-left: 0;
+    border-top: 1px dashed var(--color-border);
+  }
+  .actions {
+    justify-content: flex-start;
+  }
 }

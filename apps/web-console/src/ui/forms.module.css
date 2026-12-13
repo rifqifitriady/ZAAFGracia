@@ -1,34 +1,51 @@
 .form {
   display: grid;
-  gap: var(--space-6);
+  gap: var(--space-5);
 }
+/* Each step of an editor is a white card; the legend sits inside it as the card title. */
 .fieldset {
-  border: 1px solid var(--color-border);
+  border: 0;
   border-radius: var(--radius-card);
   padding: var(--space-6);
   margin: 0;
   display: grid;
   gap: var(--space-4);
   background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+  min-width: 0;
 }
 .legend {
+  float: left;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 0;
   font-weight: 600;
   font-size: 18px;
-  padding: 0 var(--space-2);
 }
+/* The editor steps are a real order (identity, match, upstream, policy), so they are numbered. */
 .step {
-  color: var(--color-muted);
-  font-weight: 500;
-  margin-right: var(--space-2);
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--color-selection);
+  color: var(--color-primary-hover);
+  font-size: 15px;
+  font-weight: 600;
 }
 .field {
   display: grid;
   gap: var(--space-1);
+  min-width: 0;
 }
 .row {
   display: grid;
   gap: var(--space-4);
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
 }
 .label {
   font-weight: 500;
@@ -42,38 +59,70 @@
 .select,
 .textarea {
   min-height: var(--control-height);
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-4);
   border: 1px solid var(--color-control-border);
   border-radius: var(--radius-control);
   background: var(--color-surface);
   width: 100%;
+  transition: border-color var(--transition-fast);
+}
+.input:hover,
+.select:hover,
+.textarea:hover {
+  border-color: var(--color-primary);
 }
 .textarea {
-  min-height: 88px;
+  min-height: 92px;
   resize: vertical;
 }
 .input[aria-invalid='true'],
 .select[aria-invalid='true'],
 .textarea[aria-invalid='true'] {
   border-color: var(--color-danger);
+  border-width: 2px;
 }
+/* Methods and policies: pill chips, the checkbox kept visible inside each. */
 .checkboxes {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-3) var(--space-4);
+  gap: var(--space-2);
   border: 0;
   padding: 0;
   margin: 0;
+  min-width: 0;
+}
+.checkboxes > legend {
+  float: left;
+  width: 100%;
+  margin-bottom: var(--space-2);
 }
 .checkbox {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-  min-height: 24px;
+  min-height: 36px;
+  padding: 0 var(--space-4) 0 var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  font-size: 14px;
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+.checkbox:hover {
+  border-color: var(--color-control-border);
+}
+.checkbox:has(input:checked) {
+  border-color: var(--color-primary);
+  background: var(--color-selection);
+  color: var(--color-primary-hover);
 }
 .checkbox input {
   width: 18px;
   height: 18px;
+  margin: 0;
   accent-color: var(--color-primary);
 }
 .note {

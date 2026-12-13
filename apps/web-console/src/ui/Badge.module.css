@@ -10,6 +10,7 @@
   white-space: nowrap;
 }
 .badge svg {
+  flex: none;
   width: 14px;
   height: 14px;
 }
