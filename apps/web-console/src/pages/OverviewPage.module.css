@@ -313,8 +313,15 @@ a.changeId:hover {
 }
 
 @media (max-width: 1199px) {
+  /* Three cards over two, both rows full width. */
   .kpis {
-    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .kpi {
+    grid-column: span 2;
+  }
+  .kpi:nth-child(n + 4) {
+    grid-column: span 3;
   }
   .layout {
     grid-template-columns: minmax(0, 1fr);
@@ -327,6 +334,10 @@ a.changeId:hover {
   .kpis {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--space-3);
+  }
+  .kpi,
+  .kpi:nth-child(n + 4) {
+    grid-column: auto;
   }
   .kpi:last-child:nth-child(odd) {
     grid-column: span 2;
