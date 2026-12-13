@@ -642,6 +642,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "gateway-config",
+ "gateway-policy",
  "openssl",
  "pingora",
  "serde_json",
