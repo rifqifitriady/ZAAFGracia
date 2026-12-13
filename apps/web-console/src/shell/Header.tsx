@@ -1,8 +1,11 @@
-import { CircleCheck, Download, Menu, RotateCcw, TriangleAlert, Unplug } from 'lucide-react';
+import { CircleCheck, Download, LogOut, Menu, RotateCcw, TriangleAlert, Unplug } from 'lucide-react';
 import { useState } from 'react';
+import { useNavigate } from 'react-router';
 import { useDraft } from '../draft/DraftProvider';
 import { strings } from '../i18n/strings';
-import { Badge } from '../ui/Badge';
+import { useLocalSync, type LocalSync, type SaveStatus } from '../local/LocalSync';
+import { useLocalSession } from '../local/session';
+import { Badge, type BadgeTone } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { downloadDraft } from './exportDraft';
@@ -14,9 +17,56 @@ const disabledActions = [
   { id: 'apply', label: strings.actions.apply, reason: strings.actions.requiresRuntimeApply },
 ] as const;
 
+const saveTone: Record<SaveStatus, BadgeTone> = {
+  saved: 'success',
+  pending: 'neutral',
+  saving: 'neutral',
+  error: 'danger',
+  conflict: 'danger',
+};
+
+function SaveState({ local }: { local: LocalSync }) {
+  return (
+    <div className={styles.schemaStatus} role="status" aria-live="polite" aria-atomic="true">
+      <span className={styles.schemaLabel}>{strings.sync.statusLabel}:</span>{' '}
+      <Badge tone={saveTone[local.saveStatus]}>{strings.sync[local.saveStatus]}</Badge>
+    </div>
+  );
+}
+
+function ValidationState({ local }: { local: LocalSync }) {
+  const { validation, validationIsCurrent } = local;
+  let badge = <Badge tone="neutral">{strings.validation.notRun}</Badge>;
+  if (validation.state === 'running') badge = <Badge tone="neutral">{strings.validation.running}</Badge>;
+  if (validation.state === 'failed') badge = <Badge tone="danger">{strings.validation.failed(validation.message)}</Badge>;
+  if (validation.state === 'done' && validationIsCurrent) {
+    const count = validation.result.errors.length;
+    badge = validation.result.valid ? (
+      <Badge tone="success" icon={<CircleCheck aria-hidden="true" />}>
+        {strings.validation.ok}
+      </Badge>
+    ) : (
+      <Badge tone="danger" icon={<TriangleAlert aria-hidden="true" />}>
+        {strings.validation.errors(count)}
+      </Badge>
+    );
+  }
+  return (
+    <div className={styles.schemaStatus} role="status" aria-live="polite" aria-atomic="true">
+      <span className={styles.schemaLabel}>{strings.validation.label}:</span> {badge}
+    </div>
+  );
+}
+
 export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
   const { draft, dirty, issues, dispatch } = useDraft();
+  const session = useLocalSession();
+  const local = useLocalSync();
+  const navigate = useNavigate();
   const [confirmReset, setConfirmReset] = useState(false);
+  const reset = local
+    ? { label: strings.local.resetToBase, title: strings.local.resetConfirmTitle, body: strings.local.resetConfirmBody }
+    : { label: strings.actions.resetToExample, title: strings.actions.resetConfirmTitle, body: strings.actions.resetConfirmBody };
 
   return (
     <header className={styles.header}>
@@ -25,58 +75,94 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
           <Menu aria-hidden="true" />
           <span className="visually-hidden">{strings.nav.openMenu}</span>
         </button>
-        <p className={styles.workspace}>{strings.workspaceContext}</p>
+        <p className={styles.workspace}>{local ? strings.local.workspaceContext : strings.workspaceContext}</p>
         <div className={styles.badges}>
-          <Badge tone="primary">{strings.status.example}</Badge>
+          <Badge tone="primary">{local ? strings.local.localDraft : strings.status.example}</Badge>
           <Badge tone="warning" icon={<Unplug aria-hidden="true" />}>
-            {strings.status.notConnected}
+            {local ? strings.local.gatewayNotRunning : strings.status.notConnected}
           </Badge>
           <Badge tone={dirty ? 'primary' : 'neutral'}>
-            {dirty ? strings.status.draftModified : strings.status.draftUnchanged}
+            {dirty ? strings.status.draftModified : local ? strings.local.draftUnchanged : strings.status.draftUnchanged}
           </Badge>
         </div>
+        {session && (
+          <div className={styles.session}>
+            <span>{strings.local.signedInAs(session.user)}</span>
+            <Button variant="quiet" onPress={session.logout}>
+              <LogOut aria-hidden="true" />
+              {strings.local.logout}
+            </Button>
+          </div>
+        )}
       </div>
 
       <div className={styles.toolbar}>
-        <div className={styles.schemaStatus} role="status" aria-live="polite" aria-atomic="true">
-          <span className={styles.schemaLabel}>{strings.schemaCheck.label}:</span>{' '}
-          {issues.length === 0 ? (
-            <Badge tone="success" icon={<CircleCheck aria-hidden="true" />}>
-              {strings.schemaCheck.ok}
-            </Badge>
-          ) : (
-            <Badge tone="danger" icon={<TriangleAlert aria-hidden="true" />}>
-              {strings.schemaCheck.issues(issues.length)}
-            </Badge>
-          )}
+        <div className={styles.statusGroup}>
+          <div className={styles.schemaStatus} role="status" aria-live="polite" aria-atomic="true">
+            <span className={styles.schemaLabel}>{strings.schemaCheck.label}:</span>{' '}
+            {issues.length === 0 ? (
+              <Badge tone="success" icon={<CircleCheck aria-hidden="true" />}>
+                {strings.schemaCheck.ok}
+              </Badge>
+            ) : (
+              <Badge tone="danger" icon={<TriangleAlert aria-hidden="true" />}>
+                {strings.schemaCheck.issues(issues.length)}
+              </Badge>
+            )}
+          </div>
+          {local && <ValidationState local={local} />}
+          {local && <SaveState local={local} />}
         </div>
 
         <div className={styles.actions}>
-          {disabledActions.map((action) => (
-            <div key={action.id} className={styles.disabledAction}>
-              <Button variant="secondary" isDisabled aria-describedby={`reason-${action.id}`}>
-                {action.label}
+          {local ? (
+            <>
+              <Button
+                variant="secondary"
+                isDisabled={local.validation.state === 'running'}
+                onPress={() => void local.validate()}
+              >
+                {strings.actions.validate}
               </Button>
-              <span id={`reason-${action.id}`} className={styles.reason}>
-                {action.reason}
-              </span>
-            </div>
-          ))}
+              <Button variant="secondary" onPress={() => navigate('/explain')}>
+                {strings.actions.explain}
+              </Button>
+              <div className={styles.disabledAction}>
+                <Button variant="secondary" isDisabled aria-describedby="reason-apply">
+                  {strings.actions.apply}
+                </Button>
+                <span id="reason-apply" className={styles.reason}>
+                  {strings.actions.requiresRuntimeApply}
+                </span>
+              </div>
+            </>
+          ) : (
+            disabledActions.map((action) => (
+              <div key={action.id} className={styles.disabledAction}>
+                <Button variant="secondary" isDisabled aria-describedby={`reason-${action.id}`}>
+                  {action.label}
+                </Button>
+                <span id={`reason-${action.id}`} className={styles.reason}>
+                  {action.reason}
+                </span>
+              </div>
+            ))
+          )}
           <Button variant="quiet" onPress={() => downloadDraft(draft)}>
             <Download aria-hidden="true" />
             {strings.actions.exportJson}
           </Button>
           <Button variant="quiet" isDisabled={!dirty} onPress={() => setConfirmReset(true)}>
             <RotateCcw aria-hidden="true" />
-            {strings.actions.resetToExample}
+            {reset.label}
           </Button>
         </div>
       </div>
 
       <ConfirmDialog
         isOpen={confirmReset}
-        title={strings.actions.resetConfirmTitle}
-        body={strings.actions.resetConfirmBody}
+        title={reset.title}
+        body={reset.body}
         confirmLabel={strings.actions.resetConfirm}
         cancelLabel={strings.actions.cancel}
         tone="danger"
