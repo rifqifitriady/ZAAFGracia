@@ -100,3 +100,6 @@
   padding: var(--space-2) var(--space-3);
   color: var(--color-muted);
 }
+.placeholder {
+  color: var(--color-muted);
+}
