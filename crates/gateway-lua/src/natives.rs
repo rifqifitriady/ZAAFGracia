@@ -20,8 +20,12 @@
 //! call whatever their arguments.
 //! A refusal is a budget failure, like an exhausted instruction budget.
 //! `string.dump`, `string.pack`, `string.packsize` and `string.unpack` are
-//! removed altogether. `math` functions all run in constant time and are
-//! left as they are.
+//! removed altogether. The base functions and every `math` function run in
+//! constant time, but they are wrapped too (without the string length
+//! limit): one passed as a `gsub` replacement or a `table.sort` comparator
+//! is called once per match or comparison, and must check the deadline on
+//! each call. The iterators that `string.gmatch`, `ipairs` and `pairs`
+//! return are not wrapped and are not covered (see the README).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -80,6 +84,14 @@ pub(crate) const MAX_NATIVE_DEPTH: u32 = 8;
 /// String functions that are removed: `dump` returns bytecode, and the
 /// binary packing functions are not needed for header plugins.
 const REMOVED: [&str; 4] = ["dump", "pack", "packsize", "unpack"];
+
+/// Base functions wrapped by [`install`] besides `tonumber`. `error` is left
+/// as it is: it never returns, so it cannot be called in a loop, and a
+/// wrapper would drop the position it adds to its message.
+const BASE_WRAPPED: [&str; 11] = [
+    "assert", "ipairs", "next", "pairs", "rawequal", "rawget", "rawlen", "rawset", "select",
+    "tostring", "type",
+];
 
 /// The running invocation's budget, shared by the instruction hook and the
 /// library wrappers of one Lua state.
@@ -152,6 +164,28 @@ pub(crate) fn install(lua: &Lua, budget: &Arc<Budget>) -> mlua::Result<()> {
     // `tonumber` parses strings of any length.
     let tonumber: Function = globals.raw_get("tonumber")?;
     globals.raw_set("tonumber", wrap(lua, budget, tonumber, Rule::Plain, true)?)?;
+    // The other base functions and every `math` function take constant time
+    // per call, but a `string.gsub` replacement or a `table.sort` comparator
+    // is called once per match or comparison, and a C function does not run
+    // VM instructions for the hook to count: 64 K calls of `tostring` took
+    // 6 to 16 ms. The wrapper checks the deadline on every call. Strings are
+    // not length-checked: `type`, `rawlen`, `rawequal` and `tostring` never
+    // scan one in a way that costs more than the VM's own comparison.
+    for name in BASE_WRAPPED {
+        let original: Function = globals.raw_get(name)?;
+        globals.raw_set(name, wrap(lua, budget, original, Rule::Plain, false)?)?;
+    }
+    let math: Table = globals.raw_get("math")?;
+    let mut functions = Vec::new();
+    for pair in math.pairs::<String, Value>() {
+        if let (name, Value::Function(f)) = pair? {
+            functions.push((name, f));
+        }
+    }
+    for (name, original) in functions {
+        // Numbers given as strings are parsed, so long strings are refused.
+        math.raw_set(name, wrap(lua, budget, original, Rule::Plain, true)?)?;
+    }
     for lib in ["string", "table", "utf8"] {
         let table: Table = globals.raw_get(lib)?;
         let mut functions = Vec::new();
@@ -829,6 +863,65 @@ mod tests {
         let result = lua.load(code).exec();
         assert_eq!(result.is_err(), budget.exceeded(), "{result:?}");
         budget.exceeded()
+    }
+
+    #[test]
+    fn every_function_the_environment_offers_checks_the_deadline() {
+        // A base or `math` function passed as a `gsub` replacement or a
+        // `table.sort` comparator runs once per match or comparison, with
+        // nothing but its own deadline check in between. `error` alone is
+        // left out: it never returns, so it cannot be called in a loop.
+        let (lua, budget) = state();
+        budget.stop();
+        let globals = lua.globals();
+        let math: Table = globals.raw_get("math").unwrap();
+        let mut functions: Vec<(String, Function)> = Vec::new();
+        for name in crate::sandbox::BASE.into_iter().filter(|n| *n != "error") {
+            functions.push((name.to_string(), globals.raw_get(name).unwrap()));
+        }
+        for pair in math.pairs::<String, Value>() {
+            if let (name, Value::Function(f)) = pair.unwrap() {
+                functions.push((format!("math.{name}"), f));
+            }
+        }
+        assert!(functions.len() > 30, "{} functions", functions.len());
+        for (name, function) in functions {
+            let result = function.call::<MultiValue>(());
+            assert!(result.is_err() && budget.exceeded(), "{name}: {result:?}");
+            budget.start(Duration::from_secs(600));
+            budget.stop();
+        }
+    }
+
+    #[test]
+    fn wrapped_base_and_math_functions_keep_their_results() {
+        let (lua, _) = state();
+        let result: String = lua
+            .load(
+                "local t = { 10, 20, 30 }\n\
+                 local ks = {} for k, v in pairs(t) do ks[#ks + 1] = k .. '=' .. v end\n\
+                 local is = {} for i, v in ipairs(t) do is[#is + 1] = i .. '=' .. v end\n\
+                 return table.concat({ type(t), type(nil), tostring(12), tostring(1.5), tostring(nil),\n\
+                   rawlen(t), rawlen('abc'), tostring(rawequal(t, t)), tostring(rawequal(1, 1.0)),\n\
+                   rawget(t, 2), rawset(t, 4, 40)[4], select('#', nil, nil), select(-1, 1, 2, 3),\n\
+                   select('#'), tostring(next({})), next({ 5 }), assert(7, 'm'), tonumber('0x10'),\n\
+                   math.max(3, 9, 4), math.floor(2.7), math.tointeger(8.0), tostring(math.huge),\n\
+                   math.type(1), math.type(1.5), tostring(math.type('x')), (math.fmod(7, 3)),\n\
+                   table.concat(ks, ','), table.concat(is, ',') }, ' ')",
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(
+            result,
+            "table nil 12 1.5 nil 3 3 true true 20 40 2 3 0 nil 1 7 16 9 2 8 inf integer float nil 1 1=10,2=20,3=30 1=10,2=20,3=30"
+        );
+        // Errors keep their message; the budget is untouched.
+        let message = lua
+            .load("return assert(false, 'boom')")
+            .exec()
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("boom"), "{message}");
     }
 
     #[test]

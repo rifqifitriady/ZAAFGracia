@@ -29,7 +29,7 @@ fn libs() -> StdLib {
 /// purpose: `load`, `dofile`, `loadfile`, `require`, `print`, `collectgarbage`,
 /// `getmetatable`/`setmetatable` (string metatable, `__gc` finalisers) and
 /// `pcall`/`xpcall` (a script could catch its own budget error and loop).
-const BASE: [&str; 13] = [
+pub(crate) const BASE: [&str; 13] = [
     "assert", "error", "ipairs", "next", "pairs", "rawequal", "rawget", "rawlen", "rawset",
     "select", "tonumber", "tostring", "type",
 ];
@@ -87,9 +87,11 @@ impl PluginState {
     pub(crate) fn with_limits(name: &str, source: &str, limits: Limits) -> mlua::Result<Self> {
         let lua = new_lua(limits)?;
         let budget = Budget::new();
-        natives::install(&lua, &budget)?;
+        // The original, taken before `install` wraps it: it is called by the
+        // sandbox itself, between invocations.
         let math: Table = lua.globals().raw_get("math")?;
         let reseed: Function = math.raw_get("randomseed")?;
+        natives::install(&lua, &budget)?;
         let chunk = compile(&lua, name, source)?;
         Ok(Self {
             lua,
