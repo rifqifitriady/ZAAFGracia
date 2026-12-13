@@ -1,8 +1,9 @@
-//! Validation of what a plugin returns.
+mod common;
 
+use common::{run_once, set_out};
 use gateway_lua::{
-    HeaderMutation, MAX_MUTATIONS, MAX_VALUES_PER_MUTATION, MutationOp, OutputError, RawMutation,
-    is_protected, validate,
+    HeaderMutation, MAX_MUTATIONS, MAX_VALUES_PER_MUTATION, MutationOp, OutputError, PluginFailure,
+    RawMutation, is_protected, validate,
 };
 
 fn raw(op: &str, name: &str, values: Option<&[&str]>) -> RawMutation {
@@ -134,4 +135,52 @@ fn counts_and_sizes_are_bounded() {
         .map(|i| raw("set", &format!("x-{i}"), Some(&[chunk.as_str()])))
         .collect();
     assert!(validate(big).is_err());
+}
+
+fn invalid(script: &str) {
+    let result = run_once(script);
+    assert!(
+        matches!(result, Err(PluginFailure::InvalidOutput(_))),
+        "{result:?} for {script}"
+    );
+}
+
+#[test]
+fn malformed_results_from_scripts_are_invalid_output() {
+    invalid("return 42");
+    invalid("return {}");
+    invalid("return { before_upstream = 'not a function' }");
+    invalid("return { before_upstream = function() return 'x' end }");
+    invalid("return { before_upstream = function() return { action = 'reject' } end }");
+    invalid("return { before_upstream = function() return { extra = true } end }");
+    invalid(
+        "return { before_upstream = function() return { request_header_mutations = 'x' } end }",
+    );
+    invalid(
+        "return { before_upstream = function() return { request_header_mutations = { [2] = {} } } end }",
+    );
+    invalid(
+        "return { before_upstream = function() return { request_header_mutations = { { op = 'set', name = 'x-a', values = { 1 } } } } end }",
+    );
+    invalid(
+        "return { before_upstream = function() return { request_header_mutations = { { op = 'set', name = 'x-a', values = { 'v' }, extra = 1 } } } end }",
+    );
+    invalid(&set_out("'a\\r\\nb'"));
+    invalid(
+        "return { before_upstream = function() return { request_header_mutations = { { op = 'set', name = 'host', values = { 'evil' } } } } end }",
+    );
+}
+
+#[test]
+fn an_empty_result_and_explicit_continue_are_valid() {
+    assert_eq!(
+        run_once("return { before_upstream = function() return {} end }"),
+        Ok(vec![])
+    );
+    assert_eq!(
+        run_once(
+            "return { before_upstream = function() return { action = 'continue', request_header_mutations = {} } end }"
+        ),
+        Ok(vec![])
+    );
 }

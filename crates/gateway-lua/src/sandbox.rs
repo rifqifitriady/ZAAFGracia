@@ -1,15 +1,45 @@
-//! Lua states for plugin bundles.
+//! One Lua state per bundle per worker thread, and one invocation.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use mlua::chunk::ChunkMode;
-use mlua::{Function, Lua, LuaOptions, StdLib};
+use mlua::{
+    Error as LuaError, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value, VmState,
+};
+use serde_json::Value as Json;
 
+use crate::bundle::Bundle;
+use crate::executor::PluginFailure;
+use crate::input::PluginInput;
 use crate::manifest::Limits;
+use crate::output::{self, HeaderMutation, OutputError, RawMutation};
 
 /// Libraries opened in each state. `coroutine`, `io`, `os`, `package` and
 /// `debug` are never opened.
 fn libs() -> StdLib {
     StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8
 }
+
+/// Base functions copied into every invocation's environment. Absent on
+/// purpose: `load`, `dofile`, `loadfile`, `require`, `print`, `collectgarbage`,
+/// `getmetatable`/`setmetatable` (string metatable, `__gc` finalisers) and
+/// `pcall`/`xpcall` (a script could catch its own budget error and loop).
+const BASE: [&str; 13] = [
+    "assert", "error", "ipairs", "next", "pairs", "rawequal", "rawget", "rawlen", "rawset",
+    "select", "tonumber", "tostring", "type",
+];
+
+/// Library tables copied (shallowly) into every environment, so a script
+/// that replaces `string.upper` changes only its own copy.
+const LIBRARIES: [&str; 4] = ["string", "table", "math", "utf8"];
+
+/// Instructions between two budget checks.
+const HOOK_STEP: u64 = 1000;
+
+/// Deepest plugin `config` nesting turned into Lua tables.
+const MAX_CONFIG_DEPTH: usize = 32;
 
 fn new_lua(limits: Limits) -> mlua::Result<Lua> {
     let lua = Lua::new_with(libs(), LuaOptions::new())?;
@@ -28,4 +58,285 @@ fn compile(lua: &Lua, name: &str, source: &str) -> mlua::Result<Function> {
 pub(crate) fn compile_check(name: &str, source: &str, limits: Limits) -> mlua::Result<()> {
     let lua = new_lua(limits)?;
     compile(&lua, name, source).map(|_| ())
+}
+
+pub(crate) struct PluginState {
+    lua: Lua,
+    chunk: Function,
+    limits: Limits,
+}
+
+impl PluginState {
+    pub(crate) fn new(bundle: &Bundle) -> mlua::Result<Self> {
+        let limits = bundle.manifest.limits;
+        let lua = new_lua(limits)?;
+        let chunk = compile(&lua, bundle.id(), &bundle.source)?;
+        Ok(Self { lua, chunk, limits })
+    }
+
+    /// Runs the chunk and its `before_upstream(input, config)` in a fresh
+    /// environment under the bundle's budget, then validates the result.
+    pub(crate) fn invoke(
+        &self,
+        input: &PluginInput,
+        config: &Json,
+    ) -> Result<Vec<HeaderMutation>, PluginFailure> {
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let result = self.run(input, config, &exceeded);
+        self.lua.remove_hook();
+        // Leftovers of this invocation must not count against the next one.
+        let _ = self.lua.gc_collect();
+        match result {
+            Ok(raw) => output::validate(raw).map_err(PluginFailure::InvalidOutput),
+            Err(Failure::Lua(e)) if exceeded.load(Ordering::SeqCst) || is_memory(&e) => {
+                Err(PluginFailure::Budget)
+            }
+            Err(Failure::Lua(_)) => Err(PluginFailure::Error),
+            Err(Failure::Output(e)) => Err(PluginFailure::InvalidOutput(e)),
+        }
+    }
+
+    fn run(
+        &self,
+        input: &PluginInput,
+        config: &Json,
+        exceeded: &Arc<AtomicBool>,
+    ) -> Result<Vec<RawMutation>, Failure> {
+        let lua = &self.lua;
+        let env = environment(lua)?;
+        self.chunk.set_environment(env)?;
+        let step = HOOK_STEP.min(self.limits.max_instructions);
+        let max_steps = self.limits.max_instructions.div_ceil(step);
+        let deadline = Instant::now() + Duration::from_millis(self.limits.max_execution_ms);
+        let steps = AtomicU64::new(0);
+        let flag = Arc::clone(exceeded);
+        lua.set_hook(
+            HookTriggers::new().every_nth_instruction(step as u32),
+            move |_, _| {
+                let n = steps.fetch_add(1, Ordering::Relaxed) + 1;
+                if n >= max_steps || Instant::now() >= deadline {
+                    flag.store(true, Ordering::SeqCst);
+                    return Err(LuaError::runtime("plugin budget exceeded"));
+                }
+                Ok(VmState::Continue)
+            },
+        )?;
+        let module: Table = match self.chunk.call::<Value>(())? {
+            Value::Table(t) => t,
+            _ => {
+                return Err(Failure::Output(OutputError(
+                    "plugin.lua must return a table",
+                )));
+            }
+        };
+        let hook: Function = match module.raw_get::<Value>("before_upstream")? {
+            Value::Function(f) => f,
+            _ => {
+                return Err(Failure::Output(OutputError(
+                    "plugin must define before_upstream",
+                )));
+            }
+        };
+        let ctx = input_table(lua, input)?;
+        let cfg = json_to_lua(lua, config, 0)?;
+        let result = hook.call::<Value>((ctx, cfg))?;
+        lua.remove_hook();
+        parse_output(result)
+    }
+}
+
+enum Failure {
+    Lua(LuaError),
+    Output(OutputError),
+}
+
+impl From<LuaError> for Failure {
+    fn from(e: LuaError) -> Self {
+        Failure::Lua(e)
+    }
+}
+
+fn is_memory(e: &LuaError) -> bool {
+    match e {
+        LuaError::MemoryError(_) => true,
+        LuaError::CallbackError { cause, .. } => is_memory(cause),
+        _ => false,
+    }
+}
+
+/// A fresh global table: safe base functions plus copies of the libraries.
+fn environment(lua: &Lua) -> mlua::Result<Table> {
+    let globals = lua.globals();
+    let env = lua.create_table()?;
+    for name in BASE {
+        env.raw_set(name, globals.raw_get::<Value>(name)?)?;
+    }
+    for name in LIBRARIES {
+        let original: Table = globals.raw_get(name)?;
+        let copy = lua.create_table()?;
+        for pair in original.pairs::<Value, Value>() {
+            let (k, v) = pair?;
+            copy.raw_set(k, v)?;
+        }
+        if name == "string" {
+            copy.raw_set("dump", Value::Nil)?;
+        }
+        env.raw_set(name, copy)?;
+    }
+    Ok(env)
+}
+
+fn input_table(lua: &Lua, input: &PluginInput) -> mlua::Result<Table> {
+    let ctx = lua.create_table()?;
+    ctx.raw_set("method", input.method.as_str())?;
+    ctx.raw_set("path", input.path.as_str())?;
+    ctx.raw_set("route_id", input.route_id.as_str())?;
+    ctx.raw_set("request_id", input.request_id.as_str())?;
+    let headers = lua.create_table()?;
+    for (name, value) in input.headers() {
+        let list: Table = match headers.raw_get::<Value>(name.as_str())? {
+            Value::Table(t) => t,
+            _ => {
+                let t = lua.create_table()?;
+                headers.raw_set(name.as_str(), &t)?;
+                t
+            }
+        };
+        list.raw_push(value.as_str())?;
+    }
+    ctx.raw_set("headers", headers)?;
+    Ok(ctx)
+}
+
+fn json_to_lua(lua: &Lua, value: &Json, depth: usize) -> mlua::Result<Value> {
+    if depth > MAX_CONFIG_DEPTH {
+        return Err(LuaError::runtime("plugin config is nested too deeply"));
+    }
+    Ok(match value {
+        Json::Null => Value::Nil,
+        Json::Bool(b) => Value::Boolean(*b),
+        Json::Number(n) => match n.as_i64() {
+            Some(i) => Value::Integer(i),
+            None => Value::Number(n.as_f64().unwrap_or(f64::NAN)),
+        },
+        Json::String(s) => Value::String(lua.create_string(s)?),
+        Json::Array(items) => {
+            let t = lua.create_table()?;
+            for item in items {
+                t.raw_push(json_to_lua(lua, item, depth + 1)?)?;
+            }
+            Value::Table(t)
+        }
+        Json::Object(map) => {
+            let t = lua.create_table()?;
+            for (k, v) in map {
+                t.raw_set(k.as_str(), json_to_lua(lua, v, depth + 1)?)?;
+            }
+            Value::Table(t)
+        }
+    })
+}
+
+/// Reads `{action?, request_header_mutations?}` strictly: unknown keys,
+/// wrong types and non-sequence lists are refused.
+fn parse_output(result: Value) -> Result<Vec<RawMutation>, Failure> {
+    let bad = |m| Err(Failure::Output(OutputError(m)));
+    let Value::Table(result) = result else {
+        return bad("before_upstream must return a table");
+    };
+    let mut mutations = Vec::new();
+    for pair in result.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        match key_str(&key).as_deref() {
+            Some("action") => {
+                if !matches!(&value, Value::String(s) if s.as_bytes().as_ref() == b"continue") {
+                    return bad("action must be \"continue\"");
+                }
+            }
+            Some("request_header_mutations") => {
+                let Some(list) = sequence(&value)? else {
+                    return bad("request_header_mutations must be a list");
+                };
+                for item in list {
+                    mutations.push(parse_mutation(item)?);
+                }
+            }
+            _ => return bad("result has an unknown key"),
+        }
+    }
+    Ok(mutations)
+}
+
+fn parse_mutation(item: Value) -> Result<RawMutation, Failure> {
+    let bad = |m| Err(Failure::Output(OutputError(m)));
+    let Value::Table(t) = item else {
+        return bad("each mutation must be a table");
+    };
+    let (mut op, mut name, mut values) = (None, None, None);
+    for pair in t.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        match key_str(&key).as_deref() {
+            Some("op") => op = text(&value),
+            Some("name") => name = text(&value),
+            Some("values") => {
+                let Some(list) = sequence(&value)? else {
+                    return bad("mutation values must be a list of strings");
+                };
+                let mut strings = Vec::with_capacity(list.len());
+                for v in &list {
+                    match text(v) {
+                        Some(s) => strings.push(s),
+                        None => return bad("mutation values must be a list of strings"),
+                    }
+                }
+                values = Some(strings);
+            }
+            _ => return bad("mutation has an unknown key"),
+        }
+    }
+    match (op, name) {
+        (Some(op), Some(name)) => Ok(RawMutation { op, name, values }),
+        _ => bad("mutation needs a string op and name"),
+    }
+}
+
+fn key_str(key: &Value) -> Option<String> {
+    match key {
+        Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+/// UTF-8 text of a Lua string; numbers are not coerced.
+fn text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+/// The items of a table whose keys are exactly 1..=n; `None` otherwise.
+fn sequence(value: &Value) -> Result<Option<Vec<Value>>, Failure> {
+    let Value::Table(t) = value else {
+        return Ok(None);
+    };
+    let mut items = Vec::new();
+    let mut count = 0usize;
+    for pair in t.pairs::<Value, Value>() {
+        let (key, _) = pair?;
+        if !matches!(key, Value::Integer(i) if i >= 1) {
+            return Ok(None);
+        }
+        count += 1;
+        if count > output::MAX_MUTATIONS * output::MAX_VALUES_PER_MUTATION {
+            return Ok(None);
+        }
+    }
+    for i in 1..=count {
+        match t.raw_get::<Value>(i)? {
+            Value::Nil => return Ok(None), // a hole: keys are not 1..=n
+            v => items.push(v),
+        }
+    }
+    Ok(Some(items))
 }
