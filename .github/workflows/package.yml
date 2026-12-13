@@ -1,0 +1,116 @@
+name: Package
+
+on:
+  pull_request:
+    paths:
+      - "deploy/**"
+      - "docs/runbooks/**"
+      - "tests/performance/short_soak.py"
+      - "apps/gatewayd/src/sd_notify.rs"
+      - ".github/workflows/package.yml"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release-tag:
+        description: "Tag being released (vX.Y.Z); must match the workspace version"
+        type: string
+        required: true
+      soak-seconds:
+        type: number
+        default: 600
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  OPENSSL_NO_VENDOR: "1"
+  CARGO_TERM_COLOR: always
+  CYCLONEDX_VERSION: "0.5.10"
+
+jobs:
+  package:
+    name: Package ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the workspace version
+        env:
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p}' Cargo.toml)"
+          if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != "v$version" ]]; then
+            echo "tag $RELEASE_TAG does not match workspace version $version" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake libssl-dev pkg-config python3-venv shellcheck
+      - name: Lint shell scripts
+        run: shellcheck deploy/package.sh deploy/vm/*.sh deploy/tests/*.sh
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          rustc "+$RUST_TOOLCHAIN" -Vv
+      - name: Check formatting
+        run: cargo "+$RUST_TOOLCHAIN" fmt --all -- --check
+      - name: Lint
+        run: cargo "+$RUST_TOOLCHAIN" clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo "+$RUST_TOOLCHAIN" test --workspace --locked
+      - name: Build release binary
+        run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
+      - name: Check linked libraries
+        run: |
+          ldd target/release/gatewayd | tee ldd.txt
+          unexpected="$(awk '{print $1}' ldd.txt | grep -Ev '^(linux-vdso\.so\.1|libssl\.so\.3|libcrypto\.so\.3|libgcc_s\.so\.1|libm\.so\.6|libc\.so\.6|/lib/ld-linux-aarch64\.so\.1|/lib64/ld-linux-x86-64\.so\.2)$' || true)"
+          if [[ -n "$unexpected" ]]; then
+            echo "unexpected shared libraries: $unexpected" >&2
+            exit 1
+          fi
+      - name: End-to-end proxy tests
+        run: |
+          python3 -m venv .venv-e2e
+          .venv-e2e/bin/pip install -r tests/integration/requirements.txt
+          .venv-e2e/bin/python -m pytest tests/integration -q
+      - name: Short soak
+        env:
+          SOAK_SECONDS: ${{ inputs.soak-seconds || 120 }}
+        run: |
+          mkdir -p dist
+          .venv-e2e/bin/python tests/performance/short_soak.py --binary target/release/gatewayd \
+            --duration "$SOAK_SECONDS" --rate 200 --report "dist/soak-${{ matrix.arch }}.json"
+      - name: Package tarball
+        run: deploy/package.sh "$VERSION" "${{ matrix.arch }}" target/release/gatewayd dist
+      - name: SBOM (CycloneDX)
+        run: |
+          cargo "+$RUST_TOOLCHAIN" install --locked "cargo-cyclonedx@$CYCLONEDX_VERSION"
+          cargo "+$RUST_TOOLCHAIN" cyclonedx --manifest-path apps/gatewayd/Cargo.toml --format json \
+            --describe binaries --target "${{ matrix.target }}" --no-build-deps --spec-version 1.5
+          mv apps/gatewayd/gatewayd_bin.cdx.json "dist/zaaf-gracia-$VERSION-linux-${{ matrix.arch }}.cdx.json"
+      - name: VM install test
+        run: deploy/tests/vm-smoke.sh "dist/zaaf-gracia-$VERSION-linux-${{ matrix.arch }}.tar.gz"
+      - name: Container test
+        run: deploy/tests/container-smoke.sh target/release/gatewayd "zaaf-gracia:$VERSION-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
