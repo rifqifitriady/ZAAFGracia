@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use gateway_config::{CompiledBackend, CompiledConfig, CompiledRoute, Problem};
 
+use crate::tls::{CaBundle, backend_cas};
 use crate::weighted::WeightedCursor;
 
 pub const ENDPOINT_UNRESOLVED: &str = "ENDPOINT_UNRESOLVED";
@@ -20,6 +21,8 @@ pub struct Snapshot {
     backend_cursors: Vec<WeightedCursor>,
     /// Resolved socket address per backend endpoint.
     addresses: Vec<Vec<SocketAddr>>,
+    /// Trusted CAs per backend (`None`: plaintext or system trust store).
+    cas: Vec<Option<CaBundle>>,
 }
 
 /// The upstream chosen for one request.
@@ -27,12 +30,17 @@ pub struct Snapshot {
 pub struct Upstream<'a> {
     pub backend: &'a CompiledBackend,
     pub address: SocketAddr,
+    /// The backend's `ca_file` bundle; `None` means the system trust store.
+    pub ca: Option<&'a CaBundle>,
 }
 
 impl Snapshot {
-    /// Resolves every endpoint once, before traffic, so the request path
-    /// never performs DNS lookups. Blocking: call at startup only.
+    /// Loads every backend CA bundle and resolves every endpoint once, before
+    /// traffic, so the request path never reads files or performs DNS
+    /// lookups. Blocking: call at startup only. Errors carry
+    /// `TLS_UNAVAILABLE`, `TLS_INVALID` or `ENDPOINT_UNRESOLVED`.
     pub fn prepare(config: CompiledConfig, generation: u64) -> Result<Self, Problem> {
+        let cas = backend_cas(&config.backends)?;
         let mut addresses = Vec::new();
         for (i, backend) in config.backends.iter().enumerate() {
             let mut resolved = Vec::new();
@@ -73,6 +81,7 @@ impl Snapshot {
             route_cursors,
             backend_cursors,
             addresses,
+            cas,
         })
     }
 
@@ -93,6 +102,7 @@ impl Snapshot {
         Upstream {
             backend: &self.config.backends[index],
             address: self.addresses[index][endpoint],
+            ca: self.cas[index].as_ref(),
         }
     }
 }

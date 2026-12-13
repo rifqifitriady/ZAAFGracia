@@ -7,6 +7,7 @@ mod limits;
 mod proxy;
 mod server;
 mod snapshot;
+mod tls;
 mod weighted;
 
 pub use access_log::{ACCESS_LOG_THREAD, AccessLog};
@@ -19,4 +20,5 @@ pub use server::{
     GRACE_PERIOD_SECONDS, NoUpgradeShutdown, SHUTDOWN_TIMEOUT_SECONDS, build_server, run_args,
 };
 pub use snapshot::{ENDPOINT_UNRESOLVED, Snapshot, SnapshotStore, StaleGeneration, Upstream};
+pub use tls::{CaBundle, TLS_INVALID, TLS_UNAVAILABLE, listener_tls};
 pub use weighted::WeightedCursor;
