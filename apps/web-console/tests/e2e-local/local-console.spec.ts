@@ -104,6 +104,7 @@ test('two tabs editing the same draft get the conflict banner', async ({ browser
 
   await banner.getByRole('button', { name: 'Reload server draft' }).click();
   await expect(banner).toBeHidden();
+  await expect(second.getByRole('main')).toBeFocused();
   await expect(second.getByText('first-tab.localhost').first()).toBeVisible();
   await context.close();
 });

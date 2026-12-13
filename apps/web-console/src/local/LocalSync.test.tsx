@@ -191,4 +191,63 @@ describe('local draft sync', () => {
     expect(now().sync.saveStatus).toBe('saved');
     expect(reports.at(-1)).toBe(false);
   });
+
+  it('reports a failed conflict resolution in place and stays in conflict', async () => {
+    const api = fakeApi();
+    api.putDraft.mockRejectedValueOnce(new ApiError(412, 'version_conflict', 'Changed', {}));
+    const { now, setHost, wait } = setup(api);
+    setHost('mine.localhost');
+    await wait(AUTOSAVE_DELAY_MS);
+    api.getDraft.mockRejectedValueOnce(new Error('connection refused'));
+    expect(await act(() => now().sync.reloadServerDraft())).toBe(false);
+    expect(now().sync.resolveError).toBe('connection refused');
+    expect(now().sync.saveStatus).toBe('conflict');
+    expect(now().sync.resolving).toBe(false);
+    expect(now().draft.spec.routes[0]!.hostnames).toEqual(['mine.localhost']);
+
+    expect(await act(() => now().sync.overwriteServerDraft())).toBe(true);
+    expect(now().sync.resolveError).toBeNull();
+    expect(now().sync.saveStatus).toBe('saved');
+  });
+
+  it('runs one conflict resolution at a time and never moves the server version back', async () => {
+    const api = fakeApi();
+    api.putDraft
+      .mockImplementationOnce(async () => ({ version: 6 }))
+      .mockRejectedValueOnce(new ApiError(412, 'version_conflict', 'Changed', {}))
+      .mockImplementationOnce(async () => ({ version: 8 }));
+    const { now, setHost, wait } = setup(api);
+    setHost('a.localhost');
+    await wait(AUTOSAVE_DELAY_MS);
+    expect(now().sync.serverVersion).toBe(6);
+    setHost('mine.localhost');
+    await wait(AUTOSAVE_DELAY_MS);
+    expect(now().sync.saveStatus).toBe('conflict');
+
+    // A late answer older than what this browser already saved is ignored, and the conflict stays.
+    api.getDraft.mockResolvedValueOnce({ version: 5, draft: loadExampleConfig(), base: loadExampleConfig() });
+    expect(await act(() => now().sync.reloadServerDraft())).toBe(false);
+    expect(now().sync.serverVersion).toBe(6);
+    expect(now().sync.saveStatus).toBe('conflict');
+    expect(now().draft.spec.routes[0]!.hostnames).toEqual(['mine.localhost']);
+
+    let answer!: (value: Awaited<ReturnType<typeof api.getDraft>>) => void;
+    api.getDraft.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+    let first!: Promise<boolean>;
+    let second!: Promise<boolean>;
+    act(() => {
+      first = now().sync.overwriteServerDraft();
+      second = now().sync.reloadServerDraft();
+    });
+    expect(now().sync.resolving).toBe(true);
+    expect(await second).toBe(false);
+    await act(async () => answer({ version: 7, draft: loadExampleConfig(), base: loadExampleConfig() }));
+    expect(await act(() => first)).toBe(true);
+    expect(api.getDraft).toHaveBeenCalledTimes(2);
+    expect(api.putDraft).toHaveBeenCalledTimes(3);
+    expect(api.putDraft.mock.calls[2]![1]).toBe(7);
+    expect(now().sync.serverVersion).toBe(8);
+    expect(now().sync.saveStatus).toBe('saved');
+    expect(now().draft.spec.routes[0]!.hostnames).toEqual(['mine.localhost']);
+  });
 });

@@ -25,7 +25,8 @@ export function fakeApi(overrides: Partial<ConsoleApi> = {}) {
     changePassword: vi.fn<ConsoleApi['changePassword']>(async () => ({ user: 'admin', must_change_password: false })),
     getContext: vi.fn<ConsoleApi['getContext']>(async () => LOCAL_CONTEXT),
     getDraft: vi.fn<ConsoleApi['getDraft']>(async () => draftResponse(version)),
-    putDraft: vi.fn<ConsoleApi['putDraft']>(async () => ({ version: ++version })),
+    // Like the server: a save with If-Match N stores version N + 1.
+    putDraft: vi.fn<ConsoleApi['putDraft']>(async (_json, ifMatch) => ({ version: (version = ifMatch + 1) })),
     validate: vi.fn<ConsoleApi['validate']>(async () => ({ version, valid: true, errors: [] })),
     explain: vi.fn<ConsoleApi['explain']>(async () => ({
       version,

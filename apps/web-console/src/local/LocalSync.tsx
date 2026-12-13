@@ -24,8 +24,14 @@ export interface LocalSync {
   serverVersion: number;
   /** Saves now if needed. Resolves with the saved version, or null after a conflict or error. */
   flush: () => Promise<number | null>;
-  reloadServerDraft: () => Promise<void>;
-  overwriteServerDraft: () => Promise<void>;
+  /** Conflict: replace the browser draft with the server draft. Resolves true when resolved. */
+  reloadServerDraft: () => Promise<boolean>;
+  /** Conflict: save the browser draft over the server draft. Resolves true when saved. */
+  overwriteServerDraft: () => Promise<boolean>;
+  /** A conflict resolution is running; both resolutions are refused until it ends. */
+  resolving: boolean;
+  /** Why the last conflict resolution could not load the server draft. */
+  resolveError: string | null;
   validation: ValidationState;
   /** True when `validation` is a result for exactly the draft the browser shows. */
   validationIsCurrent: boolean;
@@ -85,17 +91,27 @@ export function LocalSyncProvider({
   const [phase, setPhase] = useState<'idle' | 'saving' | 'conflict' | 'error'>('idle');
   const [failure, setFailure] = useState<{ json: string; message: string } | null>(null);
   const [validation, setValidation] = useState<ValidationState>({ state: 'idle' });
+  const [resolving, setResolving] = useState(false);
+  const [resolveError, setResolveError] = useState<string | null>(null);
 
   // Mutable mirror for the async save loop; written only in effects and callbacks.
-  const sync = useRef({ server: { version: initialVersion, json: draftJson }, conflict: false, inFlight: null as Promise<boolean> | null });
+  const sync = useRef({
+    server: { version: initialVersion, json: draftJson },
+    conflict: false,
+    resolving: false,
+    inFlight: null as Promise<boolean> | null,
+  });
   const latestJson = useRef(draftJson);
   useEffect(() => {
     latestJson.current = draftJson;
   }, [draftJson]);
 
-  const adopt = useCallback((next: Server) => {
+  // The server version only ever increases, so an older answer (a late response) is ignored.
+  const adopt = useCallback((next: Server): boolean => {
+    if (next.version < sync.current.server.version) return false;
     sync.current.server = next;
     setServer(next);
+    return true;
   }, []);
 
   const save = useCallback(async (): Promise<number | null> => {
@@ -112,7 +128,12 @@ export function LocalSyncProvider({
         setPhase('saving');
         try {
           const { version } = await api.putDraft(json, state.server.version);
-          adopt({ version, json });
+          if (!adopt({ version, json })) {
+            // Cannot happen with a monotonic server; never loop on it, let the user choose instead.
+            state.conflict = true;
+            setPhase('conflict');
+            return false;
+          }
           setFailure(null);
           setPhase('idle');
           return true;
@@ -145,21 +166,36 @@ export function LocalSyncProvider({
     return () => clearTimeout(timer);
   }, [draftJson, server.json, phase, failure, save]);
 
-  const reloadServerDraft = useCallback(async () => {
-    const fresh = await api.getDraft();
-    sync.current.conflict = false;
-    adopt({ version: fresh.version, json: JSON.stringify(fresh.draft) });
-    setPhase('idle');
-    dispatch({ type: 'replace', draft: fresh.draft });
-  }, [api, adopt, dispatch]);
-
-  const overwriteServerDraft = useCallback(async () => {
-    const fresh = await api.getDraft();
-    sync.current.conflict = false;
-    adopt({ version: fresh.version, json: JSON.stringify(fresh.draft) });
-    setPhase('idle');
-    await save();
-  }, [api, adopt, save]);
+  // One resolution at a time: a second one (double click, Reload then Overwrite) is refused.
+  const resolve = useCallback(
+    async (keep: 'server' | 'mine'): Promise<boolean> => {
+      const state = sync.current;
+      if (state.resolving || !state.conflict) return false;
+      state.resolving = true;
+      setResolving(true);
+      setResolveError(null);
+      try {
+        const fresh = await api.getDraft();
+        if (!adopt({ version: fresh.version, json: JSON.stringify(fresh.draft) })) return false;
+        state.conflict = false;
+        setPhase('idle');
+        if (keep === 'server') {
+          dispatch({ type: 'replace', draft: fresh.draft });
+          return true;
+        }
+        return (await save()) !== null;
+      } catch (error) {
+        if (!endsSession(error)) setResolveError(describe(error));
+        return false;
+      } finally {
+        state.resolving = false;
+        setResolving(false);
+      }
+    },
+    [api, adopt, dispatch, save],
+  );
+  const reloadServerDraft = useCallback(() => resolve('server'), [resolve]);
+  const overwriteServerDraft = useCallback(() => resolve('mine'), [resolve]);
 
   const validate = useCallback(async () => {
     setValidation({ state: 'running' });
@@ -215,13 +251,30 @@ export function LocalSyncProvider({
       flush: save,
       reloadServerDraft,
       overwriteServerDraft,
+      resolving,
+      resolveError,
       validation,
       validationIsCurrent,
       validate,
       rustIssues,
       explain,
     }),
-    [saveStatus, phase, failure, server.version, save, reloadServerDraft, overwriteServerDraft, validation, validationIsCurrent, validate, rustIssues, explain],
+    [
+      saveStatus,
+      phase,
+      failure,
+      server.version,
+      save,
+      reloadServerDraft,
+      overwriteServerDraft,
+      resolving,
+      resolveError,
+      validation,
+      validationIsCurrent,
+      validate,
+      rustIssues,
+      explain,
+    ],
   );
   return <LocalSyncContext.Provider value={value}>{children}</LocalSyncContext.Provider>;
 }

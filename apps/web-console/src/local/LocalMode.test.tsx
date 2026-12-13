@@ -89,9 +89,46 @@ describe('local console mode', () => {
     const banner = await screen.findByRole('alert', {}, { timeout: 3000 });
     expect(banner).toHaveTextContent('This draft was changed in another tab or window.');
     expect(within(banner).getByRole('button', { name: 'Keep my changes and overwrite' })).toBeInTheDocument();
+    const server = draftResponse(3);
+    server.draft.spec.routes[0]!.hostnames = ['theirs.localhost'];
+    api.getDraft.mockResolvedValueOnce(server);
     await user.click(within(banner).getByRole('button', { name: 'Reload server draft' }));
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
     expect(api.getDraft).toHaveBeenCalledTimes(2);
+    expect(screen.getAllByText('theirs.localhost').length).toBeGreaterThan(0);
+    expect(screen.queryByText('other.localhost')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('main')).toHaveFocus());
+  });
+
+  it('shows a failed conflict resolution in the banner and keeps focus on the button', async () => {
+    const api = fakeApi();
+    api.putDraft.mockRejectedValueOnce(new ApiError(412, 'version_conflict', 'Changed', { current_version: 3 }));
+    const { user } = renderApp('/routes/echo-route/edit', api);
+    await saveHostname(user, 'other.localhost');
+    const banner = await screen.findByRole('alert', {}, { timeout: 3000 });
+    api.getDraft.mockRejectedValueOnce(new Error('connection refused'));
+    const reload = within(banner).getByRole('button', { name: 'Reload server draft' });
+    await user.click(reload);
+    expect(await within(banner).findByText('Could not load the server draft: connection refused')).toBeInTheDocument();
+    expect(reload).toHaveFocus();
+    expect(screen.getAllByText('other.localhost').length).toBeGreaterThan(0);
+
+    await user.click(within(banner).getByRole('button', { name: 'Keep my changes and overwrite' }));
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+    expect(api.putDraft).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(screen.getByRole('main')).toHaveFocus());
+  });
+
+  it('moves focus to the main region after Retry saving succeeds', async () => {
+    const api = fakeApi();
+    api.putDraft.mockRejectedValueOnce(new Error('disk full'));
+    const { user } = renderApp('/routes/echo-route/edit', api);
+    await saveHostname(user, 'other.localhost');
+    const banner = await screen.findByRole('alert', {}, { timeout: 3000 });
+    expect(banner).toHaveTextContent('The draft could not be saved: disk full');
+    await user.click(within(banner).getByRole('button', { name: 'Retry saving' }));
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('main')).toHaveFocus());
   });
 
   it('returns to sign-in when the session ends during use', async () => {
