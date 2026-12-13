@@ -2,10 +2,11 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Navigate, useNavigate, useParams } from 'react-router';
 import type { GatewayConfig, Policy } from '../../contract/native-config';
 import { useDraft } from '../../draft/DraftProvider';
+import { useRustIssues } from '../../local/LocalSync';
 import { idInUse } from '../../draft/references';
 import { strings } from '../../i18n/strings';
 import { isReservedId } from '../../paths';
-import { checkSchema, issuesUnder, type SchemaIssue } from '../../schema/schemaCheck';
+import { checkSchema, issuesUnder, unchangedIssues, type SchemaIssue } from '../../schema/schemaCheck';
 import { Button } from '../../ui/Button';
 import { FieldIssues } from '../../ui/FieldIssues';
 import f from '../../ui/forms.module.css';
@@ -64,6 +65,7 @@ export function PolicyEditorPage() {
 function PolicyEditor() {
   const { policyId, kind } = useParams();
   const { draft, dispatch } = useDraft();
+  const rustIssues = useRustIssues();
   const navigate = useNavigate();
   const isNew = policyId === undefined;
   const original = useMemo(
@@ -94,7 +96,9 @@ function PolicyEditor() {
   const candidateDraft = withPolicy(draft, previousId, candidate);
   const pointer = `/spec/policies/${candidateDraft.spec.policies.indexOf(candidate)}`;
   const show = submitted || !isNew;
-  const issues = show ? issuesUnder(checkSchema(candidateDraft), pointer) : [];
+  const issues = show
+    ? issuesUnder([...checkSchema(candidateDraft), ...unchangedIssues(rustIssues, draft, candidateDraft)], pointer)
+    : [];
   const at = (name: string): SchemaIssue[] => issues.filter((i) => i.pointer === `${pointer}/${name}`);
   const duplicate = candidate.id !== '' && idInUse(draft, 'policy', candidate.id, previousId);
   const reserved = isReservedId(candidate.id);

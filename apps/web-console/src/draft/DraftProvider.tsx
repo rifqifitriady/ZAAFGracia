@@ -15,15 +15,18 @@ const DraftContext = createContext<DraftContextValue | null>(null);
 export function DraftProvider({
   children,
   initialConfig,
+  base,
 }: {
   children: ReactNode;
+  /** The draft to start from; the bundled example when omitted. */
   initialConfig?: GatewayConfig;
+  /** What Reset returns to and `dirty` compares with; `initialConfig` when omitted. */
+  base?: GatewayConfig;
 }) {
-  const [state, dispatch] = useReducer(
-    draftReducer,
-    initialConfig ?? loadExampleConfig(),
-    initialDraftState,
-  );
+  const [state, dispatch] = useReducer(draftReducer, undefined, () => {
+    const draft = initialConfig ?? loadExampleConfig();
+    return initialDraftState(base ?? draft, draft);
+  });
   const issues = useMemo(() => checkSchema(state.draft), [state.draft]);
   const value = useMemo(() => ({ ...state, dispatch, issues }), [state, issues]);
   return <DraftContext.Provider value={value}>{children}</DraftContext.Provider>;

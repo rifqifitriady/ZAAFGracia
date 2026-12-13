@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use gateway_config::{CompiledListener, Problem};
 use gateway_runtime::{
-    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, PLUGIN_UNAVAILABLE, PluginSet, Snapshot,
-    SnapshotStore, TLS_UNAVAILABLE, build_server, listener_tls, run_args, startup_warnings,
-    unavailable_capabilities,
+    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, JwksRefresher, PLUGIN_UNAVAILABLE,
+    PluginSet, Snapshot, SnapshotStore, TLS_UNAVAILABLE, build_server, listener_tls, run_args,
+    startup_warnings, unavailable_capabilities,
 };
 use serde_json::json;
 
@@ -268,6 +268,8 @@ pub fn run(args: &ServeArgs) -> u8 {
         Err(problem) => return fail(args, problem),
     };
     let store = Arc::new(SnapshotStore::new(snapshot));
+    // JWT routes answer 503 jwks_unavailable until the first fetch succeeds.
+    let jwks = JwksRefresher::start(store.load().policies().jwks_sources());
     let server = build_server(store, AccessLog::start(ACCESS_LOG_CAPACITY), tls);
     eprintln!(
         "{}",
@@ -276,6 +278,7 @@ pub fn run(args: &ServeArgs) -> u8 {
     drop(probes);
     spawn_readiness(addresses);
     server.run(run_args());
+    drop(jwks);
     exit::OK
 }
 

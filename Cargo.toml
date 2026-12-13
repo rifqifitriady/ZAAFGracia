@@ -3,6 +3,7 @@ members = [
     "apps/gatewayd",
     "crates/gateway-config",
     "crates/gateway-lua",
+    "crates/gateway-policy",
     "crates/gateway-runtime",
 ]
 resolver = "3"
@@ -17,10 +18,12 @@ publish = false
 [workspace.dependencies]
 arc-swap = "1.9"
 async-trait = "0.1"
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
 gateway-config = { path = "crates/gateway-config" }
 gateway-lua = { path = "crates/gateway-lua" }
+gateway-policy = { path = "crates/gateway-policy" }
 gateway-runtime = { path = "crates/gateway-runtime" }
 mlua = { version = "=0.12.3", features = ["lua54", "vendored", "send"] }
 openssl = "0.10"
@@ -28,4 +31,4 @@ pingora = { version = "=0.9.1", default-features = false, features = ["openssl",
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
-tokio = { version = "1", default-features = false, features = ["sync"] }
+tokio = { version = "1", default-features = false, features = ["net", "rt", "sync", "time"] }

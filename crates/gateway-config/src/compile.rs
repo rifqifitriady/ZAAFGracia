@@ -2,7 +2,7 @@
 //! predicates, and precomputes the deterministic route precedence order.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv6Addr, SocketAddr};
 
 use crate::error::{ConfigError, Problem, codes};
 use crate::model::*;
@@ -306,6 +306,21 @@ pub fn compile_config(
         });
     }
 
+    for (i, policy) in spec.policies.iter().enumerate() {
+        if let Policy::Jwt(jwt) = policy
+            && parse_jwks_url(&jwt.jwks_url).is_none()
+        {
+            problems.push(Problem::new(
+                codes::INVALID_VALUE,
+                format!("/spec/policies/{i}/jwks_url"),
+                "jwks_url must be an https URL with a DNS host name, an optional port, and no user info or fragment",
+            ));
+        }
+    }
+    for (i, r) in spec.routes.iter().enumerate() {
+        check_policy_binding(r, i, spec, &policy_ids, &mut problems);
+    }
+
     if !spec.plugins.is_empty() {
         if spec.plugin_root.is_none() {
             problems.push(Problem::new(
@@ -396,6 +411,99 @@ fn check_refs(
             ));
         }
     }
+}
+
+/// A route evaluates its JWT policy before its rate limits, so it may bind at
+/// most one JWT policy, and a `jwt_subject` rate limit needs that JWT policy
+/// to produce the subject.
+fn check_policy_binding(
+    route: &Route,
+    index: usize,
+    spec: &Spec,
+    known: &HashMap<&str, usize>,
+    problems: &mut Vec<Problem>,
+) {
+    let pointer = format!("/spec/routes/{index}/policy_ids");
+    // Each distinct policy counts once; a repeat is DUPLICATE_REFERENCE.
+    let mut seen = HashSet::new();
+    let bound: Vec<(usize, &Policy)> = route
+        .policy_ids
+        .iter()
+        .enumerate()
+        .filter_map(|(j, id)| {
+            let &p = known.get(id.as_str())?;
+            seen.insert(p).then(|| (j, &spec.policies[p]))
+        })
+        .collect();
+    let jwt_count = bound
+        .iter()
+        .filter(|(_, p)| matches!(p, Policy::Jwt(_)))
+        .count();
+    if jwt_count > 1 {
+        problems.push(Problem::new(
+            codes::CONFLICTING_POLICIES,
+            pointer.clone(),
+            "a route can bind at most one JWT policy",
+        ));
+    }
+    for (j, policy) in &bound {
+        if let Policy::LocalRateLimit(limit) = policy
+            && limit.key == RateLimitKey::JwtSubject
+            && jwt_count == 0
+        {
+            problems.push(Problem::new(
+                codes::MISSING_DEPENDENCY,
+                format!("{pointer}/{j}"),
+                "a jwt_subject rate limit needs a JWT policy on the same route",
+            ));
+        }
+    }
+}
+
+/// Where to fetch a JWKS document from: `https://host[:port]/path?query`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JwksUrl {
+    /// Lowercase DNS name, used for DNS resolution, SNI and verification.
+    pub host: String,
+    pub port: u16,
+    /// Origin-form request target, starting with `/`.
+    pub path_and_query: String,
+}
+
+/// Parses a `jwks_url`. Only `https` URLs with a DNS host name are accepted:
+/// no IP literal (certificate host checks are DNS-only), no user info, no
+/// fragment, and ASCII only (non-ASCII must be percent-encoded).
+pub fn parse_jwks_url(raw: &str) -> Option<JwksUrl> {
+    let rest = raw.strip_prefix("https://")?;
+    if !rest.is_ascii()
+        || rest.contains('#')
+        || rest.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let split = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, target) = rest.split_at(split);
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, port.parse::<u16>().ok().filter(|p| *p != 0)?)
+        }
+        Some(_) => return None,
+        None => (authority, 443),
+    };
+    let host = normalise_sni(host).ok()?;
+    let path_and_query = match target {
+        "" => "/".to_string(),
+        t if t.starts_with('?') => format!("/{t}"),
+        t => t.to_string(),
+    };
+    Some(JwksUrl {
+        host,
+        port,
+        path_and_query,
+    })
 }
 
 fn compile_match(m: &RouteMatch, pointer: &str, problems: &mut Vec<Problem>) -> CompiledMatch {
@@ -502,11 +610,20 @@ fn normalise_route_hostname(raw: &str) -> Result<String, &'static str> {
 }
 
 /// SNI is a DNS name only (RFC 6066 forbids IP literals, and OpenSSL host
-/// matching checks DNS names), so dotted IPv4 literals are refused on top of
-/// the route-hostname rules.
+/// matching checks DNS names), so IPv4 literals are refused on top of the
+/// route-hostname rules. That includes the short, decimal, octal and hex
+/// forms resolvers accept (`127.1`, `2130706433`, `0x7f.1`): like the WHATWG
+/// URL standard, a host whose last label is all digits or `0x` plus hex
+/// digits is an IPv4 address, never a DNS name (no top-level domain is
+/// numeric). Numeric labels elsewhere, as in `1.idp.test`, stay valid.
 fn normalise_sni(raw: &str) -> Result<String, &'static str> {
     let host = normalise_route_hostname(raw)?;
-    if host.parse::<Ipv4Addr>().is_ok() {
+    let last = host.rsplit('.').next().unwrap_or_default();
+    let decimal = last.bytes().all(|b| b.is_ascii_digit());
+    let hex = last
+        .strip_prefix("0x")
+        .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
+    if decimal || hex {
         return Err("server_name must not be an IP address");
     }
     Ok(host)

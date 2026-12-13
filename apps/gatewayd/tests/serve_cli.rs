@@ -3,15 +3,8 @@ use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 
-fn gatewayd(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_gatewayd"))
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-/// Like `gatewayd`, but kills the process after 20 s so that a gateway that
-/// wrongly starts serving fails the test instead of hanging it.
+/// Runs `gatewayd` and kills it after 20 s, so that a gateway that wrongly
+/// starts serving fails the test instead of hanging it.
 fn gatewayd_with_timeout(args: &[&str]) -> Output {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -47,26 +40,6 @@ fn temp_config(name: &str, doc: &Value) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, serde_json::to_vec(doc).unwrap()).unwrap();
     path
-}
-
-#[test]
-fn serve_refuses_policies_it_cannot_enforce() {
-    let out = gatewayd(&[
-        "serve",
-        "--config",
-        &example("gateway.json"),
-        "--output",
-        "json",
-    ]);
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(
-        stdout_json(&out),
-        json!({ "valid": false, "errors": [{
-            "code": "CAPABILITY_UNAVAILABLE",
-            "pointer": "/spec/routes/0/policy_ids",
-            "message": "JWT and rate-limit policies are not enforced by this build (planned for V4); remove them to serve"
-        }]})
-    );
 }
 
 /// The Lua example without its policy, with `plugin_root` set to `root`.
