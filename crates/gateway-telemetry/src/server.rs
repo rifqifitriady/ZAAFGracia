@@ -2,10 +2,10 @@
 //! served by one dedicated thread, one connection at a time.
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::metrics::Metrics;
 
@@ -15,6 +15,8 @@ pub const METRICS_THREAD: &str = "metrics";
 const MAX_HEAD_BYTES: usize = 8192;
 /// Read and write timeout per scrape connection.
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Most bytes read and discarded after a reply before the connection closes.
+const MAX_DRAIN_BYTES: usize = 64 * 1024;
 /// `EMFILE` and `ENFILE`: accept keeps failing until descriptors free up.
 const FD_EXHAUSTED: [i32; 2] = [24, 23];
 
@@ -69,7 +71,34 @@ fn handle(mut stream: TcpStream, metrics: &Metrics) -> io::Result<()> {
         None => Response::text(431, "Request Header Fields Too Large", "head too large\n"),
     };
     stream.write_all(&response.bytes())?;
-    stream.flush()
+    stream.flush()?;
+    drain_and_close(&mut stream);
+    Ok(())
+}
+
+/// Ends the connection politely after a reply. Closing a socket that still
+/// has unread request bytes makes Linux send a TCP RST, which can discard the
+/// reply the client has not read yet (the 431 for an oversized head, or a 404
+/// for a request with a body). So: half-close the write side (the reply is
+/// followed by FIN), then read and discard what the client still sends, for
+/// at most `MAX_DRAIN_BYTES` and `IO_TIMEOUT`, then close.
+fn drain_and_close(stream: &mut TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let mut drained = 0;
+    let mut buf = [0u8; 4096];
+    while drained < MAX_DRAIN_BYTES {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
+    }
 }
 
 /// Reads until the blank line that ends the head. `None` when the head is
@@ -199,7 +228,10 @@ mod tests {
         let mut request = b"GET /metrics HTTP/1.1\r\nx: ".to_vec();
         request.extend(std::iter::repeat_n(b'a', 2 * MAX_HEAD_BYTES));
         let mut stream = TcpStream::connect(s.address()).unwrap();
-        // The server may close before every byte is written.
+        // The server replies after 8 KiB and drains the rest (see
+        // `drain_and_close`), so the whole request is accepted and the 431
+        // is not lost to a TCP reset. `let _` keeps the test from failing on
+        // a write error if the peer does reset: the assert below catches it.
         let _ = stream.write_all(&request);
         let mut out = String::new();
         let _ = stream.read_to_string(&mut out);
