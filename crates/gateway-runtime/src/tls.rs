@@ -3,6 +3,7 @@
 //! request path. Messages never contain file paths, file contents or key
 //! material.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use gateway_config::{CompiledBackend, CompiledListener, ListenerTls, Problem};
@@ -77,21 +78,29 @@ fn listener_settings(index: usize, tls: &ListenerTls, http2: bool) -> Result<Tls
             ));
         }
     };
-    let key: PKey<Private> = PKey::private_key_from_pem(&key_pem).map_err(|_| {
-        Problem::new(
-            TLS_INVALID,
-            key_pointer.clone(),
-            "private key file is not an unencrypted PEM private key",
-        )
-    })?;
+    // The callback refuses every passphrase request, so an encrypted key fails
+    // at once instead of prompting on the terminal.
+    let key: PKey<Private> =
+        PKey::private_key_from_pem_callback(&key_pem, |_| Ok(0)).map_err(|_| {
+            Problem::new(
+                TLS_INVALID,
+                key_pointer.clone(),
+                "private key file is not an unencrypted PEM private key",
+            )
+        })?;
     let leaf = &chain[0];
     let now = Asn1Time::days_from_now(0).map_err(|_| internal(&cert_pointer))?;
-    if leaf.not_after() < now {
-        return Err(Problem::new(
-            TLS_INVALID,
-            cert_pointer,
-            "certificate has expired",
-        ));
+    // Fails closed: a comparison error is a problem, never a pass.
+    match now.compare(leaf.not_after()) {
+        Ok(Ordering::Greater) => {
+            return Err(Problem::new(
+                TLS_INVALID,
+                cert_pointer,
+                "certificate has expired",
+            ));
+        }
+        Ok(_) => {}
+        Err(_) => return Err(internal(&cert_pointer)),
     }
     let matches = leaf
         .public_key()
