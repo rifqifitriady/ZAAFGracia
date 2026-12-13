@@ -1,0 +1,46 @@
+# ZAAF Gracia gateway: systemd unit for a VM install (deploy/vm/install.sh).
+# Paths are fixed by the installer; change them only together with it.
+[Unit]
+Description=ZAAF Gracia API gateway
+Documentation=https://github.com/rifqifitriady/ZAAFGracia/blob/main/docs/runbooks/vm.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=gateway
+Group=gateway
+ExecStartPre=/opt/zaaf-gracia/current/gatewayd check --config /etc/gateway/gateway.json
+ExecStart=/opt/zaaf-gracia/current/gatewayd serve --config /etc/gateway/gateway.json
+ExecReload=/opt/zaaf-gracia/current/gatewayd reload --socket /run/gateway/admin.sock
+KillSignal=SIGTERM
+# Readiness waits up to 35 s for listeners; DNS and TLS loading come first.
+TimeoutStartSec=60
+# SIGTERM drains for up to 60 s; 15 s margin before SIGKILL.
+TimeoutStopSec=75
+Restart=on-failure
+RestartSec=2
+# Exit 1 (invalid config) and 2 (usage) will not fix themselves on restart.
+RestartPreventExitStatus=1 2
+RuntimeDirectory=gateway
+RuntimeDirectoryMode=0750
+StateDirectory=gateway
+StateDirectoryMode=0750
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Listener ports >= 1024 need no capability. For 80/443 see docs/runbooks/vm.md.
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
