@@ -15,8 +15,8 @@ const palette = [...designSystem.matchAll(/^\| ([a-z-]+) \| `(#[0-9A-F]{6})` \|/
 }));
 
 describe('design tokens', () => {
-  it('finds all 17 palette rows in the design system', () => {
-    expect(palette).toHaveLength(17);
+  it('finds all 22 palette rows in the design system', () => {
+    expect(palette).toHaveLength(22);
   });
 
   it.each(palette)('defines --color-$name as $value', ({ name, value }) => {

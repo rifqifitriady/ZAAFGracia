@@ -13,5 +13,11 @@
   margin-bottom: var(--space-4);
 }
 .cardTitle {
-  font-size: 19px;
+  font-size: 18px;
+  font-weight: 600;
+}
+.cardIntro {
+  margin: var(--space-1) 0 0;
+  color: var(--color-muted);
+  font-size: 14px;
 }

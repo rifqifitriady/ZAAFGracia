@@ -35,3 +35,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
 tokio = { version = "1", default-features = false, features = ["net", "rt", "sync", "time"] }
+
+# The vendored Lua C code is compiled by the build script of mlua-sys (through
+# lua-src), so its optimisation level is the profile's opt-level for mlua-sys. At
+# opt-level 0 the Lua tests take several times longer and eat into the 10 ms
+# plugin deadlines, so optimise it in debug builds too.
+[profile.dev.package.mlua-sys]
+opt-level = 2

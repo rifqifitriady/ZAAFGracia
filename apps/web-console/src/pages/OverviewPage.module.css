@@ -1,40 +1,404 @@
-.banner {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-4) var(--space-6);
+/* KPI row (Jobie): solid cards in the KPI accent tokens, white text (>= 4.5:1 on each). */
+.purple {
+  --tone: var(--color-primary);
+}
+.teal {
+  --tone: var(--color-kpi-teal);
+}
+.blue {
+  --tone: var(--color-kpi-blue);
+}
+.green {
+  --tone: var(--color-kpi-green);
+}
+.lime {
+  --tone: var(--color-kpi-lime);
+}
+
+.kpis {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: var(--space-5);
+  margin: 0;
+}
+.kpi {
+  /* Each card lays itself out by its own width (see the container query below). */
+  container-type: inline-size;
+  position: relative;
+  display: grid;
+  align-content: center;
+  gap: var(--space-1);
+  min-height: 128px;
+  padding: var(--space-5);
   border-radius: var(--radius-card);
-  background: linear-gradient(90deg, var(--color-sidebar-top), var(--color-primary));
-  color: #ffffff;
+  background: var(--tone);
+  color: var(--color-on-dark);
+  box-shadow: var(--shadow-card);
+}
+.kpi dt,
+.kpi dd {
+  justify-self: end;
+  margin-left: 72px;
+  text-align: right;
+}
+.kpi dt {
+  font-size: 15px;
   font-weight: 500;
 }
-.banner p {
-  margin: 0;
+.kpi dd {
+  margin-block: 0;
+  font-size: 40px;
+  font-weight: 600;
+  line-height: 1;
 }
-.banner svg {
-  flex: none;
+/* The tile is inside <dd> so each label stays directly followed by its value. */
+.kpiTile {
+  position: absolute;
+  left: var(--space-5);
+  top: 50%;
+  translate: 0 -50%;
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  border: 1.5px solid var(--color-on-dark-line);
+  border-radius: var(--radius-tile);
+  background: var(--color-on-dark-tile);
+}
+.kpiTile svg {
+  width: 24px;
+  height: 24px;
+}
+/* A narrow card (five in a row at 1200 px, two in a row on phones) stacks: tile, label, value. */
+@container (max-width: 199px) {
+  .kpi dt,
+  .kpi dd {
+    justify-self: start;
+    margin-left: 0;
+    text-align: left;
+  }
+  .kpi dt {
+    margin-top: 60px;
+    overflow-wrap: anywhere;
+  }
+  .kpi dd {
+    font-size: 32px;
+  }
+  .kpiTile {
+    top: var(--space-5);
+    translate: none;
+    width: 44px;
+    height: 44px;
+  }
 }
 .intro {
-  color: var(--color-muted);
-}
-.counts {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: var(--space-6);
-  margin: 0;
-}
-.count {
-  background: var(--color-surface);
-  border-radius: var(--radius-card);
-  box-shadow: var(--shadow-card);
-  padding: var(--space-6);
-}
-.count dt {
+  margin: var(--space-3) 0 var(--space-6);
   color: var(--color-muted);
   font-size: 14px;
 }
-.count dd {
-  margin: var(--space-1) 0 0;
-  font-size: 32px;
-  font-weight: 600;
+
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 340px);
+  gap: var(--space-5);
+  align-items: start;
+}
+.column {
+  display: grid;
+  gap: var(--space-5);
+  min-width: 0;
+}
+.pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-5);
+}
+.cardTitleGap {
+  margin-bottom: var(--space-4);
+}
+.quiet {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 14px;
+}
+
+/* Draft changes */
+.changes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+}
+.change {
+  display: grid;
+  grid-template-columns: 96px 88px minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-3);
+  min-height: var(--row-min-height);
+  border-top: 1px solid var(--color-border);
+}
+.change:first-child {
+  border-top: 0;
+}
+.change > :first-child {
+  justify-self: start;
+}
+.changeGroup {
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.changeId {
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  color: var(--color-primary-hover);
+  font-weight: 500;
+  text-decoration: none;
+}
+a.changeId:hover {
+  text-decoration: underline;
+}
+.changeIdPlain {
+  color: var(--color-ink);
+}
+
+/* Checks */
+.checks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-4);
+}
+.check {
+  display: flex;
+  gap: var(--space-3);
+}
+.checkIcon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-control);
+  background: var(--color-surface-subtle);
+  color: var(--color-muted);
+}
+.checkIcon svg {
+  width: 18px;
+  height: 18px;
+}
+.checkOk {
+  background: var(--color-success-tint);
+  color: var(--color-success);
+}
+.checkBad {
+  background: var(--color-danger-tint);
+  color: var(--color-danger);
+}
+.checkText {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.checkTitle {
+  margin: 0;
+  font-size: 14px;
+  color: var(--color-muted);
+}
+.checkResult {
+  margin: 0;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+/* Coverage */
+.rings {
+  display: grid;
+  gap: var(--space-4);
+}
+
+/* Traffic: the chart slot, empty until gateway telemetry exists (V7). */
+.traffic {
+  display: grid;
+  gap: var(--space-4);
+}
+.trafficEmpty {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-height: 120px;
+  padding: var(--space-5);
+  border: 1px dashed var(--color-control-border);
+  border-radius: var(--radius-control);
+}
+.trafficIcon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: var(--color-warning-tint);
+  color: var(--color-warning);
+}
+.trafficIcon svg {
+  width: 22px;
+  height: 22px;
+}
+.trafficLink {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+  color: var(--color-primary-hover);
+  font-size: 14px;
+  font-weight: 500;
+}
+.trafficLink svg {
+  width: 16px;
+  height: 16px;
+}
+.trafficLead {
+  margin: 0 0 var(--space-1);
+  font-weight: 500;
+}
+
+/* Workspace facts */
+.facts {
+  display: grid;
+  gap: var(--space-3);
+  margin: 0;
+}
+.facts div {
+  display: grid;
+  gap: 2px;
+}
+.facts dt {
+  color: var(--color-muted);
+  font-size: 13px;
+}
+.facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Quick actions (Smart Home device tiles), each a real action. */
+.tiles {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+.tile {
+  position: relative;
+  display: grid;
+  justify-items: start;
+  gap: var(--space-3);
+  width: 100%;
+  height: 100%;
+  min-height: 112px;
+  padding: var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font-size: 14px;
+  font-weight: 500;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background-color var(--transition-fast);
+}
+.tile:hover,
+.tile[data-hovered] {
+  border-color: var(--color-primary);
+  background: var(--color-canvas);
+}
+.tile[data-focus-visible] {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+}
+.tile[data-disabled] {
+  cursor: progress;
+  color: var(--color-muted);
+}
+.tileIcon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-tile);
+  background: color-mix(in srgb, var(--tone) 12%, var(--color-surface));
+  color: var(--tone);
+}
+.tileIcon svg {
+  width: 20px;
+  height: 20px;
+}
+.tileLabel {
+  align-self: end;
+  line-height: 1.3;
+}
+.tileArrow {
+  position: absolute;
+  top: var(--space-4);
+  right: var(--space-4);
+  width: 16px;
+  height: 16px;
+  color: var(--color-muted);
+}
+
+@media (max-width: 1199px) {
+  /* Three cards over two, both rows full width. */
+  .kpis {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .kpi {
+    grid-column: span 2;
+  }
+  .kpi:nth-child(n + 4) {
+    grid-column: span 3;
+  }
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tiles {
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  }
+}
+@media (max-width: 767px) {
+  .kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-3);
+  }
+  .kpi,
+  .kpi:nth-child(n + 4) {
+    grid-column: auto;
+  }
+  .kpi:last-child:nth-child(odd) {
+    grid-column: span 2;
+  }
+  .pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .change {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas: 'tag group' 'id id';
+    row-gap: var(--space-1);
+    padding: var(--space-2) 0;
+  }
+  .change > :first-child {
+    grid-area: tag;
+  }
+  .changeGroup {
+    grid-area: group;
+  }
+  .changeId {
+    grid-area: id;
+  }
 }
