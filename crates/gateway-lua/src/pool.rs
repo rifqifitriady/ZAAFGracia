@@ -1,0 +1,229 @@
+//! A fixed set of worker threads behind one bounded queue.
+//!
+//! `submit` never blocks: a full queue hands the job straight back. A job
+//! that waited longer than the queue timeout is expired instead of run. On
+//! drop the queue closes, queued jobs are still delivered (run or expired),
+//! and the threads are joined.
+
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+pub(crate) trait Worker<J>: Send + 'static {
+    /// Runs a job that was picked up in time.
+    fn run(&mut self, job: J);
+    /// Answers a job that waited longer than the queue timeout.
+    fn expire(&mut self, job: J);
+}
+
+struct Queued<J> {
+    job: J,
+    enqueued: Instant,
+}
+
+pub(crate) struct Pool<J> {
+    sender: Option<SyncSender<Queued<J>>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl<J: Send + 'static> Pool<J> {
+    /// One thread per worker, named `{name}-{index}`. `capacity` is the
+    /// number of jobs that may wait; it must be at least 1.
+    pub(crate) fn start<W: Worker<J>>(
+        name: &str,
+        workers: Vec<W>,
+        capacity: usize,
+        queue_timeout: Duration,
+    ) -> io::Result<Self> {
+        let (sender, receiver) = sync_channel::<Queued<J>>(capacity.max(1));
+        let receiver = Arc::new(Mutex::new(receiver));
+        let mut pool = Self {
+            sender: Some(sender),
+            threads: Vec::with_capacity(workers.len()),
+        };
+        for (i, worker) in workers.into_iter().enumerate() {
+            let receiver = Arc::clone(&receiver);
+            let handle = std::thread::Builder::new()
+                .name(format!("{name}-{i}"))
+                .spawn(move || work(worker, &receiver, queue_timeout))?;
+            pool.threads.push(handle);
+        }
+        Ok(pool)
+    }
+
+    /// Queues `job`, or returns it when the queue is full or closed.
+    pub(crate) fn submit(&self, job: J) -> Result<(), J> {
+        let Some(sender) = &self.sender else {
+            return Err(job);
+        };
+        let queued = Queued {
+            job,
+            enqueued: Instant::now(),
+        };
+        match sender.try_send(queued) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(q) | TrySendError::Disconnected(q)) => Err(q.job),
+        }
+    }
+}
+
+impl<J> Drop for Pool<J> {
+    fn drop(&mut self) {
+        self.sender.take();
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn work<J, W: Worker<J>>(mut worker: W, receiver: &Mutex<Receiver<Queued<J>>>, timeout: Duration) {
+    loop {
+        // Only the thread holding the lock waits in `recv`; the others wait
+        // for the lock. Either way an idle worker takes the next job.
+        let next = receiver.lock().unwrap_or_else(|e| e.into_inner()).recv();
+        let Ok(queued) = next else {
+            return; // queue closed and drained
+        };
+        if queued.enqueued.elapsed() > timeout {
+            worker.expire(queued.job);
+            continue;
+        }
+        // A panicking job drops its reply channel (the caller sees a
+        // failure); the worker thread itself keeps serving.
+        let _ = catch_unwind(AssertUnwindSafe(|| worker.run(queued.job)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{Sender, channel};
+
+    /// A job that announces it started, optionally blocks until released,
+    /// then reports how it ended.
+    struct Job {
+        started: Option<Sender<()>>,
+        release: Option<Receiver<()>>,
+        done: Sender<&'static str>,
+        panic: bool,
+    }
+
+    struct TestWorker;
+
+    impl Worker<Job> for TestWorker {
+        fn run(&mut self, job: Job) {
+            if let Some(started) = job.started {
+                let _ = started.send(());
+            }
+            if let Some(release) = job.release {
+                let _ = release.recv();
+            }
+            if job.panic {
+                panic!("job panicked");
+            }
+            let _ = job.done.send("ran");
+        }
+
+        fn expire(&mut self, job: Job) {
+            let _ = job.done.send("expired");
+        }
+    }
+
+    fn quick(done: &Sender<&'static str>) -> Job {
+        Job {
+            started: None,
+            release: None,
+            done: done.clone(),
+            panic: false,
+        }
+    }
+
+    /// A job that blocks its worker; returns (job, started, release).
+    fn blocking(done: &Sender<&'static str>) -> (Job, Receiver<()>, Sender<()>) {
+        let (started_tx, started_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let job = Job {
+            started: Some(started_tx),
+            release: Some(release_rx),
+            done: done.clone(),
+            panic: false,
+        };
+        (job, started_rx, release_tx)
+    }
+
+    #[test]
+    fn a_full_queue_hands_the_job_back() {
+        let pool = Pool::start("t", vec![TestWorker], 1, Duration::from_secs(60)).unwrap();
+        let (done, results) = channel();
+        let (running, started, release) = blocking(&done);
+        assert!(pool.submit(running).is_ok());
+        started.recv().unwrap(); // the only worker is now busy and the queue empty
+        assert!(
+            pool.submit(quick(&done)).is_ok(),
+            "one job fits in the queue"
+        );
+        assert!(
+            pool.submit(quick(&done)).is_err(),
+            "a second waiting job is refused"
+        );
+        release.send(()).unwrap();
+        assert_eq!(results.recv().unwrap(), "ran");
+        assert_eq!(results.recv().unwrap(), "ran");
+    }
+
+    #[test]
+    fn a_job_that_waited_too_long_is_expired_not_run() {
+        let pool = Pool::start("t", vec![TestWorker], 4, Duration::from_millis(20)).unwrap();
+        let (done, results) = channel();
+        let (blocker, started, release) = blocking(&done);
+        assert!(pool.submit(blocker).is_ok());
+        started.recv().unwrap();
+        assert!(pool.submit(quick(&done)).is_ok());
+        std::thread::sleep(Duration::from_millis(100)); // longer than the 20 ms queue timeout
+        release.send(()).unwrap();
+        assert_eq!(results.recv().unwrap(), "ran");
+        assert_eq!(results.recv().unwrap(), "expired");
+    }
+
+    #[test]
+    fn a_panicking_job_does_not_kill_the_worker() {
+        let pool = Pool::start("t", vec![TestWorker], 4, Duration::from_secs(60)).unwrap();
+        let (done, results) = channel();
+        let (failed_tx, failed_rx) = channel::<&'static str>();
+        let panicking = Job {
+            started: None,
+            release: None,
+            done: failed_tx,
+            panic: true,
+        };
+        assert!(pool.submit(panicking).is_ok());
+        assert!(pool.submit(quick(&done)).is_ok());
+        assert_eq!(results.recv().unwrap(), "ran");
+        assert!(
+            failed_rx.recv().is_err(),
+            "the panicked job's reply channel is dropped"
+        );
+    }
+
+    #[test]
+    fn dropping_the_pool_delivers_queued_jobs_and_joins() {
+        let (done, results) = channel();
+        {
+            let pool = Pool::start(
+                "t",
+                vec![TestWorker, TestWorker],
+                8,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+            for _ in 0..5 {
+                assert!(pool.submit(quick(&done)).is_ok());
+            }
+        }
+        drop(done);
+        assert_eq!(results.iter().count(), 5);
+    }
+}
