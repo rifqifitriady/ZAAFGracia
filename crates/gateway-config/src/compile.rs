@@ -306,6 +306,21 @@ pub fn compile_config(
         });
     }
 
+    for (i, policy) in spec.policies.iter().enumerate() {
+        if let Policy::Jwt(jwt) = policy
+            && parse_jwks_url(&jwt.jwks_url).is_none()
+        {
+            problems.push(Problem::new(
+                codes::INVALID_VALUE,
+                format!("/spec/policies/{i}/jwks_url"),
+                "jwks_url must be an https URL with a DNS host name, an optional port, and no user info or fragment",
+            ));
+        }
+    }
+    for (i, r) in spec.routes.iter().enumerate() {
+        check_policy_binding(r, i, spec, &policy_ids, &mut problems);
+    }
+
     if !spec.plugins.is_empty() {
         if spec.plugin_root.is_none() {
             problems.push(Problem::new(
@@ -396,6 +411,88 @@ fn check_refs(
             ));
         }
     }
+}
+
+/// A route evaluates its JWT policy before its rate limits, so it may bind at
+/// most one JWT policy, and a `jwt_subject` rate limit needs that JWT policy
+/// to produce the subject.
+fn check_policy_binding(
+    route: &Route,
+    index: usize,
+    spec: &Spec,
+    known: &HashMap<&str, usize>,
+    problems: &mut Vec<Problem>,
+) {
+    let pointer = format!("/spec/routes/{index}/policy_ids");
+    let bound: Vec<(usize, &Policy)> = route
+        .policy_ids
+        .iter()
+        .enumerate()
+        .filter_map(|(j, id)| known.get(id.as_str()).map(|&p| (j, &spec.policies[p])))
+        .collect();
+    let jwt_count = bound
+        .iter()
+        .filter(|(_, p)| matches!(p, Policy::Jwt(_)))
+        .count();
+    if jwt_count > 1 {
+        problems.push(Problem::new(
+            codes::CONFLICTING_POLICIES,
+            pointer.clone(),
+            "a route can bind at most one JWT policy",
+        ));
+    }
+    for (j, policy) in &bound {
+        if let Policy::LocalRateLimit(limit) = policy
+            && limit.key == RateLimitKey::JwtSubject
+            && jwt_count == 0
+        {
+            problems.push(Problem::new(
+                codes::MISSING_DEPENDENCY,
+                format!("{pointer}/{j}"),
+                "a jwt_subject rate limit needs a JWT policy on the same route",
+            ));
+        }
+    }
+}
+
+/// Where to fetch a JWKS document from: `https://host[:port]/path?query`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JwksUrl {
+    /// Lowercase DNS name, used for DNS resolution, SNI and verification.
+    pub host: String,
+    pub port: u16,
+    /// Origin-form request target, starting with `/`.
+    pub path_and_query: String,
+}
+
+/// Parses a `jwks_url`. Only `https` URLs with a DNS host name are accepted:
+/// no IP literal (certificate host checks are DNS-only), no user info and no
+/// fragment.
+pub fn parse_jwks_url(raw: &str) -> Option<JwksUrl> {
+    let rest = raw.strip_prefix("https://")?;
+    if rest.contains('#') || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let split = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, target) = rest.split_at(split);
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().ok().filter(|p| *p != 0)?),
+        None => (authority, 443),
+    };
+    let host = normalise_sni(host).ok()?;
+    let path_and_query = match target {
+        "" => "/".to_string(),
+        t if t.starts_with('?') => format!("/{t}"),
+        t => t.to_string(),
+    };
+    Some(JwksUrl {
+        host,
+        port,
+        path_and_query,
+    })
 }
 
 fn compile_match(m: &RouteMatch, pointer: &str, problems: &mut Vec<Problem>) -> CompiledMatch {
