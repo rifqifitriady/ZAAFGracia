@@ -12,6 +12,8 @@ import time
 import httpx
 
 from conftest import backend, gatewayd_bin, make_config
+from test_lua import SLOW, set_header, with_plugin, write_bundle
+from test_policy import get, jwks, jwt_policy, limit_policy, policy_config, signing_key, trust, wait_for  # noqa: F401
 from upstreams import free_port
 
 HOST = {"host": "api.localhost"}
@@ -215,3 +217,124 @@ def test_metrics_off_loopback_is_warned(start_gateway, echo, port):
     )
     warnings = [line for line in gw.lines() if line.get("code") == "METRICS_EXPOSED"]
     assert len(warnings) == 1
+
+
+def entries(gw, **fields):
+    """Access-log entries whose fields equal `fields`, polled until one exists."""
+    match = lambda lines: [l for l in lines if all(l.get(k) == v for k, v in fields.items())]
+    return match(gw.access_log(until=lambda lines: bool(match(lines))))
+
+
+def test_jwt_outcomes_reach_metrics_and_the_access_log(start_gateway, echo, port, jwks, trust, signing_key):
+    config = policy_config(port, echo().address, [jwt_policy(jwks.url)], ["jwt"])
+    gw = start_gateway(config, env=trust)
+    token = signing_key.token("alice")
+    wait_for(lambda: get(gw, token).status_code == 200)
+
+    allowed = entries(gw, status=200, policy="allowed")
+    assert allowed[-1]["jwt_policy"] == "jwt"
+
+    assert get(gw).status_code == 401  # no token
+    assert get(gw, "not-a-jwt").status_code == 401
+    rejected = entries(gw, status=401, policy="auth_rejected")
+    assert rejected[-1]["jwt_policy"] is None
+    text = scrape_until(
+        gw,
+        lambda t: sample(t, 'gatewayd_auth_rejections_total{route="api",reason="missing"}') == 1
+        and sample(t, 'gatewayd_auth_rejections_total{route="api",reason="invalid"}') == 1,
+    )
+    assert sample(text, 'gatewayd_auth_rejections_total{route="api",reason="missing"}') == 1
+    assert sample(text, 'gatewayd_auth_rejections_total{route="api",reason="invalid"}') == 1
+
+    # The JWKS was fetched; its age is read at scrape time.
+    age = sample(text, 'gatewayd_jwks_age_seconds{policy="jwt"}')
+    assert age is not None and 0 <= age < 300 + 5
+
+
+def test_jwks_age_is_absent_before_the_first_fetch_and_unavailable_is_logged(start_gateway, echo, port, ca):
+    # Nothing listens on this URL: keys never load, the route fails closed.
+    config = policy_config(port, echo().address, [jwt_policy(f"https://localhost:{free_port()}/jwks")], ["jwt"])
+    gw = start_gateway(config)
+    assert get(gw, "x.y.z").status_code == 503
+    assert entries(gw, status=503, policy="unavailable")
+    assert 'gatewayd_jwks_age_seconds{' not in gw.metrics()
+
+
+def test_rate_limited_requests_are_counted_by_route(start_gateway, echo, port):
+    config = policy_config(port, echo().address, [limit_policy("ip", "client_ip", 1, 1)], ["ip"])
+    gw = start_gateway(config)
+    statuses = [get(gw).status_code for _ in range(6)]
+    limited = statuses.count(429)
+    assert limited >= 1 and statuses[0] == 200
+    assert entries(gw, status=429, policy="rate_limited")
+    text = scrape_until(gw, lambda t: sample(t, 'gatewayd_rate_limited_total{route="api"}') == limited)
+    assert sample(text, 'gatewayd_rate_limited_total{route="api"}') == limited
+    assert entries(gw, status=200, policy="allowed")
+
+
+def test_plugin_outcomes_reach_metrics_and_the_access_log(start_gateway, echo, port, tmp_path):
+    write_bundle(tmp_path / "bundles", "good", set_header("x-added", "1"))
+    gw = start_gateway(with_plugin(make_config(port, [backend("echo", echo().address)]), "bundles", "good"))
+    assert get(gw).status_code == 200
+    assert httpx.get(f"{gw.url}/plain", headers=HOST).status_code == 200
+    assert entries(gw, path="/api/orders")[-1]["plugin"] == "applied"
+    assert entries(gw, path="/plain")[-1]["plugin"] is None  # no plugin bound
+    text = gw.metrics()
+    assert "gatewayd_plugin_failures_total{" not in text
+    assert sample(text, "gatewayd_plugin_queue_depth") == 0
+
+
+def test_failing_plugins_are_counted_by_route_and_code(start_gateway, echo, port, tmp_path):
+    write_bundle(tmp_path / "bundles", "bad", "return { before_upstream = function() error('boom') end }")
+    gw = start_gateway(with_plugin(make_config(port, [backend("echo", echo().address)]), "bundles", "bad"))
+    assert get(gw).status_code == 500
+    assert entries(gw, status=500, error="plugin_failed")[-1]["plugin"] == "failed"
+    text = scrape_until(gw, lambda t: sample(t, 'gatewayd_plugin_failures_total{route="api",code="plugin_failed"}') == 1)
+    assert sample(text, 'gatewayd_plugin_failures_total{route="api",code="plugin_failed"}') == 1
+    assert sample(text, "gatewayd_plugin_queue_depth") == 0
+
+
+def test_plugin_queue_depth_rises_with_queued_calls(start_gateway, echo, port, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    write_bundle(tmp_path / "bundles", "slow", SLOW)
+    executor = {"threads": 1, "queue_capacity": 64, "queue_timeout_ms": 1000}
+    gw = start_gateway(
+        with_plugin(make_config(port, [backend("echo", echo().address)]), "bundles", "slow", executor=executor)
+    )
+    # One worker holds each call for its whole 10 ms budget, so a burst of
+    # concurrent calls leaves a backlog for several hundred ms.
+    with ThreadPoolExecutor(48) as pool:
+        futures = [pool.submit(get, gw) for _ in range(48)]
+        depth = 0.0
+        deadline = time.monotonic() + 10
+        while depth < 2 and time.monotonic() < deadline:
+            depth = max(depth, sample(gw.metrics(), "gatewayd_plugin_queue_depth") or 0)
+            time.sleep(0.01)
+        for f in futures:
+            f.result()
+    assert depth >= 2, "queued Lua calls never showed in the gauge"
+    scrape_until(gw, lambda t: sample(t, "gatewayd_plugin_queue_depth") == 0)
+    assert sample(gw.metrics(), "gatewayd_plugin_queue_depth") == 0
+
+
+def test_plugin_queue_depth_gauge_exists_without_plugins(start_gateway, echo, port):
+    gw = start_gateway(make_config(port, [backend("echo", echo().address)]))
+    assert sample(gw.metrics(), "gatewayd_plugin_queue_depth") == 0
+
+
+def test_upstream_responses_count_status_class_per_backend(start_gateway, echo, port):
+    gw = start_gateway(make_config(port, [backend("echo", echo().address)]))
+    with httpx.Client(timeout=10) as c:
+        for path in ("/api/a", "/api/b", "/api/status/301", "/api/status/404", "/api/status/503"):
+            c.get(f"{gw.url}{path}", headers=HOST)
+        c.get(f"{gw.url}/api/reset", headers=HOST)  # upstream resets the connection
+        c.get(f"{gw.url}/nope", headers=HOST)  # no route: no backend, no series
+    series = lambda cls: f'gatewayd_upstream_responses_total{{backend="echo",status_class="{cls}"}}'
+    text = scrape_until(gw, lambda t: sample(t, series("error")) == 1 and sample(t, series("5xx")) == 1)
+    assert sample(text, series("2xx")) == 2
+    assert sample(text, series("3xx")) == 1
+    assert sample(text, series("4xx")) == 1
+    assert sample(text, series("5xx")) == 1
+    assert sample(text, series("error")) == 1
+    assert "backend=\"_none\"" not in text

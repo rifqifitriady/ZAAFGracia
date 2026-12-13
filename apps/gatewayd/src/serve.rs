@@ -327,6 +327,39 @@ pub fn run(args: &ServeArgs) -> u8 {
         "Configuration generation serving new requests.",
         move || generation.load().generation() as f64,
     );
+    // Read from the store at scrape time, so a reload (V6) that publishes a
+    // new snapshot is followed without re-registering.
+    let jwks_store = Arc::clone(&store);
+    metrics.register_labelled_gauge(
+        "jwks_age_seconds",
+        "Seconds since each JWT policy's JWKS was last fetched.",
+        "policy",
+        move || {
+            let now = std::time::Instant::now();
+            jwks_store
+                .load()
+                .policies()
+                .jwks_sources()
+                .iter()
+                .filter_map(|s| {
+                    s.cache
+                        .age(now)
+                        .map(|age| (s.policy_id.clone(), age.as_secs_f64()))
+                })
+                .collect()
+        },
+    );
+    let queue_store = Arc::clone(&store);
+    metrics.register_gauge(
+        "plugin_queue_depth",
+        "Lua invocations waiting for an executor thread.",
+        move || {
+            queue_store
+                .load()
+                .plugins()
+                .map_or(0, PluginSet::queue_depth) as f64
+        },
+    );
     // JWT routes answer 503 jwks_unavailable until the first fetch succeeds.
     let jwks = JwksRefresher::start(store.load().policies().jwks_sources());
     let hooks = ServerHooks {

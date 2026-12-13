@@ -152,6 +152,11 @@ impl LuaExecutor {
         drop(self);
     }
 
+    /// Invocations queued and waiting for a worker thread.
+    pub fn queue_depth(&self) -> usize {
+        self.pool.depth()
+    }
+
     /// Queues one invocation. Never blocks; a full queue makes the returned
     /// call fail with `Overloaded` without running anything.
     pub fn call(&self, bundle: usize, input: PluginInput, config: Arc<Json>) -> PluginCall {

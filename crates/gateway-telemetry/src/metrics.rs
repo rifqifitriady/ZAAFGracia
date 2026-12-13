@@ -101,6 +101,7 @@ struct Inner {
     request_duration: BTreeMap<String, Histogram>,
     stage_pre_upstream: Option<Histogram>,
     upstream_time: BTreeMap<String, Histogram>,
+    upstream_responses: BTreeMap<(String, &'static str), u64>,
     overload: u64,
     reloads: BTreeMap<&'static str, u64>,
     last_reload_seconds: Option<f64>,
@@ -111,12 +112,13 @@ struct Inner {
 }
 
 /// Family names `render` writes itself (without `PREFIX`).
-const BUILT_IN: [&str; 13] = [
+const BUILT_IN: [&str; 14] = [
     "build_info",
     "requests_total",
     "request_duration_seconds",
     "stage_duration_seconds",
     "upstream_response_seconds",
+    "upstream_responses_total",
     "overload_rejections_total",
     "active_streams",
     "reload_total",
@@ -211,6 +213,8 @@ impl Metrics {
     pub fn observe(&self, obs: &Observation<'_>) {
         // Allocated before the lock: observe runs on the proxy's workers.
         let route = obs.route_id.unwrap_or(UNMATCHED).to_string();
+        let response_backend = obs.backend_id.map(|b| b.to_string());
+        let upstream_class = upstream_status_class(obs.upstream_status);
         let backend = obs.backend_id.zip(obs.upstream_time);
         let backend = backend.map(|(b, time)| (b.to_string(), time));
         let class = status_class(obs.status);
@@ -223,6 +227,7 @@ impl Metrics {
             request_duration,
             stage_pre_upstream,
             upstream_time,
+            upstream_responses,
             overload,
             auth_rejections,
             rate_limited,
@@ -254,6 +259,17 @@ impl Metrics {
             })
         {
             h.observe(time);
+        }
+        if let Some(backend) = response_backend
+            && let Some(count) = slot(
+                upstream_responses,
+                (backend, upstream_class),
+                || (other(), upstream_class),
+                series,
+                || 0,
+            )
+        {
+            *count += 1;
         }
         if obs.error == Some("overloaded") {
             *overload += 1;
@@ -341,9 +357,13 @@ impl Metrics {
     /// generation has drained.
     pub fn retain_backends(&self, keep: &dyn Fn(&str) -> bool) {
         let mut inner = self.lock();
-        let before = inner.upstream_time.len();
+        let before = inner.upstream_time.len() + inner.upstream_responses.len();
         inner.upstream_time.retain(|b, _| b == OTHER || keep(b));
-        inner.series -= before - inner.upstream_time.len();
+        inner
+            .upstream_responses
+            .retain(|(b, _), _| b == OTHER || keep(b));
+        let after = inner.upstream_time.len() + inner.upstream_responses.len();
+        inner.series -= before - after;
     }
 
     /// Adds an unlabelled gauge read at scrape time. Returns `false`, and
@@ -466,6 +486,21 @@ impl Metrics {
             "backend",
             &inner.upstream_time,
         );
+        labelled_counters(
+            &mut out,
+            "upstream_responses_total",
+            "Upstream outcomes by backend and status class (2xx, 3xx, 4xx, 5xx, error).",
+            &inner
+                .upstream_responses
+                .iter()
+                .map(|((b, class), v)| {
+                    (
+                        format!("backend=\"{}\",status_class=\"{class}\"", label_value(b)),
+                        *v,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
         header(
             &mut out,
             "overload_rejections_total",
@@ -581,6 +616,19 @@ fn status_class(status: Option<u16>) -> &'static str {
         Some(400..=499) => "4xx",
         Some(500..=599) => "5xx",
         _ => "none",
+    }
+}
+
+/// Closed class of what a backend answered: the status class of its
+/// response, or `error` when it gave none (connect, reset, timeout). 1xx
+/// (an upgrade's 101) counts as `2xx`: the upstream accepted the request.
+fn upstream_status_class(status: Option<u16>) -> &'static str {
+    match status {
+        Some(100..=299) => "2xx",
+        Some(300..=399) => "3xx",
+        Some(400..=499) => "4xx",
+        Some(500..=599) => "5xx",
+        _ => "error",
     }
 }
 
@@ -816,6 +864,71 @@ mod tests {
         assert!(text.contains(
             "gatewayd_plugin_failures_total{route=\"api\",code=\"plugin_overloaded\"} 1"
         ));
+    }
+
+    #[test]
+    fn upstream_responses_are_counted_by_backend_and_class() {
+        let m = Metrics::new("t");
+        let one = |backend, upstream_status: Option<u16>| Observation {
+            backend_id: Some(backend),
+            upstream_status,
+            ..obs(Some("api"), upstream_status.unwrap_or(502))
+        };
+        for status in [Some(200), Some(204), Some(101), Some(301), Some(404)] {
+            m.observe(&one("a", status));
+        }
+        m.observe(&one("a", Some(503)));
+        m.observe(&one("a", None));
+        m.observe(&one("b", Some(200)));
+        m.observe(&obs(Some("api"), 404)); // no backend chosen: not counted
+        let text = m.render();
+        let count = |b: &str, c: &str| {
+            text.lines()
+                .find_map(|l| {
+                    l.strip_prefix(&format!(
+                        "gatewayd_upstream_responses_total{{backend=\"{b}\",status_class=\"{c}\"}} "
+                    ))
+                })
+                .map(|v| v.parse::<u64>().unwrap())
+        };
+        assert_eq!(count("a", "2xx"), Some(3));
+        assert_eq!(count("a", "3xx"), Some(1));
+        assert_eq!(count("a", "4xx"), Some(1));
+        assert_eq!(count("a", "5xx"), Some(1));
+        assert_eq!(count("a", "error"), Some(1));
+        assert_eq!(count("b", "2xx"), Some(1));
+        assert_eq!(
+            text.matches("gatewayd_upstream_responses_total{").count(),
+            6
+        );
+    }
+
+    #[test]
+    fn upstream_responses_obey_the_series_cap_and_pruning() {
+        let m = Metrics::new("t");
+        for i in 0..2 * MAX_SERIES {
+            for status in [200, 404, 503] {
+                m.observe(&Observation {
+                    backend_id: Some(leak(format!("b{i}"))),
+                    upstream_status: Some(status),
+                    ..obs(None, status)
+                });
+            }
+        }
+        assert!(m.series() <= MAX_SERIES, "{}", m.series());
+        let text = m.render();
+        assert!(text.contains(
+            "gatewayd_upstream_responses_total{backend=\"_other\",status_class=\"5xx\"}"
+        ));
+        m.retain_backends(&|b| b == "b0");
+        let text = m.render();
+        assert!(!text.contains("backend=\"b1\""));
+        assert!(
+            text.contains(
+                "gatewayd_upstream_responses_total{backend=\"b0\",status_class=\"2xx\"} 1"
+            )
+        );
+        assert!(m.series() < 16, "{}", m.series());
     }
 
     #[test]
