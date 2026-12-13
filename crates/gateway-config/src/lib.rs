@@ -12,8 +12,8 @@ mod route;
 mod structure;
 
 pub use compile::{
-    CompileContext, CompiledBackend, CompiledBackendRef, CompiledConfig, CompiledEndpoint,
-    CompiledListener, CompiledMatch, CompiledRoute, PathRule, compile_config,
+    CompileContext, CompiledBackend, CompiledBackendRef, CompiledBackendTls, CompiledConfig,
+    CompiledEndpoint, CompiledListener, CompiledMatch, CompiledRoute, PathRule, compile_config,
 };
 pub use error::{ConfigError, Problem, codes};
 pub use model::*;

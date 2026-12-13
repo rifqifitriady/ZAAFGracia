@@ -47,6 +47,7 @@ export interface GatewayConfig {
       upstream_header_ms: number;
       idle_ms: number;
       total_ms: number;
+      stream_idle_ms?: number;
     };
     backends: Backend[];
     routes: Route[];
