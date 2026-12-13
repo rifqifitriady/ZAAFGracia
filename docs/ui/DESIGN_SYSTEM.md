@@ -1,6 +1,6 @@
 # ZAAF Gracia — design system v0.2
 
-Diperbarui 12 Desember 2026. Keputusan pengguna: dashboard bergaya referensi Properties/Maintenance/Leasing dengan keluarga font DT. Keluarga yang ditemukan lokal adalah **DT Flow**. Ini spesifikasi implementasi, bukan klaim browser app selesai atau font asli screenshot telah diidentifikasi.
+Diperbarui 13 Desember 2026 ([redesign Desember 2026](REDESIGN_2026-12.md): token, layout dan asal tiap elemen). Keputusan pengguna: dashboard bergaya referensi Properties/Maintenance/Leasing dengan keluarga font DT. Keluarga yang ditemukan lokal adalah **DT Flow**. Ini spesifikasi implementasi, bukan klaim browser app selesai atau font asli screenshot telah diidentifikasi.
 
 ## 1. Arah visual dan konsep
 
@@ -16,15 +16,16 @@ Nilai adalah pilihan untuk ZAAF Gracia, diperkirakan dari karakter visual refere
 
 | Token | Nilai | Fungsi |
 |---|---|---|
-| canvas | `#F6F4FB` | Area kerja lavender sangat terang |
+| canvas | `#F3F2F7` | Area kerja abu-abu terang, sedikit ke arah violet |
 | surface | `#FFFFFF` | Kartu, tabel dan form |
 | surface-subtle | `#F0EBF9` | Header tabel dan area sekunder |
-| sidebar-top | `#35236B` | Navigasi atas |
-| sidebar-bottom | `#24164F` | Navigasi bawah |
+| sidebar-top | `#3B2190` | Isi sidebar ungu (solid, bukan gradient) |
+| sidebar-bottom | `#2C1870` | Panel inspector ungu dan state pressed di atas ungu |
+| sidebar-raised | `#4A2FA3` | Panel user di atas sidebar |
 | primary | `#6941C6` | Aksi utama dan focus |
 | primary-hover | `#5530AA` | Hover aksi utama |
 | selection | `#EDE5FA` | Selection pada permukaan terang |
-| sidebar-selection | `#5B438F` | Selection dengan teks putih pada sidebar |
+| sidebar-selection | `#5536B0` | Hover dengan teks putih pada sidebar; item aktif memakai tab warna canvas |
 | ink | `#201A32` | Teks utama |
 | muted | `#655B78` | Teks sekunder |
 | sidebar-muted | `#D2C8E8` | Label sekunder sidebar |
@@ -33,6 +34,10 @@ Nilai adalah pilihan untuk ZAAF Gracia, diperkirakan dari karakter visual refere
 | success | `#176B4A` | Status sukses dengan label/icon |
 | warning | `#805500` | Peringatan dengan label/icon |
 | danger | `#B42336` | Error dengan label/icon |
+| kpi-teal | `#0B7A99` | Kartu KPI listener, teks putih |
+| kpi-blue | `#2754F5` | Kartu KPI upstream, teks putih |
+| kpi-green | `#17804F` | Kartu KPI policy, teks putih |
+| kpi-lime | `#4D7C0F` | Kartu KPI plugin, teks putih |
 
 Warna status selalu disertai teks/icon. Badge sukses memakai teks success pada tint hijau terang; warning/danger memakai tint yang sesuai, dengan contrast diuji pada pasangan aktual. Teks sidebar sekunder memakai sidebar-muted, bukan opacity rendah. Border dekoratif boleh lembut; batas field/focus harus memenuhi kebutuhan kontras komponen.
 
@@ -57,11 +62,11 @@ File DTFlow-Regular/Medium/Semibold/Bold OTF ditemukan pada instalasi lokal. Imp
 | Elemen | Target awal |
 |---|---|
 | Spacing | 4/8/12/16/24/32 px |
-| Sidebar | 224–240 px di desktop |
+| Sidebar | 256 px, inset 16 px dari tepi jendela di desktop |
 | Workspace padding | 24–32 px desktop, 16 px mobile |
 | Grid gap | 20–24 px |
-| Card radius | 20–24 px |
-| Field/button radius | 10–12 px; pill hanya filter/badge |
+| Card radius | 20 px; panel sidebar/inspector 28 px |
+| Field/button radius | Field 12 px; tombol, search, badge dan filter berbentuk pill |
 | Table row | Minimal 52 px; metadata sekunder tidak dipadatkan tak terbaca |
 | Form/control | Tinggi lazim 40–44 px; target interaksi memenuhi WCAG termasuk pengecualian |
 | Shadow | Lembut dan tipis; tidak menjadi satu-satunya pembeda state |
@@ -101,3 +106,7 @@ Environment selector/promotion review, consumer plans/usage table dan HA/autosca
 ## 8. Navigation group v0.4
 
 **Reverse Proxy & Ingress Controller** menggunakan parent collapsible berlabel dua baris bila perlu, focus/expanded semantics dan active child yang terlihat. Tidak memakai icon-only atau font kecil untuk menghemat lebar. Dua belas submenu pada [menu specification](REVERSE_PROXY_INGRESS_MENU.md) memakai token/font/state yang sama; badges menunjukkan preview/unsupported/stale/source-owned, bukan status hijau dekoratif. Tidak ada perubahan palette/DT Flow pada v0.4.
+
+## 9. Redesign v0.5 (Desember 2026)
+
+Arah visual diperbarui atas permintaan pemilik dengan tiga referensi dashboard (Jobie, Flight, Smart Home); rincian dan alasannya ada di [REDESIGN_2026-12.md](REDESIGN_2026-12.md). Ringkas: sidebar ungu solid yang inset dan membulat, item aktif berupa tab warna canvas yang "memotong" sidebar, canvas abu-abu terang, kartu putih radius 20 px, tombol/badge/search berbentuk pill, deret kartu KPI berwarna dari jumlah draft nyata, baris daftar sebagai "tiket" dengan takik samping, dan panel inspector ungu. Gradient sidebar/banner pada §1 diganti warna solid. Ungu tetap warna utama dan DT Flow tetap satu-satunya font UI (ADR-009); tidak ada metrik runtime sebelum V7.

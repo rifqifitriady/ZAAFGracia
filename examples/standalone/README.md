@@ -2,7 +2,7 @@
 
 Konfigurasi JSON sudah dapat diperiksa dengan `gatewayd check` dan digunakan oleh `gatewayd explain` untuk pemilihan route offline. `gatewayd serve` menerapkan policy JWT dan limit lokal sejak V4, dan plugin Lua sejak V5. Contoh menargetkan loopback HTTP dan Service echo di port 9000. Route /api mengonfigurasi limit lokal 100 request/detik dengan burst 200. Ini bukan konfigurasi benchmark tanpa policy.
 
-Contoh Lua menyelesaikan plugin_root relatif terhadap lokasi file konfigurasi. Bundle add-header hanya mengubah header x-gateway. Direktori /run/gateway harus disiapkan operator/installer sebelum runtime dimulai; untuk pengembangan non-root ubah admin.socket_path ke direktori yang dapat ditulis.
+Contoh Lua menyelesaikan plugin_root relatif terhadap lokasi file konfigurasi. Bundle add-header hanya mengubah header x-gateway. Plugin dibatasi sandbox (budget 10 ms, 100 000 instruksi, 8 MiB; panggilan library string/tabel dibatasi ukuran dan biayanya; `string.dump`, `pack`, `packsize` dan `unpack` dihapus); lihat bagian Lua di README utama untuk batas lengkap dan ukuran `max_in_flight` terhadap `threads + queue_capacity`. Direktori /run/gateway harus disiapkan operator/installer sebelum runtime dimulai; untuk pengembangan non-root ubah admin.socket_path ke direktori yang dapat ditulis.
 
 Untuk produksi, bind/TLS/certificate dan batas resource harus ditetapkan operator; template ini tidak membuka trafik publik.
 
