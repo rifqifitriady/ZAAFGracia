@@ -19,11 +19,11 @@ export const GEOMETRY = {
   bottom: 16,
   rowGap: 20,
   clients: { x: 0, w: 88, h: 48 },
-  listener: { x: 128, w: 176, h: 84 },
-  gateway: { x: 352, w: 152, h: 168 },
-  route: { x: 552, w: 208, h: 96 },
+  listener: { x: 124, w: 184, h: 84 },
+  gateway: { x: 344, w: 144, h: 168 },
+  route: { x: 524, w: 208, h: 96 },
   /** Gap between routes and upstreams, wide enough for the weight labels. */
-  service: { x: 856, w: 224, header: 60, pad: 16 },
+  service: { x: 852, w: 260, header: 60, pad: 16 },
   instance: { h: 40, gap: 8 },
   /** Dotted box around all upstreams. */
   outerPad: 12,

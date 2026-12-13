@@ -317,6 +317,10 @@ export function OverviewPage() {
               <div>
                 <p className={styles.trafficLead}>{strings.disconnectedBanner}</p>
                 <p className={styles.quiet}>{t.trafficEmpty}</p>
+                <Link to="/traffic" className={styles.trafficLink}>
+                  {t.openTrafficMap}
+                  <ArrowRight aria-hidden="true" />
+                </Link>
               </div>
             </div>
           </section>
