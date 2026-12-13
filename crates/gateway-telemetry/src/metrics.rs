@@ -110,12 +110,37 @@ struct Inner {
     plugin_failures: BTreeMap<(String, &'static str), u64>,
 }
 
+/// Family names `render` writes itself (without `PREFIX`).
+const BUILT_IN: [&str; 13] = [
+    "build_info",
+    "requests_total",
+    "request_duration_seconds",
+    "stage_duration_seconds",
+    "upstream_response_seconds",
+    "overload_rejections_total",
+    "active_streams",
+    "reload_total",
+    "last_reload_timestamp_seconds",
+    "retained_generations",
+    "auth_rejections_total",
+    "rate_limited_total",
+    "plugin_failures_total",
+];
+
 /// Values read at scrape time. A separate lock: they are copied (cheap
 /// `Arc`s) and then called with no lock held.
 #[derive(Default, Clone)]
 struct Sources {
     plain: Vec<Source>,
     labelled: Vec<LabelledSource>,
+}
+
+impl Sources {
+    fn taken(&self, name: &str) -> bool {
+        BUILT_IN.contains(&name)
+            || self.plain.iter().any(|s| s.name == name)
+            || self.labelled.iter().any(|s| s.name == name)
+    }
 }
 
 /// Returns the map entry for `key`, or for `overflow()` once the regular
@@ -321,55 +346,72 @@ impl Metrics {
         inner.series -= before - inner.upstream_time.len();
     }
 
-    /// Adds an unlabelled gauge read at scrape time.
+    /// Adds an unlabelled gauge read at scrape time. Returns `false`, and
+    /// adds nothing, when `name` is already taken (see `register`).
     pub fn register_gauge(
         &self,
         name: &'static str,
         help: &'static str,
         read: impl Fn() -> f64 + Send + Sync + 'static,
-    ) {
-        self.register(name, help, "gauge", read);
+    ) -> bool {
+        self.register(name, help, "gauge", read)
     }
 
-    /// Adds an unlabelled counter read at scrape time.
+    /// Adds an unlabelled counter read at scrape time. Returns `false`, and
+    /// adds nothing, when `name` is already taken (see `register`).
     pub fn register_counter(
         &self,
         name: &'static str,
         help: &'static str,
         read: impl Fn() -> f64 + Send + Sync + 'static,
-    ) {
-        self.register(name, help, "counter", read);
+    ) -> bool {
+        self.register(name, help, "counter", read)
     }
 
+    /// A name registered twice, or one a built-in family uses, would repeat
+    /// its HELP/TYPE lines, and Prometheus then rejects the whole scrape. So
+    /// the first registration of a name wins and later ones are refused.
     fn register(
         &self,
         name: &'static str,
         help: &'static str,
         kind: &'static str,
         read: impl Fn() -> f64 + Send + Sync + 'static,
-    ) {
-        self.sources().plain.push(Source {
+    ) -> bool {
+        let mut sources = self.sources();
+        if sources.taken(name) {
+            return false;
+        }
+        sources.plain.push(Source {
             name,
             help,
             kind,
             read: Arc::new(read),
         });
+        true
     }
 
     /// Adds a gauge with one label (a configuration id) read at scrape time.
+    /// Returns `false`, and adds nothing, when `name` is already taken (see
+    /// `register`).
     pub fn register_labelled_gauge(
         &self,
         name: &'static str,
         help: &'static str,
         label: &'static str,
         read: impl Fn() -> Vec<(String, f64)> + Send + Sync + 'static,
-    ) {
-        self.sources().labelled.push(LabelledSource {
+    ) -> bool {
+        let mut sources = self.sources();
+        if sources.taken(name) {
+            return false;
+        }
+        sources.labelled.push(LabelledSource {
             name,
             help,
             label,
             read: Arc::new(read),
         });
+        true
     }
 
     /// The Prometheus text exposition (format 0.0.4).
@@ -448,7 +490,11 @@ impl Metrics {
                 "Time of the last reload attempt.",
                 "gauge",
             );
-            let _ = writeln!(out, "{PREFIX}last_reload_timestamp_seconds {seconds}");
+            let _ = writeln!(
+                out,
+                "{PREFIX}last_reload_timestamp_seconds {}",
+                Number(seconds)
+            );
         }
         if let Some(count) = inner.retained_generations {
             header(
@@ -496,24 +542,26 @@ impl Metrics {
         );
         for source in &sources.plain {
             header(&mut out, source.name, source.help, source.kind);
-            let _ = writeln!(out, "{PREFIX}{} {}", source.name, (source.read)());
+            let _ = writeln!(out, "{PREFIX}{} {}", source.name, Number((source.read)()));
         }
         for source in &sources.labelled {
             header(&mut out, source.name, source.help, "gauge");
             for (label, value) in (source.read)() {
                 let _ = writeln!(
                     out,
-                    "{PREFIX}{}{{{}=\"{}\"}} {value}",
+                    "{PREFIX}{}{{{}=\"{}\"}} {}",
                     source.name,
                     source.label,
-                    label_value(&label)
+                    label_value(&label),
+                    Number(value)
                 );
             }
         }
         for (name, help, value) in process_metrics() {
             let _ = writeln!(
                 out,
-                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}"
+                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {}",
+                Number(value)
             );
         }
         out
@@ -533,6 +581,21 @@ fn status_class(status: Option<u16>) -> &'static str {
         Some(400..=499) => "4xx",
         Some(500..=599) => "5xx",
         _ => "none",
+    }
+}
+
+/// A sample value in the exposition's spelling: `+Inf`, `-Inf` and `NaN`
+/// where Rust would write `inf`, `-inf` and `NaN`.
+struct Number(f64);
+
+impl std::fmt::Display for Number {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            v if v.is_nan() => f.write_str("NaN"),
+            f64::INFINITY => f.write_str("+Inf"),
+            f64::NEG_INFINITY => f.write_str("-Inf"),
+            v => write!(f, "{v}"),
+        }
     }
 }
 
@@ -569,7 +632,9 @@ fn histograms(
         let _ = writeln!(
             out,
             "{PREFIX}{name}_bucket{{{label}=\"{key}\",le=\"+Inf\"}} {}\n{PREFIX}{name}_sum{{{label}=\"{key}\"}} {}\n{PREFIX}{name}_count{{{label}=\"{key}\"}} {}",
-            h.count, h.sum, h.count
+            h.count,
+            Number(h.sum),
+            h.count
         );
     }
 }
@@ -862,6 +927,34 @@ mod tests {
                  max={max:?}; 4x50k observes took {wall:?}"
             );
         }
+    }
+
+    #[test]
+    fn duplicate_metric_names_are_rejected() {
+        let m = Metrics::new("t");
+        m.register_gauge("in_flight", "Requests in flight.", || 1.0);
+        m.register_counter("in_flight", "Again.", || 2.0);
+        m.register_labelled_gauge("in_flight", "Again.", "id", Vec::new);
+        // A built-in family name is taken too.
+        m.register_gauge("requests_total", "Clash.", || 3.0);
+        let text = m.render();
+        // A second HELP/TYPE for one name fails the whole scrape.
+        assert_eq!(text.matches("# TYPE gatewayd_in_flight ").count(), 1);
+        assert!(text.contains("gatewayd_in_flight 1\n"));
+        assert_eq!(text.matches("# TYPE gatewayd_requests_total ").count(), 1);
+        assert!(!text.contains("gatewayd_requests_total 3"));
+    }
+
+    #[test]
+    fn special_values_use_the_prometheus_spelling() {
+        let m = Metrics::new("t");
+        m.register_gauge("up_inf", "Test.", || f64::INFINITY);
+        m.register_gauge("down_inf", "Test.", || f64::NEG_INFINITY);
+        m.register_gauge("nan", "Test.", || f64::NAN);
+        let text = m.render();
+        assert!(text.contains("gatewayd_up_inf +Inf\n"), "{text}");
+        assert!(text.contains("gatewayd_down_inf -Inf\n"));
+        assert!(text.contains("gatewayd_nan NaN\n"));
     }
 
     #[test]
