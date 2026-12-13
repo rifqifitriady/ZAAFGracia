@@ -100,6 +100,17 @@ mod tests {
     }
 
     #[test]
+    fn routes_backends_and_limits_are_hot() {
+        let active = compile(&doc());
+        let mut changed = doc();
+        changed["spec"]["routes"][0]["matches"][0]["path"]["value"] = json!("/v2");
+        changed["spec"]["backends"][0]["endpoints"][0]["address"] = json!("127.0.0.1:9001");
+        changed["spec"]["limits"]["max_body_bytes"] = json!(1024);
+        changed["spec"]["timeouts"]["total_ms"] = json!(5000);
+        assert!(restart_required(&active, &compile(&changed)).is_empty());
+    }
+
+    #[test]
     fn listener_admin_and_metrics_changes_need_a_restart() {
         let active = compile(&doc());
         let mut changed = doc();
@@ -124,6 +135,60 @@ mod tests {
                 .iter()
                 .all(|p| !p.message.contains("18081") && !p.message.contains("/run/other"))
         );
+    }
+
+    fn https_doc() -> Value {
+        let mut doc = doc();
+        doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+        doc["spec"]["listeners"][0]["tls"] = json!({
+            "certificate_file": "/etc/gateway/a.pem",
+            "private_key_file": "/etc/gateway/a.key",
+        });
+        doc
+    }
+
+    #[test]
+    fn renaming_a_listener_needs_a_restart() {
+        let active = compile(&doc());
+        let mut changed = doc();
+        changed["spec"]["listeners"][0]["id"] = json!("renamed");
+        changed["spec"]["routes"][0]["listener_id"] = json!("renamed");
+        assert_eq!(
+            pointers(&restart_required(&active, &compile(&changed))),
+            ["/spec/listeners/0/id"]
+        );
+    }
+
+    #[test]
+    fn switching_a_listener_to_tls_needs_a_restart() {
+        let active = compile(&doc());
+        assert_eq!(
+            pointers(&restart_required(&active, &compile(&https_doc()))),
+            ["/spec/listeners/0/protocol", "/spec/listeners/0/tls"]
+        );
+        // And back: the protocol and the dropped tls block both need one.
+        assert_eq!(
+            pointers(&restart_required(&compile(&https_doc()), &active)),
+            ["/spec/listeners/0/protocol", "/spec/listeners/0/tls"]
+        );
+    }
+
+    #[test]
+    fn changing_a_certificate_or_key_path_needs_a_restart() {
+        let active = compile(&https_doc());
+        let mut cert = https_doc();
+        cert["spec"]["listeners"][0]["tls"]["certificate_file"] = json!("/etc/gateway/b.pem");
+        assert_eq!(
+            pointers(&restart_required(&active, &compile(&cert))),
+            ["/spec/listeners/0/tls"]
+        );
+        let mut key = https_doc();
+        key["spec"]["listeners"][0]["tls"]["private_key_file"] = json!("/etc/gateway/b.key");
+        assert_eq!(
+            pointers(&restart_required(&active, &compile(&key))),
+            ["/spec/listeners/0/tls"]
+        );
+        assert!(restart_required(&active, &compile(&https_doc())).is_empty());
     }
 
     #[test]
