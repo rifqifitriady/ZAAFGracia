@@ -14,6 +14,9 @@ import pytest
 
 from conftest import REPO, backend, gatewayd_bin, make_config
 
+# The JWKS fixtures and helpers of the V4 policy tests (spec V4, section 3).
+from test_policy import get, jwks, jwt_policy, signing_key, trust, wait_for  # noqa: F401
+
 HOST = {"host": "api.localhost"}
 
 MANIFEST = {
@@ -189,3 +192,45 @@ def test_unusable_bundles_stop_serve_before_binding(echo, port, tmp_path, case, 
     assert str(tmp_path) not in error["message"]
     assert b'"event":"starting"' not in result.stderr
     assert port_is_free(port)
+
+
+def test_policies_run_before_plugins(start_gateway, echo, port, tmp_path, jwks, trust, signing_key):
+    """A route that binds a JWT policy and plugins: a refused request never
+    runs a plugin, an accepted one does (spec V5 section 2: route, policies,
+    plugins, upstream)."""
+    root = tmp_path / "bundles"
+    write_bundle(root, "tag", set_header("x-plugin-ran", "yes"))
+    write_bundle(root, "boom", "return { before_upstream = function() error('boom') end }")
+    up = echo()
+    config = with_plugin(make_config(port, [backend("echo", up.address)]), str(root), "tag")
+    spec = config["spec"]
+    spec["policies"] = [jwt_policy(jwks.url)]
+    spec["plugins"].append({"id": "boom", "bundle": "boom", "config": {}})
+    spec["routes"][0]["policy_ids"] = ["jwt"]
+    # The /plain route from `with_plugin` becomes /fail: JWT plus a plugin
+    # that would answer 500 if it ever ran.
+    spec["routes"][1].update(id="fail", policy_ids=["jwt"], plugin_ids=["boom"])
+    spec["routes"][1]["matches"][0]["path"]["value"] = "/fail"
+    gw = start_gateway(config, env=trust)
+    token = signing_key.token("alice")
+
+    # With a valid token the policy accepts and the plugin header reaches the upstream.
+    ok = wait_for(lambda: (resp := get(gw, token, "/api/orders")).status_code == 200 and resp)
+    assert ["x-plugin-ran", "yes"] in upstream_headers(ok)
+
+    # Without a token the policy answers 401 before any plugin runs: /fail
+    # would otherwise be 500, and the upstream (which would echo the plugin
+    # header) is never called.
+    for path in ["/api/orders", "/fail"]:
+        r = get(gw, None, path)
+        assert r.status_code == 401, (path, r.text)
+        assert r.json()["code"] == "unauthorized"
+    refused = [e for e in gw.access_log(until=lambda lines: sum(e["status"] == 401 for e in lines) >= 2)
+               if e["status"] == 401]
+    assert len(refused) == 2
+    assert all(e["backend_id"] is None and e["error"] == "unauthorized" for e in refused), refused
+
+    # The failing plugin is bound and runs once the policy accepts.
+    r = get(gw, token, "/fail")
+    assert r.status_code == 500
+    assert r.json()["code"] == "plugin_failed"
