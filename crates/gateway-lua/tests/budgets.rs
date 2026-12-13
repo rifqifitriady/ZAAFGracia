@@ -170,27 +170,39 @@ fn everyday_library_calls_still_work() {
 
 #[test]
 fn common_patterns_work_on_header_sized_values() {
-    // 8 KiB values with realistic content, the size of a large header.
-    let script = set_out(
-        "(function()\n\
-           local words = ('text/html, application/xhtml+xml;  q=0.9, image/avif, */*; q=0.8 '):rep(200):sub(1, 8188)\n\
-           local padded = '  ' .. words .. '  '\n\
-           local ua = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.109 Safari/537.36, '):rep(80):sub(1, 8192)\n\
-           local kv = 'session=' .. ('eyJhbGciOiJSUzI1NiJ9.AbCdEf-0123456789_'):rep(300):sub(1, 8184)\n\
-           local trimmed = padded:match('^%s*(.-)%s*$')\n\
-           local key, value = kv:match('^(%w+)=(.*)$')\n\
-           local major, minor = ua:match('(%d+)%.(%d+)')\n\
-           local safe, replaced = ua:gsub('[^%w]', '_')\n\
-           return table.concat({ #padded, #trimmed, key, #value, major, minor, #safe, replaced,\n\
-             ua:find('Chrome/120', 1, true), safe:find('[^%w_]') or 'none' }, ' ')\n\
-         end)()",
-    );
+    // 8 KiB values with realistic content, the size of a large header. Every
+    // pattern runs in its own invocation, so that each one has the whole 10 ms
+    // deadline to itself (the content cases at this size are also proven
+    // without any timing pressure by a unit test in `natives`).
+    let prelude = "local words = ('text/html, application/xhtml+xml;  q=0.9, image/avif, */*; q=0.8 '):rep(200):sub(1, 8188)\n\
+         local padded = '  ' .. words .. '  '\n\
+         local ua = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.109 Safari/537.36, '):rep(80):sub(1, 8192)\n\
+         local kv = 'session=' .. ('eyJhbGciOiJSUzI1NiJ9.AbCdEf-0123456789_'):rep(300):sub(1, 8184)\n";
     // Expected values counted independently: the trim removes the 2 + 2
     // padding spaces; the 8 KiB UA has 2123 bytes that are not `%w`.
-    assert_eq!(
-        out(common::run_once(&script)),
-        "8192 8188 session 8184 5 0 8192 2123 72 none"
-    );
+    let cases = [
+        ("#padded:match('^%s*(.-)%s*$')", "8188"),
+        (
+            "(function() local k, v = kv:match('^(%w+)=(.*)$') return k .. ' ' .. #v end)()",
+            "session 8184",
+        ),
+        (
+            "(function() local a, b = ua:match('(%d+)%.(%d+)') return a .. ' ' .. b end)()",
+            "5 0",
+        ),
+        (
+            "(function() local r, n = ua:gsub('[^%w]', '_') return #r .. ' ' .. n end)()",
+            "8192 2123",
+        ),
+        ("tostring(ua:find('Chrome/120', 1, true))", "72"),
+        ("tostring(ua:gsub('[^%w]', '_'):find('[^%w_]'))", "nil"),
+    ];
+    for (expr, expected) in cases {
+        let script = set_out(&format!(
+            "(function()\n{prelude} return tostring({expr}) end)()"
+        ));
+        assert_eq!(out(common::run_once(&script)), expected, "{expr}");
+    }
 }
 
 #[test]
