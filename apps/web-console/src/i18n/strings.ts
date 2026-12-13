@@ -202,6 +202,47 @@ export const strings = {
     cancel: 'Cancel',
   },
 
+  // Local console mode (U2): served by zaaf-console with gatewayd behind it.
+  local: {
+    // VERBATIM (docs/superpowers/specs/2026-12-13-core-v3-and-console-u2-design.md §4.6)
+    workspaceContext: 'Local console · source: file · gateway not running',
+    localDraft: 'Local draft',
+    gatewayNotRunning: 'Gateway not running',
+    draftUnchanged: 'Draft matches base file',
+    signedInAs: (user: string) => `Signed in as ${user}`,
+    logout: 'Log out',
+    resetToBase: 'Reset to base file',
+    resetConfirmTitle: 'Reset the draft to the base file?',
+    resetConfirmBody: 'All changes in this draft will be lost. The base file itself is not changed.',
+    connecting: 'Connecting to the local console…',
+    loadFailed: (message: string) => `The local console could not load the draft: ${message}`,
+    retry: 'Try again',
+  },
+
+  auth: {
+    signInTitle: 'Sign in to ZAAF Gracia',
+    signInIntro: 'Local console administrator.',
+    username: 'Username',
+    password: 'Password',
+    signIn: 'Sign in',
+    signingIn: 'Signing in…',
+    invalidCredentials: 'Incorrect username or password.',
+    locked: (seconds: number) => `Too many failed attempts. Try again in ${seconds} seconds.`,
+    sessionEnded: 'Your session ended. Sign in again.',
+    changeTitle: 'Change the default password',
+    changeIntro: 'The console stays locked until the default password is replaced.',
+    currentPassword: 'Current password',
+    newPassword: 'New password',
+    confirmPassword: 'Repeat the new password',
+    passwordRules: 'At least 12 characters. It cannot be the default password or your current password.',
+    tooShort: 'The new password must be at least 12 characters long.',
+    mismatch: 'The two new passwords are different.',
+    wrongCurrent: 'The current password is incorrect.',
+    change: 'Change password',
+    changing: 'Changing…',
+    unexpected: (message: string) => `Something went wrong: ${message}`,
+  },
+
   planned: {
     badge: 'Planned',
     intro: 'This area is not available yet. Nothing on this page changes the configuration.',
