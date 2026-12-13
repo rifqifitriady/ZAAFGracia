@@ -3,7 +3,7 @@ mod common;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gateway_policy::{JwtError, JwtRules, KeySet, MAX_TOKEN_BYTES, bearer_token, validate};
-use openssl::hash::MessageDigest;
+use openssl::hash::{MessageDigest, hash};
 use openssl::pkey::{PKey, Private};
 use openssl::sign::Signer;
 use serde_json::{Value, json};
@@ -113,6 +113,40 @@ fn rejects_a_forged_signature() {
     c["sub"] = json!("admin");
     parts[1] = common::b64(&serde_json::to_vec(&c).unwrap());
     assert_eq!(check(&f, &parts.join(".")), Err(JwtError::BadSignature));
+}
+
+#[test]
+fn rejects_forgery_with_exponent_one() {
+    // With e = 1, s^e mod n == s: the "signature" is the PKCS#1 v1.5
+    // encoding of the digest, which anyone can build without a private key.
+    let f = fixture();
+    let n = f.key.rsa().unwrap().n().to_vec();
+    let mut weak = common::jwk(&f.key, "weak");
+    weak["e"] = json!(common::b64(&[1]));
+    let keys = KeySet::parse(&common::jwks(&[common::jwk(&f.key, "k1"), weak])).unwrap();
+    let h = json!({ "alg": "RS256", "kid": "weak" });
+    let mut c = claims();
+    c["sub"] = json!("admin");
+    let input = format!(
+        "{}.{}",
+        common::b64(&serde_json::to_vec(&h).unwrap()),
+        common::b64(&serde_json::to_vec(&c).unwrap())
+    );
+    let digest = hash(MessageDigest::sha256(), input.as_bytes()).unwrap();
+    let digest_info: [u8; 19] = [
+        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+        0x05, 0x00, 0x04, 0x20,
+    ];
+    let mut em = vec![0x00, 0x01];
+    em.resize(n.len() - 1 - digest_info.len() - digest.len(), 0xff);
+    em.push(0x00);
+    em.extend_from_slice(&digest_info);
+    em.extend_from_slice(&digest);
+    let token = format!("{input}.{}", common::b64(&em));
+    assert_eq!(
+        validate(&token, &f.rules, &keys, at(NOW)),
+        Err(JwtError::UnknownKeyId)
+    );
 }
 
 #[test]
