@@ -323,6 +323,7 @@ fn backend_server_name_must_be_a_dns_name() {
         "*.internal",
         "bad_name.internal",
         "[::1]",
+        "10.0.0.1",
     ] {
         let mut doc = common::minimal();
         doc["spec"]["backends"][0]["tls"] = json!({ "enabled": true, "server_name": name });

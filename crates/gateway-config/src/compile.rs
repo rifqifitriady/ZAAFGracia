@@ -2,7 +2,7 @@
 //! predicates, and precomputes the deterministic route precedence order.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::error::{ConfigError, Problem, codes};
 use crate::model::*;
@@ -219,7 +219,7 @@ pub fn compile_config(
             }
         }
         let tls = match b.tls.server_name.as_deref() {
-            Some(name) if b.tls.enabled => match normalise_route_hostname(name) {
+            Some(name) if b.tls.enabled => match normalise_sni(name) {
                 Ok(server_name) => Some(CompiledBackendTls {
                     server_name,
                     ca_file: b.tls.ca_file.clone(),
@@ -499,6 +499,17 @@ fn normalise_route_hostname(raw: &str) -> Result<String, &'static str> {
     } else {
         Err("hostname must be DNS labels of letters, digits and hyphens")
     }
+}
+
+/// SNI is a DNS name only (RFC 6066 forbids IP literals, and OpenSSL host
+/// matching checks DNS names), so dotted IPv4 literals are refused on top of
+/// the route-hostname rules.
+fn normalise_sni(raw: &str) -> Result<String, &'static str> {
+    let host = normalise_route_hostname(raw)?;
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return Err("server_name must not be an IP address");
+    }
+    Ok(host)
 }
 
 /// Parses `host:port` where host is a DNS name, IPv4 literal or bracketed
