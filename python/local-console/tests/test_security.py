@@ -50,3 +50,42 @@ def test_security_headers(make_client) -> None:
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["x-frame-options"] == "DENY"
     assert response.headers["referrer-policy"] == "no-referrer"
+
+
+def test_csrf_header_absent_is_refused(make_client) -> None:
+    client = make_client()
+    response = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    assert response.status_code == 403
+    assert response.json()["code"] == "csrf_header_missing"
+
+
+def test_origin_null_is_refused(make_client) -> None:
+    client = make_client()
+    response = client.post(
+        "/api/auth/login", json={"username": "admin", "password": "admin123"}, headers={**CSRF, "Origin": "null"}
+    )
+    assert response.status_code == 403
+    assert response.json()["code"] == "forbidden_origin"
+
+
+def test_ipv6_and_trailing_dot_hosts_are_refused(make_client) -> None:
+    client = make_client()
+    for host in ("[::1]:8090", "127.0.0.1.:8090", "localhost.:8090"):
+        response = client.get("/api/auth/session", headers={"Host": host})
+        assert response.status_code == 403
+        assert response.json()["code"] == "forbidden_host"
+
+
+def test_early_refusals_carry_the_security_headers(make_client) -> None:
+    client = make_client()
+    refusals = [
+        client.get("/api/auth/session", headers={"Host": "evil.example:8090"}),
+        client.get("/api/auth/session", headers={"Origin": "http://evil.example"}),
+        client.post("/api/auth/login", json={}),
+    ]
+    for response in refusals:
+        assert response.status_code == 403
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["x-frame-options"] == "DENY"
+        assert response.headers["referrer-policy"] == "no-referrer"
+        assert response.headers["cache-control"] == "no-store"

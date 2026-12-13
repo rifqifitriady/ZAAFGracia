@@ -82,12 +82,12 @@ def get_session(request: Request, _: Annotated[Session, Depends(current_session)
 @router.post("/login")
 def login(request: Request, response: Response, body: LoginBody) -> dict[str, object]:
     svc = services(request)
-    retry_after = svc.throttle.retry_after(body.username)
+    # Check and reserve in one step: the slow verification must not be reachable by a parallel burst.
+    retry_after = svc.throttle.begin_attempt(body.username)
     if retry_after is not None:
         raise _locked(retry_after)
     user = svc.auth.verify(body.username, body.password)
     if user is None:
-        svc.throttle.record_failure(body.username)
         raise Problem(401, "invalid_credentials", "Incorrect username or password.")
     svc.throttle.record_success(body.username)
     old = request.cookies.get(COOKIE_NAME)
@@ -113,16 +113,18 @@ def change_password(
     session: Annotated[Session, Depends(current_session)],
 ) -> dict[str, object]:
     svc = services(request)
-    retry_after = svc.throttle.retry_after(session.username)
+    retry_after = svc.throttle.begin_attempt(session.username)
     if retry_after is not None:
         raise _locked(retry_after)
     try:
         user = svc.auth.change_password(body.current_password, body.new_password)
     except InvalidCurrentPassword:
-        svc.throttle.record_failure(session.username)
         raise Problem(400, "invalid_current_password", "The current password is incorrect.") from None
     except PasswordPolicyError as error:
+        # The current password was right (it is checked first), so this is not a guessing attempt.
+        svc.throttle.record_success(session.username)
         raise Problem(400, "password_policy", "The new password is not allowed.", str(error)) from None
+    svc.throttle.record_success(session.username)
     # Rotate: every existing session (this one included) ends; this browser gets a new one.
     svc.sessions.delete_all()
     _set_cookie(response, svc.sessions.create(user.username))

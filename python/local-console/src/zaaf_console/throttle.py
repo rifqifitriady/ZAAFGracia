@@ -39,23 +39,45 @@ class LoginThrottle:
                 return None
             return math.ceil(remaining)
 
-    def record_failure(self, username: str) -> None:
+    def begin_attempt(self, username: str) -> int | None:
+        """Atomically check the lock and, when free, reserve one attempt as a failure up front.
+
+        Returns the whole seconds to wait when `username` is locked. Otherwise it counts the attempt as a
+        failure right away (the 5th reservation locks immediately, so at most 5 slow verifications can be
+        running per window however many requests arrive at once) and returns None. The caller must call
+        `record_success` when the verification succeeds; a failure needs no second call.
+        """
+        key = _key(username)
         with self._lock:
             now = self._clock()
-            if len(self._entries) >= MAX_TRACKED_USERNAMES:
-                # Only entries that are neither locked nor recent may go. Dropping a recent partial
-                # count would let an attacker reset a username's count by flooding other usernames.
-                # Memory stays bounded by the rate of failed (argon2-verified) sign-ins: at most
-                # that many entries can be younger than LOCK_SECONDS.
-                self._entries = {k: e for k, e in self._entries.items() if not _is_stale(e, now)}
-            key = _key(username)
             entry = self._entries.get(key)
-            if entry is None or _is_stale(entry, now):
-                entry = self._entries[key] = _Entry()
-            entry.failures += 1
-            entry.last_failure = now
-            if entry.failures >= MAX_FAILURES:
-                entry.locked_until = now + LOCK_SECONDS
+            if entry is not None and entry.locked_until != 0.0:
+                remaining = entry.locked_until - now
+                if remaining > 0:
+                    return math.ceil(remaining)
+                del self._entries[key]
+            self._count_failure(key, now)
+            return None
+
+    def record_failure(self, username: str) -> None:
+        with self._lock:
+            self._count_failure(_key(username), self._clock())
+
+    def _count_failure(self, key: str, now: float) -> None:
+        """Counts one failure for `key`. The caller holds the lock."""
+        if len(self._entries) >= MAX_TRACKED_USERNAMES:
+            # Only entries that are neither locked nor recent may go. Dropping a recent partial
+            # count would let an attacker reset a username's count by flooding other usernames.
+            # Memory stays bounded by the rate of counted attempts: at most that many entries
+            # can be younger than LOCK_SECONDS.
+            self._entries = {k: e for k, e in self._entries.items() if not _is_stale(e, now)}
+        entry = self._entries.get(key)
+        if entry is None or _is_stale(entry, now):
+            entry = self._entries[key] = _Entry()
+        entry.failures += 1
+        entry.last_failure = now
+        if entry.failures >= MAX_FAILURES:
+            entry.locked_until = now + LOCK_SECONDS
 
     def record_success(self, username: str) -> None:
         with self._lock:
