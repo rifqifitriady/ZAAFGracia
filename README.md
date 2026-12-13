@@ -13,9 +13,11 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | `gatewayd check`: strict parse, schema constraints, semantic compile, JSON pointer errors | Implemented (V1) |
 | `gatewayd explain`: static route selection (host, method, Exact/PathPrefix, headers, query) | Implemented (V1) |
 | `gatewayd serve`: HTTP/1.1 and h2c downstream, HTTP/1.1 and h2c upstream, weighted round-robin, connection reuse | Implemented (V2) |
-| Gateway errors 400 `bad_request`, 404 `no_route`, 413, 431, 502, 503 `overloaded`, 504; JSON access log on stderr | Implemented (V2) |
-| Request hygiene: dot-segment paths (`.`, `..`, `%2e` forms) rejected with 400; client `X-Forwarded-For`/`Forwarded` stripped and `X-Forwarded-For` set to the peer IP | Implemented (V2) |
-| HTTPS listeners, upstream TLS, gRPC/WebSocket/SSE guarantees | Not yet (V3); `serve` refuses TLS configs |
+| Gateway errors 400 `bad_request`, 404 `no_route`, 413, 431, 502 (`upstream_unavailable`, `upstream_invalid`, `upstream_tls`), 503 `overloaded`, 504; JSON access log on stderr | Implemented (V2, `upstream_tls` V3) |
+| Request hygiene: dot-segment paths (`.`, `..`, `%2e` forms, also before a `;` or `%3b` parameter such as `..;`) rejected with 400; client `X-Forwarded-For`/`Forwarded` stripped and `X-Forwarded-For` set to the peer IP | Implemented (V2, `;` forms V3) |
+| HTTPS listeners: certificate chain and key loaded and checked at startup (`TLS_UNAVAILABLE` exit 3, `TLS_INVALID` exit 1, before binding); ALPN `h2` + `http/1.1` when `http2` is true | Implemented (V3) |
+| Upstream TLS: SNI = `server_name`, chain and hostname always verified, `ca_file` or the system trust store, ALPN from `backend.protocol`; failures are 502 `upstream_tls` | Implemented (V3) |
+| gRPC (unary, client, server and bidi streaming; status, trailers, `grpc-timeout` and cancellation forwarded), WebSocket, SSE; `timeouts.stream_idle_ms` (default 300000) for streams | Implemented (V3) |
 | JWT and local rate limit | Not yet (V4); `serve` refuses routes that bind policies |
 | Lua plugins | Not yet (V5); `serve` refuses routes that bind plugins |
 | Reload and admin socket | Not yet (V6); `admin.socket_path` is reported as a `NOT_ENFORCED` warning at startup |
@@ -54,6 +56,7 @@ target/release/gatewayd serve --config examples/standalone/gateway-minimal.json
 
 ### Startup, readiness and failure behaviour
 
+- Listener certificates and keys and upstream `ca_file` bundles are read once at startup. A missing or unreadable file fails with `TLS_UNAVAILABLE` (exit 3); a file that is not PEM, a key that does not match its certificate, or an expired certificate fails with `TLS_INVALID` (exit 1). Listener files are loaded before any socket is bound. Private keys must be unencrypted PEM: a passphrase-protected key is not supported and fails with `TLS_INVALID`. `check` validates their shape only and never reads them. Replacing a certificate requires a restart (hot reload is planned for V6).
 - Listener ports are probed and held until just before Pingora binds. A busy or overlapping listener address (for example `0.0.0.0:P` together with `127.0.0.1:P`) fails with `LISTENER_UNAVAILABLE` and exit 3.
 - Once every listener accepts TCP connections, the gateway logs one `{"event":"ready"}` line. If that does not happen within 35 s it fails with `LISTENER_UNAVAILABLE` and exit 3.
 - A panic is fatal (exit 3, one safe log line) only before readiness and on the access-log thread. After readiness a panic drops only its own connection.
@@ -61,11 +64,15 @@ target/release/gatewayd serve --config examples/standalone/gateway-minimal.json
 ### Known limitations
 
 - `timeouts.total_ms` is `NOT_ENFORCED`: Pingora 0.9.1 has no per-request deadline.
-- `upstream_header_ms` is applied as Pingora's per-read timeout, so it also bounds gaps between upstream body chunks.
+- Stream timeouts are chosen from the request, because Pingora 0.9.1 fixes the upstream read timeout before the request is sent. A request with `Upgrade: websocket`, `content-type: application/grpc*` or `Accept: text/event-stream` uses `timeouts.stream_idle_ms` (default 300000) as the upstream read timeout for the wait for the response head and for every upstream read, and as the HTTP/1 downstream read timeout. Idle is enforced per direction. Every other request uses `upstream_header_ms` for the head and between upstream body chunks, so a streaming response to a request without those signals is cut after `upstream_header_ms` of silence.
+- Any client can opt into the long timeout by sending `Accept: text/event-stream`, so such a request can hold an in-flight permit for up to `stream_idle_ms` against a hung upstream. An upgraded WebSocket connection holds one `max_in_flight` permit for its whole lifetime.
+- WebSocket bytes after a 101 are not counted against `max_body_bytes`. A gRPC request stream is a request body and still is: raise the route's `max_body_bytes` for long client streams.
+- HTTP/1 response trailers are not forwarded (Pingora 0.9.1). gRPC trailers travel over HTTP/2 and are forwarded.
+- Upstream TLS verification cannot be disabled. `tls.server_name` must be a DNS name (no IP literal, port, wildcard or underscore), because an empty or odd SNI would weaken verification. Connection pools are kept separate per backend (keyed by backend id and its `ca_file` certificates), so one backend's trust roots never serve another. A handshake or verification failure is 502 `upstream_tls`; a handshake timeout is 504 `upstream_timeout`.
 - SIGINT stops immediately without draining; only SIGTERM drains.
 - A microsecond race remains between releasing the probe sockets and Pingora's bind. Follow-up: hand the probed file descriptors to Pingora through its `ListenFds` API.
 - Pingora 0.9.1 has no read timeout on HTTP/2 downstream request bodies; a trickling h2c body holds an in-flight slot until `upstream_header_ms` fires.
-- Path parameters such as `..;` are not treated as dot segments yet.
+- Path hygiene models one level of percent-decoding: `%2e` forms and `;`/`%3b` parameter forms of dot segments are rejected with 400, but double-encoded forms such as `%252e` and backslashes are forwarded raw.
 
 ## Test
 
