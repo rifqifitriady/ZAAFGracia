@@ -3,6 +3,7 @@
 
 mod access_log;
 mod capability;
+mod jwks_refresh;
 mod limits;
 mod policy_step;
 mod proxy;
@@ -15,6 +16,7 @@ pub use access_log::{ACCESS_LOG_THREAD, AccessLog};
 pub use capability::{
     CAPABILITY_UNAVAILABLE, NOT_ENFORCED, startup_warnings, unavailable_capabilities,
 };
+pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefresher};
 pub use limits::{InFlight, InFlightPermit, request_head_bytes};
 pub use proxy::{GatewayProxy, RequestCtx, classify};
 pub use server::{
