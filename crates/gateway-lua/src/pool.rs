@@ -224,13 +224,17 @@ mod tests {
 
     #[test]
     fn a_job_that_waited_too_long_is_expired_not_run() {
-        let pool = Pool::start("t", vec![TestWorker], 4, Duration::from_millis(20), JOIN).unwrap();
+        // The blocker is queued under the same timeout, so the timeout must
+        // be long enough for even a slow, descheduled worker to take it
+        // (it is not a measurement: the second job simply waits twice as long).
+        let timeout = Duration::from_millis(500);
+        let pool = Pool::start("t", vec![TestWorker], 4, timeout, JOIN).unwrap();
         let (done, results) = channel();
         let (blocker, started, release) = blocking(&done);
         assert!(pool.submit(blocker).is_ok());
         started.recv().unwrap();
         assert!(pool.submit(quick(&done)).is_ok());
-        std::thread::sleep(Duration::from_millis(100)); // longer than the 20 ms queue timeout
+        std::thread::sleep(timeout * 2); // the queued job waits past its timeout
         release.send(()).unwrap();
         assert_eq!(results.recv().unwrap(), "ran");
         assert_eq!(results.recv().unwrap(), "expired");
