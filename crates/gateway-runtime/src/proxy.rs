@@ -16,6 +16,8 @@ use pingora::{Error, ErrorSource, ErrorType, Result};
 use serde_json::json;
 
 use crate::access_log::AccessLog;
+use crate::deadline::Deadline;
+use crate::lifecycle::Lifecycle;
 use crate::limits::{InFlight, InFlightPermit, request_head_bytes};
 use crate::plugin_step;
 use crate::policy_step;
@@ -63,6 +65,10 @@ pub struct RequestCtx {
     header_mutations: Vec<gateway_lua::HeaderMutation>,
     /// Set by the policy step when the route's JWT policy accepted the token.
     identity: Option<Identity>,
+    /// Reload drain checks (V6).
+    lifecycle: Lifecycle,
+    /// Total request deadline (V7).
+    deadline: Deadline,
     _permit: Option<InFlightPermit>,
 }
 
@@ -86,6 +92,8 @@ impl ProxyHttp for GatewayProxy {
             stream: false,
             header_mutations: Vec::new(),
             identity: None,
+            lifecycle: Lifecycle,
+            deadline: Deadline::none(),
             _permit: None,
         }
     }
@@ -175,6 +183,8 @@ impl ProxyHttp for GatewayProxy {
         _end_of_stream: bool,
         ctx: &mut RequestCtx,
     ) -> Result<()> {
+        ctx.lifecycle.check_chunk()?;
+        ctx.deadline.check()?;
         // After a 101 the bytes are WebSocket frames, not a request body.
         if session.was_upgraded() {
             return Ok(());
@@ -255,6 +265,18 @@ impl ProxyHttp for GatewayProxy {
         ctx: &mut RequestCtx,
     ) -> Result<()> {
         response.insert_header("x-request-id", ctx.request_id.as_str())
+    }
+
+    fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        _body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut RequestCtx,
+    ) -> Result<Option<Duration>> {
+        ctx.lifecycle.check_chunk()?;
+        ctx.deadline.check()?;
+        Ok(None)
     }
 
     fn fail_to_connect(

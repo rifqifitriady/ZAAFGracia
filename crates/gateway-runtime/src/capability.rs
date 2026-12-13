@@ -22,13 +22,25 @@ pub fn unavailable_capabilities(_config: &CompiledConfig) -> Vec<Problem> {
 
 /// Configured values that are accepted but not applied yet.
 pub fn startup_warnings(config: &CompiledConfig) -> Vec<Problem> {
+    let mut warnings = admin_warnings(config);
+    warnings.extend(telemetry_warnings(config));
+    warnings.extend(other_warnings(config));
+    warnings
+}
+
+/// Admin socket settings this build does not apply (owned by V6).
+pub fn admin_warnings(_config: &CompiledConfig) -> Vec<Problem> {
+    vec![Problem::new(
+        NOT_ENFORCED,
+        "/spec/admin/socket_path",
+        "the admin socket is not opened by this build (planned for V6)",
+    )]
+}
+
+/// Telemetry and deadline settings this build does not apply (owned by V7).
+pub fn telemetry_warnings(config: &CompiledConfig) -> Vec<Problem> {
     let spec = &config.native.spec;
     let mut warnings = vec![
-        Problem::new(
-            NOT_ENFORCED,
-            "/spec/admin/socket_path",
-            "the admin socket is not opened by this build (planned for V6)",
-        ),
         Problem::new(
             NOT_ENFORCED,
             "/spec/telemetry/metrics_address",
@@ -40,15 +52,6 @@ pub fn startup_warnings(config: &CompiledConfig) -> Vec<Problem> {
             "log_level is not applied yet (planned for V7); one access log line is written per request",
         ),
     ];
-    for (i, l) in spec.listeners.iter().enumerate() {
-        if l.protocol == ListenerProtocol::Http && l.tls.is_some() {
-            warnings.push(Problem::new(
-                NOT_ENFORCED,
-                format!("/spec/listeners/{i}/tls"),
-                "tls is ignored because the listener protocol is HTTP",
-            ));
-        }
-    }
     if spec.timeouts.total_ms > 0 {
         warnings.push(Problem::new(NOT_ENFORCED, "/spec/timeouts/total_ms", "the total request deadline is not enforced yet; connect, upstream header and idle timeouts are"));
     }
@@ -58,6 +61,22 @@ pub fn startup_warnings(config: &CompiledConfig) -> Vec<Problem> {
                 NOT_ENFORCED,
                 format!("/spec/routes/{i}/total_timeout_ms"),
                 "the total request deadline is not enforced yet",
+            ));
+        }
+    }
+    warnings
+}
+
+/// Everything else: TLS on plain listeners, unbound policies and plugins.
+fn other_warnings(config: &CompiledConfig) -> Vec<Problem> {
+    let spec = &config.native.spec;
+    let mut warnings = Vec::new();
+    for (i, l) in spec.listeners.iter().enumerate() {
+        if l.protocol == ListenerProtocol::Http && l.tls.is_some() {
+            warnings.push(Problem::new(
+                NOT_ENFORCED,
+                format!("/spec/listeners/{i}/tls"),
+                "tls is ignored because the listener protocol is HTTP",
             ));
         }
     }

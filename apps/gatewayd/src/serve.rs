@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gateway_config::{CompiledListener, Problem};
+use gateway_config::{CompiledConfig, CompiledListener, Problem};
 use gateway_runtime::{
-    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, JwksRefresher, PLUGIN_UNAVAILABLE,
-    PluginSet, Snapshot, SnapshotStore, TLS_UNAVAILABLE, build_server, listener_tls, run_args,
-    startup_warnings, unavailable_capabilities,
+    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, JwksRefresher, Level, NoTelemetry,
+    PLUGIN_UNAVAILABLE, PluginSet, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE,
+    Telemetry, build_server, emit, listener_tls, run_args, startup_warnings,
+    unavailable_capabilities,
 };
 use serde_json::json;
 
@@ -160,9 +161,10 @@ fn spawn_readiness(addresses: Vec<SocketAddr>) {
         .name("readiness".into())
         .spawn(move || {
             if wait_for_listeners(&addresses, READY_TIMEOUT) {
-                eprintln!(
-                    "{}",
-                    json!({ "level": "info", "event": "ready", "listeners": addresses.len() })
+                emit(
+                    Level::Info,
+                    "ready",
+                    json!({ "listeners": addresses.len() }),
                 );
                 FATAL.store(false, Ordering::SeqCst);
             } else {
@@ -195,6 +197,17 @@ fn exit_code(problem: &Problem) -> u8 {
         TLS_UNAVAILABLE | ENDPOINT_UNRESOLVED | PLUGIN_UNAVAILABLE => exit::IO,
         _ => exit::CONFIG,
     }
+}
+
+/// Opens the admin socket (V6). The seam opens nothing.
+fn start_admin(_config: &CompiledConfig) -> Result<(), Problem> {
+    Ok(())
+}
+
+/// Starts metrics and log-level handling (V7) and returns the telemetry sink
+/// the proxies report to. The seam starts nothing.
+fn start_telemetry(_config: &CompiledConfig) -> Result<Arc<dyn Telemetry>, Problem> {
+    Ok(Arc::new(NoTelemetry))
 }
 
 fn fail(args: &ServeArgs, problem: Problem) -> u8 {
@@ -267,13 +280,27 @@ pub fn run(args: &ServeArgs) -> u8 {
         Ok(snapshot) => snapshot.with_plugins(plugins),
         Err(problem) => return fail(args, problem),
     };
+    // Admin and telemetry start after every configuration error has been
+    // reported, and before the listeners are released to Pingora.
+    if let Err(problem) = start_admin(snapshot.config()) {
+        return fail(args, problem);
+    }
+    let telemetry = match start_telemetry(snapshot.config()) {
+        Ok(telemetry) => telemetry,
+        Err(problem) => return fail(args, problem),
+    };
     let store = Arc::new(SnapshotStore::new(snapshot));
     // JWT routes answer 503 jwks_unavailable until the first fetch succeeds.
     let jwks = JwksRefresher::start(store.load().policies().jwks_sources());
-    let server = build_server(store, AccessLog::start(ACCESS_LOG_CAPACITY), tls);
-    eprintln!(
-        "{}",
-        json!({ "level": "info", "event": "starting", "generation": 1, "listeners": listeners })
+    let hooks = ServerHooks {
+        telemetry,
+        ..ServerHooks::default()
+    };
+    let server = build_server(store, AccessLog::start(ACCESS_LOG_CAPACITY), tls, hooks);
+    emit(
+        Level::Info,
+        "starting",
+        json!({ "generation": 1, "listeners": listeners }),
     );
     drop(probes);
     spawn_readiness(addresses);

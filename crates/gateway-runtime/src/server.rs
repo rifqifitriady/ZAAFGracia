@@ -9,7 +9,10 @@ use pingora::server::UnixShutdownSignalWatch;
 use pingora::server::configuration::ServerConf;
 use pingora::server::{RunArgs, Server, ShutdownSignal, ShutdownSignalWatch};
 
+use pingora::services::ServiceWithDependents;
+
 use crate::access_log::AccessLog;
+use crate::events::{NoTelemetry, Telemetry};
 use crate::limits::InFlight;
 use crate::proxy::GatewayProxy;
 use crate::snapshot::SnapshotStore;
@@ -20,6 +23,22 @@ use crate::snapshot::SnapshotStore;
 pub const GRACE_PERIOD_SECONDS: u64 = 55;
 pub const SHUTDOWN_TIMEOUT_SECONDS: u64 = 5;
 
+/// What `serve` plugs into the server besides the listeners: the telemetry
+/// sink every proxy reports to, and any extra Pingora services.
+pub struct ServerHooks {
+    pub telemetry: Arc<dyn Telemetry>,
+    pub extra_services: Vec<Box<dyn ServiceWithDependents>>,
+}
+
+impl Default for ServerHooks {
+    fn default() -> Self {
+        Self {
+            telemetry: Arc::new(NoTelemetry),
+            extra_services: Vec::new(),
+        }
+    }
+}
+
 /// Builds a Pingora server with one proxy service per configured listener.
 /// `tls` comes from `listener_tls` (same order as the listeners; `Some` for
 /// HTTPS listeners). Sockets are bound when the server runs.
@@ -27,6 +46,7 @@ pub fn build_server(
     store: Arc<SnapshotStore>,
     log: AccessLog,
     tls: Vec<Option<TlsSettings>>,
+    hooks: ServerHooks,
 ) -> Server {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let conf = ServerConf {
@@ -66,6 +86,7 @@ pub fn build_server(
         }
         server.add_service(service);
     }
+    server.add_services(hooks.extra_services);
     server
 }
 

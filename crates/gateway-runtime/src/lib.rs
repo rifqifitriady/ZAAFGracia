@@ -3,7 +3,10 @@
 
 mod access_log;
 mod capability;
+mod deadline;
+mod events;
 mod jwks_refresh;
+mod lifecycle;
 mod limits;
 mod plugin_step;
 mod policy_step;
@@ -15,14 +18,19 @@ mod weighted;
 
 pub use access_log::{ACCESS_LOG_THREAD, AccessLog};
 pub use capability::{
-    CAPABILITY_UNAVAILABLE, NOT_ENFORCED, startup_warnings, unavailable_capabilities,
+    CAPABILITY_UNAVAILABLE, NOT_ENFORCED, admin_warnings, startup_warnings, telemetry_warnings,
+    unavailable_capabilities,
 };
+pub use deadline::Deadline;
+pub use events::{Level, NoTelemetry, Telemetry, emit};
 pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefresher};
+pub use lifecycle::Lifecycle;
 pub use limits::{InFlight, InFlightPermit, request_head_bytes};
 pub use plugin_step::{PLUGIN_INVALID, PLUGIN_UNAVAILABLE, PluginSet};
 pub use proxy::{GatewayProxy, RequestCtx, classify};
 pub use server::{
-    GRACE_PERIOD_SECONDS, NoUpgradeShutdown, SHUTDOWN_TIMEOUT_SECONDS, build_server, run_args,
+    GRACE_PERIOD_SECONDS, NoUpgradeShutdown, SHUTDOWN_TIMEOUT_SECONDS, ServerHooks, build_server,
+    run_args,
 };
 pub use snapshot::{ENDPOINT_UNRESOLVED, Snapshot, SnapshotStore, StaleGeneration, Upstream};
 pub use tls::{CaBundle, TLS_INVALID, TLS_UNAVAILABLE, listener_tls};
