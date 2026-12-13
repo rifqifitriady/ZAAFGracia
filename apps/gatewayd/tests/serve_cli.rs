@@ -238,26 +238,41 @@ fn serve_reports_unusable_upstream_ca_file_with_exit_1() {
     std::fs::create_dir_all(&dir).unwrap();
     let garbage = dir.join("garbage-ca.pem");
     std::fs::write(&garbage, "not a bundle").unwrap();
-    let mut doc: Value =
-        serde_json::from_slice(&std::fs::read(example("gateway-minimal.json")).unwrap()).unwrap();
-    let free = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    doc["spec"]["listeners"][0]["address"] = json!(free.to_string());
-    doc["spec"]["backends"][0]["tls"] = json!({
-        "enabled": true,
-        "server_name": "echo.internal",
-        "ca_file": garbage.to_str().unwrap(),
-    });
-    let path = temp_config("tls-bad-ca.json", &doc);
-    let out = gatewayd_with_timeout(&[
-        "serve",
-        "--config",
-        path.to_str().unwrap(),
-        "--output",
-        "json",
-    ]);
+    // The listener port is picked by bind-and-drop, so another process can
+    // take it before serve probes it, which gives exit 3 (LISTENER_UNAVAILABLE)
+    // instead of the CA error. Retry with a fresh port; the CA error is the
+    // outcome under test and is deterministic once the probe succeeds.
+    let mut out = None;
+    for attempt in 0..5 {
+        let mut doc: Value =
+            serde_json::from_slice(&std::fs::read(example("gateway-minimal.json")).unwrap())
+                .unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        doc["spec"]["listeners"][0]["address"] = json!(free.to_string());
+        doc["spec"]["backends"][0]["tls"] = json!({
+            "enabled": true,
+            "server_name": "echo.internal",
+            "ca_file": garbage.to_str().unwrap(),
+        });
+        let path = temp_config("tls-bad-ca.json", &doc);
+        let run = gatewayd_with_timeout(&[
+            "serve",
+            "--config",
+            path.to_str().unwrap(),
+            "--output",
+            "json",
+        ]);
+        let lost_port_race = run.status.code() == Some(3)
+            && stdout_json(&run)["errors"][0]["code"] == "LISTENER_UNAVAILABLE";
+        out = Some(run);
+        if !lost_port_race || attempt == 4 {
+            break;
+        }
+    }
+    let out = out.unwrap();
     assert_eq!(out.status.code(), Some(1));
     let error = &stdout_json(&out)["errors"][0];
     assert_eq!(error["code"], "TLS_INVALID");
