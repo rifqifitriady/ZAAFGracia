@@ -5,6 +5,7 @@ members = [
     "crates/gateway-lua",
     "crates/gateway-policy",
     "crates/gateway-runtime",
+    "crates/gateway-telemetry",
 ]
 resolver = "3"
 
@@ -25,6 +26,7 @@ gateway-config = { path = "crates/gateway-config" }
 gateway-lua = { path = "crates/gateway-lua" }
 gateway-policy = { path = "crates/gateway-policy" }
 gateway-runtime = { path = "crates/gateway-runtime" }
+gateway-telemetry = { path = "crates/gateway-telemetry" }
 mlua = { version = "=0.12.3", features = ["lua54", "vendored", "send"] }
 openssl = "0.10"
 pingora = { version = "=0.9.1", default-features = false, features = ["openssl", "proxy"] }
