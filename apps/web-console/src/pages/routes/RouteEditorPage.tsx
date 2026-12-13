@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Navigate, useNavigate, useParams } from 'react-router';
 import { useDraft } from '../../draft/DraftProvider';
+import { useRustIssues } from '../../local/LocalSync';
 import { idInUse } from '../../draft/references';
 import { strings } from '../../i18n/strings';
 import { isReservedId, routePath } from '../../paths';
@@ -34,6 +35,7 @@ export function RouteEditorPage() {
 function RouteEditor() {
   const { routeId } = useParams();
   const { draft, dispatch } = useDraft();
+  const rustIssues = useRustIssues();
   const navigate = useNavigate();
   const isNew = routeId === undefined;
   const original = useMemo(
@@ -61,7 +63,7 @@ function RouteEditor() {
   const candidateDraft = draftWithRoute(draft, previousId, candidate);
   const index = candidateDraft.spec.routes.findIndex((r) => r === candidate);
   const routePointer = `/spec/routes/${index}`;
-  const issues = issuesUnder(checkSchema(candidateDraft), routePointer);
+  const issues = issuesUnder([...checkSchema(candidateDraft), ...rustIssues], routePointer);
   const duplicate = candidate.id !== '' && idInUse(draft, 'route', candidate.id, previousId);
   const reserved = isReservedId(candidate.id);
   // The draft was reset while this editor was open, so saving would silently do nothing.
