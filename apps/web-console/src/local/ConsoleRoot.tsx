@@ -20,6 +20,8 @@ type Mode =
   | { kind: 'example' }
   | { kind: 'signedOut'; notice?: string }
   | { kind: 'mustChange'; user: string }
+  /** The user asked to change the password; the console stays loaded behind the page. */
+  | { kind: 'changingPassword'; user: string }
   | { kind: 'ready'; context: ConsoleContext; draft: DraftResponse }
   | { kind: 'failed'; message: string };
 
@@ -213,6 +215,15 @@ function LocalConsole({ api }: { api: ConsoleApi }) {
       })),
     [],
   );
+  const changePassword = useCallback(
+    () => setState((s) => ({ ...s, mode: { kind: 'changingPassword', user: s.loaded?.context.user ?? '' } })),
+    [],
+  );
+  // Cancel goes back to the console that stayed loaded, with focus on its main region.
+  const cancelPasswordChange = useCallback(() => {
+    focusMainOnResume.current = true;
+    setState((s) => (s.loaded ? { ...s, mode: { kind: 'ready', context: s.loaded.context, draft: s.loaded.draft } } : s));
+  }, []);
   const retry = useCallback(async () => show(await initialMode(api, false)), [api, show]);
   // From the change-password page the console may still hold unsaved edits: ask first.
   const logoutFromAuthPage = useCallback(() => (heldUnsaved ? setConfirmLogout(true) : logout()), [heldUnsaved, logout]);
@@ -247,6 +258,19 @@ function LocalConsole({ api }: { api: ConsoleApi }) {
         />
       );
       break;
+    case 'changingPassword':
+      page = (
+        <ChangePasswordPage
+          api={api}
+          user={mode.user}
+          voluntary
+          onChanged={signedIn}
+          onCancel={cancelPasswordChange}
+          onLogout={logoutFromAuthPage}
+          onSessionEnded={sessionEndedOnAuthPage}
+        />
+      );
+      break;
     case 'failed':
       page = <FailedPage message={mode.message} onRetry={retry} />;
       break;
@@ -260,7 +284,16 @@ function LocalConsole({ api }: { api: ConsoleApi }) {
       {loaded && (
         <Activity key={loaded.id} mode={mode.kind === 'ready' ? 'visible' : 'hidden'}>
           <UnsavedFormsContext.Provider value={forms}>
-            <LocalSessionContext.Provider value={{ user: loaded.context.user, context: loaded.context, logout }}>
+            <LocalSessionContext.Provider
+              value={{
+                user: loaded.context.user,
+                // U2 has a single local user, the administrator (see session.ts).
+                role: 'administrator',
+                context: loaded.context,
+                logout,
+                changePassword,
+              }}
+            >
               <DraftProvider initialConfig={loaded.draft.draft} base={loaded.draft.base}>
                 <LocalSyncProvider api={guarded} initialVersion={loaded.draft.version} onUnsavedChange={onUnsavedChange}>
                   <AppShell />

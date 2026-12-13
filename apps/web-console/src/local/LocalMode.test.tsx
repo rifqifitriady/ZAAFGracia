@@ -23,6 +23,15 @@ async function signInAgain(user: UserEvent) {
   await user.click(screen.getByRole('button', { name: 'Sign in' }));
 }
 
+/** The user menu at the top right of the top bar; its accessible name starts with "Signed in as". */
+const userMenuButton = () => screen.findByRole('button', { name: /^Signed in as admin/ });
+
+/** Opens the user menu and chooses Log out. */
+async function logOutFromMenu(user: UserEvent) {
+  await user.click(await userMenuButton());
+  await user.click(await screen.findByRole('menuitem', { name: 'Log out' }));
+}
+
 const hostnameSent = (json: string) => JSON.parse(json).spec.routes[0].hostnames;
 
 const PATH_ERROR = {
@@ -38,10 +47,12 @@ describe('local console mode', () => {
     expect(await screen.findByText('Local console · source: file · gateway not running')).toBeInTheDocument();
     expect(screen.getByText('Gateway not running')).toBeInTheDocument();
     expect(screen.getByText('Draft matches base file')).toBeInTheDocument();
-    // The user block sits at the top of the sidebar; "Signed in as" is read before the name.
-    const nav = screen.getByRole('navigation', { name: 'Main navigation' });
-    expect(within(nav).getByText('admin')).toHaveTextContent('Signed in as admin');
-    await user.click(within(nav).getByRole('button', { name: 'Log out' }));
+    // The user sits at the top right: initials avatar, name and level; "Signed in as" is read first.
+    const account = await userMenuButton();
+    expect(within(account).getByText('admin')).toHaveTextContent('Signed in as admin');
+    expect(within(account).getByText('Administrator')).toBeInTheDocument();
+    expect(within(account).getByText('A')).toHaveAttribute('aria-hidden', 'true');
+    await logOutFromMenu(user);
     expect(api.logout).toHaveBeenCalled();
     expect(await screen.findByRole('heading', { level: 1, name: 'Sign in to ZAAF Gracia' })).toBeInTheDocument();
   });
@@ -199,7 +210,7 @@ describe('local console mode', () => {
     const api = fakeApi();
     const { user } = renderApp('/routes/echo-route/edit', api);
     await saveHostname(user, 'other.localhost');
-    await user.click(screen.getByRole('button', { name: 'Log out' }));
+    await logOutFromMenu(user);
     expect(await screen.findByRole('heading', { level: 1, name: 'Sign in to ZAAF Gracia' })).toBeInTheDocument();
     expect(api.putDraft).toHaveBeenCalledTimes(1);
     expect(hostnameSent(api.putDraft.mock.calls[0]![0])).toEqual(['other.localhost']);
@@ -211,7 +222,7 @@ describe('local console mode', () => {
     api.putDraft.mockRejectedValue(new Error('disk full'));
     const { user } = renderApp('/routes/echo-route/edit', api);
     await saveHostname(user, 'other.localhost');
-    await user.click(screen.getByRole('button', { name: 'Log out' }));
+    await logOutFromMenu(user);
     const dialog = await screen.findByRole('alertdialog', { name: 'Log out with unsaved changes?' });
     expect(dialog).toHaveTextContent('You have unsaved changes. Log out and discard them?');
     expect(api.logout).not.toHaveBeenCalled();
@@ -220,7 +231,7 @@ describe('local console mode', () => {
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
     expect(api.logout).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole('button', { name: 'Log out' }));
+    await logOutFromMenu(user);
     await user.click(await screen.findByRole('button', { name: 'Log out and discard' }));
     expect(await screen.findByRole('heading', { level: 1, name: 'Sign in to ZAAF Gracia' })).toBeInTheDocument();
     expect(api.logout).toHaveBeenCalledTimes(1);
@@ -230,7 +241,7 @@ describe('local console mode', () => {
     const api = fakeApi();
     const { user } = renderApp('/routes/echo-route/edit', api);
     await user.type(await screen.findByLabelText('Hostnames'), 'x');
-    await user.click(screen.getByRole('button', { name: 'Log out' }));
+    await logOutFromMenu(user);
     expect(await screen.findByRole('alertdialog', { name: 'Log out with unsaved changes?' })).toBeInTheDocument();
     expect(api.putDraft).not.toHaveBeenCalled();
     expect(api.logout).not.toHaveBeenCalled();
@@ -246,6 +257,37 @@ describe('local console mode', () => {
     ).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Log out' }));
     expect(await screen.findByRole('alertdialog', { name: 'Log out with unsaved changes?' })).toBeInTheDocument();
+    expect(api.logout).not.toHaveBeenCalled();
+  });
+
+  it('changes the password from the user menu and returns to the console', async () => {
+    const api = fakeApi();
+    const { user } = renderApp('/routes', api);
+    await user.click(await userMenuButton());
+    await user.click(await screen.findByRole('menuitem', { name: 'Change password' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Change password' })).toBeInTheDocument();
+    expect(screen.getByText('Other browsers signed in as this user are signed out when the password changes.')).toBeInTheDocument();
+    await user.type(screen.getByLabelText('Current password'), 'current-password-1');
+    await user.type(screen.getByLabelText('New password'), 'correct horse battery');
+    await user.type(screen.getByLabelText('Repeat the new password'), 'correct horse battery');
+    await user.click(screen.getByRole('button', { name: 'Change password' }));
+    expect(api.changePassword).toHaveBeenCalledWith('current-password-1', 'correct horse battery');
+    expect(await screen.findByRole('heading', { level: 1, name: 'API Routes' })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('main')).toHaveFocus());
+  });
+
+  it('cancels a password change without losing unsaved edits', async () => {
+    const api = fakeApi();
+    api.putDraft.mockRejectedValue(new Error('disk full'));
+    const { user } = renderApp('/routes/echo-route/edit', api);
+    await saveHostname(user, 'kept.localhost');
+    await screen.findByText('The draft could not be saved: disk full');
+    await user.click(await userMenuButton());
+    await user.click(await screen.findByRole('menuitem', { name: 'Change password' }));
+    await user.click(await screen.findByRole('button', { name: 'Cancel' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'API Routes' })).toBeInTheDocument();
+    expect(screen.getAllByText('kept.localhost').length).toBeGreaterThan(0);
+    expect(api.changePassword).not.toHaveBeenCalled();
     expect(api.logout).not.toHaveBeenCalled();
   });
 

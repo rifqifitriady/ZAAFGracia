@@ -53,14 +53,16 @@ export const strings = {
   shell: {
     /** Locale for dates in the top bar. */
     locale: 'en-GB',
-    exampleWorkspace: 'Example workspace',
-    exampleNoSignIn: 'No sign-in',
     signedInAs: 'Signed in as',
-    localRole: 'Local administrator',
     find: 'Find in draft',
     findEmpty: 'Nothing in the draft matches',
     findKind: { route: 'Route', upstream: 'Upstream', policy: 'Policy' },
     draftActions: 'Draft actions',
+    // Top-right user menu (U2), or the example-mode note (U1).
+    exampleNotSignedIn: 'Example workspace · not signed in',
+    userMenu: 'Account',
+    roles: { administrator: 'Administrator' },
+    changePassword: 'Change password',
   },
 
   nav: {
@@ -283,7 +285,6 @@ export const strings = {
     localDraft: 'Local draft',
     gatewayNotRunning: 'Gateway not running',
     draftUnchanged: 'Draft matches base file',
-    signedInAs: (user: string) => `Signed in as ${user}`,
     logout: 'Log out',
     resetToBase: 'Reset to base file',
     resetConfirmTitle: 'Reset the draft to the base file?',
@@ -316,6 +317,10 @@ export const strings = {
     sessionEndedKept: 'Your session ended. Sign in again; your unsaved changes are kept.',
     changeTitle: 'Change the default password',
     changeIntro: 'The console stays locked until the default password is replaced.',
+    changeVoluntaryTitle: 'Change password',
+    // True for zaaf-console: a password change ends every session and signs this browser in again.
+    changeVoluntaryIntro: 'Other browsers signed in as this user are signed out when the password changes.',
+    cancelChange: 'Cancel',
     currentPassword: 'Current password',
     newPassword: 'New password',
     confirmPassword: 'Repeat the new password',

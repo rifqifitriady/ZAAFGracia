@@ -51,43 +51,6 @@
   color: var(--color-sidebar-muted);
 }
 
-.account {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  margin-right: var(--space-4);
-  padding: var(--space-3);
-  border-radius: var(--radius-card);
-  background: var(--color-sidebar-raised);
-}
-.avatar {
-  flex: none;
-  display: grid;
-  place-items: center;
-  width: 40px;
-  height: 40px;
-  border-radius: var(--radius-control);
-  background: var(--color-primary);
-  font-size: 17px;
-  font-weight: 600;
-}
-.avatar svg {
-  width: 18px;
-  height: 18px;
-}
-.accountText {
-  display: grid;
-  min-width: 0;
-}
-.accountName {
-  font-weight: 500;
-  overflow-wrap: anywhere;
-}
-.accountRole {
-  font-size: 13px;
-  color: var(--color-sidebar-muted);
-}
-
 .list,
 .children {
   list-style: none;
@@ -207,14 +170,4 @@
 }
 .active .planned {
   color: var(--color-muted);
-}
-
-.footer {
-  margin-top: auto;
-}
-.footer:empty {
-  display: none;
-}
-.logout[data-disabled] {
-  cursor: progress;
 }
