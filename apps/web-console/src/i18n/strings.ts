@@ -49,6 +49,20 @@ export const strings = {
   emptyRoutes: 'Create your first route to connect requests to an upstream.',
   missingUpstream: 'This route refers to an upstream that does not exist.',
 
+  // Shell chrome added by the December 2026 redesign (docs/ui/REDESIGN_2026-12.md).
+  shell: {
+    /** Locale for dates in the top bar. */
+    locale: 'en-GB',
+    exampleWorkspace: 'Example workspace',
+    exampleNoSignIn: 'No sign-in',
+    signedInAs: 'Signed in as',
+    localRole: 'Local administrator',
+    find: 'Find in draft',
+    findEmpty: 'Nothing in the draft matches',
+    findKind: { route: 'Route', upstream: 'Upstream', policy: 'Policy' },
+    draftActions: 'Draft actions',
+  },
+
   nav: {
     main: 'Main navigation',
     openMenu: 'Open navigation',

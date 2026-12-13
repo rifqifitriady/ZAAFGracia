@@ -38,8 +38,10 @@ describe('local console mode', () => {
     expect(await screen.findByText('Local console · source: file · gateway not running')).toBeInTheDocument();
     expect(screen.getByText('Gateway not running')).toBeInTheDocument();
     expect(screen.getByText('Draft matches base file')).toBeInTheDocument();
-    expect(screen.getByText('Signed in as admin')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Log out' }));
+    // The user block sits at the top of the sidebar; "Signed in as" is read before the name.
+    const nav = screen.getByRole('navigation', { name: 'Main navigation' });
+    expect(within(nav).getByText('admin')).toHaveTextContent('Signed in as admin');
+    await user.click(within(nav).getByRole('button', { name: 'Log out' }));
     expect(api.logout).toHaveBeenCalled();
     expect(await screen.findByRole('heading', { level: 1, name: 'Sign in to ZAAF Gracia' })).toBeInTheDocument();
   });

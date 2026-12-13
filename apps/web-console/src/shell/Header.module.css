@@ -1,25 +1,41 @@
 .header {
   display: grid;
-  gap: var(--space-4);
-  padding: var(--space-6) var(--space-8) var(--space-4);
-  border-bottom: 1px solid var(--color-border);
-  background: var(--color-canvas);
+  gap: var(--space-5);
+  padding: var(--space-6) var(--space-8) 0;
 }
-.context {
+
+/* Top bar: where you are, find in the draft, today. */
+.topBar {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-4) var(--space-6);
   flex-wrap: wrap;
 }
 .menuButton {
   display: none;
+  flex: none;
   place-items: center;
   width: 44px;
   height: 44px;
-  border: 1px solid var(--color-control-border);
-  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
   background: var(--color-surface);
+  color: var(--color-ink);
   cursor: pointer;
+  transition: border-color var(--transition-fast);
+}
+.menuButton:hover {
+  border-color: var(--color-control-border);
+}
+.menuButton svg {
+  width: 20px;
+  height: 20px;
+}
+.context {
+  flex: 1 1 360px;
+  min-width: 0;
+  display: grid;
+  gap: var(--space-2);
 }
 .workspace {
   margin: 0;
@@ -30,51 +46,65 @@
   gap: var(--space-2);
   flex-wrap: wrap;
 }
-.session {
+.find {
+  flex: 0 1 380px;
+  min-width: 240px;
+}
+.date {
+  flex: none;
+  color: var(--color-muted);
+  font-size: 14px;
+}
+
+/* Draft bar: what the checks say about the draft, and what can be done with it. */
+.draftBar {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  margin-left: auto;
-  font-size: 14px;
-  color: var(--color-muted);
+  justify-content: space-between;
+  gap: var(--space-4) var(--space-6);
+  flex-wrap: wrap;
+  padding: var(--space-4) var(--space-5);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
 }
 .statusGroup {
   display: grid;
   gap: var(--space-2);
+  min-width: 0;
 }
-.toolbar {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--space-4);
-  flex-wrap: wrap;
-}
-.schemaStatus {
+.status {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
   font-size: 14px;
 }
-.schemaLabel {
+.statusLabel {
   color: var(--color-muted);
 }
 .actions {
   display: flex;
   align-items: flex-start;
-  gap: var(--space-3);
+  gap: var(--space-3) var(--space-5);
   flex-wrap: wrap;
 }
-.disabledAction {
+.actionGroup {
   display: grid;
-  gap: 2px;
+  gap: var(--space-1);
   justify-items: start;
 }
+.buttons {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
 .reason {
+  padding-left: var(--space-2);
   font-size: 12px;
   color: var(--color-muted);
-  max-width: 160px;
 }
+
 @media (max-width: 1199px) {
   .menuButton {
     display: grid;
@@ -82,6 +112,16 @@
 }
 @media (max-width: 767px) {
   .header {
+    padding: var(--space-4) var(--space-4) 0;
+  }
+  .context {
+    flex-basis: calc(100% - 44px - var(--space-4));
+  }
+  .find {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .draftBar {
     padding: var(--space-4);
   }
 }
