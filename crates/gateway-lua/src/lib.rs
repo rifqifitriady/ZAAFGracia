@@ -9,6 +9,9 @@ mod bundle;
 mod input;
 mod manifest;
 mod output;
+// Used by the executor (next task); only the pool's own tests use it now.
+#[cfg_attr(not(test), allow(dead_code))]
+mod pool;
 mod sandbox;
 mod schema;
 
