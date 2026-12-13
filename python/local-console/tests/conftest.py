@@ -56,3 +56,42 @@ def fake_gatewayd(tmp_path: Path) -> Callable[[str], Path]:
         return script
 
     return make
+
+
+@pytest.fixture
+def make_client(tmp_path: Path, gatewayd_bin: Path, clock: FakeClock):
+    """Builds the app on a fresh state dir and returns a TestClient that talks to 127.0.0.1:8090."""
+    from fastapi.testclient import TestClient
+
+    from zaaf_console.app import Settings, create_app
+    from zaaf_console.drafts import load_base
+    from zaaf_console.gatewayd import GatewaydRunner
+
+    def make(*, gatewayd: GatewaydRunner | None = None, static_dir: Path | None = None) -> TestClient:
+        settings = Settings(
+            config_path=EXAMPLE_CONFIG,
+            base=load_base(EXAMPLE_CONFIG),
+            gatewayd=gatewayd_bin,
+            state_dir=tmp_path / "state",
+            port=PORT,
+            static_dir=static_dir,
+        )
+        app = create_app(settings, hasher=FAST_HASHER, clock=clock, gatewayd=gatewayd)
+        return TestClient(app, base_url=BASE_URL)
+
+    return make
+
+
+def sign_in(client, password: str = "admin123"):
+    return client.post("/api/auth/login", json={"username": "admin", "password": password}, headers=CSRF)
+
+
+def sign_in_and_change_password(client) -> None:
+    """Signs in with the default password and replaces it, leaving an active session."""
+    assert sign_in(client).status_code == 200
+    response = client.post(
+        "/api/auth/password",
+        json={"current_password": "admin123", "new_password": NEW_PASSWORD},
+        headers=CSRF,
+    )
+    assert response.status_code == 200
