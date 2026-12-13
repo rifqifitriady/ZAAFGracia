@@ -1,0 +1,36 @@
+.result {
+  display: grid;
+  gap: var(--space-3);
+  margin-top: var(--space-6);
+  padding: var(--space-6);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+}
+.result h2 {
+  margin: 0;
+  font-size: 18px;
+}
+.result p {
+  margin: 0;
+}
+.note {
+  color: var(--color-muted);
+}
+.facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--space-2) var(--space-4);
+  margin: 0;
+}
+.facts dt {
+  font-weight: 500;
+}
+.facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.error {
+  margin: 0;
+  color: var(--color-danger);
+}

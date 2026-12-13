@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { loadExampleConfig } from '../draft/example';
-import { checkSchema, issuesUnder } from './schemaCheck';
+import { checkSchema, issuesUnder, unchangedIssues } from './schemaCheck';
 
 describe('checkSchema', () => {
   it('accepts the bundled example', () => {
@@ -66,5 +66,17 @@ describe('issuesUnder', () => {
       { code: 'c', pointer: '/spec/routes/1', message: '' },
     ];
     expect(issuesUnder(issues, '/spec/routes/1').map((i) => i.code)).toEqual(['a', 'c']);
+  });
+});
+
+describe('unchangedIssues', () => {
+  it('keeps only issues whose value is the same in the checked and the edited document', () => {
+    const checked = { spec: { routes: [{ id: 'a', matches: [{ path: { value: '/x?y' } }] }] } };
+    const edited = { spec: { routes: [{ id: 'a', matches: [{ path: { value: '/ok' } }] }] } };
+    const path = { code: 'INVALID_MATCH', pointer: '/spec/routes/0/matches/0/path/value', message: 'bad', source: 'rust' as const };
+    const id = { code: 'X', pointer: '/spec/routes/0/id', message: 'bad id', source: 'rust' as const };
+    const missing = { code: 'Y', pointer: '/spec/routes/1', message: 'gone', source: 'rust' as const };
+    expect(unchangedIssues([path, id, missing], checked, edited)).toEqual([id, missing]);
+    expect(unchangedIssues([path], checked, checked)).toEqual([path]);
   });
 });

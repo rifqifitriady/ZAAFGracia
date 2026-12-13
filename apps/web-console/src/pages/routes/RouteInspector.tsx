@@ -3,6 +3,7 @@ import { useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router';
 import type { Route } from '../../contract/native-config';
 import { useDraft } from '../../draft/DraftProvider';
+import { useRustIssues } from '../../local/LocalSync';
 import { strings } from '../../i18n/strings';
 import { routeEditPath } from '../../paths';
 import { issuesUnder } from '../../schema/schemaCheck';
@@ -24,6 +25,7 @@ function Step({ label, children }: { label: string; children: ReactNode }) {
 
 export function RouteInspector({ route }: { route: Route | undefined }) {
   const { draft, issues, dispatch } = useDraft();
+  const rustIssues = useRustIssues();
   const navigate = useNavigate();
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -36,7 +38,7 @@ export function RouteInspector({ route }: { route: Route | undefined }) {
   }
 
   const listener = draft.spec.listeners.find((l) => l.id === route.listener_id);
-  const routeIssues = issuesUnder(issues, `/spec/routes/${routeIndex(draft, route.id)}`);
+  const routeIssues = issuesUnder([...issues, ...rustIssues], `/spec/routes/${routeIndex(draft, route.id)}`);
 
   return (
     <aside className={styles.inspector} aria-labelledby="inspector-heading">
@@ -112,8 +114,9 @@ export function RouteInspector({ route }: { route: Route | undefined }) {
           <h3 className={styles.sectionTitle}>{strings.routes.issuesHeading}</h3>
           <ul>
             {routeIssues.map((issue) => (
-              <li key={`${issue.pointer}-${issue.code}`}>
-                <code>{issue.pointer}</code> {issue.message}
+              <li key={`${issue.source ?? 'schema'}-${issue.pointer}-${issue.code}`}>
+                <code>{issue.pointer}</code> {issue.source === 'rust' && `${strings.validation.fieldPrefix} `}
+                {issue.message}
               </li>
             ))}
           </ul>

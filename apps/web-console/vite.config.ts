@@ -14,6 +14,10 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     setupFiles: ['./src/test/setup.ts'],
+    // These tests are CPU-bound (jsdom, Ajv on every keystroke). Under load (two runs in parallel,
+    // CI) the 5 s default ran out and a timed-out test kept typing into the next test's DOM. The
+    // budgets are ceilings, not waits: a passing test takes as long as before.
+    testTimeout: 30_000,
     include: ['src/**/*.test.{ts,tsx}'],
     css: { modules: { classNameStrategy: 'non-scoped' } },
   },
