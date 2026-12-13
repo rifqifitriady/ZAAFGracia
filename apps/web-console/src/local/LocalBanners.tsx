@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { strings } from '../i18n/strings';
 import { Button } from '../ui/Button';
 import styles from './LocalBanners.module.css';
@@ -11,13 +11,16 @@ export function LocalBanners() {
   const [retrying, setRetrying] = useState(false);
   // After a banner action: where focus goes once the result is on screen.
   const [settled, setSettled] = useState({ count: 0, ok: false });
+  const pressed = useRef<HTMLElement | null>(null);
 
   // The banner that held the pressed button is gone after a success, so focus moves to the main
-  // region instead of falling to <body>. After a failure it stays on the button, if it still exists.
+  // region instead of falling to <body>. After a failure it returns to the button (disabled while
+  // the action ran), or to the main region when that banner is gone too.
   useEffect(() => {
     if (settled.count === 0) return;
-    const lost = !document.activeElement || document.activeElement === document.body;
-    if (settled.ok || lost) document.getElementById('main')?.focus();
+    const button = pressed.current;
+    if (!settled.ok && button?.isConnected) button.focus();
+    else document.getElementById('main')?.focus();
   }, [settled]);
 
   if (!local) return null;
@@ -25,6 +28,7 @@ export function LocalBanners() {
   const errors = validation.state === 'done' && validationIsCurrent ? validation.result.errors : [];
 
   const run = async (action: () => Promise<boolean>) => {
+    pressed.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const ok = await action();
     setSettled((s) => ({ count: s.count + 1, ok }));
   };
@@ -47,10 +51,10 @@ export function LocalBanners() {
           </p>
           {resolveError && <p className={styles.failure}>{strings.sync.resolveFailed(resolveError)}</p>}
           <div className={styles.buttons}>
-            <Button variant="secondary" isPending={resolving} onPress={() => void run(local.reloadServerDraft)}>
+            <Button variant="secondary" isDisabled={resolving} onPress={() => void run(local.reloadServerDraft)}>
               {strings.sync.reload}
             </Button>
-            <Button variant="primary" isPending={resolving} onPress={() => void run(local.overwriteServerDraft)}>
+            <Button variant="primary" isDisabled={resolving} onPress={() => void run(local.overwriteServerDraft)}>
               {strings.sync.overwrite}
             </Button>
           </div>
@@ -59,7 +63,7 @@ export function LocalBanners() {
       {saveStatus === 'error' && (
         <div role="alert" className={styles.banner}>
           <p>{strings.sync.errorTitle(saveError ?? '')}</p>
-          <Button variant="secondary" isPending={retrying} onPress={() => void retry()}>
+          <Button variant="secondary" isDisabled={retrying} onPress={() => void retry()}>
             {strings.sync.retry}
           </Button>
         </div>

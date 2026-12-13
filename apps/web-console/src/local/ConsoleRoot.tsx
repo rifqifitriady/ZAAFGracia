@@ -18,7 +18,7 @@ type Mode =
   | { kind: 'checking' }
   | { kind: 'example' }
   | { kind: 'signedOut'; notice?: string }
-  | { kind: 'mustChange' }
+  | { kind: 'mustChange'; user: string }
   | { kind: 'ready'; context: ConsoleContext; draft: DraftResponse }
   | { kind: 'failed'; message: string };
 
@@ -41,23 +41,27 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 
 /** After a successful sign-in or password change: the forced change, or the loaded console. */
 async function modeAfterSignIn(api: ConsoleApi, session: SessionInfo): Promise<Mode> {
-  if (session.must_change_password) return { kind: 'mustChange' };
+  if (session.must_change_password) return { kind: 'mustChange', user: session.user };
   try {
     const [context, draft] = await Promise.all([api.getContext(), api.getDraft()]);
     return { kind: 'ready', context, draft };
   } catch (error) {
     if (error instanceof ApiError && error.status === 401) return { kind: 'signedOut', notice: strings.auth.sessionEnded };
-    if (error instanceof ApiError && error.code === 'password_change_required') return { kind: 'mustChange' };
+    if (error instanceof ApiError && error.code === 'password_change_required') return { kind: 'mustChange', user: session.user };
     return { kind: 'failed', message: message(error) };
   }
 }
 
-/** On start: GET /api/auth/session, then context and draft. No API answering means example mode. */
-async function initialMode(api: ConsoleApi): Promise<Mode> {
+/**
+ * On start: GET /api/auth/session, then context and draft. Example mode only when, on the first check,
+ * something that is not the local console API answered (`pnpm dev` alone). No answer at all, or a
+ * server error, is a failure with Try again, and Try again never falls back to example mode.
+ */
+async function initialMode(api: ConsoleApi, firstCheck: boolean): Promise<Mode> {
   try {
     return await modeAfterSignIn(api, await api.getSession());
   } catch (error) {
-    if (error instanceof BackendUnavailable) return { kind: 'example' };
+    if (firstCheck && error instanceof BackendUnavailable) return { kind: 'example' };
     if (error instanceof ApiError && error.status === 401) return { kind: 'signedOut' };
     return { kind: 'failed', message: message(error) };
   }
@@ -141,7 +145,8 @@ function LocalConsole({ api }: { api: ConsoleApi }) {
       setState((s) => {
         const held = s.heldUnsaved || (s.loaded !== null && s.mode.kind === 'ready' && unsaved);
         const notice = held ? strings.auth.sessionEndedKept : strings.auth.sessionEnded;
-        return { ...s, mode: kind === 'signedOut' ? { kind, notice } : { kind }, heldUnsaved: held };
+        const user = s.loaded?.context.user ?? '';
+        return { ...s, mode: kind === 'signedOut' ? { kind, notice } : { kind, user }, heldUnsaved: held };
       });
     },
     [forms, draftUnsaved],
@@ -151,7 +156,7 @@ function LocalConsole({ api }: { api: ConsoleApi }) {
 
   useEffect(() => {
     let active = true;
-    void initialMode(api).then((next) => {
+    void initialMode(api, true).then((next) => {
       if (active) show(next);
     });
     return () => {
@@ -198,6 +203,16 @@ function LocalConsole({ api }: { api: ConsoleApi }) {
       .catch(() => undefined)
       .then(() => setState({ mode: { kind: 'signedOut' }, loaded: null, heldUnsaved: false }));
   }, [api]);
+  // A 401 on the change-password page: sign in again (the held console, if any, stays).
+  const sessionEndedOnAuthPage = useCallback(
+    () =>
+      setState((s) => ({
+        ...s,
+        mode: { kind: 'signedOut', notice: s.heldUnsaved ? strings.auth.sessionEndedKept : strings.auth.sessionEnded },
+      })),
+    [],
+  );
+  const retry = useCallback(async () => show(await initialMode(api, false)), [api, show]);
   // From the change-password page the console may still hold unsaved edits: ask first.
   const logoutFromAuthPage = useCallback(() => (heldUnsaved ? setConfirmLogout(true) : logout()), [heldUnsaved, logout]);
 
@@ -205,8 +220,13 @@ function LocalConsole({ api }: { api: ConsoleApi }) {
   switch (mode.kind) {
     case 'checking':
       page = (
-        <main id="main" className={styles.page}>
-          <p role="status">{strings.local.connecting}</p>
+        <main className={styles.page}>
+          <div className={styles.card}>
+            <h1 className={styles.title}>{strings.local.checkingTitle}</h1>
+            <p role="status" className={styles.intro}>
+              {strings.local.connecting}
+            </p>
+          </div>
         </main>
       );
       break;
@@ -216,21 +236,18 @@ function LocalConsole({ api }: { api: ConsoleApi }) {
       page = <LoginPage api={api} notice={mode.notice} onSignedIn={signedIn} />;
       break;
     case 'mustChange':
-      page = <ChangePasswordPage api={api} onChanged={signedIn} onLogout={logoutFromAuthPage} />;
+      page = (
+        <ChangePasswordPage
+          api={api}
+          user={mode.user}
+          onChanged={signedIn}
+          onLogout={logoutFromAuthPage}
+          onSessionEnded={sessionEndedOnAuthPage}
+        />
+      );
       break;
     case 'failed':
-      page = (
-        <main id="main" className={styles.page}>
-          <div className={styles.card}>
-            <p role="alert" className={styles.error}>
-              {strings.local.loadFailed(mode.message)}
-            </p>
-            <Button variant="primary" onPress={() => void initialMode(api).then(show)}>
-              {strings.local.retry}
-            </Button>
-          </div>
-        </main>
-      );
+      page = <FailedPage message={mode.message} onRetry={retry} />;
       break;
     case 'ready':
       break;
@@ -263,5 +280,37 @@ function LocalConsole({ api }: { api: ConsoleApi }) {
         onCancel={() => setConfirmLogout(false)}
       />
     </>
+  );
+}
+
+function FailedPage({ message, onRetry }: { message: string; onRetry: () => Promise<void> }) {
+  const [retrying, setRetrying] = useState(false);
+  const [attempts, setAttempts] = useState(0);
+  const retryRef = useRef<HTMLButtonElement>(null);
+  // Still failing: the button was disabled while retrying, so give it focus back.
+  useEffect(() => {
+    if (attempts > 0) retryRef.current?.focus();
+  }, [attempts]);
+  const retry = async () => {
+    setRetrying(true);
+    try {
+      await onRetry();
+    } finally {
+      setRetrying(false);
+      setAttempts((n) => n + 1);
+    }
+  };
+  return (
+    <main className={styles.page}>
+      <div className={styles.card}>
+        <h1 className={styles.title}>{strings.local.failedTitle}</h1>
+        <p role="alert" className={styles.error}>
+          {strings.local.loadFailed(message)}
+        </p>
+        <Button ref={retryRef} variant="primary" isDisabled={retrying} onPress={() => void retry()}>
+          {retrying ? strings.local.retrying : strings.local.retry}
+        </Button>
+      </div>
+    </main>
   );
 }
