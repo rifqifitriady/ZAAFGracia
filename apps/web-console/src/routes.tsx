@@ -1,5 +1,6 @@
 import type { RouteObject } from 'react-router';
 import { ConsoleRoot } from './local/ConsoleRoot';
+import { ExplainPage } from './pages/explain/ExplainPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { PlannedPage } from './pages/PlannedPage';
@@ -27,6 +28,7 @@ export const appRoutes: RouteObject[] = [
       { path: 'policies', element: <PoliciesPage /> },
       { path: 'policies/new/:kind', element: <PolicyEditorPage /> },
       { path: 'policies/:policyId/edit', element: <PolicyEditorPage /> },
+      { path: 'explain', element: <ExplainPage /> },
       ...plannedItems().map((item) => ({ path: item.path.slice(1), element: <PlannedPage item={item} /> })),
       { path: '*', element: <NotFoundPage /> },
     ],
