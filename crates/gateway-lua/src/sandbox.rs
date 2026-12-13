@@ -1,8 +1,10 @@
 //! One Lua state per bundle per worker thread, and one invocation.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use mlua::chunk::ChunkMode;
 use mlua::{
@@ -14,6 +16,7 @@ use crate::bundle::Bundle;
 use crate::executor::PluginFailure;
 use crate::input::PluginInput;
 use crate::manifest::Limits;
+use crate::natives::{self, Budget};
 use crate::output::{self, HeaderMutation, OutputError, RawMutation};
 
 /// Libraries opened in each state. `coroutine`, `io`, `os`, `package` and
@@ -32,11 +35,17 @@ const BASE: [&str; 13] = [
 ];
 
 /// Library tables copied (shallowly) into every environment, so a script
-/// that replaces `string.upper` changes only its own copy.
+/// that replaces `string.upper` changes only its own copy. The functions
+/// themselves are the bounded wrappers of `natives`.
 const LIBRARIES: [&str; 4] = ["string", "table", "math", "utf8"];
 
-/// Instructions between two budget checks.
-const HOOK_STEP: u64 = 1000;
+/// Instructions between two budget checks. Library calls check the
+/// deadline themselves, but a single VM instruction can still be slow:
+/// concatenating or comparing strings of several MiB takes about a
+/// millisecond (tens of milliseconds when the strings are mostly NUL bytes,
+/// which only the plugin's own code can build). Checking every 100
+/// instructions keeps that overshoot small at a negligible cost.
+const HOOK_STEP: u64 = 100;
 
 /// Deepest plugin `config` nesting turned into Lua tables.
 const MAX_CONFIG_DEPTH: usize = 32;
@@ -64,14 +73,31 @@ pub(crate) struct PluginState {
     lua: Lua,
     chunk: Function,
     limits: Limits,
+    budget: Arc<Budget>,
+    /// The original `math.randomseed`, called with a fresh seed before each
+    /// invocation so that no generator state carries over between requests.
+    reseed: Function,
 }
 
 impl PluginState {
     pub(crate) fn new(bundle: &Bundle) -> mlua::Result<Self> {
-        let limits = bundle.manifest.limits;
+        Self::with_limits(bundle.id(), &bundle.source, bundle.manifest.limits)
+    }
+
+    pub(crate) fn with_limits(name: &str, source: &str, limits: Limits) -> mlua::Result<Self> {
         let lua = new_lua(limits)?;
-        let chunk = compile(&lua, bundle.id(), &bundle.source)?;
-        Ok(Self { lua, chunk, limits })
+        let budget = Budget::new();
+        natives::install(&lua, &budget)?;
+        let math: Table = lua.globals().raw_get("math")?;
+        let reseed: Function = math.raw_get("randomseed")?;
+        let chunk = compile(&lua, name, source)?;
+        Ok(Self {
+            lua,
+            chunk,
+            limits,
+            budget,
+            reseed,
+        })
     }
 
     /// Runs the chunk and its `before_upstream(input, config)` in a fresh
@@ -81,14 +107,16 @@ impl PluginState {
         input: &PluginInput,
         config: &Json,
     ) -> Result<Vec<HeaderMutation>, PluginFailure> {
-        let exceeded = Arc::new(AtomicBool::new(false));
-        let result = self.run(input, config, &exceeded);
+        self.budget
+            .start(Duration::from_millis(self.limits.max_execution_ms));
+        let result = self.run(input, config);
         self.lua.remove_hook();
+        self.budget.stop();
         // Leftovers of this invocation must not count against the next one.
         let _ = self.lua.gc_collect();
         match result {
             Ok(raw) => output::validate(raw).map_err(PluginFailure::InvalidOutput),
-            Err(Failure::Lua(e)) if exceeded.load(Ordering::SeqCst) || is_memory(&e) => {
+            Err(Failure::Lua(e)) if self.budget.exceeded() || is_memory(&e) => {
                 Err(PluginFailure::Budget)
             }
             Err(Failure::Lua(_)) => Err(PluginFailure::Error),
@@ -96,27 +124,21 @@ impl PluginState {
         }
     }
 
-    fn run(
-        &self,
-        input: &PluginInput,
-        config: &Json,
-        exceeded: &Arc<AtomicBool>,
-    ) -> Result<Vec<RawMutation>, Failure> {
+    fn run(&self, input: &PluginInput, config: &Json) -> Result<Vec<RawMutation>, Failure> {
         let lua = &self.lua;
+        self.reseed.call::<()>(fresh_seed())?;
         let env = environment(lua)?;
         self.chunk.set_environment(env)?;
-        let step = HOOK_STEP.min(self.limits.max_instructions);
+        let step = HOOK_STEP.min(self.limits.max_instructions).max(1);
         let max_steps = self.limits.max_instructions.div_ceil(step);
-        let deadline = Instant::now() + Duration::from_millis(self.limits.max_execution_ms);
         let steps = AtomicU64::new(0);
-        let flag = Arc::clone(exceeded);
+        let budget = Arc::clone(&self.budget);
         lua.set_hook(
             HookTriggers::new().every_nth_instruction(step as u32),
             move |_, _| {
                 let n = steps.fetch_add(1, Ordering::Relaxed) + 1;
-                if n >= max_steps || Instant::now() >= deadline {
-                    flag.store(true, Ordering::SeqCst);
-                    return Err(LuaError::runtime("plugin budget exceeded"));
+                if n >= max_steps || budget.expired() {
+                    return Err(budget.exceed());
                 }
                 Ok(VmState::Continue)
             },
@@ -140,9 +162,17 @@ impl PluginState {
         let ctx = input_table(lua, input)?;
         let cfg = json_to_lua(lua, config, 0)?;
         let result = hook.call::<Value>((ctx, cfg))?;
-        lua.remove_hook();
         parse_output(result)
     }
+}
+
+/// Two seed integers for `math.randomseed`. `randomseed()` without
+/// arguments seeds from the time in whole seconds, which repeats; each
+/// `RandomState` is keyed from the OS's randomness and differs every time.
+fn fresh_seed() -> (i64, i64) {
+    let a = RandomState::new().build_hasher().finish();
+    let b = RandomState::new().build_hasher().finish();
+    (a as i64, b as i64)
 }
 
 enum Failure {
@@ -177,9 +207,6 @@ fn environment(lua: &Lua) -> mlua::Result<Table> {
         for pair in original.pairs::<Value, Value>() {
             let (k, v) = pair?;
             copy.raw_set(k, v)?;
-        }
-        if name == "string" {
-            copy.raw_set("dump", Value::Nil)?;
         }
         env.raw_set(name, copy)?;
     }
@@ -397,6 +424,21 @@ fn sequence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::channel;
+
+    const LIMITS: Limits = Limits {
+        max_instructions: 100_000,
+        max_memory_bytes: 8 * 1024 * 1024,
+        max_execution_ms: 10,
+    };
+
+    fn input() -> PluginInput {
+        PluginInput::new("GET", "/", "r", "req-1", [("accept", "*/*")])
+    }
+
+    fn state(source: &str, limits: Limits) -> PluginState {
+        PluginState::with_limits("t", source, limits).unwrap()
+    }
 
     /// Parses what the Lua chunk `source` returns.
     fn parse(lua: &Lua, source: &str) -> Result<Vec<RawMutation>, &'static str> {
@@ -479,5 +521,65 @@ mod tests {
             parse_output(Value::Table(result)),
             Err(Failure::Output(OutputError(m))) if m == refused
         ));
+    }
+
+    #[test]
+    fn the_deadline_ends_a_loop_the_instruction_budget_would_allow() {
+        // With an instruction budget that never runs out, only the deadline
+        // can end this call.
+        let limits = Limits {
+            max_instructions: u64::MAX / 2,
+            ..LIMITS
+        };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let s = state(
+                "return { before_upstream = function() while true do end end }",
+                limits,
+            );
+            let _ = tx.send(s.invoke(&input(), &Json::Null));
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(30)),
+            Ok(Err(PluginFailure::Budget))
+        );
+    }
+
+    #[test]
+    fn library_calls_fail_once_the_deadline_has_passed() {
+        let s = state(
+            "return { before_upstream = function() return {} end }",
+            LIMITS,
+        );
+        let string: Table = s.lua.globals().raw_get("string").unwrap();
+        let upper: Function = string.raw_get("upper").unwrap();
+        // No invocation is running, so the deadline has passed.
+        assert!(upper.call::<String>("a").is_err());
+        assert!(s.budget.exceeded());
+        s.budget.start(Duration::from_secs(60));
+        assert_eq!(upper.call::<String>("a").unwrap(), "A");
+        assert!(!s.budget.exceeded());
+    }
+
+    #[test]
+    fn garbage_is_collected_after_every_invocation() {
+        // Each call leaves a 2 MiB string (and 2 MiB of shorter ones) behind.
+        let s = state(
+            "return { before_upstream = function()\n\
+               local s = string.rep('x', 65536) for i = 1, 5 do s = s .. s end\n\
+               return {}\n\
+             end }",
+            LIMITS,
+        );
+        s.lua.gc_collect().unwrap();
+        let baseline = s.lua.used_memory();
+        for _ in 0..3 {
+            assert_eq!(s.invoke(&input(), &Json::Null), Ok(vec![]));
+            let used = s.lua.used_memory();
+            assert!(
+                used < baseline + 256 * 1024,
+                "{used} bytes in use after a call, {baseline} before"
+            );
+        }
     }
 }

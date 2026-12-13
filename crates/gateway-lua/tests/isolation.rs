@@ -3,6 +3,7 @@
 mod common;
 
 use common::{executor, out, run, run_once, set_out};
+use gateway_lua::PluginFailure;
 use serde_json::json;
 
 #[test]
@@ -49,9 +50,30 @@ fn unsafe_globals_are_absent() {
     ];
     let list = names.map(|n| format!("'{n}'")).join(", ");
     let expr = format!(
-        "(function() local present = {{}} for _, n in ipairs({{ {list} }}) do if _ENV[n] ~= nil then present[#present + 1] = n end end if string.dump ~= nil then present[#present + 1] = 'string.dump' end return table.concat(present, ' ') .. '.' end)()"
+        "(function() local present = {{}} for _, n in ipairs({{ {list} }}) do if _ENV[n] ~= nil then present[#present + 1] = n end end for _, n in ipairs({{ 'dump', 'pack', 'packsize', 'unpack' }}) do if string[n] ~= nil then present[#present + 1] = 'string.' .. n end if ('')[n] ~= nil then present[#present + 1] = 'method.' .. n end end return table.concat(present, ' ') .. '.' end)()"
     );
     assert_eq!(out(run_once(&set_out(&expr))), ".");
+}
+
+#[test]
+fn string_dump_is_unreachable_through_a_string_value() {
+    // The string metatable's `__index` is the state's own `string` table,
+    // not the per-call copy, so it must not hold `dump` either.
+    let script = "return { before_upstream = function()\n\
+                    local d = ('').dump\n\
+                    return { request_header_mutations = { { op = 'set', name = 'x-out', values = { tostring(#d(function() end)) } } } }\n\
+                  end }";
+    assert_eq!(run_once(script), Err(PluginFailure::Error));
+}
+
+#[test]
+fn the_random_generator_is_reseeded_for_every_invocation() {
+    // A call that seeds the generator must not fix the numbers of later calls.
+    let script = "local r = math.random(1, 1000000000)\nmath.randomseed(7)\n".to_string()
+        + &set_out("tostring(r)");
+    let exec = executor(&script, 1, 4);
+    let values: Vec<String> = (0..3).map(|_| out(run(&exec, json!({})))).collect();
+    assert_ne!(values[1], values[2], "{values:?}");
 }
 
 #[test]
