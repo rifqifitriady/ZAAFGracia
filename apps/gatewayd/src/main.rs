@@ -1,3 +1,5 @@
+#[allow(dead_code)] // wired into serve in Task 5; remove then
+mod admin;
 mod check;
 mod cli;
 mod config_file;
