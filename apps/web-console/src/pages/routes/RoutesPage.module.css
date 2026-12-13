@@ -1,31 +1,36 @@
 .layout {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr);
   gap: var(--space-6);
   align-items: start;
 }
-.listCard {
-  background: var(--color-surface);
-  border-radius: var(--radius-card);
-  box-shadow: var(--shadow-card);
-  padding: var(--space-6);
+/* The list sits on the canvas (Flight); each row is its own white ticket. */
+.listArea {
   min-width: 0;
 }
 .filters {
   display: flex;
+  align-items: center;
   gap: var(--space-3);
   flex-wrap: wrap;
-  margin-bottom: var(--space-4);
+  margin-bottom: var(--space-3);
 }
 .search {
-  flex: 1 1 220px;
+  flex: 1 1 240px;
   display: flex;
   align-items: center;
   gap: var(--space-2);
   min-height: var(--control-height);
-  padding: 0 var(--space-3);
+  padding: 0 var(--space-5);
   border: 1px solid var(--color-control-border);
-  border-radius: var(--radius-control);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+}
+.search svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--color-muted);
 }
 .search input {
   flex: 1;
@@ -33,6 +38,10 @@
   outline: none;
   min-width: 0;
   background: transparent;
+}
+.search input::placeholder {
+  color: var(--color-muted);
+  opacity: 1;
 }
 .search:focus-within {
   outline: 3px solid var(--color-primary);
@@ -47,68 +56,140 @@
 }
 .methodFilter select {
   min-height: var(--control-height);
-  padding: 0 var(--space-3);
+  padding: 0 var(--space-4);
   border: 1px solid var(--color-control-border);
-  border-radius: var(--radius-control);
+  border-radius: var(--radius-pill);
   background: var(--color-surface);
+}
+.count {
+  margin: 0 0 0 auto;
+  color: var(--color-muted);
+  font-size: 14px;
 }
 .empty {
   color: var(--color-muted);
   margin: var(--space-6) 0;
 }
+
+/* Ticket rows: a separated table, each row's end cells carry the side notches. */
 .tableWrap {
   overflow-x: auto;
+  padding: 0 var(--space-2) var(--space-3);
+  margin: 0 calc(-1 * var(--space-2));
+  filter: drop-shadow(0 1px 1px rgb(32 26 50 / 5%)) drop-shadow(0 6px 14px rgb(32 26 50 / 6%));
 }
 .table {
+  --notch: 9px;
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0 var(--space-3);
   font-size: 14px;
 }
 .table th,
 .table td {
   text-align: left;
-  padding: var(--space-3);
-  min-height: var(--row-min-height);
-  height: var(--row-min-height);
-  border-bottom: 1px solid var(--color-border);
   vertical-align: middle;
+  padding: var(--space-3) var(--space-4);
 }
 .table thead th {
-  background: var(--color-surface-subtle);
+  padding-block: 0;
   color: var(--color-muted);
   font-weight: 500;
+  font-size: 13px;
 }
-.table thead th:first-child {
-  border-radius: var(--radius-control) 0 0 var(--radius-control);
+.table tbody th,
+.table tbody td {
+  height: 68px;
+  background: var(--color-surface);
 }
-.table thead th:last-child {
-  border-radius: 0 var(--radius-control) var(--radius-control) 0;
+.table tbody tr > :first-child {
+  padding-left: var(--space-6);
+  border-radius: var(--radius-card) 0 0 var(--radius-card);
+  mask: radial-gradient(circle var(--notch) at 0 50%, transparent 98%, #000);
 }
-.selected {
-  background: var(--color-selection);
+.table tbody tr > :last-child {
+  padding-right: var(--space-6);
+  border-radius: 0 var(--radius-card) var(--radius-card) 0;
+  mask: radial-gradient(circle var(--notch) at 100% 50%, transparent 98%, #000);
+}
+/* The selected row is inverted (Smart Home). */
+.table tbody tr.selected > * {
+  background: var(--color-primary);
+  color: var(--color-on-dark);
+}
+.selected .routeLink {
+  color: var(--color-on-dark);
+}
+.selected .routeLink:focus-visible {
+  outline-color: var(--color-on-dark);
+}
+.selected .method {
+  background: var(--color-on-dark-tile);
+  color: var(--color-on-dark);
 }
 .routeLink {
   color: var(--color-primary-hover);
   font-weight: 600;
+  font-size: 15px;
   text-decoration: none;
+  overflow-wrap: anywhere;
 }
 .routeLink:hover {
   text-decoration: underline;
 }
+.methods {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.method {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--color-selection);
+  color: var(--color-primary-hover);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.8;
+}
+
 .cards {
   display: none;
   list-style: none;
   margin: 0;
   padding: 0;
   gap: var(--space-3);
+  filter: drop-shadow(0 1px 1px rgb(32 26 50 / 5%)) drop-shadow(0 6px 14px rgb(32 26 50 / 6%));
 }
 .cards li {
+  --notch: 9px;
   display: grid;
   gap: var(--space-1);
-  padding: var(--space-4);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-control);
+  padding: var(--space-4) var(--space-6);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
   font-size: 14px;
+  mask:
+    radial-gradient(circle var(--notch) at 0 50%, transparent 98%, #000) left / 51% 100% no-repeat,
+    radial-gradient(circle var(--notch) at 100% 50%, transparent 98%, #000) right / 51% 100% no-repeat;
+}
+.cards li.selected {
+  background: var(--color-primary);
+  color: var(--color-on-dark);
+}
+.cardMeta {
+  color: var(--color-muted);
+}
+.selected .cardMeta {
+  color: var(--color-on-dark);
+}
+.cardUpstream {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.cardUpstream svg {
+  width: 16px;
+  height: 16px;
 }
 @media (max-width: 1199px) {
   .layout {
@@ -121,5 +202,8 @@
   }
   .cards {
     display: grid;
+  }
+  .count {
+    margin-left: 0;
   }
 }

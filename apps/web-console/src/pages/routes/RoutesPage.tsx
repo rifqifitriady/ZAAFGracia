@@ -1,4 +1,4 @@
-import { Plus, Search } from 'lucide-react';
+import { ArrowRight, Plus, Search } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useDraft } from '../../draft/DraftProvider';
@@ -32,7 +32,7 @@ export function RoutesPage() {
         }
       />
       <div className={styles.layout}>
-        <section className={styles.listCard} aria-labelledby="routes-list-heading">
+        <section className={styles.listArea} aria-labelledby="routes-list-heading">
           <h2 id="routes-list-heading" className="visually-hidden">
             {strings.routes.title}
           </h2>
@@ -58,6 +58,7 @@ export function RoutesPage() {
                 ))}
               </select>
             </label>
+            <p className={styles.count}>{strings.routes.count(routes.length, draft.spec.routes.length)}</p>
           </div>
 
           {draft.spec.routes.length === 0 ? (
@@ -92,8 +93,16 @@ export function RoutesPage() {
                         </th>
                         <td>{route.hostnames.join(', ')}</td>
                         <td className="mono">{matchSummary(route.matches[0])}</td>
-                        <td>{routeMethods(route).join(', ')}</td>
-                        <td>{route.action.backend_refs.map((ref) => ref.backend_id).join(', ')}</td>
+                        <td>
+                          <span className={styles.methods}>
+                            {routeMethods(route).map((m) => (
+                              <span key={m} className={styles.method}>
+                                {m}
+                              </span>
+                            ))}
+                          </span>
+                        </td>
+                        <td className="mono">{route.action.backend_refs.map((ref) => ref.backend_id).join(', ')}</td>
                         <td>{route.policy_ids.length === 0 ? '—' : route.policy_ids.join(', ')}</td>
                       </tr>
                     ))}
@@ -111,11 +120,15 @@ export function RoutesPage() {
                     >
                       {route.id}
                     </Link>
-                    <span>{route.hostnames.join(', ')}</span>
+                    <span className={styles.cardMeta}>{route.hostnames.join(', ')}</span>
                     <span className="mono">
                       {routeMethods(route).join(', ')} {matchSummary(route.matches[0])}
                     </span>
-                    <span>→ {route.action.backend_refs.map((ref) => ref.backend_id).join(', ')}</span>
+                    <span className={styles.cardUpstream}>
+                      <ArrowRight aria-hidden="true" />
+                      <span className="visually-hidden">{strings.routes.columns.upstream}: </span>
+                      <span className="mono">{route.action.backend_refs.map((ref) => ref.backend_id).join(', ')}</span>
+                    </span>
                   </li>
                 ))}
               </ul>
