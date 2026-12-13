@@ -1,57 +1,71 @@
+/* Buttons are pills (Jobie). Primary is filled purple; secondary is the purple outline pill. */
 .button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
   min-height: var(--control-height);
-  padding: 0 var(--space-4);
-  border-radius: var(--radius-control);
-  border: 1px solid transparent;
+  padding: 0 var(--space-5);
+  border-radius: var(--radius-pill);
+  border: 1.5px solid transparent;
   font-weight: 500;
   font-size: 14px;
+  white-space: nowrap;
   cursor: pointer;
   text-decoration: none;
   transition:
     background-color var(--transition-fast),
-    border-color var(--transition-fast);
+    border-color var(--transition-fast),
+    color var(--transition-fast);
 }
 .button svg {
+  flex: none;
   width: 16px;
   height: 16px;
 }
-.button[data-focus-visible] {
+.button[data-focus-visible],
+.button:focus-visible {
   outline: 3px solid var(--color-primary);
   outline-offset: 2px;
+}
+.button[data-pressed] {
+  transform: scale(0.98);
 }
 .button[data-disabled],
 .button:disabled {
   cursor: not-allowed;
-  opacity: 1;
   background: var(--color-surface-subtle);
   border-color: var(--color-border);
   color: var(--color-muted);
 }
 .primary {
   background: var(--color-primary);
-  color: #ffffff;
+  color: var(--color-on-dark);
 }
-.primary[data-hovered] {
+.primary[data-hovered],
+a.primary:hover {
   background: var(--color-primary-hover);
 }
 .secondary {
   background: var(--color-surface);
-  border-color: var(--color-control-border);
-  color: var(--color-ink);
+  border-color: var(--color-primary);
+  color: var(--color-primary-hover);
 }
-.secondary[data-hovered] {
+.secondary[data-hovered],
+a.secondary:hover {
   background: var(--color-selection);
 }
 .quiet {
   background: transparent;
   color: var(--color-primary-hover);
+  padding: 0 var(--space-3);
 }
 .quiet[data-hovered] {
   background: var(--color-selection);
+}
+.quiet[data-disabled] {
+  background: transparent;
+  border-color: transparent;
 }
 .danger {
   background: var(--color-surface);
@@ -60,4 +74,9 @@
 }
 .danger[data-hovered] {
   background: var(--color-danger-tint);
+}
+@media (prefers-reduced-motion: reduce) {
+  .button[data-pressed] {
+    transform: none;
+  }
 }
