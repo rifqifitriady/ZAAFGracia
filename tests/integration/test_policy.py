@@ -145,3 +145,56 @@ def test_jwks_fetch_verifies_the_certificate(start_gateway, echo, port, jwks, si
     assert jwks.url not in gw.log_path.read_text()
     assert get(gw, signing_key.token()).status_code == 503
     assert jwks.fetches == 0  # the handshake failed before any request was sent
+
+
+def test_keys_stay_usable_until_max_stale_then_fail_closed(start_gateway, echo, port, jwks, trust, signing_key):
+    gw = jwt_gateway(start_gateway, echo, port, jwks, trust, refresh_seconds=1, max_stale_seconds=4)
+    wait_for(lambda: get(gw, signing_key.token()).status_code == 200)
+    jwks.stop()
+    stopped = time.monotonic()
+    # The last fetch was at most ~1.25 s ago: still within max_stale.
+    assert get(gw, signing_key.token()).status_code == 200
+    r = wait_for(lambda: (resp := get(gw, signing_key.token())).status_code == 503 and resp)
+    assert r.json()["code"] == "jwks_unavailable"
+    # Cannot fail closed before max_stale minus one refresh interval and tick.
+    assert time.monotonic() - stopped >= 2.0
+
+
+def test_unknown_kid_triggers_an_early_refresh(start_gateway, echo, port, jwks, trust, signing_key):
+    # refresh_seconds is an hour: only the unknown-kid trigger can fetch again.
+    gw = jwt_gateway(start_gateway, echo, port, jwks, trust, refresh_seconds=3600)
+    wait_for(lambda: get(gw, signing_key.token()).status_code == 200)
+    fetches = jwks.fetches
+    rotated = SigningKey("k2")
+    jwks.keys = [signing_key, rotated]
+    assert get(gw, rotated.token()).status_code == 401
+    wait_for(lambda: get(gw, rotated.token()).status_code == 200)
+    assert jwks.fetches == fetches + 1
+
+
+def test_client_ip_rate_limit(start_gateway, echo, port):
+    config = policy_config(port, echo().address, [limit_policy("ip", "client_ip", 1, 5)], ["ip"])
+    gw = start_gateway(config)
+    started = time.monotonic()
+    statuses = [get(gw).status_code for _ in range(12)]
+    elapsed = time.monotonic() - started
+    allowed = statuses.count(200)
+    assert set(statuses) <= {200, 429}
+    # At most burst + rate × elapsed (rounded up) requests get through.
+    assert 5 <= allowed <= 5 + int(elapsed) + 1
+    limited = get(gw)
+    if limited.status_code == 429:
+        assert limited.json()["code"] == "rate_limited"
+        assert int(limited.headers["retry-after"]) >= 1
+
+
+def test_subject_rate_limits_are_per_subject(start_gateway, echo, port, jwks, trust, signing_key):
+    policies = [jwt_policy(jwks.url), limit_policy("per-sub", "jwt_subject", 1, 2)]
+    config = policy_config(port, echo().address, policies, ["jwt", "per-sub"])
+    gw = start_gateway(config, env=trust)
+    alice, bob = signing_key.token("alice"), signing_key.token("bob")
+    wait_for(lambda: get(gw, alice).status_code == 200)
+    assert 429 in [get(gw, alice).status_code for _ in range(6)]
+    assert get(gw, bob).status_code == 200
+    # Refused tokens never reach the limiter: no token is 401, not 429.
+    assert get(gw).status_code == 401
