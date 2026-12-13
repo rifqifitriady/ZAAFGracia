@@ -58,11 +58,10 @@
 
 /* Draft bar: what the checks say about the draft, and what can be done with it. */
 .draftBar {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  justify-content: space-between;
   gap: var(--space-4) var(--space-6);
-  flex-wrap: wrap;
   padding: var(--space-4) var(--space-5);
   border-radius: var(--radius-card);
   background: var(--color-surface);
@@ -86,6 +85,7 @@
 .actions {
   display: flex;
   align-items: flex-start;
+  justify-content: flex-end;
   gap: var(--space-3) var(--space-5);
   flex-wrap: wrap;
 }
@@ -108,6 +108,14 @@
 @media (max-width: 1199px) {
   .menuButton {
     display: grid;
+  }
+}
+@media (max-width: 1023px) {
+  .draftBar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .actions {
+    justify-content: flex-start;
   }
 }
 @media (max-width: 767px) {
