@@ -322,7 +322,7 @@ impl Metrics {
         inner.last_reload_seconds = Some(unix_seconds);
     }
 
-    /// Number of configuration generations still serving requests.
+    /// Number of retired configuration generations still held (draining).
     pub fn set_retained_generations(&self, count: u64) {
         self.lock().retained_generations = Some(count);
     }
@@ -536,7 +536,7 @@ impl Metrics {
             header(
                 &mut out,
                 "retained_generations",
-                "Configuration generations still serving requests.",
+                "Retired configuration generations still held (draining).",
                 "gauge",
             );
             let _ = writeln!(out, "{PREFIX}retained_generations {count}");

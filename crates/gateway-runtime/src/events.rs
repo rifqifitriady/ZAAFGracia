@@ -125,7 +125,7 @@ pub trait Telemetry: Send + Sync {
     fn state_reset(&self, _kind: &'static str, _id: &str) {}
     /// Every request pinned to `generation` has finished.
     fn generation_drained(&self, _generation: u64) {}
-    /// Number of configuration generations still serving requests.
+    /// Number of retired configuration generations still held (draining).
     fn retained_generations(&self, _count: u64) {}
     /// One request finished.
     fn observe(&self, _obs: &Observation<'_>) {}
