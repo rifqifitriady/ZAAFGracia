@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use pingora::apps::HttpServerOptions;
@@ -90,34 +91,48 @@ pub fn build_server(
     server
 }
 
-/// Wraps a shutdown watcher so it never asks for a graceful upgrade. Pingora's
-/// default Unix watcher maps SIGQUIT to `GracefulUpgrade`, which sends the
-/// listening sockets to `ServerConf::upgrade_sock` (a world-reachable
-/// `/tmp/pingora_upgrade.sock` by default). This gateway has no upgrade
-/// handoff, so SIGQUIT is a plain graceful terminate instead.
-pub struct NoUpgradeShutdown<W>(pub W);
+/// Wraps a shutdown watcher so it never asks for a graceful upgrade (SIGQUIT
+/// is a plain graceful terminate here: no fd handoff), and raises
+/// `shutting_down` as soon as any shutdown signal arrives, so the admin
+/// socket reports not-ready for the whole grace period.
+///
+/// Pingora's default Unix watcher maps SIGQUIT to `GracefulUpgrade`, which
+/// sends the listening sockets to `ServerConf::upgrade_sock` (a
+/// world-reachable `/tmp/pingora_upgrade.sock` by default). This gateway has
+/// no upgrade handoff.
+pub struct NoUpgradeShutdown<W> {
+    pub inner: W,
+    pub shutting_down: Arc<AtomicBool>,
+}
 
 #[async_trait]
 impl<W: ShutdownSignalWatch + Send + Sync> ShutdownSignalWatch for NoUpgradeShutdown<W> {
     async fn recv(&self) -> ShutdownSignal {
-        match self.0.recv().await {
+        let signal = match self.inner.recv().await {
             ShutdownSignal::GracefulUpgrade => ShutdownSignal::GracefulTerminate,
             other => other,
-        }
+        };
+        self.shutting_down.store(true, Ordering::SeqCst);
+        signal
     }
 }
 
 /// Run arguments for `Server::run`: SIGTERM and SIGQUIT terminate gracefully,
-/// SIGINT shuts down fast, and nothing ever hands file descriptors over.
-pub fn run_args() -> RunArgs {
+/// SIGINT shuts down fast, nothing hands file descriptors over, and
+/// `shutting_down` is raised on any of them.
+pub fn run_args(shutting_down: Arc<AtomicBool>) -> RunArgs {
     #[cfg(unix)]
     {
         RunArgs {
-            shutdown_signal: Box::new(NoUpgradeShutdown(UnixShutdownSignalWatch)),
+            shutdown_signal: Box::new(NoUpgradeShutdown {
+                inner: UnixShutdownSignalWatch,
+                shutting_down,
+            }),
         }
     }
     #[cfg(not(unix))]
     {
+        let _ = shutting_down;
         RunArgs::default()
     }
 }
@@ -138,35 +153,46 @@ mod tests {
         }
     }
 
-    fn recv(signal: fn() -> ShutdownSignal) -> ShutdownSignal {
-        let watch = NoUpgradeShutdown(Fixed(signal));
+    fn recv(signal: fn() -> ShutdownSignal) -> (ShutdownSignal, bool) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let watch = NoUpgradeShutdown {
+            inner: Fixed(signal),
+            shutting_down: Arc::clone(&flag),
+        };
         let mut future = std::pin::pin!(watch.recv());
         match future
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
         {
-            Poll::Ready(signal) => signal,
+            Poll::Ready(signal) => (signal, flag.load(Ordering::SeqCst)),
             Poll::Pending => panic!("stub watcher is always ready"),
         }
     }
 
     #[test]
     fn graceful_upgrade_becomes_graceful_terminate() {
-        assert!(matches!(
-            recv(|| ShutdownSignal::GracefulUpgrade),
-            ShutdownSignal::GracefulTerminate
-        ));
+        let (signal, flagged) = recv(|| ShutdownSignal::GracefulUpgrade);
+        assert!(matches!(signal, ShutdownSignal::GracefulTerminate));
+        assert!(flagged);
     }
 
     #[test]
     fn other_signals_pass_through() {
-        assert!(matches!(
-            recv(|| ShutdownSignal::GracefulTerminate),
-            ShutdownSignal::GracefulTerminate
-        ));
-        assert!(matches!(
-            recv(|| ShutdownSignal::FastShutdown),
-            ShutdownSignal::FastShutdown
-        ));
+        let (signal, flagged) = recv(|| ShutdownSignal::GracefulTerminate);
+        assert!(matches!(signal, ShutdownSignal::GracefulTerminate));
+        assert!(flagged);
+        let (signal, flagged) = recv(|| ShutdownSignal::FastShutdown);
+        assert!(matches!(signal, ShutdownSignal::FastShutdown));
+        assert!(flagged);
+    }
+
+    #[test]
+    fn the_flag_stays_down_until_a_signal_arrives() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let _watch = NoUpgradeShutdown {
+            inner: Fixed(|| ShutdownSignal::GracefulTerminate),
+            shutting_down: Arc::clone(&flag),
+        };
+        assert!(!flag.load(Ordering::SeqCst));
     }
 }

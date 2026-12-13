@@ -28,13 +28,10 @@ pub fn startup_warnings(config: &CompiledConfig) -> Vec<Problem> {
     warnings
 }
 
-/// Admin socket settings this build does not apply (owned by V6).
+/// Admin socket settings this build does not apply. Empty since V6: the
+/// admin socket is opened by `serve`. Kept because the seam split exposes it.
 pub fn admin_warnings(_config: &CompiledConfig) -> Vec<Problem> {
-    vec![Problem::new(
-        NOT_ENFORCED,
-        "/spec/admin/socket_path",
-        "the admin socket is not opened by this build (planned for V6)",
-    )]
+    Vec::new()
 }
 
 /// Telemetry and deadline settings this build does not apply (owned by V7).
