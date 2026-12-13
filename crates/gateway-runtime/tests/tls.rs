@@ -9,6 +9,7 @@ use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
+use openssl::symm::Cipher;
 use openssl::x509::{X509, X509NameBuilder};
 use serde_json::{Value, json};
 
@@ -144,6 +145,26 @@ fn garbage_key_is_invalid_and_never_echoed() {
 }
 
 #[test]
+fn encrypted_key_fails_without_prompting_and_never_echoes_secrets() {
+    let dir = temp_dir("encrypted-key");
+    let k = key();
+    let cert = write(
+        &dir,
+        "cert.pem",
+        &certificate(&k, -60, 86_400).to_pem().unwrap(),
+    );
+    let pem = k
+        .private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b"secret")
+        .unwrap();
+    let key = write(&dir, "key.pem", &pem);
+    let problem = listener_problem(&cert, &key);
+    assert_eq!(problem.code, TLS_INVALID);
+    assert_eq!(problem.pointer, "/spec/listeners/0/tls/private_key_file");
+    assert!(!problem.message.contains(&key), "{}", problem.message);
+    assert!(!problem.message.contains("secret"), "{}", problem.message);
+}
+
+#[test]
 fn expired_certificate_is_invalid() {
     let dir = temp_dir("expired");
     let k = key();
@@ -204,9 +225,20 @@ fn missing_or_garbage_ca_file_fails_prepare() {
     let problem = Snapshot::prepare(backend_ca_config(missing.to_str().unwrap()), 1).unwrap_err();
     assert_eq!(problem.code, TLS_UNAVAILABLE);
     assert_eq!(problem.pointer, "/spec/backends/0/tls/ca_file");
+    assert!(
+        !problem.message.contains("missing.pem"),
+        "{}",
+        problem.message
+    );
 
     let garbage = write(&dir, "garbage.pem", b"not a bundle");
     let problem = Snapshot::prepare(backend_ca_config(&garbage), 1).unwrap_err();
     assert_eq!(problem.code, TLS_INVALID);
     assert_eq!(problem.pointer, "/spec/backends/0/tls/ca_file");
+    assert!(!problem.message.contains(&garbage), "{}", problem.message);
+    assert!(
+        !problem.message.contains("garbage.pem"),
+        "{}",
+        problem.message
+    );
 }
