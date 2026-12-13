@@ -9,13 +9,15 @@ from typing import Any
 
 from argon2 import PasswordHasher
 from fastapi import FastAPI
+from fastapi.responses import FileResponse
 
 from zaaf_console.api_auth import router as auth_router
+from zaaf_console.api_console import router as console_router
 from zaaf_console.auth_store import AuthStore
 from zaaf_console.drafts import DraftStore
 from zaaf_console.files import ensure_private_dir
 from zaaf_console.gatewayd import GatewaydRunner
-from zaaf_console.problems import install_problem_handlers
+from zaaf_console.problems import Problem, install_problem_handlers
 from zaaf_console.security import install_local_security
 from zaaf_console.sessions import SessionStore
 from zaaf_console.throttle import LoginThrottle
@@ -65,4 +67,25 @@ def create_app(
     install_problem_handlers(app)
     install_local_security(app, settings.port)
     app.include_router(auth_router)
+    app.include_router(console_router)
+    _mount_console(app, settings.static_dir)
     return app
+
+
+def _mount_console(app: FastAPI, static_dir: Path | None) -> None:
+    """Serves the built SPA. Unknown non-API paths get index.html; /api/* never falls back."""
+    root = static_dir.resolve() if static_dir is not None else None
+
+    @app.get("/{path:path}", include_in_schema=False)
+    async def console(path: str) -> FileResponse:
+        if path == "api" or path.startswith("api/"):
+            raise Problem(404, "not_found", "Not Found")
+        if root is None or not (root / "index.html").is_file():
+            raise Problem(503, "console_not_built", "The web console is not built. Run `pnpm build` in apps/web-console.")
+        try:
+            candidate = (root / path).resolve()
+            if path and candidate.is_relative_to(root) and candidate.is_file():
+                return FileResponse(candidate)
+        except (OSError, ValueError):  # NUL byte or an over-long name: not a file, so the SPA answers
+            pass
+        return FileResponse(root / "index.html", headers={"Cache-Control": "no-store"})
