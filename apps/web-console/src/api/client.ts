@@ -28,6 +28,11 @@ export class BackendUnavailable extends Error {
   }
 }
 
+/** True when the answer means this browser's session is gone (expired, or the password must change). */
+export function endsSession(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 401 || error.code === 'password_change_required');
+}
+
 /** Everything the browser asks the local console for. Tests pass a fake implementation. */
 export interface ConsoleApi {
   getSession(): Promise<SessionInfo>;

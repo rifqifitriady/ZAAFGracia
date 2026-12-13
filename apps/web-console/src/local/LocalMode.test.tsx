@@ -1,8 +1,29 @@
 import { screen, waitFor, within } from '@testing-library/react';
+import type { UserEvent } from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
-import { ApiError } from '../api/client';
-import { fakeApi } from '../test/fakeApi';
+import { ApiError, type ConsoleApi } from '../api/client';
+import type { ExplainResponse, ValidationResult } from '../api/types';
+import { draftResponse, fakeApi, LOCAL_CONTEXT } from '../test/fakeApi';
 import { renderApp } from '../test/renderApp';
+
+const sessionEnded = () => new ApiError(401, 'unauthenticated', 'Sign in to use the console.', {});
+const mustChange = () => new ApiError(403, 'password_change_required', 'Change the default password first.', {});
+
+/** Edits the hostname in the open route editor and saves it to the (browser) draft. */
+async function saveHostname(user: UserEvent, host: string) {
+  const hostnames = await screen.findByLabelText('Hostnames');
+  await user.clear(hostnames);
+  await user.type(hostnames, host);
+  await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+}
+
+async function signInAgain(user: UserEvent) {
+  await user.type(await screen.findByLabelText('Username'), 'admin');
+  await user.type(screen.getByLabelText('Password'), 'secret-password');
+  await user.click(screen.getByRole('button', { name: 'Sign in' }));
+}
+
+const hostnameSent = (json: string) => JSON.parse(json).spec.routes[0].hostnames;
 
 const PATH_ERROR = {
   code: 'INVALID_MATCH',
@@ -79,5 +100,150 @@ describe('local console mode', () => {
     const { user } = renderApp('/', api);
     await user.click(await screen.findByRole('button', { name: 'Validate' }));
     expect(await screen.findByText('Your session ended. Sign in again.')).toBeInTheDocument();
+  });
+
+  it('keeps unsaved edits across a session that ends mid-save and replays them after sign-in', async () => {
+    const api = fakeApi();
+    api.putDraft.mockRejectedValueOnce(sessionEnded());
+    const { user } = renderApp('/routes/echo-route/edit', api);
+    await saveHostname(user, 'other.localhost');
+    expect(
+      await screen.findByText('Your session ended. Sign in again; your unsaved changes are kept.', {}, { timeout: 3000 }),
+    ).toBeInTheDocument();
+    expect(api.getDraft).toHaveBeenCalledTimes(1);
+
+    await signInAgain(user);
+    await waitFor(() => expect(api.putDraft).toHaveBeenCalledTimes(2), { timeout: 3000 });
+    const [json, ifMatch] = api.putDraft.mock.calls[1]!;
+    expect(ifMatch).toBe(1);
+    expect(hostnameSent(json)).toEqual(['other.localhost']);
+    expect(api.getDraft).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByText('other.localhost').length).toBeGreaterThan(0);
+    const saveState = screen.getAllByRole('status').find((s) => s.textContent?.startsWith('Draft:'))!;
+    await waitFor(() => expect(saveState).toHaveTextContent('Saved'));
+  });
+
+  it('shows the conflict banner when the server draft moved while signed out, keeping the edits', async () => {
+    const api = fakeApi();
+    api.putDraft
+      .mockRejectedValueOnce(sessionEnded())
+      .mockRejectedValueOnce(new ApiError(412, 'version_conflict', 'Changed', { current_version: 3 }));
+    const { user } = renderApp('/routes/echo-route/edit', api);
+    await saveHostname(user, 'other.localhost');
+    await signInAgain(user);
+    const banner = await screen.findByRole('alert', {}, { timeout: 3000 });
+    expect(banner).toHaveTextContent('This draft was changed in another tab or window.');
+    expect(api.putDraft.mock.calls[1]![1]).toBe(1);
+    expect(screen.getAllByText('other.localhost').length).toBeGreaterThan(0);
+  });
+
+  it('keeps edits across a forced password change and the input of an open editor form', async () => {
+    const api = fakeApi();
+    api.validate.mockRejectedValueOnce(mustChange());
+    const { user } = renderApp('/routes/echo-route/edit', api);
+    const hostnames = await screen.findByLabelText('Hostnames');
+    await user.clear(hostnames);
+    await user.type(hostnames, 'typed.localhost');
+    await user.click(screen.getByRole('button', { name: 'Validate' }));
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'Change the default password' })).toBeInTheDocument();
+    await user.type(screen.getByLabelText('Current password'), 'admin123');
+    await user.type(screen.getByLabelText('New password'), 'correct horse battery');
+    await user.type(screen.getByLabelText('Repeat the new password'), 'correct horse battery');
+    await user.click(screen.getByRole('button', { name: 'Change password' }));
+
+    expect(await screen.findByLabelText('Hostnames')).toHaveValue('typed.localhost');
+    expect(api.getDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it('saves waiting edits before logging out', async () => {
+    const api = fakeApi();
+    const { user } = renderApp('/routes/echo-route/edit', api);
+    await saveHostname(user, 'other.localhost');
+    await user.click(screen.getByRole('button', { name: 'Log out' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Sign in to ZAAF Gracia' })).toBeInTheDocument();
+    expect(api.putDraft).toHaveBeenCalledTimes(1);
+    expect(hostnameSent(api.putDraft.mock.calls[0]![0])).toEqual(['other.localhost']);
+    expect(api.putDraft.mock.invocationCallOrder[0]).toBeLessThan(api.logout.mock.invocationCallOrder[0]!);
+  });
+
+  it('asks before logging out when the edits cannot be saved', async () => {
+    const api = fakeApi();
+    api.putDraft.mockRejectedValue(new Error('disk full'));
+    const { user } = renderApp('/routes/echo-route/edit', api);
+    await saveHostname(user, 'other.localhost');
+    await user.click(screen.getByRole('button', { name: 'Log out' }));
+    const dialog = await screen.findByRole('alertdialog', { name: 'Log out with unsaved changes?' });
+    expect(dialog).toHaveTextContent('You have unsaved changes. Log out and discard them?');
+    expect(api.logout).not.toHaveBeenCalled();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Stay signed in' }));
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(api.logout).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Log out' }));
+    await user.click(await screen.findByRole('button', { name: 'Log out and discard' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Sign in to ZAAF Gracia' })).toBeInTheDocument();
+    expect(api.logout).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks before logging out with an editor form that is not saved to the draft', async () => {
+    const api = fakeApi();
+    const { user } = renderApp('/routes/echo-route/edit', api);
+    await user.type(await screen.findByLabelText('Hostnames'), 'x');
+    await user.click(screen.getByRole('button', { name: 'Log out' }));
+    expect(await screen.findByRole('alertdialog', { name: 'Log out with unsaved changes?' })).toBeInTheDocument();
+    expect(api.putDraft).not.toHaveBeenCalled();
+    expect(api.logout).not.toHaveBeenCalled();
+  });
+
+  it('asks before logging out from the password page while edits are held', async () => {
+    const api = fakeApi();
+    api.putDraft.mockRejectedValueOnce(mustChange());
+    const { user } = renderApp('/routes/echo-route/edit', api);
+    await saveHostname(user, 'other.localhost');
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Change the default password' }, { timeout: 3000 }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Log out' }));
+    expect(await screen.findByRole('alertdialog', { name: 'Log out with unsaved changes?' })).toBeInTheDocument();
+    expect(api.logout).not.toHaveBeenCalled();
+  });
+
+  it('works with an API object whose methods rely on `this`', async () => {
+    class ClassApi implements ConsoleApi {
+      private version = 1;
+      async getSession() {
+        return { user: 'admin', must_change_password: false };
+      }
+      async login() {
+        return this.getSession();
+      }
+      async logout() {}
+      async changePassword() {
+        return this.getSession();
+      }
+      async getContext() {
+        return LOCAL_CONTEXT;
+      }
+      async getDraft() {
+        return draftResponse(this.version);
+      }
+      async putDraft() {
+        return { version: ++this.version };
+      }
+      async validate(): Promise<ValidationResult> {
+        return { version: this.version, valid: true, errors: [] };
+      }
+      async explain(): Promise<ExplainResponse> {
+        return { version: this.version, valid: true, errors: [] } as unknown as ExplainResponse;
+      }
+    }
+    const { user } = renderApp('/', new ClassApi());
+    await user.click(await screen.findByRole('button', { name: 'Validate' }));
+    const status = (await screen.findAllByRole('status')).find((s) =>
+      s.textContent?.includes('Rust compiler — static validation'),
+    )!;
+    await waitFor(() => expect(status).toHaveTextContent('No errors'));
   });
 });

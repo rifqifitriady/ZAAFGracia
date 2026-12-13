@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ApiError, type ConsoleApi } from '../api/client';
+import { ApiError, endsSession, type ConsoleApi } from '../api/client';
 import type { ExplainRequest, ExplainResponse, ValidationResult } from '../api/types';
 import { useDraft } from '../draft/DraftProvider';
 import { strings } from '../i18n/strings';
@@ -62,14 +62,21 @@ interface Server {
 /**
  * Keeps the server draft in step with the browser draft: debounced PUT with If-Match, a conflict
  * state on 412 that never discards local input, and validation results tied to a version.
+ *
+ * When the session ends mid-save (401 or `password_change_required`) the edits stay unsaved here,
+ * not failed: the local console hides this tree while the user signs in again, and the autosave
+ * replays them with the same If-Match afterwards (a 412 then shows the conflict banner).
  */
 export function LocalSyncProvider({
   api,
   initialVersion,
+  onUnsavedChange,
   children,
 }: {
   api: ConsoleApi;
   initialVersion: number;
+  /** Told whether the browser holds edits the server does not have yet. */
+  onUnsavedChange?: (unsaved: boolean) => void;
   children: ReactNode;
 }) {
   const { draft, dispatch } = useDraft();
@@ -113,6 +120,9 @@ export function LocalSyncProvider({
           if (error instanceof ApiError && error.status === 412) {
             state.conflict = true;
             setPhase('conflict');
+          } else if (endsSession(error)) {
+            // Not a failed save: it is replayed after sign-in.
+            setPhase('idle');
           } else {
             setFailure({ json, message: describe(error) });
             setPhase('error');
@@ -158,7 +168,7 @@ export function LocalSyncProvider({
     try {
       setValidation({ state: 'done', result: await api.validate() });
     } catch (error) {
-      setValidation({ state: 'failed', message: describe(error) });
+      setValidation(endsSession(error) ? { state: 'idle' } : { state: 'failed', message: describe(error) });
     }
   }, [api, save]);
 
@@ -180,6 +190,22 @@ export function LocalSyncProvider({
     [validation, validationIsCurrent],
   );
   const saveStatus: SaveStatus = phase !== 'idle' ? phase : synced ? 'saved' : 'pending';
+  const unsaved = saveStatus !== 'saved';
+
+  useEffect(() => {
+    onUnsavedChange?.(unsaved);
+  }, [unsaved, onUnsavedChange]);
+
+  // Closing or reloading the tab would drop edits that are waiting, saving, failed or in conflict.
+  useEffect(() => {
+    if (!unsaved) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [unsaved]);
 
   const value = useMemo<LocalSync>(
     () => ({
