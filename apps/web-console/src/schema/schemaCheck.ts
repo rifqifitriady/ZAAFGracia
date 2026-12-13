@@ -7,6 +7,8 @@ export interface SchemaIssue {
   /** RFC 6901 JSON pointer into the draft document. */
   pointer: string;
   message: string;
+  /** Set to 'rust' for errors from the Rust compiler (local console validation). */
+  source?: 'rust';
 }
 
 // strictRequired is off: the schema's if/then blocks require properties declared on the parent.
@@ -16,7 +18,8 @@ const validate = ajv.compile(schema);
 const POLICY_BRANCH = /^#\/\$defs\/policy\/oneOf\/(\d+)\//;
 const POLICY_KINDS = ['local_rate_limit', 'jwt'] as const;
 
-function valueAt(document: unknown, pointer: string): unknown {
+/** The value at an RFC 6901 pointer, or undefined when the path does not exist. */
+export function valueAt(document: unknown, pointer: string): unknown {
   if (pointer === '') return document;
   return pointer
     .slice(1)
@@ -91,6 +94,17 @@ export function checkSchema(document: unknown): SchemaIssue[] {
     }
   }
   return issues;
+}
+
+/**
+ * Issues found in `checked` that still apply to `edited`: those whose value at the pointer is the
+ * same in both. An editor uses it for Rust compiler errors, which describe the saved draft and must
+ * not stay on a field whose value the user has changed since.
+ */
+export function unchangedIssues(issues: SchemaIssue[], checked: unknown, edited: unknown): SchemaIssue[] {
+  return issues.filter(
+    (issue) => JSON.stringify(valueAt(checked, issue.pointer)) === JSON.stringify(valueAt(edited, issue.pointer)),
+  );
 }
 
 /** Issues at `pointer` or below it, e.g. issuesUnder(issues, '/spec/routes/0'). */

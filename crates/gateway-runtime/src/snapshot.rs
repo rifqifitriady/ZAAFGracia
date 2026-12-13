@@ -5,7 +5,8 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
-use gateway_config::{CompiledBackend, CompiledConfig, CompiledRoute, Problem};
+use gateway_config::{CompiledBackend, CompiledConfig, CompiledRoute, Policy, Problem};
+use gateway_policy::PolicySet;
 
 use crate::plugin_step::PluginSet;
 use crate::tls::{CaBundle, backend_cas};
@@ -30,6 +31,9 @@ pub struct Snapshot {
     pool_keys: Vec<u64>,
     /// Bound Lua plugins and their executor; `None` when no route binds one.
     plugins: Option<Arc<PluginSet>>,
+    /// State of every policy bound to a route (JWKS caches, rate-limit
+    /// buckets). Owned by the snapshot, never process-global.
+    policies: Arc<PolicySet>,
 }
 
 /// The upstream chosen for one request.
@@ -54,6 +58,7 @@ impl Snapshot {
     pub fn prepare(config: CompiledConfig, generation: u64) -> Result<Self, Problem> {
         let cas = backend_cas(&config.backends)?;
         let pool_keys = pool_keys(&config.backends, &cas);
+        let policies = Arc::new(prepare_policies(&config));
         let mut addresses = Vec::new();
         for (i, backend) in config.backends.iter().enumerate() {
             let mut resolved = Vec::new();
@@ -97,6 +102,7 @@ impl Snapshot {
             cas,
             pool_keys,
             plugins: None,
+            policies,
         })
     }
 
@@ -119,6 +125,10 @@ impl Snapshot {
         &self.config
     }
 
+    pub fn policies(&self) -> &Arc<PolicySet> {
+        &self.policies
+    }
+
     /// Picks a backend by the route's weights, then an endpoint by the
     /// backend's weights. `route` must belong to this snapshot.
     pub fn pick(&self, route: &CompiledRoute) -> Upstream<'_> {
@@ -132,6 +142,25 @@ impl Snapshot {
             pool_key: self.pool_keys[index],
         }
     }
+}
+
+/// Builds state only for policies a route binds: an unbound JWT policy must
+/// not cause JWKS fetches.
+fn prepare_policies(config: &CompiledConfig) -> PolicySet {
+    let bound: Vec<Policy> = config
+        .native
+        .spec
+        .policies
+        .iter()
+        .filter(|p| {
+            config
+                .routes
+                .iter()
+                .any(|r| r.policy_ids.iter().any(|id| id == p.id()))
+        })
+        .cloned()
+        .collect();
+    PolicySet::new(&bound)
 }
 
 /// One connection-pool group per backend: a deterministic hash of the backend

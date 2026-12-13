@@ -1,0 +1,335 @@
+mod common;
+
+use std::net::IpAddr;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use gateway_config::{JwtAlgorithm, JwtPolicy, LocalRateLimit, Policy, RateLimitKey};
+use gateway_policy::{KeySet, Now, PolicySet, Rejection, RequestFacts, policy_fingerprint};
+use openssl::pkey::{PKey, Private};
+use serde_json::json;
+
+const NOW: u64 = 1_800_000_000;
+
+fn jwt_policy() -> Policy {
+    Policy::Jwt(JwtPolicy {
+        id: "jwt".into(),
+        algorithm: JwtAlgorithm::RS256,
+        issuer: "https://issuer.example.test".into(),
+        audience: "orders".into(),
+        jwks_url: "https://issuer.example.test/jwks".into(),
+        refresh_seconds: 300,
+        max_stale_seconds: 900,
+        clock_skew_seconds: 30,
+    })
+}
+
+fn limit(id: &str, key: RateLimitKey, burst: u64) -> Policy {
+    Policy::LocalRateLimit(LocalRateLimit {
+        id: id.into(),
+        rate_per_second: 1,
+        burst,
+        key,
+    })
+}
+
+fn token(key: &PKey<Private>, sub: &str) -> String {
+    let header = json!({ "alg": "RS256", "kid": "k1" });
+    let claims = json!({
+        "iss": "https://issuer.example.test", "aud": "orders", "sub": sub, "exp": NOW + 300
+    });
+    format!("Bearer {}", common::sign(&header, &claims, key))
+}
+
+fn now(t0: Instant) -> Now {
+    Now {
+        monotonic: t0,
+        wall: UNIX_EPOCH + Duration::from_secs(NOW),
+    }
+}
+
+fn ip() -> Option<IpAddr> {
+    Some("10.0.0.7".parse().unwrap())
+}
+
+fn eval(set: &PolicySet, ids: &[&str], auth: &[&str], t: Now) -> Result<Option<String>, Rejection> {
+    let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+    set.evaluate(
+        &ids,
+        RequestFacts {
+            authorization: auth,
+            client_ip: ip(),
+        },
+        t,
+    )
+    .map(|identity| identity.map(|i| i.subject))
+}
+
+fn set_with_keys(policies: &[Policy], key: &PKey<Private>, t0: Instant) -> PolicySet {
+    let set = PolicySet::new(policies);
+    for source in set.jwks_sources() {
+        let keys = KeySet::parse(&common::jwks(&[common::jwk(key, "k1")])).unwrap();
+        source.cache.store(keys, t0);
+    }
+    set
+}
+
+#[test]
+fn missing_token_and_unfetched_keys_fail_closed() {
+    let key = common::rsa_key(2048);
+    let t0 = Instant::now();
+    let set = PolicySet::new(&[jwt_policy()]);
+    assert_eq!(
+        eval(&set, &["jwt"], &[], now(t0)),
+        Err(Rejection::MissingToken)
+    );
+    let auth = token(&key, "user-1");
+    assert_eq!(
+        eval(&set, &["jwt"], &[auth.as_str()], now(t0)),
+        Err(Rejection::KeysUnavailable)
+    );
+}
+
+#[test]
+fn valid_token_yields_the_subject() {
+    let key = common::rsa_key(2048);
+    let t0 = Instant::now();
+    let set = set_with_keys(&[jwt_policy()], &key, t0);
+    let auth = token(&key, "user-1");
+    assert_eq!(
+        eval(&set, &["jwt"], &[auth.as_str()], now(t0)),
+        Ok(Some("user-1".into()))
+    );
+    assert_eq!(
+        eval(&set, &["jwt"], &["Bearer x.y.z"], now(t0)),
+        Err(Rejection::InvalidToken)
+    );
+}
+
+#[test]
+fn keys_older_than_max_stale_fail_closed() {
+    let key = common::rsa_key(2048);
+    let t0 = Instant::now();
+    let set = set_with_keys(&[jwt_policy()], &key, t0);
+    let auth = token(&key, "user-1");
+    let late = Now {
+        monotonic: t0 + Duration::from_secs(901),
+        ..now(t0)
+    };
+    assert_eq!(
+        eval(&set, &["jwt"], &[auth.as_str()], late),
+        Err(Rejection::KeysUnavailable)
+    );
+}
+
+#[test]
+fn unknown_kid_requests_one_early_refresh() {
+    let key = common::rsa_key(2048);
+    let t0 = Instant::now();
+    let set = set_with_keys(&[jwt_policy()], &key, t0);
+    let header = json!({ "alg": "RS256", "kid": "rotated" });
+    let claims = json!({ "iss": "https://issuer.example.test", "aud": "orders", "sub": "u", "exp": NOW + 300 });
+    let auth = format!("Bearer {}", common::sign(&header, &claims, &key));
+    let cache = set.jwks_sources()[0].cache.clone();
+    assert!(!cache.refresh_due(t0));
+    assert_eq!(
+        eval(&set, &["jwt"], &[auth.as_str()], now(t0)),
+        Err(Rejection::InvalidToken)
+    );
+    assert!(cache.refresh_due(t0));
+}
+
+#[test]
+fn client_ip_limit_returns_429_with_retry_after() {
+    let t0 = Instant::now();
+    let set = PolicySet::new(&[limit("ip", RateLimitKey::ClientIp, 2)]);
+    assert_eq!(eval(&set, &["ip"], &[], now(t0)), Ok(None));
+    assert_eq!(eval(&set, &["ip"], &[], now(t0)), Ok(None));
+    assert_eq!(
+        eval(&set, &["ip"], &[], now(t0)),
+        Err(Rejection::RateLimited {
+            retry_after_secs: 1
+        })
+    );
+}
+
+#[test]
+fn jwt_runs_before_rate_limits_whatever_the_listed_order() {
+    let key = common::rsa_key(2048);
+    let t0 = Instant::now();
+    let set = set_with_keys(
+        &[jwt_policy(), limit("ip", RateLimitKey::ClientIp, 1)],
+        &key,
+        t0,
+    );
+    // Refused tokens never reach (or spend) the rate limit.
+    for _ in 0..3 {
+        assert_eq!(
+            eval(&set, &["ip", "jwt"], &[], now(t0)),
+            Err(Rejection::MissingToken)
+        );
+    }
+    let auth = token(&key, "user-1");
+    assert_eq!(
+        eval(&set, &["ip", "jwt"], &[auth.as_str()], now(t0)),
+        Ok(Some("user-1".into()))
+    );
+    assert!(matches!(
+        eval(&set, &["ip", "jwt"], &[auth.as_str()], now(t0)),
+        Err(Rejection::RateLimited { .. })
+    ));
+}
+
+#[test]
+fn subject_limits_are_per_subject() {
+    let key = common::rsa_key(2048);
+    let t0 = Instant::now();
+    let set = set_with_keys(
+        &[jwt_policy(), limit("sub", RateLimitKey::JwtSubject, 1)],
+        &key,
+        t0,
+    );
+    let alice = token(&key, "alice");
+    let bob = token(&key, "bob");
+    assert!(eval(&set, &["jwt", "sub"], &[alice.as_str()], now(t0)).is_ok());
+    assert!(matches!(
+        eval(&set, &["jwt", "sub"], &[alice.as_str()], now(t0)),
+        Err(Rejection::RateLimited { .. })
+    ));
+    assert!(eval(&set, &["jwt", "sub"], &[bob.as_str()], now(t0)).is_ok());
+}
+
+#[test]
+fn subject_limits_are_per_issuer() {
+    // One jwt_subject limit shared by routes with different JWT policies:
+    // `alice` at issuer B must not spend the bucket of `alice` at issuer A.
+    let policy = |id: &str, issuer: &str| {
+        Policy::Jwt(JwtPolicy {
+            id: id.into(),
+            algorithm: JwtAlgorithm::RS256,
+            issuer: issuer.into(),
+            audience: "orders".into(),
+            jwks_url: format!("{issuer}/jwks"),
+            refresh_seconds: 300,
+            max_stale_seconds: 900,
+            clock_skew_seconds: 30,
+        })
+    };
+    let (key_a, key_b) = (common::rsa_key(2048), common::rsa_key(2048));
+    let t0 = Instant::now();
+    let set = PolicySet::new(&[
+        policy("a", "https://a.example.test"),
+        policy("b", "https://b.example.test"),
+        limit("sub", RateLimitKey::JwtSubject, 1),
+    ]);
+    for source in set.jwks_sources() {
+        let key = if source.policy_id == "a" {
+            &key_a
+        } else {
+            &key_b
+        };
+        let keys = KeySet::parse(&common::jwks(&[common::jwk(key, "k1")])).unwrap();
+        source.cache.store(keys, t0);
+    }
+    let token = |key: &PKey<Private>, issuer: &str| {
+        let header = json!({ "alg": "RS256", "kid": "k1" });
+        let claims = json!({ "iss": issuer, "aud": "orders", "sub": "alice", "exp": NOW + 300 });
+        format!("Bearer {}", common::sign(&header, &claims, key))
+    };
+    let alice_b = token(&key_b, "https://b.example.test");
+    let alice_a = token(&key_a, "https://a.example.test");
+    assert!(eval(&set, &["b", "sub"], &[alice_b.as_str()], now(t0)).is_ok());
+    assert_eq!(
+        eval(&set, &["a", "sub"], &[alice_a.as_str()], now(t0)),
+        Ok(Some("alice".into()))
+    );
+    assert!(matches!(
+        eval(&set, &["b", "sub"], &[alice_b.as_str()], now(t0)),
+        Err(Rejection::RateLimited { .. })
+    ));
+}
+
+#[test]
+fn unknown_policy_id_fails_closed() {
+    let set = PolicySet::new(&[]);
+    assert_eq!(
+        eval(&set, &["ghost"], &[], now(Instant::now())),
+        Err(Rejection::InvalidToken)
+    );
+}
+
+#[test]
+fn rejections_map_to_status_code_and_headers() {
+    assert_eq!(Rejection::MissingToken.status(), 401);
+    assert_eq!(
+        Rejection::MissingToken.headers(),
+        [("www-authenticate", "Bearer".to_string())]
+    );
+    assert_eq!(Rejection::InvalidToken.status(), 401);
+    assert_eq!(Rejection::InvalidToken.code(), "unauthorized");
+    assert_eq!(
+        Rejection::InvalidToken.headers(),
+        [(
+            "www-authenticate",
+            "Bearer error=\"invalid_token\"".to_string()
+        )]
+    );
+    assert_eq!(Rejection::KeysUnavailable.headers(), []);
+    assert_eq!(Rejection::KeysUnavailable.status(), 503);
+    assert_eq!(Rejection::KeysUnavailable.code(), "jwks_unavailable");
+    let limited = Rejection::RateLimited {
+        retry_after_secs: 3,
+    };
+    assert_eq!((limited.status(), limited.code()), (429, "rate_limited"));
+    assert_eq!(limited.headers(), [("retry-after", "3".to_string())]);
+}
+
+#[test]
+fn fingerprint_changes_only_with_the_settings() {
+    let a = PolicySet::new(&[jwt_policy(), limit("ip", RateLimitKey::ClientIp, 2)]);
+    let b = PolicySet::new(&[jwt_policy(), limit("ip", RateLimitKey::ClientIp, 3)]);
+    assert_eq!(a.fingerprint("jwt"), b.fingerprint("jwt"));
+    assert_ne!(a.fingerprint("ip"), b.fingerprint("ip"));
+    assert_eq!(a.fingerprint("ghost"), None);
+}
+
+#[test]
+fn fingerprint_covers_every_setting() {
+    type Change<T> = (&'static str, fn(&mut T));
+    let Policy::Jwt(base) = jwt_policy() else {
+        unreachable!()
+    };
+    let fp = |p: &JwtPolicy| policy_fingerprint(&Policy::Jwt(p.clone()));
+    let changes: [Change<JwtPolicy>; 7] = [
+        ("id", |p| p.id = "other".into()),
+        ("issuer", |p| p.issuer.push('/')),
+        ("audience", |p| p.audience = "billing".into()),
+        ("jwks_url", |p| p.jwks_url.push_str("?v=2")),
+        ("refresh_seconds", |p| p.refresh_seconds += 1),
+        ("max_stale_seconds", |p| p.max_stale_seconds += 1),
+        ("clock_skew_seconds", |p| p.clock_skew_seconds += 1),
+    ];
+    for (name, change) in changes {
+        let mut p = base.clone();
+        change(&mut p);
+        assert_ne!(fp(&base), fp(&p), "{name}");
+    }
+    let Policy::LocalRateLimit(base) = limit("ip", RateLimitKey::ClientIp, 5) else {
+        unreachable!()
+    };
+    let fl = |l: &LocalRateLimit| policy_fingerprint(&Policy::LocalRateLimit(l.clone()));
+    let changes: [Change<LocalRateLimit>; 4] = [
+        ("id", |l| l.id = "other".into()),
+        ("rate_per_second", |l| l.rate_per_second += 1),
+        ("burst", |l| l.burst += 1),
+        ("key", |l| l.key = RateLimitKey::JwtSubject),
+    ];
+    for (name, change) in changes {
+        let mut l = base.clone();
+        change(&mut l);
+        assert_ne!(fl(&base), fl(&l), "{name}");
+    }
+    // Same settings, separate sets: same fingerprint.
+    let a = PolicySet::new(&[jwt_policy()]);
+    let b = PolicySet::new(&[jwt_policy()]);
+    assert_eq!(a.fingerprint("jwt"), b.fingerprint("jwt"));
+}

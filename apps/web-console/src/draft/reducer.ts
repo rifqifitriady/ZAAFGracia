@@ -2,7 +2,7 @@ import type { Backend, GatewayConfig, Policy, Route } from '../contract/native-c
 import { idInUse, referencingRoutes } from './references';
 
 export interface DraftState {
-  /** The configuration the draft started from (the bundled example in U1). */
+  /** What Reset returns to: the bundled example (U1) or the --config base file (U2 local mode). */
   base: GatewayConfig;
   /** The single versioned draft document. Routes, upstreams and policies are views over it. */
   draft: GatewayConfig;
@@ -19,10 +19,12 @@ export type DraftAction =
   | { type: 'deleteBackend'; id: string }
   | { type: 'upsertPolicy'; previousId: string | null; policy: Policy }
   | { type: 'deletePolicy'; id: string }
-  | { type: 'reset' };
+  | { type: 'reset' }
+  /** Replace the whole draft, e.g. with the server copy after a save conflict. */
+  | { type: 'replace'; draft: GatewayConfig };
 
-export function initialDraftState(base: GatewayConfig): DraftState {
-  return { base, draft: structuredClone(base), version: 0, dirty: false };
+export function initialDraftState(base: GatewayConfig, draft: GatewayConfig = base): DraftState {
+  return { base, draft: structuredClone(draft), version: 0, dirty: !sameConfig(draft, base) };
 }
 
 function sameConfig(a: GatewayConfig, b: GatewayConfig): boolean {
@@ -47,6 +49,9 @@ export function draftReducer(state: DraftState, action: DraftAction): DraftState
   switch (action.type) {
     case 'reset':
       return { ...state, draft: structuredClone(state.base), version: state.version + 1, dirty: false };
+
+    case 'replace':
+      return commit(state, structuredClone(action.draft));
 
     case 'upsertRoute': {
       if (idInUse(draft, 'route', action.route.id, action.previousId)) return state;

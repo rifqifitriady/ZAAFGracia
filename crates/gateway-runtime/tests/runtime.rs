@@ -1,7 +1,7 @@
 use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
 use gateway_runtime::{
-    CAPABILITY_UNAVAILABLE, ENDPOINT_UNRESOLVED, NOT_ENFORCED, Snapshot, SnapshotStore,
-    StaleGeneration, startup_warnings, unavailable_capabilities,
+    ENDPOINT_UNRESOLVED, NOT_ENFORCED, Snapshot, SnapshotStore, StaleGeneration, startup_warnings,
+    unavailable_capabilities,
 };
 use serde_json::{Value, json};
 
@@ -28,17 +28,25 @@ fn minimal_example_is_servable() {
 }
 
 #[test]
-fn policies_on_routes_are_refused() {
-    let lua = unavailable_capabilities(&compile(&example("gateway-lua.json")));
-    assert!(lua.iter().all(|p| p.code == CAPABILITY_UNAVAILABLE));
-    assert_eq!(pointers(&lua), ["/spec/routes/0/policy_ids"]);
+fn every_example_is_servable() {
+    for name in [
+        "gateway.json",
+        "gateway-minimal.json",
+        "gateway-jwt.json",
+        "gateway-lua.json",
+    ] {
+        let unavailable = unavailable_capabilities(&compile(&example(name)));
+        assert!(
+            unavailable.is_empty(),
+            "{name}: {:?}",
+            pointers(&unavailable)
+        );
+    }
 }
 
 #[test]
 fn plugins_on_routes_are_servable_and_only_unbound_plugins_warn() {
     let mut doc = example("gateway-lua.json");
-    doc["spec"]["routes"][0]["policy_ids"] = json!([]);
-    doc["spec"]["policies"] = json!([]);
     let config = compile(&doc);
     assert!(unavailable_capabilities(&config).is_empty());
     assert!(!pointers(&startup_warnings(&config)).contains(&"/spec/plugins/0"));
@@ -46,6 +54,28 @@ fn plugins_on_routes_are_servable_and_only_unbound_plugins_warn() {
     doc["spec"]["routes"][0]["plugin_ids"] = json!([]);
     let unbound = startup_warnings(&compile(&doc));
     assert!(pointers(&unbound).contains(&"/spec/plugins/0"));
+}
+
+#[test]
+fn bound_policies_are_prepared_and_unbound_ones_warned() {
+    let mut doc = example("gateway-jwt.json");
+    let mut spare = doc["spec"]["policies"][0].clone();
+    spare["id"] = json!("spare-jwt");
+    doc["spec"]["policies"].as_array_mut().unwrap().push(spare);
+    let config = compile(&doc);
+    let warnings = startup_warnings(&config);
+    assert!(pointers(&warnings).contains(&"/spec/policies/2"));
+    assert!(!pointers(&warnings).contains(&"/spec/policies/0"));
+    let snapshot = Snapshot::prepare(config, 1).unwrap();
+    let sources: Vec<String> = snapshot
+        .policies()
+        .jwks_sources()
+        .into_iter()
+        .map(|s| s.policy_id)
+        .collect();
+    assert_eq!(sources, ["jwt-orders"]);
+    assert!(snapshot.policies().fingerprint("ip-limit").is_some());
+    assert!(snapshot.policies().fingerprint("spare-jwt").is_none());
 }
 
 #[test]
