@@ -117,7 +117,6 @@ fn warnings_name_every_unapplied_setting() {
     assert_eq!(
         pointers(&warnings),
         [
-            "/spec/admin/socket_path",
             "/spec/telemetry/metrics_address",
             "/spec/telemetry/log_level",
             "/spec/timeouts/total_ms",
@@ -132,10 +131,7 @@ fn warnings_are_split_by_owner() {
     let mut doc = example("gateway-minimal.json");
     doc["spec"]["timeouts"]["total_ms"] = json!(30000);
     let config = compile(&doc);
-    assert_eq!(
-        pointers(&admin_warnings(&config)),
-        ["/spec/admin/socket_path"]
-    );
+    assert!(admin_warnings(&config).is_empty());
     assert_eq!(
         pointers(&telemetry_warnings(&config)),
         [

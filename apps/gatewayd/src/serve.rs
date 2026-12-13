@@ -6,17 +6,32 @@ use std::time::{Duration, Instant};
 
 use gateway_config::{CompiledConfig, CompiledListener, Problem};
 use gateway_runtime::{
-    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, JwksRefresher, Level, NoTelemetry,
-    PLUGIN_UNAVAILABLE, PluginSet, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE,
-    Telemetry, build_server, emit, listener_tls, run_args, startup_warnings,
+    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, Generation, GenerationTracker, Level,
+    Loaded, NoTelemetry, PLUGIN_UNAVAILABLE, PREPARE_TIMEOUT, PluginSet, Reloader, ReloaderParts,
+    ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE, Telemetry, build_server, emit,
+    listener_tls, prepare_generation, run_args, spawn_janitor, startup_warnings,
     unavailable_capabilities,
 };
 use serde_json::json;
 
 use crate::cli::ServeArgs;
-use crate::{config_file, exit, output};
+use crate::{admin, config_file, exit, output, sighup};
 
 pub const LISTENER_UNAVAILABLE: &str = "LISTENER_UNAVAILABLE";
+/// A startup thread or signal handler could not be created.
+const SIGNAL_UNAVAILABLE: &str = "SIGNAL_UNAVAILABLE";
+
+/// Capabilities `/v1/status` lists as enforced.
+const CAPABILITIES: [&str; 8] = [
+    "routing",
+    "https_listeners",
+    "upstream_tls",
+    "streams",
+    "jwt",
+    "local_rate_limit",
+    "lua_plugins",
+    "reload",
+];
 
 /// Access log queue length; entries beyond it are dropped and counted.
 const ACCESS_LOG_CAPACITY: usize = 4096;
@@ -156,7 +171,8 @@ fn wait_for_listeners(addresses: &[SocketAddr], timeout: Duration) -> bool {
 /// Ends the startup phase once every listener accepts connections: logs
 /// `event=ready` and lets request-path panics stop being fatal. If they never
 /// do (Pingora gave up binding), reports `LISTENER_UNAVAILABLE` and exits.
-fn spawn_readiness(addresses: Vec<SocketAddr>) {
+/// Raises `ready` for the admin socket, which is already serving by then.
+fn spawn_readiness(addresses: Vec<SocketAddr>, ready: Arc<AtomicBool>) {
     std::thread::Builder::new()
         .name("readiness".into())
         .spawn(move || {
@@ -166,6 +182,7 @@ fn spawn_readiness(addresses: Vec<SocketAddr>) {
                     "ready",
                     json!({ "listeners": addresses.len() }),
                 );
+                ready.store(true, Ordering::SeqCst);
                 FATAL.store(false, Ordering::SeqCst);
             } else {
                 eprintln!(
@@ -194,14 +211,16 @@ fn overlaps(a: SocketAddr, b: SocketAddr) -> bool {
 /// endpoints are I/O (3); unusable TLS material or plugins are configuration (1).
 fn exit_code(problem: &Problem) -> u8 {
     match problem.code {
-        TLS_UNAVAILABLE | ENDPOINT_UNRESOLVED | PLUGIN_UNAVAILABLE => exit::IO,
+        TLS_UNAVAILABLE | ENDPOINT_UNRESOLVED | PLUGIN_UNAVAILABLE | admin::ADMIN_UNAVAILABLE => {
+            exit::IO
+        }
         _ => exit::CONFIG,
     }
 }
 
-/// Opens the admin socket (V6). The seam opens nothing.
-fn start_admin(_config: &CompiledConfig) -> Result<(), Problem> {
-    Ok(())
+/// Binds the admin socket (V6a). Serving starts once the reloader exists.
+fn start_admin(config: &CompiledConfig) -> Result<admin::AdminSocket, Problem> {
+    admin::bind(Path::new(&config.native.spec.admin.socket_path))
 }
 
 /// Starts metrics and log-level handling (V7) and returns the telemetry sink
@@ -217,11 +236,42 @@ fn fail(args: &ServeArgs, problem: Problem) -> u8 {
 }
 
 pub fn run(args: &ServeArgs) -> u8 {
-    let config = match config_file::load(&args.config) {
-        Ok(config) => config,
+    // Before anything slow: SIGHUP's default action would end the process.
+    let sighup = match sighup::install() {
+        Ok(slot) => slot,
+        Err(_) => {
+            output::problems(
+                args.output,
+                &[Problem::new(
+                    SIGNAL_UNAVAILABLE,
+                    "",
+                    "cannot install the SIGHUP handler",
+                )],
+            );
+            return exit::IO;
+        }
+    };
+
+    let (config, sha256) = match config_file::load_with_digest(&args.config) {
+        Ok(loaded) => loaded,
         Err(error) => {
             output::problems(args.output, &error.problems);
             return error.exit_code;
+        }
+    };
+    // A reload never takes a path from a caller: it re-reads this one.
+    let config_path = match std::fs::canonicalize(&args.config) {
+        Ok(path) => path,
+        Err(e) => {
+            output::problems(
+                args.output,
+                &[Problem::new(
+                    config_file::IO_ERROR,
+                    "",
+                    format!("cannot resolve the configuration path: {}", e.kind()),
+                )],
+            );
+            return exit::IO;
         }
     };
 
@@ -282,16 +332,67 @@ pub fn run(args: &ServeArgs) -> u8 {
     };
     // Admin and telemetry start after every configuration error has been
     // reported, and before the listeners are released to Pingora.
-    if let Err(problem) = start_admin(snapshot.config()) {
-        return fail(args, problem);
-    }
+    let admin_socket = match start_admin(snapshot.config()) {
+        Ok(socket) => socket,
+        Err(problem) => return fail(args, problem),
+    };
     let telemetry = match start_telemetry(snapshot.config()) {
         Ok(telemetry) => telemetry,
         Err(problem) => return fail(args, problem),
     };
-    let store = Arc::new(SnapshotStore::new(snapshot));
-    // JWT routes answer 503 jwks_unavailable until the first fetch succeeds.
-    let jwks = JwksRefresher::start(store.load().policies().jwks_sources());
+    let first = Generation::new(snapshot);
+    let store = Arc::new(SnapshotStore::new_shared(Arc::clone(&first.snapshot)));
+    let tracker = Arc::new(GenerationTracker::new(first));
+    if spawn_janitor(Arc::clone(&tracker), Arc::clone(&telemetry)).is_err() {
+        output::problems(
+            args.output,
+            &[Problem::new(
+                SIGNAL_UNAVAILABLE,
+                "",
+                "cannot start the generation janitor",
+            )],
+        );
+        return exit::IO;
+    }
+    let ready = Arc::new(AtomicBool::new(false));
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let reloader = Arc::new(Reloader::new(ReloaderParts {
+        path: config_path,
+        loader: Box::new(|path: &Path| {
+            config_file::load_with_digest(path)
+                .map(|(config, sha256)| Loaded { config, sha256 })
+                .map_err(|error| error.problems)
+        }),
+        prepare: Box::new(prepare_generation),
+        prepare_timeout: PREPARE_TIMEOUT,
+        store: Arc::clone(&store),
+        tracker: Arc::clone(&tracker),
+        telemetry: Arc::clone(&telemetry),
+        ready: Arc::clone(&ready),
+        shutting_down: Arc::clone(&shutting_down),
+        initial_sha256: sha256,
+    }));
+    sighup.attach(Arc::clone(&reloader));
+    let admin_state = Arc::new(admin::AdminState {
+        reloader: Arc::clone(&reloader),
+        ready: Arc::clone(&ready),
+        shutting_down: Arc::clone(&shutting_down),
+        listeners: json!(listeners),
+        capabilities: CAPABILITIES.to_vec(),
+    });
+    let _admin = match admin::serve(admin_socket, admin_state) {
+        Ok(server) => server,
+        Err(e) => {
+            return fail(
+                args,
+                Problem::new(
+                    admin::ADMIN_UNAVAILABLE,
+                    "/spec/admin/socket_path",
+                    format!("cannot start the admin server: {}", e.kind()),
+                ),
+            );
+        }
+    };
     let hooks = ServerHooks {
         telemetry,
         ..ServerHooks::default()
@@ -303,9 +404,9 @@ pub fn run(args: &ServeArgs) -> u8 {
         json!({ "generation": 1, "listeners": listeners }),
     );
     drop(probes);
-    spawn_readiness(addresses);
-    server.run(run_args());
-    drop(jwks);
+    spawn_readiness(addresses, Arc::clone(&ready));
+    server.run(run_args(Arc::clone(&shutting_down)));
+    // `_admin` drops at the end of `run` and unlinks the socket.
     exit::OK
 }
 

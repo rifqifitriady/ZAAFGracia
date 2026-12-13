@@ -1,4 +1,3 @@
-#[allow(dead_code)] // wired into serve in Task 5; remove then
 mod admin;
 mod check;
 mod cli;
@@ -7,6 +6,7 @@ mod exit;
 mod explain;
 mod output;
 mod serve;
+mod sighup;
 
 use std::process::ExitCode;
 
