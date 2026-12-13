@@ -8,10 +8,10 @@
   padding: 0;
   display: grid;
   gap: var(--space-4);
-  filter: drop-shadow(0 1px 1px rgb(32 26 50 / 5%)) drop-shadow(0 8px 18px rgb(32 26 50 / 6%));
+  filter: var(--shadow-ticket);
 }
 .item {
-  --notch: 10px;
+  --notch: var(--ticket-notch);
   display: grid;
   gap: var(--space-3);
   padding: var(--space-5) var(--space-8);

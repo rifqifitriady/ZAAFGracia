@@ -86,6 +86,30 @@ describe('app shell', () => {
     expect(within(nav).getByRole('link', { name: /^TCP & UDP Routers/ })).toBeInTheDocument();
   });
 
+  it('finds a policy from the top bar and opens it with the keyboard', async () => {
+    const { user } = renderApp('/');
+    const find = await screen.findByRole('combobox', { name: 'Find in draft' });
+    await user.type(find, 'ip-l');
+    const option = await screen.findByRole('option', { name: /ip-limit/ });
+    expect(option).toHaveTextContent('Policy');
+    await user.keyboard('{ArrowDown}{Enter}');
+    expect(await screen.findByRole('heading', { level: 1, name: 'Edit policy ip-limit' })).toBeInTheDocument();
+    expect(find).toHaveValue('');
+  });
+
+  it('opens a route picked with the pointer', async () => {
+    const { user } = renderApp('/');
+    await user.type(await screen.findByRole('combobox', { name: 'Find in draft' }), 'api.local');
+    await user.click(await screen.findByRole('option', { name: /echo-route/ }));
+    expect(await screen.findByRole('complementary', { name: 'echo-route' })).toBeInTheDocument();
+  });
+
+  it('says so when nothing in the draft matches', async () => {
+    const { user } = renderApp('/');
+    await user.type(await screen.findByRole('combobox', { name: 'Find in draft' }), 'no-such-thing');
+    expect(await screen.findByText('Nothing in the draft matches')).toBeInTheDocument();
+  });
+
   it('marks the active top-level item', async () => {
     renderApp('/upstreams');
     expect(await screen.findByRole('link', { name: 'Upstreams' })).toHaveAttribute('aria-current', 'page');
