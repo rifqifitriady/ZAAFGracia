@@ -673,8 +673,11 @@ dependencies = [
  "clap",
  "gateway-config",
  "gateway-runtime",
+ "httparse",
+ "openssl",
  "pingora",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
