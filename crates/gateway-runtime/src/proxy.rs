@@ -342,13 +342,19 @@ const FORWARDING_HEADERS: [&str; 5] = [
 ];
 
 /// True when any segment of the raw path is `.` or `..`, including
-/// percent-encoded dots (`%2e`, any case). Nothing else is decoded.
+/// percent-encoded dots (`%2e`, any case). A `;` parameter (`..;x`, also as
+/// `%3b`) ends the segment, as servlet containers treat it. Nothing else is
+/// decoded.
 fn has_dot_segment(path: &str) -> bool {
     path.split('/').any(|segment| {
         let mut decoded = String::with_capacity(segment.len());
         let mut rest = segment;
         while !rest.is_empty() {
+            if rest.starts_with(';') {
+                break;
+            }
             match rest.get(..3) {
+                Some(p) if p.eq_ignore_ascii_case("%3b") => break,
                 Some(p) if p.eq_ignore_ascii_case("%2e") => {
                     decoded.push('.');
                     rest = &rest[3..];
@@ -547,6 +553,13 @@ mod tests {
             "/api/%2E./x",
             "/api/%2e/x",
             "/api/x/%2e%2E",
+            "/api/..;/admin",
+            "/api/..;jsessionid=x/admin",
+            "/api/.;x/y",
+            "/api/%2e%2e;x/admin",
+            "/api/..%3b/admin",
+            "/api/..%3B/admin",
+            "/api/x/..;",
         ] {
             assert!(has_dot_segment(path), "{path}");
         }
@@ -567,6 +580,11 @@ mod tests {
             "/api//double//slash",
             "/api/%2",
             "/api/é/%2ex",
+            "/api/a;b/c",
+            "/api/;/x",
+            "/api/...;x",
+            "/api/x..;y",
+            "/api/%3b../x",
         ] {
             assert!(!has_dot_segment(path), "{path}");
         }
