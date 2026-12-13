@@ -31,3 +31,16 @@ fn credentials_are_dropped_names_lowercased_and_the_query_removed() {
         ["authorization", "proxy-authorization", "cookie"]
     );
 }
+
+#[test]
+fn a_path_that_is_only_a_query_becomes_the_root_path() {
+    for path in ["?a=b", "", "?", "/?a=b", "/x?y?z"] {
+        let input = PluginInput::new("GET", path, "r", "id", []);
+        let expected = match path {
+            "/x?y?z" => "/x",
+            "" | "?" | "?a=b" | "/?a=b" => "/",
+            _ => unreachable!(),
+        };
+        assert_eq!(input.path, expected, "{path:?}");
+    }
+}
