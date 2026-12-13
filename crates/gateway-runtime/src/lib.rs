@@ -23,7 +23,7 @@ pub use capability::{
     CAPABILITY_UNAVAILABLE, METRICS_EXPOSED, NOT_ENFORCED, admin_warnings, startup_warnings,
     telemetry_warnings, unavailable_capabilities,
 };
-pub use deadline::Deadline;
+pub use deadline::{DEADLINE_EXCEEDED, Deadline};
 pub use events::{Level, NoTelemetry, Telemetry, emit, emit_lifecycle, level, set_level};
 pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefresher};
 pub use lifecycle::Lifecycle;

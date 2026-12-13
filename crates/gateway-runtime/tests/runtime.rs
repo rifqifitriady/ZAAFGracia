@@ -116,28 +116,19 @@ fn warnings_name_every_unapplied_setting() {
     assert!(warnings.iter().all(|w| w.code == NOT_ENFORCED));
     assert_eq!(
         pointers(&warnings),
-        [
-            "/spec/admin/socket_path",
-            "/spec/timeouts/total_ms",
-            "/spec/routes/0/total_timeout_ms",
-            "/spec/policies/0",
-        ]
+        ["/spec/admin/socket_path", "/spec/policies/0",]
     );
 }
 
 #[test]
 fn warnings_are_split_by_owner() {
-    let mut doc = example("gateway-minimal.json");
-    doc["spec"]["timeouts"]["total_ms"] = json!(30000);
+    let doc = example("gateway-minimal.json");
     let config = compile(&doc);
     assert_eq!(
         pointers(&admin_warnings(&config)),
         ["/spec/admin/socket_path"]
     );
-    assert_eq!(
-        pointers(&telemetry_warnings(&config)),
-        ["/spec/timeouts/total_ms"]
-    );
+    assert!(telemetry_warnings(&config).is_empty());
 }
 
 #[test]
