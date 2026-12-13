@@ -106,58 +106,61 @@ export function PoliciesPage() {
               ]}
             />
           </div>
-          {shown.length === 0 && <p className={r.empty}>{t.noneMatch}</p>}
-          <ul className={r.list}>
-            {shown.map((policy) => {
-              const usedBy = referencingRoutes(draft, 'policy', policy.id);
-              const Icon = policy.kind === 'jwt' ? KeyRound : Gauge;
-              return (
-                <li key={policy.id} className={r.item}>
-                  <div className={r.ticket}>
-                    <div className={r.identity}>
-                      <span className={r.tile} aria-hidden="true">
-                        <Icon />
-                      </span>
-                      <div className={r.titleBlock}>
-                        <h2 className={r.itemTitle}>{policy.id}</h2>
-                        <div className={r.chips}>
-                          <Badge tone="primary">{policy.kind === 'jwt' ? t.kindJwt : t.kindRateLimit}</Badge>
-                          {policy.kind === 'local_rate_limit' && <Badge tone="neutral">{strings.status.perNode}</Badge>}
+          {shown.length === 0 ? (
+            <p className={r.empty}>{t.noneMatch}</p>
+          ) : (
+            <ul className={r.list}>
+              {shown.map((policy) => {
+                const usedBy = referencingRoutes(draft, 'policy', policy.id);
+                const Icon = policy.kind === 'jwt' ? KeyRound : Gauge;
+                return (
+                  <li key={policy.id} className={r.item}>
+                    <div className={r.ticket}>
+                      <div className={r.identity}>
+                        <span className={r.tile} aria-hidden="true">
+                          <Icon />
+                        </span>
+                        <div className={r.titleBlock}>
+                          <h2 className={r.itemTitle}>{policy.id}</h2>
+                          <div className={r.chips}>
+                            <Badge tone="primary">{policy.kind === 'jwt' ? t.kindJwt : t.kindRateLimit}</Badge>
+                            {policy.kind === 'local_rate_limit' && <Badge tone="neutral">{strings.status.perNode}</Badge>}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                    <dl className={r.facts}>
-                      <Facts policy={policy} />
-                      <div>
-                        <dt>{t.usedBy}</dt>
-                        <dd>{usedBy.length === 0 ? t.unused : usedBy.join(', ')}</dd>
+                      <dl className={r.facts}>
+                        <Facts policy={policy} />
+                        <div>
+                          <dt>{t.usedBy}</dt>
+                          <dd>{usedBy.length === 0 ? t.unused : usedBy.join(', ')}</dd>
+                        </div>
+                      </dl>
+                      <div className={r.actions}>
+                        <Link
+                          to={policyEditPath(policy.id)}
+                          className={`${buttonStyles.button} ${buttonStyles.secondary}`}
+                          aria-label={`${t.edit} ${policy.id}`}
+                        >
+                          <Pencil aria-hidden="true" />
+                          {t.edit}
+                        </Link>
+                        <Button variant="danger" aria-label={`${t.delete} ${policy.id}`} onPress={() => onDelete(policy.id)}>
+                          <Trash2 aria-hidden="true" />
+                          {t.delete}
+                        </Button>
                       </div>
-                    </dl>
-                    <div className={r.actions}>
-                      <Link
-                        to={policyEditPath(policy.id)}
-                        className={`${buttonStyles.button} ${buttonStyles.secondary}`}
-                        aria-label={`${t.edit} ${policy.id}`}
-                      >
-                        <Pencil aria-hidden="true" />
-                        {t.edit}
-                      </Link>
-                      <Button variant="danger" aria-label={`${t.delete} ${policy.id}`} onPress={() => onDelete(policy.id)}>
-                        <Trash2 aria-hidden="true" />
-                        {t.delete}
-                      </Button>
                     </div>
-                  </div>
-                  {policy.kind === 'local_rate_limit' && <p className={r.note}>{t.perNodeNote}</p>}
-                  {blocked?.id === policy.id && (
-                    <p className={r.blocked} role="alert">
-                      {t.deleteBlocked(blocked.routes)}
-                    </p>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
+                    {policy.kind === 'local_rate_limit' && <p className={r.note}>{t.perNodeNote}</p>}
+                    {blocked?.id === policy.id && (
+                      <p className={r.blocked} role="alert">
+                        {t.deleteBlocked(blocked.routes)}
+                      </p>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </>
       )}
     </>

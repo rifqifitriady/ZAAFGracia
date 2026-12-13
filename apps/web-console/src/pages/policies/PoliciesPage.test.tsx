@@ -1,6 +1,9 @@
 import { act, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import { loadExampleConfig } from '../../draft/example';
 import { renderApp } from '../../test/renderApp';
+import { renderWithDraft } from '../../test/renderWithDraft';
+import { PoliciesPage } from './PoliciesPage';
 
 /** The form's own live region (the header badges also use role=status). */
 const formStatus = () => within(document.querySelector('form')!).getByRole('status');
@@ -163,5 +166,35 @@ describe('policy editor', () => {
     await act(() => router.navigate('/policies/new/jwt'));
     expect(await screen.findByLabelText('Policy ID')).toHaveValue('');
     expect(screen.getByLabelText('Issuer')).toBeInTheDocument();
+  });
+});
+
+describe('Policies filter', () => {
+  it('counts and filters policies by kind', async () => {
+    const draft = loadExampleConfig();
+    draft.spec.policies.push({
+      id: 'orders-jwt',
+      kind: 'jwt',
+      algorithm: 'RS256',
+      issuer: 'https://idp.example.org/',
+      audience: 'orders-api',
+      jwks_url: 'https://idp.example.org/jwks.json',
+      refresh_seconds: 300,
+      max_stale_seconds: 900,
+      clock_skew_seconds: 60,
+    });
+    const { user } = renderWithDraft(<PoliciesPage />, draft);
+    expect(screen.getByRole('radio', { name: 'All 2' })).toBeChecked();
+    await user.click(screen.getByRole('radio', { name: 'JWT 1' }));
+    expect(screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent)).toEqual(['orders-jwt']);
+    await user.click(screen.getByRole('radio', { name: 'Rate limit 1' }));
+    expect(screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent)).toEqual(['ip-limit']);
+  });
+
+  it('says so when no policy matches, without an empty list', async () => {
+    const { user } = renderWithDraft(<PoliciesPage />, loadExampleConfig());
+    await user.click(screen.getByRole('radio', { name: 'JWT 0' }));
+    expect(screen.getByText('No policies match this filter.')).toBeInTheDocument();
+    expect(screen.queryByRole('list')).toBeNull();
   });
 });
