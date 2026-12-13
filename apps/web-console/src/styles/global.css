@@ -13,12 +13,6 @@ body,
   min-height: 100%;
 }
 
-/* No page-level horizontal scroll; wide tables scroll inside their own labelled region. */
-html,
-body {
-  overflow-x: clip;
-}
-
 body {
   margin: 0;
   background: var(--color-canvas);

@@ -9,9 +9,23 @@ async function expectNoAxeViolations(page: Page) {
   expect(results.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(' ')).join(', ')}`)).toEqual([]);
 }
 
+/**
+ * How far the page is wider than the viewport. Any overflow clipping on html and body is switched
+ * off while measuring, so a clip can never hide overflow from this check.
+ */
+async function horizontalOverflow(page: Page): Promise<number> {
+  return page.evaluate(() => {
+    const unclip = document.createElement('style');
+    unclip.textContent = 'html, body { overflow-x: visible !important; }';
+    document.head.append(unclip);
+    const overflow = document.documentElement.scrollWidth - window.innerWidth;
+    unclip.remove();
+    return overflow;
+  });
+}
+
 async function expectNoHorizontalPageScroll(page: Page) {
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-  expect(overflow).toBeLessThanOrEqual(0);
+  expect(await horizontalOverflow(page)).toBeLessThanOrEqual(0);
 }
 
 async function screenshot(page: Page, name: string) {
@@ -45,6 +59,21 @@ for (const { name, path, heading } of pages) {
     await screenshot(page, name);
   });
 }
+
+test('the overflow check detects a too-wide element, even under overflow-x: clip', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
+  expect(await horizontalOverflow(page)).toBeLessThanOrEqual(0);
+  await page.evaluate(() => {
+    const wide = document.createElement('div');
+    wide.style.width = `${window.innerWidth + 300}px`;
+    wide.style.height = '1px';
+    document.getElementById('main')!.append(wide);
+    document.documentElement.style.overflowX = 'clip';
+    document.body.style.overflowX = 'clip';
+  });
+  expect(await horizontalOverflow(page)).toBeGreaterThan(0);
+});
 
 test('disabled actions explain why in visible text', async ({ page }) => {
   await page.goto('/');
