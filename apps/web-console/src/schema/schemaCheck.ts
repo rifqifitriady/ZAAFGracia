@@ -7,6 +7,8 @@ export interface SchemaIssue {
   /** RFC 6901 JSON pointer into the draft document. */
   pointer: string;
   message: string;
+  /** Set to 'rust' for errors from the Rust compiler (local console validation). */
+  source?: 'rust';
 }
 
 // strictRequired is off: the schema's if/then blocks require properties declared on the parent.

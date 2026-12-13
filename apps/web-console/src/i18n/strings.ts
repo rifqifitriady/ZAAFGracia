@@ -243,6 +243,35 @@ export const strings = {
     unexpected: (message: string) => `Something went wrong: ${message}`,
   },
 
+  sync: {
+    saved: 'Saved',
+    pending: 'Unsaved changes',
+    saving: 'Saving…',
+    error: 'Not saved',
+    conflict: 'Conflict',
+    statusLabel: 'Draft',
+    conflictTitle: 'This draft was changed in another tab or window.',
+    conflictBody: 'Your changes are kept here. Choose which version to keep.',
+    reload: 'Reload server draft',
+    overwrite: 'Keep my changes and overwrite',
+    errorTitle: (message: string) => `The draft could not be saved: ${message}`,
+    retry: 'Retry saving',
+  },
+
+  validation: {
+    // VERBATIM (spec §4.6)
+    label: 'Rust compiler — static validation',
+    notRun: 'Not run for this version',
+    running: 'Validating…',
+    ok: 'No errors',
+    errors: (count: number) => `${count} error${count === 1 ? '' : 's'}`,
+    failed: (message: string) => `Could not validate: ${message}`,
+    notSaved: 'The draft must be saved before it can be validated.',
+    resultsHeading: 'Rust compiler — static validation results',
+    documentLevel: '(whole document)',
+    fieldPrefix: 'Rust compiler:',
+  },
+
   planned: {
     badge: 'Planned',
     intro: 'This area is not available yet. Nothing on this page changes the configuration.',
