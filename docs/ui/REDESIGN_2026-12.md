@@ -107,3 +107,21 @@ Contrast of white text on each KPI fill, computed from the token values (WCAG re
 - Overview panels do not add live regions.
 - Every ring has its value as text beside it; the SVG is decorative.
 - Transitions use `--transition-fast`, which is 0 ms under `prefers-reduced-motion: reduce`.
+
+## 7. Behaviour that moved
+
+- **User and Log out** moved from the header to the sidebar: the user block at the top (the name carries "Signed in as" for screen readers), Log out pinned at the bottom. Below 1200 px both are in the navigation drawer. Logging out still saves waiting edits first and asks before discarding unsaved ones.
+- **Validate and Explain in example mode** share one visible reason, "Requires local console (U2)", which is each button's accessible description. Apply keeps its own, "Requires runtime apply (U3)".
+- **Find in draft** is new. It searches IDs, hostnames, paths, endpoint addresses and policy kinds in the draft and opens the route, upstream or policy. It reads only the draft that is already loaded.
+
+## 8. Verification (13 December 2026)
+
+Checked here:
+
+- Unit tests (Vitest): 215 passed in 21 files. New: `draft/diff.test.ts` (4), three Find in draft tests in `shell/AppShell.test.tsx`; the token test now reads 22 palette rows. One assertion moved: `LocalMode.test.tsx` checks the user name inside the main navigation with its full "Signed in as admin" text.
+- Example-mode end-to-end (Playwright with axe, WCAG 2.0 to 2.2 A/AA tags) at 1440, 1024, 768 and 390 px: 66 passed, 2 skipped (drawer-only tests at 1440, as before). No axe violations and no page-level horizontal scroll on any tested page.
+- Local-mode end-to-end against the real `gatewayd` and `zaaf-console`: 5 passed (forced password change, Rust error on a field, Explain, two-tab conflict banner, session loss keeps edits).
+- Contrast: computed from the token values, listed in §2. White text on the inverted method chip in a selected route row: 4.70:1.
+- DT Flow is the computed UI font when installed (checked by the existing font test).
+
+Not verified here: Safari and Firefox, a physical phone, screen readers other than the accessibility tree that axe and Testing Library read, Windows scrollbars (a classic scrollbar in a long sidebar can leave a small gap between the active tab and the canvas), print.
