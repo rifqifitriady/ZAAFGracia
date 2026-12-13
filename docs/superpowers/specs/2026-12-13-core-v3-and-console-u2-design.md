@@ -14,7 +14,7 @@ V4–V8, U3/U4, M2+ and the remaining backlog are out of scope.
 | Decision | Choice |
 |---|---|
 | Order | V3 and U2 in parallel; the `..;` path-parameter backlog item is folded into V3. |
-| Long-lived streams | New optional `timeouts.stream_idle_ms` (default 300000). `upstream_header_ms` keeps guarding the wait for the response head; once a response is a stream, the idle limit between reads is `stream_idle_ms`. |
+| Long-lived streams | New optional `timeouts.stream_idle_ms` (default 300000). Stream requests (see §3.3) use it as their upstream read timeout; every other request keeps `upstream_header_ms`. |
 | U2 backend | Python + FastAPI, as ADR-009 and the U2 plan say (`python/local-console/`). |
 | U2 → Rust validator | Run the `gatewayd` binary as a bounded subprocess (temp file, argv, no shell). No bindings, no CLI contract change. |
 | Admin login | Single user `admin`, default password `admin123` (owner's request), stored as an argon2id hash, **must be changed at first login** before any other API works. |
@@ -47,7 +47,7 @@ V4–V8, U3/U4, M2+ and the remaining backlog are out of scope.
 - **gRPC** (over h2 downstream, h2 or h2c upstream): unary, client-streaming, server-streaming and bidi. Status and trailers are forwarded unchanged; a non-OK `grpc-status` in trailers is not rewritten. `grpc-timeout` is forwarded; client cancellation (RST_STREAM) cancels the upstream stream.
 - **WebSocket**: `Upgrade: websocket` over HTTP/1.1 is proxied both ways. An upgraded connection holds its in-flight permit for its lifetime (documented).
 - **SSE**: `text/event-stream` responses are streamed chunk by chunk without buffering.
-- **Stream idle timeout**: once a response is a stream (101 upgrade, `content-type: text/event-stream`, or `content-type: application/grpc*`), the per-read idle limit becomes `timeouts.stream_idle_ms`. The plan's first task verifies how Pingora 0.9.1 lets the read timeout change after the response head; if it cannot, the fallback is to set the peer read timeout to `stream_idle_ms` for routes whose backend is used for streams and document the trade-off. Whichever mechanism is used is recorded in the README.
+- **Stream idle timeout** (amended 2026-12-13 after the plan's source check): Pingora 0.9.1 fixes the upstream read timeout before the request head is sent (`pingora-proxy-0.9.1/src/proxy_h1.rs:43`, `proxy_h2.rs:271`) and one timeout covers the response head and every read, so it cannot switch once the response is a stream. Instead a *request* is a stream when it carries `Upgrade: websocket`, `content-type: application/grpc*` or `Accept: text/event-stream`; for such requests the upstream read timeout (response head and every read) and the HTTP/1 downstream read timeout are `timeouts.stream_idle_ms`. Every other request keeps `upstream_header_ms`, including a stream response to a request without those signals. The README records this.
 - HTTP/1 response trailers remain unsupported (Pingora 0.9.1); documented, not claimed.
 
 ### 3.4 Capability gate and hygiene
@@ -121,7 +121,7 @@ Draft written to a private temp dir (0700) file (0600); `gatewayd` invoked with 
 ## 5. Out of scope and risks
 
 - Out of scope: apply/reload (U3/V6), remote access and TLS for the console, multiple users/roles (C1), JWT/rate limit (V4), Lua (V5), metrics (V7).
-- Risk: Pingora 0.9.1 may not allow changing the read timeout after the response head (handled by the §3.3 fallback).
+- Settled: Pingora 0.9.1 does not allow changing the read timeout after the request is sent; §3.3 uses request-based stream detection.
 - Risk: the default password is known publicly; mitigated by the forced change before any other API works, loopback-only binding, lockout, and hashing.
 
 ## 6. Definition of done
