@@ -2,6 +2,7 @@
 members = [
     "apps/gatewayd",
     "crates/gateway-config",
+    "crates/gateway-policy",
     "crates/gateway-runtime",
 ]
 resolver = "3"
@@ -16,9 +17,11 @@ publish = false
 [workspace.dependencies]
 arc-swap = "1.9"
 async-trait = "0.1"
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
 gateway-config = { path = "crates/gateway-config" }
+gateway-policy = { path = "crates/gateway-policy" }
 gateway-runtime = { path = "crates/gateway-runtime" }
 openssl = "0.10"
 pingora = { version = "=0.9.1", default-features = false, features = ["openssl", "proxy"] }

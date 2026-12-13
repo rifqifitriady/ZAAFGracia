@@ -1,0 +1,14 @@
+[package]
+name = "gateway-policy"
+description = "Native JWT and local rate-limit policies for ZAAF Gracia"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+gateway-config.workspace = true
+openssl.workspace = true
+serde_json.workspace = true
