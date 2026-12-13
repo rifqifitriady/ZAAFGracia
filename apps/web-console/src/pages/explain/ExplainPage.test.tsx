@@ -1,7 +1,7 @@
 import { screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../../api/client';
-import { fakeApi } from '../../test/fakeApi';
+import { draftResponse, fakeApi } from '../../test/fakeApi';
 import { renderApp } from '../../test/renderApp';
 import { parseHeaderLines } from './ExplainPage';
 
@@ -65,7 +65,7 @@ describe('Explain page', () => {
         }),
       )
       .mockResolvedValueOnce({
-        version: 2,
+        version: 1,
         valid: false,
         errors: [{ code: 'INVALID_MATCH', pointer: '/spec/routes/0/matches/0/path/value', message: 'bad path' }],
       });
@@ -75,6 +75,27 @@ describe('Explain page', () => {
     await user.click(screen.getByRole('button', { name: 'Explain request' }));
     expect(await screen.findByText(/cannot be explained/)).toBeInTheDocument();
     expect(screen.getByText('/spec/routes/0/matches/0/path/value')).toBeInTheDocument();
+  });
+
+  it('stops showing a result once the draft changes, and keeps the error alert outside the live region', async () => {
+    const api = fakeApi();
+    const edited = draftResponse(1);
+    edited.draft.spec.routes[0]!.hostnames = ['edited.localhost'];
+    api.getDraft.mockResolvedValue(edited);
+    const { user } = renderApp('/explain', api);
+    await user.click(await screen.findByRole('button', { name: 'Explain request' }));
+    expect(await screen.findByRole('region', { name: 'Result' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Reset to base file' }));
+    await user.click(await screen.findByRole('button', { name: 'Reset draft' }));
+    expect(screen.queryByRole('region', { name: 'Result' })).not.toBeInTheDocument();
+    expect(screen.getByText(/The draft changed after this result/)).toBeInTheDocument();
+
+    api.explain.mockRejectedValueOnce(new Error('gatewayd timed out'));
+    await user.click(screen.getByRole('button', { name: 'Explain request' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('gatewayd timed out');
+    expect(alert.closest('[aria-live]')).toBeNull();
   });
 
   it('explains that the page needs the local console in example mode', async () => {

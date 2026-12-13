@@ -161,13 +161,19 @@ export function ExplainPage() {
         </div>
       </form>
 
+      {outcome.kind === 'error' && (
+        <p role="alert" className={styles.error}>
+          {outcome.message}
+        </p>
+      )}
       <div aria-live="polite">
-        {outcome.kind === 'error' && (
-          <p role="alert" className={styles.error}>
-            {outcome.message}
-          </p>
-        )}
-        {outcome.kind === 'done' && <ExplainResult id={resultId} result={outcome.result} />}
+        {outcome.kind === 'done' &&
+          // A result describes one saved version; once the draft moves on it is not shown.
+          (outcome.result.version === local.serverVersion && local.saveStatus === 'saved' ? (
+            <ExplainResult id={resultId} result={outcome.result} />
+          ) : (
+            <p className={styles.note}>{t.stale}</p>
+          ))}
       </div>
     </>
   );
@@ -184,8 +190,8 @@ function ExplainResult({ id, result }: { id: string; result: ExplainResponse }) 
         <>
           <p className={styles.error}>{t.invalidDraft}</p>
           <ul>
-            {result.errors.map((e) => (
-              <li key={`${e.pointer}-${e.code}`}>
+            {result.errors.map((e, index) => (
+              <li key={`${index}-${e.pointer}-${e.code}`}>
                 <code>{e.pointer || strings.validation.documentLevel}</code> {e.message}
               </li>
             ))}

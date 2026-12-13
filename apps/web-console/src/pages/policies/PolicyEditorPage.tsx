@@ -6,7 +6,7 @@ import { useRustIssues } from '../../local/LocalSync';
 import { idInUse } from '../../draft/references';
 import { strings } from '../../i18n/strings';
 import { isReservedId } from '../../paths';
-import { checkSchema, issuesUnder, type SchemaIssue } from '../../schema/schemaCheck';
+import { checkSchema, issuesUnder, unchangedIssues, type SchemaIssue } from '../../schema/schemaCheck';
 import { Button } from '../../ui/Button';
 import { FieldIssues } from '../../ui/FieldIssues';
 import f from '../../ui/forms.module.css';
@@ -96,7 +96,9 @@ function PolicyEditor() {
   const candidateDraft = withPolicy(draft, previousId, candidate);
   const pointer = `/spec/policies/${candidateDraft.spec.policies.indexOf(candidate)}`;
   const show = submitted || !isNew;
-  const issues = show ? issuesUnder([...checkSchema(candidateDraft), ...rustIssues], pointer) : [];
+  const issues = show
+    ? issuesUnder([...checkSchema(candidateDraft), ...unchangedIssues(rustIssues, draft, candidateDraft)], pointer)
+    : [];
   const at = (name: string): SchemaIssue[] => issues.filter((i) => i.pointer === `${pointer}/${name}`);
   const duplicate = candidate.id !== '' && idInUse(draft, 'policy', candidate.id, previousId);
   const reserved = isReservedId(candidate.id);
