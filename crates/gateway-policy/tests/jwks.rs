@@ -35,6 +35,65 @@ fn ignores_keys_that_are_not_rs256_signing_keys() {
 }
 
 #[test]
+fn ignores_keys_with_a_weak_exponent_or_an_even_modulus() {
+    let a = common::rsa_key(2048);
+    let n = a.rsa().unwrap().n().to_vec();
+    let with = |kid: &str, n: &[u8], e: &[u8]| {
+        let mut jwk = common::jwk(&a, kid);
+        jwk["n"] = json!(common::b64(n));
+        jwk["e"] = json!(common::b64(e));
+        jwk
+    };
+    let mut even_n = n.clone();
+    *even_n.last_mut().unwrap() &= 0xfe;
+    let set = KeySet::parse(&common::jwks(&[
+        common::jwk(&a, "good"),
+        with("one", &n, &[1]),
+        with("three", &n, &[3]),
+        with("below", &n, &[1, 0, 0]),
+        with("below-odd", &n, &[0, 0xff, 0xff]),
+        with("too-big", &n, &[1, 0, 0, 0, 0, 0, 0, 0, 1]),
+        with("even-n", &even_n, &[1, 0, 1]),
+    ]))
+    .unwrap();
+    assert_eq!(set.len(), 1);
+    assert!(set.get("good").is_some());
+    // 65537 itself and a large odd exponent below 2^64 are kept.
+    let set = KeySet::parse(&common::jwks(&[
+        with("f4", &n, &[1, 0, 1]),
+        with("big", &n, &[0xff; 8]),
+    ]))
+    .unwrap();
+    assert_eq!(set.len(), 2);
+}
+
+#[test]
+fn ignores_keys_that_carry_private_members() {
+    let a = common::rsa_key(2048);
+    let mut entries = vec![common::jwk(&a, "good")];
+    for member in ["d", "p", "q", "dp", "dq", "qi", "oth"] {
+        let mut jwk = common::jwk(&a, member);
+        jwk[member] = json!("AQAB");
+        entries.push(jwk);
+    }
+    let set = KeySet::parse(&common::jwks(&entries)).unwrap();
+    assert_eq!(set.len(), 1);
+    assert!(set.get("good").is_some());
+}
+
+#[test]
+fn identical_duplicate_kid_is_kept() {
+    let a = common::rsa_key(2048);
+    let set = KeySet::parse(&common::jwks(&[
+        common::jwk(&a, "same"),
+        common::jwk(&a, "same"),
+    ]))
+    .unwrap();
+    assert_eq!(set.len(), 1);
+    assert!(set.get("same").unwrap().public_eq(&a));
+}
+
+#[test]
 fn rejects_small_rsa_keys() {
     let small = common::rsa_key(1024);
     assert_eq!(

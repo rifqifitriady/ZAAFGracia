@@ -1,8 +1,9 @@
 //! JWKS documents and their freshness.
 //!
-//! Only RSA signing keys with a `kid` are kept; other keys are ignored, and a
-//! `kid` that appears twice is dropped because it would be ambiguous. Keys
-//! come only from the configured `jwks_url`, never from a token.
+//! Only RSA public signing keys with a `kid` are kept; other keys are
+//! ignored, and a `kid` that appears twice with different keys is dropped
+//! because it would be ambiguous. Keys come only from the configured
+//! `jwks_url`, never from a token.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -22,6 +23,11 @@ pub const MAX_JWKS_ENTRIES: usize = 64;
 const MIN_RSA_BITS: u32 = 2048;
 const MAX_RSA_BITS: u32 = 8192;
 const MAX_KID_BYTES: usize = 256;
+/// Smallest public exponent accepted (NIST SP 800-56B); `e = 1` would make
+/// every PKCS#1 v1.5 encoding a valid signature.
+const MIN_RSA_EXPONENT: u32 = 65_537;
+/// JWK members that only a private key has (RFC 7518 section 6.3.2).
+const PRIVATE_MEMBERS: [&str; 7] = ["d", "p", "q", "dp", "dq", "qi", "oth"];
 /// Smallest gap between two refreshes triggered by an unknown `kid`.
 pub const EARLY_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -59,13 +65,17 @@ impl KeySet {
         if entries.len() > MAX_JWKS_ENTRIES {
             return Err(JwksError::TooLarge);
         }
-        let mut keys = HashMap::new();
+        let mut keys: HashMap<String, PKey<Public>> = HashMap::new();
         let mut duplicated = HashSet::new();
         for entry in entries {
             let Some((kid, key)) = rsa_signing_key(entry) else {
                 continue;
             };
-            if keys.insert(kid.clone(), key).is_some() {
+            // The same key listed twice is harmless; two different keys
+            // under one kid would let the document's order pick the key.
+            if let Some(previous) = keys.insert(kid.clone(), key)
+                && !keys[&kid].public_eq(&previous)
+            {
                 duplicated.insert(kid);
             }
         }
@@ -96,6 +106,10 @@ fn rsa_signing_key(entry: &Value) -> Option<(String, PKey<Public>)> {
     if text("kty")? != "RSA" {
         return None;
     }
+    // A published private key would let anyone sign tokens.
+    if PRIVATE_MEMBERS.iter().any(|m| entry.get(m).is_some()) {
+        return None;
+    }
     if entry.get("use").is_some() && text("use") != Some("sig") {
         return None;
     }
@@ -114,11 +128,15 @@ fn rsa_signing_key(entry: &Value) -> Option<(String, PKey<Public>)> {
     }
     let n = BigNum::from_slice(&URL_SAFE_NO_PAD.decode(text("n")?).ok()?).ok()?;
     let e = URL_SAFE_NO_PAD.decode(text("e")?).ok()?;
-    // A public exponent is small and odd (65537 in practice).
-    if e.is_empty() || e.len() > 8 || e.last()? & 1 == 0 {
+    // A public exponent is odd, at least 65537 and below 2^64 (65537 in
+    // practice); an RSA modulus is odd.
+    if e.is_empty() || e.len() > 8 {
         return None;
     }
     let e = BigNum::from_slice(&e).ok()?;
+    if e < BigNum::from_u32(MIN_RSA_EXPONENT).ok()? || !e.is_bit_set(0) || !n.is_bit_set(0) {
+        return None;
+    }
     if !(MIN_RSA_BITS..=MAX_RSA_BITS).contains(&(n.num_bits() as u32)) {
         return None;
     }
