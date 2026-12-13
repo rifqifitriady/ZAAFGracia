@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use gateway_config::{CompiledBackend, CompiledConfig, CompiledRoute, Problem};
 
+use crate::plugin_step::PluginSet;
 use crate::tls::{CaBundle, backend_cas};
 use crate::weighted::WeightedCursor;
 
@@ -27,6 +28,8 @@ pub struct Snapshot {
     cas: Vec<Option<CaBundle>>,
     /// Connection-pool group per backend, see `pool_keys`.
     pool_keys: Vec<u64>,
+    /// Bound Lua plugins and their executor; `None` when no route binds one.
+    plugins: Option<Arc<PluginSet>>,
 }
 
 /// The upstream chosen for one request.
@@ -93,7 +96,19 @@ impl Snapshot {
             addresses,
             cas,
             pool_keys,
+            plugins: None,
         })
+    }
+
+    /// Attaches the plugin set prepared for this configuration
+    /// (`PluginSet::prepare`).
+    pub fn with_plugins(mut self, plugins: Option<Arc<PluginSet>>) -> Self {
+        self.plugins = plugins;
+        self
+    }
+
+    pub fn plugins(&self) -> Option<&PluginSet> {
+        self.plugins.as_deref()
     }
 
     pub fn generation(&self) -> u64 {

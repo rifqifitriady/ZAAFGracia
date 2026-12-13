@@ -4,6 +4,7 @@
 mod access_log;
 mod capability;
 mod limits;
+mod plugin_step;
 mod proxy;
 mod server;
 mod snapshot;
@@ -15,6 +16,7 @@ pub use capability::{
     CAPABILITY_UNAVAILABLE, NOT_ENFORCED, startup_warnings, unavailable_capabilities,
 };
 pub use limits::{InFlight, InFlightPermit, request_head_bytes};
+pub use plugin_step::{PLUGIN_INVALID, PLUGIN_UNAVAILABLE, PluginSet};
 pub use proxy::{GatewayProxy, RequestCtx, classify};
 pub use server::{
     GRACE_PERIOD_SECONDS, NoUpgradeShutdown, SHUTDOWN_TIMEOUT_SECONDS, build_server, run_args,

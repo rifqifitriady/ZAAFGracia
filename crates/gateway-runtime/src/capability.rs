@@ -22,12 +22,6 @@ pub fn unavailable_capabilities(config: &CompiledConfig) -> Vec<Problem> {
                 "JWT and rate-limit policies are not enforced by this build (planned for V4); remove them to serve",
             );
         }
-        if !r.plugin_ids.is_empty() {
-            add(
-                format!("/spec/routes/{i}/plugin_ids"),
-                "Lua plugins are not available in this build (planned for V5); remove them to serve",
-            );
-        }
     }
     problems
 }
@@ -80,12 +74,18 @@ pub fn startup_warnings(config: &CompiledConfig) -> Vec<Problem> {
             "policy is defined but not bound to any route and is not loaded",
         ));
     }
-    for i in 0..spec.plugins.len() {
-        warnings.push(Problem::new(
-            NOT_ENFORCED,
-            format!("/spec/plugins/{i}"),
-            "plugin is defined but not bound to any route and is not loaded",
-        ));
+    for (i, plugin) in spec.plugins.iter().enumerate() {
+        if !config
+            .routes
+            .iter()
+            .any(|r| r.plugin_ids.contains(&plugin.id))
+        {
+            warnings.push(Problem::new(
+                NOT_ENFORCED,
+                format!("/spec/plugins/{i}"),
+                "plugin is defined but not bound to any route and is not loaded",
+            ));
+        }
     }
     warnings
 }
