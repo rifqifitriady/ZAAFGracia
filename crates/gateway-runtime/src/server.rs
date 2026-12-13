@@ -9,6 +9,7 @@ use pingora::server::UnixShutdownSignalWatch;
 use pingora::server::configuration::ServerConf;
 use pingora::server::{RunArgs, Server, ShutdownSignal, ShutdownSignalWatch};
 
+use gateway_telemetry::Metrics;
 use pingora::services::ServiceWithDependents;
 
 use crate::access_log::AccessLog;
@@ -24,9 +25,11 @@ pub const GRACE_PERIOD_SECONDS: u64 = 55;
 pub const SHUTDOWN_TIMEOUT_SECONDS: u64 = 5;
 
 /// What `serve` plugs into the server besides the listeners: the telemetry
-/// sink every proxy reports to, and any extra Pingora services.
+/// sink every proxy reports to, the metrics registry (for the in-flight
+/// gauge), and any extra Pingora services.
 pub struct ServerHooks {
     pub telemetry: Arc<dyn Telemetry>,
+    pub metrics: Option<Arc<Metrics>>,
     pub extra_services: Vec<Box<dyn ServiceWithDependents>>,
 }
 
@@ -34,6 +37,7 @@ impl Default for ServerHooks {
     fn default() -> Self {
         Self {
             telemetry: Arc::new(NoTelemetry),
+            metrics: None,
             extra_services: Vec::new(),
         }
     }
@@ -60,6 +64,12 @@ pub fn build_server(
 
     let snapshot = store.load();
     let in_flight = InFlight::new(snapshot.config().native.spec.limits.max_in_flight);
+    if let Some(metrics) = &hooks.metrics {
+        let gauge = Arc::clone(&in_flight);
+        metrics.register_gauge("in_flight", "Requests being handled.", move || {
+            gauge.current() as f64
+        });
+    }
     assert_eq!(
         tls.len(),
         snapshot.config().listeners.len(),
@@ -71,6 +81,7 @@ pub fn build_server(
             Arc::clone(&store),
             Arc::clone(&in_flight),
             log.clone(),
+            Arc::clone(&hooks.telemetry),
         );
         let mut options = HttpServerOptions::default();
         // HTTPS listeners negotiate h2 through ALPN instead.

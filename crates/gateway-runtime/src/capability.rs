@@ -37,21 +37,28 @@ pub fn admin_warnings(_config: &CompiledConfig) -> Vec<Problem> {
     )]
 }
 
-/// Telemetry and deadline settings this build does not apply (owned by V7).
+pub const METRICS_EXPOSED: &str = "METRICS_EXPOSED";
+
+/// Telemetry and deadline warnings (owned by V7): a metrics endpoint
+/// reachable from other hosts (`/metrics` has no authentication), and the
+/// total deadline until Task 5 enforces it.
 pub fn telemetry_warnings(config: &CompiledConfig) -> Vec<Problem> {
-    let spec = &config.native.spec;
-    let mut warnings = vec![
-        Problem::new(
-            NOT_ENFORCED,
+    let exposed = config
+        .native
+        .spec
+        .telemetry
+        .metrics_address
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| !a.ip().is_loopback());
+    let mut warnings = Vec::new();
+    if exposed {
+        warnings.push(Problem::new(
+            METRICS_EXPOSED,
             "/spec/telemetry/metrics_address",
-            "the metrics endpoint is not opened by this build (planned for V7)",
-        ),
-        Problem::new(
-            NOT_ENFORCED,
-            "/spec/telemetry/log_level",
-            "log_level is not applied yet (planned for V7); one access log line is written per request",
-        ),
-    ];
+            "the metrics endpoint is reachable from other hosts and has no authentication",
+        ));
+    }
+    let spec = &config.native.spec;
     if spec.timeouts.total_ms > 0 {
         warnings.push(Problem::new(NOT_ENFORCED, "/spec/timeouts/total_ms", "the total request deadline is not enforced yet; connect, upstream header and idle timeouts are"));
     }

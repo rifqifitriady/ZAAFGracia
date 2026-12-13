@@ -4,19 +4,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gateway_config::{CompiledConfig, CompiledListener, Problem};
+use gateway_config::{CompiledConfig, CompiledListener, Problem, codes};
 use gateway_runtime::{
-    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, JwksRefresher, Level, NoTelemetry,
+    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, GatewayTelemetry, JwksRefresher,
     PLUGIN_UNAVAILABLE, PluginSet, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE,
-    Telemetry, build_server, emit, listener_tls, run_args, startup_warnings,
-    unavailable_capabilities,
+    build_server, emit_lifecycle, install_pingora_log, listener_tls, run_args, set_level,
+    startup_warnings, unavailable_capabilities,
 };
+use gateway_telemetry::{Metrics, MetricsServer};
 use serde_json::json;
 
 use crate::cli::ServeArgs;
 use crate::{config_file, exit, output};
 
 pub const LISTENER_UNAVAILABLE: &str = "LISTENER_UNAVAILABLE";
+pub const METRICS_UNAVAILABLE: &str = "METRICS_UNAVAILABLE";
 
 /// Access log queue length; entries beyond it are dropped and counted.
 const ACCESS_LOG_CAPACITY: usize = 4096;
@@ -156,16 +158,12 @@ fn wait_for_listeners(addresses: &[SocketAddr], timeout: Duration) -> bool {
 /// Ends the startup phase once every listener accepts connections: logs
 /// `event=ready` and lets request-path panics stop being fatal. If they never
 /// do (Pingora gave up binding), reports `LISTENER_UNAVAILABLE` and exits.
-fn spawn_readiness(addresses: Vec<SocketAddr>) {
+fn spawn_readiness(addresses: Vec<SocketAddr>, listeners: usize) {
     std::thread::Builder::new()
         .name("readiness".into())
         .spawn(move || {
             if wait_for_listeners(&addresses, READY_TIMEOUT) {
-                emit(
-                    Level::Info,
-                    "ready",
-                    json!({ "listeners": addresses.len() }),
-                );
+                emit_lifecycle("ready", json!({ "listeners": listeners }));
                 FATAL.store(false, Ordering::SeqCst);
             } else {
                 eprintln!(
@@ -194,7 +192,9 @@ fn overlaps(a: SocketAddr, b: SocketAddr) -> bool {
 /// endpoints are I/O (3); unusable TLS material or plugins are configuration (1).
 fn exit_code(problem: &Problem) -> u8 {
     match problem.code {
-        TLS_UNAVAILABLE | ENDPOINT_UNRESOLVED | PLUGIN_UNAVAILABLE => exit::IO,
+        TLS_UNAVAILABLE | ENDPOINT_UNRESOLVED | PLUGIN_UNAVAILABLE | METRICS_UNAVAILABLE => {
+            exit::IO
+        }
         _ => exit::CONFIG,
     }
 }
@@ -204,10 +204,39 @@ fn start_admin(_config: &CompiledConfig) -> Result<(), Problem> {
     Ok(())
 }
 
-/// Starts metrics and log-level handling (V7) and returns the telemetry sink
-/// the proxies report to. The seam starts nothing.
-fn start_telemetry(_config: &CompiledConfig) -> Result<Arc<dyn Telemetry>, Problem> {
-    Ok(Arc::new(NoTelemetry))
+/// Applies `log_level`, routes Pingora's own log through the access-log
+/// queue, and opens the metrics endpoint. Binding happens here, before
+/// traffic, so a busy address fails startup with `METRICS_UNAVAILABLE`.
+fn start_telemetry(
+    config: &CompiledConfig,
+    log: &AccessLog,
+) -> Result<(Arc<GatewayTelemetry>, SocketAddr), Problem> {
+    let telemetry = &config.native.spec.telemetry;
+    set_level(telemetry.log_level.into());
+    install_pingora_log(log.clone());
+    let pointer = "/spec/telemetry/metrics_address";
+    let address: SocketAddr = telemetry.metrics_address.parse().map_err(|_| {
+        Problem::new(
+            codes::INVALID_ADDRESS,
+            pointer,
+            "metrics_address must be an IP address and port",
+        )
+    })?;
+    let metrics = Metrics::new(env!("CARGO_PKG_VERSION"));
+    let server = MetricsServer::start(address, Arc::clone(&metrics)).map_err(|error| {
+        Problem::new(
+            METRICS_UNAVAILABLE,
+            pointer,
+            format!("cannot bind the metrics endpoint: {}", error.kind()),
+        )
+    })?;
+    let dropped = log.clone();
+    metrics.register_counter(
+        "access_log_dropped_total",
+        "Access log lines dropped because the queue was full.",
+        move || dropped.dropped() as f64,
+    );
+    Ok((Arc::new(GatewayTelemetry::new(metrics)), server.address()))
 }
 
 fn fail(args: &ServeArgs, problem: Problem) -> u8 {
@@ -285,25 +314,40 @@ pub fn run(args: &ServeArgs) -> u8 {
     if let Err(problem) = start_admin(snapshot.config()) {
         return fail(args, problem);
     }
-    let telemetry = match start_telemetry(snapshot.config()) {
-        Ok(telemetry) => telemetry,
+    let log = AccessLog::start(ACCESS_LOG_CAPACITY);
+    let (telemetry, metrics_address) = match start_telemetry(snapshot.config(), &log) {
+        Ok(started) => started,
         Err(problem) => return fail(args, problem),
     };
     let store = Arc::new(SnapshotStore::new(snapshot));
+    let metrics = Arc::clone(telemetry.metrics());
+    let generation = Arc::clone(&store);
+    metrics.register_gauge(
+        "generation",
+        "Configuration generation serving new requests.",
+        move || generation.load().generation() as f64,
+    );
     // JWT routes answer 503 jwks_unavailable until the first fetch succeeds.
     let jwks = JwksRefresher::start(store.load().policies().jwks_sources());
     let hooks = ServerHooks {
         telemetry,
+        metrics: Some(metrics),
         ..ServerHooks::default()
     };
-    let server = build_server(store, AccessLog::start(ACCESS_LOG_CAPACITY), tls, hooks);
-    emit(
-        Level::Info,
+    let server = build_server(store, log, tls, hooks);
+    emit_lifecycle(
         "starting",
-        json!({ "generation": 1, "listeners": listeners }),
+        json!({
+            "generation": 1,
+            "listeners": listeners,
+            "metrics_address": metrics_address.to_string(),
+        }),
     );
     drop(probes);
-    spawn_readiness(addresses);
+    let listener_count = addresses.len();
+    let mut ready_addresses = addresses;
+    ready_addresses.push(metrics_address);
+    spawn_readiness(ready_addresses, listener_count);
     server.run(run_args());
     drop(jwks);
     exit::OK

@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use gateway_config::{BackendProtocol, RequestMeta, select_route};
 use gateway_policy::Identity;
+use gateway_telemetry::{Observation, StreamGuard, access_line};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::protocols::ALPN;
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
@@ -17,6 +18,7 @@ use serde_json::json;
 
 use crate::access_log::AccessLog;
 use crate::deadline::Deadline;
+use crate::events::{self, Telemetry};
 use crate::lifecycle::Lifecycle;
 use crate::limits::{InFlight, InFlightPermit, request_head_bytes};
 use crate::plugin_step;
@@ -30,6 +32,7 @@ pub struct GatewayProxy {
     store: Arc<SnapshotStore>,
     in_flight: Arc<InFlight>,
     log: AccessLog,
+    telemetry: Arc<dyn Telemetry>,
 }
 
 impl GatewayProxy {
@@ -38,12 +41,14 @@ impl GatewayProxy {
         store: Arc<SnapshotStore>,
         in_flight: Arc<InFlight>,
         log: AccessLog,
+        telemetry: Arc<dyn Telemetry>,
     ) -> Self {
         Self {
             listener_id,
             store,
             in_flight,
             log,
+            telemetry,
         }
     }
 }
@@ -69,6 +74,14 @@ pub struct RequestCtx {
     lifecycle: Lifecycle,
     /// Total request deadline (V7).
     deadline: Deadline,
+    /// Request start until `upstream_peer` returned.
+    pre_upstream: Option<Duration>,
+    /// When `upstream_peer` returned; the upstream time starts here.
+    upstream_started: Option<Instant>,
+    /// `upstream_peer` returned until the upstream response head arrived.
+    upstream_time: Option<Duration>,
+    upstream_status: Option<u16>,
+    _stream_guard: Option<StreamGuard>,
     _permit: Option<InFlightPermit>,
 }
 
@@ -94,6 +107,11 @@ impl ProxyHttp for GatewayProxy {
             identity: None,
             lifecycle: Lifecycle,
             deadline: Deadline::none(),
+            pre_upstream: None,
+            upstream_started: None,
+            upstream_time: None,
+            upstream_status: None,
+            _stream_guard: None,
             _permit: None,
         }
     }
@@ -136,6 +154,7 @@ impl ProxyHttp for GatewayProxy {
             // early. No-op for HTTP/2 downstreams, which have no read timeout.
             let idle = snapshot.config().native.spec.timeouts.stream_idle();
             session.set_read_timeout(Some(Duration::from_millis(idle)));
+            ctx._stream_guard = self.telemetry.stream_started();
         }
 
         let declared = session
@@ -240,6 +259,8 @@ impl ProxyHttp for GatewayProxy {
         };
         ctx.backend_id = Some(upstream.backend.id.clone());
         ctx.upstream = Some(upstream.address);
+        ctx.pre_upstream = Some(ctx.started.elapsed());
+        ctx.upstream_started = Some(Instant::now());
         Ok(Box::new(peer))
     }
 
@@ -256,6 +277,17 @@ impl ProxyHttp for GatewayProxy {
         sanitize_forwarding_headers(upstream_request, peer_ip)?;
         plugin_step::apply(upstream_request, &ctx.header_mutations)?;
         upstream_request.insert_header("x-request-id", ctx.request_id.as_str())
+    }
+
+    async fn upstream_response_filter(
+        &self,
+        _session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut RequestCtx,
+    ) -> Result<()> {
+        ctx.upstream_status = Some(upstream_response.status.as_u16());
+        ctx.upstream_time = ctx.upstream_started.map(|t| t.elapsed());
+        Ok(())
     }
 
     async fn response_filter(
@@ -326,21 +358,40 @@ impl ProxyHttp for GatewayProxy {
         let error = ctx.error.or_else(|| e.map(|e| classify(e).1));
         let config = ctx.snapshot.config();
         let route_id = ctx.route_index.map(|i| config.routes[i].id.as_str());
-        self.log.record(&json!({
-            "ts_ms": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
-            "request_id": ctx.request_id,
-            "generation": ctx.snapshot.generation(),
-            "listener_id": self.listener_id,
-            "method": session.req_header().method.as_str(),
-            "path": session.req_header().uri.path(),
-            "route_id": route_id,
-            "backend_id": ctx.backend_id,
-            "upstream": ctx.upstream.map(|a| a.to_string()),
-            "status": status,
-            "error": error,
-            "jwt_policy": ctx.identity.as_ref().map(|i| i.policy_id.as_str()),
-            "duration_ms": ctx.started.elapsed().as_secs_f64() * 1000.0,
-        }));
+        let request = session.req_header();
+        let obs = Observation {
+            request_id: &ctx.request_id,
+            generation: ctx.snapshot.generation(),
+            listener_id: &self.listener_id,
+            protocol: if session.is_http2() { "h2" } else { "http/1.1" },
+            tls: session.digest().is_some_and(|d| d.ssl_digest.is_some()),
+            client_ip: session
+                .client_addr()
+                .and_then(|a| a.as_inet())
+                .map(|a| a.ip()),
+            method: request.method.as_str(),
+            path: request.uri.path(),
+            route_id,
+            backend_id: ctx.backend_id.as_deref(),
+            upstream: ctx.upstream,
+            status,
+            upstream_status: ctx.upstream_status,
+            error,
+            duration: ctx.started.elapsed(),
+            pre_upstream: ctx.pre_upstream,
+            upstream_time: ctx.upstream_time,
+            bytes_in: session.body_bytes_read() as u64,
+            bytes_out: session.body_bytes_sent() as u64,
+            stream: ctx.stream,
+            deadline_exceeded: false,
+            jwt_policy: ctx.identity.as_ref().map(|i| i.policy_id.as_str()),
+            policy: None,
+            plugin: None,
+        };
+        self.telemetry.observe(&obs);
+        if let Some(line) = access_line(events::level().into(), &obs) {
+            self.log.record(&line);
+        }
     }
 }
 
