@@ -1,10 +1,8 @@
-import { ChevronDown, ChevronRight, FlaskConical } from 'lucide-react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useId, useState } from 'react';
 import { NavLink, useLocation } from 'react-router';
 import mark from '../assets/zaaf-gracia-mark-128.png';
 import { strings } from '../i18n/strings';
-import { useLocalSession } from '../local/session';
-import { LogoutButton } from './LogoutButton';
 import { isGroup, navigation, type NavEntry, type NavGroup, type NavItem } from './nav';
 import styles from './Sidebar.module.css';
 
@@ -64,38 +62,6 @@ function Group({ group, onNavigate }: { group: NavGroup; onNavigate?: () => void
   );
 }
 
-/** Who is working here: the signed-in local user, or the example workspace (no sign-in). */
-function Account() {
-  const session = useLocalSession();
-  if (!session) {
-    return (
-      <div className={styles.account}>
-        <span className={styles.avatar} aria-hidden="true">
-          <FlaskConical />
-        </span>
-        <span className={styles.accountText}>
-          <span className={styles.accountName}>{strings.shell.exampleWorkspace}</span>
-          <span className={styles.accountRole}>{strings.shell.exampleNoSignIn}</span>
-        </span>
-      </div>
-    );
-  }
-  return (
-    <div className={styles.account}>
-      <span className={styles.avatar} aria-hidden="true">
-        {session.user.slice(0, 1).toUpperCase()}
-      </span>
-      <span className={styles.accountText}>
-        <span className={styles.accountName}>
-          <span className="visually-hidden">{strings.shell.signedInAs} </span>
-          {session.user}
-        </span>
-        <span className={styles.accountRole}>{strings.shell.localRole}</span>
-      </span>
-    </div>
-  );
-}
-
 /**
  * `rail`: the inset panel beside the workspace (≥ 1200 px), whose current item is a tab cut into
  * the panel. `drawer`: the same content inside the navigation drawer, current item as a pill.
@@ -118,7 +84,6 @@ export function Sidebar({
           <span className={styles.subtitle}>{strings.productSubtitle}</span>
         </span>
       </div>
-      <Account />
       <ul className={styles.list}>
         {entries.map((entry) =>
           isGroup(entry) ? (
@@ -130,9 +95,6 @@ export function Sidebar({
           ),
         )}
       </ul>
-      <div className={styles.footer}>
-        <LogoutButton className={`${styles.link} ${styles.logout}`} iconClassName={styles.icon} />
-      </div>
     </nav>
   );
 }

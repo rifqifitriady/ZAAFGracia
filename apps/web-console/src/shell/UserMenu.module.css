@@ -1,0 +1,132 @@
+.trigger {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 52px;
+  padding: var(--space-1) var(--space-3) var(--space-1) var(--space-1);
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--transition-fast);
+}
+.trigger[data-hovered],
+.trigger[data-pressed] {
+  border-color: var(--color-primary);
+}
+.trigger[data-focus-visible] {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+}
+.trigger[data-disabled] {
+  cursor: progress;
+}
+.avatar {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: var(--color-primary);
+  color: var(--color-on-dark);
+  font-size: 16px;
+  font-weight: 600;
+}
+.avatarMuted {
+  background: var(--color-surface-subtle);
+  color: var(--color-muted);
+}
+.avatarMuted svg {
+  width: 20px;
+  height: 20px;
+}
+.text {
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+  min-width: 0;
+}
+.name {
+  font-weight: 500;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+.role {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--color-selection);
+  color: var(--color-primary-hover);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.7;
+}
+.chevron {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--color-muted);
+}
+.example {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.popover {
+  min-width: 220px;
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+}
+.menu {
+  display: grid;
+  gap: 2px;
+  outline: none;
+}
+.item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 44px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-control);
+  color: var(--color-ink);
+  font-size: 14px;
+  cursor: pointer;
+  outline: none;
+}
+.item svg {
+  width: 18px;
+  height: 18px;
+  color: var(--color-muted);
+}
+.item[data-focused] {
+  background: var(--color-selection);
+}
+.item[data-focus-visible] {
+  outline: 2px solid var(--color-primary);
+  outline-offset: -2px;
+}
+
+/* Phones: avatar only; name and role stay in the accessible name. */
+@media (max-width: 767px) {
+  .text,
+  .exampleText {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .trigger {
+    padding-right: var(--space-2);
+  }
+}

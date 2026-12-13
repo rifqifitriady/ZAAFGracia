@@ -4,16 +4,17 @@
   padding: var(--space-6) var(--space-8) 0;
 }
 
-/* Top bar: where you are, find in the draft, today. */
+/* Top bar: where you are and today; find in the draft; who is signed in (top right). */
 .topBar {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(220px, 340px) auto;
+  grid-template-areas: 'context find user';
   align-items: center;
   gap: var(--space-4) var(--space-6);
-  flex-wrap: wrap;
 }
 .menuButton {
+  grid-area: menu;
   display: none;
-  flex: none;
   place-items: center;
   width: 44px;
   height: 44px;
@@ -32,7 +33,7 @@
   height: 20px;
 }
 .context {
-  flex: 1 1 360px;
+  grid-area: context;
   min-width: 0;
   display: grid;
   gap: var(--space-2);
@@ -43,17 +44,24 @@
 }
 .badges {
   display: flex;
+  align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
 }
 .find {
-  flex: 0 1 380px;
-  min-width: 240px;
+  grid-area: find;
+  min-width: 0;
+}
+.user {
+  grid-area: user;
+  justify-self: end;
+  min-width: 0;
 }
 .date {
-  flex: none;
+  margin-right: var(--space-1);
   color: var(--color-muted);
-  font-size: 14px;
+  font-size: 13px;
+  white-space: nowrap;
 }
 
 /* Draft bar: what the checks say about the draft, and what can be done with it. */
@@ -106,6 +114,10 @@
 }
 
 @media (max-width: 1199px) {
+  .topBar {
+    grid-template-columns: auto minmax(0, 1fr) minmax(200px, 300px) auto;
+    grid-template-areas: 'menu context find user';
+  }
   .menuButton {
     display: grid;
   }
@@ -122,12 +134,14 @@
   .header {
     padding: var(--space-4) var(--space-4) 0;
   }
-  .context {
-    flex-basis: calc(100% - 44px - var(--space-4));
-  }
-  .find {
-    flex: 1 1 100%;
-    min-width: 0;
+  /* Menu and user on the first row, where you are below, then find. */
+  .topBar {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      'menu . user'
+      'context context context'
+      'find find find';
+    gap: var(--space-3);
   }
   .draftBar {
     padding: var(--space-4);

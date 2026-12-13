@@ -19,6 +19,8 @@ export function ChangePasswordPage({
   onChanged,
   onLogout,
   onSessionEnded,
+  voluntary = false,
+  onCancel,
 }: {
   api: ConsoleApi;
   /** The signed-in user, for password managers (hidden username field). */
@@ -28,6 +30,10 @@ export function ChangePasswordPage({
   onLogout: () => void;
   /** The session ended while on this page (401): back to sign-in. */
   onSessionEnded: () => void;
+  /** Opened from the user menu rather than forced: other wording, and Cancel instead of Log out. */
+  voluntary?: boolean;
+  /** Voluntary only: back to the console without changing anything. */
+  onCancel?: () => void;
 }) {
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
@@ -84,9 +90,9 @@ export function ChangePasswordPage({
     <AuthLayout>
       <form className={styles.card} onSubmit={onSubmit}>
         <h1 ref={headingRef} tabIndex={-1} className={styles.title}>
-          {t.changeTitle}
+          {voluntary ? t.changeVoluntaryTitle : t.changeTitle}
         </h1>
-        <p className={styles.intro}>{t.changeIntro}</p>
+        <p className={styles.intro}>{voluntary ? t.changeVoluntaryIntro : t.changeIntro}</p>
         {/* Lets password managers store the new password under the right username. */}
         <input type="text" name="username" autoComplete="username" value={user} readOnly hidden />
         <div className={f.field}>
@@ -141,9 +147,15 @@ export function ChangePasswordPage({
         <Button type="submit" variant="primary" isDisabled={busy || lockout.locked}>
           {busy ? t.changing : t.change}
         </Button>
-        <Button variant="quiet" onPress={onLogout}>
-          {strings.local.logout}
-        </Button>
+        {voluntary && onCancel ? (
+          <Button variant="quiet" onPress={onCancel}>
+            {t.cancelChange}
+          </Button>
+        ) : (
+          <Button variant="quiet" onPress={onLogout}>
+            {strings.local.logout}
+          </Button>
+        )}
       </form>
     </AuthLayout>
   );

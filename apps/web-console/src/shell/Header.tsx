@@ -9,6 +9,7 @@ import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { downloadDraft } from './exportDraft';
 import { FindInDraft } from './FindInDraft';
+import { UserMenu } from './UserMenu';
 import styles from './Header.module.css';
 
 const saveTone: Record<SaveStatus, BadgeTone> = {
@@ -57,9 +58,9 @@ function Today() {
   const now = new Date();
   const iso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   const label = new Intl.DateTimeFormat(strings.shell.locale, {
-    weekday: 'long',
+    weekday: 'short',
     day: 'numeric',
-    month: 'long',
+    month: 'short',
     year: 'numeric',
   }).format(now);
   return (
@@ -88,6 +89,7 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
         <div className={styles.context}>
           <p className={styles.workspace}>{local ? strings.local.workspaceContext : strings.workspaceContext}</p>
           <div className={styles.badges}>
+            <Today />
             <Badge tone="primary">{local ? strings.local.localDraft : strings.status.example}</Badge>
             <Badge tone="warning" icon={<Unplug aria-hidden="true" />}>
               {local ? strings.local.gatewayNotRunning : strings.status.notConnected}
@@ -100,7 +102,9 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
         <div className={styles.find}>
           <FindInDraft />
         </div>
-        <Today />
+        <div className={styles.user}>
+          <UserMenu />
+        </div>
       </div>
 
       <div className={styles.draftBar}>

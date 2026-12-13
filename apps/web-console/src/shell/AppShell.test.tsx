@@ -13,6 +13,13 @@ describe('app shell', () => {
     expect(screen.getByText('Draft matches example')).toBeInTheDocument();
   });
 
+  it('says the example workspace is not signed in, with no user menu', async () => {
+    renderApp('/');
+    expect(await screen.findByText('Example workspace · not signed in')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Signed in as/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Log out' })).toBeNull();
+  });
+
   it('renders Validate, Explain and Apply disabled with a written reason', async () => {
     renderApp('/');
     for (const [name, reason] of [
