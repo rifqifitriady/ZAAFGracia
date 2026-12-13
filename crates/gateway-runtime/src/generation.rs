@@ -58,19 +58,28 @@ pub struct Prepared {
 }
 
 /// Prepares `config` as generation `generation`. Blocking (file reads, DNS,
-/// Lua compilation): call on a reload thread. V6a rebuilds every per-config
-/// state; V6b carries unchanged state over from `previous`.
+/// Lua compilation): call on a reload thread. Policy state (rate-limit
+/// buckets, JWKS caches) of unchanged policies is carried over from `previous`
+/// (V6b); the Lua executor is still rebuilt.
 pub fn prepare_generation(
     config: CompiledConfig,
     generation: u64,
     config_dir: &Path,
-    _previous: &Arc<Snapshot>,
+    previous: &Arc<Snapshot>,
 ) -> Result<Prepared, Problem> {
     let plugins = PluginSet::prepare(&config, config_dir)?.map(Arc::new);
-    let snapshot = Snapshot::prepare(config, generation)?.with_plugins(plugins);
+    let (snapshot, policy_resets) = Snapshot::prepare_after(config, generation, previous)?;
+    let snapshot = snapshot.with_plugins(plugins);
+    let resets = policy_resets
+        .into_iter()
+        .map(|r| Reset {
+            kind: r.kind,
+            id: r.policy_id,
+        })
+        .collect();
     Ok(Prepared {
         generation: Generation::new(snapshot),
-        resets: Vec::new(),
+        resets,
     })
 }
 

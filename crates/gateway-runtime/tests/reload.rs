@@ -401,3 +401,86 @@ fn an_identical_file_publishes_a_new_generation_marked_unchanged() {
         }
     ));
 }
+
+/// `doc()` with a client-IP rate limit `ip` (burst `burst`) bound to the route.
+fn doc_with_limit(burst: u64) -> Value {
+    let mut doc = doc();
+    doc["spec"]["policies"] = json!([{
+        "id": "ip", "kind": "local_rate_limit", "rate_per_second": 1,
+        "burst": burst, "key": "client_ip"
+    }]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["ip"]);
+    doc
+}
+
+/// Records every `state_reset` the reloader reports.
+#[derive(Default)]
+struct ResetLog(Mutex<Vec<(String, String)>>);
+
+impl Telemetry for ResetLog {
+    fn state_reset(&self, kind: &'static str, id: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((kind.to_string(), id.to_string()));
+    }
+}
+
+/// Spends one request of policy `ip` on the active snapshot.
+fn spend(snapshot: &Snapshot) -> bool {
+    use gateway_policy::{Now, RequestFacts};
+    snapshot
+        .policies()
+        .evaluate(
+            &["ip".to_string()],
+            RequestFacts {
+                authorization: &[],
+                client_ip: Some("10.0.0.9".parse().unwrap()),
+            },
+            Now::current(),
+        )
+        .is_ok()
+}
+
+#[test]
+fn a_reload_keeps_the_rate_limit_bucket_of_an_unchanged_policy_and_resets_a_changed_one() {
+    let log = Arc::new(ResetLog::default());
+    let sink = Arc::clone(&log);
+    let f = fixture_full(
+        Box::new(prepare_generation),
+        Duration::from_secs(30),
+        move |_| sink,
+    );
+    // Generation 1 is built from `doc()`; move to a config that has the limit.
+    *f.next.lock().unwrap() = Ok(doc_with_limit(1));
+    assert_eq!(f.reloader.reload(Trigger::Admin, false).result(), "ok");
+    let before = f.store.load();
+    assert!(spend(&before), "burst of 1: the first request passes");
+    assert!(!spend(&before), "and the bucket is now empty");
+    let fingerprint = before.policies().fingerprint("ip");
+    assert!(fingerprint.is_some());
+
+    // Unchanged policy: applied, same fingerprint, same (empty) bucket.
+    match f.reloader.reload(Trigger::Admin, false) {
+        ReloadOutcome::Applied { generation, .. } => assert_eq!(generation, 3),
+        other => panic!("unexpected {other:?}"),
+    }
+    let kept = f.store.load();
+    assert_eq!(kept.policies().fingerprint("ip"), fingerprint);
+    assert!(!spend(&kept), "the bucket survived the reload");
+    assert!(log.0.lock().unwrap().is_empty(), "no state was reset");
+
+    // Changed burst: applied, new fingerprint, fresh bucket, one reset.
+    *f.next.lock().unwrap() = Ok(doc_with_limit(2));
+    match f.reloader.reload(Trigger::Admin, false) {
+        ReloadOutcome::Applied { generation, .. } => assert_eq!(generation, 4),
+        other => panic!("unexpected {other:?}"),
+    }
+    let fresh = f.store.load();
+    assert_ne!(fresh.policies().fingerprint("ip"), fingerprint);
+    assert!(spend(&fresh), "a changed policy starts with a full bucket");
+    assert_eq!(
+        *log.0.lock().unwrap(),
+        [("rate_limit".to_string(), "ip".to_string())]
+    );
+}
