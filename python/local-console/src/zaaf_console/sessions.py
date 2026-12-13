@@ -21,7 +21,8 @@ class Session:
 
 
 class SessionStore:
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    # Wall clock on purpose: time.monotonic stops during laptop suspend, which would let sessions outlive 8 h / 30 min.
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self._clock = clock
         self._sessions: dict[str, Session] = {}
         self._lock = threading.Lock()  # FastAPI runs sync dependencies in a thread pool
@@ -30,8 +31,18 @@ class SessionStore:
         now = self._clock()
         session = Session(secrets.token_urlsafe(32), username, now, now)
         with self._lock:
+            # Sweep abandoned sessions, which are otherwise only purged when their own id is looked up.
+            for stale_id in [sid for sid, s in self._sessions.items() if self._is_expired(s, now)]:
+                del self._sessions[stale_id]
             self._sessions[session.id] = session
         return session
+
+    @staticmethod
+    def _is_expired(session: Session, now: float) -> bool:
+        return (
+            now - session.created_at >= ABSOLUTE_LIFETIME_SECONDS
+            or now - session.last_seen >= IDLE_TIMEOUT_SECONDS
+        )
 
     def get(self, session_id: str) -> Session | None:
         """Returns the live session and marks it as used, or None (expired sessions are removed)."""
@@ -40,9 +51,7 @@ class SessionStore:
             if session is None:
                 return None
             now = self._clock()
-            expired = now - session.created_at >= ABSOLUTE_LIFETIME_SECONDS
-            idle = now - session.last_seen >= IDLE_TIMEOUT_SECONDS
-            if expired or idle:
+            if self._is_expired(session, now):
                 del self._sessions[session_id]
                 return None
             session.last_seen = now
