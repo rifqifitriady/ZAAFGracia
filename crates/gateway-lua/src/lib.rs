@@ -9,6 +9,7 @@ mod bundle;
 mod executor;
 mod input;
 mod manifest;
+mod natives;
 mod output;
 mod pool;
 mod sandbox;

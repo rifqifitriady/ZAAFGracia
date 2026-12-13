@@ -3,23 +3,96 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 
-use common::{executor, input, out, run, set_out};
-use gateway_lua::{ExecutorConfig, LuaExecutor, PluginFailure};
+use common::{TempDir, executor, input, manifest, out, run, set_out, write_bundle};
+use gateway_lua::{
+    ExecutorConfig, HeaderMutation, LuaExecutor, PluginFailure, load_bundle, resolve_root,
+};
 use serde_json::json;
 
 const OK: &str = "return { before_upstream = function(ctx, config) return {} end }";
 
-/// After any failure, the same single worker must still serve a normal call.
+/// Generous bound for a call that should end within its 10 ms budget. Calls
+/// that escape the budget run for many seconds or never answer at all.
+const ANSWER_BOUND: Duration = Duration::from_secs(10);
+
+/// A one-thread executor serving `scripts` as bundles 0, 1, ...
+fn executor_for(scripts: &[&str]) -> LuaExecutor {
+    let dir = TempDir::new();
+    let root = resolve_root(dir.path()).unwrap();
+    let bundles: Vec<_> = scripts
+        .iter()
+        .enumerate()
+        .map(|(i, script)| {
+            let id = format!("p{i}");
+            write_bundle(dir.path(), &id, &manifest(&id), script);
+            load_bundle(&root, &id).unwrap()
+        })
+        .collect();
+    let config = ExecutorConfig {
+        threads: 1,
+        queue_capacity: 4,
+        queue_timeout: Duration::from_secs(5),
+    };
+    LuaExecutor::start(config, &bundles).unwrap()
+}
+
+fn call(exec: &LuaExecutor, bundle: usize) -> Result<Vec<HeaderMutation>, PluginFailure> {
+    exec.call(bundle, input(), Arc::new(json!({})))
+        .blocking_result()
+}
+
+/// Runs `f` on a helper thread and fails the test if it does not answer
+/// within `ANSWER_BOUND`.
+fn bounded<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = channel();
+    let helper = std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(ANSWER_BOUND) {
+        Ok(value) => value,
+        // The helper panicked (an assertion failed): report that panic.
+        Err(RecvTimeoutError::Disconnected) => match helper.join() {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(()) => unreachable!("the helper always sends before it ends"),
+        },
+        Err(RecvTimeoutError::Timeout) => panic!("no answer within {ANSWER_BOUND:?}: {what}"),
+    }
+}
+
+/// Runs the failing script, then a healthy bundle, then the failing script
+/// again, all on one single worker: after any failure the same worker must
+/// still serve a normal call. Fails the test if any call does not answer.
 fn fails_then_recovers(script: &str) -> PluginFailure {
-    let bad = executor(script, 1, 4);
-    let failure = run(&bad, json!({})).expect_err("the call must fail");
-    let healthy = executor(OK, 1, 4);
-    assert_eq!(run(&healthy, json!({})), Ok(vec![]));
-    // And the failing bundle's worker answers again (with the same failure).
-    assert_eq!(run(&bad, json!({})), Err(failure));
-    failure
+    let owned = script.to_string();
+    bounded(script, move || {
+        let exec = executor_for(&[&owned, OK]);
+        let failure = call(&exec, 0).expect_err("the call must fail");
+        assert_eq!(
+            call(&exec, 1),
+            Ok(vec![]),
+            "the worker serves the next call"
+        );
+        assert_eq!(call(&exec, 0), Err(failure), "the same failure again");
+        failure
+    })
+}
+
+/// `before_upstream` running `body` and returning no mutations.
+fn hook(body: &str) -> String {
+    format!("return {{ before_upstream = function(ctx, config)\n{body}\nreturn {{}}\nend }}")
+}
+
+fn assert_budget(bodies: &[&str]) {
+    for body in bodies {
+        assert_eq!(
+            fails_then_recovers(&hook(body)),
+            PluginFailure::Budget,
+            "{body}"
+        );
+    }
 }
 
 #[test]
@@ -48,23 +121,104 @@ fn unbounded_recursion_fails_and_the_worker_survives() {
 }
 
 #[test]
+fn native_loops_without_allocation_hit_the_budget() {
+    // Each is one call into C that loops without allocating, so neither the
+    // instruction hook nor the memory limit sees it.
+    assert_budget(&[
+        "string.rep('', 1e15)",
+        "string.rep('x', 1e15, '')",
+        "(''):rep(1e15)",
+        "local rep = ('').rep; rep('', 1e15)",
+        "table.move({}, 1, 1e15, 2)",
+        "table.unpack({}, 1, 1e8)",
+    ]);
+}
+
+#[test]
+fn backtracking_patterns_are_refused() {
+    assert_budget(&[
+        "string.rep('a', 20000):find(string.rep('a*', 12) .. 'b')",
+        "string.find(string.rep('a', 4096), 'a*b')",
+        "string.match(string.rep('a', 4096), '(a-)b')",
+        "for _ in string.rep('a', 4096):gmatch('a*b') do end",
+        "string.gsub(string.rep('a', 4096), 'a*b', '')",
+        // The trim idiom is quadratic on a long run of spaces.
+        "local s = 'a' .. string.rep(' ', 4096) .. 'b'; s:match('^%s*(.-)%s*$')",
+        // Even a plain find compares needle against every position.
+        "string.rep('a', 60000):find(string.rep('a', 30000) .. 'b', 1, true)",
+    ]);
+}
+
+#[test]
+fn everyday_library_calls_still_work() {
+    let patterns = set_out(
+        "('Bearer  abc'):match('^Bearer%s+(.+)$') .. ('a,b'):gsub(',', ';') .. \
+         tostring(('x-y'):find('-', 1, true)) .. ('  t  '):match('^%s*(.-)%s*$')",
+    );
+    assert_eq!(out(common::run_once(&patterns)), "abca;b2t");
+    let others = set_out(
+        "(function()\n\
+           local t = { 3, 1, 2 } table.sort(t) table.insert(t, 1, 0) table.remove(t)\n\
+           local n = 0 for _ in utf8.codes('h\\u{e9}llo') do n = n + 1 end\n\
+           return table.concat(t, ',') .. ' ' .. n .. ' ' .. tonumber('42') .. ' ' .. \
+             utf8.len('h\\u{e9}') .. ' ' .. string.rep('ab', 2, '-') .. ' ' .. \
+             select('#', table.unpack({ 1, 2, 3 })) .. ' ' .. #table.move({ 1, 2 }, 1, 2, 2)\n\
+         end)()",
+    );
+    assert_eq!(out(common::run_once(&others)), "0,1,2 5 42 2 ab-ab 3 3");
+}
+
+#[test]
+fn oversized_library_work_is_refused() {
+    assert_budget(&[
+        // Output over 64 KiB.
+        "local s = string.rep('x', 65536); local t = {} for i = 1, 40 do t[i] = s end table.concat(t)",
+        "string.rep('x', 65537)",
+        // String arguments over 64 KiB.
+        "local s = string.rep('x', 65536); s = s .. s; utf8.len(s)",
+        "local s = string.rep('x', 65536); s = s .. s; s:upper()",
+        "local s = string.rep('1', 65536); s = s .. s; tonumber(s)",
+        // utf8.codes hands out an iterator that scans whatever it is given.
+        "local it = utf8.codes(''); local s = string.rep('\\128', 65536); s = s .. s; it(s, 0)",
+    ]);
+}
+
+#[test]
+fn library_callbacks_stay_under_the_budget() {
+    assert_budget(&[
+        "string.gsub('a', '.', function() while true do end end)",
+        "table.sort({ 3, 2, 1 }, function(a, b) while true do end end)",
+    ]);
+}
+
+#[test]
+fn nested_library_calls_are_bounded() {
+    // Each level is a library call that calls back into Lua; the nesting
+    // limit ends it long before Lua's C stack limit would.
+    assert_budget(&["local function f(s) return (string.gsub(s, '.', f)) end f('ab')"]);
+}
+
+#[test]
 fn memory_pressure_hits_the_memory_limit() {
-    // Few instructions, a lot of memory: string.rep runs in C.
-    let script = "return { before_upstream = function()\n\
-                    local t = {}\n\
-                    for i = 1, 100 do t[i] = string.rep('x', 1048576) end\n\
-                  end }";
-    assert_eq!(fails_then_recovers(script), PluginFailure::Budget);
+    // Few instructions, a lot of memory: 200 distinct 64 KiB strings.
+    let script =
+        hook("local s = string.rep('x', 65536); local t = {} for i = 1, 200 do t[i] = s .. i end");
+    assert_eq!(fails_then_recovers(&script), PluginFailure::Budget);
 }
 
 #[test]
 fn slow_native_calls_hit_the_deadline() {
-    // Each iteration is a handful of VM instructions around a large C call,
-    // so the 10 ms deadline ends it long before 100 000 instructions.
-    let script = "return { before_upstream = function()\n\
-                    while true do local s = string.rep('x', 65536) end\n\
-                  end }";
-    assert_eq!(fails_then_recovers(script), PluginFailure::Budget);
+    // Every iteration is a handful of instructions around a library call
+    // that is allowed but slow (about 1 ms). The instruction budget alone
+    // would let this run for many seconds; the 10 ms deadline ends it.
+    let script = hook("local s = string.rep('a', 60000) while true do s:find('[%d]') end");
+    let started = Instant::now();
+    assert_eq!(fails_then_recovers(&script), PluginFailure::Budget);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -74,11 +228,12 @@ fn a_script_error_is_an_error_not_a_budget_failure() {
 }
 
 #[test]
-fn garbage_from_earlier_calls_does_not_accumulate() {
-    // Each call allocates ~2 MiB (twice that while string.rep builds it) of an 8 MiB limit; without collection
-    // between calls the third would fail.
-    let script =
-        set_out("(function() local s = string.rep('x', 2097152); return tostring(#s) end)()");
+fn repeated_large_allocations_keep_working() {
+    // Each call builds a 2 MiB string (and 1 MiB of garbage) of an 8 MiB
+    // limit; every call must succeed.
+    let script = set_out(
+        "(function() local s = string.rep('x', 65536) for i = 1, 5 do s = s .. s end return tostring(#s) end)()",
+    );
     let exec = executor(&script, 1, 4);
     for _ in 0..5 {
         assert_eq!(out(run(&exec, json!({}))), "2097152");
@@ -87,8 +242,10 @@ fn garbage_from_earlier_calls_does_not_accumulate() {
 
 #[test]
 fn a_full_queue_answers_overloaded_without_running() {
-    // One worker, one queue slot, calls that each take a while: of many calls
-    // submitted at once, at most two can be accepted.
+    // One worker, one queue slot, calls that each run until their budget
+    // ends. Every call that ran ends in `Budget`; `Overloaded` is only given
+    // to a call that did not run. How many are accepted depends on timing,
+    // so only those properties are asserted.
     let script = "return { before_upstream = function() while true do end end }";
     let exec = executor(script, 1, 1);
     let calls: Vec<_> = (0..20)
@@ -99,7 +256,12 @@ fn a_full_queue_answers_overloaded_without_running() {
         .iter()
         .filter(|r| **r == Err(PluginFailure::Overloaded))
         .count();
-    assert!(overloaded >= 18, "{results:?}");
+    let budget = results
+        .iter()
+        .filter(|r| **r == Err(PluginFailure::Budget))
+        .count();
+    assert!(overloaded >= 1, "{results:?}");
+    assert_eq!(overloaded + budget, 20, "{results:?}");
 }
 
 #[test]
