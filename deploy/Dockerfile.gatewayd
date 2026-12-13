@@ -1,0 +1,27 @@
+# ZAAF Gracia gateway container. The build context is a directory that holds
+# the release `gatewayd` binary for the target architecture (CI stages it);
+# nothing is compiled here. Run read-only:
+#   docker run --read-only --tmpfs /run/gateway:mode=0750,uid=10001,gid=10001 \
+#     -v ./gateway.json:/etc/gateway/gateway.json:ro -p 8080:8080 \
+#     --stop-timeout 75 zaaf-gracia:0.1.0
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+
+# The base image is pinned by digest; libssl3t64 is left unpinned on purpose so
+# each release build picks up Ubuntu's security fixes for OpenSSL.
+# hadolint ignore=DL3008
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates libssl3t64 \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system --gid 10001 gateway \
+ && useradd --system --uid 10001 --gid gateway --no-create-home \
+      --home-dir /nonexistent --shell /usr/sbin/nologin gateway \
+ && install -d -m 0750 -o root -g gateway /etc/gateway
+
+COPY --chmod=0755 gatewayd /usr/local/bin/gatewayd
+
+USER 10001:10001
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=10s --timeout=3s --start-period=45s --retries=3 \
+  CMD ["/usr/local/bin/gatewayd", "status", "--socket", "/run/gateway/admin.sock"]
+ENTRYPOINT ["/usr/local/bin/gatewayd"]
+CMD ["serve", "--config", "/etc/gateway/gateway.json"]
