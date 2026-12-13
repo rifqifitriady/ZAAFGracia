@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import { expectDraftBarClear } from './layout';
 
 const WCAG_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
 
@@ -73,6 +74,14 @@ test('the overflow check detects a too-wide element, even under overflow-x: clip
     document.body.style.overflowX = 'clip';
   });
   expect(await horizontalOverflow(page)).toBeGreaterThan(0);
+});
+
+test('the draft bar keeps its checks clear of its actions', async ({ page }) => {
+  for (const path of ['/', '/routes/echo-route']) {
+    await page.goto(path);
+    await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+    await expectDraftBarClear(page);
+  }
 });
 
 test('disabled actions explain why in visible text', async ({ page }) => {

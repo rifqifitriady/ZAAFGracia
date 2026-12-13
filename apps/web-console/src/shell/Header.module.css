@@ -65,10 +65,12 @@
 }
 
 /* Draft bar: what the checks say about the draft, and what can be done with it. */
+/* Wraps by its own width: the actions drop below the checks when both no longer fit side by side. */
 .draftBar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
   gap: var(--space-4) var(--space-6);
   padding: var(--space-4) var(--space-5);
   border-radius: var(--radius-card);
@@ -76,6 +78,7 @@
   box-shadow: var(--shadow-card);
 }
 .statusGroup {
+  flex: 1 1 320px;
   display: grid;
   gap: var(--space-2);
   min-width: 0;
@@ -91,9 +94,11 @@
   color: var(--color-muted);
 }
 .actions {
+  flex: 0 1 auto;
+  min-width: 0;
   display: flex;
   align-items: flex-start;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: var(--space-3) var(--space-4);
   flex-wrap: wrap;
 }
@@ -120,14 +125,6 @@
   }
   .menuButton {
     display: grid;
-  }
-}
-@media (max-width: 1023px) {
-  .draftBar {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .actions {
-    justify-content: flex-start;
   }
 }
 @media (max-width: 767px) {

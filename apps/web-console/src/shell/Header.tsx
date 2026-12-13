@@ -108,7 +108,7 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
       </div>
 
       <div className={styles.draftBar}>
-        <div className={styles.statusGroup}>
+        <div className={styles.statusGroup} role="group" aria-label={strings.shell.draftChecks}>
           <div className={styles.status} role="status" aria-live="polite" aria-atomic="true">
             <span className={styles.statusLabel}>{strings.schemaCheck.label}:</span>{' '}
             {issues.length === 0 ? (

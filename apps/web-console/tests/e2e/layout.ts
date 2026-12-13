@@ -1,0 +1,44 @@
+import { expect, type Locator, type Page } from '@playwright/test';
+
+interface Box {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** True when two boxes share any area (touching edges do not count). */
+export function overlaps(a: Box, b: Box): boolean {
+  return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+}
+
+/** True when `inner` lies inside `outer`, allowing half a pixel for rounding. */
+export function inside(inner: Box, outer: Box): boolean {
+  return (
+    inner.x >= outer.x - 0.5 &&
+    inner.y >= outer.y - 0.5 &&
+    inner.x + inner.width <= outer.x + outer.width + 0.5 &&
+    inner.y + inner.height <= outer.y + outer.height + 0.5
+  );
+}
+
+async function box(locator: Locator): Promise<Box> {
+  const found = await locator.boundingBox();
+  expect(found, 'element has a layout box').not.toBeNull();
+  return found!;
+}
+
+/**
+ * The draft bar's checks (schema, Rust validation, save state) never slide under its actions:
+ * neither the group nor any status inside it overlaps the "Draft actions" group, and nothing
+ * overflows the group.
+ */
+export async function expectDraftBarClear(page: Page) {
+  const checks = page.getByRole('group', { name: 'Draft checks' });
+  const actions = await box(page.getByRole('group', { name: 'Draft actions' }));
+  expect(overlaps(await box(checks), actions), 'checks overlap actions').toBe(false);
+  for (const status of await checks.getByRole('status').all()) {
+    expect(overlaps(await box(status), actions), 'a status overlaps actions').toBe(false);
+  }
+  expect(await checks.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+}

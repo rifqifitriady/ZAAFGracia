@@ -57,6 +57,7 @@ export const strings = {
     find: 'Find in draft',
     findEmpty: 'Nothing in the draft matches',
     findKind: { route: 'Route', upstream: 'Upstream', policy: 'Policy' },
+    draftChecks: 'Draft checks',
     draftActions: 'Draft actions',
     // Top-right user menu (U2), or the example-mode note (U1).
     exampleNotSignedIn: 'Example workspace · not signed in',
