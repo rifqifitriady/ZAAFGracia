@@ -37,8 +37,18 @@ def write_private_atomic(path: Path, data: bytes) -> None:
 
 
 def write_json_private(path: Path, value: Any) -> None:
-    write_private_atomic(path, json.dumps(value, indent=2, ensure_ascii=False).encode("utf-8") + b"\n")
+    text = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False)
+    write_private_atomic(path, text.encode("utf-8") + b"\n")
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not allowed in JSON")
+
+
+def parse_json(data: bytes) -> Any:
+    """Parses JSON, refusing NaN, Infinity and -Infinity. Raises ValueError (or a subclass) on bad input."""
+    return json.loads(data, parse_constant=_reject_constant)
 
 
 def read_json(path: Path) -> Any:
-    return json.loads(path.read_bytes())
+    return parse_json(path.read_bytes())

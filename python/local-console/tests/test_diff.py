@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from zaaf_console.diff import diff
+from zaaf_console.diff import diff, escape
 
 
 def test_identical_documents_have_no_changes() -> None:
@@ -31,3 +31,7 @@ def test_removed_array_items() -> None:
         {"op": "remove", "pointer": "/1", "before": 2},
         {"op": "remove", "pointer": "/2", "before": 3},
     ]
+
+
+def test_escape_handles_tilde_before_slash() -> None:
+    assert escape("~/") == "~0~1"
