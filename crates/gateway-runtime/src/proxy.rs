@@ -78,6 +78,7 @@ impl ProxyHttp for GatewayProxy {
 
     fn new_ctx(&self) -> RequestCtx {
         let snapshot = self.store.load();
+        let lifecycle = Lifecycle::pinned(Arc::clone(snapshot.drain()));
         let body_limit = snapshot.config().native.spec.limits.max_body_bytes;
         RequestCtx {
             snapshot,
@@ -92,7 +93,7 @@ impl ProxyHttp for GatewayProxy {
             stream: false,
             header_mutations: Vec::new(),
             identity: None,
-            lifecycle: Lifecycle,
+            lifecycle,
             deadline: Deadline::none(),
             _permit: None,
         }
@@ -357,6 +358,7 @@ pub fn classify(e: &Error) -> (u16, &'static str) {
     use ErrorType::*;
     let upstream = matches!(e.esource(), ErrorSource::Upstream);
     match e.etype() {
+        Custom(crate::lifecycle::GENERATION_DRAINED) => (503, "generation_drained"),
         HTTPStatus(413) => (413, "body_too_large"),
         HTTPStatus(code) => (*code, "gateway_error"),
         TLSHandshakeFailure | InvalidCert | HandshakeError | TLSWantX509Lookup if upstream => {

@@ -5,6 +5,7 @@ mod access_log;
 mod capability;
 mod deadline;
 mod events;
+mod generation;
 mod jwks_refresh;
 mod lifecycle;
 mod limits;
@@ -24,8 +25,12 @@ pub use capability::{
 };
 pub use deadline::Deadline;
 pub use events::{Level, NoTelemetry, Telemetry, emit};
+pub use generation::{
+    DRAIN_GRACE, Generation, GenerationTracker, JANITOR_TICK, Prepared, RETAINED_LIMIT, Reset,
+    RetainedInfo, prepare_generation, spawn_janitor, wait_for_jwks,
+};
 pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefresher};
-pub use lifecycle::Lifecycle;
+pub use lifecycle::{Drain, GENERATION_DRAINED, Lifecycle};
 pub use limits::{InFlight, InFlightPermit, request_head_bytes};
 pub use plugin_step::{PLUGIN_INVALID, PLUGIN_UNAVAILABLE, PluginSet};
 pub use proxy::{GatewayProxy, RequestCtx, classify};
