@@ -39,9 +39,8 @@ pub fn admin_warnings(_config: &CompiledConfig) -> Vec<Problem> {
 
 pub const METRICS_EXPOSED: &str = "METRICS_EXPOSED";
 
-/// Telemetry and deadline warnings (owned by V7): a metrics endpoint
-/// reachable from other hosts (`/metrics` has no authentication), and the
-/// total deadline until Task 5 enforces it.
+/// Telemetry warnings (owned by V7): a metrics endpoint reachable from other
+/// hosts. `/metrics` has no authentication.
 pub fn telemetry_warnings(config: &CompiledConfig) -> Vec<Problem> {
     let exposed = config
         .native
@@ -50,28 +49,15 @@ pub fn telemetry_warnings(config: &CompiledConfig) -> Vec<Problem> {
         .metrics_address
         .parse::<std::net::SocketAddr>()
         .is_ok_and(|a| !a.ip().is_loopback());
-    let mut warnings = Vec::new();
     if exposed {
-        warnings.push(Problem::new(
+        vec![Problem::new(
             METRICS_EXPOSED,
             "/spec/telemetry/metrics_address",
             "the metrics endpoint is reachable from other hosts and has no authentication",
-        ));
+        )]
+    } else {
+        Vec::new()
     }
-    let spec = &config.native.spec;
-    if spec.timeouts.total_ms > 0 {
-        warnings.push(Problem::new(NOT_ENFORCED, "/spec/timeouts/total_ms", "the total request deadline is not enforced yet; connect, upstream header and idle timeouts are"));
-    }
-    for (i, r) in spec.routes.iter().enumerate() {
-        if r.total_timeout_ms.is_some_and(|t| t > 0) {
-            warnings.push(Problem::new(
-                NOT_ENFORCED,
-                format!("/spec/routes/{i}/total_timeout_ms"),
-                "the total request deadline is not enforced yet",
-            ));
-        }
-    }
-    warnings
 }
 
 /// Everything else: TLS on plain listeners, unbound policies and plugins.

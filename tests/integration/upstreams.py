@@ -63,6 +63,9 @@ class _EchoHandler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/events"):
             self._events()
             return
+        if self.path.startswith("/api/drip"):
+            self._drip()
+            return
         if self.path.startswith("/api/slow"):
             time.sleep(1.5)
         status = 200
@@ -110,6 +113,28 @@ class _EchoHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
         self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
+
+    def _drip(self) -> None:
+        """Headers at once, then `chunks` chunks `gap_ms` apart (query
+        parameters, defaults 5 and 400), chunked."""
+        query = parse_qs(urlsplit(self.path).query)
+        chunks = int(query.get("chunks", ["5"])[0])
+        gap = int(query.get("gap_ms", ["400"])[0]) / 1000
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.send_header("transfer-encoding", "chunked")
+        self.end_headers()
+        try:
+            for i in range(chunks):
+                if i:
+                    time.sleep(gap)
+                data = f"chunk-{i}\n".encode()
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+                self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _handle
 

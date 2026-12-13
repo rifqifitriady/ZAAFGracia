@@ -17,7 +17,7 @@ use pingora::{Error, ErrorSource, ErrorType, Result};
 use serde_json::json;
 
 use crate::access_log::AccessLog;
-use crate::deadline::Deadline;
+use crate::deadline::{DEADLINE_EXCEEDED, Deadline};
 use crate::events::{self, Telemetry};
 use crate::lifecycle::Lifecycle;
 use crate::limits::{InFlight, InFlightPermit, request_head_bytes};
@@ -149,12 +149,18 @@ impl ProxyHttp for GatewayProxy {
             ctx.body_limit = ctx.body_limit.min(route_limit);
         }
         ctx.stream = is_stream_request(session.req_header());
+        let timeouts = snapshot.config().native.spec.timeouts;
         if ctx.stream {
             // Pingora's 60 s default would end a quiet WebSocket client
             // early. No-op for HTTP/2 downstreams, which have no read timeout.
-            let idle = snapshot.config().native.spec.timeouts.stream_idle();
+            let idle = timeouts.stream_idle();
             session.set_read_timeout(Some(Duration::from_millis(idle)));
             ctx._stream_guard = self.telemetry.stream_started();
+        } else {
+            // Streams are exempt from the total deadline (they keep
+            // stream_idle_ms); 0 means no deadline.
+            let total = route.total_timeout_ms.unwrap_or(timeouts.total_ms);
+            ctx.deadline = Deadline::start(ctx.started, total);
         }
 
         let declared = session
@@ -237,7 +243,11 @@ impl ProxyHttp for GatewayProxy {
             return Error::e_explain(ErrorType::InternalError, "TLS backend without an SNI");
         }
         let mut peer = HttpPeer::new(upstream.address, tls.is_some(), sni);
-        peer.options.connection_timeout = Some(Duration::from_millis(timeouts.connect_ms));
+        let connect = ctx.deadline.cap(Duration::from_millis(timeouts.connect_ms));
+        peer.options.connection_timeout = Some(connect);
+        if ctx.deadline.is_set() {
+            peer.options.total_connection_timeout = Some(connect);
+        }
         // Pingora 0.9.1 applies one read timeout to the response head and to
         // every body read, fixed before the request is sent, so a stream
         // request gets the stream idle limit for both.
@@ -246,7 +256,7 @@ impl ProxyHttp for GatewayProxy {
         } else {
             timeouts.upstream_header_ms
         };
-        peer.options.read_timeout = Some(Duration::from_millis(read_ms));
+        peer.options.read_timeout = Some(ctx.deadline.cap(Duration::from_millis(read_ms)));
         peer.options.idle_timeout = Some(Duration::from_millis(timeouts.idle_ms));
         // `verify_cert` and `verify_hostname` keep Pingora's default (true);
         // a non-empty SNI is what turns verification on.
@@ -296,6 +306,8 @@ impl ProxyHttp for GatewayProxy {
         response: &mut ResponseHeader,
         ctx: &mut RequestCtx,
     ) -> Result<()> {
+        // Last moment a deadline can still become a 504 for the client.
+        ctx.deadline.check()?;
         response.insert_header("x-request-id", ctx.request_id.as_str())
     }
 
@@ -342,7 +354,11 @@ impl ProxyHttp for GatewayProxy {
         e: &Error,
         ctx: &mut RequestCtx,
     ) -> FailToProxy {
-        let (status, code) = classify(e);
+        let (status, mut code) = classify(e);
+        // A timeout shortened by the total deadline is the deadline's doing.
+        if status == 504 && ctx.deadline.expired() {
+            code = DEADLINE_EXCEEDED;
+        }
         ctx.error = Some(code);
         if status != 0 && session.response_written().is_none() {
             let _ = respond(session, ctx, status, code).await;
@@ -383,7 +399,7 @@ impl ProxyHttp for GatewayProxy {
             bytes_in: session.body_bytes_read() as u64,
             bytes_out: session.body_bytes_sent() as u64,
             stream: ctx.stream,
-            deadline_exceeded: false,
+            deadline_exceeded: error == Some(DEADLINE_EXCEEDED),
             jwt_policy: ctx.identity.as_ref().map(|i| i.policy_id.as_str()),
             policy: None,
             plugin: None,
@@ -408,6 +424,7 @@ pub fn classify(e: &Error) -> (u16, &'static str) {
     let upstream = matches!(e.esource(), ErrorSource::Upstream);
     match e.etype() {
         HTTPStatus(413) => (413, "body_too_large"),
+        Custom(code) if *code == DEADLINE_EXCEEDED => (504, DEADLINE_EXCEEDED),
         HTTPStatus(code) => (*code, "gateway_error"),
         TLSHandshakeFailure | InvalidCert | HandshakeError | TLSWantX509Lookup if upstream => {
             (502, "upstream_tls")
@@ -640,6 +657,15 @@ mod tests {
         ] {
             assert!(!is_stream_request(&request(headers)), "{headers:?}");
         }
+    }
+
+    #[test]
+    fn an_expired_deadline_is_504_deadline_exceeded() {
+        let e = Error::explain(
+            ErrorType::Custom(crate::deadline::DEADLINE_EXCEEDED),
+            "late",
+        );
+        assert_eq!(classify(&e), (504, "deadline_exceeded"));
     }
 
     #[test]
