@@ -238,60 +238,98 @@ fn json_to_lua(lua: &Lua, value: &Json, depth: usize) -> mlua::Result<Value> {
 }
 
 /// Reads `{action?, request_header_mutations?}` strictly: unknown keys,
-/// wrong types and non-sequence lists are refused.
+/// wrong types, non-sequence lists and tables with a metatable are refused.
+///
+/// No hook runs here and host memory is outside the Lua memory limit, so
+/// every count and length is checked against the output limits *before*
+/// anything is copied out of Lua: at most `MAX_MUTATIONS` mutations of at
+/// most `MAX_VALUES_PER_MUTATION` values, names of at most `MAX_NAME_BYTES`,
+/// values of at most `MAX_VALUE_BYTES`, and `MAX_MUTATION_BYTES` in total.
+/// Tables are read with raw access only. `output::validate` checks the
+/// copied result again.
 fn parse_output(result: Value) -> Result<Vec<RawMutation>, Failure> {
-    let bad = |m| Err(Failure::Output(OutputError(m)));
     let Value::Table(result) = result else {
         return bad("before_upstream must return a table");
     };
+    plain(&result)?;
     let mut mutations = Vec::new();
+    let mut total = 0usize;
     for pair in result.pairs::<Value, Value>() {
         let (key, value) = pair?;
-        match key_str(&key).as_deref() {
-            Some("action") => {
-                if !matches!(&value, Value::String(s) if s.as_bytes().as_ref() == b"continue") {
-                    return bad("action must be \"continue\"");
-                }
+        if is_key(&key, b"action") {
+            if !matches!(&value, Value::String(s) if s.as_bytes().as_ref() == b"continue") {
+                return bad("action must be \"continue\"");
             }
-            Some("request_header_mutations") => {
-                let Some(list) = sequence(&value)? else {
-                    return bad("request_header_mutations must be a list");
-                };
-                for item in list {
-                    mutations.push(parse_mutation(item)?);
-                }
+        } else if is_key(&key, b"request_header_mutations") {
+            let Some(list) = sequence(&value, output::MAX_MUTATIONS, TOO_MANY_MUTATIONS)? else {
+                return bad("request_header_mutations must be a list");
+            };
+            for item in list {
+                mutations.push(parse_mutation(item, &mut total)?);
             }
-            _ => return bad("result has an unknown key"),
+        } else {
+            return bad("result has an unknown key");
         }
     }
     Ok(mutations)
 }
 
-fn parse_mutation(item: Value) -> Result<RawMutation, Failure> {
-    let bad = |m| Err(Failure::Output(OutputError(m)));
+const TOO_MANY_MUTATIONS: &str = "request_header_mutations has more than 32 entries";
+const TOO_MANY_VALUES: &str = "mutation values has more than 16 entries";
+const NAME_TOO_LONG: &str = "mutation name is longer than 128 bytes";
+const VALUE_TOO_LONG: &str = "mutation value is longer than 4096 bytes";
+const TOO_LARGE: &str = "header mutations exceed 16 KiB in total";
+const NOT_STRINGS: &str = "mutation values must be a list of strings";
+
+fn bad<T>(message: &'static str) -> Result<T, Failure> {
+    Err(Failure::Output(OutputError(message)))
+}
+
+/// Refuses tables with a metatable: only raw contents are read.
+fn plain(t: &Table) -> Result<(), Failure> {
+    match t.metatable() {
+        Some(_) => bad("result tables may not have a metatable"),
+        None => Ok(()),
+    }
+}
+
+fn is_key(key: &Value, name: &[u8]) -> bool {
+    matches!(key, Value::String(s) if s.as_bytes().as_ref() == name)
+}
+
+fn parse_mutation(item: Value, total: &mut usize) -> Result<RawMutation, Failure> {
     let Value::Table(t) = item else {
         return bad("each mutation must be a table");
     };
+    plain(&t)?;
     let (mut op, mut name, mut values) = (None, None, None);
     for pair in t.pairs::<Value, Value>() {
         let (key, value) = pair?;
-        match key_str(&key).as_deref() {
-            Some("op") => op = text(&value),
-            Some("name") => name = text(&value),
-            Some("values") => {
-                let Some(list) = sequence(&value)? else {
-                    return bad("mutation values must be a list of strings");
-                };
-                let mut strings = Vec::with_capacity(list.len());
-                for v in &list {
-                    match text(v) {
-                        Some(s) => strings.push(s),
-                        None => return bad("mutation values must be a list of strings"),
-                    }
+        if is_key(&key, b"op") {
+            // "append" is the longest op. Ops do not count toward the total.
+            op = text(
+                &value,
+                16,
+                "mutation op must be set, append or remove",
+                &mut 0,
+            )?;
+        } else if is_key(&key, b"name") {
+            name = text(&value, output::MAX_NAME_BYTES, NAME_TOO_LONG, total)?;
+        } else if is_key(&key, b"values") {
+            let Some(list) = sequence(&value, output::MAX_VALUES_PER_MUTATION, TOO_MANY_VALUES)?
+            else {
+                return bad(NOT_STRINGS);
+            };
+            let mut strings = Vec::with_capacity(list.len());
+            for v in &list {
+                match text(v, output::MAX_VALUE_BYTES, VALUE_TOO_LONG, total)? {
+                    Some(s) => strings.push(s),
+                    None => return bad(NOT_STRINGS),
                 }
-                values = Some(strings);
             }
-            _ => return bad("mutation has an unknown key"),
+            values = Some(strings);
+        } else {
+            return bad("mutation has an unknown key");
         }
     }
     match (op, name) {
@@ -300,27 +338,41 @@ fn parse_mutation(item: Value) -> Result<RawMutation, Failure> {
     }
 }
 
-fn key_str(key: &Value) -> Option<String> {
-    match key {
-        Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
-        _ => None,
+/// Copies a Lua string of at most `max` bytes, adding its length to
+/// `total`; `None` for anything that is not a UTF-8 string (numbers are not
+/// coerced). The lengths are checked before the copy.
+fn text(
+    value: &Value,
+    max: usize,
+    too_long: &'static str,
+    total: &mut usize,
+) -> Result<Option<String>, Failure> {
+    let Value::String(s) = value else {
+        return Ok(None);
+    };
+    let len = s.as_bytes().len();
+    if len > max {
+        return bad(too_long);
     }
+    *total += len;
+    if *total > output::MAX_MUTATION_BYTES {
+        return bad(TOO_LARGE);
+    }
+    Ok(s.to_str().ok().map(|s| s.to_string()))
 }
 
-/// UTF-8 text of a Lua string; numbers are not coerced.
-fn text(value: &Value) -> Option<String> {
-    match value {
-        Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
-        _ => None,
-    }
-}
-
-/// The items of a table whose keys are exactly 1..=n; `None` otherwise.
-fn sequence(value: &Value) -> Result<Option<Vec<Value>>, Failure> {
+/// The items of a plain table whose keys are exactly 1..=n; `None` when the
+/// value is not such a table. More than `max` items is an error, found
+/// after reading at most `max + 1` keys.
+fn sequence(
+    value: &Value,
+    max: usize,
+    too_many: &'static str,
+) -> Result<Option<Vec<Value>>, Failure> {
     let Value::Table(t) = value else {
         return Ok(None);
     };
-    let mut items = Vec::new();
+    plain(t)?;
     let mut count = 0usize;
     for pair in t.pairs::<Value, Value>() {
         let (key, _) = pair?;
@@ -328,10 +380,11 @@ fn sequence(value: &Value) -> Result<Option<Vec<Value>>, Failure> {
             return Ok(None);
         }
         count += 1;
-        if count > output::MAX_MUTATIONS * output::MAX_VALUES_PER_MUTATION {
-            return Ok(None);
+        if count > max {
+            return bad(too_many);
         }
     }
+    let mut items = Vec::with_capacity(count);
     for i in 1..=count {
         match t.raw_get::<Value>(i)? {
             Value::Nil => return Ok(None), // a hole: keys are not 1..=n
@@ -339,4 +392,92 @@ fn sequence(value: &Value) -> Result<Option<Vec<Value>>, Failure> {
         }
     }
     Ok(Some(items))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parses what the Lua chunk `source` returns.
+    fn parse(lua: &Lua, source: &str) -> Result<Vec<RawMutation>, &'static str> {
+        match parse_output(lua.load(source).eval().unwrap()) {
+            Ok(m) => Ok(m),
+            Err(Failure::Output(e)) => Err(e.0),
+            Err(Failure::Lua(e)) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn output_limits_are_checked_before_anything_is_copied() {
+        // Unlimited plain Lua builds results far beyond the output limits.
+        let lua = Lua::new();
+        let one_mib = "local s = string.rep('v', 1048576)\n";
+        // 17 references to one 1 MiB string would be 17 MiB once copied.
+        let values = format!(
+            "{one_mib}local v = {{}} for i = 1, 17 do v[i] = s end\n\
+             return {{ request_header_mutations = {{ {{ op = 'set', name = 'x-a', values = v }} }} }}"
+        );
+        assert_eq!(parse(&lua, &values), Err(TOO_MANY_VALUES));
+        let mutations = format!(
+            "{one_mib}local m = {{}} for i = 1, 33 do m[i] = {{ op = 'set', name = 'x-a', values = {{ s }} }} end\n\
+             return {{ request_header_mutations = m }}"
+        );
+        assert_eq!(parse(&lua, &mutations), Err(TOO_MANY_MUTATIONS));
+        let long_value = format!(
+            "{one_mib}return {{ request_header_mutations = {{ {{ op = 'set', name = 'x-a', values = {{ s }} }} }} }}"
+        );
+        assert_eq!(parse(&lua, &long_value), Err(VALUE_TOO_LONG));
+        let long_name = format!(
+            "{one_mib}return {{ request_header_mutations = {{ {{ op = 'remove', name = s }} }} }}"
+        );
+        assert_eq!(parse(&lua, &long_name), Err(NAME_TOO_LONG));
+        // 5 x 4000 bytes, each within the per-value limit, is over 16 KiB.
+        let total = "local s = string.rep('v', 4000) local m = {} \
+                     for i = 1, 5 do m[i] = { op = 'set', name = 'x-' .. i, values = { s } } end \
+                     return { request_header_mutations = m }";
+        assert_eq!(parse(&lua, total), Err(TOO_LARGE));
+        // At the limits, everything is read.
+        let full = "local v = {} for i = 1, 16 do v[i] = 'v' end local m = {} \
+                    for i = 1, 32 do m[i] = { op = 'append', name = 'x-' .. i, values = v } end \
+                    return { action = 'continue', request_header_mutations = m }";
+        let parsed = parse(&lua, full).unwrap();
+        assert_eq!(parsed.len(), 32);
+        assert!(
+            parsed
+                .iter()
+                .all(|m| m.values.as_ref().unwrap().len() == 16)
+        );
+    }
+
+    #[test]
+    fn output_tables_with_a_metatable_are_refused() {
+        let lua = Lua::new();
+        let refused = "result tables may not have a metatable";
+        let result: Table = lua
+            .load("return { request_header_mutations = {} }")
+            .eval()
+            .unwrap();
+        result
+            .set_metatable(Some(lua.create_table().unwrap()))
+            .unwrap();
+        assert!(matches!(
+            parse_output(Value::Table(result)),
+            Err(Failure::Output(OutputError(m))) if m == refused
+        ));
+        let values: Table = lua.load("return { 'v' }").eval().unwrap();
+        values
+            .set_metatable(Some(lua.create_table().unwrap()))
+            .unwrap();
+        let result = lua.create_table().unwrap();
+        let mutation = lua.create_table().unwrap();
+        mutation.raw_set("op", "set").unwrap();
+        mutation.raw_set("name", "x-a").unwrap();
+        mutation.raw_set("values", values).unwrap();
+        let list = lua.create_sequence_from([mutation]).unwrap();
+        result.raw_set("request_header_mutations", list).unwrap();
+        assert!(matches!(
+            parse_output(Value::Table(result)),
+            Err(Failure::Output(OutputError(m))) if m == refused
+        ));
+    }
 }
