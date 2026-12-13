@@ -162,6 +162,9 @@ impl ProxyHttp for GatewayProxy {
             let total = route.total_timeout_ms.unwrap_or(timeouts.total_ms);
             ctx.deadline = Deadline::start(ctx.started, total);
         }
+        // Pingora has no downstream write timeout by default, so a client
+        // that stops reading would hold its in-flight slot forever.
+        session.set_write_timeout(Some(write_timeout(&ctx.deadline, ctx.stream, &timeouts)));
 
         let declared = session
             .req_header()
@@ -408,6 +411,21 @@ impl ProxyHttp for GatewayProxy {
         if let Some(line) = access_line(events::level().into(), &obs) {
             self.log.record(&line);
         }
+    }
+}
+
+/// Downstream write timeout: a stream may stay quiet for `stream_idle_ms`;
+/// any other request gets `idle_ms`, shortened to what is left of its
+/// total deadline.
+fn write_timeout(
+    deadline: &Deadline,
+    stream: bool,
+    timeouts: &gateway_config::Timeouts,
+) -> Duration {
+    if stream {
+        Duration::from_millis(timeouts.stream_idle())
+    } else {
+        deadline.cap(Duration::from_millis(timeouts.idle_ms))
     }
 }
 
