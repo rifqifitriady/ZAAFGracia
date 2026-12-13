@@ -62,6 +62,8 @@ test('disabled actions explain why in visible text', async ({ page }) => {
 
 test('skip link moves focus to main content', async ({ page }) => {
   await page.goto('/');
+  // The app first asks for a local console session; wait until example mode has rendered.
+  await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
   await page.keyboard.press('Tab');
   const skip = page.getByRole('link', { name: 'Skip to main content' });
   await expect(skip).toBeFocused();

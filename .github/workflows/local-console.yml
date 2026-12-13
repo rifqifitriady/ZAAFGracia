@@ -1,0 +1,98 @@
+name: local-console
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "python/local-console/**"
+      - "apps/web-console/**"
+      - "apps/gatewayd/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "contracts/config/**"
+      - "examples/standalone/**"
+      - ".github/workflows/local-console.yml"
+  pull_request:
+    paths:
+      - "python/local-console/**"
+      - "apps/web-console/**"
+      - "apps/gatewayd/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "contracts/config/**"
+      - "examples/standalone/**"
+      - ".github/workflows/local-console.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: local-console-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  OPENSSL_NO_VENDOR: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  local-console:
+    name: Local console (Linux amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake libssl-dev pkg-config python3-venv
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustc "+$RUST_TOOLCHAIN" -Vv
+      - name: Build gatewayd
+        run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
+      - name: Install the local console (hash-checked)
+        working-directory: python/local-console
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements.lock
+          .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+      - name: Backend tests (real gatewayd)
+        working-directory: python/local-console
+        run: .venv/bin/python -m pytest -q
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: apps/web-console/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/web-console/pnpm-lock.yaml
+      - name: Install console dependencies
+        working-directory: apps/web-console
+        run: pnpm install --frozen-lockfile
+      - name: Install Chromium
+        working-directory: apps/web-console
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Browser tests against zaaf-console and gatewayd
+        working-directory: apps/web-console
+        run: pnpm test:e2e:local
+        env:
+          CI: "true"
+      - name: Upload browser report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: local-console-e2e
+          path: |
+            apps/web-console/test-results/local/
+            apps/web-console/playwright-report/local/
+          retention-days: 14
