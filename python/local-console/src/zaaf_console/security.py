@@ -26,18 +26,28 @@ def install_local_security(app: FastAPI, port: int) -> None:
 
     @app.middleware("http")
     async def local_only(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
-        if request.headers.get("host", "").lower() not in hosts:
-            return problem_response(Problem(403, "forbidden_host", "This console only answers on 127.0.0.1 or localhost."))
-        origin = request.headers.get("origin")
-        if origin is not None and origin.lower() not in origins:
-            return problem_response(Problem(403, "forbidden_origin", "Requests from other origins are not allowed."))
         is_api = request.url.path == "/api" or request.url.path.startswith("/api/")
-        if is_api and request.method not in SAFE_METHODS and request.headers.get(CSRF_HEADER) != "1":
-            return problem_response(Problem(403, "csrf_header_missing", f"Changes need the {CSRF_HEADER}: 1 header."))
-        response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        if is_api:
-            response.headers["Cache-Control"] = "no-store"
-        return response
+        refusal = _refusal(request, hosts, origins, is_api)
+        if refusal is not None:
+            return _with_security_headers(problem_response(refusal), no_store=True)
+        return _with_security_headers(await call_next(request), no_store=is_api)
+
+
+def _refusal(request: Request, hosts: frozenset[str], origins: frozenset[str], is_api: bool) -> Problem | None:
+    if request.headers.get("host", "").lower() not in hosts:
+        return Problem(403, "forbidden_host", "This console only answers on 127.0.0.1 or localhost.")
+    origin = request.headers.get("origin")
+    if origin is not None and origin.lower() not in origins:
+        return Problem(403, "forbidden_origin", "Requests from other origins are not allowed.")
+    if is_api and request.method not in SAFE_METHODS and request.headers.get(CSRF_HEADER) != "1":
+        return Problem(403, "csrf_header_missing", f"Changes need the {CSRF_HEADER}: 1 header.")
+    return None
+
+
+def _with_security_headers(response: Response, *, no_store: bool) -> Response:
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    if no_store:
+        response.headers["Cache-Control"] = "no-store"
+    return response

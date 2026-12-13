@@ -186,3 +186,94 @@ def test_reset_password_applies_to_a_running_server(make_client, tmp_path) -> No
     AuthStore(tmp_path / "state" / "auth.json").reset()
     assert client.get("/api/auth/session").json() == {"user": "admin", "must_change_password": True}
     assert sign_in(client).status_code == 200
+
+
+def _slow_verify(monkeypatch, calls: list[str]) -> None:
+    import time
+
+    from zaaf_console.auth_store import AuthStore
+
+    real_verify = AuthStore.verify
+
+    def slow(self, username, password):
+        calls.append(username)
+        time.sleep(0.2)
+        return real_verify(self, username, password)
+
+    monkeypatch.setattr(AuthStore, "verify", slow)
+
+
+def test_a_parallel_burst_of_wrong_logins_gets_at_most_five_verifications(make_client, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    client = make_client()
+    calls: list[str] = []
+    _slow_verify(monkeypatch, calls)
+    with ThreadPoolExecutor(30) as pool:
+        codes = list(pool.map(lambda i: sign_in(client, f"guess-{i}").status_code, range(30)))
+    assert codes.count(401) <= 5
+    assert codes.count(429) >= 25
+    assert set(codes) <= {401, 429}
+    assert len(calls) <= 5
+
+
+def test_a_parallel_burst_of_wrong_current_passwords_is_capped_too(make_client, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    client = make_client()
+    assert sign_in(client).status_code == 200
+    calls: list[str] = []
+    import time
+
+    from zaaf_console.auth_store import AuthStore
+
+    real_matches = AuthStore._password_matches
+
+    def slow_matches(self, password_hash, password):
+        calls.append(password)
+        time.sleep(0.2)
+        return real_matches(self, password_hash, password)
+
+    monkeypatch.setattr(AuthStore, "_password_matches", slow_matches)
+    body = {"current_password": "nope", "new_password": NEW_PASSWORD}
+    with ThreadPoolExecutor(20) as pool:
+        codes = list(pool.map(lambda _: client.post("/api/auth/password", json=body, headers=CSRF).status_code, range(20)))
+    assert codes.count(400) <= 5
+    assert codes.count(429) >= 15
+    assert len(calls) <= 5
+
+
+def test_successful_password_change_clears_earlier_wrong_attempts(make_client) -> None:
+    client = make_client()
+    assert sign_in(client).status_code == 200
+    for _ in range(3):
+        wrong = {"current_password": "nope", "new_password": NEW_PASSWORD}
+        assert client.post("/api/auth/password", json=wrong, headers=CSRF).status_code == 400
+    ok = {"current_password": "admin123", "new_password": NEW_PASSWORD}
+    assert client.post("/api/auth/password", json=ok, headers=CSRF).status_code == 200
+    # Four more wrong sign-ins would have hit the lock (3 + 4 > 5) if the count had lingered.
+    for _ in range(4):
+        assert sign_in(client, "wrong").status_code == 401
+    assert sign_in(client, NEW_PASSWORD).status_code == 200
+
+
+def test_logout_clears_the_cookie(make_client) -> None:
+    client = make_client()
+    sign_in_and_change_password(client)
+    response = client.post("/api/auth/logout", headers=CSRF)
+    cookie = response.headers["set-cookie"].lower()
+    assert cookie.startswith('zaaf_session="";') or cookie.startswith("zaaf_session=;")
+    assert "max-age=0" in cookie
+    assert "path=/" in cookie
+    assert "zaaf_session" not in client.cookies
+
+
+def test_login_replaces_a_pre_existing_session(make_client) -> None:
+    client = make_client()
+    sign_in_and_change_password(client)
+    old_cookie = client.cookies["zaaf_session"]
+    assert sign_in(client, NEW_PASSWORD).status_code == 200
+    assert client.cookies["zaaf_session"] != old_cookie
+    stale = TestClient(client.app, base_url=BASE_URL, cookies={"zaaf_session": old_cookie})
+    assert stale.get("/api/auth/session").status_code == 401
+    assert client.get("/api/auth/session").status_code == 200

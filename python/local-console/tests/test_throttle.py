@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 from conftest import FakeClock
 
 from zaaf_console.throttle import MAX_TRACKED_USERNAMES, LoginThrottle
@@ -88,3 +91,38 @@ def test_stale_entries_are_evicted_so_the_table_stays_bounded(clock: FakeClock) 
     clock.advance(30)
     throttle.record_failure("fresh")
     assert len(throttle._entries) == 1
+
+
+def test_begin_attempt_reserves_the_attempt_and_the_fifth_locks_at_once(clock: FakeClock) -> None:
+    throttle = LoginThrottle(clock)
+    for _ in range(5):
+        assert throttle.begin_attempt("admin") is None  # five verifications may run
+    assert throttle.begin_attempt("admin") == 30  # the sixth is refused before any verification
+    assert throttle.begin_attempt("ADMIN") == 30
+    assert throttle.begin_attempt("other") is None
+    clock.advance(30)
+    assert throttle.begin_attempt("admin") is None  # lock expired: a fresh count
+
+
+def test_record_success_clears_reserved_attempts(clock: FakeClock) -> None:
+    throttle = LoginThrottle(clock)
+    for _ in range(4):
+        assert throttle.begin_attempt("admin") is None
+    throttle.record_success("admin")
+    for _ in range(5):
+        assert throttle.begin_attempt("admin") is None
+    assert throttle.begin_attempt("admin") == 30
+
+
+def test_begin_attempt_is_atomic_under_threads(clock: FakeClock) -> None:
+    throttle = LoginThrottle(clock)
+    barrier = threading.Barrier(40)
+
+    def attempt(_: int) -> int | None:
+        barrier.wait()
+        return throttle.begin_attempt("admin")
+
+    with ThreadPoolExecutor(40) as pool:
+        results = list(pool.map(attempt, range(40)))
+    assert results.count(None) == 5
+    assert results.count(30) == 35
