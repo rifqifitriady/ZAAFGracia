@@ -294,12 +294,12 @@ pub fn run(args: &ServeArgs) -> u8 {
     };
 
     // Plugin bundles are read and compiled, and the Lua executor started,
-    // before any socket is bound. `plugin_root` is relative to the file.
-    let config_dir = args
-        .config
+    // before any socket is bound. `plugin_root` is relative to the file, as
+    // resolved (a symlinked configuration behaves as a reload does).
+    let config_dir = config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or(Path::new("/"));
     let plugins = match PluginSet::prepare(&config, config_dir) {
         Ok(plugins) => plugins.map(Arc::new),
         Err(problem) => return fail(args, problem),
