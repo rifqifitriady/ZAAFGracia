@@ -1,5 +1,7 @@
 //! In-house Prometheus registry (text format 0.0.4). Fixed families, fixed
-//! buckets, one mutex; no dependency.
+//! buckets; no dependency. One mutex guards the counters. A scrape holds it
+//! only to copy them: text is formatted, scrape-time sources are read and
+//! `/proc` is scanned after it is released, so requests are not held up.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -36,20 +38,25 @@ const DURATION_BUCKETS: [f64; 12] = [
 const STAGE_BUCKETS: [f64; 10] = [
     0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1,
 ];
+/// Most buckets of any histogram: counts are a fixed array, so copying a
+/// histogram for a scrape allocates nothing.
+const MAX_BUCKETS: usize = 12;
 
 #[derive(Debug, Clone)]
 struct Histogram {
     bounds: &'static [f64],
-    counts: Vec<u64>,
+    /// Only the first `bounds.len()` entries are used.
+    counts: [u64; MAX_BUCKETS],
     count: u64,
     sum: f64,
 }
 
 impl Histogram {
     fn new(bounds: &'static [f64]) -> Self {
+        assert!(bounds.len() <= MAX_BUCKETS);
         Self {
             bounds,
-            counts: vec![0; bounds.len()],
+            counts: [0; MAX_BUCKETS],
             count: 0,
             sum: 0.0,
         }
@@ -67,9 +74,10 @@ impl Histogram {
     }
 }
 
-type Gauge = Box<dyn Fn() -> f64 + Send + Sync>;
-type LabelledGauge = Box<dyn Fn() -> Vec<(String, f64)> + Send + Sync>;
+type Gauge = Arc<dyn Fn() -> f64 + Send + Sync>;
+type LabelledGauge = Arc<dyn Fn() -> Vec<(String, f64)> + Send + Sync>;
 
+#[derive(Clone)]
 struct Source {
     name: &'static str,
     help: &'static str,
@@ -77,6 +85,7 @@ struct Source {
     read: Gauge,
 }
 
+#[derive(Clone)]
 struct LabelledSource {
     name: &'static str,
     help: &'static str,
@@ -84,7 +93,8 @@ struct LabelledSource {
     read: LabelledGauge,
 }
 
-#[derive(Default)]
+/// The counters. `Clone` is the scrape's snapshot.
+#[derive(Default, Clone)]
 struct Inner {
     series: usize,
     requests: BTreeMap<(String, &'static str, &'static str), u64>,
@@ -98,8 +108,14 @@ struct Inner {
     auth_rejections: BTreeMap<(String, &'static str), u64>,
     rate_limited: BTreeMap<String, u64>,
     plugin_failures: BTreeMap<(String, &'static str), u64>,
-    sources: Vec<Source>,
-    labelled_sources: Vec<LabelledSource>,
+}
+
+/// Values read at scrape time. A separate lock: they are copied (cheap
+/// `Arc`s) and then called with no lock held.
+#[derive(Default, Clone)]
+struct Sources {
+    plain: Vec<Source>,
+    labelled: Vec<LabelledSource>,
 }
 
 /// Returns the map entry for `key`, or for `overflow()` once the regular
@@ -131,6 +147,7 @@ fn slot<'m, K: Ord, V>(
 /// The process-wide metrics registry.
 pub struct Metrics {
     inner: Mutex<Inner>,
+    sources: Mutex<Sources>,
     active_streams: AtomicI64,
     version: &'static str,
 }
@@ -149,6 +166,7 @@ impl Metrics {
     pub fn new(version: &'static str) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner::default()),
+            sources: Mutex::new(Sources::default()),
             active_streams: AtomicI64::new(0),
             version,
         })
@@ -158,6 +176,10 @@ impl Metrics {
         // A panic while holding the lock leaves plain counters behind; they
         // are still safe to read and update.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sources(&self) -> std::sync::MutexGuard<'_, Sources> {
+        self.sources.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Records one finished request.
@@ -326,11 +348,11 @@ impl Metrics {
         kind: &'static str,
         read: impl Fn() -> f64 + Send + Sync + 'static,
     ) {
-        self.lock().sources.push(Source {
+        self.sources().plain.push(Source {
             name,
             help,
             kind,
-            read: Box::new(read),
+            read: Arc::new(read),
         });
     }
 
@@ -342,17 +364,20 @@ impl Metrics {
         label: &'static str,
         read: impl Fn() -> Vec<(String, f64)> + Send + Sync + 'static,
     ) {
-        self.lock().labelled_sources.push(LabelledSource {
+        self.sources().labelled.push(LabelledSource {
             name,
             help,
             label,
-            read: Box::new(read),
+            read: Arc::new(read),
         });
     }
 
     /// The Prometheus text exposition (format 0.0.4).
     pub fn render(&self) -> String {
-        let inner = self.lock();
+        // Copy under the locks, then release them before any formatting,
+        // source read or `/proc` scan.
+        let inner = self.lock().clone();
+        let sources = self.sources().clone();
         let mut out = String::new();
         header(&mut out, "build_info", "Build information.", "gauge");
         let _ = writeln!(
@@ -469,11 +494,11 @@ impl Metrics {
                 .map(|((r, code), v)| (format!("route=\"{}\",code=\"{code}\"", label_value(r)), *v))
                 .collect::<Vec<_>>(),
         );
-        for source in &inner.sources {
+        for source in &sources.plain {
             header(&mut out, source.name, source.help, source.kind);
             let _ = writeln!(out, "{PREFIX}{} {}", source.name, (source.read)());
         }
-        for source in &inner.labelled_sources {
+        for source in &sources.labelled {
             header(&mut out, source.name, source.help, "gauge");
             for (label, value) in (source.read)() {
                 let _ = writeln!(
@@ -749,6 +774,94 @@ mod tests {
         assert!(m.render().contains("gatewayd_in_flight 3"));
         value.store(5, Ordering::Relaxed);
         assert!(m.render().contains("gatewayd_in_flight 5"));
+    }
+
+    #[test]
+    fn requests_are_recorded_while_a_scrape_reads_its_sources() {
+        let m = Metrics::new("t");
+        let observer = Arc::clone(&m);
+        // Read in the middle of a scrape: records a request on another
+        // thread and waits for it. Were the registry lock held while sources
+        // are read, that request could not be recorded until the scrape
+        // ended, and the gauge would read 0 after the 5 s wait.
+        m.register_gauge("probe", "Test probe.", move || {
+            let (done, recorded) = std::sync::mpsc::channel();
+            let observer = Arc::clone(&observer);
+            std::thread::spawn(move || {
+                observer.observe(&obs(Some("api"), 200));
+                let _ = done.send(());
+            });
+            f64::from(u8::from(
+                recorded.recv_timeout(Duration::from_secs(5)).is_ok(),
+            ))
+        });
+        let text = m.render();
+        assert!(
+            text.contains("gatewayd_probe 1"),
+            "observe waited for the scrape"
+        );
+    }
+
+    /// Run with `cargo test --release -p gateway-telemetry -- --ignored
+    /// --nocapture observe_latency`: prints `observe` latency with and
+    /// without a client scraping in a loop.
+    #[test]
+    #[ignore = "benchmark"]
+    fn observe_latency_under_a_looping_scraper() {
+        fn run(scrape: bool) -> [Duration; 5] {
+            let m = Metrics::new("t");
+            for i in 0..MAX_SERIES {
+                m.observe(&Observation {
+                    backend_id: Some("b"),
+                    upstream_time: Some(Duration::from_millis(1)),
+                    ..obs(Some(leak(format!("r{i}"))), 200)
+                });
+            }
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let scraper = scrape.then(|| {
+                let (m, stop) = (Arc::clone(&m), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::hint::black_box(m.render());
+                    }
+                })
+            });
+            let started = std::time::Instant::now();
+            let observers: Vec<_> = (0..4)
+                .map(|t| {
+                    let m = Arc::clone(&m);
+                    std::thread::spawn(move || {
+                        let route = leak(format!("r{t}"));
+                        (0..50_000)
+                            .map(|_| {
+                                let started = std::time::Instant::now();
+                                m.observe(&obs(Some(route), 200));
+                                started.elapsed()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut all: Vec<Duration> = observers
+                .into_iter()
+                .flat_map(|o| o.join().unwrap())
+                .collect();
+            let wall = started.elapsed();
+            stop.store(true, Ordering::Relaxed);
+            if let Some(s) = scraper {
+                s.join().unwrap();
+            }
+            all.sort();
+            let at = |q: f64| all[((all.len() - 1) as f64 * q) as usize];
+            [at(0.5), at(0.99), at(0.999), at(1.0), wall]
+        }
+        for scrape in [false, true] {
+            let [p50, p99, p999, max, wall] = run(scrape);
+            println!(
+                "scraper={scrape}: observe p50={p50:?} p99={p99:?} p999={p999:?} \
+                 max={max:?}; 4x50k observes took {wall:?}"
+            );
+        }
     }
 
     #[test]
