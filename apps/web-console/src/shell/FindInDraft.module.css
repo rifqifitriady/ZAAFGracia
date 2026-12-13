@@ -7,13 +7,14 @@
   gap: var(--space-2);
   min-height: var(--control-height);
   padding: 0 var(--space-4) 0 var(--space-5);
-  border: 1px solid var(--color-border);
+  /* A control boundary needs 3:1 (DESIGN_SYSTEM §2): control-border, not the separator colour. */
+  border: 1px solid var(--color-control-border);
   border-radius: var(--radius-pill);
   background: var(--color-surface);
   transition: border-color var(--transition-fast);
 }
 .field:hover {
-  border-color: var(--color-control-border);
+  border-color: var(--color-primary);
 }
 .field:focus-within {
   border-color: var(--color-primary);

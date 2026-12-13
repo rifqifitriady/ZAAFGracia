@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
-import { expectDraftBarClear, expectKpiCardsContainText } from './layout';
+import { expectControlBorder, expectDraftBarClear, expectKpiCardsContainText } from './layout';
 
 const WCAG_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
 
@@ -74,6 +74,13 @@ test('the overflow check detects a too-wide element, even under overflow-x: clip
     document.body.style.overflowX = 'clip';
   });
   expect(await horizontalOverflow(page)).toBeGreaterThan(0);
+});
+
+test('top bar controls have a control-coloured boundary, not the separator colour', async ({ page }) => {
+  await page.goto('/');
+  // The field wrapper draws the boundary; the input inside it has none.
+  await expectControlBorder(page.getByRole('combobox', { name: 'Find in draft' }).locator('..'));
+  if (isNarrow(page)) await expectControlBorder(page.getByRole('button', { name: 'Open navigation' }));
 });
 
 test('each KPI card keeps its label and value inside the card', async ({ page }) => {
