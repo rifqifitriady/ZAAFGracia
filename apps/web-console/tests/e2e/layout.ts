@@ -55,3 +55,14 @@ export async function expectKpiCardsContainText(page: Page) {
     }
   }
 }
+
+/** `--color-control-border` (#9485AF), the boundary every control needs for 3:1 against white. */
+export const CONTROL_BORDER = 'rgb(148, 133, 175)';
+
+export async function expectControlBorder(control: Locator) {
+  const colours = await control.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor];
+  });
+  expect(colours).toEqual([CONTROL_BORDER, CONTROL_BORDER, CONTROL_BORDER, CONTROL_BORDER]);
+}
