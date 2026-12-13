@@ -48,17 +48,17 @@ Contrast of white text on each KPI fill, computed from the token values (WCAG re
 ## 3. Layout
 
 ```
-┌──────────┐  workspace context · chips          ( find in draft )     date
-│  logo    │  ┌───────────────────────────────────────────────────────────┐
-│ ┌──────┐ │  │ schema · Rust validation · draft      Validate Explain Apply│  draft bar
-│ │ user │ │  └───────────────────────────────────────────────────────────┘
-│ └──────┘ │  Overview                                       (h1, in <main>)
-│ ▸ nav    │  [Listeners][Routes][Upstreams][Policies][Plugins]   KPI row
-│ ███tab═══│  ┌ draft changes ─────────────┐ ┌ coverage ─┐ ┌ workspace ┐
-│ ▸ nav    │  │ diff against the base      │ │ rings     │ │ quick     │
+┌──────────┐  workspace context            ( find in draft )   (A) admin       ▾
+│  logo    │  date · chips                                        Administrator
+│ ▸ nav    │  ┌───────────────────────────────────────────────────────────┐
+│ ███tab═══│  │ schema · Rust validation · draft      Validate Explain Apply│  draft bar
+│ ▸ nav    │  └───────────────────────────────────────────────────────────┘
+│          │  Overview                                       (h1, in <main>)
+│          │  [Listeners][Routes][Upstreams][Policies][Plugins]   KPI row
+│          │  ┌ draft changes ─────────────┐ ┌ coverage ─┐ ┌ workspace ┐
+│          │  │ diff against the base      │ │ rings     │ │ quick     │
 │          │  └────────────────────────────┘ └───────────┘ │ actions   │
-│ Log out  │  ┌ runtime metrics: empty until V7 ──────────┐ └───────────┘
-└──────────┘
+└──────────┘  ┌ traffic: empty until V7, link to the map ┐ └───────────┘
 ```
 
 - **≥ 1200 px:** inset sidebar (16 px from the window edge, 28 px radius) and the workspace.
@@ -72,8 +72,10 @@ Contrast of white text on each KPI fill, computed from the token values (WCAG re
 | Deep-purple full-height sidebar, white icons and labels | Jobie, Flight, Smart Home | Sidebar |
 | Active item as a canvas-coloured tab cut into the sidebar, with inverted corners | Jobie, Flight, Smart Home | Sidebar active item (`aria-current="page"` unchanged) |
 | Sidebar as an inset rounded panel, detached from the window edge | Smart Home | Sidebar at ≥ 1200 px |
-| Logout pinned at the bottom of the sidebar | Smart Home | Local mode only |
-| User block in a lighter purple panel at the top of the sidebar | Flight | Local mode: initial, user name, role. Example mode: the example workspace |
+| Logout pinned at the bottom of the sidebar | Smart Home | Superseded by the user menu (§7): Log out is in the account menu at the top right |
+| User block in a lighter purple panel at the top of the sidebar | Flight | Superseded by the user menu (§7): identity shows once, at the top right, at every width |
+| User block (avatar, name, level) at the top right of the top bar | Jobie, owner's follow-up | Initials avatar on the brand colour, user name, "Administrator" badge, account menu |
+| Proxy diagram: dark pill nodes, curved connectors, dotted service boxes, labelled edges | Traefik proxy diagram (owner's follow-up) | Traffic map (§9) |
 | Light grey canvas; large-radius white cards with soft shadows | Jobie | All pages |
 | Top bar with a pill search in the centre | Jobie | "Find in draft": a combobox over the draft's routes, upstreams and policies that opens the item |
 | Date in the top bar | Smart Home | Today's date, right of the search |
@@ -110,18 +112,87 @@ Contrast of white text on each KPI fill, computed from the token values (WCAG re
 
 ## 7. Behaviour that moved
 
-- **User and Log out** moved from the header to the sidebar: the user block at the top (the name carries "Signed in as" for screen readers), Log out pinned at the bottom. Below 1200 px both are in the navigation drawer. Logging out still saves waiting edits first and asks before discarding unsaved ones.
+- **User and Log out** live in the user menu at the top right of the top bar, at every width (on phones the avatar alone, with the name and level in its accessible name). The trigger shows an initials avatar on `--color-primary`, the user name and a level badge. The level is a typed `ConsoleRole` on the session ("Administrator" is the truth for U2's single local user), so C1/RBAC can supply real roles. The React Aria menu has **Change password** and **Log out**. Log out still saves waiting edits first and asks before discarding unsaved ones. Change password opens the existing page in a voluntary mode (its own title and intro, Cancel back to the console); the loaded console and its unsaved edits stay mounted behind it, as they do after a session loss. Example mode shows "Example workspace · not signed in" with no menu. The sidebar user panel and pinned Log out from the first pass were removed, so the identity is not shown twice.
 - **Validate and Explain in example mode** share one visible reason, "Requires local console (U2)", which is each button's accessible description. Apply keeps its own, "Requires runtime apply (U3)".
 - **Find in draft** is new. It searches IDs, hostnames, paths, endpoint addresses and policy kinds in the draft and opens the route, upstream or policy. It reads only the draft that is already loaded.
 
-## 8. Verification (13 December 2026)
+## 8. Verification (13 December 2026, after the review fixes and the follow-up)
 
-Checked here:
+Checked here, on the final commit:
 
-- Unit tests (Vitest): 215 passed in 21 files. New: `draft/diff.test.ts` (4), three Find in draft tests in `shell/AppShell.test.tsx`; the token test now reads 22 palette rows. One assertion moved: `LocalMode.test.tsx` checks the user name inside the main navigation with its full "Signed in as admin" text.
-- Example-mode end-to-end (Playwright with axe, WCAG 2.0 to 2.2 A/AA tags) at 1440, 1024, 768 and 390 px: 66 passed, 2 skipped (drawer-only tests at 1440, as before). No axe violations and no page-level horizontal scroll on any tested page.
-- Local-mode end-to-end against the real `gatewayd` and `zaaf-console`: 5 passed (forced password change, Rust error on a field, Explain, two-tab conflict banner, session loss keeps edits).
-- Contrast: computed from the token values, listed in §2. White text on the inverted method chip in a selected route row: 4.70:1.
-- DT Flow is the computed UI font when installed (checked by the existing font test).
+- Unit tests (Vitest): 258 passed in 25 files.
+- Example-mode end-to-end (Playwright with axe, WCAG 2.0 to 2.2 A/AA tags) at 1440, **1200**, 1024, 768 and 390 px: 111 passed, 4 skipped (the two drawer-only tests at 1440 and 1200). The 1200 px project covers the rail-plus-narrow-workspace band.
+- Local-mode end-to-end against the real `gatewayd` and `zaaf-console`: 7 passed, including the draft bar at 1200 px and the user menu (role, both items, axe, voluntary password page and Cancel).
+- The no-horizontal-scroll check measures with any `overflow-x` clip switched off, and a self-test proves it reports a too-wide element. The global `overflow-x: clip` was removed.
+- Layout checks: the draft bar's checks never overlap its actions; every KPI label and value stays inside its card; the find field, menu button and user menu use `--color-control-border` (3.37:1).
+- Bundle: main JS 739.9 kB (gzip 225.2 kB), under the 800 kB warning. Find in draft (60.4 kB) and the Traffic map (18.3 kB) load in their own chunks.
+- Contrast: computed from the token values, listed in §2. White text on the inverted method chip: 4.70:1. Traffic map nodes: white on `sidebar-bottom` 14.27:1, `sidebar-muted` on it 8.95:1; edges and edge labels in `muted` on white 6.32:1.
+- DT Flow is the computed UI font when installed (existing font test).
 
-Not verified here: Safari and Firefox, a physical phone, screen readers other than the accessibility tree that axe and Testing Library read, Windows scrollbars (a classic scrollbar in a long sidebar can leave a small gap between the active tab and the canvas), print.
+Review fixes folded in (final review of `a6f7630`): the draft bar wraps by its own width; KPI cards lay out by their own width (container query, stacked below 200 px); the overflow clip is gone; control boundaries use `control-border`; the overview panels and list filters have tests. Backlog items done: Find in draft is lazy-loaded; the routes table region is "API Routes table"; dead styles and strings removed; masks use `black`; ExplainPage re-indented; filters render no empty list.
+
+Not verified here: Safari and Firefox (`mask`, `:has()`, container queries, SVG `paint-order`), a physical phone, real screen readers, Windows scrollbars (a classic scrollbar in a long sidebar can leave a small gap by the active tab), print.
+
+## 9. Traffic map
+
+Adapted from the Traefik proxy diagram the owner sent: dark pill nodes on a light card, curved connector arrows, dotted group boxes for services and their instances, and labelled edges. Everything comes from the current draft.
+
+**Left to right.**
+
+| Column | What it shows | Source |
+|---|---|---|
+| Clients | One pill | — |
+| Listeners | Transport (`HTTP/1.1`, `HTTP · h2c`, `HTTPS · HTTP/1.1`, `HTTPS · h2`), ID and address, and stream chips only where they apply | `listeners[]`; stream rules below |
+| Gateway | The ZAAF Gracia logo mark | — |
+| Routes | Route ID, first host and match, and pipeline chips in the gateway's order: JWT, Rate limit, Lua (×n) | `routes[]`, `policy_ids`, `plugin_ids`; order from the V4/V5 spec ("route → JWT → local rate limit → Lua `before_upstream`") |
+| Load balancing | One edge per backend reference, labelled "weight N · share" | `action.backend_refs` |
+| Upstreams | A dotted "Service" box per backend: transport, TLS and SNI, "Not used by any route" or "Not in the draft", with its instances (address, TLS chip, share of the upstream) | `backends[]`, `endpoints[]`, `tls` |
+
+**Stream kinds** follow the repository README's V3 rules, per listener, from the upstreams its routes reach:
+- gRPC needs `http2: true` on the listener and an `HTTP2` upstream;
+- WebSocket is HTTP/1.1 `Upgrade` only, so it needs an `HTTP1` upstream;
+- SSE works on any route that reaches an upstream.
+
+**Rendering.** SVG built by a small layout function (`src/traffic/layout.ts`); no graph library was added.
+- Columns are stacked and centred, and edges are horizontal S-curves.
+- On narrow workspaces (the 1200 px rail band, tablets) the drawing scrolls sideways inside its own labelled region; the page itself never overflows.
+- On phones (< 768 px) the list view is the whole map.
+
+**Links and keyboard.**
+- Route nodes link to the routes inspector, and service headers to the upstream editor.
+- Each link's name is its visible text: "Route echo-route" contains the visible ID, and "Service echo" is the visible title. Long names are clipped, not shortened, which satisfies Label in Name.
+- The descriptive text over a node is outside the link, hidden from assistive tech and from pointer events.
+- Focus draws a primary ring around the node. Listener, gateway and instance shapes are not interactive and are hidden from assistive tech.
+
+**Text alternative.** "Topology as a list" gives the same topology as nested lists:
+- each listener, with its transport, its stream kinds and its routes (host, methods, match, pipeline with policy IDs, and where it sends traffic, with weights);
+- then each upstream, with its TLS/SNI, the routes that use it and its instances.
+
+Routes on a listener that is not in the draft are listed under that listener's ID.
+
+**Live traffic.**
+- `TrafficMetrics` (optional `requestsPerSecond`, `errorRate`, `p95LatencyMs`) and `TrafficFeed` (per route and per upstream, with `observedAt` and `windowSeconds`) are the typed shape for the future feed.
+- The page takes an optional `feed`; with one, edges carry the numbers as labels and get thicker with the request rate.
+- Nothing passes a feed today, so the page shows: "Live traffic appears when the console is connected to a running gateway with telemetry (V7 + U3)".
+- A dash animation exists only for edges with live numbers and is off under reduced motion.
+
+**Planned capabilities** sit in a collapsed legend below the map, as greyed, dashed pills, each with the task that adds it. They are never drawn on the map:
+
+| Capability | Task |
+|---|---|
+| Auto-discovery | R1–R3 |
+| ACME / Let's Encrypt | R5 |
+| TCP and UDP | R6 |
+| HTTP/3 | R7 |
+| OpenTelemetry export | V7, FR-38 |
+| Canary and mirroring | R4 |
+
+**Navigation.**
+- "Traffic map" sits in the sidebar right after Overview: it is a view of the whole draft that works today, so it does not belong with the planned items.
+- The planned "Diagnostics & Topology" child of Reverse Proxy & Ingress stays: it covers provenance and desired-versus-active state, which need a runtime.
+- The overview's Traffic card links to the map.
+
+**Not adopted from the Traefik reference:**
+- the "Your infrastructure" title (the column caption "Upstreams" does the job);
+- the Let's Encrypt and orchestrator nodes (planned, so in the legend only);
+- the canary and mirroring edges (R4).
