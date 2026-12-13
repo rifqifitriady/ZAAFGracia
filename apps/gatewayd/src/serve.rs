@@ -11,7 +11,7 @@ use gateway_runtime::{
 use serde_json::json;
 
 use crate::cli::ServeArgs;
-use crate::{config_file, exit, output};
+use crate::{config_file, exit, output, sd_notify};
 
 pub const LISTENER_UNAVAILABLE: &str = "LISTENER_UNAVAILABLE";
 
@@ -163,6 +163,14 @@ fn spawn_readiness(addresses: Vec<SocketAddr>) {
                     json!({ "level": "info", "event": "ready", "listeners": addresses.len() })
                 );
                 FATAL.store(false, Ordering::SeqCst);
+                // Under systemd `Type=notify`, start completes only now. Failing to
+                // notify never stops the gateway: systemd then times the start out.
+                if let Err(error) = sd_notify::notify_ready(std::env::var_os("NOTIFY_SOCKET").as_deref()) {
+                    eprintln!(
+                        "{}",
+                        json!({ "level": "warn", "event": "sd_notify_failed", "message": error.kind().to_string() })
+                    );
+                }
             } else {
                 eprintln!(
                     "{}",
