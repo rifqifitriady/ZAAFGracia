@@ -115,6 +115,20 @@ pub struct Timeouts {
     pub upstream_header_ms: u64,
     pub idle_ms: u64,
     pub total_ms: u64,
+    /// Longest silence allowed between reads once a request is a stream
+    /// (WebSocket, gRPC, SSE). `None` means [`DEFAULT_STREAM_IDLE_MS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_idle_ms: Option<u64>,
+}
+
+/// `timeouts.stream_idle_ms` when the field is absent.
+pub const DEFAULT_STREAM_IDLE_MS: u64 = 300_000;
+
+impl Timeouts {
+    /// `stream_idle_ms`, or its default when absent.
+    pub fn stream_idle(&self) -> u64 {
+        self.stream_idle_ms.unwrap_or(DEFAULT_STREAM_IDLE_MS)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

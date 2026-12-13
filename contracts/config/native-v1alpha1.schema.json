@@ -118,6 +118,11 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 86400000
+            },
+            "stream_idle_ms": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 86400000
             }
           },
           "required": [
