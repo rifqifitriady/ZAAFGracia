@@ -11,6 +11,7 @@ mod limits;
 mod plugin_step;
 mod policy_step;
 mod proxy;
+mod restart;
 mod server;
 mod snapshot;
 mod tls;
@@ -28,6 +29,7 @@ pub use lifecycle::Lifecycle;
 pub use limits::{InFlight, InFlightPermit, request_head_bytes};
 pub use plugin_step::{PLUGIN_INVALID, PLUGIN_UNAVAILABLE, PluginSet};
 pub use proxy::{GatewayProxy, RequestCtx, classify};
+pub use restart::{RESTART_REQUIRED, restart_required};
 pub use server::{
     GRACE_PERIOD_SECONDS, NoUpgradeShutdown, SHUTDOWN_TIMEOUT_SECONDS, ServerHooks, build_server,
     run_args,

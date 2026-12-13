@@ -99,7 +99,8 @@ impl ProxyHttp for GatewayProxy {
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut RequestCtx) -> Result<bool> {
-        let Some(permit) = self.in_flight.try_acquire() else {
+        let max_in_flight = ctx.snapshot.config().native.spec.limits.max_in_flight;
+        let Some(permit) = self.in_flight.try_acquire(max_in_flight) else {
             return respond(session, ctx, 503, "overloaded").await;
         };
         ctx._permit = Some(permit);
