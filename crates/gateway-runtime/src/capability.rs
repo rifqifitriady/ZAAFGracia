@@ -39,6 +39,11 @@ pub fn admin_warnings(_config: &CompiledConfig) -> Vec<Problem> {
 
 pub const METRICS_EXPOSED: &str = "METRICS_EXPOSED";
 
+/// Not a loopback address. `::ffff:127.0.0.1` is loopback too.
+fn reachable_from_other_hosts(address: std::net::SocketAddr) -> bool {
+    !address.ip().to_canonical().is_loopback()
+}
+
 /// Telemetry warnings (owned by V7): a metrics endpoint reachable from other
 /// hosts. `/metrics` has no authentication.
 pub fn telemetry_warnings(config: &CompiledConfig) -> Vec<Problem> {
@@ -48,7 +53,7 @@ pub fn telemetry_warnings(config: &CompiledConfig) -> Vec<Problem> {
         .telemetry
         .metrics_address
         .parse::<std::net::SocketAddr>()
-        .is_ok_and(|a| !a.ip().is_loopback());
+        .is_ok_and(reachable_from_other_hosts);
     if exposed {
         vec![Problem::new(
             METRICS_EXPOSED,
@@ -100,4 +105,20 @@ fn other_warnings(config: &CompiledConfig) -> Vec<Problem> {
         }
     }
     warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_non_loopback_metrics_addresses_are_exposed() {
+        let exposed = |a: &str| reachable_from_other_hosts(a.parse().unwrap());
+        assert!(!exposed("127.0.0.1:9090"));
+        assert!(!exposed("[::1]:9090"));
+        assert!(!exposed("[::ffff:127.0.0.1]:9090"));
+        assert!(exposed("0.0.0.0:9090"));
+        assert!(exposed("[::]:9090"));
+        assert!(exposed("10.0.0.5:9090"));
+    }
 }
