@@ -98,6 +98,16 @@ describe('Explain page', () => {
     expect(alert.closest('[aria-live]')).toBeNull();
   });
 
+  it('shows the conflict banner, not an endless stale note, when the server draft is ahead of this tab', async () => {
+    const api = fakeApi();
+    api.explain.mockResolvedValue({ version: 2, valid: false, errors: [] });
+    const { user } = renderApp('/explain', api);
+    await user.click(await screen.findByRole('button', { name: 'Explain request' }));
+    expect(await screen.findByText('This draft was changed in another tab or window.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reload server draft' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Keep my changes and overwrite' })).toBeInTheDocument();
+  });
+
   it('explains that the page needs the local console in example mode', async () => {
     renderApp('/explain');
     expect(await screen.findByText('Explain needs the local console (U2). Start zaaf-console to use it.')).toBeInTheDocument();

@@ -141,6 +141,41 @@ describe('local draft sync', () => {
     expect(now().sync.rustIssues).toEqual([]); // saved as version 3; the result is for version 2
   });
 
+  it('treats a validation answer for a newer server version as a conflict, then shows it after Reload', async () => {
+    const api = fakeApi();
+    const issue = { code: 'INVALID_MATCH', pointer: '/spec/routes/0/matches/0/path/value', message: 'bad path' };
+    api.validate.mockResolvedValue({ version: 2, valid: false, errors: [issue] });
+    const { now } = setup(api); // no local edits: nothing to save, so no 412 can reveal the other tab's write
+    await act(() => now().sync.validate());
+    expect(api.putDraft).not.toHaveBeenCalled();
+    expect(now().sync.saveStatus).toBe('conflict');
+    expect(now().sync.validationIsCurrent).toBe(false);
+    expect(now().sync.rustIssues).toEqual([]);
+
+    api.getDraft.mockResolvedValueOnce({ version: 2, draft: loadExampleConfig(), base: loadExampleConfig() });
+    await act(() => now().sync.reloadServerDraft());
+    expect(now().sync.saveStatus).toBe('saved');
+    expect(now().sync.serverVersion).toBe(2);
+    expect(now().sync.validationIsCurrent).toBe(true);
+    expect(now().sync.rustIssues).toEqual([{ ...issue, source: 'rust' }]);
+  });
+
+  it('treats an explain answer for a newer server version as a conflict', async () => {
+    const api = fakeApi();
+    api.explain.mockResolvedValue({ version: 2, valid: false, errors: [] });
+    const { now } = setup(api);
+    await act(() => now().sync.explain({ host: 'a.localhost', method: 'GET', path: '/api', headers: [] }));
+    expect(now().sync.saveStatus).toBe('conflict');
+  });
+
+  it('does not report a conflict for answers about the version this tab saved itself', async () => {
+    const { now, setHost } = setup();
+    setHost('a.localhost');
+    await act(() => now().sync.validate());
+    expect(now().sync.saveStatus).toBe('saved');
+    expect(now().sync.validationIsCurrent).toBe(true);
+  });
+
   it('explain saves first, then asks the server', async () => {
     const { api, now, setHost } = setup();
     setHost('a.localhost');
