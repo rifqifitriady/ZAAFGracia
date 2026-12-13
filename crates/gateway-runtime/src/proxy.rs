@@ -72,12 +72,9 @@ pub struct RequestCtx {
     _permit: Option<InFlightPermit>,
 }
 
-#[async_trait]
-impl ProxyHttp for GatewayProxy {
-    type CTX = RequestCtx;
-
-    fn new_ctx(&self) -> RequestCtx {
-        let snapshot = self.store.load();
+impl RequestCtx {
+    /// The context of a request that pins `snapshot` for its whole life.
+    fn new(snapshot: Arc<Snapshot>) -> Self {
         let lifecycle = Lifecycle::pinned(Arc::clone(snapshot.drain()));
         let body_limit = snapshot.config().native.spec.limits.max_body_bytes;
         RequestCtx {
@@ -98,10 +95,24 @@ impl ProxyHttp for GatewayProxy {
             _permit: None,
         }
     }
+}
+
+/// Takes an in-flight slot against the limit of the snapshot the request
+/// pinned: the count is process-wide, the limit follows the generation.
+fn admit(snapshot: &Snapshot, in_flight: &Arc<InFlight>) -> Option<InFlightPermit> {
+    in_flight.try_acquire(snapshot.config().native.spec.limits.max_in_flight)
+}
+
+#[async_trait]
+impl ProxyHttp for GatewayProxy {
+    type CTX = RequestCtx;
+
+    fn new_ctx(&self) -> RequestCtx {
+        RequestCtx::new(self.store.load())
+    }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut RequestCtx) -> Result<bool> {
-        let max_in_flight = ctx.snapshot.config().native.spec.limits.max_in_flight;
-        let Some(permit) = self.in_flight.try_acquire(max_in_flight) else {
+        let Some(permit) = admit(&ctx.snapshot, &self.in_flight) else {
             return respond(session, ctx, 503, "overloaded").await;
         };
         ctx._permit = Some(permit);
@@ -550,10 +561,63 @@ fn next_request_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify, has_dot_segment, is_stream_request, sanitize_forwarding_headers, tls_sni_is_valid,
+        RequestCtx, admit, classify, has_dot_segment, is_stream_request,
+        sanitize_forwarding_headers, tls_sni_is_valid,
     };
+    use crate::limits::InFlight;
+    use crate::snapshot::Snapshot;
+    use gateway_config::{CompileContext, compile_config, parse_config};
     use pingora::http::RequestHeader;
     use pingora::{Error, ErrorType};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// A snapshot of the minimal example with `max_in_flight` set.
+    fn snapshot(generation: u64, max_in_flight: u64) -> Arc<Snapshot> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        doc["spec"]["limits"]["max_in_flight"] = json!(max_in_flight);
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let config = compile_config(native, &CompileContext::standalone()).unwrap();
+        Arc::new(Snapshot::prepare(config, generation).unwrap())
+    }
+
+    #[test]
+    fn a_request_pins_the_drain_of_the_snapshot_it_started_on() {
+        let old = snapshot(1, 10);
+        let new = snapshot(2, 10);
+        let ctx = RequestCtx::new(Arc::clone(&old));
+        assert!(ctx.lifecycle.check_chunk().is_ok());
+        // The reload drains the old generation: its request fails the next
+        // chunk. The new generation's drain is a different one.
+        new.drain().start(Instant::now() - Duration::from_secs(1));
+        assert!(ctx.lifecycle.check_chunk().is_ok());
+        old.drain().start(Instant::now() - Duration::from_secs(1));
+        let error = ctx.lifecycle.check_chunk().unwrap_err();
+        assert_eq!(classify(&error), (503, "generation_drained"));
+    }
+
+    #[test]
+    fn admission_compares_the_shared_count_with_the_pinned_snapshots_limit() {
+        let in_flight = InFlight::new();
+        let strict = snapshot(1, 1);
+        let roomy = snapshot(2, 3);
+        let first = admit(&strict, &in_flight).expect("one slot");
+        // A request pinned to the strict generation is turned away at once...
+        assert!(admit(&strict, &in_flight).is_none());
+        // ...while one pinned to the roomy generation still fits.
+        let second = admit(&roomy, &in_flight).expect("limit 3, one in use");
+        let third = admit(&roomy, &in_flight).expect("limit 3, two in use");
+        assert!(admit(&roomy, &in_flight).is_none());
+        assert_eq!(in_flight.current(), 3);
+        drop((first, second, third));
+        assert_eq!(in_flight.current(), 0);
+        assert!(admit(&strict, &in_flight).is_some());
+    }
 
     fn request(headers: &[(&str, &str)]) -> RequestHeader {
         let mut request = RequestHeader::build("GET", b"/api", None).unwrap();
