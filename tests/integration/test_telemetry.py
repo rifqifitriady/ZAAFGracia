@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import socket
@@ -25,6 +26,17 @@ def sample(text: str, series: str) -> float | None:
     return None
 
 
+def scrape_until(gw, done, timeout: float = 20.0) -> str:
+    """Scrapes until `done(text)` holds; on timeout returns the last scrape
+    and the caller's assertions fail."""
+    deadline = time.monotonic() + timeout
+    while True:
+        text = gw.metrics()
+        if done(text) or time.monotonic() >= deadline:
+            return text
+        time.sleep(0.05)
+
+
 def test_metrics_count_requests_by_route_class_and_error(start_gateway, echo, port):
     up = echo()
     gw = start_gateway(make_config(port, [backend("echo", up.address)]))
@@ -32,8 +44,12 @@ def test_metrics_count_requests_by_route_class_and_error(start_gateway, echo, po
         assert c.get(f"{gw.url}/api/a", headers=HOST).status_code == 200
         assert c.get(f"{gw.url}/api/b", headers=HOST).status_code == 200
         assert c.get(f"{gw.url}/nope", headers=HOST).status_code == 404
-    time.sleep(0.2)  # logging() runs after the response is sent
-    text = gw.metrics()
+    # logging() runs after the response is sent: poll until all three landed.
+    text = scrape_until(
+        gw,
+        lambda t: sample(t, 'gatewayd_request_duration_seconds_count{route="api"}') == 2
+        and sample(t, 'gatewayd_request_duration_seconds_count{route="_none"}') == 1,
+    )
     assert sample(text, 'gatewayd_requests_total{route="api",status_class="2xx",error="none"}') == 2
     assert sample(text, 'gatewayd_requests_total{route="_none",status_class="4xx",error="no_route"}') == 1
     assert sample(text, 'gatewayd_request_duration_seconds_count{route="api"}') == 2
@@ -107,15 +123,34 @@ def test_error_level_logs_only_gateway_5xx(start_gateway, echo, port):
 
 def test_credentials_never_reach_logs_or_metrics(start_gateway, echo, port):
     up = echo()
-    gw = start_gateway(make_config(port, [backend("echo", up.address)], telemetry={"log_level": "debug"}))
+    config = make_config(
+        port,
+        [backend("echo", up.address), backend("dead", f"127.0.0.1:{free_port()}")],  # nothing listens
+        telemetry={"log_level": "debug"},
+    )
+    down = copy.deepcopy(config["spec"]["routes"][0])
+    down["id"] = "down"
+    down["matches"][0]["path"]["value"] = "/down"
+    down["action"]["backend_refs"] = [{"backend_id": "dead", "weight": 1}]
+    config["spec"]["routes"].append(down)
+    gw = start_gateway(config)
+    secrets = {"authorization": f"Bearer {CANARY}", "x-api-key": CANARY, "cookie": f"s={CANARY}"}
     with httpx.Client(timeout=10) as c:
-        c.post(
-            f"{gw.url}/api/items?token={CANARY}",
-            headers={**HOST, "authorization": f"Bearer {CANARY}", "x-api-key": CANARY, "cookie": f"s={CANARY}"},
-            content=CANARY.encode(),
-        )
-        c.get(f"{gw.url}/nope?token={CANARY}", headers={**HOST, "authorization": f"Bearer {CANARY}"})
-    time.sleep(0.3)
+        ok = c.post(f"{gw.url}/api/items?token={CANARY}", headers={**HOST, **secrets}, content=CANARY.encode())
+        assert ok.status_code == 200
+        assert c.get(f"{gw.url}/nope?token={CANARY}", headers={**HOST, **secrets}).status_code == 404
+        # Pingora logs the failed proxy attempt with the request line
+        # (`GET /down/x?token=...`): the sink must keep only level and target.
+        assert c.get(f"{gw.url}/down/x?token={CANARY}", headers={**HOST, **secrets}).status_code == 502
+        big = CANARY.encode() * (1048576 // len(CANARY) + 1)  # over max_body_bytes
+        assert c.post(f"{gw.url}/api/up?token={CANARY}", headers={**HOST, **secrets}, content=big).status_code == 413
+    # Wait until every request is logged and Pingora's own line arrived, so
+    # the absence checks below run on the complete log.
+    assert len(gw.access_log(until=lambda entries: len(entries) >= 4)) == 4
+    deadline = time.monotonic() + 20
+    while not any(line.get("event") == "pingora" for line in gw.lines()):
+        assert time.monotonic() < deadline, "no pingora line: the sink was not exercised"
+        time.sleep(0.05)
     assert CANARY not in gw.log_path.read_text()
     assert CANARY not in gw.metrics()
 
