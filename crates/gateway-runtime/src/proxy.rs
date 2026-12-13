@@ -54,6 +54,8 @@ pub struct RequestCtx {
     error: Option<&'static str>,
     body_limit: u64,
     body_bytes: u64,
+    /// The request opens a long-lived stream (see `is_stream_request`).
+    stream: bool,
     _permit: Option<InFlightPermit>,
 }
 
@@ -74,6 +76,7 @@ impl ProxyHttp for GatewayProxy {
             error: None,
             body_limit,
             body_bytes: 0,
+            stream: false,
             _permit: None,
         }
     }
@@ -110,6 +113,13 @@ impl ProxyHttp for GatewayProxy {
         if let Some(route_limit) = route.max_body_bytes {
             ctx.body_limit = ctx.body_limit.min(route_limit);
         }
+        ctx.stream = is_stream_request(session.req_header());
+        if ctx.stream {
+            // Pingora's 60 s default would end a quiet WebSocket client
+            // early. No-op for HTTP/2 downstreams, which have no read timeout.
+            let idle = snapshot.config().native.spec.timeouts.stream_idle();
+            session.set_read_timeout(Some(Duration::from_millis(idle)));
+        }
 
         let declared = session
             .req_header()
@@ -125,11 +135,15 @@ impl ProxyHttp for GatewayProxy {
 
     async fn request_body_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         body: &mut Option<Bytes>,
         _end_of_stream: bool,
         ctx: &mut RequestCtx,
     ) -> Result<()> {
+        // After a 101 the bytes are WebSocket frames, not a request body.
+        if session.was_upgraded() {
+            return Ok(());
+        }
         if let Some(chunk) = body {
             ctx.body_bytes += chunk.len() as u64;
             if ctx.body_bytes > ctx.body_limit {
@@ -160,7 +174,15 @@ impl ProxyHttp for GatewayProxy {
         }
         let mut peer = HttpPeer::new(upstream.address, tls.is_some(), sni);
         peer.options.connection_timeout = Some(Duration::from_millis(timeouts.connect_ms));
-        peer.options.read_timeout = Some(Duration::from_millis(timeouts.upstream_header_ms));
+        // Pingora 0.9.1 applies one read timeout to the response head and to
+        // every body read, fixed before the request is sent, so a stream
+        // request gets the stream idle limit for both.
+        let read_ms = if ctx.stream {
+            timeouts.stream_idle()
+        } else {
+            timeouts.upstream_header_ms
+        };
+        peer.options.read_timeout = Some(Duration::from_millis(read_ms));
         peer.options.idle_timeout = Some(Duration::from_millis(timeouts.idle_ms));
         // `verify_cert` and `verify_hostname` keep Pingora's default (true);
         // a non-empty SNI is what turns verification on.
@@ -371,6 +393,33 @@ async fn respond(
     Ok(true)
 }
 
+/// True when the request asks for a long-lived stream: a WebSocket upgrade
+/// (`Upgrade: websocket`), a gRPC call (`content-type: application/grpc*`)
+/// or an SSE subscription (`Accept: text/event-stream`). Decided from the
+/// request because the upstream read timeout is fixed before it is sent.
+fn is_stream_request(request: &RequestHeader) -> bool {
+    let values = |name: &'static str| {
+        request
+            .headers
+            .get_all(name)
+            .into_iter()
+            .filter_map(|v| v.to_str().ok())
+    };
+    let has_token = |name: &'static str, token: &str| {
+        values(name).any(|v| {
+            v.split(',').any(|item| {
+                let media = item.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case(token)
+            })
+        })
+    };
+    let grpc = values("content-type").next().is_some_and(|v| {
+        v.get(..16)
+            .is_some_and(|p| p.eq_ignore_ascii_case("application/grpc"))
+    });
+    has_token("upgrade", "websocket") || grpc || has_token("accept", "text/event-stream")
+}
+
 fn request_meta(request: &RequestHeader, listener_id: &str) -> Option<RequestMeta> {
     let host = request
         .uri
@@ -418,9 +467,50 @@ fn next_request_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify, has_dot_segment, sanitize_forwarding_headers, tls_sni_is_valid};
+    use super::{
+        classify, has_dot_segment, is_stream_request, sanitize_forwarding_headers, tls_sni_is_valid,
+    };
     use pingora::http::RequestHeader;
     use pingora::{Error, ErrorType};
+
+    fn request(headers: &[(&str, &str)]) -> RequestHeader {
+        let mut request = RequestHeader::build("GET", b"/api", None).unwrap();
+        for (name, value) in headers {
+            request.append_header(name.to_string(), *value).unwrap();
+        }
+        request
+    }
+
+    #[test]
+    fn stream_requests_are_websocket_grpc_or_sse() {
+        for headers in [
+            &[("upgrade", "websocket"), ("connection", "upgrade")][..],
+            &[("upgrade", "WebSocket")],
+            &[("upgrade", "h2c, websocket")],
+            &[("content-type", "application/grpc")],
+            &[("content-type", "application/grpc+proto")],
+            &[("content-type", "Application/GRPC-web")],
+            &[("accept", "text/event-stream")],
+            &[("accept", "text/html, Text/Event-Stream;q=0.9")],
+        ] {
+            assert!(is_stream_request(&request(headers)), "{headers:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_requests_are_not_streams() {
+        for headers in [
+            &[][..],
+            &[("accept", "application/json")],
+            &[("accept", "text/event-streamx")],
+            &[("content-type", "application/json")],
+            &[("content-type", "application/grp")],
+            &[("upgrade", "h2c")],
+            &[("x-upgrade", "websocket")],
+        ] {
+            assert!(!is_stream_request(&request(headers)), "{headers:?}");
+        }
+    }
 
     #[test]
     fn upstream_tls_failures_are_502_upstream_tls() {
