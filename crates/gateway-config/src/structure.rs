@@ -88,6 +88,9 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
         0,
         86_400_000,
     );
+    if let Some(v) = spec.timeouts.stream_idle_ms {
+        c.range("/spec/timeouts/stream_idle_ms", v, 1000, 86_400_000);
+    }
 
     c.min_items("/spec/backends", spec.backends.len(), 1);
     for (i, b) in spec.backends.iter().enumerate() {

@@ -11,9 +11,17 @@ from pathlib import Path
 
 import pytest
 
+from pki import TestCa
+from stream_upstreams import GrpcUpstream, WebSocketUpstream
 from upstreams import EchoServer, H2cServer, ResetServer, free_port
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+# Stream tests: a gap between reads longer than upstream_header_ms must
+# survive on a stream, and a stream silent for longer than stream_idle_ms
+# must end.
+STREAM_TIMEOUTS = {"upstream_header_ms": 500, "stream_idle_ms": 2500}
 
 
 def gatewayd_bin() -> Path:
@@ -31,14 +39,21 @@ def make_config(
     limits: dict | None = None,
     timeouts: dict | None = None,
     route_backends: list[tuple[str, int]] | None = None,
+    tls: dict | None = None,
+    path_prefix: str = "/api",
 ) -> dict:
-    """A servable config: one listener, one `/api` route on host api.localhost."""
+    """A servable config: one listener, one route for `path_prefix` on host
+    api.localhost. `tls` (certificate_file, private_key_file) makes the
+    listener HTTPS."""
+    listener = {"id": "http", "address": f"127.0.0.1:{port}", "protocol": "HTTP", "http2": http2}
+    if tls:
+        listener.update(protocol="HTTPS", tls=tls)
     return {
         "apiVersion": "gateway.example.org/v1alpha1",
         "kind": "GatewayConfig",
         "metadata": {"name": "e2e"},
         "spec": {
-            "listeners": [{"id": "http", "address": f"127.0.0.1:{port}", "protocol": "HTTP", "http2": http2}],
+            "listeners": [listener],
             "admin": {"socket_path": "/tmp/zaaf-e2e-admin.sock"},
             "telemetry": {"metrics_address": "127.0.0.1:9090", "log_level": "info"},
             "limits": {"max_in_flight": 64, "max_header_bytes": 32768, "max_body_bytes": 1048576, **(limits or {})},
@@ -49,7 +64,7 @@ def make_config(
                     "id": "api",
                     "listener_id": "http",
                     "hostnames": ["api.localhost"],
-                    "matches": [{"path": {"type": "PathPrefix", "value": "/api"}, "methods": ["GET", "HEAD", "POST", "PUT"]}],
+                    "matches": [{"path": {"type": "PathPrefix", "value": path_prefix}, "methods": ["GET", "HEAD", "POST", "PUT"]}],
                     "action": {
                         "type": "forward",
                         "backend_refs": [
@@ -67,20 +82,23 @@ def make_config(
     }
 
 
-def backend(backend_id: str, *addresses: str, protocol: str = "HTTP1") -> dict:
+def backend(backend_id: str, *addresses: str, protocol: str = "HTTP1", tls: dict | None = None) -> dict:
+    """`tls` is the backend's `tls` object; plaintext when omitted."""
     return {
         "id": backend_id,
         "protocol": protocol,
         "load_balancing": "round_robin",
         "endpoints": [{"address": a, "weight": 1} for a in addresses],
-        "tls": {"enabled": False},
+        "tls": tls or {"enabled": False},
     }
 
 
 class Gateway:
     def __init__(self, config: dict, workdir: Path):
-        self.port = int(config["spec"]["listeners"][0]["address"].rsplit(":", 1)[1])
-        self.url = f"http://127.0.0.1:{self.port}"
+        listener = config["spec"]["listeners"][0]
+        self.port = int(listener["address"].rsplit(":", 1)[1])
+        scheme = "https" if listener["protocol"] == "HTTPS" else "http"
+        self.url = f"{scheme}://127.0.0.1:{self.port}"
         config_path = workdir / "gateway.json"
         config_path.write_text(json.dumps(config))
         self.log_path = workdir / "gatewayd.stderr"
@@ -135,8 +153,8 @@ def start_gateway(tmp_path):
 def echo():
     servers: list[EchoServer] = []
 
-    def make(name: str = "echo-a", quiet: bool = False) -> EchoServer:
-        server = EchoServer(name, quiet=quiet)
+    def make(name: str = "echo-a", quiet: bool = False, tls: tuple[Path, Path] | None = None) -> EchoServer:
+        server = EchoServer(name, quiet=quiet, tls=tls)
         servers.append(server)
         return server
 
@@ -162,3 +180,29 @@ def h2c_server():
 @pytest.fixture
 def port() -> int:
     return free_port()
+
+
+@pytest.fixture
+def ca(tmp_path) -> TestCa:
+    return TestCa(tmp_path)
+
+
+@pytest.fixture
+def grpc_upstream():
+    servers: list[GrpcUpstream] = []
+
+    def make(**kwargs) -> GrpcUpstream:
+        server = GrpcUpstream(**kwargs)
+        servers.append(server)
+        return server
+
+    yield make
+    for server in servers:
+        server.close()
+
+
+@pytest.fixture
+def ws_upstream():
+    server = WebSocketUpstream()
+    yield server
+    server.close()

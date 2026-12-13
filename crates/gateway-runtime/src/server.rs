@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use pingora::apps::HttpServerOptions;
+use pingora::listeners::tls::TlsSettings;
 use pingora::proxy::ProxyServiceBuilder;
 #[cfg(unix)]
 use pingora::server::UnixShutdownSignalWatch;
@@ -20,8 +21,13 @@ pub const GRACE_PERIOD_SECONDS: u64 = 55;
 pub const SHUTDOWN_TIMEOUT_SECONDS: u64 = 5;
 
 /// Builds a Pingora server with one proxy service per configured listener.
-/// Sockets are bound when the server runs.
-pub fn build_server(store: Arc<SnapshotStore>, log: AccessLog) -> Server {
+/// `tls` comes from `listener_tls` (same order as the listeners; `Some` for
+/// HTTPS listeners). Sockets are bound when the server runs.
+pub fn build_server(
+    store: Arc<SnapshotStore>,
+    log: AccessLog,
+    tls: Vec<Option<TlsSettings>>,
+) -> Server {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let conf = ServerConf {
         threads,
@@ -34,7 +40,12 @@ pub fn build_server(store: Arc<SnapshotStore>, log: AccessLog) -> Server {
 
     let snapshot = store.load();
     let in_flight = InFlight::new(snapshot.config().native.spec.limits.max_in_flight);
-    for listener in &snapshot.config().listeners {
+    assert_eq!(
+        tls.len(),
+        snapshot.config().listeners.len(),
+        "one TLS entry per listener"
+    );
+    for (listener, tls) in snapshot.config().listeners.iter().zip(tls) {
         let proxy = GatewayProxy::new(
             listener.id.clone(),
             Arc::clone(&store),
@@ -42,12 +53,17 @@ pub fn build_server(store: Arc<SnapshotStore>, log: AccessLog) -> Server {
             log.clone(),
         );
         let mut options = HttpServerOptions::default();
-        options.h2c = listener.http2;
+        // HTTPS listeners negotiate h2 through ALPN instead.
+        options.h2c = listener.http2 && tls.is_none();
         let mut service = ProxyServiceBuilder::new(&server.configuration, proxy)
             .name(format!("listener {}", listener.id))
             .server_options(options)
             .build();
-        service.add_tcp(&listener.address.to_string());
+        let address = listener.address.to_string();
+        match tls {
+            Some(settings) => service.add_tls_with_settings(&address, None, settings),
+            None => service.add_tcp(&address),
+        }
         server.add_service(service);
     }
     server

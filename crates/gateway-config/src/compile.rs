@@ -2,7 +2,7 @@
 //! predicates, and precomputes the deterministic route precedence order.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::error::{ConfigError, Problem, codes};
 use crate::model::*;
@@ -40,14 +40,27 @@ pub struct CompiledListener {
     pub address: SocketAddr,
     pub protocol: ListenerProtocol,
     pub http2: bool,
+    /// Certificate and key file paths; `Some` exactly when `protocol` is HTTPS.
+    pub tls: Option<ListenerTls>,
 }
 
 #[derive(Debug, Clone)]
 pub struct CompiledBackend {
     pub id: String,
     pub protocol: BackendProtocol,
-    pub tls_enabled: bool,
+    /// `Some` when `tls.enabled` is true.
+    pub tls: Option<CompiledBackendTls>,
     pub endpoints: Vec<CompiledEndpoint>,
+}
+
+/// How to reach a backend over TLS. Certificate and hostname verification
+/// are always on; there is no way to turn them off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledBackendTls {
+    /// SNI and the name the certificate must match. Lowercase DNS name.
+    pub server_name: String,
+    /// PEM bundle of trusted CAs; `None` means the system trust store.
+    pub ca_file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +187,10 @@ pub fn compile_config(
                     address,
                     protocol: l.protocol,
                     http2: l.http2,
+                    tls: match l.protocol {
+                        ListenerProtocol::Https => l.tls.clone(),
+                        ListenerProtocol::Http => None,
+                    },
                 });
             }
             Err(_) => problems.push(Problem::new(
@@ -201,10 +218,28 @@ pub fn compile_config(
                 )),
             }
         }
+        let tls = match b.tls.server_name.as_deref() {
+            Some(name) if b.tls.enabled => match normalise_sni(name) {
+                Ok(server_name) => Some(CompiledBackendTls {
+                    server_name,
+                    ca_file: b.tls.ca_file.clone(),
+                }),
+                Err(_) => {
+                    problems.push(Problem::new(
+                        codes::INVALID_HOSTNAME,
+                        format!("/spec/backends/{i}/tls/server_name"),
+                        "server_name must be a DNS name without a port or wildcard",
+                    ));
+                    None
+                }
+            },
+            // `parse_config` already requires server_name when TLS is enabled.
+            _ => None,
+        };
         backends.push(CompiledBackend {
             id: b.id.clone(),
             protocol: b.protocol,
-            tls_enabled: b.tls.enabled,
+            tls,
             endpoints,
         });
     }
@@ -464,6 +499,17 @@ fn normalise_route_hostname(raw: &str) -> Result<String, &'static str> {
     } else {
         Err("hostname must be DNS labels of letters, digits and hyphens")
     }
+}
+
+/// SNI is a DNS name only (RFC 6066 forbids IP literals, and OpenSSL host
+/// matching checks DNS names), so dotted IPv4 literals are refused on top of
+/// the route-hostname rules.
+fn normalise_sni(raw: &str) -> Result<String, &'static str> {
+    let host = normalise_route_hostname(raw)?;
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return Err("server_name must not be an IP address");
+    }
+    Ok(host)
 }
 
 /// Parses `host:port` where host is a DNS name, IPv4 literal or bracketed

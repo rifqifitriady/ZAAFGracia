@@ -15,24 +15,6 @@ pub fn unavailable_capabilities(config: &CompiledConfig) -> Vec<Problem> {
     let mut add = |pointer: String, message: &str| {
         problems.push(Problem::new(CAPABILITY_UNAVAILABLE, pointer, message));
     };
-    for (i, l) in config.listeners.iter().enumerate() {
-        if l.protocol == ListenerProtocol::Https {
-            add(
-                format!("/spec/listeners/{i}/protocol"),
-                "HTTPS listeners are not available in this build (planned for V3)",
-            );
-        }
-    }
-    for (i, b) in config.backends.iter().enumerate() {
-        if b.tls_enabled {
-            add(
-                format!("/spec/backends/{i}/tls/enabled"),
-                "upstream TLS is not available in this build (planned for V3)",
-            );
-        }
-        // Plaintext upstream HTTP/2 (h2c) is supported: Pingora 0.9.1 speaks
-        // h2c to a plaintext peer whose ALPN is H2. Proven by the E2E suite.
-    }
     for (i, r) in config.routes.iter().enumerate() {
         if !r.policy_ids.is_empty() {
             add(
@@ -70,6 +52,15 @@ pub fn startup_warnings(config: &CompiledConfig) -> Vec<Problem> {
             "log_level is not applied yet (planned for V7); one access log line is written per request",
         ),
     ];
+    for (i, l) in spec.listeners.iter().enumerate() {
+        if l.protocol == ListenerProtocol::Http && l.tls.is_some() {
+            warnings.push(Problem::new(
+                NOT_ENFORCED,
+                format!("/spec/listeners/{i}/tls"),
+                "tls is ignored because the listener protocol is HTTP",
+            ));
+        }
+    }
     if spec.timeouts.total_ms > 0 {
         warnings.push(Problem::new(NOT_ENFORCED, "/spec/timeouts/total_ms", "the total request deadline is not enforced yet; connect, upstream header and idle timeouts are"));
     }
