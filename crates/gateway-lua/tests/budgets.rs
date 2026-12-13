@@ -169,6 +169,64 @@ fn everyday_library_calls_still_work() {
 }
 
 #[test]
+fn common_patterns_work_on_header_sized_values() {
+    // 8 KiB values with realistic content, the size of a large header.
+    let script = set_out(
+        "(function()\n\
+           local words = ('text/html, application/xhtml+xml;  q=0.9, image/avif, */*; q=0.8 '):rep(200):sub(1, 8188)\n\
+           local padded = '  ' .. words .. '  '\n\
+           local ua = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.109 Safari/537.36, '):rep(80):sub(1, 8192)\n\
+           local kv = 'session=' .. ('eyJhbGciOiJSUzI1NiJ9.AbCdEf-0123456789_'):rep(300):sub(1, 8184)\n\
+           local trimmed = padded:match('^%s*(.-)%s*$')\n\
+           local key, value = kv:match('^(%w+)=(.*)$')\n\
+           local major, minor = ua:match('(%d+)%.(%d+)')\n\
+           local safe, replaced = ua:gsub('[^%w]', '_')\n\
+           return table.concat({ #padded, #trimmed, key, #value, major, minor, #safe, replaced,\n\
+             ua:find('Chrome/120', 1, true), safe:find('[^%w_]') or 'none' }, ' ')\n\
+         end)()",
+    );
+    // Expected values counted independently: the trim removes the 2 + 2
+    // padding spaces; the 8 KiB UA has 2123 bytes that are not `%w`.
+    assert_eq!(
+        out(common::run_once(&script)),
+        "8192 8188 session 8184 5 0 8192 2123 72 none"
+    );
+}
+
+#[test]
+fn the_example_plugin_handles_header_sized_requests() {
+    let root = format!("{}/../../plugins/lua", env!("CARGO_MANIFEST_DIR"));
+    let bundle = load_bundle(
+        &resolve_root(std::path::Path::new(&root)).unwrap(),
+        "add-header",
+    )
+    .unwrap();
+    let config = ExecutorConfig {
+        threads: 1,
+        queue_capacity: 4,
+        queue_timeout: Duration::from_secs(5),
+    };
+    let exec = LuaExecutor::start(config, &[bundle]).unwrap();
+    let big = "v".repeat(8192);
+    let headers: Vec<(String, &str)> = (0..8)
+        .map(|i| (format!("x-big-{i}"), big.as_str()))
+        .collect();
+    let input = gateway_lua::PluginInput::new(
+        "GET",
+        "/",
+        "r",
+        "req",
+        headers.iter().map(|(n, v)| (n.as_str(), *v)),
+    );
+    let result = exec
+        .call(0, input, Arc::new(json!({ "value": "zaaf" })))
+        .blocking_result()
+        .unwrap();
+    assert_eq!(out(Ok(result.clone())), "zaaf");
+    assert_eq!(result[0].name, "x-gateway");
+}
+
+#[test]
 fn oversized_library_work_is_refused() {
     assert_budget(&[
         // Output over 64 KiB.
@@ -209,9 +267,10 @@ fn memory_pressure_hits_the_memory_limit() {
 #[test]
 fn slow_native_calls_hit_the_deadline() {
     // Every iteration is a handful of instructions around a library call
-    // that is allowed but slow (about 1 ms). The instruction budget alone
-    // would let this run for many seconds; the 10 ms deadline ends it.
-    let script = hook("local s = string.rep('a', 60000) while true do s:find('[%d]') end");
+    // that is allowed (a `natives` test checks that) but slow, about 0.3 ms.
+    // The instruction budget alone would let this run for many seconds; the
+    // 10 ms deadline ends it.
+    let script = hook("local s = string.rep('a', 60000) while true do s:find('%d') end");
     let started = Instant::now();
     assert_eq!(fails_then_recovers(&script), PluginFailure::Budget);
     assert!(
