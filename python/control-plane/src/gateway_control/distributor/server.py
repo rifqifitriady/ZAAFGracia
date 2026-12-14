@@ -47,6 +47,53 @@ SHUTDOWN_GRACE_SECONDS = 1.0
 # up by then the bind goes ahead, and the consumer's poll after it connects covers the gap.
 LISTEN_WAIT_SECONDS = 10.0
 
+# gRPC server limits (spec §7.1 constants; owner decisions OD2 and OD3). Read at use time, so tests
+# can shorten them.
+# Keepalive: a PING every 20 s, also while no data flows, and no answer within 10 s closes the
+# connection. A paused or half-dead node is then cut even while nothing is written, within the same
+# 30 s as the idle timeout. gatewayd sends no PING of its own, and h2 answers the server's, so
+# neither side sees too many pings. grpcio 1.85 times the PING with `grpc.http2.ping_timeout_ms`
+# (default 60 s): `grpc.keepalive_timeout_ms` alone never cut a peer that stopped answering, so both
+# get the 10 s.
+KEEPALIVE_TIME_MS = 20_000
+KEEPALIVE_TIMEOUT_MS = 10_000
+# A TCP connection must complete the TLS handshake within 5 s instead of gRPC's default 120 s: an
+# unauthenticated peer holding idle connections needs 24 times the rate to hold as many descriptors
+# (security review M2). A node's connect plus TLS has 10 s in total, but on a working network the
+# handshake takes milliseconds.
+HANDSHAKE_TIMEOUT_MS = 5_000
+# A connection with no RPC for 30 s is closed. A node opens Connect right after its handshake, and an
+# open Connect is never idle (heartbeats every 10 s), so this only cuts connections without a use,
+# within the same 30 s bound as a silent stream.
+MAX_CONNECTION_IDLE_MS = 30_000
+# Every connection is renewed after about 1 h (gRPC adds +-10 % jitter, so a fleet that connected at
+# once spreads over 12 minutes); the stream on it may run 5 more minutes, more than the 120 s apply
+# timeout, then ends and the node reconnects. 1 h is far past the 60 s after which a stream resets
+# the node's backoff, so the reconnect waits only 0.5-1 s, and the resent snapshot is a duplicate
+# the node ACKs without applying it again.
+MAX_CONNECTION_AGE_MS = 3_600_000
+MAX_CONNECTION_AGE_GRACE_MS = 300_000
+# gRPC's own cap on RPCs at once, those still waiting for Hello included: the stream cap plus room
+# for refusals and supersedes in progress (1100).
+RPC_HEADROOM = 100
+
+
+def server_options() -> list[tuple[str, int]]:
+    return [
+        ("grpc.max_receive_message_length", RECEIVE_CAP_BYTES),
+        ("grpc.max_send_message_length", SEND_CAP_BYTES),
+        # A second distributor on the same address must fail to bind, not share the port.
+        ("grpc.so_reuseport", 0),
+        ("grpc.keepalive_time_ms", KEEPALIVE_TIME_MS),
+        ("grpc.keepalive_timeout_ms", KEEPALIVE_TIMEOUT_MS),
+        ("grpc.http2.ping_timeout_ms", KEEPALIVE_TIMEOUT_MS),
+        ("grpc.http2.max_pings_without_data", 0),
+        ("grpc.server_handshake_timeout_ms", HANDSHAKE_TIMEOUT_MS),
+        ("grpc.max_connection_idle_ms", MAX_CONNECTION_IDLE_MS),
+        ("grpc.max_connection_age_ms", MAX_CONNECTION_AGE_MS),
+        ("grpc.max_connection_age_grace_ms", MAX_CONNECTION_AGE_GRACE_MS),
+    ]
+
 
 class ListenUnavailable(Exception):
     """The gRPC or the health address could not be bound."""
@@ -99,14 +146,7 @@ class Distributor:
                 deadline = loop.time() + LISTEN_WAIT_SECONDS
                 while not self.consumer.listening and loop.time() < deadline:
                     await asyncio.sleep(0.01)
-            server = grpc.aio.server(
-                options=[
-                    ("grpc.max_receive_message_length", RECEIVE_CAP_BYTES),
-                    ("grpc.max_send_message_length", SEND_CAP_BYTES),
-                    # A second distributor on the same address must fail to bind, not share the port.
-                    ("grpc.so_reuseport", 0),
-                ]
-            )
+            server = grpc.aio.server(options=server_options(), maximum_concurrent_rpcs=sessions.MAX_STREAMS + RPC_HEADROOM)
             self._server = server
             rpc.add_ConfigurationServiceServicer_to_server(_Servicer(self), server)
             credentials = grpc.ssl_server_credentials(
