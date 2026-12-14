@@ -55,23 +55,32 @@ pub struct Prepared {
 /// Prepares `config` as generation `generation`. Blocking (file reads, DNS,
 /// Lua compilation): call on a reload thread. Policy state (rate-limit
 /// buckets, JWKS caches) of unchanged policies is carried over from `previous`
-/// (V6b); the Lua executor is still rebuilt.
+/// (V6b). The Lua executor is shared when the bundle list and the executor
+/// configuration are unchanged; otherwise a new one starts and a `lua_pool`
+/// reset is reported.
 pub fn prepare_generation(
     config: CompiledConfig,
     generation: u64,
     config_dir: &Path,
     previous: &Arc<Snapshot>,
 ) -> Result<Prepared, Problem> {
-    let plugins = PluginSet::prepare(&config, config_dir)?.map(Arc::new);
+    let (plugins, lua_replaced) =
+        PluginSet::prepare_after(&config, config_dir, previous.plugins())?;
     let (snapshot, policy_resets) = Snapshot::prepare_after(config, generation, previous)?;
-    let snapshot = snapshot.with_plugins(plugins);
-    let resets = policy_resets
+    let snapshot = snapshot.with_plugins(plugins.map(Arc::new));
+    let mut resets: Vec<Reset> = policy_resets
         .into_iter()
         .map(|r| Reset {
             kind: r.kind,
             id: r.policy_id,
         })
         .collect();
+    if lua_replaced {
+        resets.push(Reset {
+            kind: "lua_pool",
+            id: "lua_executor".into(),
+        });
+    }
     Ok(Prepared {
         generation: Generation::new(snapshot),
         resets,

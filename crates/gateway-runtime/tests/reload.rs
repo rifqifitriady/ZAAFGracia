@@ -485,3 +485,104 @@ fn a_reload_keeps_the_rate_limit_bucket_of_an_unchanged_policy_and_resets_a_chan
         [("rate_limit".to_string(), "ip".to_string())]
     );
 }
+
+/// `doc()` with one Lua plugin bound to the route; `threads` sizes the
+/// executor and `root` holds bundle `tagger`.
+fn doc_with_plugin(root: &Path, threads: u64) -> Value {
+    let mut doc = doc();
+    doc["spec"]["plugin_root"] = json!(root);
+    doc["spec"]["lua_executor"] =
+        json!({"threads": threads, "queue_capacity": 16, "queue_timeout_ms": 1000});
+    doc["spec"]["plugins"] = json!([{"id": "p", "bundle": "tagger", "config": {}}]);
+    doc["spec"]["routes"][0]["plugin_ids"] = json!(["p"]);
+    doc
+}
+
+fn write_tagger(root: &Path, tag: &str) {
+    let dir = root.join("tagger");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("manifest.json"),
+        json!({
+            "id": "tagger", "version": "0.1.0", "sdk_version": "gateway.lua/v1",
+            "entrypoint": "plugin.lua", "hooks": ["before_upstream"],
+            "capabilities": ["request.headers.write"],
+            "limits": {"max_instructions": 100000, "max_memory_bytes": 8388608,
+                       "max_execution_ms": 10},
+            "config_schema": {"type": "object"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("plugin.lua"),
+        format!(
+            "return {{ before_upstream = function() return {{ request_header_mutations = \
+             {{ {{ op = 'set', name = 'x-tag', values = {{ '{tag}' }} }} }} }} end }}"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_reload_shares_the_lua_executor_until_its_bundles_or_sizing_change() {
+    let root = std::env::temp_dir().join(format!("gw-reload-lua-{}", std::process::id()));
+    write_tagger(&root, "v1");
+    let log = Arc::new(ResetLog::default());
+    let sink = Arc::clone(&log);
+    let f = fixture_full(
+        Box::new(prepare_generation),
+        Duration::from_secs(30),
+        move |_| sink,
+    );
+    let applied = |f: &Fixture| match f.reloader.reload(Trigger::Admin, false) {
+        ReloadOutcome::Applied { .. } => f.store.load(),
+        other => panic!("unexpected {other:?}"),
+    };
+    // Generation 1 binds no plugin: the first plugin set replaces nothing.
+    *f.next.lock().unwrap() = Ok(doc_with_plugin(&root, 2));
+    let first = applied(&f);
+    assert!(
+        log.0.lock().unwrap().is_empty(),
+        "a first executor is no reset"
+    );
+
+    // Same bundles and sizing: the very same executor, no reset.
+    let same = applied(&f);
+    assert!(
+        same.plugins()
+            .unwrap()
+            .shares_executor_with(first.plugins().unwrap())
+    );
+    assert!(log.0.lock().unwrap().is_empty(), "nothing was reset");
+
+    // Same sizing, changed script: a new executor and one reset.
+    write_tagger(&root, "v2");
+    let rewritten = applied(&f);
+    assert!(
+        !rewritten
+            .plugins()
+            .unwrap()
+            .shares_executor_with(same.plugins().unwrap())
+    );
+    // Changed sizing: another new executor and a second reset.
+    *f.next.lock().unwrap() = Ok(doc_with_plugin(&root, 3));
+    let resized = applied(&f);
+    assert!(
+        !resized
+            .plugins()
+            .unwrap()
+            .shares_executor_with(rewritten.plugins().unwrap())
+    );
+    // Dropping the plugin binding retires the executor: a third reset.
+    *f.next.lock().unwrap() = Ok(doc());
+    let unbound = applied(&f);
+    assert!(unbound.plugins().is_none());
+
+    let expected = ("lua_pool".to_string(), "lua_executor".to_string());
+    assert_eq!(
+        *log.0.lock().unwrap(),
+        [expected.clone(), expected.clone(), expected]
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
