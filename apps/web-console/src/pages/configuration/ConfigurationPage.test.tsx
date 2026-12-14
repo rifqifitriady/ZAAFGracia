@@ -115,8 +115,7 @@ describe('Configuration page', () => {
   });
 
   it('keeps Roll back disabled with the reason when Apply is not possible', async () => {
-    const off = runtimeResponse();
-    off.apply = { enabled: false, reason: 'gateway_unreachable' };
+    const off = runtimeResponse({}, { enabled: false, reason: 'gateway_unreachable' });
     const api = applyApi({ getRuntime: vi.fn(async () => off), getHistory: vi.fn(async () => HISTORY) });
     const { user } = renderApp('/configuration', api);
     await user.click(await screen.findByRole('tab', { name: 'History' }));

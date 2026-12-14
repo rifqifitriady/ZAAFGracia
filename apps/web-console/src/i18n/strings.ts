@@ -493,6 +493,8 @@ export const strings = {
       invalid_request: 'The console could not read the request. Reload the page and try again.',
     } as Record<string, string>,
     failed: 'Apply failed.',
+    // Contract §6: an answer lost after the request may follow the write, so it is never "failed".
+    outcomeUnknown: 'No answer came back. The change may have been applied. Check the status before trying again.',
   },
 
   // What the Apply / Rollback dialog and result card say beyond the U3 brief copy (API contract §1–§6).

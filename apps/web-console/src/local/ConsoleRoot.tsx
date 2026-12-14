@@ -1,7 +1,7 @@
 import { Activity, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useConsoleApi } from '../api/ApiContext';
-import { ApiError, BackendUnavailable, endsSession, type ConsoleApi } from '../api/client';
-import type { ApplyOptions, ConsoleContext, DraftResponse, ExplainRequest, SessionInfo } from '../api/types';
+import { ApiError, BackendUnavailable, type ConsoleApi } from '../api/client';
+import type { ConsoleContext, DraftResponse, SessionInfo } from '../api/types';
 import { DraftProvider } from '../draft/DraftProvider';
 import { strings } from '../i18n/strings';
 import { AppShell } from '../shell/AppShell';
@@ -13,6 +13,7 @@ import { AuthLayout } from './AuthLayout';
 import { ChangePasswordPage } from './ChangePasswordPage';
 import { LocalSyncProvider } from './LocalSync';
 import { LoginPage } from './LoginPage';
+import { guardSession, type Lost } from './guardSession';
 import { RuntimeProvider } from './Runtime';
 import { LocalSessionContext } from './session';
 
@@ -71,50 +72,9 @@ async function initialMode(api: ConsoleApi, firstCheck: boolean): Promise<Mode> 
   }
 }
 
-type Lost = 'signedOut' | 'mustChange';
-
 function createFlag() {
   let value = false;
   return { get: () => value, set: (next: boolean) => void (value = next) };
-}
-
-/**
- * A session that ends mid-use (expired, or `zaaf-console reset-password`) returns to sign-in. Only the
- * calls made with a session are guarded: a 401 from `login` is a wrong password, not a lost session.
- */
-function guardSession(api: ConsoleApi, onLost: (kind: Lost) => void): ConsoleApi {
-  const guard =
-    <A extends unknown[], R>(call: (...args: A) => Promise<R>) =>
-    async (...args: A): Promise<R> => {
-      try {
-        return await call(...args);
-      } catch (error) {
-        if (endsSession(error)) onLost(error instanceof ApiError && error.status === 401 ? 'signedOut' : 'mustChange');
-        throw error;
-      }
-    };
-  return {
-    getSession: () => api.getSession(),
-    login: (username, password) => api.login(username, password),
-    logout: () => api.logout(),
-    changePassword: (current, next) => api.changePassword(current, next),
-    getContext: guard(() => api.getContext()),
-    getDraft: guard(() => api.getDraft()),
-    putDraft: guard((json: string, version: number) => api.putDraft(json, version)),
-    validate: guard(() => api.validate()),
-    explain: guard((request: ExplainRequest) => api.explain(request)),
-    getDiff: guard(() => api.getDiff()),
-    getRuntime: guard(() => api.getRuntime()),
-    // A 403 reauth_required / reauth_failed is not a lost session (endsSession ignores it).
-    apply: guard((version: number, id: string, options?: ApplyOptions) => api.apply(version, id, options)),
-    getApplyOperation: guard((id: string) => api.getApplyOperation(id)),
-    rollback: guard((historyId: string, seq: number, id: string, options?: ApplyOptions) =>
-      api.rollback(historyId, seq, id, options),
-    ),
-    getHistory: guard(() => api.getHistory()),
-    getActivity: guard((query?: { kind?: string; state?: string; before?: number }) => api.getActivity(query)),
-    adoptLive: guard((seq: number, id: string) => api.adoptLive(seq, id)),
-  };
 }
 
 interface Loaded {

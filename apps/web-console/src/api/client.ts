@@ -168,7 +168,9 @@ export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...ar
       if (query.kind) params.set('kind', query.kind);
       if (query.state) params.set('state', query.state);
       if (query.before !== undefined) params.set('before', String(query.before));
-      const suffix = params.size > 0 ? `?${params}` : '';
+      // Not `params.size`: Safari before 17 and Chrome before 113 lack it, and the filters would be lost.
+      const search = params.toString();
+      const suffix = search ? `?${search}` : '';
       return call<{ records: ActivityRecord[] }>('GET', `/api/console/activity${suffix}`);
     },
     adoptLive: (appliedSeq, operationId) =>
