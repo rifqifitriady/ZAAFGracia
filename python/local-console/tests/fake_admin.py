@@ -45,8 +45,11 @@ class Reply:
     close_without_answer: bool = False
     content_type: str | None = None  # default: problem+json from 400 up, json below
     allow: str | None = None
+    raw: bytes | None = None  # sent verbatim instead of an encoded answer (malformed-answer tests)
 
     def encode(self) -> bytes:
+        if self.raw is not None:
+            return self.raw
         payload = self.body if isinstance(self.body, bytes) else json.dumps(self.body).encode()
         kind = self.content_type or ("application/problem+json" if self.status >= 400 else "application/json")
         head = (

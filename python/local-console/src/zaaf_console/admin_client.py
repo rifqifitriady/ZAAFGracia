@@ -18,7 +18,8 @@ CONNECT_TIMEOUT = 2.0
 READ_TIMEOUT = 5.0
 RELOAD_TIMEOUT = 45.0  # gatewayd: 30 s prepare + 5 s JWKS prefetch + margin; matches gatewayd reload's own 45 s client wait
 RESPONSE_CAP = 1024 * 1024
-_STATUS_LINE = re.compile(rb"^HTTP/1\.[01] ([0-9]{3})(?: [^\r\n]*)?$")
+_STATUS_LINE = re.compile(rb"^HTTP/1\.[01] ([2-5][0-9]{2})(?: [^\r\n]*)?$")  # no 1xx interim answers, no 6xx+
+_HEADER_NAME = re.compile(rb"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")  # an RFC 9110 token: no space before the colon
 
 AdminErrorKind = Literal["unreachable", "permission_denied", "timeout", "protocol"]
 
@@ -104,27 +105,46 @@ class AdminClient:
         return b"".join(chunks)
 
 
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not allowed in JSON")
+
+
+def _protocol(message: str) -> AdminError:
+    return AdminError("protocol", message, sent=True)
+
+
 def _parse(raw: bytes) -> AdminResponse:
+    """Parses one complete answer. gatewayd always sends `Content-Length` and never encodes or chunks."""
     head, separator, body = raw.partition(b"\r\n\r\n")
     if not separator:
-        raise AdminError("protocol", "The gateway answer is not HTTP.", sent=True)
+        raise _protocol("The gateway answer is not HTTP.")
     lines = head.split(b"\r\n")
     match = _STATUS_LINE.match(lines[0])
     if match is None:
-        raise AdminError("protocol", "The gateway answer is not HTTP.", sent=True)
-    length = None
+        raise _protocol("The gateway answer is not HTTP.")
+    lengths: set[bytes] = set()
     for line in lines[1:]:
-        name, _, value = line.partition(b":")
-        if name.strip().lower() == b"content-length":
-            if not value.strip().isdigit():
-                raise AdminError("protocol", "The gateway answer is malformed.", sent=True)
-            length = int(value.strip())
-    if length is not None and length != len(body):
-        raise AdminError("protocol", "The gateway answer was cut short.", sent=True)
+        name, colon, value = line.partition(b":")
+        if not colon or _HEADER_NAME.match(name) is None:
+            raise _protocol("The gateway answer is malformed.")
+        name = name.lower()
+        value = value.strip()
+        if name == b"content-length":
+            if not value.isdigit():  # bytes.isdigit is ASCII-only; empty and signed values fail
+                raise _protocol("The gateway answer is malformed.")
+            lengths.add(value)
+        elif name == b"transfer-encoding":
+            raise _protocol("The gateway answer uses unsupported framing.")
+        elif name == b"content-encoding" and value.lower() != b"identity":
+            raise _protocol("The gateway answer uses unsupported encoding.")
+    if len(lengths) != 1:  # missing, or two different values
+        raise _protocol("The gateway answer is malformed.")
+    if int(next(iter(lengths))) != len(body):
+        raise _protocol("The gateway answer was cut short.")
     try:
-        payload = json.loads(body)
-    except (UnicodeDecodeError, ValueError) as error:
-        raise AdminError("protocol", "The gateway answer is not JSON.", sent=True) from error
+        payload = json.loads(body.decode("utf-8"), parse_constant=_reject_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:  # RecursionError: absurdly nested input
+        raise _protocol("The gateway answer is not JSON.") from error
     if not isinstance(payload, dict):
-        raise AdminError("protocol", "The gateway answer is not a JSON object.", sent=True)
+        raise _protocol("The gateway answer is not a JSON object.")
     return AdminResponse(int(match.group(1)), payload)
