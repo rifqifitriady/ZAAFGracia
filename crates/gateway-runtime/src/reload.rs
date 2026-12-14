@@ -3,6 +3,7 @@
 //! retire. Never runs on a Pingora worker. Any failure before publish keeps
 //! the active generation.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -15,7 +16,7 @@ use serde_json::json;
 
 use crate::capability::{startup_warnings, unavailable_capabilities};
 use crate::events::{Level, Telemetry, emit};
-use crate::generation::{GenerationTracker, Prepared, wait_for_jwks};
+use crate::generation::{GenerationTracker, Prepared, guarded, wait_for_jwks};
 use crate::restart::restart_required;
 use crate::snapshot::{Snapshot, SnapshotStore};
 
@@ -239,7 +240,17 @@ impl Reloader {
         if self.shutting_down.load(Ordering::SeqCst) {
             return self.finish(trigger, ReloadOutcome::ShuttingDown);
         }
-        let outcome = self.run();
+        // A panic anywhere in the pipeline (a post-publish hook included) is
+        // outcome `internal`: the caller gets an answer, `last` is updated and
+        // the SIGHUP thread survives.
+        let outcome = catch_unwind(AssertUnwindSafe(|| self.run())).unwrap_or_else(|_| {
+            emit(
+                Level::Error,
+                "reload_panicked",
+                json!({ "trigger": trigger.as_str() }),
+            );
+            ReloadOutcome::Internal
+        });
         self.finish(trigger, outcome)
     }
 
@@ -315,11 +326,19 @@ impl Reloader {
                 "state_reset",
                 json!({ "kind": reset.kind, "id": reset.id }),
             );
-            self.telemetry.state_reset(reset.kind, &reset.id);
+            guarded("state_reset", || {
+                self.telemetry.state_reset(reset.kind, &reset.id)
+            });
         }
-        self.telemetry.config_published(snapshot.config());
-        self.telemetry
-            .retained_generations(self.tracker.retained().len() as u64);
+        // The generation is published: a panicking hook is logged and the
+        // reload still reports `applied`.
+        guarded("config_published", || {
+            self.telemetry.config_published(snapshot.config())
+        });
+        guarded("retained_generations", || {
+            self.telemetry
+                .retained_generations(self.tracker.retained().len() as u64)
+        });
         ReloadOutcome::Applied {
             generation: snapshot.generation(),
             previous,
@@ -385,7 +404,7 @@ impl Reloader {
         emit(level, "reload", fields);
         // A `busy` answer is logged but is not a reload that ran.
         if !matches!(outcome, ReloadOutcome::Busy) {
-            self.telemetry.reload_result(result);
+            guarded("reload_result", || self.telemetry.reload_result(result));
             self.lock_state().last = Some(ReloadReport {
                 at_ms: now_ms(),
                 trigger,

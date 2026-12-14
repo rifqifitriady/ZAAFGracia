@@ -404,3 +404,68 @@ fn an_identical_file_publishes_a_new_generation_marked_unchanged() {
         }
     ));
 }
+
+/// A telemetry whose post-publish hooks and result hook all panic.
+struct PanickingTelemetry;
+
+impl Telemetry for PanickingTelemetry {
+    fn reload_result(&self, _result: &'static str) {
+        panic!("reload_result exploded")
+    }
+    fn config_published(&self, _config: &CompiledConfig) {
+        panic!("config_published exploded")
+    }
+    fn retained_generations(&self, _count: u64) {
+        panic!("retained_generations exploded")
+    }
+}
+
+#[test]
+fn panicking_telemetry_hooks_do_not_stop_a_reload_or_the_next_one() {
+    let f = fixture_full(
+        Box::new(prepare_generation),
+        Duration::from_secs(30),
+        |_| Arc::new(PanickingTelemetry),
+    );
+    // The generation is published before the hooks run, so it is applied.
+    assert_eq!(f.reloader.reload(Trigger::Signal, true).result(), "ok");
+    assert_eq!(f.store.load().generation(), 2);
+    assert_eq!(f.reloader.last().unwrap().result, "ok");
+    // The reload lock is free and the next reload runs.
+    assert_eq!(f.reloader.reload(Trigger::Signal, true).result(), "ok");
+    assert_eq!(f.store.load().generation(), 3);
+}
+
+#[test]
+fn a_panic_outside_prepare_is_internal_and_the_next_reload_runs() {
+    // A reloader whose loader panics on its first call.
+    let armed = Arc::new(AtomicBool::new(true));
+    let first = Generation::new(Snapshot::prepare(compile(&doc()), 1).unwrap());
+    let store = Arc::new(SnapshotStore::new_shared(Arc::clone(&first.snapshot)));
+    let tracker = Arc::new(GenerationTracker::new(first));
+    let reloader = Reloader::new(ReloaderParts {
+        path: PathBuf::from("/nonexistent/gateway.json"),
+        loader: Box::new(move |_path: &Path| {
+            if armed.swap(false, Ordering::SeqCst) {
+                panic!("loader exploded");
+            }
+            Ok(Loaded {
+                config: compile(&doc()),
+                sha256: "x".into(),
+            })
+        }),
+        prepare: Box::new(prepare_generation),
+        prepare_timeout: Duration::from_secs(30),
+        store: Arc::clone(&store),
+        tracker,
+        telemetry: Arc::new(NoTelemetry),
+        ready: Arc::new(AtomicBool::new(true)),
+        shutting_down: Arc::new(AtomicBool::new(false)),
+        initial_sha256: "initial".into(),
+    });
+    assert_eq!(reloader.reload(Trigger::Signal, true).result(), "internal");
+    assert_eq!(reloader.last().unwrap().result, "internal");
+    assert_eq!(store.load().generation(), 1);
+    assert_eq!(reloader.reload(Trigger::Signal, true).result(), "ok");
+    assert_eq!(store.load().generation(), 2);
+}
