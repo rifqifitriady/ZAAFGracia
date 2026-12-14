@@ -87,27 +87,48 @@ def test_summary_rates_ratios_and_p95_over_two_scrapes() -> None:
     assert by(summary["routes"], "route_id", "_none")["ratio_4xx"] == 1.0  # unmatched requests keep their label
 
 
-def test_backend_ratios_come_from_upstream_responses_and_fold_errors_into_5xx() -> None:
+def test_backend_ratios_come_from_upstream_responses_with_errors_kept_apart() -> None:
     summary = summarise([scrape(100.0, 1), scrape(105.0, 2)], 300)
     echo = by(summary["backends"], "backend_id", "echo")
     assert echo["rps"] == pytest.approx(21 / 5)
     assert echo["ratio_4xx"] == pytest.approx(3 / 21) and echo["ratio_5xx"] == pytest.approx(2 / 21)
+    assert echo["ratio_error"] == 0.0  # it answered every time
     assert echo["p95_ms"] == pytest.approx(API_P95_MS)
     assert echo["series"]["ratio_4xx"] == [pytest.approx(3 / 21)] and echo["series"]["ratio_5xx"] == [pytest.approx(2 / 21)]
-    # "flaky" never answered: only `error` outcomes, so no latency, 5xx ratio 1 (error counts as 5xx) and 4xx ratio 0.
+    assert echo["series"]["ratio_error"] == [0.0]
+    # "flaky" never answered: only `error` outcomes (upstream failures), so no latency. They are NOT 5xx.
     flaky = by(summary["backends"], "backend_id", "flaky")
     assert flaky["rps"] == pytest.approx(2 / 5)
-    assert flaky["ratio_4xx"] == 0.0 and flaky["ratio_5xx"] == 1.0
+    assert flaky["ratio_4xx"] == 0.0 and flaky["ratio_5xx"] == 0.0 and flaky["ratio_error"] == 1.0
     assert flaky["p95_ms"] is None and flaky["p95_capped"] is False
-    assert flaky["series"]["ratio_5xx"] == [1.0]
+    assert flaky["series"]["ratio_5xx"] == [0.0] and flaky["series"]["ratio_error"] == [1.0]
+
+
+def test_a_backend_that_mixes_5xx_and_errors_reports_each_share() -> None:
+    def text(ok: int, five: int, error: int) -> str:
+        return (f'gatewayd_upstream_responses_total{{backend="b",status_class="2xx"}} {ok}\n'
+                f'gatewayd_upstream_responses_total{{backend="b",status_class="5xx"}} {five}\n'
+                f'gatewayd_upstream_responses_total{{backend="b",status_class="error"}} {error}\n')
+
+    scrapes = [Scrape(100.0, 100_000, parse(text(0, 0, 0))), Scrape(105.0, 105_000, parse(text(6, 3, 1)))]
+    b = by(summarise(scrapes, 300)["backends"], "backend_id", "b")
+    assert b["ratio_4xx"] == 0.0 and b["ratio_5xx"] == pytest.approx(0.3) and b["ratio_error"] == pytest.approx(0.1)
+    assert b["series"]["ratio_error"] == [pytest.approx(0.1)]
+
+
+def test_routes_have_no_error_ratio() -> None:
+    summary = summarise([scrape(100.0, 1), scrape(105.0, 2)], 300)
+    api = by(summary["routes"], "route_id", "api")
+    assert "ratio_error" not in api and "ratio_error" not in api["series"]
 
 
 def test_backend_ratios_are_null_when_it_had_no_responses_in_the_window() -> None:
     summary = summarise([scrape(100.0, 1), scrape(105.0, 1)], 300)  # nothing happened between the scrapes
     for backend in summary["backends"]:
         assert backend["rps"] == 0.0
-        assert backend["ratio_4xx"] is None and backend["ratio_5xx"] is None
+        assert backend["ratio_4xx"] is None and backend["ratio_5xx"] is None and backend["ratio_error"] is None
         assert backend["series"]["ratio_4xx"] == [None] and backend["series"]["p95_ms"] == [None]
+        assert backend["series"]["ratio_error"] == [None]
     api = by(summary["routes"], "route_id", "api")
     assert api["rps"] == 0.0 and api["ratio_5xx"] is None and api["p95_ms"] is None
 
@@ -120,7 +141,8 @@ def test_summary_survives_a_gateway_restart() -> None:
     assert api["rps"] == pytest.approx(21 / 5)  # the new process's 21 requests, not a negative rate
     assert api["ratio_5xx"] == pytest.approx(2 / 21)
     assert api["p95_ms"] == pytest.approx(API_P95_MS)
-    assert by(summary["backends"], "backend_id", "flaky")["ratio_5xx"] == 1.0
+    flaky = by(summary["backends"], "backend_id", "flaky")
+    assert flaky["ratio_error"] == 1.0 and flaky["ratio_5xx"] == 0.0
 
 
 def test_a_missed_scrape_is_a_gap_not_an_average() -> None:
