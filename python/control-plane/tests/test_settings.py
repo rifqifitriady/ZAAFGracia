@@ -251,3 +251,67 @@ def test_a_dsn_libpq_cannot_parse_is_a_config_error_that_does_not_echo_it(files:
     with pytest.raises(ConfigError, match="database.dsn_file: is not a valid connection string") as error:
         parse_settings(config(files))
     assert "s3cret" not in str(error.value)
+
+
+# --- C2: the distributor section -----------------------------------------------------------------
+
+
+def distributor(files: dict[str, Path], **overrides: Any) -> dict[str, Any]:
+    files["key"].chmod(0o600)
+    section: dict[str, Any] = {"tls_cert_file": str(files["cert"]), "tls_key_file": str(files["key"]), "client_ca_file": str(files["ca"])}
+    section.update(overrides)
+    return section
+
+
+def test_the_distributor_section_is_optional_and_gets_its_defaults(files: dict[str, Path]) -> None:
+    assert parse_settings(config(files)).distributor is None
+    settings = parse_settings(config(files, distributor=distributor(files)))
+    assert settings.distributor is not None
+    d = settings.distributor
+    assert (d.host, d.port, d.health_host, d.health_port) == ("127.0.0.1", 8471, "127.0.0.1", 8472)
+    assert (d.tls_cert_file, d.tls_key_file, d.client_ca_file) == (files["cert"], files["key"], files["ca"])
+    zero = parse_settings(config(files, distributor=distributor(files, listen={"address": "0.0.0.0:0"}, health_address="[::1]:0"))).distributor
+    assert zero is not None and (zero.host, zero.port, zero.health_host, zero.health_port) == ("0.0.0.0", 0, "::1", 0)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"extra": 1}, "distributor: unknown key 'extra'"),
+        ({"listen": {"address": "127.0.0.1"}}, "distributor.listen.address"),
+        ({"listen": {"address": "127.0.0.1:70000"}}, "distributor.listen.address"),
+        ({"listen": {"address": "127.0.0.1:²"}}, "distributor.listen.address"),
+        ({"listen": {"address": "127.0.0.1\n:8471"}}, "distributor.listen.address"),
+        ({"listen": {"address": ":8471"}}, "distributor.listen.address"),
+        ({"health_address": "nope"}, "distributor.health_address"),
+        ({"health_address": "a b:8472"}, "distributor.health_address"),
+        ({"client_ca_file": "/nonexistent/ca.pem"}, "distributor.client_ca_file"),
+    ],
+)
+def test_invalid_distributor_sections_are_refused(files: dict[str, Path], change: dict[str, Any], message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        parse_settings(config(files, distributor=distributor(files, **change)))
+
+
+def test_the_distributor_needs_its_files_and_a_private_key(files: dict[str, Path]) -> None:
+    for key in ("tls_cert_file", "tls_key_file", "client_ca_file"):
+        section = distributor(files)
+        del section[key]
+        with pytest.raises(ConfigError, match=f"missing key '{key}'"):
+            parse_settings(config(files, distributor=section))
+    section = distributor(files)
+    files["key"].chmod(0o644)
+    with pytest.raises(ConfigError, match="distributor.tls_key_file: mode must be 0600 or 0400"):
+        parse_settings(config(files, distributor=section))
+
+
+def test_the_distributor_files_must_be_usable_pem(files: dict[str, Path], tmp_path: Path) -> None:
+    """Exit 2 at startup, not a failed bind later (a mismatched pair, a non-PEM CA bundle)."""
+    mismatched = distributor(files, tls_key_file=str(files["other_key"]))
+    files["other_key"].chmod(0o600)
+    with pytest.raises(ConfigError, match="distributor.tls_cert_file and distributor.tls_key_file: must be a PEM certificate and its private key"):
+        parse_settings(config(files, distributor=mismatched))
+    junk = tmp_path / "junk.pem"
+    junk.write_text("not a certificate")
+    with pytest.raises(ConfigError, match="distributor.client_ca_file: must be a PEM certificate bundle"):
+        parse_settings(config(files, distributor=distributor(files, client_ca_file=str(junk))))

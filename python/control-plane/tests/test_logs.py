@@ -76,3 +76,9 @@ def test_library_logging_is_restored_afterwards() -> None:
     with library_logs_as_json():
         assert len(root.handlers) == len(before[0]) + 1
     assert (list(root.handlers), root.level, uvicorn_error.level, warnings.showwarning) == before
+
+
+def test_distributor_fields_and_code_lists(capsys: pytest.CaptureFixture[str]) -> None:
+    log("apply_result", level="warn", node_id="edge-1", snapshot_id="s/1/2", status="nack", error_codes=["A", "B"])
+    record = json.loads(capsys.readouterr().err)
+    assert (record["node_id"], record["status"], record["error_codes"]) == ("edge-1", "nack", ["A", "B"])
