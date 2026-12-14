@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use gateway_config::{CompileContext, CompiledConfig, Problem, compile_config, parse_config};
 use gateway_runtime::{
-    Generation, GenerationTracker, Loaded, NoTelemetry, Prepared, ReloadOutcome, Reloader,
-    ReloaderParts, Snapshot, SnapshotStore, Telemetry, Trigger, prepare_generation,
+    Generation, GenerationTracker, JwksRefreshers, Loaded, NoTelemetry, Prepared, ReloadOutcome,
+    Reloader, ReloaderParts, Snapshot, SnapshotStore, Telemetry, Trigger, prepare_generation,
 };
 use serde_json::{Value, json};
 
@@ -74,6 +74,7 @@ fn fixture_full(
         ready: Arc::clone(&ready),
         shutting_down: Arc::clone(&shutting_down),
         initial_sha256: "initial".into(),
+        jwks: JwksRefreshers::start().unwrap(),
     }));
     Fixture {
         reloader,

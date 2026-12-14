@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 
 use gateway_config::{CompiledConfig, CompiledListener, Problem};
 use gateway_runtime::{
-    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, Generation, GenerationTracker, Level,
-    Loaded, NoTelemetry, PLUGIN_UNAVAILABLE, PREPARE_TIMEOUT, PluginSet, Reloader, ReloaderParts,
-    ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE, Telemetry, build_server, emit,
-    listener_tls, prepare_generation, run_args, spawn_janitor, startup_warnings,
-    unavailable_capabilities,
+    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, Generation, GenerationTracker,
+    JwksRefreshers, Level, Loaded, NoTelemetry, PLUGIN_UNAVAILABLE, PREPARE_TIMEOUT, PluginSet,
+    Reloader, ReloaderParts, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE, Telemetry,
+    build_server, emit, listener_tls, prepare_generation, run_args, spawn_janitor,
+    startup_warnings, unavailable_capabilities,
 };
 use serde_json::json;
 
@@ -340,7 +340,22 @@ pub fn run(args: &ServeArgs) -> u8 {
         Ok(telemetry) => telemetry,
         Err(problem) => return fail(args, problem),
     };
+    let jwks = match JwksRefreshers::start() {
+        Ok(jwks) => jwks,
+        Err(_) => {
+            output::problems(
+                args.output,
+                &[Problem::new(
+                    SIGNAL_UNAVAILABLE,
+                    "",
+                    "cannot start the JWKS refresher",
+                )],
+            );
+            return exit::IO;
+        }
+    };
     let first = Generation::new(snapshot);
+    jwks.add(first.snapshot.policies().jwks_sources());
     let store = Arc::new(SnapshotStore::new_shared(Arc::clone(&first.snapshot)));
     let tracker = Arc::new(GenerationTracker::new(first));
     if spawn_janitor(Arc::clone(&tracker), Arc::clone(&telemetry)).is_err() {
@@ -371,6 +386,7 @@ pub fn run(args: &ServeArgs) -> u8 {
         ready: Arc::clone(&ready),
         shutting_down: Arc::clone(&shutting_down),
         initial_sha256: sha256,
+        jwks: Arc::clone(&jwks),
     }));
     sighup.attach(Arc::clone(&reloader));
     let admin_state = Arc::new(admin::AdminState {

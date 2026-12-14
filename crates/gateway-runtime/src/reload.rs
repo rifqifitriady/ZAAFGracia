@@ -16,6 +16,7 @@ use serde_json::json;
 use crate::capability::{startup_warnings, unavailable_capabilities};
 use crate::events::{Level, Telemetry, emit};
 use crate::generation::{GenerationTracker, Prepared, wait_for_jwks};
+use crate::jwks_refresh::JwksRefreshers;
 use crate::restart::restart_required;
 use crate::snapshot::{Snapshot, SnapshotStore};
 
@@ -128,6 +129,9 @@ pub struct ReloaderParts {
     /// Set when a shutdown signal arrived.
     pub shutting_down: Arc<AtomicBool>,
     pub initial_sha256: String,
+    /// The process-wide JWKS refresher; every prepared generation's caches
+    /// are added to it (a carried-over cache already has its task).
+    pub jwks: Arc<JwksRefreshers>,
 }
 
 struct State {
@@ -146,6 +150,7 @@ pub struct Reloader {
     telemetry: Arc<dyn Telemetry>,
     ready: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
+    jwks: Arc<JwksRefreshers>,
     running: Mutex<()>,
     /// The thread of a prepare that outlived its deadline. While it runs,
     /// every reload is `busy`: at most one such thread exists, it never
@@ -186,6 +191,7 @@ impl Reloader {
             telemetry: parts.telemetry,
             ready: parts.ready,
             shutting_down: parts.shutting_down,
+            jwks: parts.jwks,
             running: Mutex::new(()),
             stuck_prepare: Mutex::new(None),
             state: Mutex::new(State {
@@ -287,6 +293,8 @@ impl Reloader {
             }
             Err(PrepareError::Panicked) => return ReloadOutcome::Internal,
         };
+        self.jwks
+            .add(prepared.generation.snapshot.policies().jwks_sources());
         wait_for_jwks(&prepared.generation, JWKS_PREFETCH);
         // Shutdown may have started during the prepare and the JWKS wait.
         // `prepared` is dropped here, on the reload thread.
