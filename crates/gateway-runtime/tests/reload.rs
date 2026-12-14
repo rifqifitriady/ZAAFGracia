@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use gateway_config::{CompileContext, CompiledConfig, Problem, compile_config, parse_config};
 use gateway_runtime::{
-    Generation, GenerationTracker, JwksRefreshers, Loaded, NoTelemetry, Prepared, ReloadOutcome,
-    Reloader, ReloaderParts, Snapshot, SnapshotStore, Telemetry, Trigger, prepare_generation,
+    Cause, Generation, GenerationTracker, JwksRefreshers, Loaded, NoTelemetry, PassiveOutcome,
+    Prepared, ReloadOutcome, Reloader, ReloaderParts, Snapshot, SnapshotStore, Telemetry, Trigger,
+    prepare_generation,
 };
 use serde_json::{Value, json};
 
@@ -677,4 +678,74 @@ fn a_panic_outside_prepare_is_internal_and_the_next_reload_runs() {
     assert_eq!(store.load().generation(), 1);
     assert_eq!(reloader.reload(Trigger::Signal, true).result(), "ok");
     assert_eq!(store.load().generation(), 2);
+}
+
+/// `doc()` with passive health on its backend; `ejection_ms` tells the
+/// versions apart.
+fn doc_with_health(ejection_ms: u64) -> Value {
+    let mut doc = doc();
+    doc["spec"]["backends"][0]["health"] =
+        json!({ "passive": { "consecutive_failures": 1, "ejection_ms": ejection_ms } });
+    doc
+}
+
+#[test]
+fn a_reload_keeps_endpoint_health_unless_the_health_block_changed() {
+    let log = Arc::new(ResetLog::default());
+    let sink = Arc::clone(&log);
+    let f = fixture_full(
+        Box::new(prepare_generation),
+        Duration::from_secs(30),
+        move |_| sink,
+    );
+    *f.next.lock().unwrap() = Ok(doc_with_health(60_000));
+    assert_eq!(f.reloader.reload(Trigger::Admin, false).result(), "ok");
+    assert!(
+        log.0.lock().unwrap().is_empty(),
+        "gaining health is not a reset"
+    );
+    let state = Arc::clone(&f.store.load().health().backend(0).unwrap().states()[0]);
+    assert!(
+        state
+            .record_passive(
+                PassiveOutcome::Failure(Cause::Connect),
+                None,
+                Instant::now()
+            )
+            .is_some()
+    );
+
+    // Same health block, another route path: the ejection is carried over.
+    let mut moved = doc_with_health(60_000);
+    moved["spec"]["routes"][0]["matches"][0]["path"]["value"] = json!("/v2");
+    *f.next.lock().unwrap() = Ok(moved);
+    assert_eq!(f.reloader.reload(Trigger::Admin, false).result(), "ok");
+    let kept = f.store.load();
+    assert!(Arc::ptr_eq(
+        &state,
+        &kept.health().backend(0).unwrap().states()[0]
+    ));
+    assert!(log.0.lock().unwrap().is_empty());
+
+    // A changed passive block resets the endpoint, with one state_reset.
+    *f.next.lock().unwrap() = Ok(doc_with_health(59_000));
+    assert_eq!(f.reloader.reload(Trigger::Admin, false).result(), "ok");
+    let fresh = f.store.load();
+    assert!(!Arc::ptr_eq(
+        &state,
+        &fresh.health().backend(0).unwrap().states()[0]
+    ));
+    assert_eq!(
+        fresh
+            .health()
+            .backend(0)
+            .unwrap()
+            .status(Instant::now())
+            .healthy,
+        1
+    );
+    assert_eq!(
+        *log.0.lock().unwrap(),
+        [("upstream_health".to_string(), "echo".to_string())]
+    );
 }

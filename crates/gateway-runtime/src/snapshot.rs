@@ -3,11 +3,13 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use gateway_config::{CompiledBackend, CompiledConfig, CompiledRoute, Policy, Problem};
 use gateway_policy::{PolicySet, StateReset};
 
+use crate::health::{HealthReset, HealthTicket, UpstreamHealth};
 use crate::lifecycle::Drain;
 use crate::plugin_step::PluginSet;
 use crate::tls::{CaBundle, backend_cas};
@@ -35,12 +37,15 @@ pub struct Snapshot {
     /// State of every policy bound to a route (JWKS caches, rate-limit
     /// buckets). Owned by the snapshot, never process-global.
     policies: Arc<PolicySet>,
+    /// Upstream health of every backend with `health` (E3); endpoint states
+    /// are shared with other generations by key.
+    health: UpstreamHealth,
     /// Set by the generation tracker when this generation must drain.
     drain: Arc<Drain>,
 }
 
 /// The upstream chosen for one request.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub struct Upstream<'a> {
     pub backend: &'a CompiledBackend,
     pub address: SocketAddr,
@@ -51,6 +56,16 @@ pub struct Upstream<'a> {
     /// without this a connection verified against one backend's CA could be
     /// reused by another backend with the same address and SNI.
     pub pool_key: u64,
+    /// Passive-health bookkeeping of the chosen endpoint (E3); `None` when
+    /// the backend has no `passive` health.
+    pub ticket: Option<HealthTicket>,
+}
+
+/// No backend of the route has a usable endpoint (spec §4.2 step 4).
+#[derive(Debug)]
+pub struct NoHealthyUpstream<'a> {
+    /// The backend the route's weighted pick chose first (access log).
+    pub backend: &'a CompiledBackend,
 }
 
 impl Snapshot {
@@ -60,27 +75,32 @@ impl Snapshot {
     /// `TLS_UNAVAILABLE`, `TLS_INVALID` or `ENDPOINT_UNRESOLVED`.
     pub fn prepare(config: CompiledConfig, generation: u64) -> Result<Self, Problem> {
         let policies = PolicySet::new(&bound_policies(&config));
-        Self::build(config, generation, policies)
+        Self::build(config, generation, policies, None).map(|(snapshot, _)| snapshot)
     }
 
     /// Like `prepare`, carrying over the state of unchanged policies from
-    /// `previous` (rate-limit buckets, JWKS caches), V6b. Returns one
-    /// `StateReset` per policy whose settings changed.
+    /// `previous` (rate-limit buckets, JWKS caches, V6b) and of endpoints
+    /// whose health key is unchanged (E3). Returns one `StateReset` per
+    /// policy whose settings changed and one `HealthReset` per endpoint
+    /// state replaced.
     pub fn prepare_after(
         config: CompiledConfig,
         generation: u64,
         previous: &Snapshot,
-    ) -> Result<(Self, Vec<StateReset>), Problem> {
+    ) -> Result<(Self, Vec<StateReset>, Vec<HealthReset>), Problem> {
         let (policies, resets) =
             PolicySet::carry_over(&bound_policies(&config), Some(previous.policies()));
-        Ok((Self::build(config, generation, policies)?, resets))
+        let (snapshot, health_resets) =
+            Self::build(config, generation, policies, Some(previous.health()))?;
+        Ok((snapshot, resets, health_resets))
     }
 
     fn build(
         config: CompiledConfig,
         generation: u64,
         policies: PolicySet,
-    ) -> Result<Self, Problem> {
+        previous_health: Option<&UpstreamHealth>,
+    ) -> Result<(Self, Vec<HealthReset>), Problem> {
         let cas = backend_cas(&config.backends)?;
         let pool_keys = pool_keys(&config.backends, &cas);
         let policies = Arc::new(policies);
@@ -118,18 +138,24 @@ impl Snapshot {
             .iter()
             .map(|b| WeightedCursor::new(b.endpoints.iter().map(|e| e.weight)))
             .collect();
-        Ok(Self {
-            generation,
-            config,
-            route_cursors,
-            backend_cursors,
-            addresses,
-            cas,
-            pool_keys,
-            plugins: None,
-            policies,
-            drain: Arc::new(Drain::default()),
-        })
+        let (health, health_resets) =
+            UpstreamHealth::carry_over(&config, &addresses, &pool_keys, previous_health);
+        Ok((
+            Self {
+                generation,
+                config,
+                route_cursors,
+                backend_cursors,
+                addresses,
+                cas,
+                pool_keys,
+                plugins: None,
+                policies,
+                health,
+                drain: Arc::new(Drain::default()),
+            },
+            health_resets,
+        ))
     }
 
     /// Attaches the plugin set prepared for this configuration
@@ -155,22 +181,58 @@ impl Snapshot {
         &self.policies
     }
 
+    pub fn health(&self) -> &UpstreamHealth {
+        &self.health
+    }
+
     pub fn drain(&self) -> &Arc<Drain> {
         &self.drain
     }
 
-    /// Picks a backend by the route's weights, then an endpoint by the
-    /// backend's weights. `route` must belong to this snapshot.
-    pub fn pick(&self, route: &CompiledRoute) -> Upstream<'_> {
-        let backend_ref = &route.backend_refs[self.route_cursors[&route.id].next_index()];
-        let index = backend_ref.backend_index;
-        let endpoint = self.backend_cursors[index].next_index();
-        Upstream {
+    /// Picks a backend by the route's weights, then an endpoint of it. A
+    /// backend whose `health` leaves no usable or admittable endpoint is
+    /// skipped, and the pick is repeated over the route's other backends
+    /// with weights renormalised over them, each backend tried at most once
+    /// (spec §4.2; selection before any upstream I/O, not a retry). `Err`
+    /// only when no backend of the route has one. `route` must belong to
+    /// this snapshot.
+    pub fn pick(&self, route: &CompiledRoute) -> Result<Upstream<'_>, NoHealthyUpstream<'_>> {
+        let now = Instant::now();
+        let cursor = &self.route_cursors[&route.id];
+        let first = cursor.next_index();
+        if let Some(upstream) = self.pick_backend(route.backend_refs[first].backend_index, now) {
+            return Ok(upstream);
+        }
+        let mut untried = vec![true; route.backend_refs.len()];
+        untried[first] = false;
+        while let Some(i) = cursor.next_index_among(&untried) {
+            untried[i] = false;
+            if let Some(upstream) = self.pick_backend(route.backend_refs[i].backend_index, now) {
+                return Ok(upstream);
+            }
+        }
+        Err(NoHealthyUpstream {
+            backend: &self.config.backends[route.backend_refs[first].backend_index],
+        })
+    }
+
+    /// An endpoint of backend `index`: by its weights without `health`, or
+    /// through its `HealthSelector`.
+    fn pick_backend(&self, index: usize, now: Instant) -> Option<Upstream<'_>> {
+        let (endpoint, ticket) = match self.health.backend(index) {
+            None => (self.backend_cursors[index].next_index(), None),
+            Some(selector) => {
+                let chosen = selector.pick(now)?;
+                (chosen.index, chosen.ticket)
+            }
+        };
+        Some(Upstream {
             backend: &self.config.backends[index],
             address: self.addresses[index][endpoint],
             ca: self.cas[index].as_ref(),
             pool_key: self.pool_keys[index],
-        }
+            ticket,
+        })
     }
 }
 

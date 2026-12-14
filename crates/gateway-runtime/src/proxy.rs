@@ -279,7 +279,9 @@ impl ProxyHttp for GatewayProxy {
         let index = ctx.route_index.ok_or_else(|| {
             Error::explain(ErrorType::InternalError, "upstream_peer without a route")
         })?;
-        let upstream = snapshot.pick(&snapshot.config().routes[index]);
+        let upstream = snapshot
+            .pick(&snapshot.config().routes[index])
+            .map_err(|_| Error::explain(ErrorType::InternalError, "no healthy upstream"))?;
 
         let tls = upstream.backend.tls.as_ref();
         let sni = tls.map(|t| t.server_name.clone()).unwrap_or_default();
