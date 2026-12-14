@@ -285,6 +285,68 @@ def test_an_unchanged_jwks_cache_is_not_refetched(start_gateway, echo, port, jwk
     assert not stderr_events(gw, "state_reset")
 
 
+def jwks_age(gw) -> float | None:
+    for line in gw.metrics().splitlines():
+        if line.startswith('gatewayd_jwks_age_seconds{policy="jwt"} '):
+            return float(line.rsplit(" ", 1)[1])
+    return None
+
+
+def test_jwks_age_follows_a_carried_cache_and_the_registry_refresh(start_gateway, echo, port, jwks, trust, signing_key):
+    """V6b x V7: a carried cache keeps its `jwks_age_seconds` across a reload
+    (no refetch, no reset to 0), and the process-wide refresher's next fetch
+    of that cache resets the age, once per refresh period."""
+    upstream = echo().address
+
+    def config(idle_ms: int) -> dict:
+        doc = policy_config(port, upstream, [jwt_policy(jwks.url, refresh_seconds=10)], ["jwt"])
+        doc["spec"]["timeouts"]["idle_ms"] = idle_ms
+        return doc
+
+    gw = start_gateway(config(60000), env=trust)
+    token = signing_key.token()
+    wait_for(lambda: get(gw, token).status_code == 200)
+    fetches = jwks.fetches
+    wait_for(lambda: (jwks_age(gw) or 0) >= 1.0)
+    before = jwks_age(gw)
+
+    gw.write_config(config(61000))
+    reload_ok(gw, 2)
+    after = jwks_age(gw)
+    assert jwks.fetches == fetches, "a carried cache is not refetched by a reload"
+    assert after is not None and after >= before, (before, after)
+
+    # The registry refreshes the carried cache once its 10 s period is up.
+    wait_for(lambda: jwks.fetches > fetches, timeout=20)
+    wait_for(lambda: (jwks_age(gw) or 99) < after)
+    assert jwks.fetches == fetches + 1, "one task per cache: one fetch per period"
+
+
+def test_state_reset_lines_follow_the_log_level_the_reload_applies(start_gateway, echo, port):
+    """One `state_reset` line per reset, written at `info` through the level
+    filter, after the reload has applied its own `log_level`."""
+    upstream = echo().address
+
+    def config(burst_a: int, burst_b: int, level: str) -> dict:
+        policies = [limit_policy("a", "client_ip", 1, burst_a), limit_policy("b", "client_ip", 1, burst_b)]
+        doc = policy_config(port, upstream, policies, ["a", "b"])
+        doc["spec"]["telemetry"]["log_level"] = level
+        return doc
+
+    gw = start_gateway(config(50, 50, "info"))
+    # Policy `a` changes and the level becomes `warn`: `a` is reset, but its
+    # line is filtered by the level this reload applies.
+    gw.write_config(config(51, 50, "warn"))
+    reload_ok(gw, 2)
+    # Policy `b` changes and the level is back to `info`: exactly one line,
+    # for `b`. (Filtering by the previous level would log `a` instead.)
+    gw.write_config(config(51, 51, "info"))
+    reload_ok(gw, 3)
+    wait_for(lambda: any(e.get("generation") == 3 for e in stderr_events(gw, "reload")))
+    resets = stderr_events(gw, "state_reset")
+    assert [(e["level"], e["kind"], e["id"]) for e in resets] == [("info", "rate_limit", "b")], resets
+
+
 def test_a_new_unreachable_jwks_url_is_published_and_fails_closed(start_gateway, echo, port, ca, trust, signing_key):
     issued = ca.issue("gone", ["localhost"])
     gone = JwksServer(issued.cert_file, issued.key_file, [signing_key])
