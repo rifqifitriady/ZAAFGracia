@@ -627,3 +627,27 @@ def test_the_compatibility_is_written_only_when_it_changes(
             publish_document(database, payments, doc(generation + 1))
     assert writes == [[]]
     assert rows(database, "SELECT compatibility FROM node_status WHERE node_id = 'edge-1'") == [("compatible",)]
+
+
+def test_a_new_stream_resets_the_active_revision_to_what_the_hello_reports(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    """A restarted node (no disk cache in C2) says in Hello that nothing is active: `/nodes` must
+    not keep showing the revision it ran before the restart as active and converged."""
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    active = "SELECT active_epoch, active_generation, active_sha256 FROM node_status WHERE node_id = 'edge-1'"
+    node = connect_node(running)
+    snapshot = node.snapshot()
+    node.send(apply_result("edge-1", snapshot))
+    wait_until(lambda: rows(database, active) == [(1, 1, snapshot.revision.payload_sha256)])
+    node.close()
+    wait_until(lambda: not running.distributor.sessions.by_node)
+    restarted = connect_node(running)
+    running.wait_open("edge-1")
+    wait_until(lambda: rows(database, active) == [(None, None, None)])
+    restarted.close()
+    wait_until(lambda: not running.distributor.sessions.by_node)
+    connect_node(running, active=snapshot.revision)
+    running.wait_open("edge-1")
+    wait_until(lambda: rows(database, active) == [(1, 1, snapshot.revision.payload_sha256)])
