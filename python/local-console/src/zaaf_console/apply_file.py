@@ -19,6 +19,7 @@ import secrets
 import stat
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -244,6 +245,7 @@ class History:
     """
 
     def __init__(self, state_dir: Path, keep: int = HISTORY_KEEP) -> None:
+        self._state_dir = state_dir
         self._dir = ensure_private_dir(state_dir / HISTORY_DIR)
         self._keep = max(keep, HISTORY_MIN)
         # Temp files left by a crash. Only old ones: another History on this dir may be saving right now.
@@ -255,8 +257,11 @@ class History:
             except OSError:
                 continue
 
-    def save(self, data: bytes, now_ms: int) -> str:
-        """Stores `data` (idempotent for identical bytes) and returns its history id."""
+    def save(self, data: bytes, now_ms: int, *, protect: Iterable[str | None] = ()) -> str:
+        """Stores `data` (idempotent for identical bytes) and returns its history id.
+
+        The prune that follows never deletes the new revision, the one `applied.json` names, or any in `protect`
+        (for example the revision an `inconsistent` result tells the operator to restore)."""
         sha = sha256_hex(data)
         entries = self.list()
         for entry in entries:
@@ -284,7 +289,7 @@ class History:
                 os.close(dir_fd)
         except OSError as error:
             raise ApplyFileError("file_write_failed", "The history revision could not be written.") from error
-        self._prune(history_id)
+        self._prune(history_id, protect)
         return history_id
 
     def load(self, history_id: str) -> bytes:
@@ -322,8 +327,18 @@ class History:
             entries.append(HistoryEntry(history_id, sha256_hex(data), int(history_id[:13])))
         return sorted(entries, key=lambda e: e.history_id, reverse=True)
 
-    def _prune(self, keep_id: str) -> None:
-        """Deletes the oldest revisions beyond the retention count; `keep_id` (just saved) is never one of them."""
-        ordered = sorted(self.list(), key=lambda e: (e.history_id == keep_id, e.history_id), reverse=True)
-        for entry in ordered[self._keep :]:
+    def _prune(self, keep_id: str, protect: Iterable[str | None] = ()) -> None:
+        """Deletes the oldest revisions beyond the retention count. Never deleted: `keep_id` (just saved), the
+        revision `applied.json` names and those in `protect`. They count towards the retention."""
+        protected = {keep_id, *(p for p in protect if p is not None)}
+        try:
+            applied = read_applied(self._state_dir)
+        except ApplyFileError:
+            applied = None  # untrusted: the applier refuses every operation until it is fixed
+        if applied is not None and applied.history_id is not None:
+            protected.add(applied.history_id)
+        entries = self.list()  # newest first
+        kept = sum(1 for e in entries if e.history_id in protected)
+        others = [e for e in entries if e.history_id not in protected]
+        for entry in others[max(0, self._keep - kept) :]:
             (self._dir / f"{entry.history_id}.json").unlink(missing_ok=True)

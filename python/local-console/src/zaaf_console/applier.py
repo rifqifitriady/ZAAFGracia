@@ -309,11 +309,15 @@ class Applier:
         try:
             now = self._now_ms()
             # History first: once the live file holds the new bytes, both revisions are already stored.
+            # Prune never deletes the revision applied.json names, nor the previous one: an `inconsistent`
+            # result tells the operator to restore it (Task 4 review I3).
             run.previous_history = self._history.save(run.old, now)
             if run.applied is None:
                 run.applied = Applied(0, run.old_sha, run.previous_history, run.generation_before, now, "ok")
                 write_applied(self._state_dir, run.applied)
-            run.new_history = self._history.save(op.data, now)
+            run.new_history = self._history.save(
+                op.data, now, protect={run.previous_history, run.applied.history_id},
+            )
             self._note_durability(run, self._live.replace(op.data, expected_sha256=run.old_sha))
         except ApplyFileError as error:
             # The live file still holds the old bytes: close the audit pair, then refuse like a precondition.

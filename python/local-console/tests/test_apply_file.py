@@ -218,6 +218,32 @@ def test_prune_never_deletes_the_given_id_even_when_it_sorts_last(tmp_path: Path
     assert oldest_id in kept and len(kept) == 20
 
 
+def _fill(history: History, count: int) -> list[str]:
+    return [history.save(f'{{"n":{i}}}\n'.encode(), now_ms=1_000_000 + i) for i in range(count)]
+
+
+def test_prune_never_deletes_the_revision_applied_json_names(tmp_path: Path) -> None:
+    """Task 4 review I3: `applied.json.history_id` must always exist."""
+    state = tmp_path / "state"
+    history = History(state)
+    ids = _fill(history, 20)
+    oldest = ids[0]
+    write_applied(state, Applied(3, sha256_hex(history.load(oldest)), oldest, 1, 1, "ok"))
+    for i in range(5):
+        history.save(f'{{"later":{i}}}\n'.encode(), now_ms=2_000_000 + i)
+    kept = [e.history_id for e in history.list()]
+    assert oldest in kept and len(kept) == 20  # protected revisions count towards the retention
+
+
+def test_save_never_prunes_the_revisions_it_is_asked_to_protect(tmp_path: Path) -> None:
+    """Task 4 review I3: the revision an `inconsistent` result names (the previous one) survives the save."""
+    history = History(tmp_path / "state")
+    ids = _fill(history, 20)
+    history.save(b'{"new":true}\n', now_ms=3_000_000, protect={ids[0], None})
+    kept = [e.history_id for e in history.list()]
+    assert ids[0] in kept and ids[1] not in kept and len(kept) == 20
+
+
 def test_history_floor_is_five_even_when_asked_for_fewer(tmp_path: Path) -> None:
     history = History(tmp_path / "state", keep=1)
     for i in range(12):
