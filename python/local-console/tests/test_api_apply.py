@@ -4,6 +4,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import os
 import threading
 import uuid
 from pathlib import Path
@@ -848,3 +849,68 @@ def test_a_poll_settles_a_deferred_reconcile(env) -> None:
     env.gateway._load()  # the interrupted reload published
     done = client.get(f"/api/console/apply/{crashed}")
     assert done.status_code == 200 and (done.json()["state"], done.json()["code"]) == ("active", "interrupted")
+
+
+# --- U3a final review I1: a damaged audit line never takes down Apply, Rollback, Adopt or startup ----
+
+
+def test_a_garbled_audit_line_does_not_stop_apply_rollback_or_adopt(env) -> None:
+    client = env.client
+    first = op_id()
+    assert post_apply(client, edit_draft(client, rename_first_route), operation_id=first).status_code == 200
+    audit = env.state / "audit.jsonl"
+    lines = audit.read_bytes().splitlines(keepends=True)
+    lines[0] = lines[0][:40]  # a short write left a partial line; the next record is glued onto it
+    audit.write_bytes(b"".join(lines))
+    applied = post_apply(client, edit_draft(client, lambda d: d["spec"]["routes"][0].update(id="again")))
+    assert applied.status_code == 200 and applied.json()["state"] == "active"
+    history_id = client.get("/api/console/history").json()["entries"][-1]["history_id"]
+    rolled = post_rollback(client, history_id, 2)
+    assert rolled.status_code == 200 and rolled.json()["state"] == "active"
+    adopted = post_adopt(client, 3)
+    assert adopted.status_code == 200
+    assert client.get("/api/console/activity").status_code == 200
+    assert client.get(f"/api/console/apply/{op_id()}").status_code == 404
+    assert post_apply(client, 2, operation_id=first).json()["state"] == "active"  # still replayed
+    assert not client.app.state.services.apply.audit.verify()
+
+
+def test_a_torn_last_audit_line_does_not_stop_the_console_starting(env) -> None:
+    client = env.client
+    first = op_id()
+    assert post_apply(client, edit_draft(client, rename_first_route), operation_id=first).status_code == 200
+    audit = env.state / "audit.jsonl"
+    audit.write_bytes(audit.read_bytes()[:-30])  # power loss during the `finished` write
+    client = env.restart()
+    applied = post_apply(client, edit_draft(client, lambda d: d["spec"]["routes"][0].update(id="again")))
+    assert applied.status_code == 200 and applied.json()["state"] == "active"
+    assert client.app.state.services.apply.audit.verify()
+
+
+def test_a_short_audit_write_is_refused_and_leaves_nothing_behind(env, monkeypatch) -> None:
+    """The disk filled up during the `started` write: nothing is written to the live file or the log."""
+    import errno
+
+    import zaaf_console.audit as audit_module
+
+    client = env.client
+    assert post_apply(client, edit_draft(client, rename_first_route)).status_code == 200
+    audit = env.state / "audit.jsonl"
+    before_log, before_live = audit.read_bytes(), env.live.read_bytes()
+    real_write = os.write
+    calls: list[int] = []
+
+    def full_disk(fd: int, data) -> int:
+        calls.append(1)
+        if len(calls) == 1:
+            return real_write(fd, bytes(data)[:20])
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    version = edit_draft(client, lambda d: d["spec"]["routes"][0].update(id="again"))
+    monkeypatch.setattr(audit_module.os, "write", full_disk)
+    refused = post_apply(client, version)
+    monkeypatch.setattr(audit_module.os, "write", real_write)
+    assert refused.status_code == 500 and refused.json()["code"] == "audit_unavailable"
+    assert audit.read_bytes() == before_log and env.live.read_bytes() == before_live
+    assert post_apply(client, version).json()["state"] == "active"
+    assert client.app.state.services.apply.audit.verify()

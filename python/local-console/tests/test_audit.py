@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import stat
 import threading
 from pathlib import Path
@@ -222,3 +223,139 @@ def test_find_outcome_skips_a_write_time_refusal_but_finds_the_retry(tmp_path: P
     log.append({"kind": "apply", "phase": "started", "operation_id": "op-1"})
     log.append({"kind": "apply", "phase": "finished", "state": "active", "operation_id": "op-1", "http_status": 200})
     assert log.find_outcome("op-1")["state"] == "active"
+
+
+# --- U3a final review I1: a damaged or torn line never takes the console down ---------------------
+
+
+def _three_outcomes(tmp_path: Path) -> AuditLog:
+    log = AuditLog(tmp_path)
+    for i in range(3):
+        log.append({"kind": "apply", "phase": "finished", "state": "active", "operation_id": f"op-{i}"})
+    return log
+
+
+def test_readers_skip_a_garbled_middle_line_and_verify_reports_it(tmp_path: Path) -> None:
+    """A short write glued the next record onto a partial line: the readers skip it, verify() fails."""
+    log = _three_outcomes(tmp_path)
+    path = tmp_path / "audit.jsonl"
+    lines = path.read_bytes().splitlines(keepends=True)
+    path.write_bytes(lines[0] + lines[1][:40] + lines[2])  # op-1's partial line, op-2 glued onto it
+    log.append({"kind": "apply", "phase": "finished", "state": "active", "operation_id": "op-3"})
+    assert [r["operation_id"] for r in log.records()] == ["op-3", "op-0"]
+    assert [r["operation_id"] for r in log.query()] == ["op-3", "op-0"]
+    assert log.find_outcome("op-0")["state"] == "active"
+    assert log.find_outcome("op-9") is None
+    assert log.damaged_lines() == 1
+    assert not log.verify()
+
+
+def test_records_that_parse_but_are_not_records_are_skipped(tmp_path: Path) -> None:
+    log = _three_outcomes(tmp_path)
+    path = tmp_path / "audit.jsonl"
+    path.write_bytes(path.read_bytes() + b"[1, 2]\n" + b'{"no": "seq"}\n')
+    assert [r["operation_id"] for r in log.query()] == ["op-2", "op-1", "op-0"]
+    assert log.damaged_lines() == 2
+    assert not log.verify()
+
+
+def test_a_torn_last_line_is_truncated_at_start_and_the_chain_continues(tmp_path: Path) -> None:
+    """A crash during a write left a partial last line: a new instance drops it and continues the chain."""
+    _three_outcomes(tmp_path)
+    path = tmp_path / "audit.jsonl"
+    data = path.read_bytes()
+    path.write_bytes(data[:-30])  # op-2's line is torn
+    log = AuditLog(tmp_path)
+    good = list(log.records())
+    assert [r["operation_id"] for r in good] == ["op-1", "op-0"]
+    entry = log.append({"kind": "apply", "phase": "finished", "state": "active", "operation_id": "op-3"})
+    assert entry["seq"] == good[0]["seq"] + 1 and entry["prev_hash"] == good[0]["hash"]
+    assert log.verify() and log.damaged_lines() == 0
+
+
+def test_a_last_line_missing_only_its_newline_is_kept(tmp_path: Path) -> None:
+    _three_outcomes(tmp_path)
+    path = tmp_path / "audit.jsonl"
+    path.write_bytes(path.read_bytes()[:-1])  # the record is whole, only "\n" was lost
+    log = AuditLog(tmp_path)
+    entry = log.append({"kind": "apply", "phase": "finished", "state": "active", "operation_id": "op-3"})
+    assert [r["operation_id"] for r in log.records()] == ["op-3", "op-2", "op-1", "op-0"]
+    assert entry["seq"] == 4 and log.verify()
+
+
+def test_a_damaged_tail_found_by_a_running_instance_never_glues_the_next_record(tmp_path: Path) -> None:
+    log = _three_outcomes(tmp_path)
+    path = tmp_path / "audit.jsonl"
+    path.write_bytes(path.read_bytes() + b'{"kind": "apply", "pha')  # torn by another writer
+    entry = log.append({"kind": "apply", "phase": "finished", "state": "active", "operation_id": "op-3"})
+    assert [r["operation_id"] for r in log.records()] == ["op-3", "op-2", "op-1", "op-0"]
+    assert entry["seq"] == 4
+    assert log.damaged_lines() == 1
+
+
+def test_a_short_write_is_completed(tmp_path: Path, monkeypatch) -> None:
+    """os.write may write part of the buffer (a regular file on Linux near ENOSPC): append loops."""
+    import zaaf_console.audit as audit_module
+
+    real_write = os.write
+
+    def half_write(fd: int, data: bytes) -> int:
+        return real_write(fd, data[: max(1, len(data) // 2)])
+
+    log = _three_outcomes(tmp_path)
+    monkeypatch.setattr(audit_module.os, "write", half_write)
+    log.append({"kind": "apply", "phase": "finished", "state": "active", "operation_id": "op-3"})
+    monkeypatch.setattr(audit_module.os, "write", real_write)
+    assert [r["operation_id"] for r in log.records()][0] == "op-3"
+    assert log.verify()
+
+
+@pytest.mark.parametrize("failure", ["no_space", "zero"])
+def test_a_failed_write_leaves_the_file_as_it_was(tmp_path: Path, monkeypatch, failure: str) -> None:
+    """A write that cannot complete is cut back to the old size and raised; the chain head does not move."""
+    import errno
+
+    import zaaf_console.audit as audit_module
+
+    real_write = os.write
+    calls: list[int] = []
+
+    def failing_write(fd: int, data: bytes) -> int:
+        calls.append(len(data))
+        if len(calls) == 1:
+            return real_write(fd, data[:25])  # part of the line reaches the disk
+        if failure == "zero":
+            return 0
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    log = _three_outcomes(tmp_path)
+    path = tmp_path / "audit.jsonl"
+    before = path.read_bytes()
+    monkeypatch.setattr(audit_module.os, "write", failing_write)
+    with pytest.raises(OSError):
+        log.append({"kind": "apply", "phase": "finished", "state": "active", "operation_id": "op-3"})
+    monkeypatch.setattr(audit_module.os, "write", real_write)
+    assert path.read_bytes() == before
+    entry = log.append({"kind": "apply", "phase": "finished", "state": "active", "operation_id": "op-4"})
+    assert entry["seq"] == 4 and log.verify()
+
+
+def test_find_outcome_answers_a_new_id_without_rescanning_the_log(tmp_path: Path, monkeypatch) -> None:
+    """The ids with an outcome are indexed once; a new id (every new POST) does not re-read the log."""
+    log = _three_outcomes(tmp_path)
+    assert log.find_outcome("new-1") is None  # builds the index
+    reads: list[int] = []
+    real_snapshot = log._snapshot
+    monkeypatch.setattr(log, "_snapshot", lambda: reads.append(1) or real_snapshot())
+    assert log.find_outcome("new-2") is None
+    log.append({"kind": "apply", "phase": "started", "operation_id": "new-3"})
+    log.append({"kind": "apply", "phase": "finished", "state": "refused", "operation_id": "new-3"})
+    assert log.find_outcome("new-3") is None
+    assert reads == []
+    log.append({"kind": "apply", "phase": "finished", "state": "active", "operation_id": "new-3"})
+    assert log.find_outcome("new-3")["state"] == "active"  # a hit reads the record
+    # Another writer (a stray instance) moved the head: the index is rebuilt from the files.
+    AuditLog(tmp_path).append({"kind": "adopt_base", "phase": "single", "operation_id": "ad-1"})
+    reads.clear()
+    assert log.find_outcome("ad-1")["kind"] == "adopt_base"
+    assert reads
