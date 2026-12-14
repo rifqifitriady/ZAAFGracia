@@ -177,7 +177,8 @@ def _apply_services(
     except BaseException:
         applier.close()
         raise
-    return ApplyServices(live, client, history, audit, applier, RuntimeView(client, live, settings.state_dir)), base
+    runtime = RuntimeView(client, live, settings.state_dir, applied=applier.applied_state, busy=applier.busy)
+    return ApplyServices(live, client, history, audit, applier, runtime), base
 
 
 def create_app(

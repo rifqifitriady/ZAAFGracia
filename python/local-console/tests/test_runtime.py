@@ -170,3 +170,43 @@ def test_status_fields_are_limited_to_the_v6_list(env) -> None:
 
     snapshot = run(env, body)
     assert "secret_extra" not in json.dumps(snapshot)
+
+
+def test_no_drift_is_shown_while_an_operation_runs(env) -> None:
+    """Task 5 review I2: between the live write and the outcome, applied.json still names the old sha."""
+    sock, live, state = env
+    write_applied(state, Applied(3, "a" * 64, None, 1, 0, "ok"))  # what drift looks like mid-apply
+    busy = [True]
+
+    async def main():
+        async with FakeAdmin(sock / "admin.sock") as fake:
+            FakeGateway(fake, live)
+            view = RuntimeView(AdminClient(sock / "admin.sock"), LiveFile(live), state, clock=Clock(),
+                               busy=lambda: busy[0])
+            during = await view.snapshot()
+            busy[0] = False
+            view.invalidate()
+            return during, await view.snapshot()
+
+    during, after = asyncio.run(main())
+    assert during["flags"]["drift"] is False and during["flags"]["file_ahead_of_runtime"] is False
+    assert during["flags"]["apply_in_progress"] is True
+    assert apply_capability(during) == {"enabled": False, "reason": "apply_in_progress"}
+    assert after["flags"]["drift"] is True and after["flags"]["apply_in_progress"] is False
+    assert apply_capability(after)["reason"] == "live_config_drift"
+
+
+def test_the_applied_state_comes_from_the_given_reader(env) -> None:
+    """Task 4 review I1: an applied state the applier holds in memory (applied.json not saved) is used."""
+    sock, live, state = env
+    sha = sha256_hex(live.read_bytes())
+
+    async def main():
+        async with FakeAdmin(sock / "admin.sock") as fake:
+            FakeGateway(fake, live)
+            view = RuntimeView(AdminClient(sock / "admin.sock"), LiveFile(live), state, clock=Clock(),
+                               applied=lambda: Applied(7, sha, None, 1, 0, "ok"))
+            return await view.snapshot()
+
+    snapshot = asyncio.run(main())
+    assert snapshot["applied"]["seq"] == 7 and snapshot["flags"]["in_sync"] is True

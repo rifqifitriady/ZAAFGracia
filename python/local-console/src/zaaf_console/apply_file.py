@@ -226,7 +226,10 @@ def write_applied(state_dir: Path, applied: Applied) -> None:
     """Writes the state atomically. Refuses a record `read_applied` would reject (that would block every apply)."""
     if not _applied_valid(applied):
         raise ApplyFileError("applied_state_invalid", "The applied state to write is not valid.")
-    write_json_private(state_dir / APPLIED_FILE, asdict(applied))
+    try:
+        write_json_private(state_dir / APPLIED_FILE, asdict(applied))
+    except OSError as error:  # ENOSPC, EACCES, EROFS, EDQUOT: coded, and the path is never in str()
+        raise ApplyFileError("file_write_failed", "The applied state could not be saved.") from error
 
 
 @dataclass(frozen=True)
