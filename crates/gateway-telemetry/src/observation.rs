@@ -37,6 +37,10 @@ pub struct Observation<'a> {
     pub jwt_policy: Option<&'a str>,
     pub policy: Option<PolicyOutcome>,
     pub plugin: Option<PluginOutcome>,
+    /// The request was sent a second time, on a new try, after a reused
+    /// pooled upstream connection closed before answering (the gateway's
+    /// only retry). The fields above describe the final try.
+    pub retried: bool,
 }
 
 /// Result of the route's native policies (V4). Reasons are a closed set.

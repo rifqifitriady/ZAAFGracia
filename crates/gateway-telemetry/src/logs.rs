@@ -68,6 +68,9 @@ pub fn access_line(level: LogLevel, obs: &Observation<'_>) -> Option<Value> {
     if path_truncated {
         map.insert("path_truncated".into(), Value::Bool(true));
     }
+    if obs.retried {
+        map.insert("retried".into(), Value::Bool(true));
+    }
     if level == LogLevel::Debug {
         map.insert("stream".into(), Value::Bool(obs.stream));
     }
@@ -131,6 +134,19 @@ mod tests {
         assert_eq!(line["path"], "/api/x");
         assert!(line.get("stream").is_none());
         assert!(line.get("path_truncated").is_none());
+    }
+
+    #[test]
+    fn retried_is_present_only_when_the_request_was_retried() {
+        let plain = access_line(LogLevel::Info, &obs(Some(200), None)).unwrap();
+        assert!(plain.get("retried").is_none());
+        let retried = Observation {
+            retried: true,
+            ..obs(Some(200), None)
+        };
+        let line = access_line(LogLevel::Info, &retried).unwrap();
+        assert_eq!(line["retried"], true);
+        assert_eq!(line["schema"], 1);
     }
 
     #[test]

@@ -58,6 +58,9 @@ pub fn build_server(
         threads,
         grace_period_seconds: Some(GRACE_PERIOD_SECONDS),
         graceful_shutdown_timeout_seconds: Some(SHUTDOWN_TIMEOUT_SECONDS),
+        // At most two tries per request: the one stale-connection retry
+        // (`proxy::stale_reuse_retry`). A fail-safe; the proxy also counts.
+        max_retries: 2,
         ..ServerConf::default()
     };
     let mut server = Server::new_with_opt_and_conf(None, conf);

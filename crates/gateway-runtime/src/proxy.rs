@@ -13,7 +13,7 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::protocols::ALPN;
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
-use pingora::{Error, ErrorSource, ErrorType, Result};
+use pingora::{Error, ErrorSource, ErrorType, Result, RetryType};
 use serde_json::json;
 
 use crate::access_log::AccessLog;
@@ -85,6 +85,11 @@ pub struct RequestCtx {
     /// `upstream_peer` returned until the upstream response head arrived.
     upstream_time: Option<Duration>,
     upstream_status: Option<u16>,
+    /// The one stale-connection retry was granted (see `stale_reuse_retry`).
+    retried: bool,
+    /// The peer of the try that failed, reused by `upstream_peer` for the
+    /// retry so it goes to the same backend endpoint without a new pick.
+    retry_peer: Option<Box<HttpPeer>>,
     _stream_guard: Option<StreamGuard>,
     _permit: Option<InFlightPermit>,
 }
@@ -115,6 +120,8 @@ impl RequestCtx {
             upstream_started: None,
             upstream_time: None,
             upstream_status: None,
+            retried: false,
+            retry_peer: None,
             _stream_guard: None,
             _permit: None,
         }
@@ -261,11 +268,18 @@ impl ProxyHttp for GatewayProxy {
         ctx: &mut RequestCtx,
     ) -> Result<Box<HttpPeer>> {
         let snapshot = Arc::clone(&ctx.snapshot);
+        let timeouts = snapshot.config().native.spec.timeouts;
+        // The stale-connection retry: same endpoint, no new pick, timeouts
+        // capped again to what is left of the total deadline. The timings
+        // keep the first try's start, so `upstream_ms` covers both tries.
+        if let Some(mut peer) = ctx.retry_peer.take() {
+            set_peer_timeouts(&mut peer, &ctx.deadline, ctx.stream, &timeouts);
+            return Ok(peer);
+        }
         let index = ctx.route_index.ok_or_else(|| {
             Error::explain(ErrorType::InternalError, "upstream_peer without a route")
         })?;
         let upstream = snapshot.pick(&snapshot.config().routes[index]);
-        let timeouts = snapshot.config().native.spec.timeouts;
 
         let tls = upstream.backend.tls.as_ref();
         let sni = tls.map(|t| t.server_name.clone()).unwrap_or_default();
@@ -274,20 +288,7 @@ impl ProxyHttp for GatewayProxy {
             return Error::e_explain(ErrorType::InternalError, "TLS backend without an SNI");
         }
         let mut peer = HttpPeer::new(upstream.address, tls.is_some(), sni);
-        let connect = ctx.deadline.cap(Duration::from_millis(timeouts.connect_ms));
-        peer.options.connection_timeout = Some(connect);
-        if ctx.deadline.is_set() {
-            peer.options.total_connection_timeout = Some(connect);
-        }
-        // Pingora 0.9.1 applies one read timeout to the response head and to
-        // every body read, fixed before the request is sent, so a stream
-        // request gets the stream idle limit for both.
-        let read_ms = if ctx.stream {
-            timeouts.stream_idle()
-        } else {
-            timeouts.upstream_header_ms
-        };
-        peer.options.read_timeout = Some(ctx.deadline.cap(Duration::from_millis(read_ms)));
+        set_peer_timeouts(&mut peer, &ctx.deadline, ctx.stream, &timeouts);
         peer.options.idle_timeout = Some(Duration::from_millis(timeouts.idle_ms));
         // `verify_cert` and `verify_hostname` keep Pingora's default (true);
         // a non-empty SNI is what turns verification on.
@@ -361,7 +362,8 @@ impl ProxyHttp for GatewayProxy {
         _ctx: &mut RequestCtx,
         mut e: Box<Error>,
     ) -> Box<Error> {
-        // Retries are off in V2.
+        // A new connection that fails (refused, timeout, TLS) is never
+        // retried: only a reused one can be stale (`error_while_proxy`).
         e.set_retry(false);
         e
     }
@@ -369,13 +371,28 @@ impl ProxyHttp for GatewayProxy {
     fn error_while_proxy(
         &self,
         peer: &HttpPeer,
-        _session: &mut Session,
+        session: &mut Session,
         e: Box<Error>,
-        _ctx: &mut RequestCtx,
-        _client_reused: bool,
+        ctx: &mut RequestCtx,
+        client_reused: bool,
     ) -> Box<Error> {
+        let retry = stale_reuse_retry(&RetryFacts {
+            reused_only: e.retry == RetryType::ReusedOnly,
+            client_reused,
+            idempotent: session.req_header().method.is_idempotent(),
+            retry_buffer_truncated: session.as_ref().retry_buffer_truncated(),
+            body_bytes_read: session.body_bytes_read(),
+            response_started: ctx.upstream_status.is_some() || session.response_written().is_some(),
+            stream: ctx.stream || session.was_upgraded(),
+            already_retried: ctx.retried,
+            deadline_expired: ctx.deadline.expired(),
+        });
         let mut e = e.more_context(format!("peer: {peer}"));
-        e.set_retry(false);
+        e.set_retry(retry);
+        if retry {
+            ctx.retried = true;
+            ctx.retry_peer = Some(Box::new(peer.clone()));
+        }
         e
     }
 
@@ -440,6 +457,7 @@ impl ProxyHttp for GatewayProxy {
             jwt_policy: ctx.identity.as_ref().map(|i| i.policy_id.as_str()),
             policy: ctx.policy_outcome,
             plugin: ctx.plugin_outcome,
+            retried: ctx.retried,
         };
         self.telemetry.observe(&obs);
         if let Some(line) = access_line(events::level().into(), &obs) {
@@ -456,6 +474,72 @@ fn policy_outcome(rejection: &Rejection) -> PolicyOutcome {
         Rejection::KeysUnavailable => PolicyOutcome::Unavailable,
         Rejection::RateLimited { .. } => PolicyOutcome::RateLimited,
     }
+}
+
+/// What `error_while_proxy` knows about a failed try.
+#[derive(Debug, Clone, Copy)]
+struct RetryFacts {
+    /// Pingora marked the error `RetryType::ReusedOnly`: reading the
+    /// response head hit end-of-stream or an OS-level read error, the
+    /// typical failure of a pooled connection the upstream had closed.
+    reused_only: bool,
+    /// The try used a connection taken from the pool.
+    client_reused: bool,
+    /// GET, HEAD, OPTIONS, TRACE, PUT or DELETE (`Method::is_idempotent`).
+    idempotent: bool,
+    /// More request body was read than Pingora's retry buffer holds.
+    retry_buffer_truncated: bool,
+    /// Request body bytes read from the client so far.
+    body_bytes_read: usize,
+    /// The upstream response head arrived, or a response was written.
+    response_started: bool,
+    /// A WebSocket, gRPC or SSE request, or an upgraded connection.
+    stream: bool,
+    /// This request already had its one retry.
+    already_retried: bool,
+    deadline_expired: bool,
+}
+
+/// The gateway's only retry: once, for a request whose reused pooled
+/// connection was closed by the upstream before a response head arrived,
+/// and before any request body byte was read. The first four conditions are Pingora 0.9.1's own
+/// default (`ProxyHttp::error_while_proxy`: idempotent method, untruncated
+/// retry buffer, `ReusedOnly` resolved by `client_reused`); the rest narrow
+/// it. Every other failure keeps retries off.
+fn stale_reuse_retry(f: &RetryFacts) -> bool {
+    f.reused_only
+        && f.client_reused
+        && f.idempotent
+        && !f.retry_buffer_truncated
+        && f.body_bytes_read == 0
+        && !f.response_started
+        && !f.stream
+        && !f.already_retried
+        && !f.deadline_expired
+}
+
+/// Connect and read timeouts of a try, capped to what is left of the total
+/// deadline.
+fn set_peer_timeouts(
+    peer: &mut HttpPeer,
+    deadline: &Deadline,
+    stream: bool,
+    timeouts: &gateway_config::Timeouts,
+) {
+    let connect = deadline.cap(Duration::from_millis(timeouts.connect_ms));
+    peer.options.connection_timeout = Some(connect);
+    if deadline.is_set() {
+        peer.options.total_connection_timeout = Some(connect);
+    }
+    // Pingora 0.9.1 applies one read timeout to the response head and to
+    // every body read, fixed before the request is sent, so a stream
+    // request gets the stream idle limit for both.
+    let read_ms = if stream {
+        timeouts.stream_idle()
+    } else {
+        timeouts.upstream_header_ms
+    };
+    peer.options.read_timeout = Some(deadline.cap(Duration::from_millis(read_ms)));
 }
 
 /// Downstream write timeout: a stream may stay quiet for `stream_idle_ms`;
@@ -678,8 +762,8 @@ fn next_request_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        RequestCtx, admit, classify, has_dot_segment, is_stream_request,
-        sanitize_forwarding_headers, tls_sni_is_valid,
+        RequestCtx, RetryFacts, admit, classify, has_dot_segment, is_stream_request,
+        sanitize_forwarding_headers, stale_reuse_retry, tls_sni_is_valid,
     };
     use crate::limits::InFlight;
     use crate::snapshot::Snapshot;
@@ -797,6 +881,98 @@ mod tests {
         }
         let timeout = Error::explain(ErrorType::TLSHandshakeTimedout, "slow").into_up();
         assert_eq!(classify(&timeout), (504, "upstream_timeout"));
+    }
+
+    /// A GET whose reused pooled connection closed before any response.
+    fn stale_get() -> RetryFacts {
+        RetryFacts {
+            reused_only: true,
+            client_reused: true,
+            idempotent: true,
+            retry_buffer_truncated: false,
+            body_bytes_read: 0,
+            response_started: false,
+            stream: false,
+            already_retried: false,
+            deadline_expired: false,
+        }
+    }
+
+    #[test]
+    fn a_stale_reused_connection_is_retried() {
+        assert!(stale_reuse_retry(&stale_get()));
+    }
+
+    #[test]
+    fn every_other_failure_is_not_retried() {
+        let base = stale_get();
+        for (name, facts) in [
+            (
+                "not ReusedOnly (timeout, TLS, write error, ...)",
+                RetryFacts {
+                    reused_only: false,
+                    ..base
+                },
+            ),
+            (
+                "fresh connection",
+                RetryFacts {
+                    client_reused: false,
+                    ..base
+                },
+            ),
+            (
+                "POST or PATCH",
+                RetryFacts {
+                    idempotent: false,
+                    ..base
+                },
+            ),
+            (
+                "retry buffer truncated",
+                RetryFacts {
+                    retry_buffer_truncated: true,
+                    ..base
+                },
+            ),
+            (
+                "request body already read and sent",
+                RetryFacts {
+                    body_bytes_read: 1,
+                    ..base
+                },
+            ),
+            (
+                "response already started",
+                RetryFacts {
+                    response_started: true,
+                    ..base
+                },
+            ),
+            (
+                "stream or upgrade",
+                RetryFacts {
+                    stream: true,
+                    ..base
+                },
+            ),
+            (
+                "second failure",
+                RetryFacts {
+                    already_retried: true,
+                    ..base
+                },
+            ),
+            (
+                "total deadline over",
+                RetryFacts {
+                    deadline_expired: true,
+                    ..base
+                },
+            ),
+        ] {
+            assert!(!stale_reuse_retry(&facts), "{name}");
+        }
     }
 
     #[test]
