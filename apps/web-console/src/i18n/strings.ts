@@ -474,6 +474,51 @@ export const strings = {
     failed: 'Apply failed.',
   },
 
+  // What the Apply / Rollback dialog and result card say beyond the U3 brief copy (API contract §1–§6).
+  applyOutcome: {
+    // §6: a dropped answer after the POST is not a failure; the file may already be written.
+    checking: 'Checking the result…',
+    unresolved: 'Outcome unknown — check Activity',
+    unresolvedDetail:
+      'No answer came back. The live file may already be written and the gateway reloaded; nothing confirms it either way yet.',
+    noRecord:
+      'The console has no record of this request: it was not received, or it was refused before anything was written.',
+    retrySafe: 'Trying again is safe: the retry reuses this request, so the console never applies it twice.',
+    stillRunning: 'The operation is still running. Check again in a moment.',
+    checkAgain: 'Check again',
+    close: 'Close',
+    rollbackProgress: 'Rollback in progress',
+    refused: (code: string) => `The console refused the request (${code}). Nothing was written.`,
+    bindMounted: 'The live file is bind-mounted and cannot be replaced. Nothing was written.',
+    liveDirUnavailable: 'The live configuration directory is not available. Nothing was written.',
+    rollbackConflict: 'The applied configuration changed since the history was loaded. Close this dialog and review the history again.',
+    rollbackTitle: 'Roll back the live gateway?',
+    rollbackBody: (savedAt: string, sha: string) =>
+      `The live file goes back to the revision saved ${savedAt} (sha256 ${sha}) and the gateway will reload.`,
+    resultTitle: { apply: 'Apply result', rollback: 'Rollback result' },
+    generation: 'Generation',
+    generationChange: (before: number | null, after: number | null) => `${before ?? '—'} → ${after ?? '—'}`,
+    sha: 'Written sha256',
+    previousSha: 'Previous sha256',
+    reason: 'Reason',
+    // §5: the result `code` on rejected, unknown and inconsistent results.
+    codes: {
+      busy: 'The gateway was busy with other reloads and did not take this one.',
+      reload_not_applied: 'The gateway did not load the new file.',
+      CONFIG_INVALID: 'The gateway refused the configuration as invalid.',
+      RESTART_REQUIRED: 'The change needs a gateway restart; a reload cannot load it.',
+      reload_in_progress: 'Another reload was already running in the gateway.',
+      prepare_timeout: 'The gateway took too long to prepare the new configuration.',
+      not_ready: 'The gateway was not ready.',
+      shutting_down: 'The gateway was shutting down.',
+      internal: 'The gateway reported an internal error.',
+      socket_error: 'The connection to the gateway admin socket broke during the reload.',
+      revert_failed: 'Restoring the previous file failed.',
+    } as Record<string, string>,
+    codeFallback: (code: string) => `The gateway reported ${code}.`,
+    openActivity: 'Open Activity',
+  },
+
   configuration: {
     title: 'Configuration',
     reviewTab: 'Review & apply',
@@ -490,6 +535,11 @@ export const strings = {
     columns: { saved: 'Saved', sha: 'sha256', current: 'Current', action: 'Action' },
     current: 'Current',
     rollBack: 'Roll back',
+    diffLoading: 'Loading the changes…',
+    diffFailed: 'The changes could not be loaded.',
+    historyFailed: 'The history could not be loaded.',
+    pointer: 'Pointer',
+    tabs: 'Configuration views',
   },
 
   gateways: {
@@ -508,6 +558,14 @@ export const strings = {
     active: 'Active (runtime)',
     inSync: 'In sync',
     outOfSync: 'Not in sync',
+    loading: 'Loading the gateway status…',
+    failed: 'The gateway status could not be loaded.',
+    runtimeTitle: 'Running gateway',
+    statesTitle: 'Draft, desired and active',
+    statesCaption: 'What is edited, written and running',
+    draftVersion: (version: number) => `Saved draft v${version}`,
+    unreachableReason: (reason: string) => `Gateway unreachable (${reason})`,
+    notReadyReasons: (reasons: string) => `Gateway not ready (${reasons})`,
   },
 
   activity: {
@@ -518,6 +576,18 @@ export const strings = {
     filterKind: 'Event',
     filterState: 'Result',
     all: 'All',
+    kinds: {
+      apply: 'Apply',
+      rollback: 'Rollback',
+      adopt_base: 'Adopt live file',
+      apply_refused: 'Apply refused',
+      reauth_failed: 'Password check failed',
+    } as Record<string, string>,
+    loading: 'Loading activity…',
+    failed: 'The activity log could not be loaded.',
+    loadOlder: 'Load older events',
+    noOlder: 'No older events.',
+    filters: 'Filter events',
   },
 
   banners: {
