@@ -316,7 +316,9 @@ async def _offer(d: Distributor, session: Session, snapshot: SetSnapshot, contex
         return None
     session.newest = (snapshot.epoch, snapshot.generation)
     missing = missing_for(snapshot, session.hello)
-    await d.status.compatibility(session, missing)
+    if missing != session.missing:  # only a change is written, never one write per offer
+        await d.status.compatibility(session, missing)
+        session.missing = missing
     if missing:
         session.waiting = None  # the newest generation supersedes an older waiting one
         return None

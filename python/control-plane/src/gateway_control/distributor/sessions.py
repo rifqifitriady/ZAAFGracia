@@ -97,6 +97,8 @@ class Session:
     newest: tuple[int, int] | None = None
     # `node_status.connected_at` written on accept; the close write only touches that row version.
     connected_at: datetime | None = None
+    # The `missing_capabilities` this stream last wrote; None before its first write.
+    missing: list[str] | None = None
 
     def is_new(self, snapshot: SetSnapshot) -> bool:
         return self.newest is None or (snapshot.epoch, snapshot.generation) > self.newest
