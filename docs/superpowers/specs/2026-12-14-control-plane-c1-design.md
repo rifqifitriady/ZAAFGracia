@@ -25,7 +25,7 @@ Scope: v0.2 (milestone M2, managed mode) starts with two parallel tracks: **C1**
 
 Files: `python/control-plane/{pyproject.toml,requirements.lock,requirements-build.in,README.md}`, `src/gateway_control/{app,cli,settings,auth,rbac,validate,publish,audit,problems,logs}.py`, `src/gateway_control/store/{pool,sets,drafts,validations,revisions,roles,audit,outbox,migrate}.py`, `src/gateway_control/migrations/0001_initial.sql` (package data, so an installed service can migrate itself), `tests/`.
 
-**CLI.** `gateway-control serve --config FILE` and `gateway-control migrate --config FILE [--check]`. Exit codes mirror `gatewayd`: 0 ok, 1 `--check` found pending migrations, 2 invalid config or arguments, 3 database unreachable within 10 s or schema not at the latest migration (`serve` never migrates by itself).
+**CLI.** `gateway-control serve --config FILE` and `gateway-control migrate --config FILE [--check]`. Exit codes mirror `gatewayd`: 0 ok, 1 `--check` found pending migrations, 2 invalid config or arguments, 3 database unreachable within 10 s, schema not at the latest migration, any other database error (`database_error: <class> (SQLSTATE …)`, never the server message or DSN) or an unknown recorded migration (`migration_unknown`) (`serve` never migrates by itself).
 
 **Config file** (JSON, read once at startup, unknown keys rejected, exit 2 on any error):
 
