@@ -81,8 +81,6 @@ class _Servicer(rpc.ConfigurationServiceServicer):
                 except TimeoutError:
                     sequence += 1
                     message = pb.ControlMessage(heartbeat=pb.Heartbeat(sequence=sequence))
-                if message is None:
-                    await context.abort(grpc.StatusCode.UNAVAILABLE, "closed_by_test")
                 await context.write(message)
         finally:
             self.fake._connected.clear()
@@ -101,7 +99,8 @@ class FakeControlPlane:
         started = threading.Event()
         self._thread = threading.Thread(target=self._run, args=(ca, server, started), daemon=True)
         self._thread.start()
-        started.wait(10)
+        if not started.wait(10):
+            raise RuntimeError("the fake control plane did not start within 10 s")
 
     def _run(self, ca: TestCa, server: Issued, started: threading.Event) -> None:
         asyncio.set_event_loop(self._loop)
@@ -128,12 +127,6 @@ class FakeControlPlane:
         assert self._connected.wait(timeout), "no node is connected"
         outbound = self._outbound
         self._call(outbound.put(pb.ControlMessage(snapshot=message)))
-
-    def close_stream(self, timeout: float = 30) -> None:
-        """Ends the open stream with UNAVAILABLE; the node reconnects."""
-        assert self._connected.wait(timeout), "no node is connected"
-        outbound = self._outbound
-        self._call(outbound.put(None))
 
     def hello(self, timeout: float = 30) -> pb.Hello:
         return self.hellos.get(timeout=timeout)
