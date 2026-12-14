@@ -6,6 +6,7 @@ that no request is ever replayed (README "Upstream health")."""
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -251,6 +252,40 @@ def test_a_half_open_unit_is_released_at_the_response_head(start_gateway, contro
             assert second.status_code == 200, second.text
             slow.read()
     assert wait_for(lambda: events(gw, "endpoint_recovered", endpoint=only.address, reason="passive"))
+
+
+def test_a_client_abort_before_the_head_returns_the_half_open_unit(start_gateway, controlled, port):
+    only = controlled("only")
+    pool = with_health(backend("pool", only.address), passive={"consecutive_failures": 1, "ejection_ms": 1000, "half_open_requests": 1})
+    # upstream_header_ms is far above the test's own timings, so a unit that came back only when the
+    # header timeout fired would fail the 5 s bound below.
+    gw = start_gateway(make_config(port, [pool], timeouts={"upstream_header_ms": 20000}))
+    with httpx.Client(timeout=10) as client:
+        event = eject_passively(gw, client, only)
+        time.sleep(event["ejection_ms"] / 1000 + 0.3)
+        ejections = len(events(gw, "endpoint_ejected", endpoint=only.address))
+        # The one half-open request reaches the upstream, which never answers; the client leaves
+        # before any response head.
+        only.set("hang")
+        with socket.create_connection(("127.0.0.1", gw.port), timeout=5) as raw:
+            raw.sendall(b"GET /api/abort HTTP/1.1\r\nHost: api.localhost\r\n\r\n")
+            assert wait_for(lambda: only.requests(prefix="/api/abort") == 1, timeout=10), "the half-open request never arrived"
+        # The aborted request is neither success nor failure: the unit is back, the endpoint is
+        # still half-open (not ejected again, not stuck) and the next request is admitted.
+        only.set("ok")
+        deadline = time.monotonic() + 5
+        while True:
+            response = get(client, gw, "/api/after")
+            if response.status_code == 200 or time.monotonic() >= deadline:
+                break
+            assert response.json()["code"] == "no_healthy_upstream", response.text
+            time.sleep(0.1)
+        assert response.status_code == 200, response.text
+    assert wait_for(lambda: events(gw, "endpoint_recovered", endpoint=only.address, reason="passive"))
+    assert len(events(gw, "endpoint_ejected", endpoint=only.address)) == ejections, "the abort was counted as a failure"
+    status, body = gw.admin("GET", "/v1/status")
+    assert status == 200
+    assert body["upstream_health"] == [{"backend": "pool", "endpoints": 1, "healthy": 1, "half_open": 0, "ejected": 0, "excluded": 0}]
 
 
 def test_max_ejected_percent_keeps_the_oldest_ejected_endpoint_in_traffic(start_gateway, controlled, port):
