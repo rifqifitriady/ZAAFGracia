@@ -98,6 +98,10 @@ def test_expiry_is_checked_with_30_seconds_of_skew(verifier: TokenVerifier, issu
         ({"sub": None}, "missing_claim"),
         ({"sub": ""}, "missing_claim"),
         ({"sub": "x" * 256}, "missing_claim"),
+        ({"sub": "eve\x00"}, "missing_claim"),
+        ({"sub": "eve\x1f"}, "missing_claim"),
+        ({"sub": "eve\x7f"}, "missing_claim"),
+        ({"sub": "eve\ud800"}, "missing_claim"),
         ({"exp": None}, "missing_claim"),
         ({"aud": None}, "missing_claim"),
     ],
@@ -166,6 +170,13 @@ def test_an_unknown_kid_refreshes_once_then_is_rejected(issuer: FakeIssuer, cloc
     assert issuer.jwks_fetches == 2
     assert reason(verifier, issuer.token(SigningKey("rotated-2"))) == "unknown_kid"
     assert issuer.jwks_fetches == 2  # a second unknown kid within 30 s causes no fetch
+
+
+def test_a_kid_is_only_valid_for_its_own_key_type(verifier: TokenVerifier, issuer: FakeIssuer, rsa_key: SigningKey, ec_key: SigningKey) -> None:
+    assert reason(verifier, issuer.token(rsa_key, header={"kid": ec_key.kid})) == "unknown_kid"
+    assert reason(verifier, issuer.token(ec_key, header={"kid": rsa_key.kid})) == "unknown_kid"
+    assert verify(verifier, issuer.token(ec_key)).subject == "alice"
+    assert verify(verifier, issuer.token(rsa_key)).subject == "alice"
 
 
 def test_a_rotated_key_is_picked_up_by_that_refresh(issuer: FakeIssuer, clock: FakeClock, rsa_key: SigningKey) -> None:

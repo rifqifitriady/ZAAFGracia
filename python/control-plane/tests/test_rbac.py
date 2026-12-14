@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
 import pytest
-from conftest import FakeIssuer, execute, insert_set, rows
+from conftest import FakeIssuer, execute, insert_set, rows, run_app
 from fastapi.testclient import TestClient
 from oidc_issuer import SigningKey
 
 from gateway_control.auth import Principal
 from gateway_control.rbac import Caller, claim_values, mapped_role, max_role, meets
+from gateway_control.store import audit as audit_store
 from gateway_control.store.sets import DeploymentSet
 
 PAYMENTS = DeploymentSet(UUID(int=1), "payments", datetime.now(UTC))
@@ -225,3 +227,139 @@ def test_role_assignment_lists_are_scoped_to_where_the_caller_is_admin(client: T
 
 def create_named(client: TestClient, admin: dict[str, str], name: str) -> str:
     return client.post("/api/v1/deployment-sets", json={"name": name}, headers=admin).json()["id"]
+
+
+# --- control characters in free text (review I1) -------------------------------------------------
+
+BAD_TEXT = ["a\x00b", "a\x1fb", "a\x7fb", "a\nb", "\x00"]
+
+
+@pytest.mark.parametrize("subject", BAD_TEXT)
+def test_control_characters_in_a_subject_are_422(client: TestClient, database: str, token_for: Callable[..., dict[str, str]], subject: str) -> None:
+    admin = token_for("root", "gc-admins")
+    put = put_role(client, admin, subject, None, "viewer")
+    assert (put.status_code, put.json()["code"], put.json()["errors"][0]["pointer"]) == (422, "request_invalid", "/subject")
+    delete = client.delete("/api/v1/role-assignments", params={"subject": subject}, headers=admin)
+    assert (delete.status_code, delete.json()["code"]) == (422, "request_invalid")
+    listed = client.get("/api/v1/role-assignments", params={"subject": subject}, headers=admin)
+    assert (listed.status_code, listed.json()["code"]) == (422, "request_invalid")
+    assert rows(database, "SELECT count(*) FROM role_assignments") == [(0,)]
+
+
+def test_a_lone_surrogate_in_a_subject_is_422(client: TestClient, token_for: Callable[..., dict[str, str]]) -> None:
+    body = b'{"subject": "eve\\ud800", "set_id": null, "role": "admin"}'
+    response = client.put("/api/v1/role-assignments", content=body, headers={**token_for("root", "gc-admins"), "Content-Type": "application/json"})
+    assert (response.status_code, response.json()["code"]) == (422, "request_invalid")
+
+
+def test_a_non_admin_control_character_attempt_is_refused_without_a_500(client: TestClient, token_for: Callable[..., dict[str, str]]) -> None:
+    eve = token_for("eve", "gc-publishers")
+    assert put_role(client, eve, "eve\x00", None, "admin").status_code == 422
+    assert client.delete("/api/v1/role-assignments", params={"subject": "root\x00"}, headers=eve).status_code == 422
+
+
+def test_a_denied_attempt_is_audited_even_when_its_details_cannot_be_stored(
+    client: TestClient, database: str, token_for: Callable[..., dict[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_insert = audit_store.insert
+
+    async def insert_with_a_nul(conn: Any, **row: Any) -> None:
+        if "subject" in row["details"]:
+            row["details"] = {**row["details"], "subject": "eve\x00"}  # PostgreSQL cannot store this
+        await real_insert(conn, **row)
+
+    monkeypatch.setattr(audit_store, "insert", insert_with_a_nul)
+    eve = token_for("eve", "gc-publishers")
+    put = put_role(client, eve, "bob", None, "admin")
+    delete = client.delete("/api/v1/role-assignments", params={"subject": "bob"}, headers=eve)
+    assert (put.status_code, delete.status_code) == (403, 403)
+    assert [(r[0], r[3], r[4]) for r in audit_rows(database, "role_assignment.put")] == [("eve", "denied", {"problem_code": "forbidden"})]
+    assert [(r[0], r[3], r[4]) for r in audit_rows(database, "role_assignment.delete")] == [("eve", "denied", {"problem_code": "forbidden"})]
+
+
+# --- review M1 and M2 ----------------------------------------------------------------------------
+
+
+def test_a_failure_after_the_insert_still_audits_set_creation(
+    make_client: Callable[..., TestClient], database: str, token_for: Callable[..., dict[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_insert = audit_store.insert
+
+    async def failing_success_row(conn: Any, **row: Any) -> None:
+        if row["result"] == "ok":
+            raise RuntimeError("boom")
+        await real_insert(conn, **row)
+
+    monkeypatch.setattr(audit_store, "insert", failing_success_row)
+    client = make_client(raise_server_exceptions=False)
+    response = client.post("/api/v1/deployment-sets", json={"name": "payments"}, headers=token_for("root", "gc-admins"))
+    assert (response.status_code, response.json()["code"]) == (500, "internal")
+    assert rows(database, "SELECT count(*) FROM deployment_sets") == [(0,)]
+    assert [(r[0], r[2], r[3], r[4]) for r in audit_rows(database, "deployment_set.create")] == [
+        ("root", None, "error", {"name": "payments", "problem_code": "internal"})
+    ]
+
+
+def test_concurrent_first_grants_record_one_new_grant(make_app: Callable[..., Any], database: str, token_for: Callable[..., dict[str, str]]) -> None:
+    admin = token_for("root", "gc-admins")
+
+    async def scenario(http: Any) -> list[int]:
+        calls = [
+            http.put("/api/v1/role-assignments", json={"subject": "bob", "set_id": None, "role": role}, headers=admin)
+            for role in ("viewer", "editor", "publisher") * 4
+        ]
+        return [r.status_code for r in await asyncio.gather(*calls)]
+
+    assert set(asyncio.run(run_app(make_app(), scenario))) == {200}
+    details = [r[4] for r in audit_rows(database, "role_assignment.put")]
+    assert len(details) == 12 and sum("previous_role" not in d for d in details) == 1
+
+
+# --- review M3: authorization edges ---------------------------------------------------------------
+
+
+def test_a_role_on_one_set_gives_nothing_on_another(client: TestClient, token_for: Callable[..., dict[str, str]]) -> None:
+    admin = token_for("root", "gc-admins")
+    create_named(client, admin, "payments")
+    orders = create_named(client, admin, "orders")
+    pay_admin = token_for("pam", "pay-admins")
+    assert client.get(f"/api/v1/deployment-sets/{orders}", headers=pay_admin).status_code == 403
+    assert client.delete("/api/v1/role-assignments", params={"subject": "bob", "set_id": orders}, headers=pay_admin).status_code == 403
+
+
+def test_a_set_override_admin_is_limited_to_its_set_and_loses_it_on_revocation(
+    client: TestClient, database: str, token_for: Callable[..., dict[str, str]]
+) -> None:
+    admin = token_for("root", "gc-admins")
+    payments = create_named(client, admin, "payments")
+    orders = create_named(client, admin, "orders")
+    assert put_role(client, admin, "ann", payments, "admin").status_code == 200
+    ann = token_for("ann")
+    assert put_role(client, ann, "bob", payments, "editor").status_code == 200
+    assert client.delete("/api/v1/role-assignments", params={"subject": "bob", "set_id": payments}, headers=ann).status_code == 204
+    for set_id in (None, orders):
+        assert put_role(client, ann, "bob", set_id, "viewer").status_code == 403
+    # an omitted set_id on DELETE means the global row
+    assert client.delete("/api/v1/role-assignments", params={"subject": "bob"}, headers=ann).status_code == 403
+    unknown = client.delete("/api/v1/role-assignments", params={"subject": "bob", "set_id": "00000000-0000-4000-8000-000000000000"}, headers=ann)
+    assert (unknown.status_code, unknown.json()["code"]) == (404, "deployment_set_not_found")
+    assert [r[3] for r in audit_rows(database, "role_assignment.delete")] == ["ok", "denied"]  # the 404 is not audited
+    assert client.delete("/api/v1/role-assignments", params={"subject": "ann", "set_id": payments}, headers=admin).status_code == 204
+    assert put_role(client, ann, "bob", payments, "editor").status_code == 403
+    assert client.get(f"/api/v1/deployment-sets/{payments}", headers=ann).status_code == 403
+
+
+def test_audit_visibility_follows_overrides(client: TestClient, database: str, token_for: Callable[..., dict[str, str]]) -> None:
+    admin = token_for("root", "gc-admins")
+    payments = create_named(client, admin, "payments")
+    orders = create_named(client, admin, "orders")
+    pay_viewer = token_for("pv", "pay-viewers")
+    seen = lambda headers, **params: sorted({r["set_id"] or "" for r in client.get("/api/v1/audit", params=params, headers=headers).json()["items"]})  # noqa: E731
+    assert seen(pay_viewer, set_id=orders) == []
+    assert seen(pay_viewer) == [payments]
+    put_role(client, admin, "pv", orders, "viewer")
+    assert seen(pay_viewer) == sorted([payments, orders])
+    put_role(client, admin, "pv", None, "viewer")
+    assert "" in seen(pay_viewer)
+    execute(database, "DELETE FROM role_assignments WHERE subject = 'pv' AND set_id IS NULL")
+    assert "" not in seen(pay_viewer)

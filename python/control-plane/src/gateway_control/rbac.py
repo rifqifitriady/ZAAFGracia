@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from gateway_control.audit import AuditEntry, audited, write
 from gateway_control.auth import Principal, require_principal
 from gateway_control.logs import log
-from gateway_control.problems import Problem, read_json
+from gateway_control.problems import CLEAN_TEXT_PATTERN, Problem, read_json
 from gateway_control.services import get_services
 from gateway_control.settings import ROLES
 from gateway_control.store import roles as roles_store
@@ -148,7 +148,7 @@ router = APIRouter(prefix="/api/v1")
 
 class AssignmentBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    subject: str = Field(min_length=1, max_length=255)
+    subject: str = Field(min_length=1, max_length=255, pattern=CLEAN_TEXT_PATTERN)
     set_id: UUID | None
     role: Literal["viewer", "editor", "publisher", "admin"]
 
@@ -175,7 +175,7 @@ async def _scope_role(request: Request, caller: Caller, set_id: UUID | None) -> 
 async def list_assignments(
     request: Request,
     caller: Caller = Depends(current_caller),
-    subject: str | None = Query(None, min_length=1, max_length=255),
+    subject: str | None = Query(None, min_length=1, max_length=255, pattern=CLEAN_TEXT_PATTERN),
     set_id: UUID | None = None,
 ) -> dict[str, Any]:
     services = get_services(request)
@@ -211,7 +211,7 @@ async def put_assignment(request: Request, caller: Caller = Depends(current_call
 async def delete_assignment(
     request: Request,
     caller: Caller = Depends(current_caller),
-    subject: str = Query(min_length=1, max_length=255),
+    subject: str = Query(min_length=1, max_length=255, pattern=CLEAN_TEXT_PATTERN),
     set_id: UUID | None = None,
 ) -> Response:
     services = get_services(request)

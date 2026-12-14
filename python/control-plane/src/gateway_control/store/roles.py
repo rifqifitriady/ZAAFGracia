@@ -38,6 +38,11 @@ async def find(conn: Connection, subject: str | None, set_id: UUID | None) -> li
 
 async def upsert(conn: Connection, subject: str, set_id: UUID | None, role: str, granted_by: str) -> tuple[Assignment, str | None]:
     """Returns the stored row and the previous role (None when the row is new). Call inside a transaction."""
+    # A row that does not exist yet cannot be locked, so serialise per scope first; otherwise
+    # concurrent first grants all read "no previous role" and the audit trail is wrong.
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s || '/' || coalesce(%s::text, ''), 0))", (subject, set_id)
+    )
     cursor = await conn.execute(
         "SELECT role FROM role_assignments WHERE subject = %s AND set_id IS NOT DISTINCT FROM %s FOR UPDATE",
         (subject, set_id),

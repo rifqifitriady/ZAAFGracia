@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from typing import Any
+from uuid import uuid4
 
+import psycopg
 import pytest
-from conftest import create_set
+from conftest import create_set, rows
 from fastapi.testclient import TestClient
 
-from gateway_control.audit import clean_details, result_for
+from gateway_control.audit import AuditEntry, clean_details, record, result_for
+from gateway_control.store import audit as audit_store
+from gateway_control.store.pool import Database
 
 
 def test_details_are_an_allow_list() -> None:
@@ -61,3 +66,76 @@ def test_audit_filters_and_paging(client: TestClient, token_for: Callable[..., d
     row = query(limit=1)["items"][0]
     assert set(row) == {"id", "ts", "actor", "role", "action", "set_id", "result", "request_id", "details"}
     assert client.get("/api/v1/audit", params={"limit": 201}, headers=admin).status_code == 422
+
+
+@pytest.mark.parametrize("param", ["action", "actor", "result"])
+@pytest.mark.parametrize("value", ["a\x00b", "a\x1fb", "a\x7fb"])
+def test_control_characters_in_audit_filters_are_422(client: TestClient, token_for: Callable[..., dict[str, str]], param: str, value: str) -> None:
+    response = client.get("/api/v1/audit", params={param: value}, headers=token_for("root", "gc-admins"))
+    assert (response.status_code, response.json()["code"]) == (422, "request_invalid")
+    assert param in response.json()["errors"][0]["message"]
+
+
+@pytest.mark.parametrize("before", ["9223372036854775808", "99999999999999999999999"])
+def test_an_audit_cursor_past_bigint_is_422(client: TestClient, token_for: Callable[..., dict[str, str]], before: str) -> None:
+    response = client.get("/api/v1/audit", params={"before": before}, headers=token_for("root", "gc-admins"))
+    assert (response.status_code, response.json()["code"]) == (422, "request_invalid")
+    assert client.get("/api/v1/audit", params={"before": "9223372036854775807"}, headers=token_for("root", "gc-admins")).status_code == 200
+
+
+def test_filters_still_accept_ordinary_text(client: TestClient, token_for: Callable[..., dict[str, str]]) -> None:
+    admin = token_for("root", "gc-admins")
+    response = client.get("/api/v1/audit", params={"actor": "user@example.org|ü 日本", "action": "x.y", "result": ""}, headers=admin)
+    assert (response.status_code, response.json()["items"]) == (200, [])
+
+
+def run_record(database: str, entry: AuditEntry, result: str = "denied") -> None:
+    async def scenario() -> None:
+        db = Database(database)
+        await db.open()
+        try:
+            await record(db, entry, result)
+        finally:
+            await db.close()
+
+    asyncio.run(scenario())
+
+
+def stored(database: str) -> list[tuple[Any, ...]]:
+    return rows(database, "SELECT actor, role, set_id, result, details FROM audit_log ORDER BY id")
+
+
+def test_a_refusal_whose_details_cannot_be_stored_keeps_a_minimal_row(database: str) -> None:
+    entry = AuditEntry("eve", None, "role_assignment.put", None, str(uuid4()), {"subject": "x\x00", "role": "admin", "problem_code": "forbidden"})
+    run_record(database, entry)
+    assert stored(database) == [("eve", None, None, "denied", {"problem_code": "forbidden"})]
+
+
+def test_an_actor_that_cannot_be_stored_is_replaced_in_the_retry(database: str) -> None:
+    entry = AuditEntry("ev\x00e", "viewer", "deployment_set.create", None, str(uuid4()), {"name": "n", "problem_code": "forbidden"})
+    run_record(database, entry)
+    assert stored(database) == [("ev�e", "viewer", None, "denied", {"problem_code": "forbidden"})]
+
+
+def test_a_set_id_that_no_longer_exists_does_not_lose_the_row(database: str) -> None:
+    entry = AuditEntry("root", "admin", "deployment_set.create", uuid4(), str(uuid4()), {"name": "n", "problem_code": "internal"})
+    run_record(database, entry, "error")
+    assert stored(database) == [("root", "admin", None, "error", {"problem_code": "internal"})]
+
+
+def test_a_failure_that_is_not_about_the_row_is_not_retried(database: str, capsys: pytest.CaptureFixture[str]) -> None:
+    calls = 0
+    real = audit_store.insert
+
+    async def broken(conn: Any, **row: Any) -> None:
+        nonlocal calls
+        calls += 1
+        raise psycopg.OperationalError("down")
+
+    audit_store.insert = broken  # type: ignore[assignment]
+    try:
+        run_record(database, AuditEntry("eve", None, "a", None, str(uuid4()), {"problem_code": "forbidden"}))
+    finally:
+        audit_store.insert = real  # type: ignore[assignment]
+    assert calls == 1 and stored(database) == []
+    assert '"event":"audit_write_failed"' in capsys.readouterr().err

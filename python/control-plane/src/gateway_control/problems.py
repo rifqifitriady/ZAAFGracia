@@ -13,6 +13,20 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 PROBLEM_MEDIA_TYPE = "application/problem+json"
 MAX_BODY_BYTES = 4_194_304
+# Free text that reaches PostgreSQL or the audit log: no C0 control characters (a NUL cannot be
+# stored in `text` or `jsonb`) and no DEL. Lone surrogates fail pydantic's string check as well.
+CLEAN_TEXT_PATTERN = r"^[^\x00-\x1f\x7f]*$"
+BIGINT_MAX = 2**63 - 1
+
+
+def is_clean_text(value: str) -> bool:
+    """True when `value` has no control character and no lone surrogate (see CLEAN_TEXT_PATTERN)."""
+    return not any(ord(c) < 0x20 or ord(c) == 0x7F or 0xD800 <= ord(c) <= 0xDFFF for c in value)
+
+
+def storable_text(value: str) -> str:
+    """`value` with every character that cannot be stored replaced by U+FFFD."""
+    return "".join("\ufffd" if not is_clean_text(c) else c for c in value)
 
 M = TypeVar("M", bound=BaseModel)
 
@@ -70,7 +84,8 @@ def install_problem_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def on_invalid(request: Request, error: RequestValidationError) -> JSONResponse:
-        # Query and path parameters: messages come from the field rules, never from the values.
+        # Query and path parameters: messages come from the field rules. A few parsers quote one
+        # character of the caller's own input (uuid_parsing); nothing else of it is echoed.
         errors = [
             {"code": str(e["type"]), "pointer": "", "message": f"{e['loc'][-1]}: {e['msg']}"} for e in error.errors()
         ]

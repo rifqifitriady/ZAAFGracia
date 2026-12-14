@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
@@ -25,7 +26,7 @@ from gateway_control import rbac
 from gateway_control.audit import AuditEntry, audited, write
 from gateway_control.auth import KeyCache, TokenVerifier
 from gateway_control.logs import log
-from gateway_control.problems import MAX_BODY_BYTES, Problem, install_problem_handlers, problem_response, read_json
+from gateway_control.problems import BIGINT_MAX, CLEAN_TEXT_PATTERN, MAX_BODY_BYTES, Problem, install_problem_handlers, problem_response, read_json
 from gateway_control.rbac import Caller, SetAccess, current_caller, forbidden, meets, set_access
 from gateway_control.services import Services, get_services
 from gateway_control.settings import SET_NAME_RE, Settings
@@ -200,10 +201,8 @@ async def create_set(request: Request, caller: Caller = Depends(current_caller))
         try:
             async with services.db.connection() as conn, conn.transaction():
                 created = await sets_store.create(conn, body.name)
-                entry.set_id = created.id
-                await write(conn, entry, "ok")
+                await write(conn, replace(entry, set_id=created.id), "ok")
         except psycopg.errors.UniqueViolation:
-            entry.set_id = None
             raise Problem(409, "deployment_set_exists", "A deployment set with this name exists.") from None
     request.state.set_id = str(created.id)
     summary = sets_store.SetSummary(created.id, created.name, created.created_at, 0, 0)
@@ -223,10 +222,10 @@ async def list_audit(
     request: Request,
     caller: Caller = Depends(current_caller),
     set_id: UUID | None = None,
-    action: str | None = Query(None, max_length=64),
-    actor: str | None = Query(None, max_length=255),
-    result: str | None = Query(None, max_length=16),
-    before: int | None = Query(None, ge=1),
+    action: str | None = Query(None, max_length=64, pattern=CLEAN_TEXT_PATTERN),
+    actor: str | None = Query(None, max_length=255, pattern=CLEAN_TEXT_PATTERN),
+    result: str | None = Query(None, max_length=16, pattern=CLEAN_TEXT_PATTERN),
+    before: int | None = Query(None, ge=1, le=BIGINT_MAX),
     limit: int = Query(50, ge=1, le=200),
 ) -> dict[str, Any]:
     async with get_services(request).db.connection() as conn, conn.transaction():
