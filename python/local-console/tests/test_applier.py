@@ -1541,3 +1541,15 @@ def test_a_failing_on_applied_never_changes_the_outcome(env) -> None:
 
     result = scenario(env, body, on_applied=broken)
     assert result["state"] == "active"
+
+
+def test_a_runtime_that_does_not_serve_the_live_file_is_live_file_mismatch(env) -> None:
+    """Contract §8 (U3a final review m4): the refusal code matches the runtime reason."""
+    async def body(applier, gw, live_path, state):
+        gw.active_sha = "f" * 64
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(2, doc("a")))
+        return error.value.status, error.value.code, live_path.read_bytes()
+
+    status, code, written = scenario(env, body)
+    assert (status, code) == (409, "live_file_mismatch") and written == serialise(BASE)
