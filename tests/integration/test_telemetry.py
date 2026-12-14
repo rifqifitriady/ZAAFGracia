@@ -168,6 +168,21 @@ def test_credentials_never_reach_logs_or_metrics(start_gateway, echo, port):
     while not any(line.get("event") == "pingora" for line in gw.lines()):
         assert time.monotonic() < deadline, "no pingora line: the sink was not exercised"
         time.sleep(0.05)
+    # A reload of a file that carries the canary in an invalid value: the
+    # answer, the reload event and /v1/status name codes and pointers only.
+    bad = copy.deepcopy(config)
+    bad["spec"]["backends"][0]["endpoints"][0]["address"] = f"{CANARY}:not-a-port"
+    gw.write_config(bad)
+    status, body = gw.admin("POST", "/v1/reload")
+    assert status == 422, body
+    assert CANARY not in json.dumps(body)
+    status, body = gw.admin("GET", "/v1/status")
+    assert status == 200 and body["last_reload"]["result"] == "invalid", body
+    assert CANARY not in json.dumps(body)
+    deadline = time.monotonic() + 20
+    while not any(line.get("event") == "reload" for line in gw.lines()):
+        assert time.monotonic() < deadline, "no reload line"
+        time.sleep(0.05)
     assert CANARY not in gw.log_path.read_text()
     assert CANARY not in gw.metrics()
 
