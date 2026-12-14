@@ -6,7 +6,7 @@
 //! and stores the keys in the policy's `JwksCache`. Requests only read that
 //! cache: nothing on the request path waits for a fetch. A fetch is due when
 //! nothing has been fetched yet, `refresh_seconds` have passed, or a token
-//! named an unknown `kid`; one task per policy means concurrent triggers
+//! named an unknown `kid`; one task per cache means concurrent triggers
 //! collapse into one fetch. A failed fetch is retried after
 //! `min(refresh_seconds, 5 s)` while the last good keys stay usable until
 //! `max_stale_seconds`.
@@ -43,15 +43,22 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// the last generation using the cache is gone. Dropping the registry closes
 /// the channel, which ends the thread (and with it every task) and joins it.
 pub struct JwksRefreshers {
-    sender: Option<tokio::sync::mpsc::Sender<JwksSource>>,
+    sender: Option<tokio::sync::mpsc::UnboundedSender<JwksSource>>,
     /// Tasks actually running, counted independently of the dedup set.
     running: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl JwksRefreshers {
+    /// Starts the refresher thread. Fails if the thread or its runtime cannot
+    /// be built, so a refresher that never ran is reported at startup rather
+    /// than leaving every JWT policy to fail closed silently.
     pub fn start() -> std::io::Result<Arc<Self>> {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel::<JwksSource>(256);
+        // Unbounded so `add` never blocks and is legal from any context: a
+        // reload thread, or a SIGHUP reload running inside `block_on`. The
+        // volume is bounded by the number of policies per reload.
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<JwksSource>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let live: Arc<Mutex<HashSet<usize>>> = Arc::default();
         let tasks = Arc::clone(&live);
         let running: Arc<AtomicUsize> = Arc::default();
@@ -59,10 +66,17 @@ impl JwksRefreshers {
         let thread = std::thread::Builder::new()
             .name(JWKS_REFRESH_THREAD.into())
             .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
+                let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .expect("build JWKS refresh runtime");
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error.to_string()));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(()));
                 runtime.block_on(async move {
                     let connector = Arc::new(Connector::new(None));
                     while let Some(source) = receiver.recv().await {
@@ -74,17 +88,30 @@ impl JwksRefreshers {
                         if !lock(&tasks).insert(key) {
                             continue;
                         }
-                        let running = RunningGuard::new(&counter);
+                        let guard = TaskGuard::new(&counter, &tasks, key);
                         tokio::spawn(refresh_loop(
                             WeakSource::from(source),
                             Arc::clone(&connector),
-                            Arc::clone(&tasks),
-                            key,
-                            running,
+                            guard,
                         ));
                     }
                 });
             })?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                return Err(std::io::Error::other(format!(
+                    "build JWKS refresh runtime: {error}"
+                )));
+            }
+            Err(_) => {
+                let _ = thread.join();
+                return Err(std::io::Error::other(
+                    "JWKS refresh thread ended at startup",
+                ));
+            }
+        }
         Ok(Arc::new(Self {
             sender: Some(sender),
             running,
@@ -92,12 +119,24 @@ impl JwksRefreshers {
         }))
     }
 
-    /// Starts refreshing every source whose cache has no task yet. Blocking
-    /// send: call from a startup or reload thread, never from the runtime.
+    /// Starts refreshing every source whose cache has no task yet. Never
+    /// blocks, so it may be called from any thread, inside a tokio runtime or
+    /// not.
     pub fn add(&self, sources: Vec<JwksSource>) {
         let Some(sender) = &self.sender else { return };
         for source in sources {
-            let _ = sender.blocking_send(source);
+            if let Err(rejected) = sender.send(source) {
+                // The refresher thread is gone: say so, since this cache will
+                // never be fetched and its policy fails closed.
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "error",
+                        "event": "jwks_refresher_unavailable",
+                        "policy_id": rejected.0.policy_id,
+                    })
+                );
+            }
         }
     }
 
@@ -118,19 +157,33 @@ impl Drop for JwksRefreshers {
     }
 }
 
-/// Counts one running task; decrements when the task ends or is dropped.
-struct RunningGuard(Arc<AtomicUsize>);
+/// Owns one running task's bookkeeping: counts it, and on every exit path
+/// (return, panic, or the task being dropped) removes the task's dedup key and
+/// then decrements the count. The key must go before the task's `Weak` is
+/// released, so the guard is the last parameter of the task, which drops first.
+struct TaskGuard {
+    counter: Arc<AtomicUsize>,
+    live: Arc<Mutex<HashSet<usize>>>,
+    key: usize,
+}
 
-impl RunningGuard {
-    fn new(counter: &Arc<AtomicUsize>) -> Self {
+impl TaskGuard {
+    fn new(counter: &Arc<AtomicUsize>, live: &Arc<Mutex<HashSet<usize>>>, key: usize) -> Self {
         counter.fetch_add(1, Ordering::SeqCst);
-        Self(Arc::clone(counter))
+        Self {
+            counter: Arc::clone(counter),
+            live: Arc::clone(live),
+            key,
+        }
     }
 }
 
-impl Drop for RunningGuard {
+impl Drop for TaskGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        // Key first: once the count shows the task gone, a new cache at the
+        // same address must be accepted.
+        lock(&self.live).remove(&self.key);
+        self.counter.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -157,17 +210,12 @@ impl From<JwksSource> for WeakSource {
     }
 }
 
-async fn refresh_loop(
-    source: WeakSource,
-    connector: Arc<Connector>,
-    live: Arc<Mutex<HashSet<usize>>>,
-    key: usize,
-    _running: RunningGuard,
-) {
+async fn refresh_loop(source: WeakSource, connector: Arc<Connector>, _guard: TaskGuard) {
     let mut next_attempt = Instant::now();
     loop {
+        // The guard removes the dedup key on return while `source` (and so
+        // the allocation) is still alive.
         let Some(cache) = source.cache.upgrade() else {
-            lock(&live).remove(&key);
             return;
         };
         let now = Instant::now();
@@ -405,6 +453,76 @@ mod registry_tests {
         drop(cache);
         wait_for(&registry, 0);
         assert_eq!(registry.live(), 0, "the task ends once the cache is gone");
+    }
+
+    #[test]
+    fn add_is_safe_inside_a_running_runtime() {
+        // A SIGHUP reload calls `add` from inside `runtime.block_on`; a
+        // blocking send would panic there.
+        let registry = JwksRefreshers::start().unwrap();
+        let cache = Arc::new(gateway_policy::JwksCache::new(300, 900));
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                registry.add(vec![source(&cache)]);
+            });
+        wait_for(&registry, 1);
+        assert_eq!(registry.live(), 1);
+    }
+
+    #[test]
+    fn a_carried_cache_keeps_exactly_one_task_across_reloads() {
+        let registry = JwksRefreshers::start().unwrap();
+        let cache = Arc::new(gateway_policy::JwksCache::new(300, 900));
+        // Generation 1.
+        registry.add(vec![source(&cache)]);
+        wait_for(&registry, 1);
+        // Generation 2 carries the same cache; a later reload adds it again
+        // after generation 1 is gone.
+        registry.add(vec![source(&cache)]);
+        std::thread::sleep(Duration::from_millis(600));
+        registry.add(vec![source(&cache)]);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(registry.live(), 1, "no second task for a carried cache");
+    }
+
+    #[test]
+    fn a_new_cache_added_after_an_old_one_died_gets_a_task() {
+        let registry = JwksRefreshers::start().unwrap();
+        // Repeat so the allocator has every chance to hand the new cache the
+        // address of the dead one.
+        for _ in 0..20 {
+            let old = Arc::new(gateway_policy::JwksCache::new(300, 900));
+            registry.add(vec![source(&old)]);
+            wait_for(&registry, 1);
+            assert_eq!(registry.live(), 1);
+            drop(old);
+            wait_for(&registry, 0);
+            assert_eq!(registry.live(), 0, "the old task ended");
+            let fresh = Arc::new(gateway_policy::JwksCache::new(300, 900));
+            registry.add(vec![source(&fresh)]);
+            wait_for(&registry, 1);
+            assert_eq!(registry.live(), 1, "the new cache must get a task");
+            drop(fresh);
+            wait_for(&registry, 0);
+        }
+    }
+
+    #[test]
+    fn the_dedup_key_is_removed_even_when_the_task_panics() {
+        let counter: Arc<AtomicUsize> = Arc::default();
+        let live: Arc<Mutex<HashSet<usize>>> = Arc::default();
+        lock(&live).insert(42);
+        let guard = TaskGuard::new(&counter, &live, 42);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("task panicked");
+        }));
+        assert!(outcome.is_err());
+        assert!(!lock(&live).contains(&42), "key removed on panic");
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 
     #[test]
