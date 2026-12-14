@@ -38,7 +38,10 @@ pub struct Loaded {
 pub type Loader = dyn Fn(&Path) -> Result<Loaded, Vec<Problem>> + Send + Sync;
 
 /// Compiles configuration bytes received from the control plane (managed
-/// mode). Same compile path and 4 MiB cap as `Loader`.
+/// mode), on the same compile path as `Loader`. `apply_bytes` does not cap
+/// the size itself: gatewayd's implementation (`config_file::compile_bytes`)
+/// refuses more than 4 MiB, and the managed client already enforces that cap
+/// before (`envelope::verify`, `run_apply`).
 pub type BytesLoader = dyn Fn(&[u8]) -> Result<Loaded, Vec<Problem>> + Send + Sync;
 
 /// The changes a reload cannot apply in place: `restart_required` for a
