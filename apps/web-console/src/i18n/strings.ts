@@ -499,6 +499,9 @@ export const strings = {
       request_too_large: 'The request is too large. Nothing was written.',
       precondition_required: 'The request did not say which version was reviewed. Reload the page and review again.',
       invalid_request: 'The console could not read the request. Reload the page and try again.',
+      // Contract §7: the id was used on another route; never replayed across kinds. Nothing was written.
+      operation_conflict:
+        'This request id was already used for another kind of operation. Close this dialog and start again. Nothing was written.',
     } as Record<string, string>,
     // Contract §6: an answer lost after the request may follow the write, so it is never "failed".
     outcomeUnknown: 'No answer came back. The change may have been applied. Check the status before trying again.',
@@ -622,6 +625,9 @@ export const strings = {
     caption: 'Apply, rollback and adopt events, newest first',
     columns: { time: 'Time', kind: 'Event', user: 'User', state: 'Result', generation: 'Generation', duration: 'Duration' },
     duration: (ms: number) => `${(ms / 1000).toFixed(1)} s`,
+    // `acknowledge_restart`: the file was written without a reload (contract §7).
+    writeOnly: 'write only, restart pending',
+    httpStatus: (status: number) => `HTTP ${status}`,
     filterKind: 'Event',
     filterState: 'Result',
     all: 'All',
@@ -661,6 +667,7 @@ export const strings = {
       live_file_not_regular: 'The live file is not a regular file. Nothing changed.',
       live_dir_unavailable: 'The live configuration directory is not available. Nothing changed.',
       apply_not_configured: 'Start zaaf-console with --admin-socket to enable Apply.',
+      operation_conflict: 'This request id was already used for another kind of operation. Try again. Nothing changed.',
     } as Record<string, string>,
     adoptFailed: (code: string) => `The console refused to adopt the live file (${code}). Nothing changed.`,
     inconsistent: 'A revert failed: the live file and the gateway may differ. Restore the live file.',

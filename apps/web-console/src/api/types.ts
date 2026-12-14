@@ -250,8 +250,11 @@ export interface ActivityRecord {
   durable?: boolean | null;
   problems?: Array<{ code: string; pointer: string }>;
   problem_count?: number;
+  /** Non-200 on refusals (`refused`, apply_refused, reauth_failed). */
   http_status?: number;
   duration_ms?: number;
+  /** The operation asked for "write file, restart pending" (contract §7). */
+  acknowledge_restart?: boolean;
   prev_hash?: string;
   hash?: string;
 }

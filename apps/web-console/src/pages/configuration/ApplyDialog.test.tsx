@@ -240,6 +240,17 @@ describe('ApplyDialog refusals', () => {
     expect(item).not.toHaveTextContent('()');
   });
 
+  it('a 409 operation_conflict after a lost answer is a refusal, not our run and not unknown (contract §7)', async () => {
+    const s = setup();
+    s.run.mockRejectedValueOnce(new NoAnswer()).mockRejectedValueOnce(new ApiError(409, 'operation_conflict', 'x', {}));
+    s.recover.mockRejectedValueOnce(notKnown());
+    await s.press(s.confirm());
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('This request id was already used for another kind of operation.');
+    expect(s.recover).toHaveBeenCalledTimes(1);
+    expect(s.onDone).not.toHaveBeenCalled();
+  });
+
   it('an unmapped refusal names its code and that nothing was written', async () => {
     const s = setup();
     s.run.mockRejectedValueOnce(new ApiError(409, 'something_new', 'detail with a value', {}));
