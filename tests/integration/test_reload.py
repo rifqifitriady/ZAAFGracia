@@ -246,8 +246,11 @@ def reload_ok(gw, generation: int) -> None:
 def test_an_unchanged_rate_limit_keeps_its_bucket_and_a_changed_one_starts_full(start_gateway, echo, port):
     upstream = echo().address
     gw = start_gateway(policy_config(port, upstream, [limit_policy("ip", "client_ip", 1, 100)], ["ip"]))
-    assert sum(get(gw).status_code == 200 for _ in range(105)) <= 101
     started = time.monotonic()
+    drained = sum(get(gw).status_code == 200 for _ in range(105))
+    # Burst 100 plus 1 token per second refilled while the 105 requests ran
+    # (a slow CI runner takes several seconds for them).
+    assert drained <= 100 + int(time.monotonic() - started) + 1, drained
 
     same = policy_config(port, upstream, [limit_policy("ip", "client_ip", 1, 100)], ["ip"])
     same["spec"]["timeouts"]["idle_ms"] = 61000  # a real change elsewhere
