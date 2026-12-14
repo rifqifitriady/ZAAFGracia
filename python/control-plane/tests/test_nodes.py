@@ -129,8 +129,83 @@ def test_fence_raises_the_epoch_past_every_reported_one(client: TestClient, data
     assert [(r[2], r[3]) for r in audit(database, "deployment_set.fence")] == [
         ("denied", {"problem_code": "forbidden"}),
         ("ok", {"epoch": 2, "previous_epoch": 1}),
-        ("ok", {"epoch": 8, "previous_epoch": 2}),
+        ("ok", {"epoch": 8, "previous_epoch": 2, "reported_epochs": [{"node_id": "edge-1", "reported_epoch": 7}]}),
     ]
+
+
+BIGINT_MAX = 2**63 - 1
+
+
+def test_a_node_reported_epoch_cannot_exhaust_the_set_epoch(database: str, payments: str) -> None:
+    """Security review M1, at the database level: a compromised node reports epoch 2^63-2 in Hello.
+    Before the bound, the first fence set the epoch to 2^63-1 and every later one failed with
+    `bigint out of range`; the only-increase trigger then blocked any repair."""
+    from uuid import UUID
+
+    from gateway_control.store import epochs
+    from gateway_control.store.pool import Database
+
+    register_node(database, "edge-1", payments)
+    execute(database, "INSERT INTO node_status (node_id, reported_epoch) VALUES ('edge-1', %s)", (BIGINT_MAX - 1,))
+
+    async def fence_twice() -> list[str]:
+        db = Database(database)
+        await db.open()
+        outcomes: list[str] = []
+        try:
+            for _ in range(2):
+                try:
+                    async with db.connection() as conn, conn.transaction():
+                        await epochs.fence(conn, UUID(payments), "test")
+                    outcomes.append("ok")
+                except Exception as error:  # noqa: BLE001 - the outcome is what the test compares
+                    outcomes.append(type(error).__name__)
+        finally:
+            await db.close()
+        return outcomes
+
+    epoch = lambda: rows(database, "SELECT epoch FROM set_epochs WHERE set_id = %s", (payments,))  # noqa: E731
+    # Before the bound: ["ok", "NumericValueOutOfRange"] and the epoch stuck at 2^63-1.
+    assert asyncio.run(fence_twice()) == ["ReportedEpochOutOfRange"] * 2
+    assert epoch() == [(1,)]
+    # The way out the 409 names: drop the node's registration (and with it what it reported).
+    execute(database, "DELETE FROM node_identities WHERE node_id = 'edge-1'")
+    assert asyncio.run(fence_twice()) == ["ok", "ok"]
+    assert epoch() == [(3,)]
+
+
+def test_fence_refuses_a_reported_epoch_beyond_the_bound_and_names_the_nodes(
+    client: TestClient, database: str, payments: str, admin: dict[str, str]
+) -> None:
+    from gateway_control.store.epochs import MAX_EPOCH_JUMP
+
+    fence = lambda: client.post(f"/api/v1/deployment-sets/{payments}/fence", headers=admin)  # noqa: E731
+    for node_id, reported in (("edge-1", 1 + MAX_EPOCH_JUMP), ("edge-2", 2 + MAX_EPOCH_JUMP), ("edge-3", BIGINT_MAX)):
+        register(client, admin, node_id, payments)
+        execute(database, "INSERT INTO node_status (node_id, reported_epoch) VALUES (%s, %s)", (node_id, reported))
+    refused = fence()
+    assert (refused.status_code, refused.json()["code"], refused.json()["node_ids"]) == (409, "reported_epoch_out_of_range", ["edge-3", "edge-2"])
+    assert rows(database, "SELECT epoch FROM set_epochs WHERE set_id = %s", (payments,)) == [(1,)]
+    assert audit(database, "deployment_set.fence")[-1][2:] == (
+        "conflict",
+        {
+            "problem_code": "reported_epoch_out_of_range",
+            "reported_epochs": [{"node_id": "edge-3", "reported_epoch": BIGINT_MAX}, {"node_id": "edge-2", "reported_epoch": 1002}],
+        },
+    )
+    for node_id in ("edge-2", "edge-3"):
+        assert client.delete(f"/api/v1/node-identities/{node_id}", headers=admin).status_code == 204
+    # Exactly the bound is still allowed.
+    assert fence().json() == {"set_id": payments, "epoch": 2 + MAX_EPOCH_JUMP, "previous_epoch": 1}
+    assert audit(database, "deployment_set.fence")[-1][3]["reported_epochs"] == [{"node_id": "edge-1", "reported_epoch": 1 + MAX_EPOCH_JUMP}]
+
+
+def test_fence_gives_epoch_exhausted_instead_of_overflowing(client: TestClient, database: str, payments: str, admin: dict[str, str]) -> None:
+    execute(database, "UPDATE set_epochs SET epoch = %s WHERE set_id = %s", (BIGINT_MAX, payments))
+    exhausted = client.post(f"/api/v1/deployment-sets/{payments}/fence", headers=admin)
+    assert (exhausted.status_code, exhausted.json()["code"]) == (409, "epoch_exhausted")
+    assert audit(database, "deployment_set.fence")[-1][2:] == ("conflict", {"problem_code": "epoch_exhausted"})
+    assert rows(database, "SELECT epoch FROM set_epochs WHERE set_id = %s", (payments,)) == [(BIGINT_MAX,)]
 
 
 def test_fence_waits_for_the_set_lock_and_gives_set_busy(client: TestClient, database: str, payments: str, admin: dict[str, str]) -> None:
