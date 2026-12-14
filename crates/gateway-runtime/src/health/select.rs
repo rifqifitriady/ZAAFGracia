@@ -2,13 +2,15 @@
 //! The view (usable endpoints with their own `WeightedCursor`, half-open
 //! candidates) is cached in an `ArcSwap` and rebuilt under a per-backend
 //! mutex when a member's version changed or an ejection expired. With
-//! nothing changing, a pick is one atomic load of the view plus one version
-//! load per endpoint.
+//! nothing changing, a pick reads the view through an `arc_swap` guard (no
+//! reference count change), loads one version per endpoint and, on a
+//! passive backend, the chosen endpoint's epoch (one atomic load, no lock);
+//! the view's `WeightedCursor` adds one `fetch_add`.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, Guard};
 use gateway_config::CompiledHealth;
 
 use super::state::{Admission, Admitted, EndpointState, EndpointStatus};
@@ -143,25 +145,38 @@ impl HealthSelector {
                 .all(|(state, version)| state.version() == *version)
     }
 
-    fn current(&self, now: Instant) -> Arc<View> {
-        let view = self.view.load_full();
+    fn current(&self, now: Instant) -> Guard<Arc<View>> {
+        let view = self.view.load();
         if self.fresh(&view, now) {
             return view;
         }
+        drop(view);
         let _rebuilding = self.rebuild.lock().unwrap_or_else(|e| e.into_inner());
-        let view = self.view.load_full();
+        let view = self.view.load();
         if self.fresh(&view, now) {
             return view;
         }
+        drop(view);
         // The rotation restarts at each rebuild, as at a reload.
-        let next = Arc::new(build(
+        self.view.store(Arc::new(build(
             &self.states,
             &self.weights,
             self.max_ejected_percent,
             now,
-        ));
-        self.view.store(Arc::clone(&next));
-        next
+        )));
+        // Only rebuilders store, and they hold `rebuild`: this is the view
+        // just built.
+        self.view.load()
+    }
+
+    /// Whether `pick(now)` would find an endpoint, without taking a
+    /// half-open unit or moving a rotation: the view has a usable endpoint
+    /// or a half-open one with budget. The route uses it to build the set
+    /// of backends it may fall back to (spec §4.2 step 4). A unit taken by
+    /// another request in between can still make `pick` return `None`.
+    pub fn available(&self, now: Instant) -> bool {
+        let view = self.current(now);
+        view.cursor.is_some() || !view.half_open.is_empty()
     }
 
     /// Spec §4.2 steps 1 to 3: a half-open endpoint with budget (lowest
@@ -367,6 +382,34 @@ mod tests {
         assert!(ticket.is_half_open());
         assert!(ticket.record(PassiveOutcome::Success, later).is_some());
         assert!(picks(&s, 9, later).contains(&1));
+    }
+
+    #[test]
+    fn available_matches_pick_and_takes_nothing() {
+        let s = selector(&[1, 1], 100);
+        let now = Instant::now();
+        assert!(s.available(now));
+        eject(&s, 0, now);
+        assert!(s.available(now), "one endpoint left");
+        eject(&s, 1, now);
+        assert!(!s.available(now));
+        assert!(s.pick(now).is_none());
+        // Half-open with one unit: available, and asking again takes nothing.
+        let later = now + Duration::from_secs(60);
+        for _ in 0..3 {
+            assert!(s.available(later));
+        }
+        let chosen = s.pick(later).expect("the half-open unit is still there");
+        assert!(chosen.ticket.as_ref().unwrap().is_half_open());
+        // Both units of this backend are taken now (each endpoint has one).
+        let other = s.pick(later).expect("the other endpoint's unit");
+        assert!(!s.available(later), "no unit left");
+        drop(other);
+        assert!(
+            s.available(later),
+            "a returned unit makes it available again"
+        );
+        drop(chosen);
     }
 
     #[test]

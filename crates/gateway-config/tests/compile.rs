@@ -104,6 +104,30 @@ fn rejects_policy_listed_twice() {
 }
 
 #[test]
+fn rejects_backend_listed_twice_on_a_route() {
+    // E3: a route tries each backend at most once per request, so a repeat
+    // is refused rather than merged.
+    let mut doc = common::minimal();
+    let backend = doc["spec"]["routes"][0]["action"]["backend_refs"][0]["backend_id"].clone();
+    doc["spec"]["routes"][0]["action"]["backend_refs"] = json!([
+        { "backend_id": backend, "weight": 1 },
+        { "backend_id": backend, "weight": 2 }
+    ]);
+    let error = compile(&doc).unwrap_err();
+    assert_eq!(
+        error.problems[0].message,
+        "backend is listed more than once"
+    );
+    assert_eq!(
+        codes_and_pointers(error),
+        [(
+            codes::DUPLICATE_REFERENCE,
+            "/spec/routes/0/action/backend_refs/1/backend_id".to_string()
+        )]
+    );
+}
+
+#[test]
 fn rejects_bad_listener_address_and_conflicts() {
     let mut doc = common::minimal();
     let mut second = doc["spec"]["listeners"][0].clone();
