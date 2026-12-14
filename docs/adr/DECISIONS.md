@@ -1,6 +1,6 @@
 # Architecture Decision Records — baseline
 
-Baseline 10 Desember 2026; diperbarui 12 Desember 2026. F0/F1/V1 telah diuji lokal. Keputusan runtime/managed/Kubernetes tetap rancangan untuk tahap berikutnya; tidak semua gate telah dijalankan.
+Baseline 10 Desember 2026; diperbarui 14 Desember 2026. F0/F1/V1 telah diuji lokal. Keputusan runtime/managed/Kubernetes tetap rancangan untuk tahap berikutnya; tidak semua gate telah dijalankan.
 
 ## ADR-001 — data plane terpisah dari pengelolaan
 
@@ -133,3 +133,13 @@ Baseline 10 Desember 2026; diperbarui 12 Desember 2026. F0/F1/V1 telah diuji lok
 ## ADR-018 — adopsi capability dari vendor, bukan janji parity seluruh produk
 
 **Decision:** review primary docs membedakan Kong OSS/Enterprise/Konnect, Tyk Gateway/platform components, Apigee/hybrid/entitlements, Traefik Proxy/Hub. R1–R8 mengadopsi networking/control patterns yang relevan; BC-09–14 menahan APIM/graph/events/AI/plugin ABI untuk discovery. Tidak menyalin source/vendor schema atau mewarisi performance/compliance claims. **Consequences:** edition/protocol/provider compatibility ledger dan pinned version evidence menjadi acceptance. M1 tidak dibebani seluruh feature catalog.
+
+## ADR-019 — satu retry aman untuk koneksi pool yang basi
+
+**Context:** sampai v0.1.0 semua retry mati: `error_while_proxy` memanggil `set_retry(false)` untuk setiap error. Koneksi keep-alive di pool yang ditutup upstream tepat saat dipakai ulang (keep-alive upstream lebih pendek dari `timeouts.idle_ms`) karenanya menjadi 502 `upstream_unavailable` (V8 soak, Concern 1). [IMPLEMENTATION_PLAN](../IMPLEMENTATION_PLAN.md) mensyaratkan ADR dan gate idempotency/replay untuk setiap perubahan retry.
+
+**Decision:** keputusan owner 14 Desember 2026: satu retry, paling banyak sekali, hanya bila semua syarat ini terpenuhi: `GET`, `HEAD` atau `OPTIONS` yang sama sekali tidak menyatakan body (tanpa `Content-Length`, `Transfer-Encoding` maupun `Expect`); koneksi diambil dari pool (`client_reused`); Pingora 0.9.1 menandai error `ReusedOnly` dan konteksnya `bytes already read: 0` (HTTP/1.1) atau IO error sebelum HEADERS (HTTP/2), jadi belum ada satu byte pun response head; belum ada body byte yang dibaca; bukan stream/upgrade; total deadline belum habis. Retry memakai peer yang sama tanpa pick baru; policy, Lua dan rate limit tidak dijalankan ulang; satu baris access log (`retried: true`) dan `gatewayd_upstream_retries_total`. `ServerConf.max_retries = 2` sebagai fail-safe. `OPTIONS` ditambahkan pada profil FR-80 (bodyless GET/HEAD) karena juga safe method (RFC 9110 §9.2.1). Gate replay: E2E menghitung request yang diterima upstream (`POST`/`PUT`/`DELETE` tanpa body, body yang sudah terkirim, `Content-Length: 0`/`Expect`, head parsial lalu close, stream, koneksi baru) dan unit test yang menjalankan pembaca response head Pingora sendiri untuk mengunci teks errornya.
+
+**Alternatives:** default Pingora (semua metode idempotent termasuk `PUT`/`DELETE`, dan head parsial ikut di-retry) melampaui profil FR-80 dan mengulang request yang mungkin sudah dijalankan; tetap tanpa retry membiarkan 502 pada race keep-alive yang umum; profil retry opt-in penuh (attempt/backoff/circuit) adalah scope R4.
+
+**Consequences:** upstream yang membaca `GET`/`HEAD`/`OPTIONS` lalu menutup koneksi tanpa menjawab menerimanya dua kali; ini tidak dapat dibuktikan sebaliknya dan tercatat di README Known limitations. Pembeda head parsial bergantung pada teks error Pingora 0.9.1 (`pingora-core` `protocols/http/v1/client.rs:404-431`): bila teks berubah, unit test gagal dan retry mati (tidak pernah melebar). Tanpa total deadline, retry dapat menggandakan lama slot `max_in_flight` dipegang. Backend `HTTP2` belum memiliki E2E; menaikkan `max_h2_streams` di atas 1 mengubah makna `client_reused`. **Revisit:** profil retry opt-in R4 (FR-80), setiap upgrade Pingora, perubahan `max_h2_streams`, atau bukti duplikasi request di produksi.
