@@ -12,20 +12,26 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, FastAPI, Request
+import psycopg
+from fastapi import APIRouter, Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from gateway_control import rbac
+from gateway_control.audit import AuditEntry, audited, write
 from gateway_control.auth import KeyCache, TokenVerifier
 from gateway_control.logs import log
-from gateway_control.problems import MAX_BODY_BYTES, Problem, install_problem_handlers, problem_response
-from gateway_control.rbac import Caller, current_caller
+from gateway_control.problems import MAX_BODY_BYTES, Problem, install_problem_handlers, problem_response, read_json
+from gateway_control.rbac import Caller, SetAccess, current_caller, forbidden, meets, set_access
 from gateway_control.services import Services, get_services
-from gateway_control.settings import Settings
+from gateway_control.settings import SET_NAME_RE, Settings
+from gateway_control.store import audit as audit_store
 from gateway_control.store import sets as sets_store
-from gateway_control.store.pool import Database
+from gateway_control.store.pool import Database, utc_iso
 from gateway_control.validate import GatewaydRunner, Validator
 
 SECURITY_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
@@ -123,6 +129,7 @@ def create_app(
     app.add_api_route("/health/live", health_live, methods=["GET"])
     app.add_api_route("/health/ready", health_ready, methods=["GET"])
     app.include_router(router)
+    app.include_router(rbac.router)
     return app
 
 
@@ -157,3 +164,93 @@ async def me(request: Request, caller: Caller = Depends(current_caller)) -> dict
         "global_role": caller.global_role(),
         "set_roles": [{"set_id": str(s.id), "name": s.name, "role": caller.role_on(s)} for s in every_set],
     }
+
+
+class CreateSetBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(pattern=SET_NAME_RE.pattern)
+
+
+def _set_json(summary: sets_store.SetSummary) -> dict[str, Any]:
+    return {
+        "id": str(summary.id),
+        "name": summary.name,
+        "created_at": utc_iso(summary.created_at),
+        "generation": summary.generation,
+        "draft_version": summary.draft_version,
+    }
+
+
+@router.get("/deployment-sets")
+async def list_sets(request: Request, caller: Caller = Depends(current_caller)) -> dict[str, Any]:
+    async with get_services(request).db.connection() as conn, conn.transaction():
+        summaries = await sets_store.summaries(conn)
+    visible = [s for s in summaries if meets(caller.role_on(s), "viewer")]
+    return {"items": [_set_json(s) for s in visible]}
+
+
+@router.post("/deployment-sets", status_code=201)
+async def create_set(request: Request, caller: Caller = Depends(current_caller)) -> JSONResponse:
+    services = get_services(request)
+    body = await read_json(request, CreateSetBody)
+    entry = AuditEntry(caller.subject, caller.global_role(), "deployment_set.create", None, request.state.request_id, {"name": body.name})
+    async with audited(services.db, entry):
+        if caller.global_role() != "admin":
+            raise forbidden("admin")
+        try:
+            async with services.db.connection() as conn, conn.transaction():
+                created = await sets_store.create(conn, body.name)
+                entry.set_id = created.id
+                await write(conn, entry, "ok")
+        except psycopg.errors.UniqueViolation:
+            entry.set_id = None
+            raise Problem(409, "deployment_set_exists", "A deployment set with this name exists.") from None
+    request.state.set_id = str(created.id)
+    summary = sets_store.SetSummary(created.id, created.name, created.created_at, 0, 0)
+    return JSONResponse(_set_json(summary), status_code=201, headers={"Location": f"/api/v1/deployment-sets/{created.id}"})
+
+
+@router.get("/deployment-sets/{set_id}")
+async def get_set(request: Request, access: SetAccess = Depends(set_access("viewer"))) -> dict[str, Any]:
+    async with get_services(request).db.connection() as conn, conn.transaction():
+        summary = await sets_store.summary(conn, access.deployment_set.id)
+    assert summary is not None
+    return _set_json(summary)
+
+
+@router.get("/audit")
+async def list_audit(
+    request: Request,
+    caller: Caller = Depends(current_caller),
+    set_id: UUID | None = None,
+    action: str | None = Query(None, max_length=64),
+    actor: str | None = Query(None, max_length=255),
+    result: str | None = Query(None, max_length=16),
+    before: int | None = Query(None, ge=1),
+    limit: int = Query(50, ge=1, le=200),
+) -> dict[str, Any]:
+    async with get_services(request).db.connection() as conn, conn.transaction():
+        if caller.global_role() is not None:
+            visible: list[UUID] | None = None
+        else:
+            visible = [s.id for s in await sets_store.all_sets(conn) if caller.role_on(s) is not None]
+            if not visible:
+                raise forbidden("viewer")
+        rows = await audit_store.query(
+            conn, visible_sets=visible, set_id=set_id, action=action, actor=actor, result=result, before=before, limit=limit
+        )
+    items = [
+        {
+            "id": row.id,
+            "ts": utc_iso(row.ts),
+            "actor": row.actor,
+            "role": row.role,
+            "action": row.action,
+            "set_id": str(row.set_id) if row.set_id else None,
+            "result": row.result,
+            "request_id": str(row.request_id),
+            "details": row.details,
+        }
+        for row in rows
+    ]
+    return {"items": items, "next_before": items[-1]["id"] if len(items) == limit else None}
