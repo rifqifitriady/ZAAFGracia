@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react';
 import type { RouteObject } from 'react-router';
 import { ConsoleRoot } from './local/ConsoleRoot';
 import { ExplainPage } from './pages/explain/ExplainPage';
@@ -11,6 +12,10 @@ import { RoutesPage } from './pages/routes/RoutesPage';
 import { UpstreamEditorPage } from './pages/upstreams/UpstreamEditorPage';
 import { UpstreamsPage } from './pages/upstreams/UpstreamsPage';
 import { plannedItems } from './shell/nav';
+import { strings } from './i18n/strings';
+
+// The traffic map (SVG layout and drawing) loads in its own chunk.
+const TrafficMapPage = lazy(() => import('./pages/traffic/TrafficMapPage'));
 
 /** Route table shared by the browser router (main.tsx) and memory routers in tests. */
 export const appRoutes: RouteObject[] = [
@@ -18,6 +23,14 @@ export const appRoutes: RouteObject[] = [
     element: <ConsoleRoot />,
     children: [
       { index: true, element: <OverviewPage /> },
+      {
+        path: 'traffic',
+        element: (
+          <Suspense fallback={<p>{strings.traffic.loading}</p>}>
+            <TrafficMapPage />
+          </Suspense>
+        ),
+      },
       { path: 'routes', element: <RoutesPage /> },
       { path: 'routes/new', element: <RouteEditorPage /> },
       { path: 'routes/:routeId', element: <RoutesPage /> },

@@ -34,34 +34,32 @@ pub fn admin_warnings(_config: &CompiledConfig) -> Vec<Problem> {
     Vec::new()
 }
 
-/// Telemetry and deadline settings this build does not apply (owned by V7).
+pub const METRICS_EXPOSED: &str = "METRICS_EXPOSED";
+
+/// Not a loopback address. `::ffff:127.0.0.1` is loopback too.
+fn reachable_from_other_hosts(address: std::net::SocketAddr) -> bool {
+    !address.ip().to_canonical().is_loopback()
+}
+
+/// Telemetry warnings (owned by V7): a metrics endpoint reachable from other
+/// hosts. `/metrics` has no authentication.
 pub fn telemetry_warnings(config: &CompiledConfig) -> Vec<Problem> {
-    let spec = &config.native.spec;
-    let mut warnings = vec![
-        Problem::new(
-            NOT_ENFORCED,
+    let exposed = config
+        .native
+        .spec
+        .telemetry
+        .metrics_address
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(reachable_from_other_hosts);
+    if exposed {
+        vec![Problem::new(
+            METRICS_EXPOSED,
             "/spec/telemetry/metrics_address",
-            "the metrics endpoint is not opened by this build (planned for V7)",
-        ),
-        Problem::new(
-            NOT_ENFORCED,
-            "/spec/telemetry/log_level",
-            "log_level is not applied yet (planned for V7); one access log line is written per request",
-        ),
-    ];
-    if spec.timeouts.total_ms > 0 {
-        warnings.push(Problem::new(NOT_ENFORCED, "/spec/timeouts/total_ms", "the total request deadline is not enforced yet; connect, upstream header and idle timeouts are"));
+            "the metrics endpoint is reachable from other hosts and has no authentication",
+        )]
+    } else {
+        Vec::new()
     }
-    for (i, r) in spec.routes.iter().enumerate() {
-        if r.total_timeout_ms.is_some_and(|t| t > 0) {
-            warnings.push(Problem::new(
-                NOT_ENFORCED,
-                format!("/spec/routes/{i}/total_timeout_ms"),
-                "the total request deadline is not enforced yet",
-            ));
-        }
-    }
-    warnings
 }
 
 /// Everything else: TLS on plain listeners, unbound policies and plugins.
@@ -104,4 +102,20 @@ fn other_warnings(config: &CompiledConfig) -> Vec<Problem> {
         }
     }
     warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_non_loopback_metrics_addresses_are_exposed() {
+        let exposed = |a: &str| reachable_from_other_hosts(a.parse().unwrap());
+        assert!(!exposed("127.0.0.1:9090"));
+        assert!(!exposed("[::1]:9090"));
+        assert!(!exposed("[::ffff:127.0.0.1]:9090"));
+        assert!(exposed("0.0.0.0:9090"));
+        assert!(exposed("[::]:9090"));
+        assert!(exposed("10.0.0.5:9090"));
+    }
 }

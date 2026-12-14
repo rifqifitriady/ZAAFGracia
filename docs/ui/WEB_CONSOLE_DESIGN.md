@@ -48,6 +48,8 @@ Background gradasi pastel di luar bingkai pada screenshot adalah presentasi gamb
 
 Nilai berikut merupakan **keputusan desain baru yang mendekati referensi secara visual**, bukan nilai CSS yang diekstrak dari screenshot:
 
+> Tabel ini adalah palet awal v0.2. Palet yang berlaku sejak redesign Desember 2026 ada di [DESIGN_SYSTEM.md §2](DESIGN_SYSTEM.md) dan [REDESIGN_2026-12.md](REDESIGN_2026-12.md).
+
 | Token | Nilai | Fungsi |
 |---|---|---|
 | canvas | `#F6F4FB` | Area kerja lavender sangat terang |

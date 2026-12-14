@@ -1,7 +1,7 @@
 use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
 use gateway_runtime::{
-    ENDPOINT_UNRESOLVED, NOT_ENFORCED, Snapshot, SnapshotStore, StaleGeneration, admin_warnings,
-    startup_warnings, telemetry_warnings, unavailable_capabilities,
+    ENDPOINT_UNRESOLVED, METRICS_EXPOSED, NOT_ENFORCED, Snapshot, SnapshotStore, StaleGeneration,
+    admin_warnings, startup_warnings, telemetry_warnings, unavailable_capabilities,
 };
 use serde_json::{Value, json};
 
@@ -114,32 +114,25 @@ fn warnings_name_every_unapplied_setting() {
     }]);
     let warnings = startup_warnings(&compile(&doc));
     assert!(warnings.iter().all(|w| w.code == NOT_ENFORCED));
-    assert_eq!(
-        pointers(&warnings),
-        [
-            "/spec/telemetry/metrics_address",
-            "/spec/telemetry/log_level",
-            "/spec/timeouts/total_ms",
-            "/spec/routes/0/total_timeout_ms",
-            "/spec/policies/0",
-        ]
-    );
+    assert_eq!(pointers(&warnings), ["/spec/policies/0"]);
 }
 
 #[test]
 fn warnings_are_split_by_owner() {
-    let mut doc = example("gateway-minimal.json");
-    doc["spec"]["timeouts"]["total_ms"] = json!(30000);
+    let doc = example("gateway-minimal.json");
     let config = compile(&doc);
     assert!(admin_warnings(&config).is_empty());
-    assert_eq!(
-        pointers(&telemetry_warnings(&config)),
-        [
-            "/spec/telemetry/metrics_address",
-            "/spec/telemetry/log_level",
-            "/spec/timeouts/total_ms",
-        ]
-    );
+    assert!(telemetry_warnings(&config).is_empty());
+}
+
+#[test]
+fn a_metrics_endpoint_off_loopback_is_flagged() {
+    let mut doc = example("gateway-minimal.json");
+    doc["spec"]["telemetry"]["metrics_address"] = json!("0.0.0.0:9090");
+    let warnings = telemetry_warnings(&compile(&doc));
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].code, METRICS_EXPOSED);
+    assert_eq!(warnings[0].pointer, "/spec/telemetry/metrics_address");
 }
 
 #[test]
