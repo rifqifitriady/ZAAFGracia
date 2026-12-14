@@ -55,7 +55,7 @@ describe('Traffic map', () => {
 
   it('keeps the notice in local mode and says why live traffic is missing', async () => {
     renderApp('/traffic', fakeApi());
-    expect(await screen.findByText('Traffic needs telemetry.metrics_address in the configuration.')).toBeInTheDocument();
+    expect(await screen.findByText('Traffic needs telemetry.metrics_address in the applied configuration.')).toBeInTheDocument();
     expect(screen.getByRole('note')).toHaveTextContent(NOTICE);
     expect(screen.queryByText(/req\/s/)).toBeNull();
   });

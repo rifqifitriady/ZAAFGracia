@@ -114,19 +114,22 @@ function LiveOverview({ traffic }: { traffic: Live }) {
     <>
       <TimeSeriesChart title={t.rps} points={totalRps(traffic)} format={formatRate} />
       {traffic.routes.length > 0 && (
-        <Table caption={t.routes} head={[t.route, t.rps, t.p95, t.ratio4xx, t.ratio5xx]}>
-          {traffic.routes.map((route) => (
-            <tr key={route.route_id}>
-              <th scope="row" className={styles.name}>
-                {routeName(route.route_id)}
-              </th>
-              <td>{measured(route.rps, formatRate)}</td>
-              <td>{latency(route)}</td>
-              <td>{ratio(route.ratio_4xx, route.rps)}</td>
-              <td>{ratio(route.ratio_5xx, route.rps)}</td>
-            </tr>
-          ))}
-        </Table>
+        <>
+          <Table caption={t.routes} head={[t.route, t.rps, t.p95, t.ratio4xx, t.ratio5xx]}>
+            {traffic.routes.map((route) => (
+              <tr key={route.route_id}>
+                <th scope="row" className={styles.name}>
+                  {routeName(route.route_id)}
+                </th>
+                <td>{measured(route.rps, formatRate)}</td>
+                <td>{latency(route)}</td>
+                <td>{ratio(route.ratio_4xx, route.rps)}</td>
+                <td>{ratio(route.ratio_5xx, route.rps)}</td>
+              </tr>
+            ))}
+          </Table>
+          <p className={view.quiet}>{t.routes5xxNote}</p>
+        </>
       )}
       {traffic.backends.length > 0 && (
         <>

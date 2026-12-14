@@ -77,10 +77,19 @@ export function TimeSeriesChart({ title, points, format }: { title: string; poin
     (best, p) => (best === null || p.v > best.v || (p.v === best.v && p.capped) ? p : best),
     null,
   );
+  const lastMeasured = measuredPoints[measuredPoints.length - 1]!;
   const summary =
     peak === null
       ? t.summaryEmpty(title)
-      : t.summary(title, show(measuredPoints[measuredPoints.length - 1]!), show(peak), measuredPoints.length < points.length, cappedPoints.length);
+      : t.summary(
+          title,
+          show(lastMeasured),
+          show(peak),
+          measuredPoints.length < points.length,
+          cappedPoints.length,
+          // "Latest" is the last measured value; when the newest step is a gap it says when that was.
+          points[points.length - 1]!.v === null ? clock(lastMeasured.t) : undefined,
+        );
 
   return (
     <figure className={styles.figure}>

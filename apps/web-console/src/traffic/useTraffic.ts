@@ -13,7 +13,7 @@ export const TRAFFIC_POLL_MS = 5_000;
  */
 export type TrafficView = TrafficResponse | null;
 
-/** Live traffic for `window`, asked at once and then every 5 s while mounted and the tab is visible. */
+/** Live traffic for `window`, asked at once and then every 5 s while mounted and the tab is visible; again at once when the tab becomes visible. */
 export function useTraffic(window: TrafficWindow): TrafficView {
   const api = useRuntime()?.api;
   // Kept with the window it answers, so a window switch never shows the old window's numbers.
@@ -39,9 +39,15 @@ export function useTraffic(window: TrafficWindow): TrafficView {
     const timer = setInterval(() => {
       if (!document.hidden) void load();
     }, TRAFFIC_POLL_MS);
+    // Back in a tab that was hidden: show fresh numbers now, not the old chart until the next tick.
+    const onVisible = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       current = false;
       clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [api, window]);
   return state?.window === window ? state.view : null;
