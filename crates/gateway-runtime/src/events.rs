@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 
 use gateway_telemetry::{Observation, StreamGuard};
 use serde_json::{Map, Value};
@@ -157,6 +158,12 @@ pub trait Telemetry: Send + Sync {
     fn stream_started(&self) -> Option<StreamGuard> {
         None
     }
+    /// An endpoint of `backend` left traffic (E3); `reason` is `active` or
+    /// `passive`. A re-ejection from half-open counts.
+    fn upstream_ejection(&self, _backend: &str, _reason: &'static str) {}
+    /// One active probe of `backend` ended (E3): `result` is `success`,
+    /// `failure` or `skipped`; `duration` is `None` for a skipped round.
+    fn upstream_probe(&self, _backend: &str, _result: &'static str, _duration: Option<Duration>) {}
 }
 
 /// The `Telemetry` used when nothing is wired in.

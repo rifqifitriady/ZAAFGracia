@@ -10,10 +10,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gateway_config::{BackendProtocol, CompiledBackend, CompiledConfig, CompiledHealth};
+use serde_json::json;
 
+use crate::events::{Level, Telemetry, emit};
+use crate::generation::guarded;
+
+mod registry;
 mod select;
 mod state;
 
+pub use registry::{HEALTH_THREAD, HealthProbes, MAX_PROBES_IN_FLIGHT, ProbeTarget, Prober};
 pub use select::{BackendHealthStatus, Chosen, HealthSelector, HealthTicket};
 pub use state::{
     Admission, Admitted, EndpointState, EndpointStatus, EndpointView, Jitter, SplitMix,
@@ -247,6 +253,44 @@ impl std::fmt::Debug for UpstreamHealth {
     }
 }
 
+/// Writes the event of a transition and counts an ejection (spec §7):
+/// `endpoint_ejected` at `warn` (`ejection_ms` and `ejections` for passive),
+/// `endpoint_recovered` at `info`. Never the configuration's other values.
+pub fn report(telemetry: &dyn Telemetry, state: &EndpointState, transition: &Transition) {
+    match transition {
+        Transition::Ejected {
+            reason,
+            cause,
+            ejection_ms,
+            ejections,
+        } => {
+            let mut fields = json!({
+                "backend": state.backend(),
+                "endpoint": state.endpoint(),
+                "reason": reason.as_str(),
+                "cause": cause.as_str(),
+            });
+            if let (Some(ms), Some(n)) = (ejection_ms, ejections) {
+                fields["ejection_ms"] = json!(ms);
+                fields["ejections"] = json!(n);
+            }
+            emit(Level::Warn, "endpoint_ejected", fields);
+            guarded("upstream_ejection", || {
+                telemetry.upstream_ejection(state.backend(), reason.as_str())
+            });
+        }
+        Transition::Recovered { reason } => emit(
+            Level::Info,
+            "endpoint_recovered",
+            json!({
+                "backend": state.backend(),
+                "endpoint": state.endpoint(),
+                "reason": reason.as_str(),
+            }),
+        ),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     //! Builders shared by the health unit tests.
@@ -320,5 +364,62 @@ pub(crate) mod testing {
             passive,
             max_ejected_percent,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::testing::{Fixed, health, passive};
+    use super::*;
+
+    /// Records every `upstream_ejection` call.
+    #[derive(Default)]
+    struct Ejections(Mutex<Vec<(String, &'static str)>>);
+
+    impl Telemetry for Ejections {
+        fn upstream_ejection(&self, backend: &str, reason: &'static str) {
+            self.0.lock().unwrap().push((backend.to_string(), reason));
+        }
+    }
+
+    #[test]
+    fn report_counts_an_ejection_and_never_a_recovery() {
+        let state = EndpointState::new(
+            "api",
+            "10.0.0.1:80",
+            health(None, Some(passive(1, 1_000, 8_000, 1)), 100),
+            Fixed::mid(),
+        );
+        let telemetry = Ejections::default();
+        let ejected = Transition::Ejected {
+            reason: Reason::Passive,
+            cause: Cause::Status5xx,
+            ejection_ms: Some(1_000),
+            ejections: Some(1),
+        };
+        report(&telemetry, &state, &ejected);
+        report(
+            &telemetry,
+            &state,
+            &Transition::Recovered {
+                reason: Reason::Passive,
+            },
+        );
+        let active = Transition::Ejected {
+            reason: Reason::Active,
+            cause: Cause::Timeout,
+            ejection_ms: None,
+            ejections: None,
+        };
+        report(&telemetry, &state, &active);
+        assert_eq!(
+            *telemetry.0.lock().unwrap(),
+            [
+                ("api".to_string(), "passive"),
+                ("api".to_string(), "active")
+            ]
+        );
     }
 }
