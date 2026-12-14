@@ -314,10 +314,10 @@ class FailingHistory(History):
         super().__init__(state_dir)
         self.fail_on = fail_on
 
-    def save(self, data: bytes, now_ms: int) -> str:
+    def save(self, data: bytes, now_ms: int, **kw) -> str:
         if data == self.fail_on:
             raise ApplyFileError("file_write_failed", "The history revision could not be written.")
-        return super().save(data, now_ms)
+        return super().save(data, now_ms, **kw)
 
 
 def test_a_history_failure_writes_nothing_and_closes_the_audit_pair(env) -> None:
@@ -846,3 +846,50 @@ def test_a_claimed_operation_is_in_flight_until_released(env) -> None:
         assert not applier.in_flight("op-1") and applier.in_flight("op-2")
     finally:
         applier.close()
+
+
+# --- U3a fix wave: Task 4 review I1, I2, I3, M1-M5, M7 ----------------------------------------------
+
+
+def _twenty_then_roll_back_to_the_oldest(applier, state):
+    """20 applies (history is full), then a rollback to the oldest kept revision (spec §3.4 allows it)."""
+    async def go():
+        for i in range(1, 21):
+            assert (await applier.run(op(i, doc(f"r{i}"))))["state"] == "active"
+        oldest = History(state).list()[-1]
+        result = await applier.run(Operation("rb-1", "rollback", "admin", History(state).load(oldest.history_id),
+                                             history_id=oldest.history_id))
+        assert result["state"] == "active" and read_applied(state).history_id == oldest.history_id
+        return oldest.history_id
+    return go()
+
+
+def test_the_revision_an_inconsistent_result_names_is_never_pruned(env) -> None:
+    """Task 4 review I3 (probe `history`): roll back to the oldest revision, then fail a revert."""
+    async def body(applier, gw, live_path, state):
+        oldest = await _twenty_then_roll_back_to_the_oldest(applier, state)
+
+        def reject_and_edit():
+            live_path.write_bytes(b'{"someone":"else"}\n')
+            return problem(422, "CONFIG_INVALID")
+
+        gw.fake.routes[("POST", "/v1/reload")] = reject_and_edit
+        result = await applier.run(op(99, doc("new")))
+        return oldest, result, read_applied(state)
+
+    oldest, result, applied = scenario(env, body)
+    assert result["state"] == "inconsistent" and result["restore_history_id"] == oldest
+    assert (env[2] / "history" / f"{oldest}.json").exists() and applied.history_id == oldest
+
+
+def test_the_applied_revision_survives_an_apply_that_is_rejected(env) -> None:
+    """Task 4 review I3: `applied.json.history_id` never dangles, so /history keeps its `current` entry."""
+    async def body(applier, gw, live_path, state):
+        oldest = await _twenty_then_roll_back_to_the_oldest(applier, state)
+        gw.reload_replies = [problem(422, "CONFIG_INVALID")]
+        result = await applier.run(op(99, doc("new")))
+        return oldest, result, read_applied(state)
+
+    oldest, result, applied = scenario(env, body)
+    assert result["state"] == "rejected" and applied.history_id == oldest
+    assert History(env[2]).load(oldest) == serialise(doc("r1"))
