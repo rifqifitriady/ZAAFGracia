@@ -83,6 +83,15 @@ impl ManagedStatus {
         inner.next_attempt_at_ms = Some(next_ms);
     }
 
+    /// The client stopped for good with `error`: disconnected, and no
+    /// next attempt.
+    pub fn failed(&self, error: &str) {
+        let mut inner = self.lock();
+        inner.connected = false;
+        inner.last_error = Some(error.to_string());
+        inner.next_attempt_at_ms = None;
+    }
+
     pub fn is_connected(&self) -> bool {
         self.lock().connected
     }

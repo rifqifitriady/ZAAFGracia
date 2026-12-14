@@ -39,6 +39,9 @@ pub const DECODE_CAP: usize = 8 * 1024 * 1024;
 pub const ENCODE_CAP: usize = 256 * 1024;
 /// TCP, TLS and the HTTP/2 handshake together.
 const CHANNEL_TIMEOUT: Duration = Duration::from_secs(15);
+/// `last_error` once the client thread has died: the node keeps serving
+/// its active revision but is no longer managed (see `spawn_with`).
+pub const CLIENT_FAILED: &str = "CLIENT_FAILED the distribution client stopped";
 /// Outbound messages buffered for the RPC. Sends never wait: a full queue
 /// means the control plane stopped reading, and the stream is ended.
 const OUTBOUND: usize = 16;
@@ -396,19 +399,22 @@ pub(crate) fn spawn_with(
     let client = std::thread::Builder::new()
         .name("managed-client".into())
         .spawn(move || {
+            let report = Arc::clone(&events);
+            let reported = Arc::clone(&status);
+            let failed = move |reason: &str| {
+                reported.failed(CLIENT_FAILED);
+                report(
+                    EventLevel::Error,
+                    "managed_client_failed",
+                    json!({ "reason": reason }),
+                );
+            };
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             {
                 Ok(runtime) => runtime,
-                Err(_) => {
-                    events(
-                        EventLevel::Error,
-                        "managed_client_failed",
-                        json!({ "reason": "runtime" }),
-                    );
-                    return;
-                }
+                Err(_) => return failed("runtime"),
             };
             let mut client = Client {
                 fencing: Fencing::new(
@@ -425,7 +431,16 @@ pub(crate) fn spawn_with(
                 pending: None,
                 stream_id: 0,
             };
-            runtime.block_on(client.run(&mut commands_rx));
+            // Before the first snapshot serves, the gateway's panic hook
+            // exits the process here (a dead client would strand the node).
+            // Later, a panic would leave the node serving its revision but
+            // unmanaged: it must not still look connected (spec §10).
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                runtime.block_on(client.run(&mut commands_rx))
+            }));
+            if ran.is_err() {
+                failed("panic");
+            }
         })?;
     Ok(ClientHandle {
         commands,
@@ -1180,6 +1195,12 @@ mod tests {
 
     /// A node with identity `edge-1` (serial 2) talking to `cp`.
     fn start(label: &str, cp: &FakeCp, ca: Ca) -> Node {
+        start_with(label, cp, ca, None)
+    }
+
+    /// `start`, with an `Events` sink that panics (on the client thread)
+    /// right after recording the event named `panic_on`.
+    fn start_with(label: &str, cp: &FakeCp, ca: Ca, panic_on: Option<&'static str>) -> Node {
         let dir = testpki::dir(label);
         write_identity(&dir, &ca, "edge-1", 2);
         std::fs::write(dir.join("ca.pem"), ca.cert.to_pem().unwrap()).unwrap();
@@ -1187,7 +1208,13 @@ mod tests {
         let identity =
             identity::load(&bootstrap.certificate_file, &bootstrap.private_key_file).unwrap();
         let status = Arc::new(ManagedStatus::new("edge-1", &bootstrap.endpoint));
-        let (events, seen) = events();
+        let (recorded, seen) = events();
+        let events: Events = Arc::new(move |level, name, fields| {
+            recorded(level, name, fields);
+            if Some(name) == panic_on {
+                panic!("the events sink panicked");
+            }
+        });
         let (called_tx, called) = mpsc::unbounded_channel();
         let (release, outcomes) = std::sync::mpsc::channel();
         let gate = Arc::new(Gate {
@@ -1440,6 +1467,27 @@ mod tests {
         assert!(node.handle.shutdown(Duration::from_secs(1)));
         assert!(started.elapsed() < Duration::from_millis(500));
         held.abort();
+    }
+
+    #[tokio::test]
+    async fn a_panic_on_the_client_thread_marks_the_node_disconnected() {
+        let ca = testpki::ca_named("loop CA 6");
+        let mut cp = FakeCp::start(&ca).await;
+        let node = start_with("client-panic", &cp, ca, Some("managed_connected"));
+        let (stream, _) = cp.opened().await;
+        cp.hello(stream).await;
+        // The stream was open (connected) when the client thread died.
+        let (level, fields) = node.event("managed_client_failed", |_| true).await;
+        assert_eq!(
+            (level, &fields["reason"]),
+            (EventLevel::Error, &json!("panic"))
+        );
+        assert!(!node.status.is_connected(), "managed_connected stays 1");
+        let json = node.status.to_json();
+        assert_eq!(json["control_plane"]["connected"], false);
+        assert_eq!(json["control_plane"]["last_error"], CLIENT_FAILED);
+        assert_eq!(json["control_plane"]["next_attempt_at_ms"], Value::Null);
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
     }
 
     /// A control plane speaking just enough gRPC over `h2` and OpenSSL:
