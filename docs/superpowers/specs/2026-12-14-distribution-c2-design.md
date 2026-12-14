@@ -75,7 +75,7 @@ A re-read must pass every startup identity check, and its node id must equal the
 
 Every later snapshot runs `Reloader::apply_bytes(Trigger::Managed, bytes)` on the `managed-apply` thread, never on a Pingora worker or the client's tokio runtime. The steps are: load from bytes (4 MiB cap, the same compile path as `config_file::load`); capability gate; managed `restart_required`; `prepare_generation` with the 30 s deadline; JWKS prefetch (5 s); `SnapshotStore::publish`; tracker activation; events.
 
-Outcome mapping: `Applied` gives an ACK after publish, with `active_revision` set to the new revision. The others give a NACK: `Invalid(problems)` with those problems; `RestartRequired(problems)` with code `RESTART_REQUIRED` and the problem pointers; `Timeout` as `PREPARE_TIMEOUT`; `Busy` as `RELOAD_BUSY` (only a stuck earlier prepare causes it, since managed mode has no other trigger); `ShuttingDown` as `SHUTTING_DOWN`; `Internal` as `INTERNAL`.
+Outcome mapping: `Applied` gives an ACK after publish, with `active_revision` set to the new revision. The others give a NACK: `Invalid(problems)` with those problems; `RestartRequired(problems)` with code `RESTART_REQUIRED` and the problem pointers; `Timeout` as `PREPARE_TIMEOUT`; `Busy` as `RELOAD_BUSY` (only a stuck earlier prepare causes it, since managed mode has no other trigger); `ShuttingDown` as `SHUTTING_DOWN`; `NotReady` as `NOT_READY` ("the gateway is not ready yet"; temporary, so the distributor retries it, §5.2); `Internal` as `INTERNAL`.
 
 The local V6 generation stays process-local (store, access log, `generation` metric). The control-plane revision is reported separately under `managed.active`, because an epoch change can lower the control-plane generation while the store's generation must keep rising. `config_sha256` in `/v1/status` is the payload SHA-256, so it equals C1 `content_sha256`.
 
@@ -143,7 +143,8 @@ A change to any listener id, address, protocol, `http2` or TLS certificate/key p
 3. The distributor sends the set's newest snapshot at once, even if the node reports it as active. A set with no revision yet gets heartbeats only.
 4. The node applies the snapshot (§3.3, §3.4) and answers with one `ApplyResult` for that `snapshot_id`.
 5. **One in flight.** At most one snapshot per stream is unacknowledged; a newer generation published meanwhile is sent after that `ApplyResult`, and only the newest pending one. No `ApplyResult` within 120 s ends the stream with `DEADLINE_EXCEEDED apply_timeout` (worst-case first apply: 30 s prepare + 5 s JWKS + 35 s listener readiness = 70 s). An `ApplyResult` for any other `snapshot_id` is logged as `apply_result_unexpected` and ignored. A second `Hello` gives `INVALID_ARGUMENT unexpected_hello`.
-6. **Live-stream closes.** Registration deleted: `PERMISSION_DENIED node_not_registered`, within 1 s through `NOTIFY gateway_control_registry` and at most 60 s through a periodic re-check of every stream. Certificate `notAfter` reached: `UNAUTHENTICATED certificate_expired`. Distributor shutdown: `UNAVAILABLE shutting_down`.
+6. **Retry of a temporary NACK (owner decision D3).** A snapshot NACKed only with `RELOAD_BUSY`, `PREPARE_TIMEOUT` or `NOT_READY` is sent again on the same stream after a backoff of 1 s, doubling to 60 s. The backoff resets on an ACK, on a newer revision (which replaces the pending retry), and on a new stream. A NACK with any other code is never retried; `SHUTTING_DOWN` is permanent.
+7. **Live-stream closes.** Registration deleted: `PERMISSION_DENIED node_not_registered`, within 1 s through `NOTIFY gateway_control_registry` and at most 60 s through a periodic re-check of every stream. Certificate `notAfter` reached: `UNAUTHENTICATED certificate_expired`. Distributor shutdown: `UNAVAILABLE shutting_down`.
 
 ### 5.3 Heartbeats and timeouts
 
@@ -153,7 +154,7 @@ Each side sends `Heartbeat` every 10 s; the distributor starts once it has accep
 
 - **Envelope:** `ENVELOPE_INVALID` (missing or malformed revision fields, epoch, snapshot id or set id, or a `source_id` other than `control-plane:<deployment_set_id>`); `PAYLOAD_FORMAT_UNSUPPORTED`; `PAYLOAD_TOO_LARGE` (over 4,194,304 bytes); `PAYLOAD_DIGEST_MISMATCH` (SHA-256 of the payload ≠ `payload_sha256`); `SECRETS_UNSUPPORTED`; `RUNTIME_TOO_OLD`; `CAPABILITY_MISSING` (one error per missing name, pointer `/required_capabilities/<i>`).
 - **Fencing (§6):** `SOURCE_CHANGED`, `EPOCH_STALE`, `GENERATION_STALE`, `GENERATION_CONFLICT`.
-- **Pipeline (§3.4):** `RESTART_REQUIRED`, `PREPARE_TIMEOUT`, `RELOAD_BUSY`, `SHUTTING_DOWN`, `INTERNAL`.
+- **Pipeline (§3.4):** `RESTART_REQUIRED`, `PREPARE_TIMEOUT`, `RELOAD_BUSY`, `NOT_READY`, `SHUTTING_DOWN`, `INTERNAL`.
 
 Compile and prepare problems keep their existing codes, such as `INVALID_ADDRESS`, `TLS_UNAVAILABLE`, `PLUGIN_UNAVAILABLE`, `ENDPOINT_UNRESOLVED` and `LISTENER_UNAVAILABLE`.
 
@@ -186,7 +187,7 @@ An accepted snapshot goes on to the capability check and the pipeline. A NACKed 
 
 **CLI.** `gateway-control distributor --config FILE`, with C1's exit codes: 0 ok; 2 invalid config or no `distributor` section; 3 database unreachable within 10 s or schema not at the latest migration.
 
-**Config.** C1's config file gains an optional `distributor` object. Unknown keys are rejected; `serve` ignores the object.
+**Config.** C1's config file gains an optional `distributor` object. Its shape (unknown keys, malformed addresses) is validated by every command, because it is part of one config file. Only the `distributor` command checks its files (key file mode, key matching the certificate, CA bundle readable); `serve` ignores them.
 
 | Key | Meaning |
 |---|---|
@@ -221,7 +222,9 @@ An accepted snapshot goes on to the capability check and the pipeline. A NACKed 
 
 **Version tie.** C1 binds publish to the control plane's `gatewayd` version. C2 does not gate on a node's `runtime_version`: a node of another version still receives the snapshot and its prepare decides (C1 §13 risk). `/nodes` shows `runtime_version`, so mixed fleets are visible during upgrades.
 
-**Status writes** (`node_status`): on accept `connected = true`, `connected_at`, version, capabilities, formats, certificate serial and `not_after`, and `reported_*` from `Hello.active_revision`; on send `last_sent_*`; on `ApplyResult` `last_result_*`, errors and `active_*` from `active_revision`; on close `connected = false`, `disconnected_at`. `last_seen_at` is kept in memory on every received message and flushed for all open streams every 30 s in one statement.
+**Retries.** The temporary-NACK retry of §5.2 step 6 runs per stream: one pending retry at most, replaced by a newer revision, dropped with the stream.
+
+**Status writes** (`node_status`): on accept `connected = true`, `connected_at`, version, capabilities, formats, certificate serial and `not_after`, and both `reported_*` and `active_*` from `Hello.active_revision` (what the node is serving now, before any new apply); on send `last_sent_*`; on `ApplyResult` `last_result_*`, errors and `active_*` from its `active_revision`; on close `connected = false`, `disconnected_at`. `last_seen_at` is kept in memory on every received message and flushed for all open streams every 30 s in one statement.
 
 **Logs.** JSON lines: `stream_opened`, `stream_refused`, `stream_closed{code}`, `snapshot_sent`, `apply_result{status, error_codes}`, `outbox_processed`, `revision_digest_mismatch`. Never a payload, certificate PEM, key, DSN or `ApplyError.message`.
 
