@@ -1,10 +1,19 @@
 import { strings } from '../i18n/strings';
 import type {
+  ActivityRecord,
+  AdoptResult,
+  ApplyOptions,
+  ApplyResult,
   ConsoleContext,
+  DiffResponse,
   DraftResponse,
   ExplainRequest,
   ExplainResponse,
+  HistoryResponse,
+  RuntimeResponse,
   SessionInfo,
+  TrafficResponse,
+  TrafficWindow,
   ValidationResult,
 } from './types';
 
@@ -45,6 +54,32 @@ export class NoAnswer extends Error {
   }
 }
 
+/**
+ * No answer within the call's deadline. A kind of NoAnswer: for Apply and Rollback the outcome is
+ * unknown, never failed (contract §6).
+ */
+export class TimedOut extends NoAnswer {
+  constructor() {
+    super();
+    this.name = 'TimedOut';
+  }
+}
+
+/** Every call gets a deadline: a black-holed connection would otherwise wait for minutes. */
+export const REQUEST_TIMEOUT_MS = 30_000;
+/** The runtime poll and the outcome look-up are small and frequent; one hung answer must not block the next. */
+export const RUNTIME_REQUEST_TIMEOUT_MS = 10_000;
+/**
+ * Apply and Rollback: above the server's worst case (`gatewayd check`, then a reload that alone may take
+ * 45 s). Reaching it means the outcome is unknown (contract §6), never that the operation failed.
+ */
+export const APPLY_REQUEST_TIMEOUT_MS = 60_000;
+/**
+ * Live traffic is polled every 5 s; the server answers within its 2 s scrape budget. A hung answer is
+ * dropped after 10 s so the next poll can start.
+ */
+export const TRAFFIC_REQUEST_TIMEOUT_MS = 10_000;
+
 /** Retry-After in delay-seconds form; an HTTP date or garbage gives null. */
 function retryAfterSeconds(header: string | null): number | null {
   if (header === null || !/^\s*\d+\s*$/.test(header)) return null;
@@ -68,6 +103,35 @@ export interface ConsoleApi {
   putDraft(json: string, version: number): Promise<{ version: number }>;
   validate(): Promise<ValidationResult>;
   explain(request: ExplainRequest): Promise<ExplainResponse>;
+  getDiff(): Promise<DiffResponse>;
+  getRuntime(): Promise<RuntimeResponse>;
+  /** `draftVersion` goes in If-Match and the body; `operationId` makes a retried request idempotent. */
+  apply(draftVersion: number, operationId: string, options?: ApplyOptions): Promise<ApplyResult>;
+  getApplyOperation(operationId: string): Promise<ApplyResult>;
+  /** `appliedSeq` (from getHistory) goes in If-Match so two tabs cannot roll back twice. */
+  rollback(historyId: string, appliedSeq: number, operationId: string, options?: ApplyOptions): Promise<ApplyResult>;
+  getHistory(): Promise<HistoryResponse>;
+  /** Newest first; `before` is an exclusive seq, `limit` 1–200 (server default 50). */
+  getActivity(query?: ActivityQuery): Promise<{ records: ActivityRecord[] }>;
+  adoptLive(appliedSeq: number, operationId: string): Promise<AdoptResult>;
+  /** Live rates, error shares and p95 from the gateway's loopback `/metrics` (U3c). */
+  getTraffic(window: TrafficWindow): Promise<TrafficResponse>;
+}
+
+export interface ActivityQuery {
+  kind?: string;
+  state?: string;
+  before?: number;
+  limit?: number;
+}
+
+function applyBody(operationId: string, options: ApplyOptions, extra: Record<string, unknown>): string {
+  return JSON.stringify({
+    operation_id: operationId,
+    ...extra,
+    ...(options.password === undefined ? {} : { password: options.password }),
+    ...(options.acknowledgeRestart ? { acknowledge: 'restart_pending' } : {}),
+  });
 }
 
 const JSON_TYPE = /^application\/(problem\+)?json\b/i;
@@ -75,7 +139,33 @@ const JSON_TYPE = /^application\/(problem\+)?json\b/i;
 type Fetch = typeof fetch;
 
 export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...args)): ConsoleApi {
-  async function call<T>(method: string, path: string, body?: string, headers: Record<string, string> = {}) {
+  /**
+   * One request with a deadline over the whole exchange (headers and body). On the deadline the fetch
+   * is aborted and TimedOut is thrown, even when the fetch implementation ignores the signal.
+   */
+  async function call<T>(
+    method: string,
+    path: string,
+    body?: string,
+    headers: Record<string, string> = {},
+    timeoutMs = REQUEST_TIMEOUT_MS,
+  ): Promise<T> {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new TimedOut());
+      }, timeoutMs);
+    });
+    try {
+      return await Promise.race([exchange<T>(method, path, body, headers, controller.signal), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function exchange<T>(method: string, path: string, body: string | undefined, headers: Record<string, string>, signal: AbortSignal) {
     let response: Response;
     try {
       response = await fetchImpl(path, {
@@ -87,6 +177,7 @@ export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...ar
           ...headers,
         },
         body,
+        signal,
       });
     } catch {
       throw new NoAnswer();
@@ -99,7 +190,13 @@ export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...ar
       }
       throw new BackendUnavailable();
     }
-    const data = (await response.json()) as Record<string, unknown>;
+    let data: Record<string, unknown>;
+    try {
+      data = (await response.json()) as Record<string, unknown>;
+    } catch {
+      // The body broke off (or was aborted) after the headers: nothing usable came back.
+      throw new NoAnswer();
+    }
     if (!response.ok) {
       const message = String(data.detail ?? data.title ?? strings.api.httpError(response.status));
       throw new ApiError(response.status, String(data.code ?? 'http_error'), message, data, retryAfter);
@@ -124,5 +221,46 @@ export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...ar
       call<{ version: number }>('PUT', '/api/console/draft', json, { 'If-Match': `"${version}"` }),
     validate: () => call<ValidationResult>('POST', '/api/console/validate'),
     explain: (request) => call<ExplainResponse>('POST', '/api/console/explain', JSON.stringify(request)),
+    getDiff: () => call<DiffResponse>('GET', '/api/console/diff'),
+    getRuntime: () => call<RuntimeResponse>('GET', '/api/console/runtime', undefined, {}, RUNTIME_REQUEST_TIMEOUT_MS),
+    apply: (draftVersion, operationId, options = {}) =>
+      call<ApplyResult>(
+        'POST',
+        '/api/console/apply',
+        applyBody(operationId, options, { draft_version: draftVersion }),
+        { 'If-Match': `"${draftVersion}"` },
+        APPLY_REQUEST_TIMEOUT_MS,
+      ),
+    getApplyOperation: (operationId) =>
+      call<ApplyResult>('GET', `/api/console/apply/${encodeURIComponent(operationId)}`, undefined, {}, RUNTIME_REQUEST_TIMEOUT_MS),
+    rollback: (historyId, appliedSeq, operationId, options = {}) =>
+      call<ApplyResult>(
+        'POST',
+        '/api/console/rollback',
+        applyBody(operationId, options, { history_id: historyId }),
+        { 'If-Match': `"${appliedSeq}"` },
+        APPLY_REQUEST_TIMEOUT_MS,
+      ),
+    getHistory: () => call<HistoryResponse>('GET', '/api/console/history'),
+    getActivity: (query = {}) => {
+      const params = new URLSearchParams();
+      if (query.kind) params.set('kind', query.kind);
+      if (query.state) params.set('state', query.state);
+      if (query.before !== undefined) params.set('before', String(query.before));
+      if (query.limit !== undefined) params.set('limit', String(query.limit));
+      // Not `params.size`: Safari before 17 and Chrome before 113 lack it, and the filters would be lost.
+      const search = params.toString();
+      const suffix = search ? `?${search}` : '';
+      return call<{ records: ActivityRecord[] }>('GET', `/api/console/activity${suffix}`);
+    },
+    adoptLive: (appliedSeq, operationId) =>
+      call<AdoptResult>(
+        'POST',
+        '/api/console/adopt-live',
+        JSON.stringify({ operation_id: operationId }),
+        { 'If-Match': `"${appliedSeq}"` },
+      ),
+    getTraffic: (window) =>
+      call<TrafficResponse>('GET', `/api/runtime/traffic?window=${encodeURIComponent(window)}`, undefined, {}, TRAFFIC_REQUEST_TIMEOUT_MS),
   };
 }

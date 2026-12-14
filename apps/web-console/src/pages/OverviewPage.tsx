@@ -22,9 +22,11 @@ import { diffDraft, type DraftChange } from '../draft/diff';
 import { referencingRoutes } from '../draft/references';
 import { strings } from '../i18n/strings';
 import { useLocalSync, type LocalSync } from '../local/LocalSync';
+import { useRuntime, useRuntimePolling } from '../local/Runtime';
 import { useLocalSession } from '../local/session';
 import { newPolicyPath, policyEditPath, routePath, upstreamEditPath } from '../paths';
 import { downloadDraft } from '../shell/exportDraft';
+import { LiveTrafficCard } from '../traffic/LiveTraffic';
 import { Badge, type BadgeTone } from '../ui/Badge';
 import card from '../ui/Card.module.css';
 import { PageHeader } from '../ui/PageHeader';
@@ -271,9 +273,47 @@ function QuickActions({ local }: { local: LocalSync | null }) {
   );
 }
 
+function TrafficMapLink() {
+  return (
+    <Link to="/traffic" className={styles.trafficLink}>
+      {t.openTrafficMap}
+      <ArrowRight aria-hidden="true" />
+    </Link>
+  );
+}
+
+/** Live traffic in local mode (U3c); in example mode there is no gateway, so the card says so. */
+function Traffic() {
+  if (useRuntime()) {
+    return (
+      <LiveTrafficCard title={t.trafficTitle}>
+        <TrafficMapLink />
+      </LiveTrafficCard>
+    );
+  }
+  return (
+    <section className={`${card.card} ${styles.traffic}`} aria-labelledby="overview-traffic">
+      <h2 id="overview-traffic" className={card.cardTitle}>
+        {t.trafficTitle}
+      </h2>
+      <div className={styles.trafficEmpty} role="note">
+        <span className={styles.trafficIcon} aria-hidden="true">
+          <Unplug />
+        </span>
+        <div>
+          <p className={styles.trafficLead}>{strings.disconnectedBanner}</p>
+          <p className={styles.quiet}>{t.trafficEmpty}</p>
+          <TrafficMapLink />
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export function OverviewPage() {
   const { spec } = useDraft().draft;
   const local = useLocalSync();
+  useRuntimePolling();
   const counts: Array<{ label: string; value: number; icon: LucideIcon; tone: Tone }> = [
     { label: t.listeners, value: spec.listeners.length, icon: RadioTower, tone: 'teal' },
     { label: t.routes, value: spec.routes.length, icon: RouteIcon, tone: 'purple' },
@@ -306,24 +346,7 @@ export function OverviewPage() {
             <Checks local={local} />
             <Coverage />
           </div>
-          <section className={`${card.card} ${styles.traffic}`} aria-labelledby="overview-traffic">
-            <h2 id="overview-traffic" className={card.cardTitle}>
-              {t.trafficTitle}
-            </h2>
-            <div className={styles.trafficEmpty} role="note">
-              <span className={styles.trafficIcon} aria-hidden="true">
-                <Unplug />
-              </span>
-              <div>
-                <p className={styles.trafficLead}>{strings.disconnectedBanner}</p>
-                <p className={styles.quiet}>{t.trafficEmpty}</p>
-                <Link to="/traffic" className={styles.trafficLink}>
-                  {t.openTrafficMap}
-                  <ArrowRight aria-hidden="true" />
-                </Link>
-              </div>
-            </div>
-          </section>
+          <Traffic />
         </div>
         <div className={styles.column}>
           <Workspace local={local} />

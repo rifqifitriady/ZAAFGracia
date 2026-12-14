@@ -2,8 +2,8 @@ import { screen, waitFor, within } from '@testing-library/react';
 import type { UserEvent } from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError, type ConsoleApi } from '../api/client';
-import type { ExplainResponse, ValidationResult } from '../api/types';
-import { draftResponse, fakeApi, LOCAL_CONTEXT } from '../test/fakeApi';
+import type { ApplyResult, ExplainResponse, RuntimeResponse, TrafficResponse, ValidationResult } from '../api/types';
+import { applyResult, draftResponse, fakeApi, LOCAL_CONTEXT } from '../test/fakeApi';
 import { renderApp } from '../test/renderApp';
 
 const sessionEnded = () => new ApiError(401, 'unauthenticated', 'Sign in to use the console.', {});
@@ -318,6 +318,33 @@ describe('local console mode', () => {
       }
       async explain(): Promise<ExplainResponse> {
         return { version: this.version, valid: true, errors: [] } as unknown as ExplainResponse;
+      }
+      async getDiff() {
+        return { version: this.version, changes: [] };
+      }
+      async getRuntime(): Promise<RuntimeResponse> {
+        return { apply: { enabled: false, reason: 'not_configured' }, runtime: null };
+      }
+      async apply(): Promise<ApplyResult> {
+        return applyResult();
+      }
+      async getApplyOperation(): Promise<ApplyResult> {
+        return applyResult();
+      }
+      async rollback(): Promise<ApplyResult> {
+        return applyResult({ kind: 'rollback' });
+      }
+      async getHistory() {
+        return { applied_seq: 0, entries: [] };
+      }
+      async getActivity() {
+        return { records: [] };
+      }
+      async adoptLive() {
+        return { operation_id: '00000000-0000-4000-8000-000000000009', kind: 'adopt' as const, sha256: 'c'.repeat(64), audit_id: 1, warnings: [] };
+      }
+      async getTraffic(): Promise<TrafficResponse> {
+        return { available: false, reason: 'telemetry_disabled' };
       }
     }
     const { user } = renderApp('/', new ClassApi());

@@ -7,7 +7,10 @@ Browser console for editing one draft `GatewayConfig`, following `docs/ui/DESIGN
   sign-in, the draft is saved on the server (autosave with `If-Match`; a conflict banner offers
   "Reload server draft" or "Keep my changes and overwrite"), **Validate** shows Rust compiler errors
   on the same fields as the schema check, and **Explain** shows which route a request selects.
-  Apply stays disabled until runtime apply (U3). **Not connected to any running gateway.**
+  Without `--admin-socket` it is **not connected to any running gateway** and Apply is disabled.
+- **Apply mode (U3)** when `zaaf-console` also runs with `--admin-socket` (needs gatewayd V6 or newer):
+  the console reviews, applies and rolls back the live configuration and shows the running gateway.
+  See [Apply in local mode](#apply-in-local-mode-u3).
 - **Example mode (U1)** when no local console API answers, for example `pnpm dev` alone: the
   bundled example in memory; Validate, Explain and Apply are disabled.
 
@@ -17,6 +20,8 @@ pnpm dev            # http://localhost:5173
 pnpm test           # unit and component tests (Vitest)
 pnpm test:e2e       # Playwright at 1440/1024/768/390 px with axe checks (example mode)
 pnpm test:e2e:local # Playwright against zaaf-console + gatewayd (needs both built; see below)
+ZAAF_E2E_APPLY=1 pnpm test:e2e:apply # Playwright for Apply against zaaf-console + a gatewayd with an admin socket
+pnpm test:e2e:traffic # live traffic against a running gatewayd with loopback metrics (see below)
 pnpm gen:types      # regenerate src/contract/native-config.ts after a schema change
 ```
 
@@ -30,3 +35,76 @@ pnpm gen:types      # regenerate src/contract/native-config.ts after a schema ch
 `pnpm test:e2e:local` builds the console and starts `zaaf-console` on 127.0.0.1:8091 with a fresh
 state in `.local-e2e-state/`. It uses `python/local-console/.venv/bin/python` and
 `target/release/gatewayd`; override them with `ZAAF_CONSOLE_PYTHON` and `ZAAF_GATEWAYD`.
+
+`pnpm test:e2e:traffic` (U3c) builds the console and runs `scripts/traffic-e2e-server.py`: an upstream,
+`gatewayd serve` with `telemetry.metrics_address` on a loopback port (retried on other ports if one is
+taken), and `zaaf-console` on 127.0.0.1:8092 with that config as its base. The tests send requests
+through the gateway (200, 404, 500, and a route to an upstream that resets every connection; its port is
+held open for the whole run, so nothing else can take it) and check the
+Overview chart and tables, upstream failures apart from 5xx, the Traffic map numbers and the route
+detail charts and data tables, with axe. Same `ZAAF_CONSOLE_PYTHON` and `ZAAF_GATEWAYD` overrides.
+
+Live traffic in local mode: the Overview card (window 1, 5 or 15 min), each route's detail (15 min) and
+the Traffic map (5 min) poll `GET /api/runtime/traffic` every 5 s while open. Charts draw straight
+segments between real samples, start the y axis at 0, leave gaps where nothing was measured, and offer
+the samples as a table. The metrics address is the one in the configuration gatewayd runs: with
+`--admin-socket` the console finds it by the `config_sha256` gatewayd reports, so a restart-pending change
+counts only after the restart. Without numbers the console says why (no `metrics_address`, not loopback,
+port 0, not answering, still collecting the first samples, and with `--admin-socket` a gateway that does not
+answer or runs a configuration the console does not have).
+
+## Apply in local mode (U3)
+
+Apply changes the real gateway, so the console treats every answer with care. The pages:
+
+- **Configuration, Review & apply:** the changes since the applied configuration, grouped as routes,
+  upstreams, policies and other settings. A change that needs a gateway restart is marked "Needs restart".
+  **Apply** (here or in the header) is enabled only for a saved draft that validated without errors for its
+  current version, and it says why when it is not. It opens a confirmation dialog.
+- **Re-authentication:** when the last sign-in or password check is older than 10 minutes, the dialog asks
+  for the password. A wrong password is refused without writing anything, and a lockout shows its wait.
+- **A restart-required change** is written only after you tick "Write file, restart pending". The result is
+  "Restart pending": the file is written, the running gateway is unchanged and Apply stays blocked until
+  gatewayd is restarted.
+- **Configuration, History:** the revisions the console kept, who applied each one, its result and which is
+  current. **Roll back** puts an older revision back through the same confirmation, with the same checks.
+- **Gateways:** the running gateway (readiness, version, generation, listeners, last reload) and the draft,
+  the live file and the running configuration side by side, with "In sync" or "Not in sync".
+- **Activity:** the audit log of applies, rollbacks, refusals and failed password checks, newest first, with
+  filters for the event and the result.
+- **Banners:** the header shows the gateway state; banners say when the live file changed outside the console
+  (offering to adopt it), when a restart is pending, and when the gateway runs a configuration other than the
+  live file (`live_file_mismatch`). For that last one Adopt is not offered, because it never touches the
+  gateway: reload or restart gatewayd on the live file, or restore the revision it runs and adopt that. While
+  an apply, rollback or adopt is running, Apply's reason says so and the drift banners stay hidden.
+
+**Nothing reads as success before the gateway confirms it.** Only the result "Active" means that the running
+gateway loaded the new file and reports its sha256. The other results say what is true instead: Rejected (the
+gateway kept the old configuration and the file was restored), Restart pending, Not verified, Outcome
+unknown and Inconsistent. When the answer to an Apply is lost, the dialog never says "failed": it looks up the
+stored result by its operation id for 60 s, and Close leaves "Outcome unknown" with that id on the page, with
+Check again and a link to Activity.
+
+### Apply end to end tests
+
+`ZAAF_E2E_APPLY=1 pnpm test:e2e:apply` builds the console and starts, with `scripts/local-e2e-apply-server.sh`,
+a real upstream, a real gatewayd with its admin socket and `zaaf-console` on 127.0.0.1:8093 with a fresh state
+in `.local-e2e-apply-state/`. The gateway's own port is random and is retried when it is taken. The tests run
+in order on that one state and prove, against the real gateway:
+
+- the first sign-in forces a password change, and Apply asks for the password again (the stack shortens the
+  10 minute window to 3 s with `ZAAF_E2E_REAUTH_SECONDS`; the console's code is unchanged);
+- a valid draft ends "Active" with the new generation and sha256, and traffic for the new hostname is routed;
+- an invalid draft is refused as `CONFIG_INVALID` with the error on its field, and a configuration the
+  gateway rejects is reported as Rejected with the file restored;
+- a change that needs a restart is refused without the acknowledgement, and ends "Restart pending" with it;
+- Rollback from History, the Activity records, and axe checks on Configuration, Gateways and Activity.
+
+It needs a gatewayd with the admin socket (V6): set `ZAAF_GATEWAYD`, or build `target/release/gatewayd`. It also
+uses `python/local-console/.venv/bin/python` (override with `ZAAF_CONSOLE_PYTHON`). Without
+`ZAAF_E2E_APPLY=1` the tests are skipped.
+
+On CI a failed run is retried once on the same server, so the tests never assume a cold start: the first
+sign-in accepts the password an earlier attempt set, the gateway is put back on its first configuration
+(the file restored, `POST /v1/reload` on its admin socket, Adopt live file) before the applies, and Activity
+is checked against this attempt's own audit records. `--repeat-each=2` runs that path locally.
