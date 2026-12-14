@@ -426,9 +426,13 @@ mod tests {
         }
     }
 
-    /// Counts probe results per (backend, result).
+    /// Counts probe results per (backend, result), and keeps the durations
+    /// of failures.
     #[derive(Default)]
-    struct Recorder(Mutex<HashMap<(String, &'static str), usize>>);
+    struct Recorder(
+        Mutex<HashMap<(String, &'static str), usize>>,
+        Mutex<Vec<Option<Duration>>>,
+    );
 
     impl Recorder {
         fn count(&self, backend: &str, result: &str) -> usize {
@@ -453,7 +457,10 @@ mod tests {
     }
 
     impl Telemetry for Recorder {
-        fn upstream_probe(&self, backend: &str, result: &'static str, _duration: Option<Duration>) {
+        fn upstream_probe(&self, backend: &str, result: &'static str, duration: Option<Duration>) {
+            if result == "failure" {
+                self.1.lock().unwrap().push(duration);
+            }
             *self
                 .0
                 .lock()
@@ -525,7 +532,8 @@ mod tests {
         let probes = HealthProbes::start_with(prober.clone(), recorder.clone()).unwrap();
         // 200 hanging endpoints with interval = timeout: demand is about
         // 100 probe slots, so rounds are starved.
-        let endpoints: Vec<_> = (0..200).map(|i| endpoint(&format!("b{i}"), 10)).collect();
+        // Unhealthy after 1 failure, so a skip wrongly counted as one shows.
+        let endpoints: Vec<_> = (0..200).map(|i| endpoint(&format!("b{i}"), 1)).collect();
         probes.add(
             endpoints
                 .iter()
@@ -539,6 +547,7 @@ mod tests {
         assert_eq!(prober.most.load(Ordering::SeqCst), MAX_PROBES_IN_FLIGHT);
         assert_eq!(recorder.total("success"), 0);
         let started = prober.started.lock().unwrap().clone();
+        let mut skipped_only = 0;
         for e in &endpoints {
             let ran = started.get(e.backend()).copied().unwrap_or(0);
             let failed = recorder.count(e.backend(), "failure");
@@ -550,7 +559,49 @@ mod tests {
                 "{}: ran {ran}, failed {failed}",
                 e.backend()
             );
+            // A skipped round never changes health.
+            if failed == 0 {
+                skipped_only += usize::from(recorder.count(e.backend(), "skipped") > 0);
+                assert_eq!(
+                    e.admission(Instant::now()),
+                    Admission::Usable,
+                    "{}: no failure recorded",
+                    e.backend()
+                );
+            }
         }
+        assert!(skipped_only > 0, "some endpoint was only ever skipped");
+    }
+
+    #[test]
+    fn a_timed_out_probe_is_a_timeout_observed_at_its_timeout() {
+        let recorder = Arc::new(Recorder::default());
+        let probes =
+            HealthProbes::start_with(Arc::new(Hanging::default()), recorder.clone()).unwrap();
+        let e = endpoint("api", 1);
+        probes.add(vec![(Arc::downgrade(&e), target("api", 100, 50))]);
+        assert!(wait_until(
+            || e.admission(Instant::now()) == Admission::Excluded
+        ));
+        drop(probes);
+        let failures = recorder.1.lock().unwrap().clone();
+        assert!(!failures.is_empty());
+        assert!(
+            failures
+                .iter()
+                .all(|d| *d == Some(Duration::from_millis(50)))
+        );
+    }
+
+    #[test]
+    fn probe_delays_stay_within_their_jitter_bounds() {
+        let interval = Duration::from_secs(10);
+        assert_eq!(first_delay(interval, 0.0), Duration::ZERO);
+        assert_eq!(first_delay(interval, 0.5), Duration::from_secs(5));
+        assert!(first_delay(interval, 0.999_999) < interval);
+        assert_eq!(next_delay(interval, 0.0), Duration::from_secs(9));
+        assert_eq!(next_delay(interval, 0.5), interval);
+        assert_eq!(next_delay(interval, 1.0), Duration::from_secs(11));
     }
 
     #[test]
