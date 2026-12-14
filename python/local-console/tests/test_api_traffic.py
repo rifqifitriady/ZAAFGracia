@@ -105,6 +105,21 @@ def test_unknown_window_is_400(tmp_path, gatewayd_bin, clock) -> None:
     assert response.status_code == 400 and response.json()["code"] == "invalid_window"
 
 
+def test_a_capped_p95_reaches_the_api(tmp_path, gatewayd_bin, clock) -> None:
+    def text(slow: int) -> str:
+        buckets = "".join(f'gatewayd_request_duration_seconds_bucket{{route="slow",le="{le}"}} {n}\n'
+                          for le, n in (("0.005", 0), ("30", 0), ("+Inf", slow)))
+        return f'gatewayd_requests_total{{route="slow",status_class="2xx",error="none"}} {slow}\n' + buckets
+
+    client, _ = make(tmp_path, gatewayd_bin, clock, {"metrics_address": "127.0.0.1:19090", "log_level": "info"},
+                     [text(0), text(10)])
+    client.get("/api/runtime/traffic")
+    asyncio.run(client.app.state.services.traffic.scrape_once())
+    body = client.get("/api/runtime/traffic").json()
+    slow = next(r for r in body["routes"] if r["route_id"] == "slow")
+    assert slow["p95_ms"] == 30_000.0 and slow["p95_capped"] is True
+
+
 def test_the_collector_is_stopped_when_the_app_shuts_down(tmp_path, gatewayd_bin, clock) -> None:
     client, _ = make(tmp_path, gatewayd_bin, clock, {"metrics_address": "127.0.0.1:19090", "log_level": "info"},
                      [SAMPLE] * 3)

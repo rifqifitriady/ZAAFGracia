@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from zaaf_console import traffic
-from zaaf_console.metrics_text import parse
+from zaaf_console.metrics_text import MAX_SERIES, parse
 from zaaf_console.traffic import (
     INTERVAL_SECONDS,
     Scrape,
@@ -157,6 +157,29 @@ def test_a_missed_scrape_is_a_gap_not_an_average() -> None:
     assert echo["series"]["ratio_4xx"][1] is None
 
 
+def test_a_capped_p95_is_reported_for_routes_and_backends() -> None:
+    """Most requests are slower than the largest finite bucket: p95 is that bound, and it says so."""
+    def text(slow: int) -> str:
+        lines = [f'gatewayd_requests_total{{route="slow",status_class="2xx",error="none"}} {slow}',
+                 f'gatewayd_upstream_responses_total{{backend="b",status_class="2xx"}} {slow}']
+        for family, key in (("gatewayd_request_duration_seconds", "route"), ("gatewayd_upstream_response_seconds", "backend")):
+            name = "slow" if key == "route" else "b"
+            lines += [f'{family}_bucket{{{key}="{name}",le="{le}"}} {count}'
+                      for le, count in (("0.005", 0), ("30", 0), ("+Inf", slow))]
+        return "\n".join(lines) + "\n"
+
+    summary = summarise([Scrape(100.0, 100_000, parse(text(0))), Scrape(105.0, 105_000, parse(text(10)))], 300)
+    route, backend = by(summary["routes"], "route_id", "slow"), by(summary["backends"], "backend_id", "b")
+    for row in (route, backend):
+        assert row["p95_ms"] == 30_000.0 and row["p95_capped"] is True
+    # the sample's own routes are not capped
+    assert by(summarise([scrape(100.0, 1), scrape(105.0, 2)], 300)["routes"], "route_id", "api")["p95_capped"] is False
+
+
+def test_a_histogram_with_only_an_infinite_bucket_has_no_p95() -> None:
+    assert quantile(0.95, [(math.inf, 5.0)]) == (None, False)
+
+
 def test_the_window_picks_the_scrapes_inside_it() -> None:
     scrapes = [scrape(100.0 + 5 * i, 1 + i) for i in range(30)]  # 145 s, a busier gateway every step
     one = summarise(scrapes, 60)
@@ -189,6 +212,11 @@ def test_summary_without_the_v7_families_is_empty_not_invented() -> None:
         ("127.0.0.1:0", "metrics_port_unknown"),
         ("127.0.0.1:65536", "metrics_port_unknown"),
         ("127.0.0.1", "metrics_not_loopback"),
+        ("127.0.0.1:²", "metrics_port_unknown"),  # str.isdigit() is true for superscripts; int() would crash
+        ("127.0.0.1:٣", "metrics_port_unknown"),  # an Arabic-Indic digit is not a port number
+        ("127.0.0.1:+80", "metrics_port_unknown"),
+        ("127.0.0.1:" + "9" * 5000, "metrics_port_unknown"),
+        ("127.0.0.1:", "metrics_port_unknown"),
     ],
 )
 def test_only_loopback_metrics_are_scraped(address, reason) -> None:
@@ -272,6 +300,56 @@ def test_fetch_caps_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(TrafficUnavailable) as error:
         run_fetch(canned(b"HTTP/1.1 200 OK\r\ncontent-length: %d\r\n\r\n" % len(body) + body))
     assert error.value.reason == "metrics_too_large"
+
+
+def test_fetch_refuses_a_truncated_body() -> None:
+    """A connection cut inside the last number would otherwise parse as a smaller counter and read as a restart."""
+    body = b"gatewayd_in_flight 123\n"
+    head = b"HTTP/1.1 200 OK\r\ncontent-length: %d\r\n\r\n" % len(body)
+    with pytest.raises(TrafficUnavailable) as error:
+        run_fetch(canned(head + body[:-3]))  # "gatewayd_in_flight 1"
+    assert error.value.reason == "metrics_invalid"
+
+
+@pytest.mark.parametrize("length", [b"abc", b"-1", b"\xc2\xb2", b"99999999999999999999999999"])
+def test_fetch_refuses_a_bad_content_length(length: bytes) -> None:
+    with pytest.raises(TrafficUnavailable) as error:
+        run_fetch(canned(b"HTTP/1.1 200 OK\r\ncontent-length: " + length + b"\r\n\r\nx 1\n"))
+    assert error.value.reason == "metrics_invalid"
+
+
+def test_fetch_accepts_an_answer_without_a_content_length() -> None:
+    assert run_fetch(canned(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nx 1\n")) == "x 1\n"
+
+
+def test_fetch_budget_covers_connect_and_exchange_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    """2 s is the whole fetch, not 2 s to connect and another 2 s for the answer."""
+    monkeypatch.setattr(traffic, "FETCH_TIMEOUT", 0.4)
+    real = asyncio.open_connection
+
+    async def slow_connect(*args, **kwargs):
+        await asyncio.sleep(0.25)  # under the budget on its own
+        return await real(*args, **kwargs)
+
+    async def slow_answer(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        await asyncio.sleep(0.25)  # also under the budget on its own
+        writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nx 1\n")
+        await writer.drain()
+        writer.close()
+
+    monkeypatch.setattr(asyncio, "open_connection", slow_connect)
+    with pytest.raises(TrafficUnavailable) as error:
+        run_fetch(slow_answer)
+    assert error.value.reason == "metrics_unreachable"
+
+
+def test_the_shipped_limits_are_the_ones_in_the_constraints() -> None:
+    assert traffic.FETCH_CAP == 4194304 and traffic.FETCH_TIMEOUT == 2.0
+    assert traffic.INTERVAL_SECONDS == 5.0 and traffic.RETENTION_SECONDS == 900 and traffic.IDLE_STOP_SECONDS == 120.0
+    assert traffic.WINDOWS == {"1m": 60, "5m": 300, "15m": 900}
+    assert traffic.GAP_SECONDS == 12.5
+    assert MAX_SERIES == 10_000
 
 
 def test_fetch_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
