@@ -498,6 +498,17 @@ fn doc_with_plugin(root: &Path, threads: u64) -> Value {
     doc
 }
 
+/// A private temp directory per test: pid, test name and a process-wide
+/// counter, so two tests (or two runs) never share a plugin root.
+fn unique_root(test: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    std::env::temp_dir().join(format!(
+        "gw-reload-{test}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 fn write_tagger(root: &Path, tag: &str) {
     let dir = root.join("tagger");
     std::fs::create_dir_all(&dir).unwrap();
@@ -526,7 +537,7 @@ fn write_tagger(root: &Path, tag: &str) {
 
 #[test]
 fn a_reload_shares_the_lua_executor_until_its_bundles_or_sizing_change() {
-    let root = std::env::temp_dir().join(format!("gw-reload-lua-{}", std::process::id()));
+    let root = unique_root("shares-executor");
     write_tagger(&root, "v1");
     let log = Arc::new(ResetLog::default());
     let sink = Arc::clone(&log);
