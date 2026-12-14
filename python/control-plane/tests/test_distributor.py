@@ -660,8 +660,9 @@ def nack(node_id: str, snapshot: pb.Snapshot, *codes: str) -> pb.NodeMessage:
     return apply_result(node_id, snapshot, ack=False, errors=tuple(pb.ApplyError(code=c, pointer="", message="m") for c in codes))
 
 
-def resent_after(node: FakeNode, snapshot_id: str, timeout: float = 5.0) -> float:
-    """Seconds until the same snapshot arrives again."""
+def resent_after(node: FakeNode, snapshot_id: str, timeout: float = 10.0) -> float:
+    """Seconds until the same snapshot arrives again. The timeout is generous: a loaded machine
+    only makes a resend later, so only lower bounds on this value are asserted."""
     started = time.monotonic()
     again = node.snapshot(timeout)
     assert again.revision.snapshot_id == snapshot_id
@@ -674,8 +675,23 @@ def short_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sessions, "RETRY_MAX_SECONDS", 1.0)
 
 
+@pytest.fixture
+def scheduled(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, float]]:
+    """Every retry the streams schedule, as (snapshot id, delay), with the delay taken from the
+    stream loop's own clock. The backoff is checked on these values, not on wall-clock bounds."""
+    recorded: list[tuple[str, float]] = []
+    real = sessions.Session.schedule_retry
+
+    def record(self: sessions.Session, snapshot: Any, now: float) -> None:
+        real(self, snapshot, now)
+        recorded.append((snapshot.snapshot_id, self.retry_at - now))
+
+    monkeypatch.setattr(sessions.Session, "schedule_retry", record)
+    return recorded
+
+
 def test_a_temporary_nack_is_resent_with_a_doubling_backoff_until_an_ack(
-    start_distributor: Start, connect_node: Connect, database: str, payments: str, short_backoff: None
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, short_backoff: None, scheduled: list[tuple[str, float]]
 ) -> None:
     publish_document(database, payments, doc(1))
     running = start_distributor()
@@ -685,12 +701,16 @@ def test_a_temporary_nack_is_resent_with_a_doubling_backoff_until_an_ack(
     for code in ("RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY", "RELOAD_BUSY", "NOT_READY"):
         node.send(nack("edge-1", snapshot, code))
         waits.append(resent_after(node, snapshot.revision.snapshot_id))
-    # 0.25, 0.5, 1.0, then capped at 1.0 (each measured from the NACK, so a little more).
-    for wait, expected in zip(waits, (0.25, 0.5, 1.0, 1.0, 1.0), strict=True):
-        assert expected - 0.05 <= wait < expected + 0.6, waits
+    # 0.25, 0.5, 1.0, then capped at 1.0.
+    assert [snapshot_id for snapshot_id, _ in scheduled] == [snapshot.revision.snapshot_id] * 5
+    assert [delay for _, delay in scheduled] == pytest.approx([0.25, 0.5, 1.0, 1.0, 1.0])
+    # Never early: each wait is measured from before the NACK was sent.
+    for wait, (_, delay) in zip(waits, scheduled, strict=True):
+        assert wait >= delay - 0.02, (waits, scheduled)
     node.send(apply_result("edge-1", snapshot))
     node.no_snapshot(1.5)
     assert node.call.is_active()
+    assert len(scheduled) == 5, "an ACK schedules nothing"
 
 
 @pytest.mark.parametrize(
@@ -720,27 +740,37 @@ def test_a_permanent_nack_is_never_resent(
 
 
 def test_a_newer_revision_replaces_a_pending_retry_and_resets_the_backoff(
-    start_distributor: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
+    start_distributor: Start,
+    connect_node: Connect,
+    database: str,
+    payments: str,
+    monkeypatch: pytest.MonkeyPatch,
+    scheduled: list[tuple[str, float]],
 ) -> None:
-    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 0.25)
+    # Generation 1's retry is due only after 30 s, so it cannot race the publish of generation 2;
+    # without a reset, the next temporary NACK would wait 60 s.
+    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 30.0)
     publish_document(database, payments, doc(1))
     running = start_distributor()
     node = connect_node(running)
     first = node.snapshot()
     node.send(nack("edge-1", first, "RELOAD_BUSY"))
-    assert resent_after(node, first.revision.snapshot_id) < 0.85
-    node.send(nack("edge-1", first, "RELOAD_BUSY"))  # the next retry would come after 0.5 s
-    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 3.0)  # a reset would now wait 3 s
+    wait_until(lambda: len(scheduled) == 1)
     publish_document(database, payments, doc(2))
     second = node.snapshot()
     assert second.revision.generation == 2, "the newer revision, not the pending retry of generation 1"
+    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 0.25)  # read at use time: a reset now waits 0.25 s
     node.send(nack("edge-1", second, "PREPARE_TIMEOUT"))
-    node.no_snapshot(1.5)  # the backoff restarted at 3 s for generation 2; generation 1 never comes back
-    assert resent_after(node, second.revision.snapshot_id, timeout=5.0) < 3.0
+    assert resent_after(node, second.revision.snapshot_id) >= 0.25 - 0.02
+    assert [snapshot_id for snapshot_id, _ in scheduled] == [first.revision.snapshot_id, second.revision.snapshot_id]
+    assert [delay for _, delay in scheduled] == pytest.approx([30.0, 0.25]), "the backoff restarted for generation 2"
+    node.send(apply_result("edge-1", second))
+    node.no_snapshot(1.0)  # generation 1 never comes back
+    assert len(scheduled) == 2
 
 
 def test_a_new_stream_starts_the_backoff_again(
-    start_distributor: Start, connect_node: Connect, database: str, payments: str, short_backoff: None
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, short_backoff: None, scheduled: list[tuple[str, float]]
 ) -> None:
     publish_document(database, payments, doc(1))
     running = start_distributor()
@@ -752,4 +782,5 @@ def test_a_new_stream_starts_the_backoff_again(
     newer = connect_node(running)
     snapshot = newer.snapshot()
     newer.send(nack("edge-1", snapshot, "RELOAD_BUSY"))
-    assert resent_after(newer, snapshot.revision.snapshot_id) < 0.85, "1 x the first delay, not 4 x"
+    resent_after(newer, snapshot.revision.snapshot_id)
+    assert [delay for _, delay in scheduled] == pytest.approx([0.25, 0.5, 0.25]), "1 x the first delay, not 4 x"
