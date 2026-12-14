@@ -139,3 +139,26 @@ describe('local console additions', () => {
     expect(next.dirty).toBe(true);
   });
 });
+
+describe('rebase', () => {
+  it('makes the given config the base without touching the draft or the version', () => {
+    const state = fresh();
+    const edited = draftReducer(state, { type: 'upsertBackend', previousId: null, backend: newBackend });
+    expect(edited.dirty).toBe(true);
+    const next = draftReducer(edited, { type: 'rebase', base: edited.draft });
+    expect(next.draft).toBe(edited.draft);
+    expect(next.version).toBe(edited.version);
+    expect(next.dirty).toBe(false);
+    expect(next.base).toEqual(edited.draft);
+    expect(next.base).not.toBe(edited.draft);
+  });
+
+  it('stays dirty when the draft still differs from the new base, and Reset returns to the new base', () => {
+    const state = fresh();
+    const other = loadExampleConfig();
+    other.spec.backends = [];
+    const next = draftReducer(state, { type: 'rebase', base: other });
+    expect(next.dirty).toBe(true);
+    expect(draftReducer(next, { type: 'reset' }).draft.spec.backends).toEqual([]);
+  });
+});

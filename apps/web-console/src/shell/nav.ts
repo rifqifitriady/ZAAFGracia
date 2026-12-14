@@ -166,28 +166,16 @@ export const navigation: NavEntry[] = [
     label: 'Gateways',
     path: '/gateways',
     icon: Waypoints,
-    planned: {
-      description: 'Gateway nodes with desired and active revision, connection and staleness.',
-      prerequisites: 'V6 runtime apply; C2/C3 managed distribution; U4.',
-    },
   },
   {
     label: 'Configuration',
     path: '/configuration',
     icon: FileCog,
-    planned: {
-      description: 'Draft, validation, diff, publish and rollback of configuration revisions.',
-      prerequisites: 'U2 local console for validation; U3 for apply.',
-    },
   },
   {
     label: 'Activity',
     path: '/activity',
     icon: Activity,
-    planned: {
-      description: 'Audit trail of configuration changes and management events.',
-      prerequisites: 'C1 control plane audit store.',
-    },
   },
   {
     label: 'Settings',

@@ -21,7 +21,9 @@ export type DraftAction =
   | { type: 'deletePolicy'; id: string }
   | { type: 'reset' }
   /** Replace the whole draft, e.g. with the server copy after a save conflict. */
-  | { type: 'replace'; draft: GatewayConfig };
+  | { type: 'replace'; draft: GatewayConfig }
+  /** Apply, Rollback or Adopt made `base` live: it becomes what Reset returns to and `dirty` compares with. */
+  | { type: 'rebase'; base: GatewayConfig };
 
 export function initialDraftState(base: GatewayConfig, draft: GatewayConfig = base): DraftState {
   return { base, draft: structuredClone(draft), version: 0, dirty: !sameConfig(draft, base) };
@@ -52,6 +54,11 @@ export function draftReducer(state: DraftState, action: DraftAction): DraftState
 
     case 'replace':
       return commit(state, structuredClone(action.draft));
+
+    case 'rebase': {
+      const base = structuredClone(action.base);
+      return { ...state, base, dirty: !sameConfig(state.draft, base) };
+    }
 
     case 'upsertRoute': {
       if (idInUse(draft, 'route', action.route.id, action.previousId)) return state;
