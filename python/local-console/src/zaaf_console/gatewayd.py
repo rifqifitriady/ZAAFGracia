@@ -78,15 +78,22 @@ class GatewaydRunner:
     async def explain(self, document: dict[str, Any], request: ExplainInput) -> GatewaydResult:
         return await self._run("explain", document, request.argv())
 
+    async def check_bytes(self, data: bytes) -> GatewaydResult:
+        """`gatewayd check` on exactly these bytes (Apply validates the bytes it will write)."""
+        return await self._run_bytes("check", data, [])
+
     async def _run(self, subcommand: str, document: dict[str, Any], extra: list[str]) -> GatewaydResult:
+        # Compact and unescaped: escaping could push a draft under the 4 MiB cap past gatewayd's own limit.
+        text = json.dumps(document, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        return await self._run_bytes(subcommand, text.encode("utf-8"), extra)
+
+    async def _run_bytes(self, subcommand: str, data: bytes, extra: list[str]) -> GatewaydResult:
         workdir = Path(tempfile.mkdtemp(prefix="zaaf-console-"))  # mkdtemp creates the dir as 0700
         try:
             config = workdir / "config.json"
             fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as handle:
-                # Compact and unescaped: escaping could push a draft under the 4 MiB cap past gatewayd's own limit.
-                text = json.dumps(document, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-                handle.write(text.encode("utf-8"))
+                handle.write(data)
             argv = [str(self._binary), subcommand, f"--config={config}", "--output=json", *extra]
             stdout, exit_code = await self._execute(argv)
         finally:
