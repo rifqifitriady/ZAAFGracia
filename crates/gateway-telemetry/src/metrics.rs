@@ -538,7 +538,7 @@ impl Metrics {
     /// Adds a gauge with two labels read at scrape time (E3's
     /// `upstream_endpoint_healthy`). It is rendered after every other
     /// labelled family. A label pair the reader returns more than once is
-    /// rendered once, at the largest of its values. Once the scrape would
+    /// rendered once, holding the sum of its values. Once the scrape would
     /// pass `MAX_SERIES`, the remaining rows fold into one `{_other,_other}`
     /// series holding their sum, so the whole scrape stays within the cap.
     /// Returns `false`, and adds nothing, when `name` is already taken (see
@@ -852,15 +852,17 @@ fn upstream_status_class(status: Option<u16>, error: Option<&str>) -> Option<&'s
     }
 }
 
-/// `rows` with each label pair once, in first-seen order and at the largest
-/// of its values: two endpoints of a backend may share an address, and a
-/// scrape that repeats a label set is rejected by Prometheus.
+/// `rows` with each label pair once, in first-seen order, holding the sum of
+/// its values: two endpoints of a backend may share an address, and a scrape
+/// that repeats a label set is rejected by Prometheus. For a 0/1 gauge the
+/// sum is the number of usable endpoints among them, the rule of plan
+/// decision 15, `HealthSelector::gauge` and the `_other` fold.
 fn distinct_pairs(rows: Vec<((String, String), f64)>) -> Vec<((String, String), f64)> {
     let mut index: HashMap<(String, String), usize> = HashMap::with_capacity(rows.len());
     let mut out: Vec<((String, String), f64)> = Vec::with_capacity(rows.len());
     for (pair, value) in rows {
         match index.get(&pair) {
-            Some(&at) => out[at].1 = out[at].1.max(value),
+            Some(&at) => out[at].1 += value,
             None => {
                 index.insert(pair.clone(), out.len());
                 out.push((pair, value));
@@ -1534,9 +1536,10 @@ mod tests {
 
     /// Two endpoints of one backend may share an address, and a scrape with
     /// the same label set twice is rejected by Prometheus: a repeated pair is
-    /// rendered once, usable (1) when any of its rows is.
+    /// rendered once, holding the sum of its rows (the number of usable
+    /// endpoints among them, plan decision 15), like the `_other` fold.
     #[test]
-    fn a_repeated_label_pair_is_rendered_once() {
+    fn a_repeated_label_pair_is_rendered_once_with_the_sum_of_its_rows() {
         let m = Metrics::new("t");
         m.register_pair_gauge("endpoint_up", "Test.", ("backend", "endpoint"), || {
             vec![
@@ -1544,6 +1547,7 @@ mod tests {
                 (("api".into(), "10.0.0.2:80".into()), 1.0),
                 (("api".into(), "10.0.0.1:80".into()), 1.0),
                 (("api".into(), "10.0.0.1:80".into()), 0.0),
+                (("api".into(), "10.0.0.1:80".into()), 1.0),
             ]
         });
         let text = m.render();
@@ -1554,7 +1558,7 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "gatewayd_endpoint_up{backend=\"api\",endpoint=\"10.0.0.1:80\"} 1",
+                "gatewayd_endpoint_up{backend=\"api\",endpoint=\"10.0.0.1:80\"} 2",
                 "gatewayd_endpoint_up{backend=\"api\",endpoint=\"10.0.0.2:80\"} 1",
             ]
         );
