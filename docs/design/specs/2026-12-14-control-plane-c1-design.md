@@ -210,7 +210,7 @@ New `.github/workflows/control-plane.yml`, hardened like the others:
   - IP C1 asks for a "source ownership conflict stays 409" test. In C1 every set is owned by the control plane and no other source exists, so that test moves to C2, where a node with a file-owned config can enrol.
   - `PROJECT_STRUCTURE.md` lists `python/control-plane/migrations/0001_initial.sql` and module names `models`, `repository` and `publication`. C1 uses `src/gateway_control/migrations/`, `store/` and `publish.py`, and updates `PROJECT_STRUCTURE.md`.
 - **Risks:**
-  - Validation results are tied to content, not to the `gatewayd` version. After a `gatewayd` upgrade an old pass still counts until someone re-validates. The node's own prepare (C2 NACK) stays the final authority.
+  - Validation results are tied to the content and to the `gatewayd` version that ran the check (owner decision 2026-12-14): after a `gatewayd` upgrade a draft must be validated again before publish. The validator's version can still differ from a node's `gatewayd`; the node's own prepare (C2 NACK) stays the final authority.
   - `gatewayd check` is static: it cannot see certificate, CA or plugin files on nodes, so a validated revision can still be rejected by a node.
   - The copied runner can drift from U2. Mitigation: both copies carry the same tests for timeout, output cap and temp-dir cleanup.
   - Overrides can only raise roles, so an IdP misconfiguration that grants `admin` cannot be corrected inside the control plane.
