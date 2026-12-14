@@ -118,10 +118,11 @@ pub(crate) fn contained<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
 /// inside `contained` (or on the access-log thread, see below). Unlike `panic = "abort"` it behaves identically in debug builds
 /// (the CLI tests). The line never carries the panic payload.
 ///
-/// One exception to "always one line": once serving, a panic on the managed
-/// distribution client's thread writes no `runtime_panic` line. The client
-/// catches it and restarts, and its own `managed_client_failed` line (at
-/// `error`, with the location noted here) is the record of the crash.
+/// Once serving, a panic on the distribution client's thread gets its own
+/// non-fatal event, `managed_client_panic`, instead of "a request task
+/// panicked": the client restarts, or a task on its runtime that tokio caught
+/// ends its stream. Every panic still gets exactly one line, with its own
+/// location.
 pub(crate) fn install_panic_hook() {
     FATAL.store(true, Ordering::SeqCst);
     std::panic::set_hook(Box::new(|info| {
@@ -136,22 +137,34 @@ pub(crate) fn install_panic_hook() {
             .location()
             .map(|l| format!("{}:{}", safe_source_path(l.file()), l.line()))
             .unwrap_or_default();
-        if !fatal && std::thread::current().name() == Some(client::CLIENT_THREAD) {
-            client::note_panic_location(location);
-            return;
-        }
+        let thread = std::thread::current();
+        let (event, message) = if fatal {
+            (
+                "runtime_panic",
+                "the gateway hit an unrecoverable runtime error and is exiting",
+            )
+        } else if contained {
+            (
+                "runtime_panic",
+                "preparing the first snapshot failed unexpectedly; it is refused and the gateway keeps waiting",
+            )
+        } else if thread.name() == Some(client::CLIENT_THREAD) {
+            (
+                "managed_client_panic",
+                "the distribution client panicked; it restarts or its stream ends, and the gateway keeps serving",
+            )
+        } else {
+            (
+                "runtime_panic",
+                "a request task panicked; its connection was dropped and the gateway keeps serving",
+            )
+        };
         let line = json!({
             "level": "error",
-            "event": "runtime_panic",
+            "event": event,
             "location": location,
             "fatal": fatal,
-            "message": if fatal {
-                "the gateway hit an unrecoverable runtime error and is exiting"
-            } else if contained {
-                "preparing the first snapshot failed unexpectedly; it is refused and the gateway keeps waiting"
-            } else {
-                "a request task panicked; its connection was dropped and the gateway keeps serving"
-            }
+            "message": message,
         });
         let _ = writeln!(std::io::stderr(), "{line}");
         if fatal {
@@ -756,36 +769,42 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(30));
     }
 
-    /// Serving phase, on the distribution client's thread: no hook line, the
-    /// location goes to the client (which logs `managed_client_failed`).
+    /// Serving phase, on the distribution client's thread: one named line per
+    /// panic, and the process lives. Covers a panic the client's restart loop
+    /// catches and one in a task on the client's runtime, which tokio catches
+    /// (tonic's buffer worker and hyper's connection task run there).
     #[test]
-    #[ignore = "re-exec helper for panic_hook_hands_a_client_panic_to_the_client"]
+    #[ignore = "re-exec helper for panic_hook_names_a_client_thread_panic"]
     fn panic_hook_client_thread_child() {
         if std::env::var_os(CHILD_ENV).is_none() {
             return;
         }
         install_panic_hook();
         FATAL.store(false, std::sync::atomic::Ordering::SeqCst);
-        let (caught, location) = std::thread::Builder::new()
+        let (caught, task_failed) = std::thread::Builder::new()
             .name(client::CLIENT_THREAD.into())
             .spawn(|| {
                 let caught =
                     std::panic::catch_unwind(|| panic!("secret-payload-must-not-be-logged"));
-                (caught.is_err(), client::take_panic_location())
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let task = runtime.block_on(async {
+                    tokio::spawn(async { panic!("secret-payload-must-not-be-logged") }).await
+                });
+                (caught.is_err(), task.is_err_and(|e| e.is_panic()))
             })
             .unwrap()
             .join()
             .unwrap();
         child_check!(caught, "the client thread's panic was not caught");
-        let Some(location) = location else {
-            child_fail!("the hook noted no location for the client")
-        };
-        println!("SURVIVED at {location}");
+        child_check!(task_failed, "the task's panic was not caught by tokio");
+        println!("SURVIVED");
     }
 
     /// Startup phase, on the distribution client's thread: still fatal.
     #[test]
-    #[ignore = "re-exec helper for panic_hook_hands_a_client_panic_to_the_client"]
+    #[ignore = "re-exec helper for panic_hook_names_a_client_thread_panic"]
     fn panic_hook_client_thread_startup_child() {
         if std::env::var_os(CHILD_ENV).is_none() {
             return;
@@ -800,18 +819,38 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(30));
     }
 
+    /// The JSON lines a child wrote to stderr.
+    fn hook_lines(stderr: &str) -> Vec<serde_json::Value> {
+        stderr
+            .lines()
+            .filter(|l| l.starts_with('{'))
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
     #[test]
-    fn panic_hook_hands_a_client_panic_to_the_client() {
+    fn panic_hook_names_a_client_thread_panic() {
         let out = run_child("serve::tests::panic_hook_client_thread_child");
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
-        assert!(
-            stdout.contains("SURVIVED at apps/gatewayd/src/serve.rs:"),
-            "{stdout}\n{stderr}"
-        );
-        // Not "a request task panicked": the client's own line is the record.
-        assert!(!stderr.contains("runtime_panic"), "{stderr}");
+        assert!(stdout.contains("SURVIVED"), "{stdout}\n{stderr}");
+        // One line for each of the two panics, the tokio-caught one included,
+        // each with its own location; none says "a request task panicked".
+        let lines = hook_lines(&stderr);
+        assert_eq!(lines.len(), 2, "{stderr}");
+        for line in &lines {
+            assert_eq!(line["event"], "managed_client_panic", "{stderr}");
+            assert_eq!(line["level"], "error", "{stderr}");
+            assert_eq!(line["fatal"], false, "{stderr}");
+            let location = line["location"].as_str().unwrap_or_default();
+            assert!(
+                location.starts_with("apps/gatewayd/src/serve.rs:"),
+                "{stderr}"
+            );
+        }
+        assert_ne!(lines[0]["location"], lines[1]["location"], "{stderr}");
+        assert!(!stderr.contains("request task"), "{stderr}");
         assert!(!stderr.contains("secret-payload"), "{stderr}");
 
         let out = run_child("serve::tests::panic_hook_client_thread_startup_child");
