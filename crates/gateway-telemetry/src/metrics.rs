@@ -102,6 +102,7 @@ struct Inner {
     stage_pre_upstream: Option<Histogram>,
     upstream_time: BTreeMap<String, Histogram>,
     upstream_responses: BTreeMap<(String, &'static str), u64>,
+    upstream_retries: BTreeMap<String, u64>,
     overload: u64,
     reloads: BTreeMap<&'static str, u64>,
     last_reload_seconds: Option<f64>,
@@ -112,13 +113,14 @@ struct Inner {
 }
 
 /// Family names `render` writes itself (without `PREFIX`).
-const BUILT_IN: [&str; 14] = [
+const BUILT_IN: [&str; 15] = [
     "build_info",
     "requests_total",
     "request_duration_seconds",
     "stage_duration_seconds",
     "upstream_response_seconds",
     "upstream_responses_total",
+    "upstream_retries_total",
     "overload_rejections_total",
     "active_streams",
     "reload_total",
@@ -214,6 +216,8 @@ impl Metrics {
         // Allocated before the lock: observe runs on the proxy's workers.
         let route = obs.route_id.unwrap_or(UNMATCHED).to_string();
         let response_backend = obs.backend_id.map(|b| b.to_string());
+        let retry_backend = obs.retried.then_some(obs.backend_id).flatten();
+        let retry_backend = retry_backend.map(|b| b.to_string());
         let upstream_class = upstream_status_class(obs.upstream_status, obs.error);
         let backend = obs.backend_id.zip(obs.upstream_time);
         let backend = backend.map(|(b, time)| (b.to_string(), time));
@@ -228,6 +232,7 @@ impl Metrics {
             stage_pre_upstream,
             upstream_time,
             upstream_responses,
+            upstream_retries,
             overload,
             auth_rejections,
             rate_limited,
@@ -269,6 +274,11 @@ impl Metrics {
                 series,
                 || 0,
             )
+        {
+            *count += 1;
+        }
+        if let Some(backend) = retry_backend
+            && let Some(count) = slot(upstream_retries, backend, other, series, || 0)
         {
             *count += 1;
         }
@@ -352,18 +362,24 @@ impl Metrics {
         inner.series -= before - after;
     }
 
-    /// Drops every `upstream_response_seconds` series whose backend label
+    /// Drops every `upstream_response_seconds`, `upstream_responses_total`
+    /// and `upstream_retries_total` series whose backend label
     /// `keep` rejects (`_other` is always kept), freeing room under
     /// `MAX_SERIES`. V6 calls it next to `retain_routes`, after the old
     /// generation has drained.
     pub fn retain_backends(&self, keep: &dyn Fn(&str) -> bool) {
         let mut inner = self.lock();
-        let before = inner.upstream_time.len() + inner.upstream_responses.len();
+        let before = inner.upstream_time.len()
+            + inner.upstream_responses.len()
+            + inner.upstream_retries.len();
         inner.upstream_time.retain(|b, _| b == OTHER || keep(b));
         inner
             .upstream_responses
             .retain(|(b, _), _| b == OTHER || keep(b));
-        let after = inner.upstream_time.len() + inner.upstream_responses.len();
+        inner.upstream_retries.retain(|b, _| b == OTHER || keep(b));
+        let after = inner.upstream_time.len()
+            + inner.upstream_responses.len()
+            + inner.upstream_retries.len();
         inner.series -= before - after;
     }
 
@@ -500,6 +516,16 @@ impl Metrics {
                         *v,
                     )
                 })
+                .collect::<Vec<_>>(),
+        );
+        labelled_counters(
+            &mut out,
+            "upstream_retries_total",
+            "Requests sent again on a new try because a reused pooled upstream connection closed before answering; at most one retry per request.",
+            &inner
+                .upstream_retries
+                .iter()
+                .map(|(b, v)| (format!("backend=\"{}\"", label_value(b)), *v))
                 .collect::<Vec<_>>(),
         );
         header(
@@ -914,6 +940,39 @@ mod tests {
             text.matches("gatewayd_upstream_responses_total{").count(),
             6
         );
+    }
+
+    #[test]
+    fn a_retried_request_is_one_response_and_one_retry() {
+        let m = Metrics::new("t");
+        let one = |retried, upstream_status: Option<u16>, error| Observation {
+            backend_id: Some("a"),
+            upstream_status,
+            error,
+            retried,
+            ..obs(Some("api"), upstream_status.unwrap_or(502))
+        };
+        m.observe(&one(false, Some(200), None));
+        m.observe(&one(true, Some(200), None));
+        m.observe(&one(true, None, Some("upstream_unavailable")));
+        m.observe(&Observation {
+            retried: true,
+            ..obs(Some("api"), 502) // no backend: never counted
+        });
+        let text = m.render();
+        assert!(text.contains("gatewayd_upstream_retries_total{backend=\"a\"} 2\n"));
+        assert_eq!(text.matches("gatewayd_upstream_retries_total{").count(), 1);
+        // The final outcome is counted once per request, retried or not.
+        assert!(
+            text.contains(
+                "gatewayd_upstream_responses_total{backend=\"a\",status_class=\"2xx\"} 2\n"
+            )
+        );
+        assert!(text.contains(
+            "gatewayd_upstream_responses_total{backend=\"a\",status_class=\"error\"} 1\n"
+        ));
+        m.retain_backends(&|_| false);
+        assert!(!m.render().contains("gatewayd_upstream_retries_total{"));
     }
 
     #[test]
