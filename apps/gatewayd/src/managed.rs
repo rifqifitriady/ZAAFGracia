@@ -167,26 +167,31 @@ fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
 /// with one `managed_field_ignored` warning each (spec §3.5).
 fn load_snapshot(bootstrap: &Bootstrap, bytes: &[u8]) -> Result<Loaded, Vec<Problem>> {
     let (config, sha256) = config_file::compile_bytes(bytes).map_err(|error| error.problems)?;
-    warn_ignored(&config, &bootstrap.admin_socket, bootstrap.metrics_address);
+    for pointer in ignored_fields(&config, &bootstrap.admin_socket, bootstrap.metrics_address) {
+        emit(
+            Level::Warn,
+            "managed_field_ignored",
+            json!({ "pointer": pointer }),
+        );
+    }
     Ok(Loaded { config, sha256 })
 }
 
-fn warn_ignored(config: &CompiledConfig, admin_socket: &Path, metrics: SocketAddr) {
+/// The snapshot fields the bootstrap owns whose values differ from it.
+fn ignored_fields(
+    config: &CompiledConfig,
+    admin_socket: &Path,
+    metrics: SocketAddr,
+) -> Vec<&'static str> {
     let spec = &config.native.spec;
+    let mut ignored = Vec::new();
     if Path::new(&spec.admin.socket_path) != admin_socket {
-        emit(
-            Level::Warn,
-            "managed_field_ignored",
-            json!({ "pointer": "/spec/admin/socket_path" }),
-        );
+        ignored.push("/spec/admin/socket_path");
     }
     if spec.telemetry.metrics_address.parse::<SocketAddr>().ok() != Some(metrics) {
-        emit(
-            Level::Warn,
-            "managed_field_ignored",
-            json!({ "pointer": "/spec/telemetry/metrics_address" }),
-        );
+        ignored.push("/spec/telemetry/metrics_address");
     }
+    ignored
 }
 
 fn rejected(problems: Vec<Problem>) -> ApplyOutcome {
@@ -355,6 +360,23 @@ fn install_stop_signals(stop: Arc<AtomicBool>) -> std::io::Result<()> {
         .map_err(|_| std::io::Error::other("the signal thread ended early"))?
 }
 
+/// Step 4: the first snapshot, or `None` once SIGTERM/SIGINT raised
+/// `stop`. A stop that raced the hand-over wins: dropping the handed
+/// snapshot closes its `acked` channel, so it is NACKed `SHUTTING_DOWN`,
+/// and its probe sockets are released.
+fn wait_for_first(
+    first: &mpsc::Receiver<FirstSnapshot>,
+    stop: &AtomicBool,
+) -> Option<FirstSnapshot> {
+    loop {
+        match first.recv_timeout(WAIT_TICK) {
+            Ok(handed) if !stop.load(Ordering::SeqCst) => return Some(handed),
+            Err(RecvTimeoutError::Timeout) if !stop.load(Ordering::SeqCst) => {}
+            _ => return None,
+        }
+    }
+}
+
 fn signal_unavailable(output: Output, message: &str) -> u8 {
     output::problems(output, &[Problem::new(SIGNAL_UNAVAILABLE, "", message)]);
     exit::IO
@@ -482,20 +504,11 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
     serve::notify_systemd();
 
     // 4. Wait for the first snapshot, or for SIGTERM/SIGINT.
-    let handed = loop {
-        match first_rx.recv_timeout(WAIT_TICK) {
-            // A stop that raced the hand-over wins: dropping `handed` closes
-            // its `acked` channel, so the first snapshot is NACKed
-            // `SHUTTING_DOWN`, and its probe sockets are released.
-            Ok(handed) if !stop.load(Ordering::SeqCst) => break handed,
-            Err(RecvTimeoutError::Timeout) if !stop.load(Ordering::SeqCst) => {}
-            _ => {
-                admin.shutting_down.store(true, Ordering::SeqCst);
-                let _ = client.shutdown(STOP_WITHIN);
-                // `_admin_server` drops here and unlinks the socket.
-                return exit::OK;
-            }
-        }
+    let Some(handed) = wait_for_first(&first_rx, &stop) else {
+        admin.shutting_down.store(true, Ordering::SeqCst);
+        let _ = client.shutdown(STOP_WITHIN);
+        // `_admin_server` drops here and unlinks the socket.
+        return exit::OK;
     };
 
     // 6. Serve it; the ACK goes out from the readiness thread.
@@ -693,5 +706,115 @@ mod tests {
         assert!(panics[0].contains("\"fatal\":false"), "{stderr}");
         assert!(panics[1].contains("\"fatal\":true"), "{stderr}");
         assert!(!stderr.contains("secret-payload"), "{stderr}");
+    }
+
+    /// The minimal example with its listener on a free port.
+    fn minimal(edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../examples/standalone/gateway-minimal.json"
+        ))
+        .unwrap();
+        doc["spec"]["listeners"][0]["address"] = json!(format!("127.0.0.1:{port}"));
+        edit(&mut doc);
+        serde_json::to_vec(&doc).unwrap()
+    }
+
+    #[test]
+    fn snapshot_values_for_bootstrap_fields_are_ignored_field_by_field() {
+        let b = bootstrap();
+        let same = load_snapshot(&b, &minimal(|_| {})).unwrap();
+        assert!(ignored_fields(&same.config, &b.admin_socket, b.metrics_address).is_empty());
+        let other = load_snapshot(
+            &b,
+            &minimal(|doc| {
+                doc["spec"]["admin"]["socket_path"] = json!("/run/other/admin.sock");
+                doc["spec"]["telemetry"]["metrics_address"] = json!("127.0.0.1:9191");
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            ignored_fields(&other.config, &b.admin_socket, b.metrics_address),
+            ["/spec/admin/socket_path", "/spec/telemetry/metrics_address"]
+        );
+    }
+
+    fn first_apply() -> (
+        Arc<ManagedApply>,
+        mpsc::Sender<FirstSnapshot>,
+        mpsc::Receiver<FirstSnapshot>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let apply = Arc::new(ManagedApply {
+            bootstrap: bootstrap(),
+            load: load_snapshot,
+            reloader: OnceLock::new(),
+            first: Mutex::new(Some(tx.clone())),
+        });
+        (apply, tx, rx)
+    }
+
+    fn apply_on_thread(
+        apply: &Arc<ManagedApply>,
+        bytes: Vec<u8>,
+    ) -> std::thread::JoinHandle<ApplyOutcome> {
+        let apply = Arc::clone(apply);
+        std::thread::spawn(move || apply.apply(&verified(&bytes)))
+    }
+
+    /// Re-exec helper (`prepare_first` installs the process-wide hook).
+    #[test]
+    #[ignore = "re-exec helper for the_first_snapshot_is_handed_over_and_acked_only_once_serving"]
+    fn hand_over_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        let never = AtomicBool::new(false);
+
+        // Prepared on the apply thread, handed to the main thread, and the
+        // ACK waits for the readiness thread's `acked`.
+        let (apply, _tx, rx) = first_apply();
+        let bytes = minimal(|_| {});
+        let sha256 = load_snapshot(&bootstrap(), &bytes).unwrap().sha256;
+        let applier = apply_on_thread(&apply, bytes);
+        let handed = wait_for_first(&rx, &never).expect("a first snapshot");
+        assert_eq!(handed.sha256, sha256);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!applier.is_finished(), "ACKed before the listeners accept");
+        handed.acked.send(()).unwrap();
+        assert_eq!(applier.join().unwrap(), ApplyOutcome::Applied);
+        assert!(apply.first.lock().unwrap().is_none(), "handed over once");
+        drop(handed);
+        println!("HANDED");
+
+        // A stop that raced the hand-over wins: the snapshot is queued and
+        // stop is up when the main thread looks; it is NACKed SHUTTING_DOWN.
+        let (apply, tx, rx) = first_apply();
+        let applier = apply_on_thread(&apply, minimal(|_| {}));
+        let handed = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        tx.send(handed).unwrap();
+        let stop = AtomicBool::new(true);
+        assert!(wait_for_first(&rx, &stop).is_none());
+        let ApplyOutcome::Rejected(errors) = applier.join().unwrap() else {
+            panic!("a stop at the hand-over must be a NACK")
+        };
+        assert_eq!(errors[0].code, "SHUTTING_DOWN");
+        println!("STOPPED");
+    }
+
+    #[test]
+    fn the_first_snapshot_is_handed_over_and_acked_only_once_serving() {
+        let out = run_child("managed::tests::hand_over_child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+        assert!(
+            stdout.contains("HANDED") && stdout.contains("STOPPED"),
+            "{stdout}"
+        );
     }
 }
