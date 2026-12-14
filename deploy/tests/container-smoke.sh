@@ -28,7 +28,13 @@ for _ in $(seq 1 60); do
 done
 [[ "$health" == healthy ]] || fail "not healthy: $health"
 [[ "$(docker exec "$name" id -u)" == 10001 ]] || fail "not running as uid 10001"
-code="$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: nomatch.localhost' http://127.0.0.1:18080/)"
+# `healthy` is a liveness answer, so give the listener a moment to accept.
+code=000
+for _ in $(seq 1 10); do
+  code="$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: nomatch.localhost' http://127.0.0.1:18080/ || true)"
+  [[ "$code" == 404 ]] && break
+  sleep 1
+done
 [[ "$code" == 404 ]] || fail "unmatched host got $code"
 
 docker exec "$name" gatewayd reload --socket /run/gateway/admin.sock >/dev/null || fail "reload over the admin socket"
@@ -37,6 +43,6 @@ docker exec "$name" gatewayd reload --socket /run/gateway/admin.sock >/dev/null 
 start=$(date +%s)
 docker stop "$name" >/dev/null
 elapsed=$(($(date +%s) - start))
-((elapsed <= 75)) || fail "stop took ${elapsed}s"
+((elapsed <= 65)) || fail "stop took ${elapsed}s (expected 55-60 s)"
 [[ "$(docker inspect -f '{{.State.ExitCode}}' "$name")" == 0 ]] || fail "non-zero exit on SIGTERM"
 echo "container-smoke: passed ($tag)"

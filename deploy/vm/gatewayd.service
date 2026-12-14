@@ -8,6 +8,7 @@ Wants=network-online.target
 
 [Service]
 Type=notify
+NotifyAccess=main
 User=gateway
 Group=gateway
 ExecStartPre=/opt/zaaf-gracia/current/gatewayd check --config /etc/gateway/gateway.json
@@ -28,7 +29,9 @@ TimeoutStartSec=60
 TimeoutStopSec=75
 Restart=on-failure
 RestartSec=2
-# Exit 1 (invalid config) and 2 (usage) will not fix themselves on restart.
+# Exit 1 (invalid config) and 2 (usage) of the main process will not fix
+# themselves on restart. A failing ExecStartPre check is not covered by this:
+# it is retried until the start limit (5 starts in 10 s) is hit.
 RestartPreventExitStatus=1 2
 # /run/gateway, owned by gateway:gateway, holds the admin socket
 # (/run/gateway/admin.sock). The directory must not be writable by every user.
