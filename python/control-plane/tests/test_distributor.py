@@ -10,11 +10,12 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import grpc
 import psycopg
 import pytest
-from conftest import RunningDistributor, execute, insert_set, publish_document, register_node, rows
+from conftest import RunningDistributor, execute, insert_set, publish_document, register_node, restore_losing, rows
 from fake_node import FakeNode, apply_result, heartbeat, hello
 from pki import TestCa
 
@@ -784,3 +785,52 @@ def test_a_new_stream_starts_the_backoff_again(
     newer.send(nack("edge-1", snapshot, "RELOAD_BUSY"))
     resent_after(newer, snapshot.revision.snapshot_id)
     assert [delay for _, delay in scheduled] == pytest.approx([0.25, 0.5, 0.25]), "1 x the first delay, not 4 x"
+
+
+RESTORED: dict[str, Any] = {**DOCUMENT, "metadata": {"name": "restored-2"}}
+
+
+@pytest.mark.parametrize("restore", ["replaced", "republished", "dropped"])
+def test_a_restore_cancels_a_pending_retry_of_a_lost_revision(
+    start_distributor: Start,
+    connect_node: Connect,
+    database: str,
+    payments: str,
+    monkeypatch: pytest.MonkeyPatch,
+    scheduled: list[tuple[str, float]],
+    restore: str,
+) -> None:
+    """Review N1: generation 3 is NACKed for a temporary reason, then a restore loses it. The pass
+    that sees the restore cancels the retry: the database, not the stream, decides what is sent.
+    `replaced`: the reconcile finds generation 2; `republished`: the claim installs a new
+    generation 2; `dropped`: no revision is left."""
+    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 3.0)  # far more than one pass takes
+    for n in (1, 2, 3):
+        publish_document(database, payments, doc(n))
+    running = start_distributor()
+    node = connect_node(running)
+    third = node.snapshot()
+    assert third.revision.generation == 3
+    node.send(nack("edge-1", third, "RELOAD_BUSY"))
+    wait_until(lambda: len(scheduled) == 1)
+    consumer = running.distributor.consumer
+    if restore == "replaced":
+        restore_losing(database, payments, 3)
+        expected: tuple[int, int, bytes] | None = (1, 2, hashlib.sha256(canonical_bytes(doc(2))).digest())
+    elif restore == "republished":
+        restore_losing(database, payments, 2)
+        publish_document(database, payments, RESTORED)
+        expected = (1, 2, hashlib.sha256(canonical_bytes(RESTORED)).digest())
+    else:
+        restore_losing(database, payments, 1)
+        expected = None
+    running.loop.call_soon_threadsafe(consumer.wake)  # a restore sends no NOTIFY; skip the 5 s poll
+
+    def reconciled() -> bool:
+        cached = consumer.cache.get(UUID(payments))
+        return (cached.key if cached is not None else None) == expected
+
+    wait_until(reconciled)
+    node.no_snapshot(3.5)  # past the retry's due time: the lost generation 3 is never sent again
+    assert node.call.is_active()
+    assert len(scheduled) == 1

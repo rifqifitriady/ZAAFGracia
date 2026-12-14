@@ -12,7 +12,7 @@ from uuid import UUID
 
 import psycopg
 import pytest
-from conftest import execute, insert_set, publish_document, register_node, rows
+from conftest import execute, insert_set, publish_document, register_node, restore_losing, rows
 from pki import TestCa
 
 from gateway_control.distributor import capabilities, identity, outbox_consumer, snapshots
@@ -72,7 +72,12 @@ class Consumer:
         self.db = Database(dsn, min_size=1, max_size=2)
         self.loop.run_until_complete(self.db.open())
         self.published: list[tuple[SetSnapshot, bool]] = []
-        self.consumer = OutboxConsumer(self.db, dsn, self._publish, listen=listen)
+        # (set id, key of the cached snapshot) for each `retract` report; None: the set was dropped.
+        self.retracted: list[tuple[UUID, tuple[int, int, bytes] | None]] = []
+        self.consumer = OutboxConsumer(self.db, dsn, self._publish, retract=self._retract, listen=listen)
+
+    def _retract(self, set_id: UUID, current: SetSnapshot | None) -> None:
+        self.retracted.append((set_id, current.key if current is not None else None))
 
     def _publish(self, snapshot: SetSnapshot) -> None:
         undelivered = rows(self.dsn, "SELECT count(*) FROM outbox WHERE set_id = %s AND delivered_at IS NULL", (snapshot.set_id,))
@@ -429,15 +434,6 @@ def test_registry_notifications_reach_on_registry(database: str, make_consumer: 
 # --- the database, not the cache, decides what is sent (spec §6, §7.3) ---------------------------
 
 
-def restore_losing(dsn: str, set_id: str, from_generation: int) -> None:
-    """A database restore that lost the set's revisions (and outbox rows) from `from_generation` on,
-    while the distributor keeps running. As superuser, with the append-only triggers off."""
-    with psycopg.connect(dsn, autocommit=True) as conn, conn.transaction():
-        conn.execute("SET LOCAL session_replication_role = replica")
-        conn.execute("DELETE FROM outbox WHERE set_id = %s AND generation >= %s", (set_id, from_generation))
-        conn.execute("DELETE FROM revisions WHERE set_id = %s AND generation >= %s", (set_id, from_generation))
-
-
 def sent(consumer: Consumer) -> list[tuple[int, int, bytes]]:
     return [(s.epoch, s.generation, s.document) for s, _ in consumer.published]
 
@@ -490,3 +486,44 @@ def test_a_restore_without_a_publish_is_reconciled_on_the_next_hello_and_pass(
     assert UUID(set_id) not in consumer.consumer.cache, "no revision left: nothing is cached or sent"
     assert consumer.loop.run_until_complete(consumer.consumer.snapshot_for(UUID(set_id))) is None
     assert len(consumer.published) == 3
+
+
+def test_a_pass_reports_each_replaced_or_dropped_set_once_with_its_final_snapshot(
+    database: str, make_consumer: Callable[..., Consumer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review N1: the streams cancel a pending retry from these reports, so they must carry what
+    the database holds at the end of the pass, not a claim's read that a stream's lookup overtook."""
+    set_id = insert_set(database, "payments")
+    sid = UUID(set_id)
+
+    def key(n: int, document: dict[str, Any] | None = None) -> tuple[int, int, bytes]:
+        return (1, n, hashlib.sha256(canonical_bytes(document or doc(n))).digest())
+
+    publish_document(database, set_id, doc(1))
+    consumer = make_consumer()
+    consumer.run_pass()
+    assert consumer.retracted == [(sid, key(1))]
+    consumer.run_pass()
+    assert consumer.retracted == [(sid, key(1))], "nothing changed: nothing reported"
+
+    # A claim that read generation 2 while a stream's lookup already cached generation 3.
+    publish_document(database, set_id, doc(2))
+    stale = consumer.loop.run_until_complete(consumer.consumer.snapshot_for(sid))
+    publish_document(database, set_id, doc(3))
+    consumer.consumer.cache[sid] = consumer.loop.run_until_complete(consumer.consumer.snapshot_for(sid))  # the lookup's gen 3
+    real = outbox_consumer.load_current
+    calls = 0
+
+    async def claim_reads_stale(conn: Any, wanted: UUID) -> SetSnapshot | None:
+        nonlocal calls
+        calls += 1
+        return stale if calls == 1 else await real(conn, wanted)
+
+    monkeypatch.setattr(outbox_consumer, "load_current", claim_reads_stale)
+    consumer.run_pass()
+    assert [s.generation for s, _ in consumer.published][-2:] == [2, 3], "the stale claim, then the reconcile"
+    assert consumer.retracted[1:] == [(sid, key(3))], "one report, with what the database holds"
+
+    restore_losing(database, set_id, 1)
+    consumer.run_pass()
+    assert consumer.retracted[2:] == [(sid, None)], "no revision left: dropped"

@@ -68,7 +68,9 @@ class Distributor:
         self.db = Database(settings.dsn, min_size=POOL_MIN, max_size=POOL_MAX)
         self.sessions = SessionRegistry()
         self.status = StatusWriter(self.db)
-        self.consumer = OutboxConsumer(self.db, settings.dsn, self.sessions.offer, on_registry=self._registry_changed, listen=listen)
+        self.consumer = OutboxConsumer(
+            self.db, settings.dsn, self.sessions.offer, retract=self.sessions.retract, on_registry=self._registry_changed, listen=listen
+        )
         self.port: int | None = None
         self.health_port: int | None = None
         self.stopping = False
