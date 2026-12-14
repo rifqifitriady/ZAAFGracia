@@ -1,0 +1,21 @@
+[package]
+name = "gateway-distribution"
+description = "Managed-mode client: mTLS gRPC to the ZAAF Gracia control plane"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+http = "1"
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+openssl.workspace = true
+serde_json.workspace = true
+prost = { version = "=0.14.6", default-features = false, features = ["std", "derive"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time", "macros"] }
+tokio-openssl = "0.6"
+tokio-stream = { version = "0.1", default-features = false }
+tonic = { version = "=0.14.9", default-features = false, features = ["channel", "codegen"] }
+tonic-prost = { version = "=0.14.9", default-features = false }
+tower = { version = "0.5", default-features = false, features = ["util"] }

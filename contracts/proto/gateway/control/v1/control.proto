@@ -1,8 +1,13 @@
 syntax = "proto3";
 
+// Generated code is checked in: Rust in crates/gateway-distribution/src/proto/
+// (cargo run --locked -p proto-gen) and Python in
+// python/control-plane/src/gateway_control/proto/
+// (python/control-plane/scripts/gen_proto.sh). CI regenerates both and fails
+// on any difference.
+
 package gateway.control.v1;
 
-// Design contract. Generated code is produced during task C2.
 // Client certificate identity authorizes node_id/deployment_set_id; payload
 // fields alone never authorize a deployment set or a new epoch.
 service ConfigurationService {
@@ -26,6 +31,8 @@ message ControlMessage {
 
 message Hello {
   string node_id = 1;
+  // Ignored by the control plane; send empty. The deployment set comes only
+  // from the node registry.
   string deployment_set_id = 2;
   string runtime_version = 3;
   repeated string supported_payload_formats = 4;
@@ -44,7 +51,9 @@ message Revision {
 message Snapshot {
   string deployment_set_id = 1;
   Revision revision = 2;
-  // gateway.runtime/v1alpha1+json; native config has a different API version.
+  // gateway.example.org/v1alpha1+json: native canonical configuration bytes
+  // (used since C2). gateway.runtime/v1alpha1+json stays reserved for the
+  // runtime IR (K1).
   string payload_format = 3;
   bytes runtime_config_json = 4;
   repeated string required_capabilities = 5;

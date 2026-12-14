@@ -1,0 +1,194 @@
+//! Proof for C2 spec §4 option B: tonic (no TLS feature) over our OpenSSL
+//! connector holds a bidirectional `Connect` stream with a Python grpc.aio
+//! server that requires a client certificate. `https` endpoint (so tonic
+//! sends `:scheme https`), ALPN `h2`, client certificate seen by the server.
+//!
+//! Needs a Python with `grpcio` and `cryptography`: `$ZAAF_INTEROP_PYTHON`
+//! (rust.yml points it at the end-to-end venv). Ignored by a plain
+//! `cargo test`; rust.yml runs it with `--ignored`.
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::Duration;
+
+use gateway_distribution::connector::{OpenSslConnector, ssl_connector};
+use gateway_distribution::proto::configuration_service_client::ConfigurationServiceClient;
+use gateway_distribution::proto::{Heartbeat, Hello, NodeMessage, control_message, node_message};
+use openssl::pkey::PKey;
+use openssl::x509::X509;
+use serde_json::Value;
+use tonic::transport::Endpoint;
+
+struct Server {
+    child: Child,
+    stdout: BufReader<ChildStdout>,
+    dir: PathBuf,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Server {
+    fn start(name: &str) -> (Server, u16) {
+        let python = std::env::var("ZAAF_INTEROP_PYTHON").unwrap_or_else(|_| "python3".into());
+        let dir = std::env::temp_dir().join(format!("zaaf-interop-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/interop_server.py");
+        let mut child = Command::new(&python)
+            .arg(script)
+            .arg(&dir)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("cannot run {python}: {e}; set ZAAF_INTEROP_PYTHON"));
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut server = Server { child, stdout, dir };
+        let line = server.line();
+        assert_eq!(line["event"], "listening", "{line}");
+        let port = line["port"].as_u64().unwrap() as u16;
+        (server, port)
+    }
+
+    fn line(&mut self) -> Value {
+        let mut text = String::new();
+        assert!(
+            self.stdout.read_line(&mut text).unwrap() > 0,
+            "the interop server exited"
+        );
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn pem(&self, name: &str) -> Vec<u8> {
+        std::fs::read(self.dir.join(name)).unwrap()
+    }
+}
+
+fn connector(server: &Server, node: &str) -> OpenSslConnector {
+    let chain = X509::stack_from_pem(&server.pem(&format!("{node}.crt"))).unwrap();
+    let key = PKey::private_key_from_pem(&server.pem(&format!("{node}.key"))).unwrap();
+    let trust = X509::stack_from_pem(&server.pem("ca.pem")).unwrap();
+    OpenSslConnector::new(ssl_connector(&chain, &key, &trust).unwrap(), "127.0.0.1")
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn hello() -> NodeMessage {
+    NodeMessage {
+        payload: Some(node_message::Payload::Hello(Hello {
+            node_id: "interop-1".into(),
+            ..Hello::default()
+        })),
+    }
+}
+
+fn beat(sequence: u64) -> NodeMessage {
+    NodeMessage {
+        payload: Some(node_message::Payload::Heartbeat(Heartbeat { sequence })),
+    }
+}
+
+#[test]
+#[ignore = "needs Python with grpcio; rust.yml runs it with --ignored"]
+fn a_bidirectional_stream_works_over_mutual_tls() {
+    let (mut server, port) = Server::start("ok");
+    let connector = connector(&server, "node");
+    let replies = runtime().block_on(async move {
+        let channel = Endpoint::from_shared(format!("https://127.0.0.1:{port}"))
+            .unwrap()
+            .connect_with_connector(connector)
+            .await
+            .expect("mTLS connect");
+        let mut client = ConfigurationServiceClient::new(channel)
+            .max_decoding_message_size(8 * 1024 * 1024)
+            .max_encoding_message_size(256 * 1024);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(hello()).await.unwrap();
+        let mut inbound = client
+            .connect(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .expect("Connect opened")
+            .into_inner();
+        let mut sequences = Vec::new();
+        for next in 2..=3 {
+            let message = tokio::time::timeout(Duration::from_secs(10), inbound.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match message.payload {
+                Some(control_message::Payload::Heartbeat(h)) => sequences.push(h.sequence),
+                other => panic!("unexpected {other:?}"),
+            }
+            tx.send(beat(next)).await.unwrap();
+        }
+        let last = inbound.message().await.unwrap().unwrap();
+        if let Some(control_message::Payload::Heartbeat(h)) = last.payload {
+            sequences.push(h.sequence);
+        }
+        drop(tx);
+        sequences
+    });
+    assert_eq!(replies, [1, 2, 3]);
+    let peer = server.line();
+    assert_eq!(peer["event"], "peer");
+    assert_eq!(peer["uris"], serde_json::json!(["zaaf://node/interop-1"]));
+    // The first message the server decoded is the Hello: field 1, node id.
+    let first = server.line();
+    assert_eq!(first["hex"], "0a0b0a09696e7465726f702d31");
+}
+
+#[test]
+#[ignore = "needs Python with grpcio; rust.yml runs it with --ignored"]
+fn a_certificate_from_another_ca_is_refused_in_the_handshake() {
+    let (server, port) = Server::start("stranger");
+    let connector = connector(&server, "stranger");
+    let result = runtime().block_on(async move {
+        let channel = Endpoint::from_shared(format!("https://127.0.0.1:{port}"))
+            .unwrap()
+            .connect_with_connector(connector)
+            .await?;
+        let mut client = ConfigurationServiceClient::new(channel);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(hello()).await.unwrap();
+        client
+            .connect(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .map(|_| ())
+            .map_err(|status| Box::new(status) as Box<dyn std::error::Error + Send + Sync>)?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    });
+    assert!(
+        result.is_err(),
+        "the server must refuse the untrusted client"
+    );
+}
+
+#[test]
+#[ignore = "needs Python with grpcio; rust.yml runs it with --ignored"]
+fn a_server_name_that_does_not_match_is_refused() {
+    let (server, port) = Server::start("name");
+    let chain = X509::stack_from_pem(&server.pem("node.crt")).unwrap();
+    let key = PKey::private_key_from_pem(&server.pem("node.key")).unwrap();
+    let trust = X509::stack_from_pem(&server.pem("ca.pem")).unwrap();
+    let wrong = OpenSslConnector::new(
+        ssl_connector(&chain, &key, &trust).unwrap(),
+        "control.example",
+    );
+    let result = runtime().block_on(async move {
+        Endpoint::from_shared(format!("https://127.0.0.1:{port}"))
+            .unwrap()
+            .connect_with_connector(wrong)
+            .await
+    });
+    assert!(result.is_err());
+}
