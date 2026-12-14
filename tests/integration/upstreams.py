@@ -226,6 +226,97 @@ class ResetServer:
         self.sock.close()
 
 
+class StaleKeepAliveServer:
+    """HTTP/1.1 upstream whose kept-alive connections go stale.
+
+    Each connection answers only its first `answer` requests (200,
+    keep-alive). The next request on that connection is read completely
+    (head and `content-length` body) and recorded, and then the connection is
+    ended without a response: `mode="close"` sends a FIN, as when an
+    upstream's keep-alive timeout fires just as the gateway reuses the pooled
+    connection; `mode="reset"` sends a TCP RST. With `answer=0` even a fresh
+    connection gets no response. `delay` holds each answer back (seconds), so
+    concurrent requests open separate connections.
+
+    `received` lists every request the server read, answered or not, as
+    `(method, path, body)`; `answered` counts the ones it answered and
+    `connections` the connections it accepted."""
+
+    def __init__(self, mode: str = "close", answer: int = 1, delay: float = 0.0):
+        assert mode in ("close", "reset")
+        self.mode = mode
+        self.answer = answer
+        self.delay = delay
+        self.port = free_port()
+        self.received: list[tuple[str, str, bytes]] = []
+        self.answered = 0
+        self.connections = 0
+        self._lock = threading.Lock()
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", self.port))
+        self.sock.listen(64)
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @property
+    def address(self) -> str:
+        return f"127.0.0.1:{self.port}"
+
+    def _run(self) -> None:
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with self._lock:
+                self.connections += 1
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn: socket.socket) -> None:
+        buf = b""
+        served = 0
+        with conn:
+            while True:
+                while b"\r\n\r\n" not in buf:
+                    data = conn.recv(65536)
+                    if not data:
+                        return
+                    buf += data
+                head, buf = buf.split(b"\r\n\r\n", 1)
+                lines = head.decode("latin-1").split("\r\n")
+                method, path, _ = lines[0].split(" ", 2)
+                length = 0
+                for line in lines[1:]:
+                    name, _, value = line.partition(":")
+                    if name.strip().lower() == "content-length":
+                        length = int(value.strip())
+                while len(buf) < length:
+                    data = conn.recv(65536)
+                    if not data:
+                        return
+                    buf += data
+                body, buf = buf[:length], buf[length:]
+                with self._lock:
+                    self.received.append((method, path, body))
+                if served >= self.answer:
+                    if self.mode == "reset":
+                        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    return  # `with conn` closes it, unanswered
+                served += 1
+                time.sleep(self.delay)
+                reply = json.dumps({"path": path, "body": body.decode("latin-1")}).encode()
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n"
+                    + f"content-length: {len(reply)}\r\n\r\n".encode()
+                    + reply
+                )
+                with self._lock:
+                    self.answered += 1
+
+    def close(self) -> None:
+        self.sock.close()
+
+
 class H2cServer:
     """Prior-knowledge HTTP/2 cleartext server answering every stream with JSON."""
 
