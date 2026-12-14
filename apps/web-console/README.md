@@ -85,3 +85,8 @@ in order on that one state and prove, against the real gateway:
 It needs a gatewayd with the admin socket (V6): set `ZAAF_GATEWAYD`, or build `target/release/gatewayd`. It also
 uses `python/local-console/.venv/bin/python` (override with `ZAAF_CONSOLE_PYTHON`). Without
 `ZAAF_E2E_APPLY=1` the tests are skipped.
+
+On CI a failed run is retried once on the same server, so the tests never assume a cold start: the first
+sign-in accepts the password an earlier attempt set, the gateway is put back on its first configuration
+(the file restored, `POST /v1/reload` on its admin socket, Adopt live file) before the applies, and Activity
+is checked against this attempt's own audit records. `--repeat-each=2` runs that path locally.

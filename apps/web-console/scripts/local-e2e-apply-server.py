@@ -4,7 +4,10 @@ configuration is the console's base and the live file Apply writes.
 
 gatewayd rejects listener port 0, so the listener port is chosen at random and the start is retried with a
 new port when gatewayd exits before it is ready (the port was taken). The metrics endpoint takes port 0.
-The listener port is written to .local-e2e-apply-listener for the tests.
+The listener port is written to .local-e2e-apply-listener for the tests, and .local-e2e-apply-stack.json
+names the live file, the admin socket and a copy of the gateway's first configuration. A retried attempt
+(CI) runs on this same stack; the tests use these to put the gateway back on its first configuration, the way
+an operator would (restore the file, `gatewayd reload`, Adopt live file).
 
 The console runs with a short re-authentication window (ZAAF_E2E_REAUTH_SECONDS, default 3 s instead of
 10 min) so the E2E can reach the 403 `reauth_required` flow with real sessions. Only this constant is set;
@@ -34,6 +37,7 @@ REPO = WEB.parent.parent
 CONSOLE_PORT = 8093
 STATE = WEB / ".local-e2e-apply-state"
 LISTENER_FILE = WEB / ".local-e2e-apply-listener"
+STACK_FILE = WEB / ".local-e2e-apply-stack.json"
 START_ATTEMPTS = 20
 READY_SECONDS = 20
 HOSTNAME = "api.localhost"
@@ -123,6 +127,9 @@ def main() -> None:
         shutil.rmtree(work, ignore_errors=True)
         raise
     LISTENER_FILE.write_text(f"{listener}\n")
+    initial = work / "initial.json"
+    shutil.copyfile(live, initial)
+    STACK_FILE.write_text(json.dumps({"live": str(live), "admin_socket": str(work / "admin.sock"), "initial": str(initial)}) + "\n")
 
     console = subprocess.Popen([
         python, "-c", STUB, reauth,
@@ -148,6 +155,7 @@ def main() -> None:
         upstream.shutdown()
         shutil.rmtree(work, ignore_errors=True)
         LISTENER_FILE.unlink(missing_ok=True)
+        STACK_FILE.unlink(missing_ok=True)
         sys.exit(code)
 
     signal.signal(signal.SIGTERM, stop)

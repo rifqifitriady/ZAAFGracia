@@ -25,3 +25,4 @@ apps/web-console/playwright-report/
 apps/web-console/.local-e2e-state/
 apps/web-console/.local-e2e-apply-state/
 apps/web-console/.local-e2e-apply-listener
+apps/web-console/.local-e2e-apply-stack.json
