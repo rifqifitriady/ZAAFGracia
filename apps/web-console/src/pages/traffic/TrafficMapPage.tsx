@@ -9,8 +9,8 @@ import { toTrafficMetrics } from '../../traffic/trafficMetrics';
 import { useTraffic } from '../../traffic/useTraffic';
 import { Badge } from '../../ui/Badge';
 import { PageHeader } from '../../ui/PageHeader';
+import { MapCanvas } from './MapCanvas';
 import { TopologyList } from './TopologyList';
-import { TrafficDiagram } from './TrafficDiagram';
 import styles from './TrafficMap.module.css';
 
 const t = strings.traffic;
@@ -63,10 +63,8 @@ export default function TrafficMapPage({ feed: given }: { feed?: TrafficFeed }) 
         <p className={styles.empty}>{t.empty}</p>
       ) : (
         <div className={styles.mapCard}>
-          {/* Scrolls sideways on its own when the workspace is narrower than the drawing. */}
-          <div className={styles.scroller} role="region" aria-label={t.region} tabIndex={0}>
-            <TrafficDiagram layout={layout} />
-          </div>
+          {/* Zooms and pans; scrolls sideways on its own when the workspace is narrower than the drawing. */}
+          <MapCanvas layout={layout} />
         </div>
       )}
 

@@ -33,17 +33,96 @@
   background: var(--color-surface);
   box-shadow: var(--shadow-card);
 }
+/*
+ * The canvas: the map's viewport, with the zoom controls in its bottom-left corner. At 100% they sit in
+ * their own strip under the drawing (--controls-room), so they cover nothing until the map is zoomed.
+ */
+.canvas {
+  position: relative;
+}
+/*
+ * A design-canvas dot grid. The dots are a token colour, so they follow the theme; their spacing
+ * follows the zoom (--zoom, set by MapCanvas) while each dot stays 1 px sharp, and `local` makes the
+ * grid scroll with the drawing rather than sit still under it.
+ */
 .scroller {
-  overflow-x: auto;
+  --zoom: 1;
+  --controls-room: 56px;
+  display: flex;
+  overflow: auto;
+  padding-bottom: var(--controls-room);
   border-radius: var(--radius-control);
+  background-image: radial-gradient(circle, var(--color-control-border) 0.9px, transparent 1.4px);
+  background-size: calc(18px * var(--zoom)) calc(18px * var(--zoom));
+  background-position: calc(9px * var(--zoom)) calc(9px * var(--zoom));
+  background-attachment: local;
+  /* A node that receives focus while zoomed scrolls into view clear of the zoom controls. */
+  scroll-padding: var(--space-4) var(--space-4) 64px;
+}
+.pannable {
+  cursor: grab;
+  user-select: none;
+}
+.dragging {
+  cursor: grabbing;
 }
 .svg {
   display: block;
+  flex: none;
   width: 100%;
   min-width: 900px;
   height: auto;
-  margin-inline: auto;
+  margin: 0 auto;
   font-family: var(--font-ui);
+}
+.zoomControls {
+  position: absolute;
+  left: var(--space-3);
+  bottom: calc(var(--space-3) + var(--scrollbar, 0px));
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+}
+.zoomButton {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--color-ink);
+  cursor: pointer;
+  transition: background-color var(--transition-fast);
+}
+.zoomButton svg {
+  width: 16px;
+  height: 16px;
+}
+.zoomButton:hover {
+  background: var(--color-selection);
+}
+.zoomButton[aria-disabled='true'] {
+  color: var(--color-muted);
+  background: transparent;
+  cursor: not-allowed;
+}
+.zoomButton:focus-visible {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 1px;
+}
+.zoomLevel {
+  min-width: 4.5ch;
+  color: var(--color-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
 }
 .columnCaption {
   fill: var(--color-muted);
