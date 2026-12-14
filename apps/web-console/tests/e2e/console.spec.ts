@@ -88,6 +88,19 @@ test('traffic map: keyboard reaches the route node and opens the inspector; phon
   await expect(page.getByRole('complementary', { name: 'echo-route' })).toBeVisible();
 });
 
+test('the browser tab shows the ZAAF Gracia icon: favicon links resolve to served images', async ({ page }) => {
+  await page.goto('/');
+  const icons = await page.locator('link[rel="icon"], link[rel="apple-touch-icon"]').evaluateAll((links) =>
+    links.map((link) => (link as HTMLLinkElement).href),
+  );
+  expect(icons.map((href) => new URL(href).pathname).sort()).toEqual(['/apple-touch-icon.png', '/favicon-32.png', '/favicon.ico']);
+  for (const href of icons) {
+    const response = await page.request.get(href);
+    expect(response.status(), href).toBe(200);
+    expect(response.headers()['content-type'], href).toMatch(/^image\//);
+  }
+});
+
 test('the overflow check detects a too-wide element, even under overflow-x: clip', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
