@@ -151,6 +151,9 @@ def serve(argv: list[str]) -> int:
     except OSError as error:
         _error(f"cannot use state directory {args.state_dir}: {error.strerror}")
         return EXIT_IO
+    except ValueError:  # a backstop: a damaged state file must never end in a traceback (U3a final review I1)
+        _error(f"a file in the state directory could not be read: check the files in {args.state_dir}")
+        return EXIT_IO
     mode = f", apply via {args.admin_socket}" if args.admin_socket else ""
     print(f"ZAAF Gracia local console on http://{LOOPBACK_HOST}:{args.port}/ (source: {args.config}{mode})", flush=True)
     uvicorn.run(app, host=LOOPBACK_HOST, port=args.port, server_header=False, proxy_headers=False, log_level="info")

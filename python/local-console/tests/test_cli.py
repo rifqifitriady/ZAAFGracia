@@ -156,3 +156,21 @@ def test_apply_mode_needs_a_regular_config_file(gatewayd_bin: Path, tmp_path: Pa
                  "--admin-socket", str(tmp_path / "admin.sock")])
     assert code == 2
     assert "--config must be a regular file" in capsys.readouterr().err
+
+
+def test_an_unexpected_startup_value_error_is_exit_3_with_a_message(gatewayd_bin: Path, tmp_path: Path, capsys,
+                                                                    monkeypatch) -> None:
+    """U3a final review I1 backstop: a damaged state file never ends in a traceback."""
+    import zaaf_console.app as app_module
+
+    def broken(*_args, **_kwargs):
+        raise ValueError("Expecting value: line 3 column 1 (char 512)")
+
+    monkeypatch.setattr(app_module, "create_app", broken)
+    live = tmp_path / "gateway.json"
+    live.write_bytes(EXAMPLE_CONFIG.read_bytes())
+    code = main(["--config", str(live), "--gatewayd", str(gatewayd_bin), "--state-dir", str(tmp_path / "state"),
+                 "--admin-socket", str(tmp_path / "admin.sock")])
+    assert code == 3
+    err = capsys.readouterr().err
+    assert "a file in the state directory could not be read" in err and "char 512" not in err
