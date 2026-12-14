@@ -36,6 +36,26 @@ describe('runtime state in the console', () => {
     expect(screen.queryByText('Gateway not running')).toBeNull();
   });
 
+  it('never says "gateway not running" in apply mode, before or after the first runtime answer (final review I4)', async () => {
+    const api = applyApi();
+    let answer: (response: RuntimeResponse) => void = () => {};
+    api.getRuntime.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+    renderApp('/', api);
+    expect(await screen.findByText('Local console · source: file · apply through the admin socket')).toBeInTheDocument();
+    expect(screen.queryByText('Local console · source: file · gateway not running')).toBeNull();
+    await act(async () => answer(runtimeResponse()));
+    expect(await screen.findByText('Gateway ready')).toBeInTheDocument();
+    expect(screen.getByText('Local console · source: file · apply through the admin socket')).toBeInTheDocument();
+    expect(screen.queryByText(/gateway not running/i)).toBeNull();
+  });
+
+  it('keeps the U2 line exactly when the runtime answer says Apply is not configured', async () => {
+    const api = applyApi();
+    api.getRuntime.mockResolvedValue({ apply: { enabled: false, reason: 'not_configured' }, runtime: null });
+    renderApp('/', api);
+    expect(await screen.findByText('Local console · source: file · gateway not running')).toBeInTheDocument();
+  });
+
   it.each([
     [{ reachable: false }, 'Gateway unreachable'],
     [{ restarted: true }, 'Gateway restarted'],

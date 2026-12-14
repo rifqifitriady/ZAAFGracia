@@ -285,6 +285,8 @@ export const strings = {
   local: {
     // VERBATIM (docs/design/specs/2026-12-13-core-v3-and-console-u2-design.md §4.6)
     workspaceContext: 'Local console · source: file · gateway not running',
+    // Apply mode (--admin-socket): the gateway's state is the runtime badge beside it, so this names the link only.
+    workspaceContextApply: 'Local console · source: file · apply through the admin socket',
     localDraft: 'Local draft',
     gatewayNotRunning: 'Gateway not running',
     draftUnchanged: 'Draft matches base file',
