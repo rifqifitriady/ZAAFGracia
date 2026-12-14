@@ -527,3 +527,35 @@ def test_a_pass_reports_each_replaced_or_dropped_set_once_with_its_final_snapsho
     restore_losing(database, set_id, 1)
     consumer.run_pass()
     assert consumer.retracted[2:] == [(sid, None)], "no revision left: dropped"
+
+
+def test_a_lookup_reads_the_document_only_when_the_cached_key_is_stale(
+    database: str, make_consumer: Callable[..., Consumer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review N2: a Hello for a cached set reads only (epoch, generation, sha) and reuses the cached
+    snapshot when it matches, so a reconnect storm does not read and hash every document again.
+    A changed key (a publish the pass has not seen, a restore, a fence) still reads `revisions`."""
+    set_id = insert_set(database, "payments")
+    sid = UUID(set_id)
+    publish_document(database, set_id, doc(1))
+    consumer = make_consumer()
+    consumer.run_pass()
+    loads: list[UUID] = []
+    real = outbox_consumer.load_current
+
+    async def counted(conn: Any, wanted: UUID) -> SetSnapshot | None:
+        loads.append(wanted)
+        return await real(conn, wanted)
+
+    monkeypatch.setattr(outbox_consumer, "load_current", counted)
+    lookup = consumer.consumer.snapshot_for
+    cached = consumer.consumer.cache[sid]
+    assert consumer.loop.run_until_complete(lookup(sid)) is cached
+    assert loads == [], "the key matched: no document read"
+    publish_document(database, set_id, doc(2))
+    found = consumer.loop.run_until_complete(lookup(sid))
+    assert found is not None and found.generation == 2 and loads == [sid], "a newer key: read from revisions"
+    assert consumer.consumer.cache[sid] is cached, "replacing an entry stays the pass's job"
+    restore_losing(database, set_id, 1)
+    assert consumer.loop.run_until_complete(lookup(sid)) is None
+    assert loads == [sid], "no revision left: nothing to read"
