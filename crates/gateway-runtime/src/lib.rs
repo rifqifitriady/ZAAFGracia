@@ -36,8 +36,9 @@ pub use generation::{
     RetainedInfo, prepare_generation, spawn_janitor, wait_for_jwks,
 };
 pub use health::{
-    Admission, Cause, EndpointState, EndpointStatus, EndpointView, Jitter, PassiveOutcome, Reason,
-    SplitMix, Transition,
+    Admission, Admitted, BackendHealthStatus, Cause, Chosen, EndpointState, EndpointStatus,
+    EndpointView, HealthSelector, HealthTicket, Jitter, PassiveOutcome, Reason, SplitMix,
+    Transition,
 };
 pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefreshers};
 pub use lifecycle::{Drain, GENERATION_DRAINED, Lifecycle};
