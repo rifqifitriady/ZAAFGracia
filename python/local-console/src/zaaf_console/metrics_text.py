@@ -1,8 +1,13 @@
 """A strict, bounded parser for the Prometheus text format 0.0.4 that gatewayd's `/metrics` serves (V7).
 
-Only sample lines are read; `# HELP` / `# TYPE` and blank lines are skipped. A malformed line, a repeated
-sample or more than `MAX_SERIES` samples makes the whole scrape invalid (`MetricsFormatError`), so a
-half-understood answer is never turned into numbers. Error messages name a line number, never the text.
+Sample lines are read; `# HELP` and blank lines are skipped. `# TYPE name counter|histogram|summary` is
+remembered, and a negative value (or `-Inf`) for such a family (`name`, `name_total`, `name_bucket`,
+`name_count`) is refused, because a counter cannot be negative. A sample without a `# TYPE` is not guessed
+at. A malformed line, a repeated sample or more than `MAX_SERIES` samples makes the whole scrape invalid
+(`MetricsFormatError`), so a half-understood answer is never turned into numbers. Numbers are plain ASCII
+decimals, `+Inf`, `-Inf` or `Inf` (no `1_0`, no other-script digits, no `infinity`). Lines end at `\n`
+only: U+2028, `\x85` and the like may sit inside a label value. Error messages name a line number, never
+the text.
 """
 
 from __future__ import annotations
@@ -13,6 +18,10 @@ import re
 MAX_SERIES = 10_000
 _NAME = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
 _LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\\n]|\\.)*)"')
+_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_INTEGER = re.compile(r"[+-]?[0-9]+")
+_TYPE = re.compile(r"# TYPE ([a-zA-Z_:][a-zA-Z0-9_:]*) (counter|histogram|summary)\s*")
+_COUNTER_SUFFIXES = ("_total", "_bucket", "_count")
 _ESCAPE = re.compile(r"\\(.)")
 _ESCAPED = {"\\": "\\", '"': '"', "n": "\n"}
 
@@ -37,19 +46,25 @@ def _unescape(value: str) -> str:
 
 
 def _number(text: str) -> float:
-    if text == "+Inf":
+    if text in ("+Inf", "Inf"):
         return math.inf
     if text == "-Inf":
         return -math.inf
-    value = float(text)  # ValueError on garbage; "NaN" parses and is refused below
-    if math.isnan(value):
-        raise ValueError("NaN")
-    return value
+    if _NUMBER.fullmatch(text) is None:  # float() alone would take `1_0`, `١٢`, `infinity` and `NaN`
+        raise ValueError("number")
+    return float(text)
+
+
+def _is_counter(name: str, counters: set[str]) -> bool:
+    if name in counters:
+        return True
+    return any(name.endswith(suffix) and name[: -len(suffix)] in counters for suffix in _COUNTER_SUFFIXES)
 
 
 def _labels(rest: str, number: int) -> tuple[list[tuple[str, str]], str]:
     """Reads `{a="1",b="2"}` at the start of `rest`; returns the pairs and what follows the brace."""
     labels: list[tuple[str, str]] = []
+    seen: set[str] = set()
     position = 1
     while True:
         if position >= len(rest):
@@ -60,8 +75,9 @@ def _labels(rest: str, number: int) -> tuple[list[tuple[str, str]], str]:
         if label is None:
             raise MetricsFormatError(f"line {number}: bad label")
         name = label.group(1)
-        if any(name == seen for seen, _ in labels):
+        if name in seen:  # a set, so a line with many labels stays linear
             raise MetricsFormatError(f"line {number}: repeated label")
+        seen.add(name)
         try:
             labels.append((name, _unescape(label.group(2))))
         except ValueError:
@@ -75,8 +91,15 @@ def _labels(rest: str, number: int) -> tuple[list[tuple[str, str]], str]:
 
 def parse(text: str) -> Samples:
     samples: Samples = {}
-    for number, line in enumerate(text.splitlines(), start=1):
-        if not line or line.startswith("#"):
+    counters: set[str] = set()
+    for number, line in enumerate(text.split("\n"), start=1):
+        line = line.removesuffix("\r")
+        if not line:
+            continue
+        if line.startswith("#"):
+            declared = _TYPE.fullmatch(line)
+            if declared is not None:
+                counters.add(declared.group(1))
             continue
         match = _NAME.match(line)
         if match is None:
@@ -91,9 +114,12 @@ def parse(text: str) -> Samples:
         try:
             value = _number(fields[0])
             if len(fields) == 2:
-                int(fields[1])
+                if _INTEGER.fullmatch(fields[1]) is None:
+                    raise ValueError("timestamp")
         except ValueError:
             raise MetricsFormatError(f"line {number}: bad value") from None
+        if value < 0 and _is_counter(name, counters):
+            raise MetricsFormatError(f"line {number}: negative counter")
         key = (name, frozenset(labels))
         if key in samples:
             raise MetricsFormatError(f"line {number}: repeated sample")
