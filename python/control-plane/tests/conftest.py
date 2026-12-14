@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -359,3 +360,24 @@ def register_node(dsn: str, node_id: str, set_id: str, description: str | None =
         "INSERT INTO node_identities (node_id, set_id, description, created_by, updated_by) VALUES (%s, %s, %s, 'test', 'test')",
         (node_id, set_id, description),
     )
+
+
+def publish_document(dsn: str, set_id: str, document: dict[str, Any]) -> int:
+    """What C1's publish commits for `document` (revision, outbox row, NOTIFY), without the API and
+    without `gatewayd check`, so distributor tests can publish anything. Returns the generation."""
+    from gateway_control.store.drafts import canonical_bytes
+
+    data = canonical_bytes(document)
+    with psycopg.connect(dsn, autocommit=True) as conn, conn.transaction():
+        conn.execute("SELECT id FROM deployment_sets WHERE id = %s FOR UPDATE", (set_id,))
+        row = conn.execute("SELECT coalesce(max(generation), 0) + 1 FROM revisions WHERE set_id = %s", (set_id,)).fetchone()
+        assert row is not None
+        generation = int(row[0])
+        conn.execute(
+            """INSERT INTO revisions (set_id, generation, content_sha256, document, published_by, draft_version)
+               VALUES (%s, %s, %s, %s, 'test', 0)""",
+            (set_id, generation, hashlib.sha256(data).digest(), data),
+        )
+        conn.execute("INSERT INTO outbox (set_id, generation) VALUES (%s, %s)", (set_id, generation))
+        conn.execute("SELECT pg_notify('gateway_control_outbox', %s)", (set_id,))
+    return generation
