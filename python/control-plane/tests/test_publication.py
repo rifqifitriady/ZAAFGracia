@@ -1,0 +1,500 @@
+"""Publish (spec §7): roles, preconditions, validation binding, the gatewayd version tie, no_changes,
+monotonic generations and the revision read API."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import stat
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import httpx2
+import psycopg
+import psycopg.sql
+import pytest
+from conftest import create_set, example_document, publish, put_draft, rows, run_app, validate
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from gateway_control import publish as publish_module
+from gateway_control.problems import BIGINT_MAX
+from gateway_control.store.drafts import canonical_bytes, sha256_hex
+from gateway_control.validate import GatewaydRunner
+
+
+@pytest.fixture
+def roles(token_for: Callable[..., dict[str, str]]) -> dict[str, dict[str, str]]:
+    return {
+        "admin": token_for("root", "gc-admins"),
+        "editor": token_for("ed", "gc-editors"),
+        "publisher": token_for("pub", "gc-publishers"),
+    }
+
+
+def variant(n: int) -> dict[str, Any]:
+    """A valid document that differs per n."""
+    document = example_document()
+    document["metadata"]["name"] = f"variant-{n}"
+    return document
+
+
+def ready_draft(client: TestClient, roles: dict[str, dict[str, str]], set_id: str, document: dict[str, Any], version: int) -> int:
+    """Writes and validates `document`; returns the new draft version."""
+    response = put_draft(client, roles["editor"], set_id, document, version)
+    assert response.status_code == 200, response.text
+    assert validate(client, roles["editor"], set_id).json()["valid"] is True
+    return response.json()["version"]
+
+
+def test_an_editor_cannot_publish(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    response = publish(client, roles["editor"], set_id, 0, version)
+    assert (response.status_code, response.json()["code"], response.json()["required_role"]) == (403, "forbidden", "publisher")
+    assert rows(database, "SELECT actor, role, result FROM audit_log WHERE action = 'revision.publish'") == [("ed", "editor", "denied")]
+    assert rows(database, "SELECT count(*) FROM revisions") == [(0,)]
+
+
+def test_publish_creates_generation_1(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    response = publish(client, roles["publisher"], set_id, 0, version)
+    assert response.status_code == 201
+    assert response.headers["Location"] == f"/api/v1/deployment-sets/{set_id}/revisions/1"
+    assert response.headers["ETag"] == '"1"'
+    body = response.json()
+    sha = sha256_hex(canonical_bytes(variant(1)))
+    assert {k: body[k] for k in ("set_id", "generation", "content_sha256", "draft_version", "published_by")} == {
+        "set_id": set_id, "generation": 1, "content_sha256": sha, "draft_version": version, "published_by": "pub",
+    }
+    revision = client.get(response.headers["Location"], headers=roles["editor"]).json()
+    assert revision["document"] == variant(1) and revision["generation"] == 1
+    assert rows(database, "SELECT document FROM revisions") == [(canonical_bytes(variant(1)),)]
+    assert rows(database, "SELECT set_id::text, generation, delivered_at FROM outbox") == [(set_id, 1, None)]
+    assert rows(database, "SELECT result, details FROM audit_log WHERE action = 'revision.publish'") == [
+        ("ok", {"draft_version": version, "content_sha256": sha, "generation": 1})
+    ]
+    assert client.get(f"/api/v1/deployment-sets/{set_id}", headers=roles["editor"]).json()["generation"] == 1
+
+
+@pytest.mark.parametrize(
+    ("if_match", "status", "code"),
+    [(None, 428, "precondition_required"), ('W/"0"', 400, "if_match_invalid"), ('"3"', 412, "generation_conflict")],
+)
+def test_publish_preconditions(client: TestClient, roles: dict[str, dict[str, str]], if_match: str | None, status: int, code: str) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    headers = dict(roles["publisher"]) if if_match is None else {**roles["publisher"], "If-Match": if_match}
+    response = client.post(f"/api/v1/deployment-sets/{set_id}/publish", json={"draft_version": version}, headers=headers)
+    assert (response.status_code, response.json()["code"]) == (status, code)
+    if status == 412:
+        assert response.headers["ETag"] == '"0"'
+
+
+def test_the_reviewed_draft_version_must_be_current(client: TestClient, roles: dict[str, dict[str, str]]) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    response = publish(client, roles["publisher"], set_id, 0, version - 1)
+    assert (response.status_code, response.json()["code"]) == (412, "version_conflict")
+    bad_body = client.post(f"/api/v1/deployment-sets/{set_id}/publish", json={}, headers={**roles["publisher"], "If-Match": '"0"'})
+    assert (bad_body.status_code, bad_body.json()["errors"][0]["pointer"]) == (422, "/draft_version")
+
+
+def test_an_empty_draft_cannot_be_published(client: TestClient, roles: dict[str, dict[str, str]]) -> None:
+    set_id = create_set(client, roles["admin"])
+    response = publish(client, roles["publisher"], set_id, 0, 0)
+    assert (response.status_code, response.json()["code"]) == (409, "draft_empty")
+
+
+def test_an_edit_after_validation_needs_a_new_validation(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    edited = put_draft(client, roles["editor"], set_id, variant(2), version).json()["version"]
+    response = publish(client, roles["publisher"], set_id, 0, edited)
+    assert (response.status_code, response.json()["code"]) == (409, "not_validated")
+    restored = put_draft(client, roles["editor"], set_id, variant(1), edited).json()["version"]
+    assert publish(client, roles["publisher"], set_id, 0, restored).status_code == 201  # no new validation needed
+    assert rows(database, "SELECT result FROM audit_log WHERE action = 'revision.publish' ORDER BY id") == [("conflict",), ("ok",)]
+
+
+def test_an_invalid_draft_cannot_be_published(client: TestClient, roles: dict[str, dict[str, str]]) -> None:
+    set_id = create_set(client, roles["admin"])
+    broken = variant(1)
+    broken["spec"]["routes"][0]["matches"][0]["path"]["value"] = "/api?x"
+    version = put_draft(client, roles["editor"], set_id, broken, 0).json()["version"]
+    assert validate(client, roles["editor"], set_id).json()["valid"] is False
+    response = publish(client, roles["publisher"], set_id, 0, version)
+    assert (response.status_code, response.json()["code"]) == (409, "not_validated")
+
+
+def version_wrapper(tmp_path: Path, gatewayd_bin: Path, version: str) -> Path:
+    """A gatewayd that reports another version but checks with the real binary."""
+    script = tmp_path / "gatewayd-other-version"
+    script.write_text(f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "{version}"; exit 0; fi\nexec "{gatewayd_bin}" "$@"\n')
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    return script
+
+
+def test_a_validation_counts_only_for_the_gatewayd_version_that_ran_it(
+    make_client: Callable[..., TestClient], make_settings: Callable[..., Any], roles: dict[str, dict[str, str]],
+    gatewayd_bin: Path, tmp_path: Path, database: str,
+) -> None:
+    old = make_client()
+    set_id = create_set(old, roles["admin"])
+    version = ready_draft(old, roles, set_id, variant(1), 0)
+    upgraded = make_client(settings=make_settings(gatewayd=version_wrapper(tmp_path, gatewayd_bin, "gatewayd 9.9.9-test")))
+    assert upgraded.get(f"/api/v1/deployment-sets/{set_id}/draft", headers=roles["editor"]).json()["validation"] is None
+    response = publish(upgraded, roles["publisher"], set_id, 0, version)
+    assert (response.status_code, response.json()["code"]) == (409, "not_validated")
+    assert validate(upgraded, roles["editor"], set_id).json()["valid"] is True
+    assert publish(upgraded, roles["publisher"], set_id, 0, version).status_code == 201
+    versions = sorted(r[0] for r in rows(database, "SELECT gatewayd_version FROM validations"))
+    assert versions[1] == "gatewayd 9.9.9-test" and versions[0].startswith("gatewayd ")
+
+
+def test_publishing_identical_content_again_is_no_changes(client: TestClient, roles: dict[str, dict[str, str]]) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    assert publish(client, roles["publisher"], set_id, 0, version).status_code == 201
+    again = publish(client, roles["publisher"], set_id, 1, version)
+    assert (again.status_code, again.json()["code"]) == (409, "no_changes")
+
+
+def test_generations_rise_by_one_and_revisions_page(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = 0
+    for n in range(1, 6):
+        version = ready_draft(client, roles, set_id, variant(n), version)
+        response = publish(client, roles["publisher"], set_id, n - 1, version)
+        assert response.json()["generation"] == n
+    assert rows(database, "SELECT generation FROM revisions ORDER BY generation") == [(n,) for n in range(1, 6)]
+    assert rows(database, "SELECT count(*) FROM outbox") == [(5,)]
+    viewer = roles["editor"]
+    url = f"/api/v1/deployment-sets/{set_id}/revisions"
+    first = client.get(url, params={"limit": 2}, headers=viewer)
+    assert first.headers["ETag"] == '"5"'
+    assert [r["generation"] for r in first.json()["items"]] == [5, 4] and first.json()["next_before"] == 4
+    assert "document" not in first.json()["items"][0]
+    second = client.get(url, params={"limit": 2, "before": 4}, headers=viewer).json()
+    assert [r["generation"] for r in second["items"]] == [3, 2]
+    last = client.get(url, params={"limit": 2, "before": 2}, headers=viewer).json()
+    assert [r["generation"] for r in last["items"]] == [1] and last["next_before"] is None
+    missing = client.get(f"{url}/9", headers=viewer)
+    assert (missing.status_code, missing.json()["code"]) == (404, "revision_not_found")
+    assert client.get(url, params={"limit": 201}, headers=viewer).status_code == 422
+
+
+def test_a_draft_write_neither_validates_nor_invalidates(client: TestClient, roles: dict[str, dict[str, str]]) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    document = copy.deepcopy(variant(1))
+    same = put_draft(client, roles["editor"], set_id, document, version).json()["version"]
+    assert publish(client, roles["publisher"], set_id, 0, same).status_code == 201
+
+
+# --- beyond the brief: request rules -------------------------------------------------------------
+
+
+def test_publish_body_and_header_rules(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    url = f"/api/v1/deployment-sets/{set_id}/publish"
+    twice = client.post(url, json={"draft_version": version}, headers=[*roles["publisher"].items(), ("If-Match", '"0"'), ("If-Match", '"0"')])
+    assert (twice.status_code, twice.json()["code"]) == (400, "if_match_invalid")
+    for body in ({"draft_version": -1}, {"draft_version": version, "extra": 1}, {"draft_version": str(version)},
+                 {"draft_version": float(version)}, {"draft_version": True}, {"draft_version": None}):
+        response = client.post(url, json=body, headers={**roles["publisher"], "If-Match": '"0"'})
+        assert (response.status_code, response.json()["code"]) == (422, "request_invalid"), body
+    form = client.post(url, content=b"draft_version=1", headers={**roles["publisher"], "If-Match": '"0"', "Content-Type": "text/plain"})
+    assert form.status_code == 415
+    # 400, 415 and 422 are not audited; the precondition is read before the body.
+    no_header = client.post(url, content=b"not json", headers={**roles["publisher"], "Content-Type": "application/json"})
+    assert (no_header.status_code, no_header.json()["code"]) == (428, "precondition_required")
+    assert rows(database, "SELECT result, details FROM audit_log WHERE action = 'revision.publish'") == [
+        ("conflict", {"problem_code": "precondition_required"})
+    ]
+    assert rows(database, "SELECT count(*) FROM revisions") == [(0,)]
+
+
+def test_refusals_are_audited_with_their_code(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    sha = sha256_hex(canonical_bytes(variant(1)))
+    assert publish(client, roles["publisher"], set_id, 3, version).status_code == 412
+    assert publish(client, roles["publisher"], set_id, 0, version + 1).status_code == 412
+    assert publish(client, roles["publisher"], set_id, 0, version).status_code == 201
+    assert publish(client, roles["publisher"], set_id, 1, version).status_code == 409
+    assert rows(database, "SELECT result, details FROM audit_log WHERE action = 'revision.publish' ORDER BY id") == [
+        ("conflict", {"draft_version": version, "problem_code": "generation_conflict"}),
+        ("conflict", {"draft_version": version + 1, "problem_code": "version_conflict"}),
+        ("ok", {"draft_version": version, "content_sha256": sha, "generation": 1}),
+        ("conflict", {"draft_version": version, "content_sha256": sha, "problem_code": "no_changes"}),
+    ]
+
+
+def test_revision_numbers_past_bigint_are_422_not_500(client: TestClient, roles: dict[str, dict[str, str]]) -> None:
+    set_id = create_set(client, roles["admin"])
+    url = f"/api/v1/deployment-sets/{set_id}/revisions"
+    viewer = roles["editor"]
+    assert client.get(f"{url}/{BIGINT_MAX}", headers=viewer).json()["code"] == "revision_not_found"
+    for path, params in ((f"{url}/{BIGINT_MAX + 1}", {}), (f"{url}/0", {}), (url, {"before": BIGINT_MAX + 1}), (url, {"before": 0}), (url, {"limit": 0})):
+        response = client.get(path, params=params, headers=viewer)
+        assert (response.status_code, response.json()["code"]) == (422, "request_invalid"), (path, params)
+    empty = client.get(url, headers=viewer)
+    assert (empty.json(), empty.headers["ETag"]) == ({"items": [], "next_before": None}, '"0"')
+
+
+def test_a_revision_is_the_exact_published_bytes(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    body = publish(client, roles["publisher"], set_id, 0, version).json()
+    assert set(body) == {"set_id", "generation", "content_sha256", "draft_version", "published_by", "published_at"}
+    assert body["published_at"].endswith("Z")
+    [(document, sha)] = rows(database, "SELECT document, content_sha256 FROM revisions")
+    assert sha.hex() == body["content_sha256"] == sha256_hex(document)
+    assert document == rows(database, "SELECT document FROM drafts")[0][0]
+
+
+# --- beyond the brief: concurrency ---------------------------------------------------------------
+
+
+def racing_publishes(app: FastAPI, headers: dict[str, str], set_id: str, generation: int, version: int, count: int) -> list[httpx2.Response]:
+    async def scenario(http: httpx2.AsyncClient) -> list[httpx2.Response]:
+        url = f"/api/v1/deployment-sets/{set_id}/publish"
+        return list(await asyncio.gather(*(
+            http.post(url, json={"draft_version": version}, headers={**headers, "If-Match": f'"{generation}"'}) for _ in range(count)
+        )))
+
+    return asyncio.run(run_app(app, scenario))
+
+
+def test_racing_publishes_have_one_winner_and_no_gap(
+    client: TestClient, make_app: Callable[..., FastAPI], roles: dict[str, dict[str, str]], database: str
+) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = 0
+    for n in range(1, 5):
+        version = ready_draft(client, roles, set_id, variant(n), version)
+        responses = racing_publishes(make_app(), roles["publisher"], set_id, n - 1, version, 8)
+        assert sorted(r.status_code for r in responses) == [201] + [412] * 7
+        assert {r.json()["code"] for r in responses if r.status_code == 412} == {"generation_conflict"}
+        assert {r.headers["ETag"] for r in responses} == {f'"{n}"'}
+    assert rows(database, "SELECT generation FROM revisions ORDER BY generation") == [(n,) for n in range(1, 5)]
+    assert rows(database, "SELECT generation FROM outbox ORDER BY id") == [(n,) for n in range(1, 5)]
+    assert rows(database, "SELECT result, count(*) FROM audit_log WHERE action = 'revision.publish' GROUP BY result ORDER BY result") == [
+        ("conflict", 28), ("ok", 4)
+    ]
+
+
+@pytest.mark.parametrize("isolation", ["repeatable read", "serializable"])
+def test_racing_publishes_hold_when_the_server_default_is_stricter(
+    client: TestClient, make_app: Callable[..., FastAPI], roles: dict[str, dict[str, str]], database: str, isolation: str
+) -> None:
+    """Publish sets READ COMMITTED itself: under a snapshot taken before the lock was granted, the
+    losers would read generation 0 and fail on the primary key (500) instead of 412."""
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    with psycopg.connect(database, autocommit=True) as conn:
+        name = conn.execute("SELECT current_database()").fetchone()
+        assert name is not None
+        conn.execute(psycopg.sql.SQL("ALTER DATABASE {} SET default_transaction_isolation = {}").format(
+            psycopg.sql.Identifier(name[0]), psycopg.sql.Literal(isolation)))
+    responses = racing_publishes(make_app(), roles["publisher"], set_id, 0, version, 6)
+    assert sorted(r.status_code for r in responses) == [201] + [412] * 5
+    assert rows(database, "SELECT generation FROM revisions") == [(1,)]
+
+
+def paused_publish(monkeypatch: pytest.MonkeyPatch) -> tuple[asyncio.Event, asyncio.Event]:
+    """Makes the next publish wait inside its transaction (after the inserts, before COMMIT)."""
+    inside, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(conn: Any, set_id: Any, generation: int) -> None:
+        inside.set()
+        await asyncio.wait_for(release.wait(), 10)
+
+    monkeypatch.setattr(publish_module, "before_commit", pause)
+    return inside, release
+
+
+def test_a_draft_write_during_a_publish_does_not_change_what_is_published(
+    client: TestClient, make_app: Callable[..., FastAPI], roles: dict[str, dict[str, str]], database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+
+    async def scenario(http: httpx2.AsyncClient) -> tuple[httpx2.Response, httpx2.Response]:
+        inside, release = paused_publish(monkeypatch)
+        published = asyncio.ensure_future(http.post(
+            f"/api/v1/deployment-sets/{set_id}/publish", json={"draft_version": version}, headers={**roles["publisher"], "If-Match": '"0"'}
+        ))
+        await asyncio.wait_for(inside.wait(), 10)
+        edit = asyncio.ensure_future(http.put(
+            f"/api/v1/deployment-sets/{set_id}/draft", json={"document": variant(2)}, headers={**roles["editor"], "If-Match": f'"{version}"'}
+        ))
+        await asyncio.sleep(0.3)
+        release.set()
+        return await published, await edit
+
+    published, edit = asyncio.run(run_app(make_app(), scenario))
+    assert published.status_code == 201 and edit.status_code == 200
+    assert (published.json()["draft_version"], edit.json()["version"]) == (version, version + 1)
+    assert rows(database, "SELECT document FROM revisions") == [(canonical_bytes(variant(1)),)]
+    # The publisher reviewed version 1; the edit made version 2, which needs its own publish.
+    stale = publish(client, roles["publisher"], set_id, 1, version)
+    assert (stale.status_code, stale.json()["code"]) == (412, "version_conflict")
+
+
+def test_a_publish_during_a_validation_counts_only_stored_results(
+    make_client: Callable[..., TestClient], make_app: Callable[..., FastAPI], fake_gatewayd: Callable[[str], Path],
+    roles: dict[str, dict[str, str]], database: str, tmp_path: Path,
+) -> None:
+    started, finish = tmp_path / "started", tmp_path / "finish"
+    runner = GatewaydRunner(fake_gatewayd(
+        f"open({str(started)!r}, 'w').close()\n"
+        f"deadline = time.time() + 4\nwhile not os.path.exists({str(finish)!r}) and time.time() < deadline:\n    time.sleep(0.02)\n"
+        "print(json.dumps({'valid': True}))"
+    ))
+    setup = make_client(runner=runner)
+    set_id = create_set(setup, roles["admin"])
+    version = put_draft(setup, roles["editor"], set_id, variant(1), 0).json()["version"]
+
+    async def scenario(http: httpx2.AsyncClient) -> tuple[httpx2.Response, httpx2.Response, httpx2.Response]:
+        checking = asyncio.ensure_future(http.post(f"/api/v1/deployment-sets/{set_id}/draft/validate", headers=roles["editor"]))
+        while not started.exists():
+            await asyncio.sleep(0.02)
+        url = f"/api/v1/deployment-sets/{set_id}/publish"
+        headers = {**roles["publisher"], "If-Match": '"0"'}
+        early = await http.post(url, json={"draft_version": version}, headers=headers)
+        finish.touch()
+        checked = await checking
+        return early, checked, await http.post(url, json={"draft_version": version}, headers=headers)
+
+    early, checked, late = asyncio.run(run_app(make_app(runner=runner), scenario))
+    assert (early.status_code, early.json()["code"]) == (409, "not_validated")
+    assert checked.json()["valid"] is True
+    assert late.status_code == 201
+
+
+def hold_the_set_row(dsn: str, set_id: str) -> psycopg.Connection:
+    conn = psycopg.connect(dsn)
+    conn.execute("SELECT id FROM deployment_sets WHERE id = %s FOR UPDATE", (set_id,))
+    return conn
+
+
+def nothing_was_published(database: str) -> bool:
+    counts = rows(database, """SELECT (SELECT count(*) FROM revisions), (SELECT count(*) FROM outbox),
+                                      (SELECT count(*) FROM audit_log WHERE action = 'revision.publish' AND result = 'ok')""")
+    return counts == [(0, 0, 0)]
+
+
+def test_a_set_locked_for_5_seconds_is_set_busy(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    holder = hold_the_set_row(database, set_id)
+    result: dict[str, Any] = {}
+    started = time.monotonic()
+    worker = threading.Thread(target=lambda: result.update(response=publish(client, roles["publisher"], set_id, 0, version)))
+    worker.start()
+    try:
+        # The 503's audit row needs the set row too (foreign key), so it can be written only
+        # after the holder lets go; wait for the lock timeout itself before releasing.
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not rows(
+            database, "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'INSERT INTO audit_log%%' AND wait_event_type = 'Lock'"
+        ):
+            time.sleep(0.05)
+    finally:
+        holder.rollback()
+        holder.close()
+    worker.join(30)
+    response = result["response"]
+    assert 4.5 <= time.monotonic() - started
+    assert (response.status_code, response.json()["code"], response.headers["Retry-After"]) == (503, "set_busy", "1")
+    assert nothing_was_published(database)
+    assert rows(database, "SELECT result, details FROM audit_log WHERE action = 'revision.publish'") == [
+        ("error", {"draft_version": version, "problem_code": "set_busy"})
+    ]
+
+
+def test_a_publish_whose_backend_dies_publishes_nothing(
+    make_client: Callable[..., TestClient], roles: dict[str, dict[str, str]], database: str
+) -> None:
+    client = make_client(raise_server_exceptions=False)
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    holder = hold_the_set_row(database, set_id)
+    result: dict[str, Any] = {}
+    worker = threading.Thread(target=lambda: result.update(response=publish(client, roles["publisher"], set_id, 0, version)))
+    worker.start()
+    try:
+        deadline = time.monotonic() + 10
+        waiting: list[tuple[Any, ...]] = []
+        while time.monotonic() < deadline and not waiting:
+            waiting = rows(database, "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
+            time.sleep(0.05)
+        assert waiting, "no publish waited for the set lock"
+        rows(database, "SELECT pg_terminate_backend(%s)", (waiting[0][0],))
+    finally:
+        holder.rollback()
+        holder.close()
+    worker.join(30)
+    response = result["response"]
+    assert (response.status_code, response.json()["code"]) == (503, "database_unavailable")
+    assert nothing_was_published(database)
+    assert rows(database, "SELECT result, details->>'problem_code' FROM audit_log WHERE action = 'revision.publish'") == [
+        ("error", "database_unavailable")
+    ]
+    assert publish(client, roles["publisher"], set_id, 0, version).status_code == 201
+
+
+# --- beyond the brief: crash safety and NOTIFY ---------------------------------------------------
+
+
+def test_a_failure_before_commit_leaves_no_revision_outbox_row_or_notification(
+    make_client: Callable[..., TestClient], roles: dict[str, dict[str, str]], database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = make_client(raise_server_exceptions=False)
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    sha = sha256_hex(canonical_bytes(variant(1)))
+    seen_inside: list[tuple[Any, ...]] = []
+
+    async def crash(conn: Any, set_id: Any, generation: int) -> None:
+        cursor = await conn.execute("SELECT generation FROM outbox")
+        seen_inside.extend(tuple(row.values()) for row in await cursor.fetchall())
+        raise RuntimeError("injected-before-commit")
+
+    listener = psycopg.connect(database, autocommit=True)
+    try:
+        listener.execute("LISTEN gateway_control_outbox")
+        monkeypatch.setattr(publish_module, "before_commit", crash)
+        response = publish(client, roles["publisher"], set_id, 0, version)
+        assert (response.status_code, response.json()["code"]) == (500, "internal")
+        assert "injected" not in response.text
+        assert seen_inside == [(1,)]  # the outbox row was written in the transaction that rolled back
+        assert [n.payload for n in listener.notifies(timeout=0.5)] == []
+        assert nothing_was_published(database)
+        # The error row does not claim a generation that was never committed.
+        assert rows(database, "SELECT result, details FROM audit_log WHERE action = 'revision.publish'") == [
+            ("error", {"draft_version": version, "content_sha256": sha, "problem_code": "internal"})
+        ]
+        monkeypatch.undo()
+        assert publish(client, roles["publisher"], set_id, 0, version).status_code == 201
+        assert [n.payload for n in listener.notifies(timeout=5, stop_after=1)] == [set_id]
+    finally:
+        listener.close()
+    assert rows(database, "SELECT generation, delivered_at FROM outbox") == [(1, None)]
+
+
+def test_the_outbox_keeps_its_rows(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    assert publish(client, roles["publisher"], set_id, 0, version).status_code == 201
+    for statement in ("DELETE FROM outbox", "TRUNCATE outbox", "DELETE FROM revisions", "UPDATE revisions SET published_by = 'x'"):
+        with pytest.raises(psycopg.errors.RestrictViolation):
+            rows(database, statement)
+    assert rows(database, "SELECT count(*) FROM outbox") == [(1,)]
