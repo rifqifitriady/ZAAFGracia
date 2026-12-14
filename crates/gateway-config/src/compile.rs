@@ -51,6 +51,8 @@ pub struct CompiledBackend {
     /// `Some` when `tls.enabled` is true.
     pub tls: Option<CompiledBackendTls>,
     pub endpoints: Vec<CompiledEndpoint>,
+    /// `health` with every default resolved (E3); `None` without it.
+    pub health: Option<CompiledHealth>,
 }
 
 /// How to reach a backend over TLS. Certificate and hostname verification
@@ -65,6 +67,9 @@ pub struct CompiledBackendTls {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledEndpoint {
+    /// `address` exactly as written in the document (E3 keys, metric
+    /// labels and the default probe `Host` use it).
+    pub address: String,
     /// Hostname, IPv4 literal, or IPv6 literal without brackets.
     pub host: String,
     pub port: u16,
@@ -80,6 +85,39 @@ impl CompiledEndpoint {
             format!("{}:{}", self.host, self.port)
         }
     }
+}
+
+/// Resolved `backends[].health` (E3): every default applied, `host`
+/// lowercased. Part of the endpoint key that carries health state across
+/// reloads, hence `Hash`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CompiledHealth {
+    pub active: Option<CompiledActiveHealth>,
+    pub passive: Option<CompiledPassiveHealth>,
+    /// 0 to 100.
+    pub max_ejected_percent: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CompiledActiveHealth {
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    pub healthy_threshold: u32,
+    pub unhealthy_threshold: u32,
+    /// `Some`: HTTP probe `GET path`; `None`: TCP (and TLS) connect probe.
+    pub path: Option<String>,
+    pub status_min: u16,
+    pub status_max: u16,
+    /// Lowercased `active.host`; `None` uses the default `Host` (spec §4.4).
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CompiledPassiveHealth {
+    pub consecutive_failures: u32,
+    pub ejection_ms: u64,
+    pub max_ejection_ms: u64,
+    pub half_open_requests: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +245,7 @@ pub fn compile_config(
         for (j, e) in b.endpoints.iter().enumerate() {
             match parse_host_port(&e.address) {
                 Some((host, port)) => endpoints.push(CompiledEndpoint {
+                    address: e.address.clone(),
                     host,
                     port,
                     weight: e.weight,
@@ -236,11 +275,16 @@ pub fn compile_config(
             // `parse_config` already requires server_name when TLS is enabled.
             _ => None,
         };
+        let health = b
+            .health
+            .as_ref()
+            .map(|h| compile_health(h, &format!("/spec/backends/{i}/health"), &mut problems));
         backends.push(CompiledBackend {
             id: b.id.clone(),
             protocol: b.protocol,
             tls,
             endpoints,
+            health,
         });
     }
 
@@ -410,6 +454,82 @@ fn check_refs(
                 format!("{what} is listed more than once"),
             ));
         }
+    }
+}
+
+/// Resolves `health` defaults and checks the cross-field rules of spec §2
+/// (ranges, lengths and patterns were checked by `parse_config`, so the
+/// narrowing casts cannot truncate).
+fn compile_health(health: &BackendHealth, p: &str, problems: &mut Vec<Problem>) -> CompiledHealth {
+    let active = health.active.as_ref().map(|a| {
+        let interval_ms = a.interval_ms.unwrap_or(5_000);
+        let timeout_ms = a.timeout_ms.unwrap_or(1_000);
+        if timeout_ms > interval_ms {
+            problems.push(Problem::new(
+                codes::INVALID_VALUE,
+                format!("{p}/active/timeout_ms"),
+                "timeout_ms must not exceed interval_ms",
+            ));
+        }
+        let status = a.expected_status.as_ref();
+        let status_min = status.and_then(|s| s.min).unwrap_or(200);
+        let status_max = status.and_then(|s| s.max).unwrap_or(399);
+        if status_min > status_max {
+            problems.push(Problem::new(
+                codes::INVALID_VALUE,
+                format!("{p}/active/expected_status/min"),
+                "min must not exceed max",
+            ));
+        }
+        if let Some(host) = &a.host
+            && !probe_port_ok(host)
+        {
+            problems.push(Problem::new(
+                codes::INVALID_VALUE,
+                format!("{p}/active/host"),
+                "port must be between 1 and 65535",
+            ));
+        }
+        CompiledActiveHealth {
+            interval_ms,
+            timeout_ms,
+            healthy_threshold: a.healthy_threshold.unwrap_or(2) as u32,
+            unhealthy_threshold: a.unhealthy_threshold.unwrap_or(3) as u32,
+            path: a.path.clone(),
+            status_min: status_min as u16,
+            status_max: status_max as u16,
+            host: a.host.as_ref().map(|h| h.to_ascii_lowercase()),
+        }
+    });
+    let passive = health.passive.as_ref().map(|q| {
+        let ejection_ms = q.ejection_ms.unwrap_or(30_000);
+        let max_ejection_ms = q.max_ejection_ms.unwrap_or(300_000);
+        if ejection_ms > max_ejection_ms {
+            problems.push(Problem::new(
+                codes::INVALID_VALUE,
+                format!("{p}/passive/ejection_ms"),
+                "ejection_ms must not exceed max_ejection_ms",
+            ));
+        }
+        CompiledPassiveHealth {
+            consecutive_failures: q.consecutive_failures.unwrap_or(5) as u32,
+            ejection_ms,
+            max_ejection_ms,
+            half_open_requests: q.half_open_requests.unwrap_or(1) as u32,
+        }
+    });
+    CompiledHealth {
+        active,
+        passive,
+        max_ejected_percent: health.max_ejected_percent.unwrap_or(100) as u8,
+    }
+}
+
+/// The optional `:port` of a probe `host` is 1 to 65535.
+fn probe_port_ok(host: &str) -> bool {
+    match host.split_once(':') {
+        None => true,
+        Some((_, port)) => port.parse::<u32>().is_ok_and(|p| (1..=65_535).contains(&p)),
     }
 }
 

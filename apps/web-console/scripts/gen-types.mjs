@@ -20,6 +20,14 @@ defs.policy.oneOf[0].title = 'LocalRateLimitPolicy';
 defs.policy.oneOf[1].title = 'JwtPolicy';
 defs.backend.properties.endpoints.items.title = 'Endpoint';
 defs.backend.properties.tls.title = 'BackendTls';
+defs.backend.properties.health.title = 'BackendHealth';
+defs.backend.properties.health.properties.active.title = 'ActiveHealth';
+defs.backend.properties.health.properties.active.properties.expected_status.title = 'ExpectedStatus';
+defs.backend.properties.health.properties.passive.title = 'PassiveHealth';
+// "active, passive or both" is an anyOf of two required clauses. Ajv (schemaCheck.ts)
+// and the Rust parser enforce it; generated from it, BackendHealth would become an
+// intersection with an index signature, so it is left out of the types only.
+delete defs.backend.properties.health.anyOf;
 defs.listener.properties.tls.title = 'ListenerTls';
 defs.route.properties.matches.items.title = 'RouteMatch';
 defs.route.properties.matches.items.properties.path.title = 'PathMatch';
