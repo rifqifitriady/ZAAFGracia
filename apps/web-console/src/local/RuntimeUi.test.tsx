@@ -128,7 +128,7 @@ describe('runtime answers of the U3a server (Task 5 B, D)', () => {
   it.each([
     ['live_file_invalid', 422, /cannot be adopted/],
     ['applied_state_invalid', 500, /adopting cannot fix that/],
-    ['brand_new', 500, /refused to adopt the live file \(brand_new\)/],
+    ['brand_new', 409, /refused to adopt the live file \(brand_new\)/],
   ])('has Adopt copy for %s, never "Apply failed." (B2)', async (code, status, copy) => {
     const api = applyApi({ drift: true, in_sync: false });
     api.adoptLive.mockRejectedValue(new ApiError(status, code, 'x', {}));

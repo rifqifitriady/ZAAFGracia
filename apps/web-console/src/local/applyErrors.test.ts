@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { ApiError } from '../api/client';
+import { ApiError, NoAnswer } from '../api/client';
 import { strings } from '../i18n/strings';
-import { applyErrorMessage, needsPassword, refusalProblems } from './applyErrors';
+import { adoptErrorMessage, applyErrorMessage, needsPassword, refusalProblems } from './applyErrors';
 
 const api = (status: number, code: string, body: Record<string, unknown> = {}) =>
   new ApiError(status, code, 'server detail that must never be shown', body);
@@ -10,12 +10,32 @@ describe('applyErrorMessage', () => {
   it('maps a known code to its copy and never shows the server detail', () => {
     expect(applyErrorMessage(api(409, 'apply_in_progress'))).toBe(strings.apply.errors.apply_in_progress);
   });
-  it('falls back to the generic text for an unknown code', () => {
-    expect(applyErrorMessage(api(500, 'something_new'))).toBe(strings.apply.failed);
+  it('names an unknown refusal code and that nothing was written', () => {
+    expect(applyErrorMessage(api(409, 'something_new'))).toBe('The console refused the request (something_new). Nothing was written.');
   });
-  it('uses the message of a plain Error and the generic text for anything else', () => {
-    expect(applyErrorMessage(new Error('boom'))).toBe('boom');
-    expect(applyErrorMessage('x')).toBe(strings.apply.failed);
+  it('never says "Apply failed." when the outcome is unknown (Task 7 I1)', () => {
+    for (const error of [new NoAnswer(), api(504, 'http_error'), api(500, 'internal_error'), new Error('boom')]) {
+      expect(applyErrorMessage(error)).toBe(strings.apply.outcomeUnknown);
+    }
+    expect(strings.apply.outcomeUnknown).not.toMatch(/failed/i);
+  });
+  it('shows the wait of a password lockout and the bind-mount refusal (Task 7 I2)', () => {
+    expect(applyErrorMessage(new ApiError(429, 'login_locked', 'x', {}, 30))).toBe('Too many failed attempts. Try again in 30 seconds.');
+    expect(applyErrorMessage(api(409, 'live_file_bind_mounted'))).toBe(strings.apply.errors.live_file_bind_mounted);
+  });
+  it('does not read codes off the object prototype (Task 7 M3)', () => {
+    expect(applyErrorMessage(api(409, 'constructor'))).toBe('The console refused the request (constructor). Nothing was written.');
+    expect(applyErrorMessage(api(409, 'toString'))).toBe('The console refused the request (toString). Nothing was written.');
+  });
+  it('uses the generic text for anything that is not an error', () => {
+    expect(applyErrorMessage('x')).toBe(strings.apply.outcomeUnknown);
+  });
+});
+
+describe('adoptErrorMessage', () => {
+  it('reports a lost answer as an unknown outcome, not a refusal (Task 7 I1)', () => {
+    expect(adoptErrorMessage(new NoAnswer())).toBe(strings.apply.outcomeUnknown);
+    expect(adoptErrorMessage(api(502, 'http_error'))).toBe(strings.apply.outcomeUnknown);
   });
 });
 

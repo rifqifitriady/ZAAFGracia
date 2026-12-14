@@ -1,10 +1,18 @@
 import { ApiError } from '../api/client';
 import { strings } from '../i18n/strings';
+import { outcomeUnknown } from '../pages/configuration/applyOutcome';
+import { lockSeconds } from './authErrors';
 
-/** User-facing text for an Apply / Rollback / Adopt failure. Never shows server detail text. */
+/**
+ * User-facing text for an Apply / Rollback / Adopt failure. Never shows server detail text, and never
+ * calls a lost answer a failure: no answer, a timeout or an unexpected 5xx may follow the write
+ * (contract §6), so the outcome is unknown. A refusal names its code and that nothing was written.
+ */
 export function applyErrorMessage(error: unknown): string {
-  if (error instanceof ApiError) return strings.apply.errors[error.code] ?? strings.apply.failed;
-  return error instanceof Error ? error.message : strings.apply.failed;
+  if (outcomeUnknown(error) || !(error instanceof ApiError)) return strings.apply.outcomeUnknown;
+  if (error.code === 'login_locked') return strings.auth.locked(lockSeconds(error));
+  const map = strings.apply.errors;
+  return Object.hasOwn(map, error.code) ? map[error.code]! : strings.applyOutcome.refused(error.code);
 }
 
 /**
@@ -14,10 +22,8 @@ export function applyErrorMessage(error: unknown): string {
  */
 export function adoptErrorMessage(error: unknown): string {
   const map = strings.banners.adoptErrors;
-  if (error instanceof ApiError) {
-    return Object.hasOwn(map, error.code) ? map[error.code]! : strings.banners.adoptFailed(error.code);
-  }
-  return applyErrorMessage(error);
+  if (outcomeUnknown(error) || !(error instanceof ApiError)) return strings.apply.outcomeUnknown;
+  return Object.hasOwn(map, error.code) ? map[error.code]! : strings.banners.adoptFailed(error.code);
 }
 
 /** True when the dialog should ask for the password and stay open (403 from the re-auth check). */

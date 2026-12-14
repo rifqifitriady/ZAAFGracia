@@ -11,10 +11,13 @@ export const LOCAL_CONTEXT: ConsoleContext = {
   user: 'admin',
 };
 
-/** An apply-mode runtime: reachable, ready, in sync, Apply enabled. */
-export function runtimeResponse(overrides: Partial<RuntimeResponse['runtime'] & object> = {}): RuntimeResponse {
+/** An apply-mode runtime: reachable, ready, in sync, Apply enabled (or the given capability). */
+export function runtimeResponse(
+  overrides: Partial<RuntimeResponse['runtime'] & object> = {},
+  apply: RuntimeResponse['apply'] = { enabled: true, reason: null },
+): RuntimeResponse {
   return {
-    apply: { enabled: true, reason: null },
+    apply,
     runtime: {
       reachable: true,
       reason: null,

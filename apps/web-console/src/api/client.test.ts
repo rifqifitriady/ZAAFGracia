@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError, BackendUnavailable, createHttpConsoleApi, endsSession, NoAnswer } from './client';
 
+const OP1 = '00000000-0000-4000-8000-000000000001';
+const OP2 = '00000000-0000-4000-8000-000000000002';
+const OP3 = '00000000-0000-4000-8000-000000000003';
+const OP4 = '00000000-0000-4000-8000-000000000004';
+
 function respond(status: number, body: unknown, type = 'application/json') {
   return new Response(body === undefined ? null : JSON.stringify(body), {
     status,
@@ -125,15 +130,15 @@ describe('console API client', () => {
   it('applies with If-Match, the draft version, the operation id and the optional password and restart acknowledgement', async () => {
     const fetchMock = vi.fn().mockImplementation(async () => respond(200, { state: 'active' }));
     const api = createHttpConsoleApi(fetchMock);
-    await api.apply(5, 'op-1');
-    await api.apply(5, 'op-2', { password: 'pw', acknowledgeRestart: true });
+    await api.apply(5, OP1);
+    await api.apply(5, OP2, { password: 'pw', acknowledgeRestart: true });
     const [url, first] = fetchMock.mock.calls[0]!;
     expect(url).toBe('/api/console/apply');
     expect(first).toMatchObject({ method: 'POST' });
     expect(first.headers['If-Match']).toBe('"5"');
-    expect(JSON.parse(first.body)).toEqual({ operation_id: 'op-1', draft_version: 5 });
+    expect(JSON.parse(first.body)).toEqual({ operation_id: OP1, draft_version: 5 });
     expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({
-      operation_id: 'op-2',
+      operation_id: OP2,
       draft_version: 5,
       password: 'pw',
       acknowledge: 'restart_pending',
@@ -142,17 +147,17 @@ describe('console API client', () => {
 
   it('rolls back with the applied seq in If-Match and the history id in the body', async () => {
     const fetchMock = vi.fn().mockImplementation(async () => respond(200, { state: 'active' }));
-    await createHttpConsoleApi(fetchMock).rollback('h-1', 9, 'op-3');
+    await createHttpConsoleApi(fetchMock).rollback('1700000000001-aaaaaaaaaaaa', 9, OP3);
     const [url, init] = fetchMock.mock.calls[0]!;
     expect(url).toBe('/api/console/rollback');
     expect(init.headers['If-Match']).toBe('"9"');
-    expect(JSON.parse(init.body)).toEqual({ operation_id: 'op-3', history_id: 'h-1' });
+    expect(JSON.parse(init.body)).toEqual({ operation_id: OP3, history_id: '1700000000001-aaaaaaaaaaaa' });
   });
 
   it('adopts the live file, reads operations and filters the activity list', async () => {
     const fetchMock = vi.fn().mockImplementation(async () => respond(200, { records: [] }));
     const api = createHttpConsoleApi(fetchMock);
-    await api.adoptLive(4, 'op-4');
+    await api.adoptLive(4, OP4);
     await api.getApplyOperation('a/b');
     await api.getActivity();
     await api.getActivity({ kind: 'apply', state: 'rejected', before: 12 });
@@ -164,7 +169,19 @@ describe('console API client', () => {
       '/api/console/activity?kind=apply&state=rejected&before=12',
     ]);
     expect(fetchMock.mock.calls[0]![1].headers['If-Match']).toBe('"4"');
-    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ operation_id: 'op-4' });
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ operation_id: OP4 });
+  });
+
+  it('builds the activity query without URLSearchParams.size, which older browsers lack (Task 7 M4)', async () => {
+    const size = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, 'size');
+    Object.defineProperty(URLSearchParams.prototype, 'size', { configurable: true, get: () => undefined });
+    try {
+      const fetchMock = vi.fn().mockImplementation(async () => respond(200, { records: [] }));
+      await createHttpConsoleApi(fetchMock).getActivity({ kind: 'apply', state: 'rejected', before: 12 });
+      expect(fetchMock.mock.calls[0]![0]).toBe('/api/console/activity?kind=apply&state=rejected&before=12');
+    } finally {
+      if (size) Object.defineProperty(URLSearchParams.prototype, 'size', size);
+    }
   });
 
   it('does not treat a 403 re-auth answer as a lost session', () => {
