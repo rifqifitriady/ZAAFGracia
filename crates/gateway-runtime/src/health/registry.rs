@@ -72,6 +72,11 @@ pub struct HealthProbes {
 }
 
 impl HealthProbes {
+    /// Starts the `upstream-health` thread with the Pingora prober.
+    pub fn start(telemetry: Arc<dyn Telemetry>) -> std::io::Result<Arc<Self>> {
+        Self::start_with(Arc::new(super::probe::PingoraProber::new()), telemetry)
+    }
+
     /// Starts the thread with `prober`. Fails if the thread or its runtime
     /// cannot be built (`serve` exits 3 `HEALTH_UNAVAILABLE`).
     pub fn start_with(
