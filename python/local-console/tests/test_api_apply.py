@@ -1,0 +1,660 @@
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import uuid
+from pathlib import Path
+
+import pytest
+from conftest import BASE_URL, CSRF, EXAMPLE_CONFIG, FAST_HASHER, NEW_PASSWORD, PORT, sign_in_and_change_password
+from fake_admin import FakeGateway, Reply, ThreadedFakeAdmin, cleanup, short_socket_dir
+
+from zaaf_console.apply_file import read_applied, serialise, sha256_hex
+from zaaf_console.audit import AuditLog
+
+EXAMPLE = json.loads(EXAMPLE_CONFIG.read_text())
+
+
+def op_id() -> str:
+    return str(uuid.uuid4())
+
+
+def build_client(live: Path, state: Path, gatewayd_bin: Path, clock, socket: Path):
+    from fastapi.testclient import TestClient
+
+    from zaaf_console.app import Settings, create_app
+    from zaaf_console.drafts import load_base
+
+    settings = Settings(
+        config_path=live, base=load_base(live), gatewayd=gatewayd_bin, state_dir=state,
+        port=PORT, static_dir=None, admin_socket=socket,
+    )
+    return TestClient(create_app(settings, hasher=FAST_HASHER, clock=clock), base_url=BASE_URL)
+
+
+class ApplyEnv:
+    """An apply-mode console: live file in a managed dir, a fake gatewayd admin socket, signed in."""
+
+    def __init__(self, tmp_path: Path, gatewayd_bin: Path, clock, fake, sockdir: Path) -> None:
+        self.tmp_path, self.gatewayd_bin, self.clock, self.sockdir = tmp_path, gatewayd_bin, clock, sockdir
+        managed = tmp_path / "managed"
+        managed.mkdir()
+        self.live = managed / "gateway.json"
+        self.live.write_bytes(serialise(EXAMPLE))
+        self.state = tmp_path / "state"
+        self.gateway = FakeGateway(fake, self.live)
+        self.client = self.start()
+        sign_in_and_change_password(self.client)
+
+    def start(self):
+        return build_client(self.live, self.state, self.gatewayd_bin, self.clock, self.sockdir / "admin.sock")
+
+    def restart(self):
+        """Stops this console (releasing apply.lock) and starts a new one on the same state dir, signed in."""
+        self.client.app.state.services.apply.applier.close()
+        self.client = self.start()
+        response = self.client.post(
+            "/api/auth/login", json={"username": "admin", "password": NEW_PASSWORD}, headers=CSRF
+        )
+        assert response.status_code == 200
+        return self.client
+
+
+@pytest.fixture
+def env(tmp_path: Path, gatewayd_bin: Path, clock):
+    sockdir = short_socket_dir()
+    with ThreadedFakeAdmin(sockdir / "admin.sock") as fake:
+        environment = ApplyEnv(tmp_path, gatewayd_bin, clock, fake, sockdir)
+        try:
+            yield environment
+        finally:
+            environment.client.app.state.services.apply.applier.close()
+    cleanup(sockdir)
+
+
+@pytest.fixture
+def apply_env(env):
+    return env.client, env.gateway, env.live, env.clock
+
+
+def edit_draft(client, mutate) -> int:
+    current = client.get("/api/console/draft").json()
+    document = copy.deepcopy(current["draft"])
+    mutate(document)
+    response = client.put(
+        "/api/console/draft", content=json.dumps(document), headers={**CSRF, "If-Match": f'"{current["version"]}"'}
+    )
+    assert response.status_code == 200
+    return response.json()["version"]
+
+
+def rename_first_route(document: dict) -> None:
+    document["spec"]["routes"][0]["id"] = "renamed-route"
+
+
+def move_listener(document: dict) -> None:
+    document["spec"]["listeners"][0]["address"] = "127.0.0.1:18099"
+
+
+def post_apply(client, version: int, *, operation_id: str | None = None, if_match: str | None = None, **body):
+    return client.post(
+        "/api/console/apply",
+        json={"operation_id": operation_id or op_id(), "draft_version": version, **body},
+        headers={**CSRF, "If-Match": if_match if if_match is not None else f'"{version}"'},
+    )
+
+
+def post_rollback(client, history_id: str, seq: int, *, operation_id: str | None = None, **body):
+    return client.post(
+        "/api/console/rollback",
+        json={"operation_id": operation_id or op_id(), "history_id": history_id, **body},
+        headers={**CSRF, "If-Match": f'"{seq}"'},
+    )
+
+
+def post_adopt(client, seq: int, *, operation_id: str | None = None):
+    return client.post(
+        "/api/console/adopt-live", json={"operation_id": operation_id or op_id()}, headers={**CSRF, "If-Match": f'"{seq}"'}
+    )
+
+
+def edit_live_by_hand(live: Path, gateway: FakeGateway, route_id: str = "edited-by-hand") -> None:
+    edited = json.loads(live.read_bytes())
+    edited["spec"]["routes"][0]["id"] = route_id
+    live.write_bytes(serialise(edited))
+    gateway.active_sha = hashlib.sha256(live.read_bytes()).hexdigest()  # operator reloaded by hand
+
+
+# --- the brief's tests (codes per U3-api-contract §4) ---------------------------------------------
+
+
+def test_context_and_runtime_report_apply_enabled(apply_env) -> None:
+    client, gateway, live, _ = apply_env
+    context = client.get("/api/console/context").json()
+    assert context["runtime_connected"] is True
+    assert context["capabilities"]["apply"] == {"enabled": True, "reason": None}
+    runtime = client.get("/api/console/runtime").json()
+    assert runtime["runtime"]["status"]["generation"] == 1
+    assert runtime["runtime"]["flags"]["in_sync"] is True
+
+
+def test_apply_writes_reloads_and_updates_the_base(apply_env) -> None:
+    client, gateway, live, _ = apply_env
+    version = edit_draft(client, rename_first_route)
+    result = post_apply(client, version).json()
+    assert result["state"] == "active" and result["generation"]["after"] == 2
+    assert json.loads(live.read_bytes())["spec"]["routes"][0]["id"] == "renamed-route"
+    draft = client.get("/api/console/draft").json()
+    assert draft["base"] == draft["draft"]  # nothing left to apply
+    assert client.get("/api/console/history").json()["applied_seq"] == 1
+
+
+def test_apply_needs_if_match_matching_the_draft(apply_env) -> None:
+    client, *_ = apply_env
+    version = edit_draft(client, rename_first_route)
+    missing = client.post("/api/console/apply", json={"operation_id": op_id(), "draft_version": version}, headers=CSRF)
+    assert missing.status_code == 428
+    stale = post_apply(client, version - 1)
+    assert stale.status_code == 412 and stale.json()["code"] == "version_conflict"
+    assert stale.json()["current_version"] == version
+
+
+def test_rejected_reload_is_200_with_state_rejected(apply_env) -> None:
+    client, gateway, live, _ = apply_env
+    gateway.reload_replies = [Reply(422, {"code": "CONFIG_INVALID", "errors": [{"code": "TLS_UNAVAILABLE", "pointer": "/spec/listeners/0/tls", "message": "m"}]})]
+    before = live.read_bytes()
+    result = post_apply(client, edit_draft(client, rename_first_route))
+    assert result.status_code == 200 and result.json()["state"] == "rejected" and result.json()["file_reverted"]
+    assert result.json()["code"] == "CONFIG_INVALID"
+    assert live.read_bytes() == before
+
+
+def test_invalid_draft_is_refused_with_pointers(apply_env) -> None:
+    client, *_ = apply_env
+
+    def break_path(document: dict) -> None:
+        document["spec"]["routes"][0]["matches"][0]["path"]["value"] = "/api?x"
+
+    response = post_apply(client, edit_draft(client, break_path))
+    assert response.status_code == 422 and response.json()["code"] == "CONFIG_INVALID"
+    assert response.headers["content-type"].startswith("application/problem+json")
+    assert response.json()["errors"][0]["pointer"].startswith("/spec/routes/0")
+
+
+def test_reauth_after_ten_minutes_is_403_and_keeps_the_session(apply_env) -> None:
+    client, gateway, live, clock = apply_env
+    clock.advance(11 * 60)
+    version = edit_draft(client, rename_first_route)
+    assert post_apply(client, version).json()["code"] == "reauth_required"
+    wrong = post_apply(client, version, password="not it")
+    assert wrong.status_code == 403 and wrong.json()["code"] == "reauth_failed"
+    assert client.get("/api/console/context").status_code == 200  # session still valid
+    ok = post_apply(client, version, password=NEW_PASSWORD)
+    assert ok.status_code == 200 and ok.json()["state"] == "active"
+    again = post_apply(client, edit_draft(client, lambda d: d["spec"]["routes"][0].update(id="third")))
+    assert again.status_code == 200  # within the new 10-minute window
+
+
+def test_restart_required_then_acknowledged(apply_env) -> None:
+    client, gateway, *_ = apply_env
+    version = edit_draft(client, move_listener)
+    diff = client.get("/api/console/diff").json()
+    assert [p["pointer"] for p in diff["restart_required"]] == ["/spec/listeners/0/address"]
+    blocked = post_apply(client, version)
+    assert blocked.status_code == 409 and blocked.json()["code"] == "RESTART_REQUIRED"
+    assert [p["pointer"] for p in blocked.json()["errors"]] == ["/spec/listeners/0/address"]
+    written = post_apply(client, version, acknowledge="restart_pending").json()
+    assert written["state"] == "restart_pending" and gateway.generation == 1
+    runtime = client.get("/api/console/runtime").json()
+    assert runtime["apply"] == {"enabled": False, "reason": "restart_pending"}
+    assert runtime["runtime"]["flags"]["restart_pending"] is True
+
+
+def test_rollback_restores_a_previous_revision(apply_env) -> None:
+    client, gateway, live, _ = apply_env
+    original = live.read_bytes()
+    post_apply(client, edit_draft(client, rename_first_route))
+    history = client.get("/api/console/history").json()
+    previous = next(e for e in history["entries"] if not e["current"])
+    response = post_rollback(client, previous["history_id"], history["applied_seq"])
+    assert response.status_code == 200 and response.json()["state"] == "active"
+    assert response.json()["kind"] == "rollback"
+    assert live.read_bytes() == original and gateway.generation == 3  # a new generation, never a downgrade
+    assert client.get("/api/console/draft").json()["base"] == EXAMPLE
+    twice = post_rollback(client, previous["history_id"], history["applied_seq"])
+    assert twice.status_code == 412 and twice.json()["code"] == "version_conflict"
+
+
+def test_outside_edit_disables_apply_until_adopted(apply_env) -> None:
+    client, gateway, live, _ = apply_env
+    edit_live_by_hand(live, gateway)
+    client.app.state.services.apply.runtime.invalidate()
+    assert client.get("/api/console/runtime").json()["apply"] == {"enabled": False, "reason": "live_config_drift"}
+    first = post_apply(client, edit_draft(client, rename_first_route))
+    assert first.status_code == 409 and first.json()["code"] == "live_config_drift"
+    assert first.json()["errors"] == []
+    adopt = post_adopt(client, 0)
+    assert adopt.status_code == 200
+    assert set(adopt.json()) >= {"operation_id", "sha256", "audit_id"}
+    assert adopt.json()["sha256"] == sha256_hex(live.read_bytes())
+    assert client.get("/api/console/draft").json()["base"]["spec"]["routes"][0]["id"] == "edited-by-hand"
+    assert client.get("/api/console/runtime").json()["apply"]["enabled"] is True
+
+
+def test_gateway_down_refuses_and_writes_nothing(tmp_path: Path, gatewayd_bin: Path, clock) -> None:
+    sockdir = short_socket_dir()
+    live = tmp_path / "gateway.json"
+    live.write_bytes(serialise(EXAMPLE))
+    client = build_client(live, tmp_path / "state", gatewayd_bin, clock, sockdir / "absent.sock")
+    try:
+        sign_in_and_change_password(client)
+        assert client.get("/api/console/runtime").json()["apply"] == {"enabled": False, "reason": "gateway_unreachable"}
+        context = client.get("/api/console/context").json()
+        assert context["runtime_connected"] is False
+        assert context["capabilities"]["apply"] == {"enabled": False, "reason": "gateway_unreachable"}
+        response = post_apply(client, edit_draft(client, rename_first_route))
+        assert response.status_code == 503 and response.json()["code"] == "gateway_unreachable"
+        assert live.read_bytes() == serialise(EXAMPLE)
+    finally:
+        client.app.state.services.apply.applier.close()
+        cleanup(sockdir)
+
+
+def test_activity_lists_outcomes_without_config_values(apply_env) -> None:
+    client, *_ = apply_env
+    post_apply(client, edit_draft(client, rename_first_route))
+    records = client.get("/api/console/activity").json()["records"]
+    assert records[0]["kind"] == "apply" and records[0]["state"] == "active"
+    assert "renamed-route" not in json.dumps(records)
+
+
+def test_apply_endpoints_need_apply_mode(make_client) -> None:
+    client = make_client()
+    sign_in_and_change_password(client)
+    response = client.post("/api/console/apply", json={"operation_id": op_id(), "draft_version": 1}, headers={**CSRF, "If-Match": '"1"'})
+    assert response.status_code == 409 and response.json()["code"] == "apply_not_configured"
+    assert client.get("/api/console/runtime").json() == {"apply": {"enabled": False, "reason": "not_configured"}, "runtime": None}
+
+
+# --- U2 behaviour without --admin-socket -----------------------------------------------------------
+
+
+def test_without_admin_socket_every_apply_endpoint_is_not_configured(make_client) -> None:
+    client = make_client()
+    sign_in_and_change_password(client)
+    uid = op_id()
+    calls = [
+        client.post("/api/console/rollback", json={"operation_id": uid, "history_id": "0000000000001-aaaaaaaaaaaa"},
+                    headers={**CSRF, "If-Match": '"0"'}),
+        client.post("/api/console/adopt-live", json={"operation_id": uid}, headers={**CSRF, "If-Match": '"0"'}),
+        client.get(f"/api/console/apply/{uid}"),
+        client.get("/api/console/history"),
+        client.get("/api/console/activity"),
+    ]
+    assert [(r.status_code, r.json()["code"]) for r in calls] == [(409, "apply_not_configured")] * 5
+    assert "restart_required" not in client.get("/api/console/diff").json()
+
+
+def test_apply_endpoints_need_a_session(make_client) -> None:
+    client = make_client()
+    assert client.get("/api/console/runtime").status_code == 401
+    assert client.post("/api/console/apply", json={}, headers=CSRF).status_code == 401
+    assert client.get("/api/console/history").status_code == 401
+
+
+# --- contract §1: idempotent replay is checked first ---------------------------------------------
+
+
+def test_replay_runs_before_if_match_reauth_and_the_lock(apply_env) -> None:
+    client, gateway, live, clock = apply_env
+    version = edit_draft(client, rename_first_route)
+    uid = op_id()
+    first = post_apply(client, version, operation_id=uid)
+    assert first.status_code == 200
+    clock.advance(11 * 60)  # re-auth is due now
+    edit_draft(client, lambda d: d["spec"]["routes"][0].update(id="later"))  # the draft moved on
+    replay = post_apply(client, version, operation_id=uid, if_match='"1"')
+    assert replay.status_code == 200 and replay.json() == first.json()
+    no_if_match = client.post("/api/console/apply", json={"operation_id": uid, "draft_version": version}, headers=CSRF)
+    assert no_if_match.status_code == 200 and no_if_match.json() == first.json()
+    assert gateway.generation == 2  # applied once
+    # A replay has no side effects: the base stays what was applied, not the newer draft.
+    assert client.get("/api/console/draft").json()["base"]["spec"]["routes"][0]["id"] == "renamed-route"
+
+
+def test_a_refused_request_is_not_stored_and_is_evaluated_again(apply_env) -> None:
+    client, gateway, live, _ = apply_env
+    gateway.ready = False
+    version = edit_draft(client, rename_first_route)
+    uid = op_id()
+    refused = post_apply(client, version, operation_id=uid)
+    assert refused.status_code == 503 and refused.json()["code"] == "gateway_not_ready"
+    gateway.ready = True
+    retried = post_apply(client, version, operation_id=uid)
+    assert retried.status_code == 200 and retried.json()["state"] == "active"
+
+
+def test_rollback_and_adopt_replay_their_stored_outcomes(apply_env) -> None:
+    client, gateway, live, _ = apply_env
+    post_apply(client, edit_draft(client, rename_first_route))
+    history = client.get("/api/console/history").json()
+    previous = next(e for e in history["entries"] if not e["current"])
+    uid = op_id()
+    first = post_rollback(client, previous["history_id"], history["applied_seq"], operation_id=uid)
+    again = post_rollback(client, previous["history_id"], 0, operation_id=uid)  # stale If-Match: still a replay
+    assert again.status_code == 200 and again.json() == first.json()
+    edit_live_by_hand(live, gateway)
+    seq = client.get("/api/console/history").json()["applied_seq"]
+    adopt_id = op_id()
+    adopted = post_adopt(client, seq, operation_id=adopt_id)
+    replay = post_adopt(client, 0, operation_id=adopt_id)
+    assert replay.status_code == 200 and replay.json() == adopted.json()
+
+
+def test_replay_survives_a_console_restart(env) -> None:
+    client = env.client
+    version = edit_draft(client, rename_first_route)
+    apply_id = op_id()
+    applied = post_apply(client, version, operation_id=apply_id).json()
+    edit_live_by_hand(env.live, env.gateway)
+    adopt_id = op_id()
+    adopted = post_adopt(client, 1, operation_id=adopt_id).json()
+    generation = env.gateway.generation
+
+    client = env.restart()
+    replay = post_apply(client, version, operation_id=apply_id, if_match='"999"')
+    assert replay.status_code == 200
+    body = replay.json()
+    assert (body["operation_id"], body["kind"], body["state"], body["sha256"]) == (
+        apply_id, "apply", "active", applied["sha256"],
+    )
+    assert body["generation"] == applied["generation"] and body["audit_id"] == applied["audit_id"]
+    assert env.gateway.generation == generation  # never applied twice
+    adopt_replay = post_adopt(client, 0, operation_id=adopt_id)
+    assert adopt_replay.status_code == 200
+    assert {k: adopt_replay.json()[k] for k in ("operation_id", "sha256", "audit_id")} == {
+        k: adopted[k] for k in ("operation_id", "sha256", "audit_id")
+    }
+    assert client.get(f"/api/console/apply/{adopt_id}").json()["sha256"] == adopted["sha256"]
+
+
+# --- contract §2: GET /apply/{operation_id} ---------------------------------------------------------
+
+
+def test_get_apply_answers_stored_in_flight_and_unknown(apply_env) -> None:
+    client, *_ = apply_env
+    uid = op_id()
+    result = post_apply(client, edit_draft(client, rename_first_route), operation_id=uid).json()
+    stored = client.get(f"/api/console/apply/{uid}")
+    assert stored.status_code == 200 and stored.json() == result
+    unknown = client.get(f"/api/console/apply/{op_id()}")
+    assert unknown.status_code == 404 and unknown.json()["code"] == "operation_unknown"
+    malformed = client.get("/api/console/apply/NOT-A-UUID")
+    assert malformed.status_code == 404 and malformed.json()["code"] == "operation_unknown"
+    running = op_id()
+    applier = client.app.state.services.apply.applier
+    applier._running = running  # what `in_flight` reports while the operation holds the lock
+    try:
+        busy = client.get(f"/api/console/apply/{running}")
+        assert busy.status_code == 409 and busy.json()["code"] == "apply_in_progress"
+        same = post_apply(client, 1, operation_id=running)
+        assert same.status_code == 409 and same.json()["code"] == "apply_in_progress"
+    finally:
+        applier._running = None
+
+
+# --- contract §3: re-auth throttle ------------------------------------------------------------------
+
+
+def test_locked_reauth_throttle_is_429_login_locked_and_keeps_the_session(apply_env) -> None:
+    client, gateway, live, clock = apply_env
+    clock.advance(11 * 60)
+    version = edit_draft(client, rename_first_route)
+    codes = [post_apply(client, version, password="wrong").json()["code"] for _ in range(5)]
+    assert codes == ["reauth_failed"] * 5
+    locked = post_apply(client, version, password=NEW_PASSWORD)
+    assert locked.status_code == 429 and locked.json()["code"] == "login_locked"
+    assert int(locked.headers["retry-after"]) > 0
+    assert client.get("/api/console/context").status_code == 200
+    assert live.read_bytes() == serialise(EXAMPLE)
+    clock.advance(31)
+    assert post_apply(client, version, password=NEW_PASSWORD).json()["state"] == "active"
+    kinds = [r["kind"] for r in client.get("/api/console/activity?kind=reauth_failed").json()["records"]]
+    assert kinds == ["reauth_failed"] * 5
+
+
+def test_rollback_needs_reauth_too(apply_env) -> None:
+    client, gateway, live, clock = apply_env
+    post_apply(client, edit_draft(client, rename_first_route))
+    history = client.get("/api/console/history").json()
+    previous = next(e for e in history["entries"] if not e["current"])
+    clock.advance(11 * 60)
+    response = post_rollback(client, previous["history_id"], history["applied_seq"])
+    assert response.status_code == 403 and response.json()["code"] == "reauth_required"
+    ok = post_rollback(client, previous["history_id"], history["applied_seq"], password=NEW_PASSWORD)
+    assert ok.status_code == 200 and ok.json()["state"] == "active"
+
+
+# --- request bodies and preconditions --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"operation_id": "6F9619FF-8B86-D011-B42D-00C04FC964FF", "draft_version": 2},  # not lowercase
+        {"operation_id": "not-a-uuid", "draft_version": 2},
+        {"operation_id": "6f9619ff-8b86-d011-b42d-00c04fc964ff", "draft_version": 2, "extra": 1},
+        {"operation_id": "6f9619ff-8b86-d011-b42d-00c04fc964ff", "draft_version": 2, "acknowledge": "yes"},
+        {"operation_id": "6f9619ff-8b86-d011-b42d-00c04fc964ff"},
+    ],
+)
+def test_apply_bodies_are_strict(apply_env, body) -> None:
+    client, *_ = apply_env
+    response = client.post("/api/console/apply", json=body, headers={**CSRF, "If-Match": '"2"'})
+    assert response.status_code == 400 and response.json()["code"] == "invalid_request"
+
+
+def test_apply_body_over_4_kib_is_refused(apply_env) -> None:
+    client, *_ = apply_env
+    body = {"operation_id": op_id(), "draft_version": 1, "password": "x" * 1000}
+    padded = json.dumps(body) + " " * 4096
+    response = client.post("/api/console/apply", content=padded, headers={**CSRF, "If-Match": '"1"'})
+    assert response.status_code == 413 and response.json()["code"] == "request_too_large"
+
+
+def test_null_password_and_acknowledge_are_accepted_as_absent(apply_env) -> None:
+    client, *_ = apply_env
+    version = edit_draft(client, rename_first_route)
+    response = post_apply(client, version, password=None, acknowledge=None)
+    assert response.status_code == 200 and response.json()["state"] == "active"
+
+
+def test_rollback_preconditions(apply_env) -> None:
+    client, *_ = apply_env
+    missing = client.post(
+        "/api/console/rollback", json={"operation_id": op_id(), "history_id": "0000000000001-aaaaaaaaaaaa"}, headers=CSRF
+    )
+    assert missing.status_code == 428 and missing.json()["code"] == "precondition_required"
+    unknown = post_rollback(client, "0000000000001-aaaaaaaaaaaa", 0)
+    assert unknown.status_code == 404 and unknown.json()["code"] == "history_not_found"
+    stale = post_rollback(client, "0000000000001-aaaaaaaaaaaa", 5)
+    assert stale.status_code == 412 and stale.json()["code"] == "version_conflict"
+    assert stale.json()["applied_seq"] == 0
+
+
+def test_adopt_preconditions(apply_env) -> None:
+    client, gateway, live, _ = apply_env
+    missing = client.post("/api/console/adopt-live", json={"operation_id": op_id()}, headers=CSRF)
+    assert missing.status_code == 428
+    stale = post_adopt(client, 3)
+    assert stale.status_code == 412 and stale.json()["code"] == "version_conflict"
+    extra = client.post(
+        "/api/console/adopt-live", json={"operation_id": op_id(), "password": "x"}, headers={**CSRF, "If-Match": '"0"'}
+    )
+    assert extra.status_code == 400
+    live.write_bytes(b"[]\n")
+    invalid = post_adopt(client, 0)
+    assert invalid.status_code == 422 and invalid.json()["code"] == "live_file_invalid"
+
+
+def test_refusals_carry_no_paths(apply_env) -> None:
+    client, gateway, live, _ = apply_env
+    edit_live_by_hand(live, gateway)
+    response = post_apply(client, edit_draft(client, rename_first_route))
+    assert str(live.parent) not in response.text and "gateway.json" not in response.text
+
+
+def test_refusals_after_auth_are_audited_as_apply_refused(apply_env) -> None:
+    client, gateway, live, _ = apply_env
+    gateway.ready = False
+    uid = op_id()
+    post_apply(client, edit_draft(client, rename_first_route), operation_id=uid)
+    records = client.get("/api/console/activity?kind=apply_refused").json()["records"]
+    assert [(r["operation_id"], r["code"]) for r in records] == [(uid, "gateway_not_ready")]
+    assert client.get(f"/api/console/apply/{uid}").status_code == 404  # a refusal is never a stored outcome
+
+
+# --- runtime view, history, activity ----------------------------------------------------------------
+
+
+def test_runtime_snapshot_shape(apply_env) -> None:
+    client, gateway, live, _ = apply_env
+    runtime = client.get("/api/console/runtime").json()["runtime"]
+    assert set(runtime) == {
+        "reachable", "reason", "ready", "reasons", "status", "live_sha256", "applied", "flags", "restarted",
+    }
+    assert set(runtime["status"]) == {
+        "version", "generation", "config_sha256", "activated_at_ms", "ready", "shutting_down",
+        "listeners", "retained_generations", "last_reload", "capabilities",
+    }
+    assert runtime["live_sha256"] == sha256_hex(live.read_bytes())
+    assert runtime["applied"]["seq"] == 0 and runtime["applied"]["status"] == "ok"
+    assert runtime["flags"] == {
+        "drift": False, "file_ahead_of_runtime": False, "restart_pending": False, "inconsistent": False, "in_sync": True,
+    }
+
+
+def test_gateway_not_ready_disables_apply(apply_env) -> None:
+    client, gateway, *_ = apply_env
+    gateway.ready = False
+    runtime = client.get("/api/console/runtime").json()
+    assert runtime["apply"] == {"enabled": False, "reason": "gateway_not_ready"}
+    assert runtime["runtime"]["reasons"] == ["listeners_not_accepting"]
+    assert client.get("/api/console/context").json()["runtime_connected"] is False
+
+
+def test_runtime_reports_a_file_ahead_of_the_runtime(apply_env) -> None:
+    client, gateway, live, _ = apply_env
+    gateway.active_sha = "f" * 64
+    runtime = client.get("/api/console/runtime").json()
+    assert runtime["apply"] == {"enabled": False, "reason": "live_file_mismatch"}
+    assert runtime["runtime"]["flags"]["file_ahead_of_runtime"] is True
+
+
+def test_history_lists_revisions_newest_first(apply_env) -> None:
+    client, *_ = apply_env
+    post_apply(client, edit_draft(client, rename_first_route))
+    history = client.get("/api/console/history").json()
+    assert history["applied_seq"] == 1
+    assert [e["current"] for e in history["entries"]] == [True, False]
+    assert set(history["entries"][0]) == {"history_id", "sha256", "saved_at_ms", "current"}
+    ids = [e["history_id"] for e in history["entries"]]
+    assert ids == sorted(ids, reverse=True)
+
+
+def test_activity_filters_and_pages(apply_env) -> None:
+    client, gateway, *_ = apply_env
+    post_apply(client, edit_draft(client, rename_first_route))
+    gateway.reload_replies = [Reply(422, {"code": "CONFIG_INVALID", "errors": []})]
+    post_apply(client, edit_draft(client, lambda d: d["spec"]["routes"][0].update(id="third")))
+    records = client.get("/api/console/activity").json()["records"]
+    assert [r["state"] for r in records] == ["rejected", "active"]
+    assert all(r["phase"] == "finished" for r in records)
+    rejected = client.get("/api/console/activity?state=rejected").json()["records"]
+    assert [r["state"] for r in rejected] == ["rejected"]
+    older = client.get(f"/api/console/activity?before={records[0]['seq']}&limit=1").json()["records"]
+    assert [r["seq"] for r in older] == [records[1]["seq"]]
+    assert client.get("/api/console/activity?limit=0").status_code == 400
+    assert client.get("/api/console/activity?limit=201").status_code == 400
+    assert client.get("/api/console/activity?before=x").status_code == 400
+
+
+def test_diff_reports_restart_required_only_for_restart_fields(apply_env) -> None:
+    client, *_ = apply_env
+    edit_draft(client, rename_first_route)
+    assert client.get("/api/console/diff").json()["restart_required"] == []
+
+
+# --- startup: baseline, base, lock and reconcile ----------------------------------------------------
+
+
+def test_first_start_records_the_live_file_as_revision_0(env) -> None:
+    applied = read_applied(env.state)
+    assert applied.seq == 0 and applied.sha256 == sha256_hex(env.live.read_bytes()) and applied.status == "ok"
+    entries = env.client.get("/api/console/history").json()["entries"]
+    assert [(e["history_id"], e["current"]) for e in entries] == [(applied.history_id, True)]
+
+
+def test_the_base_after_a_restart_is_the_applied_revision(env) -> None:
+    post_apply(env.client, edit_draft(env.client, rename_first_route))
+    client = env.restart()
+    draft = client.get("/api/console/draft").json()
+    assert draft["base"]["spec"]["routes"][0]["id"] == "renamed-route"
+
+
+def test_a_second_console_on_the_same_state_dir_is_refused(env) -> None:
+    from zaaf_console.apply_file import ApplyFileError
+
+    with pytest.raises(ApplyFileError) as error:
+        env.start()
+    assert error.value.code == "state_dir_in_use"
+
+
+def test_a_dangling_started_record_is_reconciled_at_startup(env) -> None:
+    env.client.app.state.services.apply.applier.close()
+    sha = sha256_hex(env.live.read_bytes())
+    crashed = op_id()
+    AuditLog(env.state).append({
+        "kind": "apply", "phase": "started", "operation_id": crashed, "user": "admin", "draft_version": 2,
+        "history_id": None, "sha_before": sha, "sha_after": "c" * 64, "generation_before": 1,
+    })
+    client = env.restart()
+    records = client.get("/api/console/activity").json()["records"]
+    assert (records[0]["operation_id"], records[0]["state"], records[0]["code"]) == (crashed, "rejected", "interrupted")
+    outcome = client.get(f"/api/console/apply/{crashed}")
+    assert outcome.status_code == 200 and outcome.json()["state"] == "rejected" and outcome.json()["code"] == "interrupted"
+    # Retrying the interrupted operation replays its outcome; it is never run again.
+    replay = post_apply(client, 2, operation_id=crashed)
+    assert replay.status_code == 200 and replay.json()["code"] == "interrupted"
+
+
+def test_startup_reconcile_looks_past_records_written_after_the_crash(env) -> None:
+    """Task 4 review I4: a reauth_failed after the interrupted `started` must not hide it."""
+    env.client.app.state.services.apply.applier.close()
+    sha = sha256_hex(env.live.read_bytes())
+    crashed = op_id()
+    log = AuditLog(env.state)
+    log.append({"kind": "apply", "phase": "started", "operation_id": crashed, "user": "admin", "draft_version": 2,
+                "history_id": None, "sha_before": sha, "sha_after": "c" * 64, "generation_before": 1})
+    log.append({"kind": "reauth_failed", "phase": "single", "user": "admin", "http_status": 403, "duration_ms": 5})
+    client = env.restart()
+    records = client.get("/api/console/activity?kind=apply").json()["records"]
+    assert [(r["operation_id"], r["state"], r["code"]) for r in records] == [(crashed, "rejected", "interrupted")]
+
+
+def test_audit_records_carry_http_status_and_duration(apply_env) -> None:
+    """Task 4 review M6 / spec §3.5."""
+    client, gateway, live, clock = apply_env
+    post_apply(client, edit_draft(client, rename_first_route))
+    gateway.ready = False
+    post_apply(client, edit_draft(client, lambda d: d["spec"]["routes"][0].update(id="third")))
+    gateway.ready = True
+    clock.advance(11 * 60)
+    post_apply(client, edit_draft(client, lambda d: d["spec"]["routes"][0].update(id="fourth")), password="wrong")
+    records = client.get("/api/console/activity").json()["records"]
+    assert [(r["kind"], r["http_status"]) for r in records] == [
+        ("reauth_failed", 403), ("apply_refused", 503), ("apply", 200),
+    ]
+    assert all(type(r["duration_ms"]) is int and r["duration_ms"] >= 0 for r in records)
+    assert "wrong" not in json.dumps(records)

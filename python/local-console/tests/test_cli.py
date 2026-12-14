@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import stat
 import subprocess
@@ -118,3 +119,40 @@ def test_bad_port_is_refused(gatewayd_bin: Path, tmp_path: Path, capsys) -> None
     code = main(["--config", str(EXAMPLE_CONFIG), "--gatewayd", str(gatewayd_bin), "--state-dir", str(tmp_path), "--port", "0"])
     assert code == 2
     assert "--port must be between 1 and 65535" in capsys.readouterr().err
+
+
+def test_help_lists_the_admin_socket(capsys) -> None:
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    assert "--admin-socket" in capsys.readouterr().out
+
+
+def test_a_second_console_in_apply_mode_on_the_same_state_dir_is_exit_3(gatewayd_bin: Path, tmp_path: Path, capsys) -> None:
+    from zaaf_console.app import Settings, create_app
+    from zaaf_console.drafts import load_base
+
+    live = tmp_path / "gateway.json"
+    live.write_bytes(EXAMPLE_CONFIG.read_bytes())
+    state = tmp_path / "state"
+    socket_path = tmp_path / "absent.sock"
+    first = create_app(
+        Settings(config_path=live, base=load_base(live), gatewayd=gatewayd_bin, state_dir=state, port=8090,
+                 static_dir=None, admin_socket=socket_path),
+        hasher=FAST_HASHER,
+    )
+    try:
+        code = main(["--config", str(live), "--gatewayd", str(gatewayd_bin), "--state-dir", str(state),
+                     "--admin-socket", str(socket_path)])
+    finally:
+        first.state.services.apply.applier.close()
+    assert code == 3
+    assert "Another zaaf-console is using this state directory" in capsys.readouterr().err
+
+
+def test_apply_mode_needs_a_regular_config_file(gatewayd_bin: Path, tmp_path: Path, capsys) -> None:
+    fifo = tmp_path / "config.fifo"
+    os.mkfifo(fifo)
+    code = main(["--config", str(fifo), "--gatewayd", str(gatewayd_bin), "--state-dir", str(tmp_path / "s"),
+                 "--admin-socket", str(tmp_path / "admin.sock")])
+    assert code == 2
+    assert "--config must be a regular file" in capsys.readouterr().err
