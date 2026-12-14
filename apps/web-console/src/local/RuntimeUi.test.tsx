@@ -1,0 +1,131 @@
+import { screen, waitFor, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { ApiError } from '../api/client';
+import type { RuntimeFlags } from '../api/types';
+import { fakeApi, LOCAL_CONTEXT, runtimeResponse } from '../test/fakeApi';
+import { renderApp } from '../test/renderApp';
+
+const APPLY_CONTEXT = { ...LOCAL_CONTEXT, capabilities: { ...LOCAL_CONTEXT.capabilities, apply: { enabled: true, reason: null } } };
+
+function applyApi(flags: Partial<RuntimeFlags> = {}, runtime: Parameters<typeof runtimeResponse>[0] = {}) {
+  const api = fakeApi();
+  api.getContext.mockResolvedValue(APPLY_CONTEXT);
+  const base = runtimeResponse();
+  api.getRuntime.mockResolvedValue(
+    runtimeResponse({ ...runtime, flags: { ...base.runtime!.flags, ...flags } }),
+  );
+  return api;
+}
+
+/** Edits the hostname in the open route editor and saves it to the browser draft. */
+async function editDraft(user: ReturnType<typeof renderApp>['user']) {
+  const hostnames = await screen.findByLabelText('Hostnames');
+  await user.clear(hostnames);
+  await user.type(hostnames, 'other.localhost');
+  await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+}
+
+describe('runtime state in the console', () => {
+  it('shows the gateway state from the runtime answer', async () => {
+    renderApp('/', applyApi());
+    expect(await screen.findByText('Gateway ready')).toBeInTheDocument();
+    expect(screen.queryByText('Gateway not running')).toBeNull();
+  });
+
+  it.each([
+    [{ reachable: false }, 'Gateway unreachable'],
+    [{ restarted: true }, 'Gateway restarted'],
+    [{ ready: false }, 'Gateway not ready'],
+  ])('shows %j as "%s"', async (runtime, label) => {
+    renderApp('/', applyApi({}, runtime));
+    expect(await screen.findByText(label)).toBeInTheDocument();
+  });
+
+  it('keeps Apply off with the written reason until the draft is changed, saved and validated', async () => {
+    const api = applyApi();
+    const { user, router } = renderApp('/routes/echo-route/edit', api);
+    await screen.findByLabelText('Hostnames');
+    const apply = screen.getByRole('button', { name: 'Apply' });
+    expect(apply).toBeDisabled();
+    expect(apply).toHaveAccessibleDescription('Nothing to apply: the draft matches the applied configuration.');
+
+    await editDraft(user);
+    await waitFor(() => expect(api.putDraft).toHaveBeenCalled(), { timeout: 3000 });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Apply' })).toHaveAccessibleDescription('Validate this version of the draft first.'));
+
+    await user.click(screen.getByRole('button', { name: 'Validate' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled());
+    expect(screen.getByRole('button', { name: 'Apply' })).not.toHaveAttribute('aria-describedby');
+
+    await user.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(router.state.location.pathname).toBe('/configuration');
+    expect(await screen.findByRole('heading', { level: 1, name: 'Configuration' })).toBeInTheDocument();
+  });
+
+  it('gives the server reason when the gateway cannot take an apply', async () => {
+    const api = applyApi();
+    api.getRuntime.mockResolvedValue({ ...runtimeResponse(), apply: { enabled: false, reason: 'gateway_unreachable' } });
+    renderApp('/', api);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Apply' })).toHaveAccessibleDescription('The gateway admin socket is not answering.'),
+    );
+  });
+
+  it('shows the restart notice in a polite live region, and not the file-ahead notice beside it', async () => {
+    renderApp('/', applyApi({ restart_pending: true, file_ahead_of_runtime: true }));
+    const notice = await screen.findByText('A written configuration waits for a gateway restart.');
+    expect(notice.closest('[role="status"]')).toHaveAttribute('aria-live', 'polite');
+    expect(screen.queryByText('The live file is ahead of what the gateway runs.')).toBeNull();
+  });
+
+  it('shows the file-ahead notice when nothing else is pending', async () => {
+    renderApp('/', applyApi({ file_ahead_of_runtime: true }));
+    expect(await screen.findByText('The live file is ahead of what the gateway runs.')).toBeInTheDocument();
+  });
+
+  it('announces an inconsistent state as an alert', async () => {
+    renderApp('/', applyApi({ inconsistent: true }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('A revert failed');
+  });
+
+  it('adopts an outside edit, reloads the base and moves focus to the main region', async () => {
+    const api = applyApi({ drift: true, in_sync: false });
+    const { user } = renderApp('/', api);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('The live file was changed outside the console.');
+    // Once adopted the server no longer reports drift.
+    api.getRuntime.mockResolvedValue(runtimeResponse());
+    await user.click(within(alert).getByRole('button', { name: 'Adopt live file' }));
+    expect(api.adoptLive).toHaveBeenCalledWith(2, expect.stringMatching(/^[0-9a-f-]{36}$/));
+    expect(api.getDraft).toHaveBeenCalledTimes(2); // sign-in load + rebase
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    await waitFor(() => expect(screen.getByRole('main')).toHaveFocus());
+  });
+
+  it('keeps the banner, shows a plain message and returns focus to Adopt when it fails', async () => {
+    const api = applyApi({ drift: true, in_sync: false });
+    api.adoptLive.mockRejectedValue(new ApiError(409, 'apply_in_progress', 'busy', {}));
+    const { user } = renderApp('/', api);
+    const alert = await screen.findByRole('alert');
+    await user.click(within(alert).getByRole('button', { name: 'Adopt live file' }));
+    expect(await within(alert).findByText('Another apply or rollback is running.')).toBeInTheDocument();
+    await waitFor(() => expect(within(alert).getByRole('button', { name: 'Adopt live file' })).toHaveFocus());
+  });
+});
+
+describe('navigation', () => {
+  it.each([
+    ['/gateways', 'Gateways'],
+    ['/configuration', 'Configuration'],
+    ['/activity', 'Activity'],
+  ])('opens %s from its menu entry, no longer marked planned', async (path, label) => {
+    const { user, router } = renderApp('/');
+    const nav = await screen.findByRole('navigation', { name: 'Main navigation' });
+    const link = within(nav).getByRole('link', { name: new RegExp(`^${label}`) });
+    expect(link).not.toHaveTextContent(/planned/i);
+    await user.click(link);
+    expect(router.state.location.pathname).toBe(path);
+    expect(await screen.findByRole('heading', { level: 1, name: label })).toBeInTheDocument();
+  });
+});
