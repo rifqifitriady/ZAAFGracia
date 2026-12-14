@@ -38,25 +38,44 @@ def payments(client: TestClient, admin: dict[str, str]) -> str:
 # --- node identities -----------------------------------------------------------------------------
 
 
-def test_a_set_admin_registers_reads_updates_and_deletes_a_node(
-    client: TestClient, database: str, payments: str, token_for: Headers
+def test_a_global_admin_registers_and_a_set_admin_reads_updates_and_deletes_a_node(
+    client: TestClient, database: str, payments: str, admin: dict[str, str], token_for: Headers
 ) -> None:
-    pam = token_for("pam", "pay-admins")
-    created = register(client, pam, "edge-1", payments, description="rack 4")
+    created = register(client, admin, "edge-1", payments, description="rack 4")
     assert created.status_code == 201, created.text
     assert created.headers["Location"] == "/api/v1/node-identities/edge-1"
     body = created.json()
     assert {k: body[k] for k in ("node_id", "set_id", "description", "created_by")} == {
-        "node_id": "edge-1", "set_id": payments, "description": "rack 4", "created_by": "pam",
+        "node_id": "edge-1", "set_id": payments, "description": "rack 4", "created_by": "root",
     }
+    pam = token_for("pam", "pay-admins")
     assert client.get("/api/v1/node-identities/edge-1", headers=pam).json() == body
     updated = client.put("/api/v1/node-identities/edge-1", json={"set_id": payments, "description": None}, headers=pam)
     assert (updated.status_code, updated.json()["description"], updated.json()["updated_by"]) == (200, None, "pam")
     assert client.delete("/api/v1/node-identities/edge-1", headers=pam).status_code == 204
     missing = client.get("/api/v1/node-identities/edge-1", headers=pam)
     assert (missing.status_code, missing.json()["code"]) == (404, "node_identity_not_found")
-    for action in ("node_identity.create", "node_identity.update", "node_identity.delete"):
+    assert audit(database, "node_identity.create") == [("root", "admin", "ok", {"node_id": "edge-1"})]
+    for action in ("node_identity.update", "node_identity.delete"):
         assert audit(database, action) == [("pam", "admin", "ok", {"node_id": "edge-1"})]
+
+
+def test_a_set_admin_cannot_register_a_node_even_in_its_own_set(
+    client: TestClient, database: str, payments: str, admin: dict[str, str], token_for: Headers
+) -> None:
+    """Owner decision OD1 (security review M3): node ids are one global namespace, so a set admin who
+    could register any id could claim another team's node and receive its traffic."""
+    pam = token_for("pam", "pay-admins")
+    orders = create_set(client, admin, "orders")
+    for target in (payments, orders):
+        refused = register(client, pam, "edge-7", target)
+        assert (refused.status_code, refused.json()["code"], refused.json()["required_role"]) == (403, "forbidden", "admin")
+    assert audit(database, "node_identity.create") == [
+        ("pam", None, "denied", {"node_id": "edge-7", "problem_code": "forbidden"}),
+    ] * 2
+    assert rows(database, "SELECT count(*) FROM node_identities") == [(0,)]
+    # A global admin's role on a set comes from the global claim, so the same call goes through.
+    assert register(client, admin, "edge-7", payments).status_code == 201
 
 
 def test_only_admins_of_the_set_manage_its_nodes(client: TestClient, database: str, payments: str, admin: dict[str, str], token_for: Headers) -> None:
