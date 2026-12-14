@@ -18,6 +18,7 @@ import re
 import secrets
 import stat
 import threading
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ _log = logging.getLogger(__name__)
 MAX_CONFIG_BYTES = 4 * 1024 * 1024  # gatewayd's own cap
 HISTORY_KEEP = 20
 HISTORY_MIN = 5
+STALE_TEMP_SECONDS = 600  # a save takes milliseconds; an older temp file is left by a crash
 APPLIED_FILE = "applied.json"
 HISTORY_DIR = "history"
 _HISTORY_ID = re.compile(r"[0-9]{13}-[0-9a-f]{12}")
@@ -244,8 +246,14 @@ class History:
     def __init__(self, state_dir: Path, keep: int = HISTORY_KEEP) -> None:
         self._dir = ensure_private_dir(state_dir / HISTORY_DIR)
         self._keep = max(keep, HISTORY_MIN)
-        for stale in self._dir.glob(".*.tmp"):  # left by a crash; one console per state dir (flock)
-            stale.unlink(missing_ok=True)
+        # Temp files left by a crash. Only old ones: another History on this dir may be saving right now.
+        cutoff = time.time() - STALE_TEMP_SECONDS
+        for stale in self._dir.glob(".*.tmp"):
+            try:
+                if stale.lstat().st_mtime < cutoff:
+                    stale.unlink(missing_ok=True)
+            except OSError:
+                continue
 
     def save(self, data: bytes, now_ms: int) -> str:
         """Stores `data` (idempotent for identical bytes) and returns its history id."""
@@ -283,13 +291,16 @@ class History:
         if not _HISTORY_ID.fullmatch(history_id):
             raise ApplyFileError("history_not_found", "No such revision.")
         try:
-            fd = os.open(self._dir / f"{history_id}.json", os.O_RDONLY | os.O_NOFOLLOW)
+            # O_NONBLOCK: a FIFO named like a revision must not block (the live file and applied.json do the same).
+            fd = os.open(self._dir / f"{history_id}.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             raise ApplyFileError("history_not_found", "No such revision.") from None
         except OSError as error:
             raise ApplyFileError("history_corrupt", "The stored revision does not match its id.") from error
         try:
             with os.fdopen(fd, "rb") as handle:
+                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    raise ApplyFileError("history_corrupt", "The stored revision does not match its id.")
                 data = handle.read(MAX_CONFIG_BYTES + 1)
         except OSError as error:
             raise ApplyFileError("history_corrupt", "The stored revision does not match its id.") from error
