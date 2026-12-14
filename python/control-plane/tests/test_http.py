@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import psycopg
 import pytest
@@ -12,6 +12,8 @@ from psycopg import sql
 from conftest import FakeIssuer, PgServer
 from fastapi.testclient import TestClient
 from psycopg.conninfo import conninfo_to_dict
+
+from gateway_control.store import sets as sets_store
 
 
 def test_live_and_ready(client: TestClient) -> None:
@@ -106,3 +108,26 @@ def test_database_down_makes_ready_fail(client: TestClient, pg: PgServer, databa
 def test_me_reports_identity_and_roles(client: TestClient, token_for: Callable[..., dict[str, str]], issuer: FakeIssuer) -> None:
     body = client.get("/api/v1/me", headers=token_for("alice", "gc-editors", "unmapped")).json()
     assert body == {"issuer": issuer.issuer, "subject": "alice", "global_role": "editor", "set_roles": []}
+
+
+def test_a_streamed_body_past_4_mib_is_cut(client: TestClient, token_for: Callable[..., dict[str, str]]) -> None:
+    def chunks() -> Iterator[bytes]:
+        for _ in range(5):
+            yield b"x" * 1_000_000
+
+    response = client.post("/api/v1/deployment-sets", content=chunks(), headers={**token_for("root", "gc-admins"), "Content-Type": "application/json"})
+    assert (response.status_code, response.json()["code"]) == (413, "payload_too_large")
+
+
+def test_an_unhandled_exception_is_a_generic_500(
+    make_client: Callable[..., TestClient], token_for: Callable[..., dict[str, str]], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def explode(conn: object) -> None:
+        raise RuntimeError("canary-secret")
+
+    monkeypatch.setattr(sets_store, "all_sets", explode)
+    client = make_client(raise_server_exceptions=False)
+    response = client.get("/api/v1/me", headers=token_for("alice", "gc-viewers"))
+    assert (response.status_code, response.json()["code"], response.json()["title"]) == (500, "internal", "Internal server error.")
+    assert response.headers["Cache-Control"] == "no-store" and response.headers["X-Content-Type-Options"] == "nosniff"
+    assert "canary-secret" not in response.text and "canary-secret" not in capsys.readouterr().err

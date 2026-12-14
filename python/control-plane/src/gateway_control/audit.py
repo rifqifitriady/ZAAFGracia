@@ -10,12 +10,14 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from uuid import UUID
 
+import psycopg
+
 from gateway_control.logs import log
-from gateway_control.problems import Problem
+from gateway_control.problems import Problem, is_clean_text, storable_text
 from gateway_control.store import audit as audit_store
 from gateway_control.store.pool import Connection, Database
 
@@ -82,13 +84,39 @@ async def write(conn: Connection, entry: AuditEntry, result: str) -> None:
     )
 
 
+def _fallbacks(entry: AuditEntry) -> list[AuditEntry]:
+    """What to try when the full row cannot be stored. The refusal itself must never be lost, so the
+    free-text parts are dropped, step by step: first the details (keeping only `problem_code`) and any
+    character in the actor that PostgreSQL cannot store, then the set reference as well (a set that
+    was rolled back no longer exists)."""
+    details = {k: v for k, v in entry.details.items() if k == "problem_code" and isinstance(v, str) and is_clean_text(v)}
+    minimal = replace(entry, actor=storable_text(entry.actor), details=details)
+    return [minimal, replace(minimal, set_id=None)]
+
+
+async def _record_once(db: Database, entry: AuditEntry, result: str) -> None:
+    async with db.connection() as conn, conn.transaction():
+        await write(conn, entry, result)
+
+
 async def record(db: Database, entry: AuditEntry, result: str) -> None:
-    """Writes the row in a transaction of its own; a failure is logged, never raised."""
-    try:
-        async with db.connection() as conn, conn.transaction():
-            await write(conn, entry, result)
-    except Exception as error:
-        log("audit_write_failed", level="error", request_id=entry.request_id, reason=type(error).__name__)
+    """Writes the row in a transaction of its own; a failure is logged, never raised.
+
+    A row PostgreSQL rejects (data or integrity error) is retried with less detail, so a refusal
+    always leaves a trace. Other failures (database down, pool timeout) are only logged."""
+    attempts = [entry, *_fallbacks(entry)]
+    for number, attempt in enumerate(attempts, start=1):
+        try:
+            await _record_once(db, attempt, result)
+        except (psycopg.DataError, psycopg.IntegrityError, ValueError) as error:
+            log("audit_write_failed", level="error", request_id=entry.request_id, reason=type(error).__name__)
+            if number == len(attempts):
+                return
+        except Exception as error:
+            log("audit_write_failed", level="error", request_id=entry.request_id, reason=type(error).__name__)
+            return
+        else:
+            return
 
 
 @asynccontextmanager

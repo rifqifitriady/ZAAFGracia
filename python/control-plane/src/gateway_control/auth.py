@@ -23,7 +23,7 @@ import jwt
 from fastapi import Request
 
 from gateway_control.logs import log
-from gateway_control.problems import Problem
+from gateway_control.problems import Problem, is_clean_text
 from gateway_control.services import get_services
 from gateway_control.settings import OidcSettings, is_valid_https_url
 
@@ -290,7 +290,7 @@ class TokenVerifier:
         key = await self._keys.key_for(kid, alg)
         claims = _decode(token, key, alg, self._oidc)
         subject = claims.get("sub")
-        if not isinstance(subject, str) or not 1 <= len(subject) <= 255:
+        if not isinstance(subject, str) or not 1 <= len(subject) <= 255 or not is_clean_text(subject):
             raise TokenRejected("missing_claim")
         return Principal(issuer=self._oidc.issuer, subject=subject, claims=claims)
 
