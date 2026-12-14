@@ -35,6 +35,10 @@ DETAIL_KEYS = frozenset(
         "subject",
         "role",
         "previous_role",
+        # C2
+        "node_id",
+        "epoch",
+        "previous_epoch",
     }
 )
 MAX_ERROR_CODES = 20
