@@ -8,6 +8,12 @@ costs at most one reconnect. Each pass claims undelivered rows in transactions o
 means the distributor took responsibility, not that a node acknowledged. Rows it cannot deliver
 (digest mismatch) stay undelivered; `claim(after=...)` steps past them so they never hide other sets.
 
+The database, not `cache`, decides what is sent (spec §6, §7.3). A pass installs the snapshot it
+just read from `revisions` whatever the cache held, and every pass reconciles each cached set against
+`(epoch, newest generation, sha)` in the database: a fence, and a restore that removed revisions,
+both reach the cache and are fanned out. A new stream always gets a snapshot read from the database.
+So after a restore the restored history is what nodes are offered, and a fence makes it win.
+
 Memory: `cache` holds one snapshot per deployment set, nothing else grows with the outbox.
 """
 
@@ -19,9 +25,9 @@ from uuid import UUID
 
 import psycopg
 
+from gateway_control.distributor import snapshots
 from gateway_control.distributor.snapshots import DigestMismatch, SetSnapshot, load_current
 from gateway_control.logs import log
-from gateway_control.store import epochs as epochs_store
 from gateway_control.store import outbox as outbox_store
 from gateway_control.store.pool import Database
 
@@ -57,27 +63,18 @@ class OutboxConsumer:
     def wake(self) -> None:
         self._wake.set()
 
-    def _install(self, snapshot: SetSnapshot) -> bool:
-        """Keeps the newest snapshot per set; True when it replaced something older."""
-        current = self.cache.get(snapshot.set_id)
-        if current is not None and (current.epoch, current.generation) >= (snapshot.epoch, snapshot.generation):
-            return False
-        self.cache[snapshot.set_id] = snapshot
-        return True
-
-    def _fan_out(self, set_ids: Iterable[UUID]) -> None:
-        """Offers each set's newest snapshot. One failing set does not stop the others."""
-        for set_id in set_ids:
+    def _fan_out(self, built: Iterable[SetSnapshot]) -> None:
+        """Offers each set's snapshot just read from the database. One failing set does not stop the others."""
+        for snapshot in built:
             try:
-                self.publish(self.cache[set_id])
+                self.publish(snapshot)
             except Exception as error:  # noqa: BLE001 - its rows are delivered; the next change resends
-                log("fanout_failed", level="error", set_id=set_id, reason=type(error).__name__)
+                log("fanout_failed", level="error", set_id=snapshot.set_id, reason=type(error).__name__)
 
     async def snapshot_for(self, set_id: UUID) -> SetSnapshot | None:
-        """The set's newest snapshot for a new stream, rebuilt from `revisions` when not cached."""
-        cached = self.cache.get(set_id)
-        if cached is not None:
-            return cached
+        """The set's newest snapshot for a new stream, always read from `revisions` (spec §7.3), so a
+        restore is seen at once. It fills the cache only for a set not cached yet: replacing an entry
+        is the pass's job, so a lookup that read before a pass can never put its older read back."""
         try:
             async with self.db.connection() as conn, conn.transaction():
                 snapshot = await load_current(conn, set_id)
@@ -85,15 +82,15 @@ class OutboxConsumer:
             log("revision_digest_mismatch", level="error", set_id=error.set_id, generation=error.generation)
             return None
         if snapshot is not None:
-            self._install(snapshot)
-        return self.cache.get(set_id)
+            self.cache.setdefault(set_id, snapshot)
+        return snapshot
 
     async def run_pass(self) -> None:
         after = 0
         while True:
             # Every set built in this transaction is fanned out, even when a stream lookup already
             # cached the same snapshot: a stream that opened before it existed still needs it.
-            built: list[UUID] = []
+            built: list[SetSnapshot] = []
             async with self.db.connection() as conn, conn.transaction():
                 items = await outbox_store.claim(conn, CLAIM_LIMIT, after=after)
                 if not items:
@@ -109,20 +106,43 @@ class OutboxConsumer:
                         continue
                     if snapshot is None:
                         continue
-                    self._install(snapshot)
+                    # The database wins, even over a cached higher generation (a restore).
+                    self.cache[set_id] = snapshot
                     count = await outbox_store.mark_delivered(conn, set_id, snapshot.generation)
                     log("outbox_processed", set_id=set_id, generation=snapshot.generation, count=count)
-                    built.append(set_id)
+                    built.append(snapshot)
             # Committed: these rows are delivered, so fan out now, before a later transaction can fail.
             self._fan_out(built)
-        # A fence changes no outbox row: re-read the epochs of every cached set. The cache already
-        # holds this pass's snapshots, so a fence committed meanwhile keeps the newest generation.
-        if self.cache:
-            async with self.db.connection() as conn, conn.transaction():
-                epochs = await epochs_store.for_sets(conn, list(self.cache))
-            self._fan_out(
-                [set_id for set_id, epoch in epochs.items() if self._install(self.cache[set_id].with_epoch(epoch))]
-            )
+        # A fence changes no outbox row, and a restore can remove revisions: reconcile every cached
+        # set against the database. The cache already holds this pass's snapshots, so a fence
+        # committed meanwhile keeps the newest generation.
+        await self._reconcile()
+
+    async def _reconcile(self) -> None:
+        """Replaces each cached snapshot whose (epoch, generation, sha) is no longer the database's,
+        and fans the replacement out; drops a set with no revision left, or whose newest fails the
+        digest check (nothing is sent for it)."""
+        cached = list(self.cache)
+        if not cached:
+            return
+        changed: list[SetSnapshot] = []
+        async with self.db.connection() as conn, conn.transaction():
+            keys = await snapshots.current_keys(conn, cached)
+            for set_id in cached:
+                key = keys.get(set_id)
+                if key is not None and key == self.cache[set_id].key:
+                    continue
+                try:
+                    snapshot = None if key is None else await load_current(conn, set_id)
+                except DigestMismatch as error:
+                    log("revision_digest_mismatch", level="error", set_id=error.set_id, generation=error.generation)
+                    snapshot = None
+                if snapshot is None:
+                    del self.cache[set_id]
+                    continue
+                self.cache[set_id] = snapshot
+                changed.append(snapshot)
+        self._fan_out(changed)
 
     async def _idle(self, stop: asyncio.Event) -> None:
         """Returns on a wake-up, on `stop`, or after `POLL_SECONDS`."""

@@ -15,10 +15,9 @@ import pytest
 from conftest import execute, insert_set, publish_document, register_node, rows
 from pki import TestCa
 
-from gateway_control.distributor import capabilities, identity, outbox_consumer
+from gateway_control.distributor import capabilities, identity, outbox_consumer, snapshots
 from gateway_control.distributor.outbox_consumer import OutboxConsumer
 from gateway_control.distributor.snapshots import SetSnapshot
-from gateway_control.store import epochs as epochs_store
 from gateway_control.store import outbox as outbox_store
 from gateway_control.store.drafts import canonical_bytes
 from gateway_control.store.pool import Database
@@ -291,14 +290,14 @@ def test_a_fence_during_a_pass_keeps_the_newest_generation(
     consumer = make_consumer()
     consumer.run_pass()
     publish_document(database, set_id, doc(2))
-    real = epochs_store.for_sets
+    real = snapshots.current_keys
 
-    async def fenced_first(conn: Any, set_ids: list[UUID]) -> dict[UUID, int]:
-        # The fence commits after the outbox transaction and before the epochs are re-read.
+    async def fenced_first(conn: Any, set_ids: list[UUID]) -> dict[UUID, tuple[int, int, bytes]]:
+        # The fence commits after the outbox transaction and before the cache is reconciled.
         await asyncio.to_thread(execute, database, "UPDATE set_epochs SET epoch = 2 WHERE set_id = %s", (set_id,))
         return await real(conn, set_ids)
 
-    monkeypatch.setattr(epochs_store, "for_sets", fenced_first)
+    monkeypatch.setattr(snapshots, "current_keys", fenced_first)
     published = consumer.run_pass()
     assert published[-1] == (2, 2)
     cached = consumer.consumer.cache[UUID(set_id)]
@@ -425,3 +424,69 @@ def test_registry_notifications_reach_on_registry(database: str, make_consumer: 
         await task
 
     consumer.loop.run_until_complete(scenario())
+
+
+# --- the database, not the cache, decides what is sent (spec §6, §7.3) ---------------------------
+
+
+def restore_losing(dsn: str, set_id: str, from_generation: int) -> None:
+    """A database restore that lost the set's revisions (and outbox rows) from `from_generation` on,
+    while the distributor keeps running. As superuser, with the append-only triggers off."""
+    with psycopg.connect(dsn, autocommit=True) as conn, conn.transaction():
+        conn.execute("SET LOCAL session_replication_role = replica")
+        conn.execute("DELETE FROM outbox WHERE set_id = %s AND generation >= %s", (set_id, from_generation))
+        conn.execute("DELETE FROM revisions WHERE set_id = %s AND generation >= %s", (set_id, from_generation))
+
+
+def sent(consumer: Consumer) -> list[tuple[int, int, bytes]]:
+    return [(s.epoch, s.generation, s.document) for s, _ in consumer.published]
+
+
+def test_after_a_restore_the_restored_history_is_sent_and_a_fence_makes_it_win(
+    database: str, make_consumer: Callable[..., Consumer]
+) -> None:
+    """The reviewer's probe: the cache held generation 3, a restore lost generations 2 and 3, the
+    operator published again and fenced. Every send must carry what `revisions` holds."""
+    set_id = insert_set(database, "payments")
+    for n in (1, 2, 3):
+        publish_document(database, set_id, doc(n))
+    consumer = make_consumer()
+    assert consumer.run_pass() == [(1, 3)]
+    restore_losing(database, set_id, 2)
+    restored = {**DOCUMENT, "metadata": {"name": "restored-2"}}
+    publish_document(database, set_id, restored)
+    consumer.run_pass()
+    assert sent(consumer)[1:] == [(1, 2, canonical_bytes(restored))], "the restored generation 2, not the lost 3"
+    execute(database, "UPDATE set_epochs SET epoch = 2 WHERE set_id = %s", (set_id,))
+    consumer.run_pass()
+    assert sent(consumer)[2:] == [(2, 2, canonical_bytes(restored))], "the fence re-stamps the restored history"
+    cached = consumer.consumer.cache[UUID(set_id)]
+    assert (cached.epoch, cached.generation, cached.document) == (2, 2, canonical_bytes(restored))
+    found = consumer.loop.run_until_complete(consumer.consumer.snapshot_for(UUID(set_id)))
+    assert found is not None and (found.snapshot_id, found.document) == (f"{set_id}/2/2", canonical_bytes(restored))
+    assert consumer.run_pass() == [(1, 3), (1, 2), (2, 2)], "reconciled: nothing more to send"
+
+
+def test_a_restore_without_a_publish_is_reconciled_on_the_next_hello_and_pass(
+    database: str, make_consumer: Callable[..., Consumer]
+) -> None:
+    set_id = insert_set(database, "payments")
+    for n in (1, 2, 3):
+        publish_document(database, set_id, doc(n))
+    consumer = make_consumer()
+    consumer.run_pass()
+    restore_losing(database, set_id, 2)
+    found = consumer.loop.run_until_complete(consumer.consumer.snapshot_for(UUID(set_id)))
+    assert found is not None and (found.epoch, found.generation, found.document) == (1, 1, canonical_bytes(doc(1))), (
+        "a new stream gets what revisions holds, not the cached generation 3"
+    )
+    consumer.run_pass()
+    assert sent(consumer)[1:] == [(1, 1, canonical_bytes(doc(1)))], "no outbox row: the pass still reconciles the cache"
+    execute(database, "UPDATE set_epochs SET epoch = 2 WHERE set_id = %s", (set_id,))
+    consumer.run_pass()
+    assert sent(consumer)[2:] == [(2, 1, canonical_bytes(doc(1)))]
+    restore_losing(database, set_id, 1)
+    consumer.run_pass()
+    assert UUID(set_id) not in consumer.consumer.cache, "no revision left: nothing is cached or sent"
+    assert consumer.loop.run_until_complete(consumer.consumer.snapshot_for(UUID(set_id))) is None
+    assert len(consumer.published) == 3

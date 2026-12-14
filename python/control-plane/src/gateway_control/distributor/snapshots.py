@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import hashlib
 import json
 from dataclasses import dataclass
@@ -34,8 +33,10 @@ class SetSnapshot:
     def snapshot_id(self) -> str:
         return f"{self.set_id}/{self.epoch}/{self.generation}"
 
-    def with_epoch(self, epoch: int) -> SetSnapshot:
-        return dataclasses.replace(self, epoch=epoch)
+    @property
+    def key(self) -> tuple[int, int, bytes]:
+        """What identifies the snapshot in the database: (epoch, generation, content sha256)."""
+        return (self.epoch, self.generation, self.sha256)
 
     def message(self) -> pb.ControlMessage:
         """The C1 canonical bytes, byte for byte. No secrets, no TTL, no minimum version in C2."""
@@ -89,3 +90,20 @@ async def load_current(conn: Connection, set_id: UUID) -> SetSnapshot | None:
         document=document,
         required=tuple(required_capabilities(parsed)),
     )
+
+
+async def current_keys(conn: Connection, set_ids: list[UUID]) -> dict[UUID, tuple[int, int, bytes]]:
+    """(epoch, newest generation, content sha256) of each set, read without the documents. A set
+    with no revision (never published, or a restore removed them all) or no row is absent."""
+    cursor = await conn.execute(
+        """SELECT e.set_id, e.epoch, r.generation, r.content_sha256
+           FROM set_epochs e
+           JOIN LATERAL (SELECT generation, content_sha256 FROM revisions
+                         WHERE set_id = e.set_id ORDER BY generation DESC LIMIT 1) r ON true
+           WHERE e.set_id = ANY(%s)""",
+        (set_ids,),
+    )
+    return {
+        row["set_id"]: (int(row["epoch"]), int(row["generation"]), bytes(row["content_sha256"]))
+        for row in await cursor.fetchall()
+    }
