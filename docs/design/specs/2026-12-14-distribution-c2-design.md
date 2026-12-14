@@ -89,7 +89,7 @@ A change to any listener id, address, protocol, `http2` or TLS certificate/key p
 
 **Readiness.** Reasons form a closed set: `no_snapshot`, `listeners_not_accepting`, `shutting_down`. After the first active snapshot, losing the control plane does not change readiness in C2.
 
-**`/v1/status`** adds `managed`: `node_id`, `deployment_set_id`, `state` (`waiting_for_snapshot` | `active`), `control_plane{endpoint, connected, connected_at_ms, last_error, next_attempt_at_ms}`, `active{source_id, epoch, generation, snapshot_id, payload_sha256 (hex)}` or `null`, `last_apply{at_ms, snapshot_id, status, errors[]}`, and `identity` (§3.2). The capability list gains `managed`, for 12 in total. `gatewayd reload --socket` in managed mode exits 1 with `MANAGED_MODE`.
+**`/v1/status`** adds `managed`: `node_id`, `deployment_set_id`, `state` (`waiting_for_snapshot` | `active`), `control_plane{endpoint, connected, connected_at_ms, last_error, next_attempt_at_ms}`, `active{source_id, epoch, generation, snapshot_id, payload_sha256 (hex)}` or `null`, `last_apply{at_ms, snapshot_id, status, errors[]}`, and `identity` (§3.2). The capability list gains `managed`, for 13 in total (with E3's `upstream_health`). `gatewayd reload --socket` in managed mode exits 1 with `MANAGED_MODE`.
 
 **Metrics.** Gauges `managed_connected` (0/1), `managed_epoch` and `managed_generation`; counters `managed_apply_total{result="ack|nack"}` and `managed_reconnects_total`.
 

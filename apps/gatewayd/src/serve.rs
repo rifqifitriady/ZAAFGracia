@@ -9,9 +9,9 @@ use gateway_config::{CompiledConfig, CompiledListener, Problem, codes};
 use gateway_distribution::client;
 use gateway_runtime::{
     ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, GatewayTelemetry, Generation,
-    GenerationTracker, JwksRefreshers, Level, Loaded, PLUGIN_UNAVAILABLE, PREPARE_TIMEOUT,
-    PluginSet, Reloader, ReloaderParts, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE,
-    build_server, emit_lifecycle, install_pingora_log, install_sink, listener_tls,
+    GenerationTracker, HealthProbes, JwksRefreshers, Level, Loaded, PLUGIN_UNAVAILABLE,
+    PREPARE_TIMEOUT, PluginSet, Reloader, ReloaderParts, ServerHooks, Snapshot, SnapshotStore,
+    TLS_UNAVAILABLE, build_server, emit_lifecycle, install_pingora_log, install_sink, listener_tls,
     prepare_generation, run_args, set_level, spawn_janitor, startup_warnings,
     unavailable_capabilities,
 };
@@ -26,10 +26,12 @@ pub const LISTENER_UNAVAILABLE: &str = "LISTENER_UNAVAILABLE";
 pub const METRICS_UNAVAILABLE: &str = "METRICS_UNAVAILABLE";
 /// A startup thread or signal handler could not be created.
 pub(crate) const SIGNAL_UNAVAILABLE: &str = "SIGNAL_UNAVAILABLE";
+/// The upstream health thread or its runtime could not be created (E3).
+const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced (and a managed node sends in
 /// `Hello`).
-pub(crate) const CAPABILITIES: [&str; 12] = [
+pub(crate) const CAPABILITIES: [&str; 13] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -41,6 +43,7 @@ pub(crate) const CAPABILITIES: [&str; 12] = [
     "metrics",
     "log_level",
     "total_deadline",
+    "upstream_health",
     "managed",
 ];
 
@@ -358,6 +361,16 @@ pub(crate) struct FirstGeneration {
     listeners: Vec<Value>,
 }
 
+impl FirstGeneration {
+    /// The first configuration's backend ids, for
+    /// `Metrics::backends_published` (E3): its callers publish them once the
+    /// metrics registry exists, so upstream-health samples are recorded for
+    /// these backends (and those of later reloads) until a prune drops them.
+    pub(crate) fn backend_ids(&self) -> impl Iterator<Item = String> + '_ {
+        self.snapshot.config().backends.iter().map(|b| b.id.clone())
+    }
+}
+
 /// The startup steps before any socket is handed to Pingora, in order:
 /// `listener_tls`, `PluginSet::prepare` (plugin roots resolve against
 /// `config_dir`), the panic hook, `probe_listeners`, `Snapshot::prepare`.
@@ -450,11 +463,29 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
             return exit::IO;
         }
     };
+    let telemetry = run.telemetry;
+    // One process-wide `upstream-health` thread runs every active probe
+    // (E3), idle when no backend has `active` health. Like the JWKS
+    // refresher, its event lines go through the event queue.
+    let health = match HealthProbes::start(telemetry.clone()) {
+        Ok(health) => health,
+        Err(_) => {
+            output::problems(
+                run.output,
+                &[Problem::new(
+                    HEALTH_UNAVAILABLE,
+                    "",
+                    "cannot start the upstream health thread",
+                )],
+            );
+            return exit::IO;
+        }
+    };
     let first = Generation::new(snapshot);
     jwks.add(first.snapshot.policies().jwks_sources());
+    health.add(first.snapshot.probe_targets());
     let store = Arc::new(SnapshotStore::new_shared(Arc::clone(&first.snapshot)));
     let tracker = Arc::new(GenerationTracker::new(first));
-    let telemetry = run.telemetry;
     if spawn_janitor(Arc::clone(&tracker), telemetry.clone()).is_err() {
         output::problems(
             run.output,
@@ -479,6 +510,7 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
         shutting_down: Arc::clone(&admin_state.shutting_down),
         initial_sha256: run.sha256,
         jwks: Arc::clone(&jwks),
+        health: Arc::clone(&health),
     }));
     let _ = admin_state.listeners.set(json!(listeners));
     let _ = admin_state.reloader.set(Arc::clone(&reloader));
@@ -527,6 +559,15 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
                 })
                 .collect()
         },
+    );
+    // Read from the active generation at scrape time (E3 §7). The rows come
+    // merged per address, in backend-id then configuration order.
+    let health_store = Arc::clone(&store);
+    metrics.register_pair_gauge(
+        "upstream_endpoint_healthy",
+        "1 when an endpoint of a backend with health is usable, else 0 (unhealthy, ejected or half-open), in the active generation.",
+        ("backend", "endpoint"),
+        move || health_store.load().health().gauge(Instant::now()),
     );
     let queue_store = Arc::clone(&store);
     metrics.register_gauge(
@@ -662,6 +703,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
         Ok(started) => started,
         Err(problem) => return fail(args.output, problem),
     };
+    telemetry.metrics().backends_published(first.backend_ids());
     let admin = Arc::new(admin::AdminState::new(CAPABILITIES.to_vec(), None));
     serve_generation(
         first,

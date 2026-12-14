@@ -113,6 +113,9 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
         if let Some(ca) = &b.tls.ca_file {
             c.length(&format!("{p}/tls/ca_file"), ca, 1, 512);
         }
+        if let Some(health) = &b.health {
+            check_health(&mut c, &format!("{p}/health"), health);
+        }
     }
 
     c.min_items("/spec/routes", spec.routes.len(), 1);
@@ -241,6 +244,107 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
     c.problems
 }
 
+/// `backends[].health` (E3): ranges, lengths and patterns. The four
+/// cross-field rules live in `compile.rs`.
+fn check_health(c: &mut Checker, p: &str, health: &BackendHealth) {
+    if health.active.is_none() && health.passive.is_none() {
+        c.problem(p, "must set active, passive or both");
+    }
+    if let Some(a) = &health.active {
+        let ap = format!("{p}/active");
+        c.opt_range(&format!("{ap}/interval_ms"), a.interval_ms, 1000, 300_000);
+        c.opt_range(&format!("{ap}/timeout_ms"), a.timeout_ms, 100, 60_000);
+        c.opt_range(
+            &format!("{ap}/healthy_threshold"),
+            a.healthy_threshold,
+            1,
+            10,
+        );
+        c.opt_range(
+            &format!("{ap}/unhealthy_threshold"),
+            a.unhealthy_threshold,
+            1,
+            10,
+        );
+        if let Some(path) = &a.path {
+            let pointer = format!("{ap}/path");
+            c.length(&pointer, path, 1, 256);
+            if !probe_path_ok(path) {
+                c.problem(
+                    &pointer,
+                    "must start with / and contain only visible ASCII characters other than #",
+                );
+            }
+        }
+        if let Some(status) = &a.expected_status {
+            c.opt_range(&format!("{ap}/expected_status/min"), status.min, 100, 599);
+            c.opt_range(&format!("{ap}/expected_status/max"), status.max, 100, 599);
+        }
+        if let Some(host) = &a.host {
+            let pointer = format!("{ap}/host");
+            c.length(&pointer, host, 1, 255);
+            if !probe_host_ok(host) {
+                c.problem(
+                    &pointer,
+                    "must be a DNS name or IPv4 address with an optional port",
+                );
+            }
+        }
+    }
+    if let Some(q) = &health.passive {
+        let qp = format!("{p}/passive");
+        c.opt_range(
+            &format!("{qp}/consecutive_failures"),
+            q.consecutive_failures,
+            1,
+            100,
+        );
+        c.opt_range(&format!("{qp}/ejection_ms"), q.ejection_ms, 1000, 3_600_000);
+        c.opt_range(
+            &format!("{qp}/max_ejection_ms"),
+            q.max_ejection_ms,
+            1000,
+            3_600_000,
+        );
+        c.opt_range(
+            &format!("{qp}/half_open_requests"),
+            q.half_open_requests,
+            1,
+            100,
+        );
+    }
+    c.opt_range(
+        &format!("{p}/max_ejected_percent"),
+        health.max_ejected_percent,
+        0,
+        100,
+    );
+}
+
+/// `^/[!-"$-~]{0,255}$` without the length: `/`, then visible ASCII other
+/// than `#`.
+fn probe_path_ok(path: &str) -> bool {
+    path.starts_with('/')
+        && path
+            .bytes()
+            .all(|b| (b'!'..=b'~').contains(&b) && b != b'#')
+}
+
+/// `^[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$`.
+fn probe_host_ok(host: &str) -> bool {
+    let (name, port) = match host.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    let name_ok = (1..=253).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    let port_ok =
+        port.is_none_or(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
+    name_ok && port_ok
+}
+
 #[derive(Default)]
 struct Checker {
     problems: Vec<Problem>,
@@ -280,6 +384,12 @@ impl Checker {
     fn range(&mut self, pointer: &str, value: u64, min: u64, max: u64) {
         if value < min || value > max {
             self.problem(pointer, &format!("must be between {min} and {max}"));
+        }
+    }
+
+    fn opt_range(&mut self, pointer: &str, value: Option<u64>, min: u64, max: u64) {
+        if let Some(value) = value {
+            self.range(pointer, value, min, max);
         }
     }
 

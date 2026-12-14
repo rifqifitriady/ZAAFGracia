@@ -16,7 +16,8 @@ use serde_json::json;
 
 use crate::capability::{startup_warnings, unavailable_capabilities};
 use crate::events::{Level, Telemetry, emit};
-use crate::generation::{GenerationTracker, Prepared, guarded, wait_for_jwks};
+use crate::generation::{GenerationTracker, Prepared, Reset, guarded, wait_for_jwks};
+use crate::health::HealthProbes;
 use crate::jwks_refresh::JwksRefreshers;
 use crate::restart::restart_required;
 use crate::snapshot::{Snapshot, SnapshotStore};
@@ -144,6 +145,10 @@ pub struct ReloaderParts {
     /// The process-wide JWKS refresher; every prepared generation's caches
     /// are added to it (a carried-over cache already has its task).
     pub jwks: Arc<JwksRefreshers>,
+    /// The process-wide probe scheduler (E3). Every published generation's
+    /// endpoints with `active` health are registered with it; a
+    /// carried-over endpoint already has its task.
+    pub health: Arc<HealthProbes>,
 }
 
 struct State {
@@ -165,6 +170,7 @@ pub struct Reloader {
     ready: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
     jwks: Arc<JwksRefreshers>,
+    health: Arc<HealthProbes>,
     running: Mutex<()>,
     /// The thread of a prepare that outlived its deadline. While it runs,
     /// every reload is `busy`: at most one such thread exists, it never
@@ -230,6 +236,7 @@ impl Reloader {
             ready: parts.ready,
             shutting_down: parts.shutting_down,
             jwks: parts.jwks,
+            health: parts.health,
             running: Mutex::new(()),
             stuck_prepare: Mutex::new(None),
             state: Mutex::new(State {
@@ -396,16 +403,16 @@ impl Reloader {
         guarded("config_published", || {
             self.telemetry.config_published(snapshot.config())
         });
+        // Only now, once published: a candidate refused earlier never
+        // probes. After `config_published`, which tells the metrics registry
+        // the new backend ids, so a first probe sample is never dropped.
+        self.health.add(snapshot.probe_targets());
         // One `state_reset` event line per reset, through the level-filtered
         // event queue. The telemetry hook is told too; the gateway's own
         // implementation counts nothing (no metric), so the line is the only
         // record.
         for reset in &prepared.resets {
-            emit(
-                Level::Info,
-                "state_reset",
-                json!({ "kind": reset.kind, "id": reset.id }),
-            );
+            emit(Level::Info, "state_reset", state_reset_fields(reset));
             guarded("state_reset", || {
                 self.telemetry.state_reset(reset.kind, &reset.id)
             });
@@ -491,6 +498,16 @@ impl Reloader {
     }
 }
 
+/// Fields of a `state_reset` line: `kind` and `id`, plus `endpoint` (the
+/// address as written) for an `upstream_health` reset only.
+fn state_reset_fields(reset: &Reset) -> serde_json::Value {
+    let mut fields = json!({ "kind": reset.kind, "id": reset.id });
+    if let Some(endpoint) = &reset.endpoint {
+        fields["endpoint"] = json!(endpoint);
+    }
+    fields
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,6 +544,7 @@ mod tests {
             shutting_down: Arc::new(AtomicBool::new(false)),
             initial_sha256: "first".into(),
             jwks: JwksRefreshers::start().unwrap(),
+            health: HealthProbes::start(Arc::new(NoTelemetry)).unwrap(),
         }
     }
 
@@ -604,5 +622,27 @@ mod tests {
             ReloadOutcome::Internal
         ));
         assert_eq!(reloader.active().generation, 1);
+    }
+
+    #[test]
+    fn a_health_reset_line_names_its_endpoint_and_a_policy_reset_does_not() {
+        let health = Reset {
+            kind: "upstream_health",
+            id: "echo".into(),
+            endpoint: Some("127.0.0.1:9000".into()),
+        };
+        assert_eq!(
+            state_reset_fields(&health),
+            json!({ "kind": "upstream_health", "id": "echo", "endpoint": "127.0.0.1:9000" })
+        );
+        let policy = Reset {
+            kind: "rate_limit",
+            id: "ip".into(),
+            endpoint: None,
+        };
+        assert_eq!(
+            state_reset_fields(&policy),
+            json!({ "kind": "rate_limit", "id": "ip" })
+        );
     }
 }
