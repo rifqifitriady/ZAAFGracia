@@ -56,9 +56,12 @@ def apply_result(node_id: str, snapshot: pb.Snapshot, *, ack: bool = True,
 class FakeNode:
     """Opens `Connect` at once and sends `first` (a Hello unless the test says otherwise)."""
 
-    def __init__(self, port: int, ca_file: Path, cert_file: Path, key_file: Path, first: pb.NodeMessage | None) -> None:
+    def __init__(
+        self, port: int, ca_file: Path, cert_file: Path, key_file: Path, first: pb.NodeMessage | None, *, host: str = "127.0.0.1"
+    ) -> None:
+        """`host` as gRPC targets want it: an IPv6 literal in brackets."""
         credentials = grpc.ssl_channel_credentials(ca_file.read_bytes(), key_file.read_bytes(), cert_file.read_bytes())
-        self.channel = grpc.secure_channel(f"127.0.0.1:{port}", credentials)
+        self.channel = grpc.secure_channel(f"{host}:{port}", credentials)
         self._outbound: queue.Queue[pb.NodeMessage | None] = queue.Queue()
         self.inbox: queue.Queue[pb.ControlMessage | None] = queue.Queue()
         if first is not None:

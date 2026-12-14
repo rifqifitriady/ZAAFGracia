@@ -272,6 +272,8 @@ def test_the_distributor_section_is_optional_and_gets_its_defaults(files: dict[s
     assert (d.tls_cert_file, d.tls_key_file, d.client_ca_file) == (files["cert"], files["key"], files["ca"])
     zero = parse_settings(config(files, distributor=distributor(files, listen={"address": "0.0.0.0:0"}, health_address="[::1]:0"))).distributor
     assert zero is not None and (zero.host, zero.port, zero.health_host, zero.health_port) == ("0.0.0.0", 0, "::1", 0)
+    v6 = parse_settings(config(files, distributor=distributor(files, listen={"address": "[::]:8471"}, health_address="[::1]:8472"))).distributor
+    assert v6 is not None and (v6.host, v6.port, v6.health_host, v6.health_port) == ("::", 8471, "::1", 8472)
 
 
 @pytest.mark.parametrize(
@@ -285,6 +287,11 @@ def test_the_distributor_section_is_optional_and_gets_its_defaults(files: dict[s
         ({"listen": {"address": ":8471"}}, "distributor.listen.address"),
         ({"health_address": "nope"}, "distributor.health_address"),
         ({"health_address": "a b:8472"}, "distributor.health_address"),
+        # IPv6 hosts are bracketed literals: a bare one is ambiguous and never bound as written.
+        ({"listen": {"address": "::1:8471"}}, "distributor.listen.address"),
+        ({"listen": {"address": "[localhost]:8471"}}, "distributor.listen.address"),
+        ({"listen": {"address": "[127.0.0.1]:8471"}}, "distributor.listen.address"),
+        ({"health_address": "::1:8472"}, "distributor.health_address"),
         ({"client_ca_file": "/nonexistent/ca.pem"}, "distributor.client_ca_file"),
     ],
 )

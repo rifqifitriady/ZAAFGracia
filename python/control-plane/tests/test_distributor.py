@@ -501,3 +501,37 @@ def test_a_second_distributor_cannot_share_the_port(start_distributor: Start, ma
             running.call(start())
     finally:
         running.call(second.stop())
+
+
+# --- addresses -----------------------------------------------------------------------------------
+
+
+def test_an_ipv6_listen_address_binds_and_serves(
+    start_distributor: Start, make_settings: Callable[..., Any], test_ca: TestCa, payments: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`[::1]:0` for both listeners: the gRPC target keeps its brackets, and the bound ports are the
+    ones reported."""
+    server = test_ca.issue("distributor-v6", ["::1"])
+    server.key_file.chmod(0o600)
+    section = {
+        "listen": {"address": "[::1]:0"},
+        "health_address": "[::1]:0",
+        "tls_cert_file": str(server.cert_file),
+        "tls_key_file": str(server.key_file),
+        "client_ca_file": str(test_ca.ca_file),
+    }
+    running = start_distributor(settings=make_settings(distributor=section))
+    listening = [json.loads(line) for line in capsys.readouterr().err.splitlines() if '"event":"distributor_listening"' in line]
+    assert [event["port"] for event in listening] == [running.port] and running.port > 0
+    publish_document(running.distributor.settings.dsn, payments, doc(1))
+    cert = test_ca.issue_client("edge-1-v6", ["zaaf://node/edge-1"])
+    node = FakeNode(running.port, test_ca.ca_file, cert.cert_file, cert.key_file, hello("edge-1"), host="[::1]")
+    try:
+        assert node.snapshot().revision.generation == 1
+    finally:
+        node.close()
+    health_port = running.distributor.health_port
+    assert health_port
+    with socket.create_connection(("::1", health_port), timeout=5) as conn:
+        conn.sendall(b"GET /health/live HTTP/1.1\r\nhost: x\r\n\r\n")
+        assert conn.recv(4096).startswith(b"HTTP/1.1 200 ")

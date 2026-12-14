@@ -52,6 +52,12 @@ class ListenUnavailable(Exception):
     """The gRPC or the health address could not be bound."""
 
 
+def grpc_address(host: str, port: int) -> str:
+    """A gRPC bind target: an IPv6 literal keeps its brackets (`[::1]:8471`). The settings hold the
+    bare host, which is what asyncio wants for the health listener."""
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 class Distributor:
     """`listen=False` is the consumer's test hook: no LISTEN connection, only the 5 s poll."""
 
@@ -107,7 +113,7 @@ class Distributor:
                 require_client_auth=True,
             )
             try:
-                self.port = server.add_secure_port(f"{self.config.host}:{self.config.port}", credentials)
+                self.port = server.add_secure_port(grpc_address(self.config.host, self.config.port), credentials)
             except RuntimeError:
                 raise ListenUnavailable("distributor.listen.address") from None
             await server.start()
