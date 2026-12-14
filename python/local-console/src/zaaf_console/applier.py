@@ -172,6 +172,7 @@ class Applier:
         self._results: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._adopted: dict[str, bytes] = {}  # adopt replays return the adopted bytes too
         self._running: str | None = None
+        self._claimed: set[str] = set()  # accepted by the API, not yet finished or refused (see `claim`)
         self._started_at = 0.0  # time.monotonic() when the running operation took the lock (duration_ms)
         self._reconciled = False
 
@@ -187,8 +188,20 @@ class Applier:
         return self._results.get(operation_id)
 
     def in_flight(self, operation_id: str) -> bool:
-        """True while that operation runs (U3-api-contract §2: 409 `apply_in_progress`, not 404)."""
-        return self._running == operation_id
+        """True while that operation is claimed or runs (U3-api-contract §2: 409 `apply_in_progress`, not 404)."""
+        return self._running == operation_id or operation_id in self._claimed
+
+    def claim(self, operation_id: str) -> bool:
+        """Registers an operation the API accepted, before its slow steps (re-auth hashing, `gatewayd check`,
+        reload), so a poll in that window is 409 and never 404 ("nothing written"). False when it is already
+        in flight. The caller must `release` it when the request ends; a stored outcome outlives the claim."""
+        if self.in_flight(operation_id):
+            return False
+        self._claimed.add(operation_id)
+        return True
+
+    def release(self, operation_id: str) -> None:
+        self._claimed.discard(operation_id)
 
     def stored_outcome(self, operation_id: str) -> dict[str, Any] | None:
         """The stored outcome from memory, else rebuilt from the audit log (after a restart or eviction).
