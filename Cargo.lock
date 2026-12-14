@@ -660,10 +660,19 @@ dependencies = [
  "gateway-config",
  "gateway-lua",
  "gateway-policy",
+ "gateway-telemetry",
+ "log",
  "openssl",
  "pingora",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "gateway-telemetry"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -673,8 +682,12 @@ dependencies = [
  "clap",
  "gateway-config",
  "gateway-runtime",
+ "gateway-telemetry",
+ "httparse",
+ "openssl",
  "pingora",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

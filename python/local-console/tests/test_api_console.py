@@ -68,7 +68,7 @@ def test_context(client) -> None:
         "mode": "local",
         "source": "file",
         "runtime_connected": False,
-        "capabilities": {"validate": True, "explain": True, "apply": False},
+        "capabilities": {"validate": True, "explain": True, "apply": {"enabled": False, "reason": "not_configured"}},
         "user": "admin",
     }
 

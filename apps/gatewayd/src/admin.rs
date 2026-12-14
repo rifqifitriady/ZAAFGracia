@@ -1,0 +1,981 @@
+//! The admin Unix socket (spec §3.1): `GET /health/live`, `GET /health/ready`,
+//! `GET /v1/status`, `POST /v1/reload`. A minimal HTTP/1.1 server on its own
+//! threads (not a Pingora service: Pingora's UDS bind deletes whatever file
+//! the path names). Access control is the socket file's permissions: mode
+//! 0660, the process group.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use gateway_config::Problem;
+use gateway_runtime::{ReloadOutcome, Reloader, Trigger};
+use serde_json::{Value, json};
+
+pub const ADMIN_UNAVAILABLE: &str = "ADMIN_UNAVAILABLE";
+const POINTER: &str = "/spec/admin/socket_path";
+/// Largest request head the admin server reads.
+pub const MAX_HEAD_BYTES: usize = 8 * 1024;
+/// Read and write timeout per connection; the whole request head must arrive
+/// within it.
+pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Connections served at once; more get 503 `busy`.
+pub const MAX_CONNECTIONS: usize = 8;
+/// After a reply the server half-closes and drains what the client still
+/// sends, for at most this long and this many bytes. Closing a socket with
+/// unread data makes Linux reset the connection, which can discard the reply.
+const LINGER: Duration = Duration::from_secs(1);
+const LINGER_BYTES: usize = 64 * 1024;
+/// The accept thread's own drain after a `busy` reply: what has already
+/// arrived, at most this many bytes and this long.
+const BUSY_DRAIN_BYTES: usize = 4 * 1024;
+const BUSY_DRAIN: Duration = Duration::from_millis(50);
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The bound admin socket. The file is removed when this drops.
+pub struct AdminSocket {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+impl Drop for AdminSocket {
+    fn drop(&mut self) {
+        let is_socket = std::fs::symlink_metadata(&self.path)
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false);
+        if is_socket {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn unavailable(message: impl Into<String>) -> Problem {
+    Problem::new(ADMIN_UNAVAILABLE, POINTER, message)
+}
+
+/// Binds the admin socket: the directory must exist and not be writable by
+/// every user; a stale socket file is replaced; a live socket or any other
+/// file is refused. Binds inside a private 0700 directory, sets mode 0660,
+/// then renames the socket into place, so it is never reachable by other
+/// users with wider permissions.
+pub fn bind(path: &Path) -> Result<AdminSocket, Problem> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match std::fs::metadata(parent) {
+        Ok(meta) if meta.is_dir() => {
+            if meta.mode() & 0o002 != 0 {
+                return Err(unavailable(
+                    "the admin socket's directory must not be writable by every user",
+                ));
+            }
+        }
+        _ => return Err(unavailable("the admin socket's directory does not exist")),
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(path) {
+            Ok(_) => return Err(unavailable("another process is serving this admin socket")),
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => std::fs::remove_file(path)
+                .map_err(|e| {
+                    unavailable(format!("cannot replace a stale admin socket: {}", e.kind()))
+                })?,
+            Err(e) => {
+                return Err(unavailable(format!(
+                    "cannot check the admin socket: {}",
+                    e.kind()
+                )));
+            }
+        },
+        Ok(_) => {
+            return Err(unavailable(
+                "the admin socket path exists and is not a socket",
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(unavailable(format!(
+                "cannot check the admin socket: {}",
+                e.kind()
+            )));
+        }
+    }
+    // Bind inside a fresh 0700 directory next to the target, so nobody else
+    // can reach the socket while its mode still follows the umask (0777 &
+    // !umask); then chmod 0660 and rename it out. The directory's mode is
+    // fixed at creation and the umask can only clear bits of it.
+    let staging = parent.join(format!(".gatewayd-admin.{}", std::process::id()));
+    if std::fs::symlink_metadata(&staging).is_ok() {
+        // Left behind by an earlier process with this pid that died mid-bind.
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staging)
+        .map_err(|e| unavailable(format!("cannot bind the admin socket: {}", e.kind())))?;
+    let temporary = staging.join("socket");
+    let bound = UnixListener::bind(&temporary).and_then(|listener| {
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o660))?;
+        std::fs::rename(&temporary, path)?;
+        Ok(listener)
+    });
+    let _ = std::fs::remove_file(&temporary);
+    let _ = std::fs::remove_dir(&staging);
+    let listener =
+        bound.map_err(|e| unavailable(format!("cannot bind the admin socket: {}", e.kind())))?;
+    Ok(AdminSocket {
+        listener,
+        path: path.to_path_buf(),
+    })
+}
+
+/// What the admin endpoints read.
+pub struct AdminState {
+    pub reloader: Arc<Reloader>,
+    pub ready: Arc<AtomicBool>,
+    pub shutting_down: Arc<AtomicBool>,
+    /// `[{ "id", "address" }]` of the listeners.
+    pub listeners: Value,
+    /// Names of the enforced capabilities.
+    pub capabilities: Vec<&'static str>,
+}
+
+/// The running admin server; dropping it removes the socket file.
+pub struct AdminServer {
+    _socket: AdminSocket,
+}
+
+/// Starts the accept thread (`admin`). Each connection is served on its own
+/// thread (`admin-conn`), at most `MAX_CONNECTIONS` at once.
+pub fn serve(socket: AdminSocket, state: Arc<AdminState>) -> std::io::Result<AdminServer> {
+    let listener = socket.listener.try_clone()?;
+    std::thread::Builder::new()
+        .name("admin".into())
+        .spawn(move || accept_loop(listener, state))?;
+    Ok(AdminServer { _socket: socket })
+}
+
+/// Holds one of the `MAX_CONNECTIONS` slots until dropped (also on panic).
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn accept_loop(listener: UnixListener, state: Arc<AdminState>) {
+    let active = Arc::new(AtomicUsize::new(0));
+    loop {
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(_) => {
+                // EMFILE and friends: back off instead of spinning.
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            // Never wait on the client from the accept thread: write the
+            // reply, half-close and drain only what has already arrived.
+            let _ =
+                stream.write_all(&problem(503, "busy", "too many admin connections", &[]).bytes());
+            let _ = stream.shutdown(Shutdown::Write);
+            if stream.set_nonblocking(true).is_ok() {
+                // Bounded by bytes and time: a client that keeps streaming
+                // must not hold the accept thread.
+                let mut sink = [0u8; 1024];
+                let mut drained = 0;
+                let until = Instant::now() + BUSY_DRAIN;
+                while drained < BUSY_DRAIN_BYTES && Instant::now() < until {
+                    match stream.read(&mut sink) {
+                        Ok(n) if n > 0 => drained += n,
+                        _ => break,
+                    }
+                }
+            }
+            continue;
+        }
+        let slot = Slot(Arc::clone(&active));
+        let state = Arc::clone(&state);
+        let spawned = std::thread::Builder::new()
+            .name("admin-conn".into())
+            .spawn(move || {
+                let _slot = slot;
+                handle(stream, &state);
+            });
+        // A failed spawn drops the closure, and with it the slot.
+        drop(spawned);
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+}
+
+enum Head {
+    Complete(Request),
+    Partial,
+    Reject(u16, &'static str),
+}
+
+fn parse_head(bytes: &[u8]) -> Head {
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut request = httparse::Request::new(&mut headers);
+    match request.parse(bytes) {
+        Ok(httparse::Status::Complete(_)) => {
+            for header in request.headers.iter() {
+                let body = header.name.eq_ignore_ascii_case("transfer-encoding")
+                    || (header.name.eq_ignore_ascii_case("content-length") && header.value != b"0");
+                if body {
+                    return Head::Reject(400, "body_not_allowed");
+                }
+            }
+            Head::Complete(Request {
+                method: request.method.unwrap_or("").to_string(),
+                path: request.path.unwrap_or("").to_string(),
+            })
+        }
+        Ok(httparse::Status::Partial) => Head::Partial,
+        Err(_) => Head::Reject(400, "bad_request"),
+    }
+}
+
+/// Reads one request head, which must be complete within `IO_TIMEOUT` of
+/// `started` (a client that trickles bytes does not extend it). `None` when
+/// the client went away or ran out of time.
+fn read_head(stream: &mut UnixStream, started: Instant) -> Option<Result<Request, Response>> {
+    let mut buffer = vec![0u8; MAX_HEAD_BYTES];
+    let mut length = 0;
+    loop {
+        if length == buffer.len() {
+            return Some(Err(problem(
+                431,
+                "head_too_large",
+                "the request head is too large",
+                &[],
+            )));
+        }
+        let remaining = IO_TIMEOUT.checked_sub(started.elapsed())?;
+        stream
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+            .ok()?;
+        let read = stream.read(&mut buffer[length..]).ok()?;
+        if read == 0 {
+            return None;
+        }
+        length += read;
+        match parse_head(&buffer[..length]) {
+            Head::Complete(request) => return Some(Ok(request)),
+            Head::Partial => continue,
+            Head::Reject(status, code) => {
+                return Some(Err(problem(
+                    status,
+                    code,
+                    "the request is not acceptable",
+                    &[],
+                )));
+            }
+        }
+    }
+}
+
+fn handle(mut stream: UnixStream, state: &AdminState) {
+    let started = Instant::now();
+    let response = match read_head(&mut stream, started) {
+        None => return,
+        Some(Err(response)) => response,
+        Some(Ok(request)) => route(&request, state),
+    };
+    // Only the first request of a connection is answered: Connection: close.
+    if stream.write_all(&response.bytes()).is_ok() {
+        linger(&mut stream);
+    }
+}
+
+/// Half-closes the write side, then drains the read side (bounded in time and
+/// bytes) so closing does not reset the connection under the reply.
+fn linger(stream: &mut UnixStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let started = Instant::now();
+    let mut drained = 0;
+    let mut sink = [0u8; 4096];
+    while drained < LINGER_BYTES {
+        let Some(remaining) = LINGER.checked_sub(started.elapsed()) else {
+            return;
+        };
+        if stream
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+            .is_err()
+        {
+            return;
+        }
+        match stream.read(&mut sink) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => drained += n,
+        }
+    }
+}
+
+/// The method each known path accepts.
+fn allowed(path: &str) -> Option<&'static str> {
+    match path {
+        "/health/live" | "/health/ready" | "/v1/status" => Some("GET"),
+        "/v1/reload" => Some("POST"),
+        _ => None,
+    }
+}
+
+fn route(request: &Request, state: &AdminState) -> Response {
+    match allowed(&request.path) {
+        None => problem(404, "not_found", "no such admin endpoint", &[]),
+        Some(method) if method != request.method => {
+            let mut response = problem(405, "method_not_allowed", "method not allowed here", &[]);
+            response.allow = Some(method);
+            response
+        }
+        Some(_) => match request.path.as_str() {
+            "/health/live" => Response::json(200, json!({ "live": true })),
+            "/health/ready" => ready(state),
+            "/v1/status" => Response::json(200, status(state)),
+            _ => reload(state),
+        },
+    }
+}
+
+fn ready(state: &AdminState) -> Response {
+    let mut reasons = Vec::new();
+    if !state.ready.load(Ordering::SeqCst) {
+        reasons.push("listeners_not_accepting");
+    }
+    if state.shutting_down.load(Ordering::SeqCst) {
+        reasons.push("shutting_down");
+    }
+    if reasons.is_empty() {
+        Response::json(200, json!({ "ready": true }))
+    } else {
+        Response::json(503, json!({ "ready": false, "reasons": reasons }))
+    }
+}
+
+fn status(state: &AdminState) -> Value {
+    let active = state.reloader.active();
+    let retained: Vec<Value> = state
+        .reloader
+        .tracker()
+        .retained()
+        .iter()
+        .map(|r| json!({ "generation": r.generation, "pinned": r.pinned, "draining": r.draining }))
+        .collect();
+    let last = state.reloader.last().map(|r| {
+        json!({
+            "at_ms": r.at_ms,
+            "trigger": r.trigger.as_str(),
+            "result": r.result,
+            "problems": r.problems,
+        })
+    });
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "generation": active.generation,
+        "config_sha256": active.config_sha256,
+        "activated_at_ms": active.activated_at_ms,
+        "ready": state.ready.load(Ordering::SeqCst) && !state.shutting_down.load(Ordering::SeqCst),
+        "shutting_down": state.shutting_down.load(Ordering::SeqCst),
+        "listeners": state.listeners,
+        "retained_generations": retained,
+        "last_reload": last,
+        "capabilities": state.capabilities,
+    })
+}
+
+fn reload(state: &AdminState) -> Response {
+    match state.reloader.reload(Trigger::Admin, false) {
+        ReloadOutcome::Applied {
+            generation,
+            previous,
+            changed,
+            warnings,
+        } => Response::json(
+            200,
+            json!({ "generation": generation, "previous": previous, "changed": changed, "warnings": warnings }),
+        ),
+        ReloadOutcome::Invalid(problems) => problem(
+            422,
+            "CONFIG_INVALID",
+            "the configuration was not applied",
+            &problems,
+        ),
+        ReloadOutcome::RestartRequired(problems) => problem(
+            409,
+            "RESTART_REQUIRED",
+            "these changes need a restart",
+            &problems,
+        ),
+        ReloadOutcome::Busy => problem(409, "reload_in_progress", "another reload is running", &[]),
+        ReloadOutcome::NotReady => problem(503, "not_ready", "the gateway is still starting", &[]),
+        ReloadOutcome::ShuttingDown => {
+            problem(503, "shutting_down", "the gateway is shutting down", &[])
+        }
+        ReloadOutcome::Timeout => problem(
+            504,
+            "prepare_timeout",
+            "preparing the configuration took too long",
+            &[],
+        ),
+        ReloadOutcome::Internal => problem(500, "internal", "the reload failed unexpectedly", &[]),
+    }
+}
+
+struct Response {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+    allow: Option<&'static str>,
+}
+
+impl Response {
+    fn json(status: u16, body: Value) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            body: body.to_string().into_bytes(),
+            allow: None,
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\ncache-control: no-store\r\nconnection: close\r\n",
+            self.status,
+            reason(self.status),
+            self.content_type,
+            self.body.len()
+        );
+        if let Some(allow) = self.allow {
+            head.push_str(&format!("allow: {allow}\r\n"));
+        }
+        head.push_str("\r\n");
+        let mut bytes = head.into_bytes();
+        bytes.extend_from_slice(&self.body);
+        bytes
+    }
+}
+
+fn problem(status: u16, code: &str, title: &str, errors: &[Problem]) -> Response {
+    let body = json!({
+        "type": "about:blank",
+        "title": title,
+        "status": status,
+        "code": code,
+        "request_id": format!("admin-{}", NEXT_ID.fetch_add(1, Ordering::SeqCst)),
+        "errors": errors,
+    });
+    Response {
+        content_type: "application/problem+json",
+        ..Response::json(status, body)
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        422 => "Unprocessable Content",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Status",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+
+    fn private_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zaaf-admin-test-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn binds_with_mode_0660_and_refuses_a_live_socket() {
+        let dir = private_dir();
+        let path = dir.join("admin.sock");
+        let socket = bind(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660);
+        let problem = bind(&path).err().unwrap();
+        assert_eq!(
+            (problem.code, problem.pointer.as_str()),
+            (ADMIN_UNAVAILABLE, POINTER)
+        );
+        drop(socket);
+        assert!(!path.exists(), "the socket file is removed on drop");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn binding_leaves_no_staging_directory_behind() {
+        let dir = private_dir();
+        let path = dir.join("admin.sock");
+        let socket = bind(&path).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("admin.sock")]);
+        drop(socket);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stale_socket_is_replaced() {
+        let dir = private_dir();
+        let path = dir.join("admin.sock");
+        // A socket file nobody listens on.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        let socket = bind(&path).unwrap();
+        assert!(UnixStream::connect(&path).is_ok());
+        drop(socket);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_regular_file_and_a_world_writable_directory() {
+        let dir = private_dir();
+        let file = dir.join("admin.sock");
+        std::fs::write(&file, b"keep me").unwrap();
+        assert_eq!(bind(&file).err().unwrap().code, ADMIN_UNAVAILABLE);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep me", "never deleted");
+        let open = dir.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let problem = bind(&open.join("admin.sock")).err().unwrap();
+        assert!(!problem.message.contains("open"), "no path in messages");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parses_heads_and_rejects_bodies_oversize_heads_and_garbage() {
+        let parse = |bytes: &[u8]| parse_head(bytes);
+        assert!(
+            matches!(parse(b"GET /health/live HTTP/1.1\r\n\r\n"), Head::Complete(r) if r.method == "GET" && r.path == "/health/live")
+        );
+        assert!(matches!(parse(b"GET /health/li"), Head::Partial));
+        assert!(matches!(
+            parse(b"POST /v1/reload HTTP/1.1\r\ncontent-length: 3\r\n\r\nabc"),
+            Head::Reject(400, "body_not_allowed")
+        ));
+        assert!(matches!(
+            parse(b"POST /v1/reload HTTP/1.1\r\nContent-Length: 0\r\n\r\n"),
+            Head::Complete(_)
+        ));
+        assert!(matches!(
+            parse(b"\x00\x01 nonsense\r\n\r\n"),
+            Head::Reject(400, "bad_request")
+        ));
+    }
+
+    #[test]
+    fn routes_methods_and_unknown_paths() {
+        assert_eq!(allowed("/health/live"), Some("GET"));
+        assert_eq!(allowed("/v1/reload"), Some("POST"));
+        assert_eq!(allowed("/nope"), None);
+    }
+
+    // ---- end-to-end tests over a real socket and a real Reloader ----
+
+    use gateway_runtime::{
+        Generation, GenerationTracker, JwksRefreshers, Loaded, NoTelemetry, ReloaderParts,
+        Snapshot, SnapshotStore, prepare_generation,
+    };
+
+    const MINIMAL: &str = include_str!("../../../examples/standalone/gateway-minimal.json");
+
+    struct Rig {
+        dir: PathBuf,
+        socket: PathBuf,
+        config: PathBuf,
+        ready: Arc<AtomicBool>,
+        shutting_down: Arc<AtomicBool>,
+        _server: AdminServer,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn rig() -> Rig {
+        let dir = private_dir();
+        let config = dir.join("gateway.json");
+        std::fs::write(&config, MINIMAL).unwrap();
+        let load = |path: &Path| crate::config_file::load(path).map_err(|e| e.problems);
+        let first = Snapshot::prepare(load(&config).unwrap(), 1).unwrap();
+        let generation = Generation::new(first);
+        let store = Arc::new(SnapshotStore::new_shared(Arc::clone(&generation.snapshot)));
+        let tracker = Arc::new(GenerationTracker::new(generation));
+        let ready = Arc::new(AtomicBool::new(true));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let reloader = Arc::new(Reloader::new(ReloaderParts {
+            path: config.clone(),
+            loader: Box::new(move |path| {
+                load(path).map(|config| Loaded {
+                    config,
+                    sha256: "abc".into(),
+                })
+            }),
+            prepare: Box::new(prepare_generation),
+            prepare_timeout: Duration::from_secs(30),
+            store,
+            tracker,
+            telemetry: Arc::new(NoTelemetry),
+            ready: Arc::clone(&ready),
+            shutting_down: Arc::clone(&shutting_down),
+            initial_sha256: "abc".into(),
+            jwks: JwksRefreshers::start().unwrap(),
+        }));
+        let state = Arc::new(AdminState {
+            reloader,
+            ready: Arc::clone(&ready),
+            shutting_down: Arc::clone(&shutting_down),
+            listeners: json!([{ "id": "http", "address": "127.0.0.1:8080" }]),
+            capabilities: vec!["jwt"],
+        });
+        let socket = dir.join("admin.sock");
+        let server = serve(bind(&socket).unwrap(), state).unwrap();
+        Rig {
+            dir,
+            socket,
+            config,
+            ready,
+            shutting_down,
+            _server: server,
+        }
+    }
+
+    struct Reply {
+        status: u16,
+        head: String,
+        body: Value,
+    }
+
+    impl Reply {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.head.lines().skip(1).find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case(name).then_some(value.trim())
+            })
+        }
+    }
+
+    fn parse_reply(raw: &[u8]) -> Reply {
+        let text = String::from_utf8(raw.to_vec()).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").expect("a complete reply");
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        Reply {
+            status,
+            head: head.to_string(),
+            body: serde_json::from_str(body).unwrap_or(Value::Null),
+        }
+    }
+
+    /// Sends `raw` and reads to EOF with a generous bound. A reset (`Err`)
+    /// fails the test: the reply must survive the close.
+    fn exchange(socket: &Path, raw: &[u8]) -> Reply {
+        let mut stream = UnixStream::connect(socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        stream.write_all(raw).unwrap();
+        let mut reply = Vec::new();
+        stream
+            .read_to_end(&mut reply)
+            .expect("the reply is read to EOF, not reset");
+        parse_reply(&reply)
+    }
+
+    fn get(socket: &Path, path: &str) -> Reply {
+        exchange(
+            socket,
+            format!("GET {path} HTTP/1.1\r\nhost: admin\r\n\r\n").as_bytes(),
+        )
+    }
+
+    fn post(socket: &Path, path: &str) -> Reply {
+        exchange(
+            socket,
+            format!("POST {path} HTTP/1.1\r\nhost: admin\r\ncontent-length: 0\r\n\r\n").as_bytes(),
+        )
+    }
+
+    #[test]
+    fn health_and_status_report_the_running_gateway() {
+        let rig = rig();
+        let live = get(&rig.socket, "/health/live");
+        assert_eq!(live.status, 200);
+        assert_eq!(live.header("content-type"), Some("application/json"));
+        assert_eq!(live.header("connection"), Some("close"));
+        assert_eq!(live.body, json!({ "live": true }));
+
+        let ready = get(&rig.socket, "/health/ready");
+        assert_eq!((ready.status, ready.body), (200, json!({ "ready": true })));
+
+        let status = get(&rig.socket, "/v1/status");
+        assert_eq!(status.status, 200);
+        assert_eq!(status.body["generation"], 1);
+        assert_eq!(status.body["config_sha256"], "abc");
+        assert_eq!(status.body["ready"], true);
+        assert_eq!(status.body["shutting_down"], false);
+        assert_eq!(status.body["listeners"][0]["id"], "http");
+        assert_eq!(status.body["capabilities"], json!(["jwt"]));
+        assert_eq!(status.body["retained_generations"], json!([]));
+        assert_eq!(status.body["last_reload"], Value::Null);
+    }
+
+    #[test]
+    fn readiness_is_503_with_reasons_until_ready_and_while_shutting_down() {
+        let rig = rig();
+        rig.ready.store(false, Ordering::SeqCst);
+        let starting = get(&rig.socket, "/health/ready");
+        assert_eq!(starting.status, 503);
+        assert_eq!(
+            starting.body,
+            json!({ "ready": false, "reasons": ["listeners_not_accepting"] })
+        );
+        rig.ready.store(true, Ordering::SeqCst);
+        rig.shutting_down.store(true, Ordering::SeqCst);
+        let stopping = get(&rig.socket, "/health/ready");
+        assert_eq!(stopping.status, 503);
+        assert_eq!(
+            stopping.body,
+            json!({ "ready": false, "reasons": ["shutting_down"] })
+        );
+        assert_eq!(get(&rig.socket, "/v1/status").body["ready"], false);
+    }
+
+    #[test]
+    fn reload_applies_and_status_shows_the_retired_generation() {
+        let rig = rig();
+        let applied = post(&rig.socket, "/v1/reload");
+        assert_eq!(applied.status, 200, "{:?}", applied.body);
+        assert_eq!(applied.body["generation"], 2);
+        assert_eq!(applied.body["previous"], 1);
+        let status = get(&rig.socket, "/v1/status");
+        assert_eq!(status.body["generation"], 2);
+        assert_eq!(status.body["retained_generations"][0]["generation"], 1);
+        assert_eq!(status.body["last_reload"]["trigger"], "admin");
+        assert_eq!(status.body["last_reload"]["result"], "ok");
+    }
+
+    #[test]
+    fn failed_reloads_are_problem_json_and_keep_the_active_generation() {
+        let rig = rig();
+        // Invalid: the file is no configuration.
+        std::fs::write(&rig.config, b"{ not a config").unwrap();
+        let invalid = post(&rig.socket, "/v1/reload");
+        assert_eq!(invalid.status, 422);
+        assert_eq!(
+            invalid.header("content-type"),
+            Some("application/problem+json")
+        );
+        assert_eq!(invalid.body["code"], "CONFIG_INVALID");
+        assert_eq!(invalid.body["status"], 422);
+        assert_eq!(invalid.body["type"], "about:blank");
+        assert!(
+            invalid.body["request_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("admin-")
+        );
+        assert!(!invalid.body["errors"].as_array().unwrap().is_empty());
+        // Restart required: a listener moves.
+        std::fs::write(
+            &rig.config,
+            MINIMAL.replace("127.0.0.1:8080", "127.0.0.1:8081"),
+        )
+        .unwrap();
+        let restart = post(&rig.socket, "/v1/reload");
+        assert_eq!(restart.status, 409);
+        assert_eq!(restart.body["code"], "RESTART_REQUIRED");
+        assert_eq!(restart.body["errors"][0]["code"], "RESTART_REQUIRED");
+        // Not ready.
+        rig.ready.store(false, Ordering::SeqCst);
+        let early = post(&rig.socket, "/v1/reload");
+        assert_eq!(
+            (early.status, early.body["code"].as_str()),
+            (503, Some("not_ready"))
+        );
+        rig.ready.store(true, Ordering::SeqCst);
+        // Shutting down.
+        rig.shutting_down.store(true, Ordering::SeqCst);
+        let late = post(&rig.socket, "/v1/reload");
+        assert_eq!(
+            (late.status, late.body["code"].as_str()),
+            (503, Some("shutting_down"))
+        );
+        rig.shutting_down.store(false, Ordering::SeqCst);
+
+        let status = get(&rig.socket, "/v1/status");
+        assert_eq!(status.body["generation"], 1, "nothing was published");
+        assert_eq!(status.body["retained_generations"], json!([]));
+    }
+
+    #[test]
+    fn unknown_paths_and_wrong_methods_are_problem_json() {
+        let rig = rig();
+        let missing = get(&rig.socket, "/nope");
+        assert_eq!(
+            (missing.status, missing.body["code"].as_str()),
+            (404, Some("not_found"))
+        );
+        assert_eq!(
+            missing.header("content-type"),
+            Some("application/problem+json")
+        );
+        let wrong = post(&rig.socket, "/health/live");
+        assert_eq!(
+            (wrong.status, wrong.body["code"].as_str()),
+            (405, Some("method_not_allowed"))
+        );
+        assert_eq!(wrong.header("allow"), Some("GET"));
+        let wrong = get(&rig.socket, "/v1/reload");
+        assert_eq!(wrong.status, 405);
+        assert_eq!(wrong.header("allow"), Some("POST"));
+    }
+
+    #[test]
+    fn a_request_with_a_body_is_refused_and_the_reply_survives_the_close() {
+        let rig = rig();
+        let mut raw = b"POST /v1/reload HTTP/1.1\r\ncontent-length: 5000\r\n\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'x', 5000));
+        let refused = exchange(&rig.socket, &raw);
+        assert_eq!(refused.status, 400);
+        assert_eq!(refused.body["code"], "body_not_allowed");
+        // Nothing was reloaded.
+        assert_eq!(get(&rig.socket, "/v1/status").body["generation"], 1);
+        let chunked = exchange(
+            &rig.socket,
+            b"POST /v1/reload HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n",
+        );
+        assert_eq!(chunked.body["code"], "body_not_allowed");
+    }
+
+    #[test]
+    fn an_oversize_head_gets_431_and_garbage_gets_400() {
+        let rig = rig();
+        let mut raw = b"GET /health/live HTTP/1.1\r\nx-pad: ".to_vec();
+        raw.extend(std::iter::repeat_n(b'a', 3 * MAX_HEAD_BYTES));
+        raw.extend_from_slice(b"\r\n\r\n");
+        let big = exchange(&rig.socket, &raw);
+        assert_eq!(
+            (big.status, big.body["code"].as_str()),
+            (431, Some("head_too_large"))
+        );
+        let junk = exchange(&rig.socket, b"\x00\x01 nonsense\r\n\r\n");
+        assert_eq!(
+            (junk.status, junk.body["code"].as_str()),
+            (400, Some("bad_request"))
+        );
+    }
+
+    #[test]
+    fn a_client_that_trickles_its_head_is_cut_off_at_the_deadline() {
+        let rig = rig();
+        let mut stream = UnixStream::connect(&rig.socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let writer = stream.try_clone().unwrap();
+        let started = Instant::now();
+        // One byte a second never completes a head; a per-read timeout alone
+        // would let this run for ever.
+        let feeder = std::thread::spawn(move || {
+            let mut writer = writer;
+            for byte in b"GET /health/live HTTP/1.1\r\nx: aaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+                if writer.write_all(&[*byte]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        let elapsed = started.elapsed();
+        assert!(reply.is_empty(), "no reply to an incomplete head");
+        assert!(elapsed < Duration::from_secs(25), "closed in {elapsed:?}");
+        drop(stream);
+        feeder.join().unwrap();
+        // The server is still fine.
+        assert_eq!(get(&rig.socket, "/health/live").status, 200);
+    }
+
+    #[test]
+    fn the_ninth_connection_gets_busy_and_a_slot_frees_when_clients_leave() {
+        let rig = rig();
+        let idle: Vec<UnixStream> = (0..MAX_CONNECTIONS)
+            .map(|_| UnixStream::connect(&rig.socket).unwrap())
+            .collect();
+        let busy = {
+            let mut stream = UnixStream::connect(&rig.socket).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).unwrap();
+            parse_reply(&reply)
+        };
+        assert_eq!(
+            (busy.status, busy.body["code"].as_str()),
+            (503, Some("busy"))
+        );
+        assert_eq!(
+            busy.header("content-type"),
+            Some("application/problem+json")
+        );
+        drop(idle);
+        // The slots free as the server sees the closes; poll, do not sleep.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let reply = get(&rig.socket, "/health/live");
+            if reply.status == 200 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "slots never freed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn dropping_the_server_removes_the_socket_file() {
+        let rig = rig();
+        let socket = rig.socket.clone();
+        assert!(socket.exists());
+        drop(rig);
+        assert!(!socket.exists());
+    }
+}

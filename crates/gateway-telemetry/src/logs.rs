@@ -1,0 +1,153 @@
+//! The JSON access-log line and `telemetry.log_level` filtering.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Map, Value, json};
+
+use crate::observation::Observation;
+use crate::redaction::log_path;
+
+/// `telemetry.log_level`, most to least severe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+/// Whether a request is logged at `level`:
+/// `error` logs gateway-generated 5xx only; `warn` also logs every response
+/// outside 2xx/3xx and requests without a response; `info` and `debug` log
+/// every request.
+pub fn should_log(level: LogLevel, obs: &Observation<'_>) -> bool {
+    let gateway_5xx = obs.error.is_some() && obs.status.is_some_and(|s| s >= 500);
+    match level {
+        LogLevel::Error => gateway_5xx,
+        LogLevel::Warn => gateway_5xx || !obs.status.is_some_and(|s| (200..400).contains(&s)),
+        LogLevel::Info | LogLevel::Debug => true,
+    }
+}
+
+/// The access-log line for `obs`, or `None` when `level` filters it out.
+/// Schema version 1. Never contains the query, headers or body.
+pub fn access_line(level: LogLevel, obs: &Observation<'_>) -> Option<Value> {
+    if !should_log(level, obs) {
+        return None;
+    }
+    let (path, path_truncated) = log_path(obs.path);
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+    let mut line = json!({
+        "schema": 1,
+        "ts_ms": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+        "request_id": obs.request_id,
+        "generation": obs.generation,
+        "listener_id": obs.listener_id,
+        "protocol": obs.protocol,
+        "tls": obs.tls,
+        "client_ip": obs.client_ip.map(|ip| ip.to_string()),
+        "method": obs.method,
+        "path": path,
+        "route_id": obs.route_id,
+        "backend_id": obs.backend_id,
+        "upstream": obs.upstream.map(|a| a.to_string()),
+        "status": obs.status,
+        "upstream_status": obs.upstream_status,
+        "error": obs.error,
+        "duration_ms": ms(obs.duration),
+        "upstream_ms": obs.upstream_time.map(ms),
+        "stage_ms": { "pre_upstream": obs.pre_upstream.map(ms) },
+        "bytes_in": obs.bytes_in,
+        "bytes_out": obs.bytes_out,
+        "jwt_policy": obs.jwt_policy,
+        "policy": obs.policy.map(|p| p.as_str()),
+        "plugin": obs.plugin.map(|p| p.as_str()),
+        "deadline_exceeded": obs.deadline_exceeded,
+    });
+    let map: &mut Map<String, Value> = line.as_object_mut().expect("object literal");
+    if path_truncated {
+        map.insert("path_truncated".into(), Value::Bool(true));
+    }
+    if level == LogLevel::Debug {
+        map.insert("stream".into(), Value::Bool(obs.stream));
+    }
+    Some(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obs(status: Option<u16>, error: Option<&'static str>) -> Observation<'static> {
+        Observation {
+            status,
+            error,
+            path: "/api/x",
+            ..Observation::default()
+        }
+    }
+
+    #[test]
+    fn error_level_keeps_only_gateway_5xx() {
+        assert!(should_log(
+            LogLevel::Error,
+            &obs(Some(502), Some("upstream_unavailable"))
+        ));
+        assert!(!should_log(LogLevel::Error, &obs(Some(500), None)));
+        assert!(!should_log(
+            LogLevel::Error,
+            &obs(Some(404), Some("no_route"))
+        ));
+        assert!(!should_log(
+            LogLevel::Error,
+            &obs(None, Some("client_closed"))
+        ));
+    }
+
+    #[test]
+    fn warn_level_adds_every_non_success() {
+        assert!(should_log(
+            LogLevel::Warn,
+            &obs(Some(404), Some("no_route"))
+        ));
+        assert!(should_log(LogLevel::Warn, &obs(Some(500), None)));
+        assert!(should_log(
+            LogLevel::Warn,
+            &obs(None, Some("client_closed"))
+        ));
+        assert!(!should_log(LogLevel::Warn, &obs(Some(200), None)));
+        assert!(!should_log(LogLevel::Warn, &obs(Some(304), None)));
+    }
+
+    #[test]
+    fn info_logs_everything() {
+        assert!(should_log(LogLevel::Info, &obs(Some(200), None)));
+    }
+
+    #[test]
+    fn lines_have_schema_1_and_no_debug_fields_at_info() {
+        let line = access_line(LogLevel::Info, &obs(Some(200), None)).unwrap();
+        assert_eq!(line["schema"], 1);
+        assert_eq!(line["path"], "/api/x");
+        assert!(line.get("stream").is_none());
+        assert!(line.get("path_truncated").is_none());
+    }
+
+    #[test]
+    fn debug_adds_diagnostics() {
+        let line = access_line(LogLevel::Debug, &obs(Some(200), None)).unwrap();
+        assert_eq!(line["stream"], false);
+    }
+
+    #[test]
+    fn long_paths_are_marked_truncated() {
+        let long = format!("/api/{}", "x".repeat(600));
+        let o = Observation {
+            path: Box::leak(long.into_boxed_str()),
+            ..obs(Some(200), None)
+        };
+        let line = access_line(LogLevel::Info, &o).unwrap();
+        assert_eq!(line["path_truncated"], true);
+        assert_eq!(line["path"].as_str().unwrap().len(), 512);
+    }
+}

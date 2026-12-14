@@ -73,3 +73,22 @@ def test_default_clock_is_wall_clock() -> None:
     import time
 
     assert SessionStore()._clock is time.time
+
+
+def test_reauth_is_due_ten_minutes_after_the_last_check(clock) -> None:
+    store = SessionStore(clock)
+    session = store.create("admin")
+    clock.advance(599)
+    assert not store.reauth_due(session)
+    clock.advance(1)
+    assert store.reauth_due(session)
+    store.mark_reauth(session.id)
+    assert not store.reauth_due(store.get(session.id))
+    clock.advance(600)
+    assert store.reauth_due(store.get(session.id))
+
+
+def test_mark_reauth_on_an_unknown_session_is_a_no_op(clock) -> None:
+    store = SessionStore(clock)
+    store.mark_reauth("no-such-session")
+    assert store.get("no-such-session") is None

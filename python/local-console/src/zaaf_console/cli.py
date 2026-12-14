@@ -1,6 +1,10 @@
 """`zaaf-console` command line: serve the local console, or reset the administrator password.
 
-Exit codes follow gatewayd: 0 success, 1 unusable --config file, 2 invalid arguments, 3 I/O failure.
+Exit codes follow gatewayd: 0 success, 1 unusable --config file, 2 invalid arguments, 3 I/O failure
+(including another console holding the state directory in apply mode: `state_dir_in_use`).
+
+With --admin-socket the console runs in apply mode: Apply writes --config (the file gatewayd serves) and
+reloads gatewayd through its admin socket. Neither path is ever taken from an HTTP request.
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from zaaf_console.apply_file import ApplyFileError
 from zaaf_console.drafts import BaseConfigError, DraftFileError, load_base
 from zaaf_console.files import ensure_private_dir
 
@@ -35,12 +40,22 @@ def _serve_parser() -> argparse.ArgumentParser:
         description="Serve the ZAAF Gracia web console on 127.0.0.1 and validate drafts with gatewayd.",
         epilog="Other command: zaaf-console reset-password [--state-dir DIR]",
     )
-    parser.add_argument("--config", required=True, type=Path, help="native JSON configuration used as the base (never written)")
+    parser.add_argument(
+        "--config",
+        required=True,
+        type=Path,
+        help="native JSON configuration used as the base (never written without --admin-socket)",
+    )
     parser.add_argument("--gatewayd", type=Path, help="path to the gatewayd binary (default: gatewayd on PATH)")
     parser.add_argument("--state-dir", type=Path, default=default_state_dir(), help="directory for auth.json and draft.json")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"port on {LOOPBACK_HOST} (default {DEFAULT_PORT})")
     parser.add_argument("--host", default=LOOPBACK_HOST, help=f"only {LOOPBACK_HOST} is accepted; remote access needs TLS (not available)")
     parser.add_argument("--static-dir", type=Path, default=default_static_dir(), help="built web console (apps/web-console/dist)")
+    parser.add_argument(
+        "--admin-socket",
+        type=Path,
+        help="gatewayd admin socket; enables Apply, which then writes --config (the file gatewayd serves)",
+    )
     return parser
 
 
@@ -102,6 +117,10 @@ def serve(argv: list[str]) -> int:
     if gatewayd is None:
         _error("gatewayd not found or not executable; pass --gatewayd PATH")
         return EXIT_USAGE
+    if args.admin_socket is not None and not args.config.resolve().is_file():
+        # Checked before reading: a FIFO or device would block or never be a file gatewayd can serve.
+        _error("--config must be a regular file when --admin-socket is given")
+        return EXIT_USAGE
     try:
         base = load_base(args.config)
     except BaseConfigError as error:
@@ -119,15 +138,23 @@ def serve(argv: list[str]) -> int:
         state_dir=args.state_dir,
         port=args.port,
         static_dir=args.static_dir,
+        admin_socket=args.admin_socket,
     )
     try:
         app = create_app(settings)
     except DraftFileError as error:
         _error(str(error))
         return _failure_code(error)
+    except ApplyFileError as error:  # state_dir_in_use, an unreadable live file or applied.json
+        _error(str(error))
+        return EXIT_IO
     except OSError as error:
         _error(f"cannot use state directory {args.state_dir}: {error.strerror}")
         return EXIT_IO
-    print(f"ZAAF Gracia local console on http://{LOOPBACK_HOST}:{args.port}/ (source: {args.config})", flush=True)
+    except ValueError:  # a backstop: a damaged state file must never end in a traceback (U3a final review I1)
+        _error(f"a file in the state directory could not be read: check the files in {args.state_dir}")
+        return EXIT_IO
+    mode = f", apply via {args.admin_socket}" if args.admin_socket else ""
+    print(f"ZAAF Gracia local console on http://{LOOPBACK_HOST}:{args.port}/ (source: {args.config}{mode})", flush=True)
     uvicorn.run(app, host=LOOPBACK_HOST, port=args.port, server_header=False, proxy_headers=False, log_level="info")
     return EXIT_OK
