@@ -456,9 +456,12 @@ impl ProxyHttp for GatewayProxy {
         }
         ctx.error = Some(code);
         // The final try's failure (spec §5). Neutral codes drop the ticket,
-        // which returns a half-open unit.
+        // which returns a half-open unit. So does any failure while the
+        // client had not sent its whole request body: a client that stalls
+        // its upload past `upstream_header_ms` must not eject the endpoint.
         if let Some(ticket) = ctx.health.take()
-            && let Some(outcome) = passive_failure(e, code, ctx.stale_try)
+            && let Some(outcome) =
+                passive_failure(e, code, ctx.stale_try, session.as_mut().is_body_done())
             && let Some((state, transition)) = ticket.record(outcome, Instant::now())
         {
             health::report(&*self.telemetry, &state, &transition);
@@ -608,10 +611,32 @@ fn head_outcome(status: u16) -> Option<PassiveOutcome> {
 
 /// Passive outcome of a final try that failed with error `e`, which the
 /// access log reports as `code` (`classify`, after the deadline
-/// substitution). An HTTP/2 stream the upstream reset before the final head
-/// is logged `upstream_invalid` but counts as a `connect` failure (spec §5,
-/// controller decision 2026-12-14); otherwise `failure_outcome` decides.
-fn passive_failure(e: &Error, code: &str, stale_try: bool) -> Option<PassiveOutcome> {
+/// substitution).
+///
+/// `request_body_done` is Pingora's `is_body_done()` on the downstream
+/// session at the time of the failure: true for a bodiless request and for
+/// one whose body the gateway has read to its end. While it is false any
+/// failure is neutral (spec §5, controller decision 2026-12-14): the
+/// upstream read timeout runs while the body is still being forwarded, so a
+/// client that pauses its upload would otherwise turn its own stall into a
+/// `timeout` against a healthy endpoint, and enough such clients could
+/// eject every endpoint. Pingora reads the body only once the upstream
+/// connection is open, so a request with a body that fails to connect is
+/// neutral as well (README, Known limitations). Upgrades and streams follow
+/// the same rule; a `101` has already taken the ticket at its head.
+///
+/// Otherwise an HTTP/2 stream the upstream reset before the final head is
+/// logged `upstream_invalid` but counts as a `connect` failure (spec §5,
+/// controller decision 2026-12-14), and `failure_outcome` decides the rest.
+fn passive_failure(
+    e: &Error,
+    code: &str,
+    stale_try: bool,
+    request_body_done: bool,
+) -> Option<PassiveOutcome> {
+    if !request_body_done {
+        return None;
+    }
     if !stale_try && h2_stream_reset_by_upstream(e) {
         return Some(PassiveOutcome::Failure(Cause::Connect));
     }
@@ -1513,14 +1538,17 @@ mod tests {
         ] {
             let e = upstream_error(etype.clone());
             assert_eq!(
-                passive_failure(&e, classify(&e).1, false),
+                passive_failure(&e, classify(&e).1, false, true),
                 expected,
                 "{etype:?}"
             );
         }
         // A client gone is never the endpoint's fault.
         let client = Error::new(ErrorType::ConnectionClosed);
-        assert_eq!(passive_failure(&client, classify(&client).1, false), None);
+        assert_eq!(
+            passive_failure(&client, classify(&client).1, false, true),
+            None
+        );
     }
 
     #[test]
@@ -1529,19 +1557,22 @@ mod tests {
         // The access log keeps `upstream_invalid` (spec §5).
         assert_eq!(classify(&reset), (502, "upstream_invalid"));
         assert_eq!(
-            passive_failure(&reset, classify(&reset).1, false),
+            passive_failure(&reset, classify(&reset).1, false, true),
             Some(PassiveOutcome::Failure(Cause::Connect))
         );
         let refused = h2_error(
             "stream error received: refused stream before processing any application logic",
         );
         assert_eq!(
-            passive_failure(&refused, classify(&refused).1, false),
+            passive_failure(&refused, classify(&refused).1, false, true),
             Some(PassiveOutcome::Failure(Cause::Connect))
         );
         // Kept off: a stale try, and h2 errors that are not a stream reset
         // by the upstream (a GOAWAY, a reset h2 itself sent, a protocol error).
-        assert_eq!(passive_failure(&reset, classify(&reset).1, true), None);
+        assert_eq!(
+            passive_failure(&reset, classify(&reset).1, true, true),
+            None
+        );
         for other in [
             "connection error received: unexpected internal error encountered",
             "stream error detected: unspecific protocol error detected",
@@ -1549,7 +1580,11 @@ mod tests {
             "protocol error: unspecific protocol error detected",
         ] {
             let e = h2_error(other);
-            assert_eq!(passive_failure(&e, classify(&e).1, false), None, "{other}");
+            assert_eq!(
+                passive_failure(&e, classify(&e).1, false, true),
+                None,
+                "{other}"
+            );
         }
         // The same cause on the client's side is not the upstream's.
         let downstream = Error::because(
@@ -1558,7 +1593,43 @@ mod tests {
             H2Cause("stream error received: x"),
         );
         assert_eq!(
-            passive_failure(&downstream, classify(&downstream).1, false),
+            passive_failure(&downstream, classify(&downstream).1, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn any_failure_before_the_client_finished_its_request_body_is_neutral() {
+        // Every failure that counts once the body is complete, the 504 of a
+        // client that paused its upload past `upstream_header_ms` first.
+        let failures = [
+            upstream_error(ErrorType::ReadTimedout),
+            upstream_error(ErrorType::WriteTimedout),
+            upstream_error(ErrorType::ConnectTimedout),
+            upstream_error(ErrorType::WriteError),
+            upstream_error(ErrorType::ConnectionClosed),
+            upstream_error(ErrorType::ConnectRefused),
+            upstream_error(ErrorType::TLSHandshakeFailure),
+            h2_error("stream error received: unexpected internal error encountered"),
+        ];
+        for e in &failures {
+            let code = classify(e).1;
+            assert!(
+                passive_failure(e, code, false, true).is_some(),
+                "{e}: a failure once the body is complete"
+            );
+            assert_eq!(
+                passive_failure(e, code, false, false),
+                None,
+                "{e}: neutral while the body is incomplete"
+            );
+        }
+        let timeout = upstream_error(ErrorType::ReadTimedout);
+        assert_eq!(classify(&timeout), (504, "upstream_timeout"));
+        // Neutral stays neutral either way.
+        let invalid = upstream_error(ErrorType::InvalidHTTPHeader);
+        assert_eq!(
+            passive_failure(&invalid, classify(&invalid).1, false, false),
             None
         );
     }
