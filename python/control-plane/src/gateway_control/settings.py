@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 import re
+import ssl
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,12 +57,19 @@ def load_settings(path: Path) -> Settings:
         raise ConfigError("config file cannot be read") from error
     try:
         document = json.loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (ValueError, RecursionError) as error:  # bad UTF-8, bad JSON, a huge number, nesting too deep
         raise ConfigError("config file is not valid JSON") from error
     return parse_settings(document)
 
 
 def parse_settings(document: Any) -> Settings:
+    try:
+        return _parse_settings(document)
+    except (TypeError, ValueError, OSError, RecursionError) as error:  # a check above missed a case: still exit 2
+        raise ConfigError("config contains a value of the wrong type or form") from error
+
+
+def _parse_settings(document: Any) -> Settings:
     top = _object(document, "config", {"listen", "database", "gatewayd", "oidc", "role_mapping"}, {"database", "gatewayd", "oidc"})
     listen = _object(top.get("listen", {}), "listen", {"address", "tls_cert_file", "tls_key_file"})
     host, port = _listen_address(_string(listen.get("address", DEFAULT_LISTEN), "listen.address"))
@@ -69,6 +77,8 @@ def parse_settings(document: Any) -> Settings:
     key = _optional_file(listen.get("tls_key_file"), "listen.tls_key_file")
     if (cert is None) != (key is None):
         raise ConfigError("listen: tls_cert_file and tls_key_file must be set together")
+    if cert is not None and key is not None:
+        _check_tls_pair(cert, key)
     if not _is_loopback(host) and cert is None:
         raise ConfigError("listen.address: a non-loopback address needs listen.tls_cert_file and listen.tls_key_file")
 
@@ -119,14 +129,16 @@ def _oidc(value: Any) -> OidcSettings:
     if (
         not isinstance(algorithms, list)
         or not algorithms
+        or not all(isinstance(alg, str) and alg in ALGORITHMS for alg in algorithms)
         or len(set(algorithms)) != len(algorithms)
-        or any(alg not in ALGORITHMS for alg in algorithms)
     ):
         raise ConfigError('oidc.algorithms: must be a non-empty subset of ["RS256", "ES256"]')
     role_claim = oidc["role_claim"]
     if not isinstance(role_claim, list) or not role_claim or not all(isinstance(k, str) and k for k in role_claim):
         raise ConfigError("oidc.role_claim: must be a non-empty list of object keys")
     ca_file = _optional_file(oidc.get("ca_file"), "oidc.ca_file")
+    if ca_file is not None:
+        _check_ca_file(ca_file)
     return OidcSettings(issuer, audience, discovery_url, tuple(algorithms), tuple(role_claim), ca_file)
 
 
@@ -216,10 +228,25 @@ def _optional_file(value: Any, key: str) -> Path | None:
     return path
 
 
+def _check_ca_file(path: Path) -> None:
+    try:
+        ssl.create_default_context(cafile=str(path))
+    except (ssl.SSLError, OSError, ValueError) as error:
+        raise ConfigError("oidc.ca_file: must be a PEM certificate bundle") from error
+
+
+def _check_tls_pair(cert: Path, key: Path) -> None:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        context.load_cert_chain(str(cert), str(key), password=lambda: b"")  # never prompt for a passphrase
+    except (ssl.SSLError, OSError, ValueError) as error:
+        raise ConfigError("listen.tls_cert_file and listen.tls_key_file: must be a PEM certificate and its private key") from error
+
+
 def _read_dsn(path: Path) -> str:
     try:
         info = path.stat()
-    except OSError as error:
+    except (OSError, ValueError) as error:
         raise ConfigError("database.dsn_file: cannot be read") from error
     if not stat.S_ISREG(info.st_mode):
         raise ConfigError("database.dsn_file: must be a regular file")
