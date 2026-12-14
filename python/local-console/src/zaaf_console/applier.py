@@ -1,0 +1,563 @@
+"""The apply / rollback / adopt pipeline: preconditions, write, reload, verify, revert (spec §3.3, §3.4).
+
+One operation at a time (`asyncio.Lock` in the process, `flock(apply.lock)` across processes). Every
+precondition failure raises `ApplyRefused` before the live file is touched. Once the file is written the
+operation always ends in a terminal state returned as a result (never an exception): `active`,
+`rejected`, `restart_pending`, `unverified`, `unknown` or `inconsistent`. Each state is only claimed when
+it is known to be true:
+
+- `active`: `/v1/status` shows the sha of the written bytes and the generation the reload answered.
+- `rejected`: the runtime still serves the old bytes and the file was put back (`file_reverted`).
+- `unverified`: the reload ran but status shows another sha or generation (another actor; no success claim).
+- `unknown`: no answer settled it within the verify window; the file keeps the new bytes.
+- `inconsistent`: the revert itself failed; further applies are refused until the file is restored
+  (`restore_history_id` names the revision) and adopted.
+
+The audit log gets a `started` record before the write and a `finished` record for every outcome; records
+hold shas, codes, generations and pointers, never config bodies or messages.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import logging
+import os
+import re
+import time
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from zaaf_console.admin_client import AdminClient, AdminError, AdminResponse
+from zaaf_console.apply_file import (
+    MAX_CONFIG_BYTES,
+    Applied,
+    ApplyFileError,
+    History,
+    LiveFile,
+    read_applied,
+    sha256_hex,
+    write_applied,
+)
+from zaaf_console.audit import MAX_TEXT, AuditLog
+from zaaf_console.files import parse_json
+from zaaf_console.restart_check import restart_required
+
+_log = logging.getLogger(__name__)
+
+LOCK_FILE = "apply.lock"
+RELOAD_RETRIES = 3
+RETRY_DELAY = 2.0
+VERIFY_WINDOW = 10.0
+POLL_INTERVAL = 1.0
+RESULTS_KEPT = 64
+AUDIT_PROBLEMS_KEPT = 50
+# admin.rs: 409 `reload_in_progress` (another reload, or a timed-out prepare still running) and
+# 503 `busy` (connection limit, answered without reading the request). Neither reloaded anything.
+RETRYABLE = frozenset({"reload_in_progress", "busy"})
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+# ApplyFileError codes raised before the write, as HTTP statuses (U3-api-contract §4; anything else is 500).
+_FILE_ERROR_STATUS = {
+    "live_config_drift": 409, "live_file_bind_mounted": 409, "live_dir_unavailable": 503, "config_too_large": 413,
+}
+# admin.rs reload problem codes that mean "the runtime published nothing and keeps the old snapshot".
+_NOT_PUBLISHED = frozenset({"CONFIG_INVALID", "RESTART_REQUIRED", "not_ready", "shutting_down", "prepare_timeout"})
+
+Kind = Literal["apply", "rollback"]
+
+
+class ApplyRefused(Exception):
+    """A precondition failed; the live file was not written. Becomes a Problem response."""
+
+    def __init__(self, status: int, code: str, message: str, problems: list[dict[str, Any]] | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.problems = problems or []
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    valid: bool
+    errors: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class Operation:
+    operation_id: str
+    kind: Kind
+    user: str
+    data: bytes
+    draft_version: int | None = None
+    history_id: str | None = None  # rollback: the revision being restored
+    acknowledge_restart: bool = False
+
+
+@dataclass
+class _Run:
+    """One operation past its preconditions."""
+
+    op: Operation
+    applied: Applied | None
+    old: bytes
+    old_sha: str
+    new_sha: str
+    generation_before: int
+    previous_history: str | None = None
+    new_history: str | None = None
+    durable: bool | None = None  # None: nothing written yet; False once any write missed its directory fsync
+    warnings: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _is_int(value: object) -> bool:
+    return type(value) is int
+
+
+def _problems(errors: Any) -> list[dict[str, str]]:
+    """gatewayd's `errors` / `warnings` (`Problem`: code, pointer, message), normalised."""
+    if not isinstance(errors, list):
+        return []
+    return [
+        {"code": str(e.get("code", "")), "pointer": str(e.get("pointer", "")), "message": str(e.get("message", ""))}
+        for e in errors
+        if isinstance(e, dict)
+    ]
+
+
+def _refused(error: ApplyFileError) -> ApplyRefused:
+    return ApplyRefused(_FILE_ERROR_STATUS.get(error.code, 500), error.code, str(error))
+
+
+def _warning(code: str, message: str) -> dict[str, str]:
+    return {"code": code, "pointer": "", "message": message}
+
+
+class Applier:
+    def __init__(
+        self,
+        *,
+        state_dir: Path,
+        live: LiveFile,
+        admin: AdminClient,
+        check: Callable[[bytes], Awaitable[CheckResult]],
+        audit: AuditLog,
+        history: History,
+        clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        retry_delay: float = RETRY_DELAY,
+        verify_window: float = VERIFY_WINDOW,
+        poll_interval: float = POLL_INTERVAL,
+    ) -> None:
+        # First: a second console on the same state dir must fail before it touches anything.
+        self._lock_fd = _exclusive_lock(state_dir / LOCK_FILE)
+        self._state_dir = state_dir
+        self._live = live
+        self._admin = admin
+        self._check = check
+        self._audit = audit  # the one AuditLog for this state dir (see audit.py)
+        self._history = history
+        self._clock = clock
+        self._sleep = sleep
+        self._retry_delay = retry_delay
+        self._verify_window = verify_window
+        self._poll_interval = poll_interval
+        self._lock = asyncio.Lock()
+        self._results: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._adopted: dict[str, bytes] = {}  # adopt replays return the adopted bytes too
+        self._running: str | None = None
+        self._reconciled = False
+
+    def close(self) -> None:
+        if self._lock_fd >= 0:
+            os.close(self._lock_fd)
+            self._lock_fd = -1
+
+    def result(self, operation_id: str) -> dict[str, Any] | None:
+        """The stored outcome of a finished operation (apply, rollback or adopt), else None.
+
+        Refused operations are never stored. Use `in_flight` to tell "still running" from "unknown"."""
+        return self._results.get(operation_id)
+
+    def in_flight(self, operation_id: str) -> bool:
+        """True while that operation runs (U3-api-contract §2: 409 `apply_in_progress`, not 404)."""
+        return self._running == operation_id
+
+    def _store(self, operation_id: str, result: dict[str, Any]) -> None:
+        self._results[operation_id] = result
+        while len(self._results) > RESULTS_KEPT:
+            evicted, _ = self._results.popitem(last=False)
+            self._adopted.pop(evicted, None)
+
+    def _now_ms(self) -> int:
+        return int(self._clock() * 1000)
+
+    # --- adopt ---------------------------------------------------------------------------------
+
+    async def adopt_live(self, *, operation_id: str, user: str, expected_seq: int) -> tuple[dict[str, Any], bytes]:
+        """"Adopt live file": the live bytes become the applied revision (after an outside edit or a failed revert).
+
+        A stored outcome for `operation_id` is replayed (with the bytes that were adopted)."""
+        if (stored := self._results.get(operation_id)) is not None:
+            return stored, self._adopted.get(operation_id, b"")
+        if self._lock.locked():
+            raise ApplyRefused(409, "apply_in_progress", "Another apply or rollback is running.")
+        async with self._lock:
+            self._running = operation_id
+            try:
+                result, data = await self._adopt_locked(operation_id, user, expected_seq)
+            finally:
+                self._running = None
+            self._store(operation_id, result)
+            self._adopted[operation_id] = data
+            return result, data
+
+    async def _adopt_locked(self, operation_id: str, user: str, expected_seq: int) -> tuple[dict[str, Any], bytes]:
+        await self._reconcile_once()
+        try:
+            applied = read_applied(self._state_dir)
+            seq = applied.seq if applied is not None else 0
+            if expected_seq != seq:
+                raise ApplyRefused(412, "version_conflict", "Another apply or rollback happened since you looked.")
+            data = self._live.read()
+            try:
+                document = parse_json(data)
+            except ValueError:
+                document = None
+            if not isinstance(document, dict):
+                raise ApplyRefused(422, "live_file_invalid", "The live file is not a JSON configuration.")
+            sha, now = sha256_hex(data), self._now_ms()
+            history_id = self._history.save(data, now)
+            write_applied(self._state_dir, Applied(seq + 1, sha, history_id, None, now, "ok"))
+        except ApplyFileError as error:
+            raise _refused(error) from None
+        warnings: list[dict[str, Any]] = []
+        audit_id = self._audit_finish(
+            {"kind": "adopt_base", "phase": "single", "operation_id": operation_id, "user": user,
+             "sha_before": applied.sha256 if applied is not None else None, "sha_after": sha},
+            warnings,
+        )
+        result = {"operation_id": operation_id, "kind": "adopt", "sha256": sha, "audit_id": audit_id, "warnings": warnings}
+        return result, data
+
+    # --- apply / rollback ----------------------------------------------------------------------
+
+    async def run(self, op: Operation) -> dict[str, Any]:
+        if (stored := self._results.get(op.operation_id)) is not None:
+            return stored
+        if self._lock.locked():
+            raise ApplyRefused(409, "apply_in_progress", "Another apply or rollback is running.")
+        async with self._lock:
+            self._running = op.operation_id
+            try:
+                await self._reconcile_once()
+                result = await self._run_locked(op)
+            finally:
+                self._running = None
+            self._store(op.operation_id, result)
+            return result
+
+    async def _run_locked(self, op: Operation) -> dict[str, Any]:
+        run, restart = await self._preconditions(op)
+        try:
+            self._audit.append(self._record(run, "started"))
+        except (OSError, ValueError):
+            _log.exception("The audit log could not be written; nothing was applied.")
+            raise ApplyRefused(500, "audit_unavailable", "The audit log could not be written.") from None
+        try:
+            now = self._now_ms()
+            # History first: once the live file holds the new bytes, both revisions are already stored.
+            run.previous_history = self._history.save(run.old, now)
+            if run.applied is None:
+                run.applied = Applied(0, run.old_sha, run.previous_history, run.generation_before, now, "ok")
+                write_applied(self._state_dir, run.applied)
+            run.new_history = self._history.save(op.data, now)
+            self._note_durability(run, self._live.replace(op.data, expected_sha256=run.old_sha))
+        except ApplyFileError as error:
+            # The live file still holds the old bytes: close the audit pair, then refuse like a precondition.
+            self._finish(run, "rejected", code=error.code)
+            raise _refused(error) from None
+        if restart:
+            return self._finish(run, "restart_pending", problems=restart)
+        return await self._reload(run)
+
+    async def _preconditions(self, op: Operation) -> tuple[_Run, list[dict[str, str]]]:
+        if len(op.data) > MAX_CONFIG_BYTES:
+            raise ApplyRefused(413, "config_too_large", f"The configuration is larger than {MAX_CONFIG_BYTES} bytes.")
+        try:
+            applied = read_applied(self._state_dir)
+        except ApplyFileError as error:
+            raise _refused(error) from None
+        if applied is not None and applied.status == "inconsistent":
+            revision = f"history/{applied.history_id}.json" if applied.history_id else "the last applied revision"
+            raise ApplyRefused(
+                409, "inconsistent", f"A previous revert failed. Restore {revision} to the live file, then adopt it.",
+            )
+        check = await self._check(op.data)
+        if not check.valid:
+            raise ApplyRefused(422, "CONFIG_INVALID", "The configuration is not valid.", check.errors)
+        try:
+            candidate = parse_json(op.data)
+        except ValueError:
+            candidate = None
+        if not isinstance(candidate, dict):
+            raise ApplyRefused(422, "CONFIG_INVALID", "The configuration is not a JSON object.")
+        status = await self._probe()
+        active_sha, generation_before = status["config_sha256"], status["generation"]
+        try:
+            live_bytes = self._live.read()
+        except ApplyFileError as error:
+            raise _refused(error) from None
+        live_sha = sha256_hex(live_bytes)
+        expected = applied.sha256 if applied is not None else live_sha
+        if live_sha != expected:
+            raise ApplyRefused(409, "live_config_drift", "The live file was changed outside the console.")
+        if applied is not None and applied.status == "restart_pending":
+            if active_sha != live_sha:
+                raise ApplyRefused(409, "restart_pending", "Restart gatewayd to load the written file first.")
+            # gatewayd was restarted and serves the written file: the pending flag clears.
+            applied = Applied(applied.seq, applied.sha256, applied.history_id, generation_before, applied.applied_at_ms, "ok")
+            try:
+                write_applied(self._state_dir, applied)
+            except ApplyFileError as error:
+                raise _refused(error) from None
+        if active_sha != live_sha:
+            raise ApplyRefused(409, "live_config_drift", "The running gateway does not serve the live file.")
+        try:
+            base = parse_json(live_bytes)
+        except ValueError:
+            base = None
+        if not isinstance(base, dict):
+            raise ApplyRefused(409, "live_file_invalid", "The live file is not a JSON configuration.")
+        restart = restart_required(base, candidate)
+        if restart and not op.acknowledge_restart:
+            raise ApplyRefused(409, "RESTART_REQUIRED", "These changes need a gateway restart.", restart)
+        run = _Run(op, applied, live_bytes, live_sha, sha256_hex(op.data), generation_before)
+        return run, restart
+
+    async def _probe(self) -> dict[str, Any]:
+        """Reachable, ready, not shutting down; returns the status body with a usable sha and generation."""
+        try:
+            ready = await self._admin.ready()
+            status = await self._admin.status()
+        except AdminError as error:
+            code = "socket_permission_denied" if error.kind == "permission_denied" else "gateway_unreachable"
+            raise ApplyRefused(503, code, str(error)) from None
+        # admin.rs: /health/ready is 503 while starting or shutting down; status.ready is ready && !shutting_down.
+        if ready.status != 200 or status.status != 200 or status.body.get("ready") is not True:
+            raise ApplyRefused(503, "gateway_not_ready", "The gateway is not ready.")
+        sha, generation = status.body.get("config_sha256"), status.body.get("generation")
+        if not (isinstance(sha, str) and _SHA256.fullmatch(sha)) or not _is_int(generation) or generation < 0:
+            raise ApplyRefused(503, "gateway_unreachable", "The gateway status answer is not usable.")
+        return status.body
+
+    async def _reload(self, run: _Run) -> dict[str, Any]:
+        response: AdminResponse | None = None
+        for attempt in range(RELOAD_RETRIES + 1):
+            try:
+                response = await self._admin.reload()
+            except AdminError as error:
+                if not error.sent:  # never reached gatewayd: the old snapshot is certainly still active
+                    return self._revert(run, "socket_error", [])
+                return await self._settle(run, answer=None)
+            code = str(response.body.get("code", ""))
+            if response.status == 200 or code not in RETRYABLE or attempt == RELOAD_RETRIES:
+                break
+            await self._sleep(self._retry_delay)
+        assert response is not None
+        if response.status != 200:
+            code = str(response.body.get("code", "")) or "reload_failed"
+            problems = _problems(response.body.get("errors"))
+            if code in RETRYABLE:
+                return self._revert(run, "busy", problems)
+            if code in _NOT_PUBLISHED:
+                # 422 CONFIG_INVALID, 409 RESTART_REQUIRED, 503 not_ready / shutting_down, 504 prepare_timeout:
+                # the runtime published nothing and keeps the old snapshot.
+                return self._revert(run, code, problems)
+            if response.status < 500:
+                # Any other 4xx (404 / 405 from a gatewayd without this endpoint, 400): the reload never ran.
+                return self._revert(run, "reload_not_applied", problems)
+            # 500 `internal` (admin.rs answers it also for a panic after the new generation was published)
+            # or an unexpected 5xx: look before reverting.
+            return await self._after_internal(run, "internal", problems)
+        try:
+            status = await self._admin.status()
+        except AdminError:
+            return await self._settle(run, answer=response.body)
+        return self._acknowledge(run, response.body, status.body)
+
+    def _acknowledge(self, run: _Run, answer: dict[str, Any], status: dict[str, Any]) -> dict[str, Any]:
+        """ACK: active only when status shows the written sha and the generation the reload answered."""
+        generation = answer.get("generation")
+        status_generation = status.get("generation") if _is_int(status.get("generation")) else None
+        run.warnings.extend(_problems(answer.get("warnings")))
+        if _is_int(generation) and status.get("config_sha256") == run.new_sha and status_generation == generation:
+            return self._finish(run, "active", generation_after=generation, changed=answer.get("changed") is True)
+        return self._finish(run, "unverified", generation_after=status_generation)
+
+    async def _status_or_none(self) -> dict[str, Any] | None:
+        try:
+            return (await self._admin.status()).body
+        except AdminError:
+            return None
+
+    async def _after_internal(self, run: _Run, code: str, problems: list[dict[str, str]]) -> dict[str, Any]:
+        status = await self._status_or_none()
+        sha = status.get("config_sha256") if status is not None else None
+        if sha == run.old_sha:
+            return self._revert(run, code, problems)
+        generation = status.get("generation") if status is not None and _is_int(status.get("generation")) else None
+        if sha == run.new_sha:  # published despite the error: never revert under a running generation
+            return self._finish(run, "unverified", code=code, problems=problems, generation_after=generation)
+        return self._finish(run, "unknown", code=code, problems=problems, generation_after=generation)
+
+    async def _settle(self, run: _Run, *, answer: dict[str, Any] | None) -> dict[str, Any]:
+        """The reload request left but the outcome is not known yet. Poll status; never revert blindly.
+
+        `answer` is the reload's 200 body when it arrived (only the status call failed), else None."""
+        deadline = self._clock() + self._verify_window
+        while True:
+            status = await self._status_or_none()
+            if status is not None and answer is not None:
+                return self._acknowledge(run, answer, status)
+            if status is not None:
+                sha, generation = status.get("config_sha256"), status.get("generation")
+                if sha == run.new_sha and _is_int(generation):
+                    return self._finish(run, "active", generation_after=generation, changed=run.new_sha != run.old_sha)
+                if sha == run.old_sha and generation == run.generation_before:
+                    return self._revert(run, "reload_not_applied", [])
+            if self._clock() >= deadline:
+                generation = status.get("generation") if status is not None else None
+                return self._finish(
+                    run, "unknown", code="socket_error", generation_after=generation if _is_int(generation) else None,
+                )
+            await self._sleep(self._poll_interval)
+
+    def _revert(self, run: _Run, code: str, problems: list[dict[str, str]]) -> dict[str, Any]:
+        """The runtime kept the old snapshot: put the old bytes back by the same guarded write (no reload)."""
+        try:
+            self._note_durability(run, self._live.replace(run.old, expected_sha256=run.new_sha))
+        except ApplyFileError:
+            return self._finish(run, "inconsistent", code="revert_failed", problems=problems)
+        return self._finish(run, "rejected", code=code, problems=problems, reverted=True)
+
+    def _note_durability(self, run: _Run, durable: bool) -> None:
+        if not durable and run.durable is not False:
+            run.warnings.append(_warning(
+                "live_write_not_durable",
+                "The live file was replaced but its directory could not be synced; the change may not survive a power loss.",
+            ))
+        run.durable = durable if run.durable is None else run.durable and durable
+
+    # --- recording -----------------------------------------------------------------------------
+
+    def _record(self, run: _Run, phase: str) -> dict[str, Any]:
+        op = run.op
+        return {
+            "kind": op.kind, "phase": phase, "operation_id": op.operation_id, "user": op.user,
+            "draft_version": op.draft_version, "history_id": op.history_id,
+            "sha_before": run.old_sha, "sha_after": run.new_sha, "generation_before": run.generation_before,
+        }
+
+    def _audit_finish(self, record: dict[str, Any], warnings: list[dict[str, Any]]) -> int | None:
+        """Appends a closing record. The outcome already happened, so a failure is a warning, not an error."""
+        try:
+            return self._audit.append(record)["seq"]
+        except (OSError, ValueError):
+            _log.exception("The audit log could not be written.")
+            warnings.append(_warning("audit_write_failed", "The outcome could not be written to the audit log."))
+            return None
+
+    def _finish(
+        self, run: _Run, state: str, *, code: str | None = None, problems: list[dict[str, str]] | None = None,
+        generation_after: int | None = None, reverted: bool = False, changed: bool | None = None,
+    ) -> dict[str, Any]:
+        problems = problems or []
+        restore = run.previous_history if state == "inconsistent" else None
+        applied = run.applied
+        try:
+            if applied is not None and state in ("active", "restart_pending"):
+                write_applied(self._state_dir, Applied(
+                    applied.seq + 1, run.new_sha, run.new_history, generation_after if state == "active" else None,
+                    self._now_ms(), "ok" if state == "active" else "restart_pending",
+                ))
+            elif applied is not None and state == "inconsistent":
+                write_applied(self._state_dir, Applied(
+                    applied.seq, applied.sha256, restore, applied.generation_seen, applied.applied_at_ms, "inconsistent",
+                ))
+        except ApplyFileError:
+            _log.exception("STATE_DIR/applied.json could not be updated.")
+            run.warnings.append(_warning("applied_state_not_saved", "The applied state could not be saved."))
+        audit_id = self._audit_finish({
+            **self._record(run, "finished"),
+            "state": state, "code": code, "generation_after": generation_after, "file_reverted": reverted,
+            "durable": run.durable,
+            "problems": [{"code": p["code"][:MAX_TEXT], "pointer": p["pointer"][:MAX_TEXT]}
+                         for p in problems[:AUDIT_PROBLEMS_KEPT]],
+            "problem_count": len(problems),
+        }, run.warnings)
+        return {
+            "operation_id": run.op.operation_id, "kind": run.op.kind, "state": state, "code": code,
+            "draft_version": run.op.draft_version, "sha256": run.new_sha, "previous_sha256": run.old_sha,
+            "generation": {"before": run.generation_before, "after": generation_after},
+            "changed": changed, "warnings": run.warnings, "problems": problems,
+            "file_reverted": reverted, "audit_id": audit_id, "restore_history_id": restore,
+        }
+
+    # --- restart reconciliation ----------------------------------------------------------------
+
+    async def _reconcile_once(self) -> None:
+        """Closes a `started` record left by a console that stopped mid-operation (spec §3.3), as `interrupted`."""
+        if self._reconciled:
+            return
+        self._reconciled = True
+        try:
+            latest = next(self._audit.records(), None)
+        except ValueError:
+            _log.exception("The audit log could not be read; a dangling operation was not reconciled.")
+            return
+        if latest is None or latest.get("phase") != "started":
+            return
+        status = await self._status_or_none() or {}
+        active, generation = status.get("config_sha256"), status.get("generation")
+        try:
+            live = self._live.read()
+        except ApplyFileError:
+            live = None
+        live_sha = sha256_hex(live) if live is not None else None
+        before, after = latest.get("sha_before"), latest.get("sha_after")
+        if live is not None and live_sha == after and active == after:
+            state = "active"
+            try:
+                applied = read_applied(self._state_dir)
+                if applied is not None and applied.sha256 != after:
+                    now = self._now_ms()
+                    write_applied(self._state_dir, Applied(
+                        applied.seq + 1, after, self._history.save(live, now),
+                        generation if _is_int(generation) else None, now, "ok",
+                    ))
+            except ApplyFileError:
+                _log.exception("The applied state could not be brought up to date after an interrupted apply.")
+        elif live_sha == before and active == before:
+            state = "rejected"
+        else:
+            state = "unknown"
+        keys = ("kind", "operation_id", "user", "draft_version", "history_id", "sha_before", "sha_after", "generation_before")
+        self._audit_finish({
+            **{k: latest.get(k) for k in keys}, "phase": "finished", "state": state, "code": "interrupted",
+            "generation_after": generation if state == "active" and _is_int(generation) else None,
+            "file_reverted": False, "durable": None, "problems": [], "problem_count": 0,
+        }, [])
+
+
+def _exclusive_lock(path: Path) -> int:
+    """`flock` on STATE_DIR/apply.lock for the process lifetime: one console per state dir."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise ApplyFileError("state_dir_in_use", "Another zaaf-console is using this state directory.") from None
+    return fd
