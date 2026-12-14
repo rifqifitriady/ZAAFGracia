@@ -119,3 +119,16 @@ $$;
 CREATE TRIGGER deployment_sets_immutable BEFORE UPDATE OF id, name ON deployment_sets
     FOR EACH ROW WHEN (OLD.id IS DISTINCT FROM NEW.id OR OLD.name IS DISTINCT FROM NEW.name)
     EXECUTE FUNCTION reject_set_rename();
+
+-- Outbox rows are marked delivered, never deleted (spec §10): the delivery history is the record
+-- that every generation reached the distributor.
+CREATE FUNCTION reject_outbox_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION USING ERRCODE = 'restrict_violation', MESSAGE = 'outbox rows are never deleted';
+END
+$$;
+
+CREATE TRIGGER outbox_no_delete BEFORE DELETE ON outbox
+    FOR EACH ROW EXECUTE FUNCTION reject_outbox_delete();
+CREATE TRIGGER outbox_no_truncate BEFORE TRUNCATE ON outbox
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_outbox_delete();
