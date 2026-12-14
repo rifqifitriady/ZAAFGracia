@@ -7,6 +7,8 @@ on:
       - "python/control-plane/**"
       - "apps/gatewayd/**"
       - "crates/**"
+      - "tools/proto-gen/**"
+      - "contracts/proto/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -18,6 +20,8 @@ on:
       - "python/control-plane/**"
       - "apps/gatewayd/**"
       - "crates/**"
+      - "tools/proto-gen/**"
+      - "contracts/proto/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -90,6 +94,11 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements.lock
           .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+      - name: Generated Python proto code is current
+        working-directory: python/control-plane
+        run: |
+          scripts/gen_proto.sh .venv/bin/python
+          git diff --exit-code -- src/gateway_control/proto
       - name: Tests (PostgreSQL 17, real gatewayd)
         working-directory: python/control-plane
         env:
