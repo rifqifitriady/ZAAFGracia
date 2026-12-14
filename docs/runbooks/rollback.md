@@ -9,6 +9,6 @@ A rollback switches the binary only. The config in `/etc/gateway` is shared by a
    sudo ln -sfn /opt/zaaf-gracia/releases/<old> /opt/zaaf-gracia/current
    sudo systemctl restart gatewayd
    ```
-4. Verify: `systemctl is-active gatewayd` and `gatewayd status` reports `<old>`.
+4. Verify: `systemctl is-active gatewayd` and `gatewayd status --socket /run/gateway/admin.sock --output json` shows `<old>` as `version`. The restart takes about 55 s even when idle. A `systemctl reload` never switches the binary, so a symlink flip needs the restart.
 
 A published release is never re-tagged. A broken release is fixed by a new patch release (for example v0.1.1), and operators roll back with this runbook until it is available.
