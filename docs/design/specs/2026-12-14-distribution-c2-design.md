@@ -105,7 +105,7 @@ A change to any listener id, address, protocol, `http2` or TLS certificate/key p
 
 **Constraints for B.** tonic and prost are pinned with `=` like Pingora, with `default-features = false`, enabling only the client channel, codegen and prost features and never a feature whose name starts with `tls`. The connector is a `tower::Service<Uri>` that opens TCP (10 s total timeout for TCP plus TLS) and builds an OpenSSL `SslConnector` from the identity loaded for this attempt: certificate chain and private key checked with `check_private_key`, `ca_file` as the only trust store, peer and host-name verification against `server_name`, required ALPN `h2`, minimum TLS 1.2. It returns `TokioIo<SslStream<TcpStream>>`, so tonic only ever sees an established TLS stream. The client runs on the `managed-client` thread with its own current-thread tokio runtime, not Pingora's. Message caps: decode 8 MiB, encode 256 KiB.
 
-**CI guard.** `scripts/check-tls-backend.sh` runs `cargo tree -p gatewayd -e normal --target all -i <crate>` for `rustls`, `ring`, `aws-lc-rs`, `aws-lc-sys`, `native-tls`, `boring` and `boring-sys`. Each must report no match; any hit fails `rust.yml`. The distributor uses grpcio's bundled TLS. That is the control plane, not the gateway build, so ADR-002 does not apply to it.
+**CI guard.** `scripts/check-tls-backend.sh` runs `cargo tree -p <package> -e normal --target all -i <crate>`, with default features and with `--all-features`, for the packages `gatewayd` and `gateway-distribution` (checked on its own until `gatewayd` depends on it) and the crates `rustls`, `ring`, `aws-lc-rs`, `aws-lc-sys`, `native-tls`, `boring`, `boring-sys`, `s2n-tls`, `s2n-tls-sys` and `quiche` (Pingora has `s2n` and `quic` options; `quiche` bundles BoringSSL without `boring-sys`). Each must report no match; any hit, and any other `cargo tree` error, fails `rust.yml`. The list cannot be shortened from the environment; `rust.yml` also runs a self-test that adds a crate present in the tree and expects a failure. The distributor uses grpcio's bundled TLS. That is the control plane, not the gateway build, so ADR-002 does not apply to it.
 
 ## 5. Protocol: `ConfigurationService.Connect`
 
@@ -287,8 +287,8 @@ The C1 migration runner and checksum rule apply unchanged. `serve` and `distribu
 
 ## 12. CI
 
-- **`control-plane.yml`** also triggers on `crates/gateway-distribution/**`, `tools/proto-gen/**`, `contracts/proto/**` and the three new `tests/integration` files; builds `gatewayd`, runs the Python suite, then the two E2E files; regenerates the Python proto code and fails on `git diff --exit-code`.
-- **`rust.yml`** runs `scripts/check-tls-backend.sh`; regenerates the Rust proto code (`cargo run -p proto-gen`) and diffs it; its integration pytest run passes `--ignore` for the two E2E files, which need PostgreSQL. No test is skipped: each runs in exactly one workflow.
+- **`control-plane.yml`** also triggers on `crates/gateway-distribution/**`, `tools/proto-gen/**`, `contracts/proto/**` and the three new `tests/integration` files; builds `gatewayd`, runs the Python suite, then the two E2E files; regenerates the Python proto code and fails on `git diff --exit-code` or on any untracked file in the generated directory (`git status --porcelain --untracked-files=all`).
+- **`rust.yml`** runs `scripts/check-tls-backend.sh`; regenerates the Rust proto code (`cargo run -p proto-gen`) and fails on a diff or an untracked file in the generated directory; its integration pytest run passes `--ignore` for the two E2E files, which need PostgreSQL. No test is skipped: each runs in exactly one workflow.
 
 The existing hardening (pinned actions, `contents: read`, `persist-credentials: false`) applies.
 
