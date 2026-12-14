@@ -137,6 +137,19 @@ describe('runtime provider', () => {
     expect(current?.response).not.toBeNull();
   });
 
+  it('keeps a reported gatewayd restart for 15 s, then drops it (Task 5 D4)', async () => {
+    const api = fakeApi();
+    api.getRuntime.mockResolvedValueOnce(runtimeResponse({ restarted: true })).mockResolvedValue(runtimeResponse());
+    const { wait } = setup(api);
+    await wait(0);
+    expect(current?.restarted).toBe(true);
+    await act(async () => void (await current?.refresh()));
+    expect(current?.response?.runtime?.restarted).toBe(false);
+    expect(current?.restarted).toBe(true);
+    await wait(RUNTIME_STALE_MS);
+    expect(current?.restarted).toBe(false);
+  });
+
   it('rebases the draft on the server base', async () => {
     const { api, wait } = setup();
     await wait(0);

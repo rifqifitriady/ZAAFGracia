@@ -10,8 +10,9 @@ export const RESULT_POLL_MS = 2_000;
 export const RESULT_POLL_LIMIT_MS = 60_000;
 
 /**
- * 5xx problem codes the contract (§4) defines as refusals before anything was written. Any other 5xx
- * may come from a failure after the write, so its outcome is unknown.
+ * 5xx problem codes the server only sends before anything was written: contract §4, plus the U3a
+ * server's validator, audit, applied-state, live-file and history refusals. Any other 5xx (notably
+ * `internal_error`, an unhandled exception that can follow the write) leaves the outcome unknown.
  */
 const NOTHING_WRITTEN_5XX = new Set([
   'live_dir_unavailable',
@@ -20,6 +21,14 @@ const NOTHING_WRITTEN_5XX = new Set([
   'socket_permission_denied',
   'gateway_not_ready',
   'apply_not_configured',
+  'gatewayd_failed',
+  'gatewayd_output_too_large',
+  'gatewayd_timeout',
+  'audit_unavailable',
+  'applied_state_invalid',
+  'live_file_unreadable',
+  'live_file_not_regular',
+  'history_corrupt',
 ]);
 
 const has = (map: Record<string, string>, key: string) => Object.hasOwn(map, key);
@@ -41,11 +50,14 @@ export function outcomeUnknown(error: unknown): boolean {
 
 /** The pointers of a 409 "needs a restart" refusal (§4), else an empty list. */
 export function restartRefusalPointers(error: unknown): string[] {
-  if (!isCode(error, 'RESTART_REQUIRED', 'restart_required')) return [];
+  if (!isCode(error, 'RESTART_REQUIRED')) return [];
   return refusalErrors(error).map((problem) => problem.pointer);
 }
 
-/** `errors[]` of a problem+json refusal (422 CONFIG_INVALID / draft_invalid, 409 RESTART_REQUIRED). */
+/**
+ * `errors[]` of a problem+json refusal (422 CONFIG_INVALID, 409 RESTART_REQUIRED). Items of a 400
+ * `invalid_request` have no `code`; it comes back as "" and is not shown.
+ */
 export function refusalErrors(error: unknown): Problem[] {
   if (!(error instanceof ApiError) || !Array.isArray(error.body.errors)) return [];
   return (error.body.errors as Array<Record<string, unknown>>).map((e) => ({
@@ -63,10 +75,6 @@ export function refusalMessage(error: unknown, kind: 'apply' | 'rollback'): stri
   if (!(error instanceof ApiError)) return o.refused('unexpected');
   const { code } = error;
   if (code === 'login_locked') return strings.auth.locked(lockSeconds(error));
-  if (code === 'RESTART_REQUIRED') return strings.apply.errors.restart_required ?? o.refused(code);
-  if (code === 'CONFIG_INVALID') return strings.apply.errors.draft_invalid ?? o.refused(code);
-  if (code === 'live_file_bind_mounted') return o.bindMounted;
-  if (code === 'live_dir_unavailable') return o.liveDirUnavailable;
   // For Rollback a 412 means the applied seq moved, not the draft.
   if (kind === 'rollback' && (code === 'version_conflict' || error.status === 412)) return o.rollbackConflict;
   if (has(strings.apply.errors, code)) return strings.apply.errors[code]!;
@@ -76,6 +84,21 @@ export function refusalMessage(error: unknown, kind: 'apply' | 'rollback'): stri
 /** The copy for a result's `code` (§5), with a generic fallback. */
 export function resultCodeText(code: string): string {
   return has(o.codes, code) ? o.codes[code]! : o.codeFallback(code);
+}
+
+/**
+ * A problem's text: its message, else (a result rebuilt from the audit log keeps no messages) the
+ * copy for its code when there is one, else nothing.
+ */
+export function problemText(problem: Problem): string {
+  if (problem.message) return problem.message;
+  return has(o.codes, problem.code) ? o.codes[problem.code]! : '';
+}
+
+/** A warning's text: the console's own codes have copy; gatewayd's carry their message. */
+export function warningText(warning: Problem): string {
+  if (has(o.warningText, warning.code)) return o.warningText[warning.code]!;
+  return warning.message || o.codeFallback(warning.code);
 }
 
 /** A v4 UUID in lowercase. `crypto.randomUUID` needs a secure context; plain http on a LAN address is not one. */

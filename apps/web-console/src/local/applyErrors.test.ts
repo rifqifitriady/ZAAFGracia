@@ -30,14 +30,14 @@ describe('needsPassword', () => {
 
 describe('refusalProblems', () => {
   it('reads the errors array and fills missing fields with empty strings', () => {
-    const error = api(422, 'draft_invalid', { errors: [{ code: 'X', pointer: '/a', message: 'm' }, { code: 'Y' }] });
+    const error = api(422, 'CONFIG_INVALID', { errors: [{ code: 'X', pointer: '/a', message: 'm' }, { code: 'Y' }] });
     expect(refusalProblems(error)).toEqual([
       { code: 'X', pointer: '/a', message: 'm' },
       { code: 'Y', pointer: '', message: '' },
     ]);
   });
   it('is empty without an errors array or for a non-ApiError', () => {
-    expect(refusalProblems(api(409, 'restart_required'))).toEqual([]);
+    expect(refusalProblems(api(409, 'RESTART_REQUIRED'))).toEqual([]);
     expect(refusalProblems(new Error('x'))).toEqual([]);
   });
 });

@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../api/client';
 import type { RuntimeFlags } from '../api/types';
@@ -113,6 +113,87 @@ describe('runtime state in the console', () => {
     await waitFor(() => expect(within(alert).getByRole('button', { name: 'Adopt live file' })).toHaveFocus());
   });
 });
+
+describe('runtime answers of the U3a server (Task 5 B, D)', () => {
+  it('says why an adopt was refused in Adopt terms: a 412 is the applied seq, not the draft (B2)', async () => {
+    const api = applyApi({ drift: true, in_sync: false });
+    api.adoptLive.mockRejectedValue(new ApiError(412, 'version_conflict', 'x', {}));
+    const { user } = renderApp('/', api);
+    const alert = await screen.findByRole('alert');
+    await user.click(within(alert).getByRole('button', { name: 'Adopt live file' }));
+    expect(await within(alert).findByText(/Another apply, rollback or adopt happened/)).toBeInTheDocument();
+    expect(alert).not.toHaveTextContent('The draft changed');
+  });
+
+  it.each([
+    ['live_file_invalid', 422, /cannot be adopted/],
+    ['applied_state_invalid', 500, /adopting cannot fix that/],
+    ['brand_new', 500, /refused to adopt the live file \(brand_new\)/],
+  ])('has Adopt copy for %s, never "Apply failed." (B2)', async (code, status, copy) => {
+    const api = applyApi({ drift: true, in_sync: false });
+    api.adoptLive.mockRejectedValue(new ApiError(status, code, 'x', {}));
+    const { user } = renderApp('/', api);
+    const alert = await screen.findByRole('alert');
+    await user.click(within(alert).getByRole('button', { name: 'Adopt live file' }));
+    expect(await within(alert).findByText(copy)).toBeInTheDocument();
+    expect(alert).not.toHaveTextContent('Apply failed.');
+  });
+
+  it('announces the warnings of a successful adopt (B1)', async () => {
+    const api = applyApi({ drift: true, in_sync: false });
+    api.adoptLive.mockImplementation(async (_seq, id) => ({
+      operation_id: id,
+      kind: 'adopt',
+      sha256: 'c'.repeat(64),
+      audit_id: null,
+      warnings: [{ code: 'audit_write_failed', pointer: '', message: 'm' }],
+    }));
+    const { user } = renderApp('/', api);
+    const alert = await screen.findByRole('alert');
+    api.getRuntime.mockResolvedValue(runtimeResponse());
+    await user.click(within(alert).getByRole('button', { name: 'Adopt live file' }));
+    const notice = await screen.findByText(/The live file is now the applied configuration\. The outcome could not be written to the audit log\./);
+    expect(notice.closest('[role="status"]')).toHaveAttribute('aria-live', 'polite');
+  });
+
+  it('does not offer Adopt when applied.json cannot be read (B3, D2)', async () => {
+    renderApp('/', applyApi({ drift: true, in_sync: false }, { applied: null }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('The console cannot read what it last applied (applied.json)');
+    expect(within(alert).queryByRole('button', { name: 'Adopt live file' })).toBeNull();
+  });
+
+  it('shows no drift or file-ahead banner while an operation runs, and says why Apply waits (D5)', async () => {
+    const api = applyApi({ drift: true, file_ahead_of_runtime: true, apply_in_progress: true });
+    api.getRuntime.mockResolvedValue({
+      ...runtimeResponse({ flags: { ...runtimeResponse().runtime!.flags, drift: true, file_ahead_of_runtime: true, apply_in_progress: true } }),
+      apply: { enabled: false, reason: 'apply_in_progress' },
+    });
+    renderApp('/', api);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Apply' })).toHaveAccessibleDescription('An apply, rollback or adopt is running.'),
+    );
+    expect(screen.queryByText('The live file was changed outside the console.')).toBeNull();
+    expect(screen.queryByText('The live file is ahead of what the gateway runs.')).toBeNull();
+  });
+
+  it('keeps "Gateway restarted" after the one snapshot that reported it (D4)', async () => {
+    const api = applyApi({}, { restarted: true });
+    renderApp('/gateways', api);
+    expect(await screen.findByText('Gateway restarted')).toBeInTheDocument();
+    api.getRuntime.mockResolvedValue(runtimeResponse());
+    await act(async () => void (await new Promise((resolve) => setTimeout(resolve, 0))));
+    await userRefresh();
+    expect(screen.getByText('Gateway restarted')).toBeInTheDocument();
+  });
+});
+
+/** Presses the Gateways page Refresh button and waits for the answer. */
+async function userRefresh() {
+  const before = screen.getAllByRole('button', { name: 'Refresh' })[0]!;
+  await act(async () => before.click());
+  await act(async () => void (await new Promise((resolve) => setTimeout(resolve, 0))));
+}
 
 describe('navigation', () => {
   it.each([

@@ -150,7 +150,15 @@ function Configuration({ local, runtime }: { local: LocalSync; runtime: Runtime 
       <PageHeader title={t.title} />
       <div className={view.stack}>
         {outcome?.type === 'result' && (
-          <ApplyResultCard ref={outcomeRef} result={outcome.result} onCheckStatus={() => navigate('/gateways')} />
+          <ApplyResultCard
+            ref={outcomeRef}
+            result={outcome.result}
+            // A rebuilt result names no revision to restore; applied.json does while inconsistent.
+            restoreFallback={
+              runtime.response?.runtime?.applied?.status === 'inconsistent' ? runtime.response.runtime.applied.history_id : null
+            }
+            onCheckStatus={() => navigate('/gateways')}
+          />
         )}
         {outcome?.type === 'unresolved' && (
           <ApplyUnresolvedCard

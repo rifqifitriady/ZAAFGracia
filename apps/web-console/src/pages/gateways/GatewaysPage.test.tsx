@@ -32,6 +32,25 @@ describe('Gateways page', () => {
     expect(screen.getByText('Not in sync')).toBeInTheDocument();
   });
 
+  it('shows Inconsistent, not In sync, when both flags are set (Task 5 D7)', async () => {
+    const base = runtimeResponse().runtime!.flags;
+    renderApp('/gateways', fakeApi({ getRuntime: vi.fn(async () => runtimeResponse({ flags: { ...base, inconsistent: true, in_sync: true } })) }));
+    const states = await screen.findByRole('region', { name: 'Draft, desired and active' });
+    expect(within(states).getByText('Inconsistent')).toBeInTheDocument();
+    expect(within(states).queryByText('In sync')).toBeNull();
+  });
+
+  it('reads a status whose fields are all null (gatewayd answered non-200) as no data (Task 5 D3)', async () => {
+    const empty = {
+      version: null, generation: null, config_sha256: null, activated_at_ms: null, ready: null, shutting_down: null,
+      listeners: null, retained_generations: null, last_reload: null, capabilities: null,
+    };
+    renderApp('/gateways', fakeApi({ getRuntime: vi.fn(async () => runtimeResponse({ ready: false, status: empty })) }));
+    const runtimeCard = await screen.findByRole('region', { name: 'Running gateway' });
+    expect(within(runtimeCard).getByText('Generation').nextSibling).toHaveTextContent('—');
+    expect(within(runtimeCard).getByText('Version').nextSibling).toHaveTextContent('—');
+  });
+
   it('without --admin-socket says how to enable it', async () => {
     renderApp('/gateways', fakeApi());
     expect(await screen.findByText('Start zaaf-console with --admin-socket to see the running gateway.')).toBeInTheDocument();

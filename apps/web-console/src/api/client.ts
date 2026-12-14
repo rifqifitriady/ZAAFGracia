@@ -1,6 +1,7 @@
 import { strings } from '../i18n/strings';
 import type {
   ActivityRecord,
+  AdoptResult,
   ApplyOptions,
   ApplyResult,
   ConsoleContext,
@@ -83,7 +84,7 @@ export interface ConsoleApi {
   rollback(historyId: string, appliedSeq: number, operationId: string, options?: ApplyOptions): Promise<ApplyResult>;
   getHistory(): Promise<HistoryResponse>;
   getActivity(query?: { kind?: string; state?: string; before?: number }): Promise<{ records: ActivityRecord[] }>;
-  adoptLive(appliedSeq: number, operationId: string): Promise<{ operation_id: string; sha256: string; audit_id: number }>;
+  adoptLive(appliedSeq: number, operationId: string): Promise<AdoptResult>;
 }
 
 function applyBody(operationId: string, options: ApplyOptions, extra: Record<string, unknown>): string {
@@ -171,7 +172,7 @@ export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...ar
       return call<{ records: ActivityRecord[] }>('GET', `/api/console/activity${suffix}`);
     },
     adoptLive: (appliedSeq, operationId) =>
-      call<{ operation_id: string; sha256: string; audit_id: number }>(
+      call<AdoptResult>(
         'POST',
         '/api/console/adopt-live',
         JSON.stringify({ operation_id: operationId }),

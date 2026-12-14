@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { strings } from '../i18n/strings';
+import { warningText } from '../pages/configuration/applyOutcome';
 import { Button } from '../ui/Button';
-import { applyErrorMessage } from './applyErrors';
+import { adoptErrorMessage } from './applyErrors';
 import styles from './LocalBanners.module.css';
 import { useRuntime } from './Runtime';
 
@@ -13,6 +14,8 @@ export function RuntimeBanners() {
   const runtime = useRuntime();
   const [adopting, setAdopting] = useState(false);
   const [adoptError, setAdoptError] = useState<string | null>(null);
+  // Warnings of a successful adopt (for example audit_write_failed), read out politely.
+  const [adoptNotice, setAdoptNotice] = useState<string | null>(null);
   // After Adopt: where focus goes once the result is on screen.
   const [settled, setSettled] = useState({ count: 0, ok: false });
   const adoptButton = useRef<HTMLButtonElement>(null);
@@ -29,18 +32,28 @@ export function RuntimeBanners() {
   const snapshot = runtime?.response?.runtime;
   if (!runtime || !snapshot) return null;
   const { flags } = snapshot;
+  // While an operation runs the live file is briefly ahead of applied.json; that is not an outside edit.
+  const running = flags.apply_in_progress === true;
+  // applied.json cannot be read (no applied state, yet the readable live file counts as drift): Adopt
+  // reads it too and would always fail, so it is not offered.
+  const appliedUnreadable =
+    runtime.response?.apply.reason === 'applied_state_invalid' ||
+    (snapshot.applied === null && snapshot.live_sha256 !== null && flags.drift);
 
   const adopt = async () => {
     setAdopting(true);
     setAdoptError(null);
+    setAdoptNotice(null);
     let ok = false;
     try {
-      await runtime.api.adoptLive(snapshot.applied?.seq ?? 0, crypto.randomUUID());
+      const result = await runtime.api.adoptLive(snapshot.applied?.seq ?? 0, crypto.randomUUID());
+      const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+      if (warnings.length > 0) setAdoptNotice([strings.banners.adopted, ...warnings.map(warningText)].join(' '));
       await runtime.rebaseFromServer();
       await runtime.refresh();
       ok = true;
     } catch (error) {
-      setAdoptError(applyErrorMessage(error));
+      setAdoptError(adoptErrorMessage(error));
     } finally {
       setAdopting(false);
       setSettled((s) => ({ count: s.count + 1, ok }));
@@ -54,7 +67,12 @@ export function RuntimeBanners() {
           <p>{strings.banners.inconsistent}</p>
         </div>
       )}
-      {flags.drift && (
+      {!running && appliedUnreadable && (
+        <div role="alert" className={styles.banner}>
+          <p>{strings.banners.appliedStateInvalid}</p>
+        </div>
+      )}
+      {!running && !appliedUnreadable && flags.drift && (
         <div role="alert" className={styles.banner}>
           <p>{strings.banners.drift}</p>
           {adoptError && <p className={styles.failure}>{adoptError}</p>}
@@ -65,12 +83,17 @@ export function RuntimeBanners() {
       )}
       {/* One live region that stays mounted, so a waiting state appearing later is announced. */}
       <div role="status" aria-live="polite">
+        {adoptNotice && (
+          <div className={styles.banner}>
+            <p>{adoptNotice}</p>
+          </div>
+        )}
         {flags.restart_pending && (
           <div className={styles.banner}>
             <p>{strings.banners.restartPending}</p>
           </div>
         )}
-        {!flags.restart_pending && !flags.drift && flags.file_ahead_of_runtime && (
+        {!running && !flags.restart_pending && !flags.drift && flags.file_ahead_of_runtime && (
           <div className={styles.banner}>
             <p>{strings.banners.fileAhead}</p>
           </div>

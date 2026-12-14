@@ -116,9 +116,14 @@ export function GatewaysPage() {
             <h2 id="gateway-states" className={card.cardTitle}>
               {t.statesTitle}
             </h2>
-            <Badge tone={snapshot.flags.in_sync ? 'success' : 'warning'}>
-              {snapshot.flags.in_sync ? t.inSync : t.outOfSync}
-            </Badge>
+            {/* in_sync can be true while inconsistent (file restored by hand, not adopted): inconsistent wins. */}
+            {snapshot.flags.inconsistent ? (
+              <Badge tone="danger">{strings.apply.states.inconsistent}</Badge>
+            ) : (
+              <Badge tone={snapshot.flags.in_sync ? 'success' : 'warning'}>
+                {snapshot.flags.in_sync ? t.inSync : t.outOfSync}
+              </Badge>
+            )}
           </div>
           <div className={view.tableWrap}>
             <table className={view.table}>

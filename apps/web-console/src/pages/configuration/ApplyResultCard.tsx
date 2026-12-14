@@ -1,13 +1,13 @@
 import { useId, type Ref } from 'react';
 import { Link } from 'react-router';
-import type { ApplyResult } from '../../api/types';
+import type { ApplyResult, Problem } from '../../api/types';
 import { strings } from '../../i18n/strings';
 import { Badge, type BadgeTone } from '../../ui/Badge';
 import { Button } from '../../ui/Button';
 import button from '../../ui/Button.module.css';
 import card from '../../ui/Card.module.css';
 import view from '../../ui/DataView.module.css';
-import { resultCodeText } from './applyOutcome';
+import { problemText, resultCodeText, warningText } from './applyOutcome';
 
 const t = strings.apply;
 const o = strings.applyOutcome;
@@ -35,10 +35,24 @@ function body(result: ApplyResult): string {
       return t.unknownBody;
     case 'inconsistent':
       return t.inconsistentBody;
+    default:
+      return t.unknownBody;
   }
 }
 
-const short = (sha: string) => (sha ? sha.slice(0, 12) : '—');
+const short = (sha: string | null | undefined) => (sha ? sha.slice(0, 12) : '—');
+
+/** `pointer  message (code)`; an empty message or code (rebuilt results, invalid_request items) is left out. */
+export function ProblemLine({ problem }: { problem: Problem }) {
+  const text = problemText(problem);
+  return (
+    <>
+      <code>{problem.pointer || '/'}</code>
+      {text && ` ${text}`}
+      {problem.code && ` (${problem.code})`}
+    </>
+  );
+}
 
 /**
  * The terminal state of one Apply or Rollback. Only `active` is a success; every other state says
@@ -47,24 +61,36 @@ const short = (sha: string) => (sha ? sha.slice(0, 12) : '—');
  */
 export function ApplyResultCard({
   result,
+  restoreFallback = null,
   onCheckStatus,
   ref,
 }: {
   result: ApplyResult;
+  /** The revision `applied.json` names while inconsistent; used when the result names none (rebuilt). */
+  restoreFallback?: string | null;
   onCheckStatus: () => void;
   ref?: Ref<HTMLElement>;
 }) {
   const headingId = useId();
   const needsCheck = result.state === 'unknown' || result.state === 'unverified' || result.state === 'inconsistent';
+  // An older server can replay another kind's outcome for a reused id; never read missing fields.
+  const generation = result.generation ?? { before: null, after: null };
+  const kind = result.kind === 'rollback' ? 'rollback' : 'apply';
+  const restore = result.restore_history_id ?? restoreFallback;
+  const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+  const problems = Array.isArray(result.problems) ? result.problems : [];
   return (
     <section ref={ref} tabIndex={-1} className={`${card.card} ${view.stack}`} aria-labelledby={headingId}>
       <div className={card.cardHeader}>
         <h2 id={headingId} className={card.cardTitle}>
-          {o.resultTitle[result.kind]}
+          {o.resultTitle[kind]}
         </h2>
-        <Badge tone={TONE[result.state]}>{Object.hasOwn(t.states, result.state) ? t.states[result.state] : result.state}</Badge>
+        <Badge tone={Object.hasOwn(TONE, result.state) ? TONE[result.state] : 'warning'}>
+          {Object.hasOwn(t.states, result.state) ? t.states[result.state] : t.states.unknown}
+        </Badge>
       </div>
       <p className={view.lead}>{body(result)}</p>
+      {result.state === 'inconsistent' && <p>{restore ? o.restoreRevision(restore) : o.restoreLast}</p>}
       {result.code && (
         <p>
           {o.reason}: {resultCodeText(result.code)}
@@ -74,7 +100,7 @@ export function ApplyResultCard({
       <dl className={view.facts}>
         <div>
           <dt>{o.generation}</dt>
-          <dd>{o.generationChange(result.generation.before, result.generation.after)}</dd>
+          <dd>{o.generationChange(generation.before, generation.after)}</dd>
         </div>
         <div>
           <dt>{o.sha}</dt>
@@ -85,24 +111,31 @@ export function ApplyResultCard({
           <dd className="mono">{short(result.previous_sha256)}</dd>
         </div>
       </dl>
-      {result.problems.length > 0 && (
+      {problems.length > 0 && (
         <div>
           <h3 className={view.subheading}>{t.problems}</h3>
           <ul className={view.list}>
-            {result.problems.map((problem, index) => (
+            {problems.map((problem, index) => (
               <li key={`${index}-${problem.pointer}`}>
-                <code>{problem.pointer || '/'}</code> {problem.message} ({problem.code})
+                <ProblemLine problem={problem} />
               </li>
             ))}
           </ul>
         </div>
       )}
-      {result.warnings.length > 0 && (
+      {warnings.length > 0 && (
         <div>
           <h3 className={view.subheading}>{t.warnings}</h3>
           <ul className={view.list}>
-            {result.warnings.map((warning, index) => (
-              <li key={index}>{typeof warning === 'string' ? warning : JSON.stringify(warning)}</li>
+            {warnings.map((warning, index) => (
+              <li key={`${index}-${warning.code}`}>
+                {warning.pointer && (
+                  <>
+                    <code>{warning.pointer}</code>{' '}
+                  </>
+                )}
+                {warningText(warning)}
+              </li>
             ))}
           </ul>
         </div>
