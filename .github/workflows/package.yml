@@ -3,11 +3,31 @@ name: Package
 on:
   pull_request:
     paths:
+      - "apps/gatewayd/**"
+      - "crates/**"
+      - "plugins/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "deploy/**"
       - "docs/runbooks/**"
       - "examples/standalone/**"
       - "tests/performance/short_soak.py"
-      - "apps/gatewayd/src/sd_notify.rs"
+      - ".github/workflows/package.yml"
+      - ".github/workflows/release.yml"
+  push:
+    branches: [main]
+    paths:
+      - "apps/gatewayd/**"
+      - "crates/**"
+      - "plugins/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "deploy/**"
+      - "docs/runbooks/**"
+      - "examples/standalone/**"
+      - "tests/performance/short_soak.py"
       - ".github/workflows/package.yml"
       - ".github/workflows/release.yml"
   workflow_dispatch:
