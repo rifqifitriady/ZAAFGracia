@@ -84,10 +84,12 @@
   fill: var(--color-ink);
   font-weight: 500;
 }
-/* Only edges with live numbers move; nothing moves today, and never with reduced motion. */
+/* Only edges with live numbers move (local mode, never the example). The motion is decorative (its speed
+   carries no data), so it runs 4 x 1.2 s = 4.8 s and stops (WCAG 2.2.2: nothing moves for over 5 s without
+   a way to stop it), and never runs with reduced motion. The dashes stay as the "live" look. */
 .live {
   stroke-dasharray: 6 6;
-  animation: flow 1.2s linear infinite;
+  animation: flow 1.2s linear 4;
 }
 @keyframes flow {
   to {

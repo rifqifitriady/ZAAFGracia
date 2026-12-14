@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { loadExampleConfig } from '../../draft/example';
@@ -95,5 +96,32 @@ describe('Traffic map', () => {
     renderWithDraft(<TrafficMapPage />, draft);
     expect(screen.getByText('The draft has no listeners or routes yet, so there is nothing to draw.')).toBeInTheDocument();
     expect(screen.queryByRole('region', { name: 'Traffic map diagram' })).toBeNull();
+  });
+
+  describe('motion on live edges (WCAG 2.2.2)', () => {
+    const css = readFileSync('src/pages/traffic/TrafficMap.module.css', 'utf8');
+    const rule = (selector: string) => {
+      const found = css.match(new RegExp(`${selector.replace(/[.()[\]]/g, '\\$&')}\\s*\\{([^}]*)\\}`));
+      return found?.[1] ?? '';
+    };
+
+    it('marks only edges with live numbers, and none in example mode', async () => {
+      const { container } = renderWithDraft(<TrafficMapPage />, loadExampleConfig());
+      expect(container.querySelectorAll('path.live')).toHaveLength(0);
+      const api = fakeApi({ getTraffic: vi.fn(async () => liveTraffic()) });
+      const live = renderApp('/traffic', api);
+      await screen.findByText('Live · last 5 min');
+      expect(live.container.querySelectorAll('path.live').length).toBeGreaterThan(0);
+    });
+
+    it('never animates forever: a bounded run, and none with reduced motion', () => {
+      const live = rule('.live');
+      expect(live).toMatch(/animation:/);
+      expect(live).not.toMatch(/infinite/);
+      const run = live.match(/animation:\s*\w+\s+([\d.]+)s\s+linear\s+(\d+)\s*;/);
+      expect(run).not.toBeNull();
+      expect(Number(run![1]) * Number(run![2])).toBeLessThanOrEqual(5);
+      expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.live\s*\{[^}]*animation:\s*none/);
+    });
   });
 });
