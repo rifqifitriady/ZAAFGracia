@@ -195,7 +195,7 @@ pub fn verify(
         return Err(fail(
             ENVELOPE_INVALID,
             "/revision/generation",
-            "generation must be at least 1",
+            "generation must be from 1 to 2^63-1",
         ));
     }
     if revision.snapshot_id != format!("{set_id}/{epoch}/{}", revision.generation) {
@@ -351,6 +351,29 @@ pub(crate) mod tests {
             assert_eq!(code(s), ENVELOPE_INVALID, "edit {i}");
         }
         assert_eq!(parse_epoch("9223372036854775807"), Some(i64::MAX as u64));
+    }
+
+    /// The generation has the same range as the epoch: 1 to 2^63-1, and the message says so.
+    #[test]
+    fn the_generation_ranges_from_1_to_2_pow_63_minus_1() {
+        let max = i64::MAX as u64;
+        assert!(verify(snapshot(1, max, b"{}"), "0.2.0").is_ok());
+        for generation in [0, max + 1, u64::MAX] {
+            let errors = verify(snapshot(1, generation, b"{}"), "0.2.0").unwrap_err();
+            assert_eq!(
+                (
+                    errors[0].code.as_str(),
+                    errors[0].pointer.as_str(),
+                    errors[0].message.as_str()
+                ),
+                (
+                    ENVELOPE_INVALID,
+                    "/revision/generation",
+                    "generation must be from 1 to 2^63-1"
+                ),
+                "generation {generation}"
+            );
+        }
     }
 
     #[test]
