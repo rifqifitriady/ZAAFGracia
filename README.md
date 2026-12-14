@@ -55,7 +55,7 @@ target/release/gatewayd explain --config examples/standalone/gateway.json \
 target/release/gatewayd serve --config examples/standalone/gateway-minimal.json
 ```
 
-`serve` proxies `api.localhost/api` on 127.0.0.1:8080 to 127.0.0.1:9000. `gateway.json` binds a rate-limit policy, which `serve` enforces; `gateway-jwt.json` binds a JWT policy too: a request with a Bearer token gets 503 `jwks_unavailable` because its `jwks_url` (`issuer.example.test`) cannot be fetched, and a request without one gets 401 first; `gateway-lua.json` binds a rate-limit policy and a Lua plugin, and `serve` runs both: the plugin adds `x-gateway` to requests the policy lets through. Exit codes: 0 success, 1 invalid configuration or unavailable capability, 2 invalid arguments, 3 I/O or runtime failure. SIGTERM is graceful: Pingora always waits the full 55 s grace period, then up to 5 s to stop, so shutdown takes about 60 s even when idle (a Kubernetes default `terminationGracePeriodSeconds` of 30 s would send SIGKILL first). SIGINT stops immediately. SIGQUIT is treated like SIGTERM; listening sockets are never handed to an upgrade socket.
+`serve` proxies `api.localhost/api` on 127.0.0.1:8080 to 127.0.0.1:9000. `gateway.json` binds a rate-limit policy, which `serve` enforces; `gateway-jwt.json` binds a JWT policy too: a request with a Bearer token gets 503 `jwks_unavailable` because its `jwks_url` (`issuer.example.test`) cannot be fetched, and a request without one gets 401 first; `gateway-lua.json` binds a rate-limit policy and a Lua plugin, and `serve` runs both: the plugin adds `x-gateway` to requests the policy lets through. Exit codes: 0 success, 1 invalid configuration or unavailable capability, 2 invalid arguments, 3 I/O or runtime failure. SIGTERM is graceful: Pingora always waits the full 55 s grace period, then up to 5 s to stop, so shutdown takes 55 s even when idle (at most 60 s) (a Kubernetes default `terminationGracePeriodSeconds` of 30 s would send SIGKILL first). SIGINT stops immediately. SIGQUIT is treated like SIGTERM; listening sockets are never handed to an upgrade socket.
 
 ### Startup, readiness and failure behaviour
 
@@ -86,7 +86,7 @@ The endpoint runs on its own thread and handles one connection at a time. Only `
 | `gatewayd_in_flight` | gauge | none | Requests being handled. |
 | `gatewayd_active_streams` | gauge | none | Open WebSocket, SSE and gRPC requests. |
 | `gatewayd_generation` | gauge | none | Configuration generation serving new requests. |
-| `gatewayd_access_log_dropped_total` | counter | none | Access-log lines dropped because the queue was full. |
+| `gatewayd_access_log_dropped_total` | counter | none | Access-log and event lines dropped because the queue was full. |
 | `gatewayd_auth_rejections_total` | counter | `route`, `reason` | Requests refused by a JWT policy with 401; `reason` is `missing` or `invalid`. A 503 `jwks_unavailable` is not counted here. |
 | `gatewayd_rate_limited_total` | counter | `route` | Requests refused by a local rate limit (429). |
 | `gatewayd_plugin_failures_total` | counter | `route`, `code` | Lua plugin failures; `code` is `plugin_failed` (500) or `plugin_overloaded` (503). |
@@ -104,7 +104,7 @@ Cardinality is bounded by design:
 
 ### Access log
 
-Every request that reaches the gateway's request handling writes one JSON line on stderr (schema 1); requests Pingora refuses while parsing the head write none (see Known limitations), through a bounded queue of 4096 lines and a single writer thread, so a slow log reader never slows traffic: when the queue is full the line is dropped and counted in `gatewayd_access_log_dropped_total`. A log failure never changes readiness.
+Every request that reaches the gateway's request handling writes one JSON line on stderr (schema 1); requests Pingora refuses while parsing the head write none (see Known limitations), through a bounded queue of 4096 lines and a single writer thread, so a slow log reader never slows traffic: when the queue is full the line is dropped and counted in `gatewayd_access_log_dropped_total`. Event lines (JWKS refresh and other background events) go through the same queue and share its drop counter; only `starting`, `ready` and fatal lines are written to stderr directly. A log failure never changes readiness.
 
 | Field | Meaning |
 |---|---|
