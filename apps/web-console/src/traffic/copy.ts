@@ -46,9 +46,21 @@ export const liveTraffic = {
   notMeasured: 'not measured',
   noResponses: 'no responses',
   noRequests: 'no requests',
-  summary: (title: string, latest: string, max: string, gaps: boolean, cappedSteps = 0, measuredAt?: string) =>
-    `${title}: latest ${latest}${measuredAt ? ` (measured at ${measuredAt}; the newest step has no measurement)` : ''}, maximum ${max}${gaps ? ', with gaps where nothing was measured' : ''}.${cappedSteps > 0 ? ` ${t_cappedSteps(cappedSteps)}` : ''}`,
+  // `gaps`: steps where the gateway measured nothing. `idle`: steps that measured zero requests, so a ratio or p95 has nothing to divide.
+  summary: (
+    title: string,
+    latest: string,
+    max: string,
+    holes: { gaps: boolean; idle: boolean },
+    cappedSteps = 0,
+    newest?: { at: string; idle: boolean },
+  ) => {
+    const why = [holes.gaps && 'with gaps where nothing was measured', holes.idle && 'with steps without requests'].filter(Boolean).join(', ');
+    const note = newest ? ` (measured at ${newest.at}; the newest step ${newest.idle ? 'had no requests' : 'has no measurement'})` : '';
+    return `${title}: latest ${latest}${note}, maximum ${max}${why ? `, ${why}` : ''}.${cappedSteps > 0 ? ` ${t_cappedSteps(cappedSteps)}` : ''}`;
+  },
   summaryEmpty: (title: string) => `${title}: nothing was measured in this window.`,
+  summaryIdle: (title: string) => `${title}: no requests in this window.`,
   section: (routeId: string) => `Traffic: ${routeId}`,
   routeIntro: 'The last 15 minutes, measured by the running gateway.',
 } as const;

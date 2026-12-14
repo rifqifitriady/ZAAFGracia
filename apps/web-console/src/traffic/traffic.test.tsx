@@ -60,6 +60,47 @@ describe('TimeSeriesChart', () => {
     expect(within(table).getByText('not measured')).toBeInTheDocument();
   });
 
+  it('calls a step without requests "no requests", in the summary and the table, and a real gap "not measured"', async () => {
+    const user = userEvent.setup();
+    // One request a minute: most steps measured zero requests, so their ratio is null for that reason.
+    render(
+      <TimeSeriesChart
+        title="4xx share"
+        points={[{ t: 6_000, v: 0.5 }, { t: 11_000, v: null, idle: true }, { t: 16_000, v: null, idle: true }]}
+        format={(v) => `${v}%`}
+      />,
+    );
+    const chart = screen.getByRole('img', { name: /latest 0\.5%/ });
+    expect(chart).toHaveAccessibleName(expect.stringContaining('steps without requests'));
+    expect(chart).toHaveAccessibleName(expect.stringMatching(/\(measured at [\d:\sAPM.apm]+; the newest step had no requests\)/));
+    expect(chart).not.toHaveAccessibleName(expect.stringMatching(/nothing was measured|no measurement|gaps/));
+    await user.click(screen.getByRole('button', { name: 'Show data table' }));
+    const table = screen.getByRole('table', { name: '4xx share' });
+    expect(within(table).getAllByText('no requests')).toHaveLength(2);
+    expect(within(table).queryByText('not measured')).toBeNull();
+  });
+
+  it('says both when a series has idle steps and real gaps', async () => {
+    const user = userEvent.setup();
+    render(
+      <TimeSeriesChart title="4xx share" points={[{ t: 6_000, v: 0 }, { t: 11_000, v: null, idle: true }, { t: 16_000, v: null }, { t: 21_000, v: 0.1 }]} format={(v) => `${v}%`} />,
+    );
+    const name = screen.getByRole('img').getAttribute('aria-label')!;
+    expect(name).toContain('with gaps where nothing was measured');
+    expect(name).toContain('steps without requests');
+    await user.click(screen.getByRole('button', { name: 'Show data table' }));
+    const table = screen.getByRole('table', { name: '4xx share' });
+    expect(within(table).getAllByText('no requests')).toHaveLength(1);
+    expect(within(table).getAllByText('not measured')).toHaveLength(1);
+  });
+
+  it('reads "no requests in this window" when every step was idle, and keeps "nothing was measured" for gaps', () => {
+    const { rerender } = render(<TimeSeriesChart title="4xx share" points={[{ t: 1, v: null, idle: true }, { t: 2, v: null, idle: true }]} format={String} />);
+    expect(screen.getByRole('img', { name: '4xx share: no requests in this window.' })).toBeInTheDocument();
+    rerender(<TimeSeriesChart title="4xx share" points={[{ t: 1, v: null, idle: true }, { t: 2, v: null }]} format={String} />);
+    expect(screen.getByRole('img', { name: '4xx share: nothing was measured in this window.' })).toBeInTheDocument();
+  });
+
   it('marks a capped point with its own shape, a lower-bound label, and says so in the table', async () => {
     const user = userEvent.setup();
     const { container } = render(
@@ -125,6 +166,21 @@ describe('traffic data', () => {
     expect(seriesPoints(other.series, 'rps')).toEqual([{ t: 6_000, v: 5 }, { t: 11_000, v: 5 }]);
     // A gap is a gap, whatever the flag says.
     expect(seriesPoints(liveTraffic().routes[0]!.series, 'p95_ms')).toEqual([{ t: 6_000, v: 19.4, capped: false }, { t: 11_000, v: null }]);
+  });
+
+  it('marks a null ratio or p95 as idle only when the step measured zero requests', () => {
+    const series = {
+      t: [1, 2, 3, 4],
+      rps: [0, null, 3, 0],
+      p95_ms: [null, null, null, null],
+      p95_capped: [null, null, null, null],
+      ratio_4xx: [null, null, null, 0],
+      ratio_5xx: [null, null, 0.1, null],
+    } as unknown as Parameters<typeof seriesPoints>[0];
+    expect(seriesPoints(series, 'ratio_4xx')).toEqual([{ t: 1, v: null, idle: true }, { t: 2, v: null }, { t: 3, v: null }, { t: 4, v: 0 }]);
+    expect(seriesPoints(series, 'p95_ms')).toEqual([{ t: 1, v: null, idle: true }, { t: 2, v: null }, { t: 3, v: null }, { t: 4, v: null, idle: true }]);
+    // The req/s series itself is never idle: a null there is a gap.
+    expect(seriesPoints(series, 'rps')).toEqual([{ t: 1, v: 0 }, { t: 2, v: null }, { t: 3, v: 3 }, { t: 4, v: 0 }]);
   });
 
   it('reads one series by key, upstream failures included', () => {
@@ -306,6 +362,20 @@ describe('traffic on the overview and the route detail', () => {
     expect(api.getTraffic).toHaveBeenLastCalledWith('15m');
     for (const name of ['Requests per second', 'p95 latency', '4xx share', '5xx share']) {
       expect(within(section).getByRole('img', { name: new RegExp(`^${name}:`) })).toBeInTheDocument();
+    }
+  });
+
+  it('does not call an idle step "not measured" on a route detail', async () => {
+    const traffic = liveTraffic();
+    // One request in the first step, then the gateway measured zero requests: ratios and p95 are null for that reason.
+    Object.assign(traffic.routes[0]!.series, { rps: [1, 0], p95_ms: [19.4, null], p95_capped: [false, null], ratio_4xx: [0, null], ratio_5xx: [0, null] });
+    const api = fakeApi({ getTraffic: vi.fn(async () => traffic) });
+    renderApp('/routes/echo-route', api);
+    const section = await screen.findByRole('region', { name: 'Traffic: echo-route' });
+    for (const name of ['p95 latency', '4xx share', '5xx share']) {
+      const chart = await within(section).findByRole('img', { name: new RegExp(`^${name}:`) });
+      expect(chart).toHaveAccessibleName(expect.stringContaining('steps without requests'));
+      expect(chart).not.toHaveAccessibleName(expect.stringMatching(/nothing was measured|no measurement|gaps/));
     }
   });
 
