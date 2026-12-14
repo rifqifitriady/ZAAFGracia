@@ -34,9 +34,9 @@ def config_for(tmp_path: Path, issuer: FakeIssuer, gatewayd_bin: Path) -> Any:
 def test_migrate_then_check(empty_database: str, config_for: Any, capsys: pytest.CaptureFixture[str]) -> None:
     config = config_for(empty_database)
     assert cli.main(["migrate", "--config", config, "--check"]) == 1
-    assert "pending migrations: 0001" in capsys.readouterr().out
+    assert "pending migrations: 0001, 0002" in capsys.readouterr().out
     assert cli.main(["migrate", "--config", config]) == 0
-    assert "applied migrations: 0001" in capsys.readouterr().out
+    assert "applied migrations: 0001, 0002" in capsys.readouterr().out
     assert cli.main(["migrate", "--config", config]) == 0
     assert "schema is up to date" in capsys.readouterr().out
     assert cli.main(["migrate", "--config", config, "--check"]) == 0
