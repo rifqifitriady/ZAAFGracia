@@ -5,8 +5,11 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
-use gateway_config::{CompiledBackend, CompiledConfig, CompiledRoute, Problem};
+use gateway_config::{CompiledBackend, CompiledConfig, CompiledRoute, Policy, Problem};
+use gateway_policy::PolicySet;
 
+use crate::lifecycle::Drain;
+use crate::plugin_step::PluginSet;
 use crate::tls::{CaBundle, backend_cas};
 use crate::weighted::WeightedCursor;
 
@@ -27,6 +30,13 @@ pub struct Snapshot {
     cas: Vec<Option<CaBundle>>,
     /// Connection-pool group per backend, see `pool_keys`.
     pool_keys: Vec<u64>,
+    /// Bound Lua plugins and their executor; `None` when no route binds one.
+    plugins: Option<Arc<PluginSet>>,
+    /// State of every policy bound to a route (JWKS caches, rate-limit
+    /// buckets). Owned by the snapshot, never process-global.
+    policies: Arc<PolicySet>,
+    /// Set by the generation tracker when this generation must drain.
+    drain: Arc<Drain>,
 }
 
 /// The upstream chosen for one request.
@@ -51,6 +61,7 @@ impl Snapshot {
     pub fn prepare(config: CompiledConfig, generation: u64) -> Result<Self, Problem> {
         let cas = backend_cas(&config.backends)?;
         let pool_keys = pool_keys(&config.backends, &cas);
+        let policies = Arc::new(prepare_policies(&config));
         let mut addresses = Vec::new();
         for (i, backend) in config.backends.iter().enumerate() {
             let mut resolved = Vec::new();
@@ -93,7 +104,21 @@ impl Snapshot {
             addresses,
             cas,
             pool_keys,
+            plugins: None,
+            policies,
+            drain: Arc::new(Drain::default()),
         })
+    }
+
+    /// Attaches the plugin set prepared for this configuration
+    /// (`PluginSet::prepare`).
+    pub fn with_plugins(mut self, plugins: Option<Arc<PluginSet>>) -> Self {
+        self.plugins = plugins;
+        self
+    }
+
+    pub fn plugins(&self) -> Option<&PluginSet> {
+        self.plugins.as_deref()
     }
 
     pub fn generation(&self) -> u64 {
@@ -102,6 +127,14 @@ impl Snapshot {
 
     pub fn config(&self) -> &CompiledConfig {
         &self.config
+    }
+
+    pub fn policies(&self) -> &Arc<PolicySet> {
+        &self.policies
+    }
+
+    pub fn drain(&self) -> &Arc<Drain> {
+        &self.drain
     }
 
     /// Picks a backend by the route's weights, then an endpoint by the
@@ -117,6 +150,25 @@ impl Snapshot {
             pool_key: self.pool_keys[index],
         }
     }
+}
+
+/// Builds state only for policies a route binds: an unbound JWT policy must
+/// not cause JWKS fetches.
+fn prepare_policies(config: &CompiledConfig) -> PolicySet {
+    let bound: Vec<Policy> = config
+        .native
+        .spec
+        .policies
+        .iter()
+        .filter(|p| {
+            config
+                .routes
+                .iter()
+                .any(|r| r.policy_ids.iter().any(|id| id == p.id()))
+        })
+        .cloned()
+        .collect();
+    PolicySet::new(&bound)
 }
 
 /// One connection-pool group per backend: a deterministic hash of the backend
@@ -153,8 +205,12 @@ pub struct StaleGeneration {
 
 impl SnapshotStore {
     pub fn new(initial: Snapshot) -> Self {
+        Self::new_shared(Arc::new(initial))
+    }
+
+    pub fn new_shared(initial: Arc<Snapshot>) -> Self {
         Self {
-            current: ArcSwap::from_pointee(initial),
+            current: ArcSwap::new(initial),
             publish: Mutex::new(()),
         }
     }
@@ -165,6 +221,11 @@ impl SnapshotStore {
 
     /// Activates `next` if its generation is newer than the active one.
     pub fn publish(&self, next: Snapshot) -> Result<(), StaleGeneration> {
+        self.publish_shared(Arc::new(next))
+    }
+
+    /// Like `publish`, for a snapshot the caller keeps a handle to.
+    pub fn publish_shared(&self, next: Arc<Snapshot>) -> Result<(), StaleGeneration> {
         let _guard = self.publish.lock().unwrap_or_else(|e| e.into_inner());
         let active = self.current.load().generation;
         if next.generation <= active {
@@ -173,7 +234,7 @@ impl SnapshotStore {
                 offered: next.generation,
             });
         }
-        self.current.store(Arc::new(next));
+        self.current.store(next);
         Ok(())
     }
 }

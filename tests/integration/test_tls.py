@@ -122,7 +122,8 @@ def test_upstream_hostname_mismatch_is_502_upstream_tls(start_gateway, echo, ca,
         r = c.get(f"{gw.url}/api/x", headers=HOST)
     assert r.status_code == 502
     assert r.json()["code"] == "upstream_tls"
-    assert gw.access_log()[-1]["error"] == "upstream_tls"
+    entries = gw.access_log(until=lambda lines: any(line["error"] == "upstream_tls" for line in lines))
+    assert entries[-1]["error"] == "upstream_tls"
 
 
 def test_upstream_signed_by_an_untrusted_ca_is_502_upstream_tls(start_gateway, echo, ca, tmp_path, port):

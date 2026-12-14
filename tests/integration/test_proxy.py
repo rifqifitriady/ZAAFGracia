@@ -365,7 +365,7 @@ def test_access_log_is_json_without_query_or_credentials(start_gateway, echo, po
         c.get(f"{gw.url}/missing", headers=HOST)
     raw = gw.log_path.read_text()
     assert "s3cr3t" not in raw
-    entries = gw.access_log()
+    entries = gw.access_log(until=lambda lines: len(lines) >= 2)
     ok, missing = entries[-2], entries[-1]
     assert ok["path"] == "/api/x" and ok["status"] == 200 and ok["route_id"] == "api"
     assert ok["backend_id"] == "echo" and ok["error"] is None

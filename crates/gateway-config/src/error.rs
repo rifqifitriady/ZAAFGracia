@@ -18,6 +18,7 @@ pub mod codes {
     pub const INVALID_HOSTNAME: &str = "INVALID_HOSTNAME";
     pub const INVALID_MATCH: &str = "INVALID_MATCH";
     pub const MISSING_DEPENDENCY: &str = "MISSING_DEPENDENCY";
+    pub const CONFLICTING_POLICIES: &str = "CONFLICTING_POLICIES";
 }
 
 /// One problem found in a configuration document.

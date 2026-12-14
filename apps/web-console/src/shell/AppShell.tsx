@@ -26,7 +26,7 @@ export function AppShell() {
               <X aria-hidden="true" />
               <span className="visually-hidden">{strings.nav.closeMenu}</span>
             </button>
-            <Sidebar onNavigate={() => setDrawerOpen(false)} />
+            <Sidebar variant="drawer" onNavigate={() => setDrawerOpen(false)} />
           </Dialog>
         </Modal>
       </ModalOverlay>

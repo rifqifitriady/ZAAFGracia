@@ -7,6 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use bytes::Bytes;
 use gateway_config::{BackendProtocol, RequestMeta, select_route};
+use gateway_policy::{Identity, Rejection};
+use gateway_telemetry::{Observation, PluginOutcome, PolicyOutcome, StreamGuard, access_line};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::protocols::ALPN;
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
@@ -15,7 +17,12 @@ use pingora::{Error, ErrorSource, ErrorType, Result};
 use serde_json::json;
 
 use crate::access_log::AccessLog;
+use crate::deadline::{DEADLINE_EXCEEDED, Deadline};
+use crate::events::{self, Telemetry};
+use crate::lifecycle::Lifecycle;
 use crate::limits::{InFlight, InFlightPermit, request_head_bytes};
+use crate::plugin_step;
+use crate::policy_step;
 use crate::snapshot::{Snapshot, SnapshotStore};
 
 /// Pingora adapter for one listener. Every request pins one snapshot in
@@ -25,6 +32,7 @@ pub struct GatewayProxy {
     store: Arc<SnapshotStore>,
     in_flight: Arc<InFlight>,
     log: AccessLog,
+    telemetry: Arc<dyn Telemetry>,
 }
 
 impl GatewayProxy {
@@ -33,12 +41,14 @@ impl GatewayProxy {
         store: Arc<SnapshotStore>,
         in_flight: Arc<InFlight>,
         log: AccessLog,
+        telemetry: Arc<dyn Telemetry>,
     ) -> Self {
         Self {
             listener_id,
             store,
             in_flight,
             log,
+            telemetry,
         }
     }
 }
@@ -56,15 +66,33 @@ pub struct RequestCtx {
     body_bytes: u64,
     /// The request opens a long-lived stream (see `is_stream_request`).
     stream: bool,
+    /// Validated header mutations from the route's plugins.
+    header_mutations: Vec<gateway_lua::HeaderMutation>,
+    /// Set by the policy step when the route's JWT policy accepted the token.
+    identity: Option<Identity>,
+    /// What the route's native policies decided; `None` when it binds none.
+    policy_outcome: Option<PolicyOutcome>,
+    /// What the route's Lua plugins did; `None` when it binds none.
+    plugin_outcome: Option<PluginOutcome>,
+    /// Reload drain checks (V6).
+    lifecycle: Lifecycle,
+    /// Total request deadline (V7).
+    deadline: Deadline,
+    /// Request start until `upstream_peer` returned.
+    pre_upstream: Option<Duration>,
+    /// When `upstream_peer` returned; the upstream time starts here.
+    upstream_started: Option<Instant>,
+    /// `upstream_peer` returned until the upstream response head arrived.
+    upstream_time: Option<Duration>,
+    upstream_status: Option<u16>,
+    _stream_guard: Option<StreamGuard>,
     _permit: Option<InFlightPermit>,
 }
 
-#[async_trait]
-impl ProxyHttp for GatewayProxy {
-    type CTX = RequestCtx;
-
-    fn new_ctx(&self) -> RequestCtx {
-        let snapshot = self.store.load();
+impl RequestCtx {
+    /// The context of a request that pins `snapshot` for its whole life.
+    fn new(snapshot: Arc<Snapshot>) -> Self {
+        let lifecycle = Lifecycle::pinned(Arc::clone(snapshot.drain()));
         let body_limit = snapshot.config().native.spec.limits.max_body_bytes;
         RequestCtx {
             snapshot,
@@ -77,12 +105,38 @@ impl ProxyHttp for GatewayProxy {
             body_limit,
             body_bytes: 0,
             stream: false,
+            header_mutations: Vec::new(),
+            identity: None,
+            policy_outcome: None,
+            plugin_outcome: None,
+            lifecycle,
+            deadline: Deadline::none(),
+            pre_upstream: None,
+            upstream_started: None,
+            upstream_time: None,
+            upstream_status: None,
+            _stream_guard: None,
             _permit: None,
         }
     }
+}
+
+/// Takes an in-flight slot against the limit of the snapshot the request
+/// pinned: the count is process-wide, the limit follows the generation.
+fn admit(snapshot: &Snapshot, in_flight: &Arc<InFlight>) -> Option<InFlightPermit> {
+    in_flight.try_acquire(snapshot.config().native.spec.limits.max_in_flight)
+}
+
+#[async_trait]
+impl ProxyHttp for GatewayProxy {
+    type CTX = RequestCtx;
+
+    fn new_ctx(&self) -> RequestCtx {
+        RequestCtx::new(self.store.load())
+    }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut RequestCtx) -> Result<bool> {
-        let Some(permit) = self.in_flight.try_acquire() else {
+        let Some(permit) = admit(&ctx.snapshot, &self.in_flight) else {
             return respond(session, ctx, 503, "overloaded").await;
         };
         ctx._permit = Some(permit);
@@ -114,12 +168,22 @@ impl ProxyHttp for GatewayProxy {
             ctx.body_limit = ctx.body_limit.min(route_limit);
         }
         ctx.stream = is_stream_request(session.req_header());
+        let timeouts = snapshot.config().native.spec.timeouts;
         if ctx.stream {
             // Pingora's 60 s default would end a quiet WebSocket client
             // early. No-op for HTTP/2 downstreams, which have no read timeout.
-            let idle = snapshot.config().native.spec.timeouts.stream_idle();
+            let idle = timeouts.stream_idle();
             session.set_read_timeout(Some(Duration::from_millis(idle)));
+            ctx._stream_guard = self.telemetry.stream_started();
+        } else {
+            // Streams are exempt from the total deadline (they keep
+            // stream_idle_ms); 0 means no deadline.
+            let total = route.total_timeout_ms.unwrap_or(timeouts.total_ms);
+            ctx.deadline = Deadline::start(ctx.started, total);
         }
+        // Pingora has no downstream write timeout by default, so a client
+        // that stops reading would hold its in-flight slot forever.
+        session.set_write_timeout(Some(write_timeout(&ctx.deadline, ctx.stream, &timeouts)));
 
         let declared = session
             .req_header()
@@ -129,6 +193,41 @@ impl ProxyHttp for GatewayProxy {
             .and_then(|v| v.trim().parse::<u64>().ok());
         if declared.is_some_and(|len| len > ctx.body_limit) {
             return respond(session, ctx, 413, "body_too_large").await;
+        }
+
+        let client_ip = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|a| a.ip());
+        ctx.policy_outcome = (!route.policy_ids.is_empty()).then_some(PolicyOutcome::Allowed);
+        match policy_step::enforce(&snapshot, route, session.req_header(), client_ip) {
+            Ok(identity) => ctx.identity = identity,
+            Err(rejection) => {
+                ctx.policy_outcome = Some(policy_outcome(&rejection));
+                let headers = rejection.headers();
+                return respond_with(session, ctx, rejection.status(), rejection.code(), &headers)
+                    .await;
+            }
+        }
+
+        // Lua plugins run last, after routing and policies (spec V5 §2).
+        let plugins = plugin_step::run(
+            snapshot.plugins(),
+            route,
+            session.req_header(),
+            &ctx.request_id,
+        )
+        .await;
+        if !route.plugin_ids.is_empty() {
+            ctx.plugin_outcome = Some(match &plugins {
+                Ok(_) => PluginOutcome::Applied,
+                Err((_, "plugin_overloaded")) => PluginOutcome::Overloaded,
+                Err((_, code)) => PluginOutcome::Failed { code },
+            });
+        }
+        match plugins {
+            Ok(mutations) => ctx.header_mutations = mutations,
+            Err((status, code)) => return respond(session, ctx, status, code).await,
         }
         Ok(false)
     }
@@ -140,6 +239,8 @@ impl ProxyHttp for GatewayProxy {
         _end_of_stream: bool,
         ctx: &mut RequestCtx,
     ) -> Result<()> {
+        ctx.lifecycle.check_chunk()?;
+        ctx.deadline.check()?;
         // After a 101 the bytes are WebSocket frames, not a request body.
         if session.was_upgraded() {
             return Ok(());
@@ -173,7 +274,11 @@ impl ProxyHttp for GatewayProxy {
             return Error::e_explain(ErrorType::InternalError, "TLS backend without an SNI");
         }
         let mut peer = HttpPeer::new(upstream.address, tls.is_some(), sni);
-        peer.options.connection_timeout = Some(Duration::from_millis(timeouts.connect_ms));
+        let connect = ctx.deadline.cap(Duration::from_millis(timeouts.connect_ms));
+        peer.options.connection_timeout = Some(connect);
+        if ctx.deadline.is_set() {
+            peer.options.total_connection_timeout = Some(connect);
+        }
         // Pingora 0.9.1 applies one read timeout to the response head and to
         // every body read, fixed before the request is sent, so a stream
         // request gets the stream idle limit for both.
@@ -182,7 +287,7 @@ impl ProxyHttp for GatewayProxy {
         } else {
             timeouts.upstream_header_ms
         };
-        peer.options.read_timeout = Some(Duration::from_millis(read_ms));
+        peer.options.read_timeout = Some(ctx.deadline.cap(Duration::from_millis(read_ms)));
         peer.options.idle_timeout = Some(Duration::from_millis(timeouts.idle_ms));
         // `verify_cert` and `verify_hostname` keep Pingora's default (true);
         // a non-empty SNI is what turns verification on.
@@ -195,6 +300,8 @@ impl ProxyHttp for GatewayProxy {
         };
         ctx.backend_id = Some(upstream.backend.id.clone());
         ctx.upstream = Some(upstream.address);
+        ctx.pre_upstream = Some(ctx.started.elapsed());
+        ctx.upstream_started = Some(Instant::now());
         Ok(Box::new(peer))
     }
 
@@ -209,7 +316,19 @@ impl ProxyHttp for GatewayProxy {
             .and_then(|a| a.as_inet())
             .map(|a| a.ip());
         sanitize_forwarding_headers(upstream_request, peer_ip)?;
+        plugin_step::apply(upstream_request, &ctx.header_mutations)?;
         upstream_request.insert_header("x-request-id", ctx.request_id.as_str())
+    }
+
+    async fn upstream_response_filter(
+        &self,
+        _session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut RequestCtx,
+    ) -> Result<()> {
+        ctx.upstream_status = Some(upstream_response.status.as_u16());
+        ctx.upstream_time = ctx.upstream_started.map(|t| t.elapsed());
+        Ok(())
     }
 
     async fn response_filter(
@@ -218,7 +337,21 @@ impl ProxyHttp for GatewayProxy {
         response: &mut ResponseHeader,
         ctx: &mut RequestCtx,
     ) -> Result<()> {
+        // Last moment a deadline can still become a 504 for the client.
+        ctx.deadline.check()?;
         response.insert_header("x-request-id", ctx.request_id.as_str())
+    }
+
+    fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        _body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut RequestCtx,
+    ) -> Result<Option<Duration>> {
+        ctx.lifecycle.check_chunk()?;
+        ctx.deadline.check()?;
+        Ok(None)
     }
 
     fn fail_to_connect(
@@ -252,7 +385,11 @@ impl ProxyHttp for GatewayProxy {
         e: &Error,
         ctx: &mut RequestCtx,
     ) -> FailToProxy {
-        let (status, code) = classify(e);
+        let (status, mut code) = classify(e);
+        // A timeout shortened by the total deadline is the deadline's doing.
+        if status == 504 && ctx.deadline.expired() {
+            code = DEADLINE_EXCEEDED;
+        }
         ctx.error = Some(code);
         if status != 0 && session.response_written().is_none() {
             let _ = respond(session, ctx, status, code).await;
@@ -268,20 +405,71 @@ impl ProxyHttp for GatewayProxy {
         let error = ctx.error.or_else(|| e.map(|e| classify(e).1));
         let config = ctx.snapshot.config();
         let route_id = ctx.route_index.map(|i| config.routes[i].id.as_str());
-        self.log.record(&json!({
-            "ts_ms": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
-            "request_id": ctx.request_id,
-            "generation": ctx.snapshot.generation(),
-            "listener_id": self.listener_id,
-            "method": session.req_header().method.as_str(),
-            "path": session.req_header().uri.path(),
-            "route_id": route_id,
-            "backend_id": ctx.backend_id,
-            "upstream": ctx.upstream.map(|a| a.to_string()),
-            "status": status,
-            "error": error,
-            "duration_ms": ctx.started.elapsed().as_secs_f64() * 1000.0,
-        }));
+        let request = session.req_header();
+        let obs = Observation {
+            request_id: &ctx.request_id,
+            generation: ctx.snapshot.generation(),
+            listener_id: &self.listener_id,
+            protocol: if session.is_http2() {
+                "h2"
+            } else if request.version == pingora::http::Version::HTTP_10 {
+                "http/1.0"
+            } else {
+                "http/1.1"
+            },
+            tls: session.digest().is_some_and(|d| d.ssl_digest.is_some()),
+            client_ip: session
+                .client_addr()
+                .and_then(|a| a.as_inet())
+                .map(|a| a.ip()),
+            method: request.method.as_str(),
+            path: request.uri.path(),
+            route_id,
+            backend_id: ctx.backend_id.as_deref(),
+            upstream: ctx.upstream,
+            status,
+            upstream_status: ctx.upstream_status,
+            error,
+            duration: ctx.started.elapsed(),
+            pre_upstream: ctx.pre_upstream,
+            upstream_time: ctx.upstream_time,
+            bytes_in: session.body_bytes_read() as u64,
+            bytes_out: session.body_bytes_sent() as u64,
+            stream: ctx.stream,
+            deadline_exceeded: error == Some(DEADLINE_EXCEEDED),
+            jwt_policy: ctx.identity.as_ref().map(|i| i.policy_id.as_str()),
+            policy: ctx.policy_outcome,
+            plugin: ctx.plugin_outcome,
+        };
+        self.telemetry.observe(&obs);
+        if let Some(line) = access_line(events::level().into(), &obs) {
+            self.log.record(&line);
+        }
+    }
+}
+
+/// Closed-set metric label for a V4 rejection.
+fn policy_outcome(rejection: &Rejection) -> PolicyOutcome {
+    match rejection {
+        Rejection::MissingToken => PolicyOutcome::AuthRejected { reason: "missing" },
+        Rejection::InvalidToken => PolicyOutcome::AuthRejected { reason: "invalid" },
+        Rejection::KeysUnavailable => PolicyOutcome::Unavailable,
+        Rejection::RateLimited { .. } => PolicyOutcome::RateLimited,
+    }
+}
+
+/// Downstream write timeout: a stream may stay quiet for `stream_idle_ms`;
+/// any other request gets `idle_ms`, shortened to what is left of its
+/// total deadline.
+fn write_timeout(
+    deadline: &Deadline,
+    stream: bool,
+    timeouts: &gateway_config::Timeouts,
+) -> Duration {
+    if stream {
+        Duration::from_millis(timeouts.stream_idle())
+    } else {
+        deadline.cap(Duration::from_millis(timeouts.idle_ms))
     }
 }
 
@@ -297,7 +485,9 @@ pub fn classify(e: &Error) -> (u16, &'static str) {
     use ErrorType::*;
     let upstream = matches!(e.esource(), ErrorSource::Upstream);
     match e.etype() {
+        Custom(crate::lifecycle::GENERATION_DRAINED) => (503, "generation_drained"),
         HTTPStatus(413) => (413, "body_too_large"),
+        Custom(code) if *code == DEADLINE_EXCEEDED => (504, DEADLINE_EXCEEDED),
         HTTPStatus(code) => (*code, "gateway_error"),
         TLSHandshakeFailure | InvalidCert | HandshakeError | TLSWantX509Lookup if upstream => {
             (502, "upstream_tls")
@@ -380,6 +570,17 @@ async fn respond(
     status: u16,
     code: &'static str,
 ) -> Result<bool> {
+    respond_with(session, ctx, status, code, &[]).await
+}
+
+/// `respond` with extra response headers (`WWW-Authenticate`, `Retry-After`).
+async fn respond_with(
+    session: &mut Session,
+    ctx: &mut RequestCtx,
+    status: u16,
+    code: &'static str,
+    headers: &[(&'static str, String)],
+) -> Result<bool> {
     ctx.error = Some(code);
     let body = Bytes::from(json!({ "code": code, "request_id": ctx.request_id }).to_string());
     let head_only = session.req_header().method == "HEAD";
@@ -388,6 +589,9 @@ async fn respond(
     response.insert_header("content-length", body.len().to_string())?;
     response.insert_header("cache-control", "no-store")?;
     response.insert_header("x-request-id", ctx.request_id.as_str())?;
+    for (name, value) in headers {
+        response.insert_header(*name, value.as_str())?;
+    }
     // The request body may be unread; never reuse the connection.
     session.set_keepalive(None);
     session
@@ -474,10 +678,63 @@ fn next_request_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify, has_dot_segment, is_stream_request, sanitize_forwarding_headers, tls_sni_is_valid,
+        RequestCtx, admit, classify, has_dot_segment, is_stream_request,
+        sanitize_forwarding_headers, tls_sni_is_valid,
     };
+    use crate::limits::InFlight;
+    use crate::snapshot::Snapshot;
+    use gateway_config::{CompileContext, compile_config, parse_config};
     use pingora::http::RequestHeader;
     use pingora::{Error, ErrorType};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// A snapshot of the minimal example with `max_in_flight` set.
+    fn snapshot(generation: u64, max_in_flight: u64) -> Arc<Snapshot> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        doc["spec"]["limits"]["max_in_flight"] = json!(max_in_flight);
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let config = compile_config(native, &CompileContext::standalone()).unwrap();
+        Arc::new(Snapshot::prepare(config, generation).unwrap())
+    }
+
+    #[test]
+    fn a_request_pins_the_drain_of_the_snapshot_it_started_on() {
+        let old = snapshot(1, 10);
+        let new = snapshot(2, 10);
+        let ctx = RequestCtx::new(Arc::clone(&old));
+        assert!(ctx.lifecycle.check_chunk().is_ok());
+        // The reload drains the old generation: its request fails the next
+        // chunk. The new generation's drain is a different one.
+        new.drain().start(Instant::now() - Duration::from_secs(1));
+        assert!(ctx.lifecycle.check_chunk().is_ok());
+        old.drain().start(Instant::now() - Duration::from_secs(1));
+        let error = ctx.lifecycle.check_chunk().unwrap_err();
+        assert_eq!(classify(&error), (503, "generation_drained"));
+    }
+
+    #[test]
+    fn admission_compares_the_shared_count_with_the_pinned_snapshots_limit() {
+        let in_flight = InFlight::new();
+        let strict = snapshot(1, 1);
+        let roomy = snapshot(2, 3);
+        let first = admit(&strict, &in_flight).expect("one slot");
+        // A request pinned to the strict generation is turned away at once...
+        assert!(admit(&strict, &in_flight).is_none());
+        // ...while one pinned to the roomy generation still fits.
+        let second = admit(&roomy, &in_flight).expect("limit 3, one in use");
+        let third = admit(&roomy, &in_flight).expect("limit 3, two in use");
+        assert!(admit(&roomy, &in_flight).is_none());
+        assert_eq!(in_flight.current(), 3);
+        drop((first, second, third));
+        assert_eq!(in_flight.current(), 0);
+        assert!(admit(&strict, &in_flight).is_some());
+    }
 
     fn request(headers: &[(&str, &str)]) -> RequestHeader {
         let mut request = RequestHeader::build("GET", b"/api", None).unwrap();
@@ -516,6 +773,15 @@ mod tests {
         ] {
             assert!(!is_stream_request(&request(headers)), "{headers:?}");
         }
+    }
+
+    #[test]
+    fn an_expired_deadline_is_504_deadline_exceeded() {
+        let e = Error::explain(
+            ErrorType::Custom(crate::deadline::DEADLINE_EXCEEDED),
+            "late",
+        );
+        assert_eq!(classify(&e), (504, "deadline_exceeded"));
     }
 
     #[test]
