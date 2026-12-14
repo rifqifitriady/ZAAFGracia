@@ -51,7 +51,8 @@ def make_applier(sock: Path, live_path: Path, state: Path, check=valid, **kw) ->
         state_dir=state, live=kw.pop("live", None) or LiveFile(live_path),
         admin=kw.pop("admin", None) or AdminClient(sock / "admin.sock", reload_timeout=0.5),
         check=check, audit=kw.pop("audit", None) or AuditLog(state), history=kw.pop("history", None) or History(state),
-        sleep=no_sleep, retry_delay=0, verify_window=kw.pop("verify_window", 0.3), poll_interval=0.01, **kw,
+        sleep=kw.pop("sleep", no_sleep), retry_delay=kw.pop("retry_delay", 0),
+        verify_window=kw.pop("verify_window", 0.3), poll_interval=0.01, **kw,
     )
 
 
@@ -125,7 +126,8 @@ def test_lost_answer_that_was_applied_is_active(env) -> None:
 
 def test_lost_answer_that_was_not_applied_is_reverted(env) -> None:
     async def body(applier, gw, live_path, state):
-        gw.reload_replies = [Reply(500, {}, close_without_answer=True)]  # gateway kept the old snapshot
+        # The reload ran and failed (admin.rs records `last_reload` before it answers); the answer was lost.
+        gw.reload_replies = [lost(problem(500, "internal"))]
         return await applier.run(op(2, doc("a"))), live_path.read_bytes()
 
     result, written = scenario(env, body)
@@ -1120,3 +1122,174 @@ def test_a_pipeline_cancelled_with_its_loop_is_reconciled_from_evidence(env) -> 
     dangling, outcome, applied, busy = scenario(env, body)
     assert dangling == ["started"] and not busy
     assert (outcome["state"], outcome["code"]) == ("active", "interrupted") and applied.seq == 1
+
+
+def lost(reply: Reply) -> Reply:
+    reply.close_without_answer = True
+    return reply
+
+
+def test_a_lost_answer_is_never_reverted_before_the_reload_has_run(env) -> None:
+    """Task 4 review M1: old sha and old generation, but `last_reload` predates the request: not applied *yet*."""
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [Reply(500, {}, close_without_answer=True)]  # nothing recorded: still running
+        return await applier.run(op(2, doc("a"))), live_path.read_bytes()
+
+    result, written = scenario(env, body)
+    assert (result["state"], result["code"], result["file_reverted"]) == ("unknown", "socket_error", False)
+    assert written == serialise(doc("a"))
+
+
+def test_a_lost_answer_published_late_in_the_window_is_active(env) -> None:
+    """Task 4 review M1: the first status reads show the old sha; the publish lands a moment later."""
+    async def body(applier, gw, live_path, state):
+        def lost_then_published_later():
+            asyncio.get_running_loop().call_later(0.1, gw._load)
+            return Reply(200, {}, close_without_answer=True)
+
+        gw.fake.routes[("POST", "/v1/reload")] = lost_then_published_later
+        return await applier.run(op(2, doc("a"))), live_path.read_bytes(), gw.active_sha
+
+    result, written, active = scenario(env, body)
+    assert result["state"] == "active" and not result["file_reverted"]
+    assert written == serialise(doc("a")) and active == sha256_hex(written)
+
+
+def test_a_lost_answer_after_an_older_failed_reload_is_not_reverted(env) -> None:
+    """Task 4 review M1: a failed `last_reload` from before this request says nothing about this request."""
+    async def body(applier, gw, live_path, state):
+        gw._record("invalid")
+        gw.last_reload["at_ms"] -= 60_000  # an earlier failed reload
+        gw.reload_replies = [Reply(500, {}, close_without_answer=True)]
+        return await applier.run(op(2, doc("a")))
+
+    result = scenario(env, body)
+    assert (result["state"], result["file_reverted"]) == ("unknown", False)
+
+
+def test_busy_while_another_reload_published_the_file_is_unverified(env) -> None:
+    """Task 4 review M2: a SIGHUP reload held the lock and loaded the console's new file."""
+    async def body(applier, gw, live_path, state):
+        replies = [problem(409, "reload_in_progress") for _ in range(4)]
+
+        def busy_while_sighup_loads():
+            reply = replies.pop(0)
+            if not replies:
+                gw._load()  # the SIGHUP reload read the new file
+            return reply
+
+        gw.fake.routes[("POST", "/v1/reload")] = busy_while_sighup_loads
+        return await applier.run(op(2, doc("a"))), live_path.read_bytes()
+
+    result, written = scenario(env, body)
+    assert (result["state"], result["code"], result["file_reverted"]) == ("unverified", "busy", False)
+    assert written == serialise(doc("a"))
+
+
+def test_a_refusal_while_another_reload_published_the_file_is_unverified(env) -> None:
+    """Task 4 review M2: the old snapshot is checked, not assumed, before every revert."""
+    async def body(applier, gw, live_path, state):
+        def invalid_then_sighup():
+            gw._load()
+            return problem(422, "CONFIG_INVALID")
+
+        gw.fake.routes[("POST", "/v1/reload")] = invalid_then_sighup
+        return await applier.run(op(2, doc("a"))), live_path.read_bytes()
+
+    result, written = scenario(env, body)
+    assert (result["state"], result["code"], result["file_reverted"]) == ("unverified", "CONFIG_INVALID", False)
+    assert written == serialise(doc("a"))
+
+
+class PermissionDeniedAdmin(AdminClient):
+    async def ready(self):
+        raise AdminError("permission_denied", "Permission denied on the admin socket.", sent=False)
+
+
+def test_permission_denied_at_the_probe_is_socket_permission_denied(env) -> None:
+    """Task 4 review M7: EACCES on the admin socket."""
+    sock, live_path, state = env
+
+    async def body(applier, gw, live_path, state):
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(2, doc("a")))
+        return error.value, live_path.read_bytes()
+
+    refused, written = scenario(env, body, admin=PermissionDeniedAdmin(sock / "admin.sock"))
+    assert (refused.status, refused.code) == (503, "socket_permission_denied") and written == serialise(BASE)
+
+
+def test_busy_is_retried_exactly_three_times_two_seconds_apart(env) -> None:
+    """Task 4 review M7: RELOAD_RETRIES = 3 and RETRY_DELAY = 2.0 are pinned."""
+    from zaaf_console.applier import RETRY_DELAY
+
+    sleeps: list[float] = []
+
+    async def recording_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        await asyncio.sleep(0)
+
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [problem(503, "busy") for _ in range(5)]
+        result = await applier.run(op(2, doc("a")))
+        reloads = sum(1 for m, t, _ in gw.fake.requests if (m, t) == ("POST", "/v1/reload"))
+        return result, reloads
+
+    result, reloads = scenario(env, body, sleep=recording_sleep, retry_delay=RETRY_DELAY)
+    assert (result["state"], result["code"]) == ("rejected", "busy")
+    assert reloads == 4 and sleeps == [2.0, 2.0, 2.0]
+
+
+def test_a_status_failure_after_a_200_reload_settles_on_the_next_status(env) -> None:
+    """Task 4 review M7: the reload answered 200, the status call right after it failed once."""
+    async def body(applier, gw, live_path, state):
+        status = gw.fake.routes[("GET", "/v1/status")]
+        failures = [Reply(close_without_answer=True)]
+
+        def status_after_reload():
+            reloaded = any(t == "/v1/reload" for _, t, _ in gw.fake.requests)
+            return failures.pop() if reloaded and failures else status()
+
+        gw.fake.routes[("GET", "/v1/status")] = status_after_reload
+        return await applier.run(op(2, doc("a")))
+
+    result = scenario(env, body)
+    assert result["state"] == "active" and result["generation"] == {"before": 1, "after": 2}
+
+
+def test_a_reload_timeout_after_send_settles_by_status(env) -> None:
+    """Task 4 review M7: the reload answer arrived after the client's reload timeout (0.5 s here)."""
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [Reply(200, {"generation": 2, "previous": 1, "changed": True, "warnings": []}, delay=1.0)]
+        return await applier.run(op(2, doc("a")))
+
+    result = scenario(env, body)
+    assert result["state"] == "active" and not result["file_reverted"]
+
+
+def test_internal_error_with_no_status_is_unknown_and_never_reverted(env) -> None:
+    """Task 4 review M7: 500 `internal`, then the status route is gone."""
+    async def body(applier, gw, live_path, state):
+        def internal_and_status_gone():
+            gw.fake.routes[("GET", "/v1/status")] = Reply(close_without_answer=True)
+            return problem(500, "internal")
+
+        gw.fake.routes[("POST", "/v1/reload")] = internal_and_status_gone
+        return await applier.run(op(2, doc("a"))), live_path.read_bytes()
+
+    result, written = scenario(env, body)
+    assert (result["state"], result["code"], result["file_reverted"]) == ("unknown", "internal", False)
+    assert written == serialise(doc("a"))
+
+
+def test_internal_error_with_a_third_sha_is_unknown(env) -> None:
+    async def body(applier, gw, live_path, state):
+        def internal_and_moved_on():
+            gw.active_sha = "e" * 64
+            return problem(500, "internal")
+
+        gw.fake.routes[("POST", "/v1/reload")] = internal_and_moved_on
+        return await applier.run(op(2, doc("a")))
+
+    result = scenario(env, body)
+    assert (result["state"], result["code"], result["file_reverted"]) == ("unknown", "internal", False)

@@ -490,12 +490,13 @@ class Applier:
     async def _reload(self, run: _Run) -> dict[str, Any]:
         response: AdminResponse | None = None
         for attempt in range(RELOAD_RETRIES + 1):
+            sent_at_ms = self._now_ms()  # gatewayd stamps `last_reload.at_ms` after it ran the request (M1)
             try:
                 response = await self._admin.reload()
             except AdminError as error:
                 if not error.sent:  # never reached gatewayd: the old snapshot is certainly still active
                     return self._revert(run, "socket_error", [])
-                return await self._settle(run, answer=None)
+                return await self._settle(run, answer=None, sent_at_ms=sent_at_ms)
             code = str(response.body.get("code", ""))
             if response.status == 200 or code not in RETRYABLE or attempt == RELOAD_RETRIES:
                 break
@@ -505,22 +506,42 @@ class Applier:
             code = str(response.body.get("code", "")) or "reload_failed"
             problems = _problems(response.body.get("errors"))
             if code in RETRYABLE:
-                return self._revert(run, "busy", problems)
+                return await self._revert_unless_published(run, "busy", problems)
             if code in _NOT_PUBLISHED:
                 # 422 CONFIG_INVALID, 409 RESTART_REQUIRED, 503 not_ready / shutting_down, 504 prepare_timeout:
-                # the runtime published nothing and keeps the old snapshot.
-                return self._revert(run, code, problems)
+                # this reload published nothing and the runtime keeps the old snapshot.
+                return await self._revert_unless_published(run, code, problems)
             if response.status < 500:
                 # Any other 4xx (404 / 405 from a gatewayd without this endpoint, 400): the reload never ran.
-                return self._revert(run, "reload_not_applied", problems)
+                return await self._revert_unless_published(run, "reload_not_applied", problems)
             # 500 `internal` (admin.rs answers it also for a panic after the new generation was published)
             # or an unexpected 5xx: look before reverting.
             return await self._after_internal(run, "internal", problems)
         try:
             status = await self._admin.status()
         except AdminError:
-            return await self._settle(run, answer=response.body)
+            return await self._settle(run, answer=response.body, sent_at_ms=None)
         return self._acknowledge(run, response.body, status.body)
+
+    async def _revert_unless_published(self, run: _Run, code: str, problems: list[dict[str, str]]) -> dict[str, Any]:
+        """This reload published nothing, but another one (a SIGHUP holding the reload lock) may have loaded the
+        new file meanwhile (Task 4 review M2). Look once: the new sha running means never revert under it."""
+        status = await self._status_or_none()
+        if status is not None and run.new_sha != run.old_sha and status.get("config_sha256") == run.new_sha:
+            generation = status.get("generation") if _is_int(status.get("generation")) else None
+            return self._finish(run, "unverified", code=code, problems=problems, generation_after=generation)
+        return self._revert(run, code, problems)
+
+    @staticmethod
+    def _ran_and_failed_since(status: dict[str, Any], sent_at_ms: int) -> bool:
+        """`last_reload` shows a reload that finished (not `ok`) at or after the request was sent. admin.rs sets
+        it in `finish`, before answering, for every outcome but `busy`; so the request is "not applied", not
+        "not applied yet" (Task 4 review M1)."""
+        last = status.get("last_reload")
+        if not isinstance(last, dict):
+            return False
+        at_ms = last.get("at_ms")
+        return _is_int(at_ms) and at_ms >= sent_at_ms and last.get("result") != "ok"
 
     def _acknowledge(self, run: _Run, answer: dict[str, Any], status: dict[str, Any]) -> dict[str, Any]:
         """ACK: active only when status shows the written sha and the generation the reload answered."""
@@ -547,10 +568,12 @@ class Applier:
             return self._finish(run, "unverified", code=code, problems=problems, generation_after=generation)
         return self._finish(run, "unknown", code=code, problems=problems, generation_after=generation)
 
-    async def _settle(self, run: _Run, *, answer: dict[str, Any] | None) -> dict[str, Any]:
+    async def _settle(self, run: _Run, *, answer: dict[str, Any] | None, sent_at_ms: int | None) -> dict[str, Any]:
         """The reload request left but the outcome is not known yet. Poll status; never revert blindly.
 
-        `answer` is the reload's 200 body when it arrived (only the status call failed), else None."""
+        `answer` is the reload's 200 body when it arrived (only the status call failed), else None. With no
+        answer, the old sha is reverted only once `last_reload` shows this request ran and failed; until then
+        the publish may still land, so polling goes on until the window ends (`unknown`)."""
         deadline = self._clock() + self._verify_window
         while True:
             status = await self._status_or_none()
@@ -560,7 +583,8 @@ class Applier:
                 sha, generation = status.get("config_sha256"), status.get("generation")
                 if sha == run.new_sha and _is_int(generation):
                     return self._finish(run, "active", generation_after=generation, changed=run.new_sha != run.old_sha)
-                if sha == run.old_sha and generation == run.generation_before:
+                if (sha == run.old_sha and generation == run.generation_before and sent_at_ms is not None
+                        and self._ran_and_failed_since(status, sent_at_ms)):
                     return self._revert(run, "reload_not_applied", [])
             if self._clock() >= deadline:
                 generation = status.get("generation") if status is not None else None
