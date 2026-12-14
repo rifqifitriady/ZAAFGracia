@@ -3,7 +3,10 @@ import { lazy, Suspense, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { useDraft } from '../draft/DraftProvider';
 import { strings } from '../i18n/strings';
+import { applyBlockedReason, applyReasonText } from '../local/applyReadiness';
 import { useLocalSync, type LocalSync, type SaveStatus } from '../local/LocalSync';
+import { useRuntime } from '../local/Runtime';
+import { useLocalSession } from '../local/session';
 import { Badge, type BadgeTone } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
@@ -73,10 +76,67 @@ function Today() {
   );
 }
 
+/**
+ * Gateway state in local mode: from the admin socket when Apply is configured, else "not running".
+ * It never claims a state it does not have: before the first answer it says it is checking (or, when
+ * that request failed, that the state is unknown), and a stale answer loses its colour.
+ */
+/**
+ * True when zaaf-console runs with --admin-socket: the runtime answer has a snapshot, or before that
+ * answer, the console did not say "not configured" at start.
+ */
+function useApplyMode(): boolean {
+  const runtime = useRuntime();
+  const session = useLocalSession();
+  if (!runtime || !session) return false;
+  if (runtime.response) return runtime.response.runtime !== null;
+  return session.context.capabilities.apply.reason !== 'not_configured';
+}
+
+/** Without --admin-socket, the U2 line (VERBATIM); in apply mode the gateway may well be running. */
+function LocalWorkspaceContext() {
+  return <>{useApplyMode() ? strings.local.workspaceContextApply : strings.local.workspaceContext}</>;
+}
+
+function RuntimeBadge() {
+  const runtime = useRuntime();
+  const session = useLocalSession();
+  const r = strings.runtime;
+  const notRunning = (
+    <Badge tone="warning" icon={<Unplug aria-hidden="true" />}>
+      {strings.local.gatewayNotRunning}
+    </Badge>
+  );
+  if (!runtime?.response) {
+    // Without --admin-socket (as the console said at start) U2 behaviour is unchanged.
+    if (!runtime || session?.context.capabilities.apply.reason === 'not_configured') return notRunning;
+    return <Badge tone="neutral">{runtime.error ? r.badgeUnknown : r.badgeChecking}</Badge>;
+  }
+  const snapshot = runtime.response.runtime;
+  if (!snapshot) return notRunning;
+  let tone: BadgeTone = 'success';
+  let text: string = r.badgeReady;
+  if (!snapshot.reachable) [tone, text] = ['danger', r.badgeUnreachable];
+  else if (snapshot.restarted || runtime.restarted) [tone, text] = ['warning', r.badgeRestarted];
+  else if (!snapshot.ready) [tone, text] = ['warning', r.badgeNotReady];
+  return (
+    <>
+      <Badge tone={runtime.stale ? 'neutral' : tone}>{text}</Badge>
+      {runtime.stale && <Badge tone="neutral">{runtime.error ? r.unavailable : r.stale}</Badge>}
+    </>
+  );
+}
+
 export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
   const { draft, dirty, issues, dispatch } = useDraft();
   const local = useLocalSync();
+  const session = useLocalSession();
+  const runtime = useRuntime();
   const navigate = useNavigate();
+  // Server answer first; until the first runtime answer arrives, what the console reported at start.
+  const applyBlocked = local
+    ? applyBlockedReason(runtime?.response?.apply ?? session?.context.capabilities.apply ?? null, local, dirty)
+    : 'not_configured';
   const [confirmReset, setConfirmReset] = useState(false);
   const reset = local
     ? { label: strings.local.resetToBase, title: strings.local.resetConfirmTitle, body: strings.local.resetConfirmBody }
@@ -90,13 +150,17 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
           <span className="visually-hidden">{strings.nav.openMenu}</span>
         </button>
         <div className={styles.context}>
-          <p className={styles.workspace}>{local ? strings.local.workspaceContext : strings.workspaceContext}</p>
+          <p className={styles.workspace}>{local ? <LocalWorkspaceContext /> : strings.workspaceContext}</p>
           <div className={styles.badges}>
             <Today />
             <Badge tone="primary">{local ? strings.local.localDraft : strings.status.example}</Badge>
-            <Badge tone="warning" icon={<Unplug aria-hidden="true" />}>
-              {local ? strings.local.gatewayNotRunning : strings.status.notConnected}
-            </Badge>
+            {local ? (
+              <RuntimeBadge />
+            ) : (
+              <Badge tone="warning" icon={<Unplug aria-hidden="true" />}>
+                {strings.status.notConnected}
+              </Badge>
+            )}
             <Badge tone={dirty ? 'primary' : 'neutral'}>
               {dirty ? strings.status.draftModified : local ? strings.local.draftUnchanged : strings.status.draftUnchanged}
             </Badge>
@@ -165,13 +229,21 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
           )}
           <div className={styles.actionGroup}>
             <div className={styles.buttons}>
-              <Button variant="secondary" isDisabled aria-describedby="reason-apply">
+              {/* Opens Configuration, where the changes are reviewed before anything is written. */}
+              <Button
+                variant={applyBlocked === null ? 'primary' : 'secondary'}
+                isDisabled={applyBlocked !== null}
+                aria-describedby={applyBlocked !== null ? 'reason-apply' : undefined}
+                onPress={() => navigate('/configuration')}
+              >
                 {strings.actions.apply}
               </Button>
             </div>
-            <span id="reason-apply" className={styles.reason}>
-              {strings.actions.requiresRuntimeApply}
-            </span>
+            {applyBlocked !== null && (
+              <span id="reason-apply" className={styles.reason}>
+                {local ? applyReasonText(applyBlocked) : strings.actions.requiresRuntimeApply}
+              </span>
+            )}
           </div>
           <div className={styles.buttons}>
             <Button variant="quiet" onPress={() => downloadDraft(draft)}>
