@@ -55,7 +55,10 @@ Apply changes the real gateway, so the console treats every answer with care. Th
 - **Activity:** the audit log of applies, rollbacks, refusals and failed password checks, newest first, with
   filters for the event and the result.
 - **Banners:** the header shows the gateway state; banners say when the live file changed outside the console
-  (offering to adopt it), when a restart is pending, and when an operation is running.
+  (offering to adopt it), when a restart is pending, and when the gateway runs a configuration other than the
+  live file (`live_file_mismatch`). For that last one Adopt is not offered, because it never touches the
+  gateway: reload or restart gatewayd on the live file, or restore the revision it runs and adopt that. While
+  an apply, rollback or adopt is running, Apply's reason says so and the drift banners stay hidden.
 
 **Nothing reads as success before the gateway confirms it.** Only the result "Active" means that the running
 gateway loaded the new file and reports its sha256. The other results say what is true instead: Rejected (the

@@ -419,7 +419,8 @@ export const strings = {
       socket_permission_denied: 'No permission on the admin socket. Add the console user to group gateway.',
       gateway_not_ready: 'The gateway is not ready.',
       live_config_drift: 'The live file was changed outside the console. Review and adopt it first.',
-      live_file_mismatch: 'The gateway is not running the live file yet.',
+      // Contract §8: Adopt never touches gatewayd, so it alone cannot clear this.
+      live_file_mismatch: 'The gateway is not running the live file. Reload or restart gatewayd; adopting alone does not fix this.',
       restart_pending: 'A written change waits for a gateway restart.',
       inconsistent: 'A previous revert failed. Restore the live file first.',
       draft_invalid: 'Validate the draft without errors first.',
@@ -482,6 +483,9 @@ export const strings = {
       socket_permission_denied: 'No permission on the admin socket. Nothing was written.',
       gateway_not_ready: 'The gateway is not ready. Nothing was written.',
       file_write_failed: 'The live file could not be written. Nothing was reloaded.',
+      // Contract §8: the live file is the applied revision, but gatewayd runs other bytes.
+      live_file_mismatch:
+        'The gateway runs a configuration other than the live file. Nothing was written. Reload or restart gatewayd so it loads the live file, or restore the revision it runs and adopt it. Adopting alone does not fix this.',
       apply_not_configured: 'Start zaaf-console with --admin-socket to enable Apply.',
       live_file_bind_mounted: 'The live file is bind-mounted and cannot be replaced. Nothing was written.',
       live_dir_unavailable: 'The live configuration directory is not available. Nothing was written.',
@@ -658,7 +662,9 @@ export const strings = {
 
   banners: {
     restartPending: 'A written configuration waits for a gateway restart.',
-    fileAhead: 'The live file is ahead of what the gateway runs.',
+    // Contract §8 (live_file_mismatch): Adopt never touches gatewayd.
+    fileAhead:
+      'The gateway runs a configuration other than the live file. Reload or restart gatewayd on the live file, or restore the revision it runs and adopt it. Adopting alone does not fix this.',
     drift: 'The live file was changed outside the console.',
     // applied.json cannot be read: Adopt reads it too, so it is not offered.
     appliedStateInvalid:
