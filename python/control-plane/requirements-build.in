@@ -1,0 +1,2 @@
+# Build backend for the editable install (pip install --no-build-isolation -e .).
+setuptools==84.2.1
