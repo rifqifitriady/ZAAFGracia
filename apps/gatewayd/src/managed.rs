@@ -310,9 +310,11 @@ impl ManagedApply {
     }
 }
 
-/// SIGTERM and SIGINT while no snapshot is serving raise `stop`; once
-/// Pingora runs, its own handler shuts down and this one does nothing.
-fn install_stop_signals(stop: Arc<AtomicBool>, serving: Arc<AtomicBool>) -> std::io::Result<()> {
+/// SIGTERM and SIGINT raise `stop`, from startup on. While waiting for the
+/// first snapshot the main thread polls it; once Pingora runs, its own
+/// handler shuts down, and `stop` covers only the hand-over, before that
+/// handler is registered (`NoUpgradeShutdown::early_stop`).
+fn install_stop_signals(stop: Arc<AtomicBool>) -> std::io::Result<()> {
     let (registered_tx, registered_rx) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("managed-signals".into())
@@ -344,9 +346,7 @@ fn install_stop_signals(stop: Arc<AtomicBool>, serving: Arc<AtomicBool>) -> std:
                         _ = term.recv() => {}
                         _ = int.recv() => {}
                     }
-                    if !serving.load(Ordering::SeqCst) {
-                        stop.store(true, Ordering::SeqCst);
-                    }
+                    stop.store(true, Ordering::SeqCst);
                 }
             });
         })?;
@@ -367,8 +367,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
         Err(_) => return signal_unavailable(args.output, "cannot install the SIGHUP handler"),
     };
     let stop = Arc::new(AtomicBool::new(false));
-    let serving = Arc::new(AtomicBool::new(false));
-    if install_stop_signals(Arc::clone(&stop), Arc::clone(&serving)).is_err() {
+    if install_stop_signals(Arc::clone(&stop)).is_err() {
         return signal_unavailable(args.output, "cannot install the SIGTERM handler");
     }
     let (bootstrap, identity) = match load_all(path, args.output) {
@@ -500,7 +499,6 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
     };
 
     // 6. Serve it; the ACK goes out from the readiness thread.
-    serving.store(true, Ordering::SeqCst);
     set_level(handed.level);
     let acked = handed.acked;
     let reload_bootstrap = bootstrap.clone();
@@ -528,6 +526,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
             on_ready: Box::new(move || {
                 let _ = acked.send(());
             }),
+            early_stop: Some(stop),
         },
     );
     let _ = client.shutdown(STOP_WITHIN);
