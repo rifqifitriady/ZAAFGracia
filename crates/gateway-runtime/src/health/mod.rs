@@ -2,6 +2,15 @@
 //! selection that leaves excluded endpoints out, the probe scheduler and the
 //! Pingora prober. Spec: docs/design/specs/2026-12-14-upstream-health-e3-design.md.
 
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gateway_config::{BackendProtocol, CompiledBackend, CompiledConfig, CompiledHealth};
+
 mod select;
 mod state;
 
@@ -71,6 +80,171 @@ pub enum Transition {
     Recovered {
         reason: Reason,
     },
+}
+
+/// One generation's health state: a selector per backend with `health`.
+/// Endpoint states are shared with other generations by key (spec §6).
+pub struct UpstreamHealth {
+    /// By backend index; `None` for a backend without `health`.
+    backends: Vec<Option<HealthSet>>,
+}
+
+struct HealthSet {
+    id: String,
+    /// Endpoint keys, by endpoint index.
+    keys: Vec<u64>,
+    selector: HealthSelector,
+}
+
+/// An endpoint state a reload replaced (spec §6), reported as `state_reset`
+/// with kind `upstream_health`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthReset {
+    pub backend: String,
+    /// The endpoint's `address` as written.
+    pub endpoint: String,
+}
+
+/// `(backend id, address as written, ordinal among the backend's equal
+/// addresses, resolved socket address, protocol, tls block, pool key,
+/// health block)`, hashed like `policy_fingerprint`. The weight is not part
+/// of it. The pool key hashes the backend id with its CA certificates, so a
+/// `ca_file` whose contents changed is a new key too.
+fn endpoint_key(
+    backend: &CompiledBackend,
+    index: usize,
+    address: SocketAddr,
+    pool_key: u64,
+    health: &CompiledHealth,
+) -> u64 {
+    let written = &backend.endpoints[index].address;
+    let ordinal = backend.endpoints[..index]
+        .iter()
+        .filter(|e| e.address == *written)
+        .count();
+    let mut hasher = DefaultHasher::new();
+    backend.id.hash(&mut hasher);
+    written.hash(&mut hasher);
+    ordinal.hash(&mut hasher);
+    address.hash(&mut hasher);
+    (backend.protocol == BackendProtocol::Http2).hash(&mut hasher);
+    backend
+        .tls
+        .as_ref()
+        .map(|t| (&t.server_name, &t.ca_file))
+        .hash(&mut hasher);
+    pool_key.hash(&mut hasher);
+    health.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl UpstreamHealth {
+    /// Builds the health state of `config`: an endpoint whose key matches one
+    /// in `previous` shares its state (counters, ejection, `n`, probe task);
+    /// any other starts healthy. Returns one `HealthReset` per endpoint of a
+    /// backend that already had `health` whose key matched nothing; a new
+    /// backend, or one gaining or losing `health`, is not a reset.
+    /// `addresses` and `pool_keys` are the snapshot's, by backend index.
+    pub fn carry_over(
+        config: &CompiledConfig,
+        addresses: &[Vec<SocketAddr>],
+        pool_keys: &[u64],
+        previous: Option<&UpstreamHealth>,
+    ) -> (Self, Vec<HealthReset>) {
+        let mut known: HashMap<u64, &Arc<EndpointState>> = HashMap::new();
+        let mut had_health: HashSet<&str> = HashSet::new();
+        for set in previous
+            .into_iter()
+            .flat_map(|p| p.backends.iter().flatten())
+        {
+            had_health.insert(set.id.as_str());
+            for (key, state) in set.keys.iter().zip(set.selector.states()) {
+                known.insert(*key, state);
+            }
+        }
+        let mut resets = Vec::new();
+        let backends = config
+            .backends
+            .iter()
+            .enumerate()
+            .map(|(b, backend)| {
+                let health = backend.health.as_ref()?;
+                let mut keys = Vec::with_capacity(backend.endpoints.len());
+                let mut states = Vec::with_capacity(backend.endpoints.len());
+                for (j, endpoint) in backend.endpoints.iter().enumerate() {
+                    let key = endpoint_key(backend, j, addresses[b][j], pool_keys[b], health);
+                    let state = match known.get(&key) {
+                        Some(state) => Arc::clone(state),
+                        None => {
+                            if had_health.contains(backend.id.as_str()) {
+                                resets.push(HealthReset {
+                                    backend: backend.id.clone(),
+                                    endpoint: endpoint.address.clone(),
+                                });
+                            }
+                            Arc::new(EndpointState::new(
+                                &backend.id,
+                                &endpoint.address,
+                                health.clone(),
+                                Box::new(SplitMix::new()),
+                            ))
+                        }
+                    };
+                    keys.push(key);
+                    states.push(state);
+                }
+                let weights = backend.endpoints.iter().map(|e| e.weight).collect();
+                Some(HealthSet {
+                    id: backend.id.clone(),
+                    keys,
+                    selector: HealthSelector::new(states, weights, health),
+                })
+            })
+            .collect();
+        (Self { backends }, resets)
+    }
+
+    pub fn backend(&self, index: usize) -> Option<&HealthSelector> {
+        self.backends.get(index)?.as_ref().map(|set| &set.selector)
+    }
+
+    /// `(backend id, counts)` per backend with `health`, configuration order.
+    pub fn status(&self, now: Instant) -> Vec<(String, BackendHealthStatus)> {
+        self.backends
+            .iter()
+            .flatten()
+            .map(|set| (set.id.clone(), set.selector.status(now)))
+            .collect()
+    }
+
+    /// Rows of `gatewayd_upstream_endpoint_healthy`: `((backend id, endpoint
+    /// address), 1.0 or 0.0)`, by backend id, then configuration order.
+    pub fn gauge(&self, now: Instant) -> Vec<((String, String), f64)> {
+        let mut sets: Vec<&HealthSet> = self.backends.iter().flatten().collect();
+        sets.sort_by(|a, b| a.id.cmp(&b.id));
+        sets.into_iter()
+            .flat_map(|set| {
+                set.selector
+                    .gauge(now)
+                    .into_iter()
+                    .map(move |(endpoint, value)| ((set.id.clone(), endpoint), value))
+            })
+            .collect()
+    }
+}
+
+impl std::fmt::Debug for UpstreamHealth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ids: Vec<&str> = self
+            .backends
+            .iter()
+            .flatten()
+            .map(|s| s.id.as_str())
+            .collect();
+        f.debug_struct("UpstreamHealth")
+            .field("backends", &ids)
+            .finish()
+    }
 }
 
 #[cfg(test)]

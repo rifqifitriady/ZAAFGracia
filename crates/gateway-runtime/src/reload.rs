@@ -340,11 +340,11 @@ impl Reloader {
         // implementation counts nothing (no metric), so the line is the only
         // record.
         for reset in &prepared.resets {
-            emit(
-                Level::Info,
-                "state_reset",
-                json!({ "kind": reset.kind, "id": reset.id }),
-            );
+            let mut fields = json!({ "kind": reset.kind, "id": reset.id });
+            if let Some(endpoint) = &reset.endpoint {
+                fields["endpoint"] = json!(endpoint);
+            }
+            emit(Level::Info, "state_reset", fields);
             guarded("state_reset", || {
                 self.telemetry.state_reset(reset.kind, &reset.id)
             });

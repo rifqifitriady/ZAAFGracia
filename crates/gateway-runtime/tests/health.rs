@@ -1,0 +1,344 @@
+//! Snapshot selection with upstream health (E3): failover across a route's
+//! backends, renormalised weights, the 503 condition, and endpoint state
+//! carried across reloads by key.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
+use gateway_runtime::{Cause, EndpointState, HealthReset, PassiveOutcome, Snapshot};
+use serde_json::{Value, json};
+
+const FAIL: PassiveOutcome = PassiveOutcome::Failure(Cause::Connect);
+
+fn minimal() -> Value {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/standalone/gateway-minimal.json"
+    );
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn compile(doc: &Value) -> CompiledConfig {
+    let native = parse_config(&serde_json::to_vec(doc).unwrap()).unwrap();
+    compile_config(native, &CompileContext::standalone()).unwrap()
+}
+
+/// Backend `id` over 127.0.0.1 `ports`, with `health` when given.
+fn backend(id: &str, ports: &[u16], health: Option<Value>) -> Value {
+    let endpoints: Vec<Value> = ports
+        .iter()
+        .map(|p| json!({ "address": format!("127.0.0.1:{p}"), "weight": 1 }))
+        .collect();
+    let mut b = json!({
+        "id": id, "protocol": "HTTP1", "load_balancing": "round_robin",
+        "endpoints": endpoints, "tls": { "enabled": false }
+    });
+    if let Some(health) = health {
+        b["health"] = health;
+    }
+    b
+}
+
+/// Ejects at the first failure, for a minute.
+fn passive() -> Value {
+    json!({ "passive": { "consecutive_failures": 1, "ejection_ms": 60000 } })
+}
+
+/// The minimal example with `backends` and its route over `refs`.
+fn doc(backends: Vec<Value>, refs: &[(&str, u64)]) -> Value {
+    let mut doc = minimal();
+    doc["spec"]["backends"] = json!(backends);
+    let refs: Vec<Value> = refs
+        .iter()
+        .map(|(id, weight)| json!({ "backend_id": id, "weight": weight }))
+        .collect();
+    doc["spec"]["routes"][0]["action"]["backend_refs"] = json!(refs);
+    doc
+}
+
+fn state(snapshot: &Snapshot, backend: usize, endpoint: usize) -> Arc<EndpointState> {
+    Arc::clone(&snapshot.health().backend(backend).expect("health").states()[endpoint])
+}
+
+fn eject_all(snapshot: &Snapshot, backend: usize) {
+    for s in snapshot.health().backend(backend).unwrap().states() {
+        assert!(s.record_passive(FAIL, None, Instant::now()).is_some());
+    }
+}
+
+fn picked(snapshot: &Snapshot, n: usize) -> Vec<String> {
+    let route = &snapshot.config().routes[0];
+    (0..n)
+        .map(|_| {
+            snapshot
+                .pick(route)
+                .expect("a usable upstream")
+                .backend
+                .id
+                .clone()
+        })
+        .collect()
+}
+
+fn next(previous: &Snapshot, doc: &Value) -> (Snapshot, Vec<HealthReset>) {
+    let (snapshot, _, resets) =
+        Snapshot::prepare_after(compile(doc), previous.generation() + 1, previous).unwrap();
+    (snapshot, resets)
+}
+
+fn reset(backend: &str, port: u16) -> HealthReset {
+    HealthReset {
+        backend: backend.into(),
+        endpoint: format!("127.0.0.1:{port}"),
+    }
+}
+
+#[test]
+fn a_backend_without_health_has_no_selector_and_keeps_its_rotation() {
+    let s = Snapshot::prepare(
+        compile(&doc(
+            vec![backend("plain", &[9000, 9001], None)],
+            &[("plain", 1)],
+        )),
+        1,
+    )
+    .unwrap();
+    assert!(s.health().backend(0).is_none());
+    let route = &s.config().routes[0];
+    let ports: Vec<u16> = (0..4)
+        .map(|_| s.pick(route).unwrap().address.port())
+        .collect();
+    assert_eq!(ports, [9000, 9001, 9000, 9001]);
+    assert!(s.pick(route).unwrap().ticket.is_none());
+}
+
+#[test]
+fn a_backend_without_a_usable_endpoint_is_skipped_by_the_route() {
+    let s = Snapshot::prepare(
+        compile(&doc(
+            vec![
+                backend("primary", &[9000, 9001], Some(passive())),
+                backend("secondary", &[9002], None),
+            ],
+            &[("primary", 1), ("secondary", 1)],
+        )),
+        1,
+    )
+    .unwrap();
+    assert!(picked(&s, 4).contains(&"primary".to_string()));
+    eject_all(&s, 0);
+    assert!(picked(&s, 20).iter().all(|b| b == "secondary"));
+}
+
+#[test]
+fn weights_are_renormalised_over_backends_with_a_usable_endpoint() {
+    let s = Snapshot::prepare(
+        compile(&doc(
+            vec![
+                backend("a", &[9000], Some(passive())),
+                backend("b", &[9001], None),
+                backend("c", &[9002], None),
+            ],
+            &[("a", 1), ("b", 1), ("c", 2)],
+        )),
+        1,
+    )
+    .unwrap();
+    eject_all(&s, 0);
+    let picks = picked(&s, 300);
+    let count = |id: &str| picks.iter().filter(|b| *b == id).count();
+    assert_eq!((count("a"), count("b"), count("c")), (0, 100, 200));
+}
+
+#[test]
+fn no_healthy_upstream_only_when_every_backend_of_the_route_is_down() {
+    let s = Snapshot::prepare(
+        compile(&doc(
+            vec![
+                backend("primary", &[9000], Some(passive())),
+                backend("secondary", &[9001], Some(passive())),
+            ],
+            &[("primary", 1), ("secondary", 1)],
+        )),
+        1,
+    )
+    .unwrap();
+    let route = &s.config().routes[0];
+    eject_all(&s, 0);
+    assert_eq!(s.pick(route).unwrap().backend.id, "secondary");
+    eject_all(&s, 1);
+    let refused = s.pick(route).unwrap_err();
+    assert!(["primary", "secondary"].contains(&refused.backend.id.as_str()));
+}
+
+#[test]
+fn an_unchanged_key_carries_the_endpoint_state_across_a_reload() {
+    let first_doc = doc(
+        vec![backend("pool", &[9000, 9001], Some(passive()))],
+        &[("pool", 1)],
+    );
+    let first = Snapshot::prepare(compile(&first_doc), 1).unwrap();
+    assert!(
+        state(&first, 0, 0)
+            .record_passive(FAIL, None, Instant::now())
+            .is_some()
+    );
+    // An endpoint weight and a route path are not part of the key.
+    let mut changed = first_doc.clone();
+    changed["spec"]["backends"][0]["endpoints"][1]["weight"] = json!(5);
+    changed["spec"]["routes"][0]["matches"][0]["path"]["value"] = json!("/v2");
+    let (second, resets) = next(&first, &changed);
+    assert!(resets.is_empty());
+    assert!(Arc::ptr_eq(&state(&first, 0, 0), &state(&second, 0, 0)));
+    assert!(Arc::ptr_eq(&state(&first, 0, 1), &state(&second, 0, 1)));
+    assert_eq!(
+        second
+            .health()
+            .backend(0)
+            .unwrap()
+            .status(Instant::now())
+            .ejected,
+        1
+    );
+    assert!(picked(&second, 6).iter().all(|b| b == "pool"));
+}
+
+#[test]
+fn a_changed_health_block_resets_every_endpoint_of_the_backend() {
+    let first_doc = doc(
+        vec![backend("pool", &[9000, 9001], Some(passive()))],
+        &[("pool", 1)],
+    );
+    let first = Snapshot::prepare(compile(&first_doc), 1).unwrap();
+    assert!(
+        state(&first, 0, 0)
+            .record_passive(FAIL, None, Instant::now())
+            .is_some()
+    );
+    let mut changed = first_doc.clone();
+    changed["spec"]["backends"][0]["health"]["passive"]["ejection_ms"] = json!(59000);
+    let (second, resets) = next(&first, &changed);
+    assert_eq!(resets, [reset("pool", 9000), reset("pool", 9001)]);
+    assert!(!Arc::ptr_eq(&state(&first, 0, 0), &state(&second, 0, 0)));
+    assert_eq!(
+        second
+            .health()
+            .backend(0)
+            .unwrap()
+            .status(Instant::now())
+            .healthy,
+        2
+    );
+}
+
+#[test]
+fn a_changed_address_is_a_new_endpoint_and_a_reset() {
+    let first_doc = doc(
+        vec![backend("pool", &[9000, 9001], Some(passive()))],
+        &[("pool", 1)],
+    );
+    let first = Snapshot::prepare(compile(&first_doc), 1).unwrap();
+    let mut changed = first_doc.clone();
+    changed["spec"]["backends"][0]["endpoints"][1]["address"] = json!("127.0.0.1:9005");
+    let (second, resets) = next(&first, &changed);
+    assert_eq!(resets, [reset("pool", 9005)]);
+    assert!(Arc::ptr_eq(&state(&first, 0, 0), &state(&second, 0, 0)));
+}
+
+#[test]
+fn new_backends_and_gained_or_lost_health_are_not_resets() {
+    let first = Snapshot::prepare(
+        compile(&doc(
+            vec![
+                backend("gains", &[9000], None),
+                backend("loses", &[9001], Some(passive())),
+            ],
+            &[("gains", 1)],
+        )),
+        1,
+    )
+    .unwrap();
+    let (second, resets) = next(
+        &first,
+        &doc(
+            vec![
+                backend("gains", &[9000], Some(passive())),
+                backend("loses", &[9001], None),
+                backend("fresh", &[9002], Some(passive())),
+            ],
+            &[("gains", 1)],
+        ),
+    );
+    assert!(resets.is_empty(), "{resets:?}");
+    assert!(second.health().backend(0).is_some());
+    assert!(second.health().backend(1).is_none());
+}
+
+#[test]
+fn equal_addresses_are_separate_endpoints_matched_by_ordinal() {
+    let first_doc = doc(
+        vec![backend("pool", &[9000, 9000, 9001], Some(passive()))],
+        &[("pool", 1)],
+    );
+    let first = Snapshot::prepare(compile(&first_doc), 1).unwrap();
+    assert!(!Arc::ptr_eq(&state(&first, 0, 0), &state(&first, 0, 1)));
+    assert!(
+        state(&first, 0, 1)
+            .record_passive(FAIL, None, Instant::now())
+            .is_some()
+    );
+    assert_eq!(
+        first
+            .health()
+            .backend(0)
+            .unwrap()
+            .status(Instant::now())
+            .ejected,
+        1
+    );
+    let (second, resets) = next(&first, &first_doc);
+    assert!(resets.is_empty());
+    for j in 0..3 {
+        assert!(
+            Arc::ptr_eq(&state(&first, 0, j), &state(&second, 0, j)),
+            "endpoint {j}"
+        );
+    }
+}
+
+#[test]
+fn status_and_gauge_list_only_backends_with_health() {
+    let s = Snapshot::prepare(
+        compile(&doc(
+            vec![
+                backend("zeta", &[9000], Some(passive())),
+                backend("plain", &[9001], None),
+                backend("alpha", &[9002, 9003], Some(passive())),
+            ],
+            &[("zeta", 1)],
+        )),
+        1,
+    )
+    .unwrap();
+    assert!(
+        state(&s, 2, 1)
+            .record_passive(FAIL, None, Instant::now())
+            .is_some()
+    );
+    let now = Instant::now();
+    let names: Vec<String> = s
+        .health()
+        .status(now)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(names, ["zeta", "alpha"], "configuration order");
+    let rows = s.health().gauge(now);
+    let expected = [
+        (("alpha".to_string(), "127.0.0.1:9002".to_string()), 1.0),
+        (("alpha".to_string(), "127.0.0.1:9003".to_string()), 0.0),
+        (("zeta".to_string(), "127.0.0.1:9000".to_string()), 1.0),
+    ];
+    assert_eq!(rows, expected, "backend id, then configuration order");
+}

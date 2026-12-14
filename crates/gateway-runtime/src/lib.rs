@@ -37,8 +37,8 @@ pub use generation::{
 };
 pub use health::{
     Admission, Admitted, BackendHealthStatus, Cause, Chosen, EndpointState, EndpointStatus,
-    EndpointView, HealthSelector, HealthTicket, Jitter, PassiveOutcome, Reason, SplitMix,
-    Transition,
+    EndpointView, HealthReset, HealthSelector, HealthTicket, Jitter, PassiveOutcome, Reason,
+    SplitMix, Transition, UpstreamHealth,
 };
 pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefreshers};
 pub use lifecycle::{Drain, GENERATION_DRAINED, Lifecycle};
@@ -55,7 +55,9 @@ pub use server::{
     GRACE_PERIOD_SECONDS, NoUpgradeShutdown, SHUTDOWN_TIMEOUT_SECONDS, ServerHooks, build_server,
     run_args,
 };
-pub use snapshot::{ENDPOINT_UNRESOLVED, Snapshot, SnapshotStore, StaleGeneration, Upstream};
+pub use snapshot::{
+    ENDPOINT_UNRESOLVED, NoHealthyUpstream, Snapshot, SnapshotStore, StaleGeneration, Upstream,
+};
 pub use telemetry::GatewayTelemetry;
 pub use tls::{CaBundle, TLS_INVALID, TLS_UNAVAILABLE, listener_tls};
 pub use weighted::WeightedCursor;
