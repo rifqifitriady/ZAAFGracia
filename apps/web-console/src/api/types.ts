@@ -267,6 +267,8 @@ export interface TrafficSeries {
   t: number[];
   rps: Array<number | null>;
   p95_ms: Array<number | null>;
+  /** Aligned with `t`: true when that step's p95 is above the largest finite bucket bound (30 s) and `p95_ms` is that bound, a lower bound; null for a gap. */
+  p95_capped: Array<boolean | null>;
   ratio_4xx: Array<number | null>;
   ratio_5xx: Array<number | null>;
 }

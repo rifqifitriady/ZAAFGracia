@@ -12,9 +12,11 @@ import { useTraffic, type TrafficView } from './useTraffic';
 const t = liveTraffic;
 type Live = Extract<TrafficResponse, { available: true }>;
 
-export const formatRate = (v: number) => `${v.toFixed(v < 10 ? 2 : v < 100 ? 1 : 0)}/s`;
-export const formatMs = (v: number) => (v === 0 ? '0 ms' : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
-export const formatShare = (v: number) => `${(v * 100).toFixed(1)}%`;
+// A small non-zero number is never printed as zero: below the smallest step shown it reads "< step".
+// Exact zero stays zero.
+export const formatRate = (v: number) => (v > 0 && v < 0.01 ? '< 0.01/s' : `${v.toFixed(v < 10 ? 2 : v < 100 ? 1 : 0)}/s`);
+export const formatMs = (v: number) => (v > 0 && v < 0.1 ? '< 0.1 ms' : v === 0 ? '0 ms' : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
+export const formatShare = (v: number) => (v > 0 && v < 0.001 ? '< 0.1%' : `${(v * 100).toFixed(1)}%`);
 
 const WINDOWS: TrafficWindow[] = ['1m', '5m', '15m'];
 
@@ -34,9 +36,14 @@ export function totalRps(traffic: Live): Point[] {
 type SeriesKey = keyof Omit<BackendTrafficSeries, 't'>;
 
 /** One series as chart points; a key a row does not carry gives no measured points. */
-export function seriesPoints(series: TrafficSeries | BackendTrafficSeries, key: SeriesKey): Point[] {
-  const values = (series as Partial<Record<SeriesKey, Array<number | null>>>)[key] ?? [];
-  return series.t.map((time, i) => ({ t: time, v: values[i] ?? null }));
+export function seriesPoints(series: TrafficSeries | BackendTrafficSeries, key: Exclude<SeriesKey, 'p95_capped'>): Point[] {
+  const values = (series as Partial<Record<SeriesKey, Array<number | boolean | null>>>)[key] ?? [];
+  // Only p95 can be capped; the flag is per step and a gap never carries it.
+  const capped = key === 'p95_ms' ? series.p95_capped : undefined;
+  return series.t.map((time, i) => {
+    const v = (values[i] as number | null | undefined) ?? null;
+    return v !== null && capped ? { t: time, v, capped: capped[i] === true } : { t: time, v };
+  });
 }
 
 /** Why there are no numbers, in words; an unknown reason is named, not hidden. */
@@ -59,10 +66,24 @@ function TrafficStatus({ traffic }: { traffic: TrafficView }) {
   );
 }
 
-const measured = <T,>(value: number | null, format: (v: number) => T) => (value === null ? t.notMeasured : format(value));
+/** An unmeasured number reads "—"; the words that explain it are for screen readers. */
+function Dash({ label }: { label: string }) {
+  return (
+    <>
+      <span aria-hidden="true">—</span>
+      <span className="visually-hidden">{label}</span>
+    </>
+  );
+}
 
-function latency(row: { p95_ms: number | null; p95_capped: boolean }): string {
-  if (row.p95_ms === null) return t.notMeasured;
+const measured = (value: number | null, format: (v: number) => string) => (value === null ? <Dash label={t.notMeasured} /> : format(value));
+
+/** A ratio is null when there were no responses to divide: "no requests" on a route that was measured, "not measured" otherwise. */
+const ratio = (value: number | null, rps: number | null) =>
+  value === null ? <Dash label={rps === null ? t.notMeasured : t.noRequests} /> : formatShare(value);
+
+function latency(row: { p95_ms: number | null; p95_capped: boolean }): ReactNode {
+  if (row.p95_ms === null) return <Dash label={t.notMeasured} />;
   return row.p95_capped ? t.capped(formatMs(row.p95_ms)) : formatMs(row.p95_ms);
 }
 
@@ -101,8 +122,8 @@ function LiveOverview({ traffic }: { traffic: Live }) {
               </th>
               <td>{measured(route.rps, formatRate)}</td>
               <td>{latency(route)}</td>
-              <td>{measured(route.ratio_4xx, formatShare)}</td>
-              <td>{measured(route.ratio_5xx, formatShare)}</td>
+              <td>{ratio(route.ratio_4xx, route.rps)}</td>
+              <td>{ratio(route.ratio_5xx, route.rps)}</td>
             </tr>
           ))}
         </Table>
@@ -117,9 +138,9 @@ function LiveOverview({ traffic }: { traffic: Live }) {
                 </th>
                 <td>{measured(backend.rps, formatRate)}</td>
                 <td>{latency(backend)}</td>
-                <td>{measured(backend.ratio_4xx, formatShare)}</td>
-                <td>{measured(backend.ratio_5xx, formatShare)}</td>
-                <td>{measured(backend.ratio_error, formatShare)}</td>
+                <td>{ratio(backend.ratio_4xx, backend.rps)}</td>
+                <td>{ratio(backend.ratio_5xx, backend.rps)}</td>
+                <td>{ratio(backend.ratio_error, backend.rps)}</td>
               </tr>
             ))}
           </Table>
@@ -182,7 +203,7 @@ export function RouteTraffic({ routeId }: { routeId: string }) {
               <TimeSeriesChart title={t.ratio4xx} points={seriesPoints(row.series, 'ratio_4xx')} format={formatShare} />
               <TimeSeriesChart title={t.ratio5xx} points={seriesPoints(row.series, 'ratio_5xx')} format={formatShare} />
             </div>
-            {row.p95_capped && <p className={view.quiet}>{t.cappedNote}</p>}
+            {(row.p95_capped || row.series.p95_capped.includes(true)) && <p className={view.quiet}>{t.cappedNote}</p>}
           </>
         ))}
     </section>
