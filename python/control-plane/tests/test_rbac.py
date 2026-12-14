@@ -363,3 +363,51 @@ def test_audit_visibility_follows_overrides(client: TestClient, database: str, t
     assert "" in seen(pay_viewer)
     execute(database, "DELETE FROM role_assignments WHERE subject = 'pv' AND set_id IS NULL")
     assert "" not in seen(pay_viewer)
+
+
+# --- every set endpoint against every role -------------------------------------------------------
+
+MATRIX: list[tuple[str, str, dict[str, Any] | None, str]] = [
+    ("GET", "/api/v1/deployment-sets/{id}", None, "viewer"),
+    ("GET", "/api/v1/deployment-sets/{id}/revisions", None, "viewer"),
+    ("GET", "/api/v1/deployment-sets/{id}/revisions/1", None, "viewer"),
+    ("GET", "/api/v1/deployment-sets/{id}/draft", None, "editor"),
+    ("PUT", "/api/v1/deployment-sets/{id}/draft", {"document": {"a": 1}}, "editor"),
+    ("POST", "/api/v1/deployment-sets/{id}/draft/validate", None, "editor"),
+    ("POST", "/api/v1/deployment-sets/{id}/publish", {"draft_version": 0}, "publisher"),
+    ("PUT", "/api/v1/role-assignments", {"subject": "zed", "set_id": "{id}", "role": "viewer"}, "admin"),
+    ("DELETE", "/api/v1/role-assignments?subject=zed&set_id={id}", None, "admin"),
+]
+
+
+@pytest.mark.parametrize("level", ["gc", "pay"])
+def test_every_set_endpoint_against_every_role(client: TestClient, token_for: Callable[..., dict[str, str]], level: str) -> None:
+    set_id = create_named(client, token_for("root", "gc-admins"), "payments")
+    for role in (None, "viewer", "editor", "publisher", "admin"):
+        headers = token_for(f"user-{role}", f"{level}-{role}s") if role else token_for("nobody")
+        for method, path, body, required in MATRIX:
+            url = path.replace("{id}", set_id)
+            payload = {k: (set_id if v == "{id}" else v) for k, v in body.items()} if body else None
+            response = client.request(method, url, json=payload, headers={**headers, "If-Match": '"0"'})
+            denied = response.status_code == 403
+            assert denied is not meets(role, required), (level, role, method, path, response.status_code)
+
+
+@pytest.mark.parametrize("scope", ["global", "set"])
+def test_every_set_endpoint_against_every_override_role(
+    client: TestClient, database: str, token_for: Callable[..., dict[str, str]], scope: str
+) -> None:
+    """The same matrix when the role comes only from a role_assignments override (no IdP group)."""
+    set_id = create_named(client, token_for("root", "gc-admins"), "payments")
+    for role in ("viewer", "editor", "publisher", "admin"):
+        subject = f"override-{role}"
+        execute(database, "INSERT INTO role_assignments (subject, set_id, role, granted_by) VALUES (%s, %s, %s, 'root')",
+                (subject, set_id if scope == "set" else None, role))
+        headers = token_for(subject)
+        for method, path, body, required in MATRIX:
+            url = path.replace("{id}", set_id)
+            payload = {k: (set_id if v == "{id}" else v) for k, v in body.items()} if body else None
+            response = client.request(method, url, json=payload, headers={**headers, "If-Match": '"0"'})
+            denied = response.status_code == 403
+            assert denied is not meets(role, required), (scope, role, method, path, response.status_code)
+

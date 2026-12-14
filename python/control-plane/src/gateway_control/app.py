@@ -16,7 +16,7 @@ from typing import Any
 from uuid import UUID
 
 import psycopg
-from fastapi import APIRouter, Depends, FastAPI, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, Path, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.datastructures import MutableHeaders
@@ -27,10 +27,12 @@ from gateway_control.audit import AuditEntry, audited, write
 from gateway_control.auth import KeyCache, TokenVerifier
 from gateway_control.logs import log
 from gateway_control.problems import BIGINT_MAX, CLEAN_TEXT_PATTERN, MAX_BODY_BYTES, Problem, install_problem_handlers, problem_response, read_json
+from gateway_control.publish import revision_json
 from gateway_control.rbac import Caller, SetAccess, current_caller, forbidden, meets, set_access
 from gateway_control.services import Services, get_services
 from gateway_control.settings import SET_NAME_RE, Settings
 from gateway_control.store import audit as audit_store
+from gateway_control.store import revisions as revisions_store
 from gateway_control.store import sets as sets_store
 from gateway_control.store.pool import Database, utc_iso
 from gateway_control.validate import GatewaydRunner, Validator
@@ -255,3 +257,32 @@ async def list_audit(
         for row in rows
     ]
     return {"items": items, "next_before": items[-1]["id"] if len(items) == limit else None}
+
+
+@router.get("/deployment-sets/{set_id}/revisions")
+async def list_revisions(
+    request: Request,
+    access: SetAccess = Depends(set_access("viewer")),
+    before: int | None = Query(None, ge=1, le=BIGINT_MAX),
+    limit: int = Query(50, ge=1, le=200),
+) -> JSONResponse:
+    set_id = access.deployment_set.id
+    async with get_services(request).db.connection() as conn, conn.transaction():
+        # One snapshot for both reads, so the ETag and the page agree when a publish commits between them.
+        await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        generation = await revisions_store.current_generation(conn, set_id)
+        rows = await revisions_store.page(conn, set_id, before, limit)
+    next_before = rows[-1].generation if len(rows) == limit and rows[-1].generation > 1 else None
+    body = {"items": [revision_json(r) for r in rows], "next_before": next_before}
+    return JSONResponse(body, headers={"ETag": f'"{generation}"'})
+
+
+@router.get("/deployment-sets/{set_id}/revisions/{generation}")
+async def get_revision(
+    request: Request, generation: int = Path(ge=1, le=BIGINT_MAX), access: SetAccess = Depends(set_access("viewer"))
+) -> dict[str, Any]:
+    async with get_services(request).db.connection() as conn, conn.transaction():
+        revision = await revisions_store.get(conn, access.deployment_set.id, generation)
+    if revision is None:
+        raise Problem(404, "revision_not_found", "Revision not found.")
+    return revision_json(revision)
