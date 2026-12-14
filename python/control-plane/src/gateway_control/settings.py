@@ -158,10 +158,12 @@ def _distributor(value: Any) -> DistributorSettings:
 
 
 def _bind_address(value: Any, key: str) -> tuple[str, int]:
-    """HOST:PORT with a port from 0 (any free port) to 65535."""
+    """HOST:PORT with a port from 0 (any free port) to 65535; an IPv6 host is a literal in brackets
+    (`[::1]:8471`). Returns the bare host."""
     text = _string(value, key)
     host, sep, port_text = text.rpartition(":")
-    if host.startswith("[") and host.endswith("]"):
+    bracketed = host.startswith("[") and host.endswith("]")
+    if bracketed:
         host = host[1:-1]
     if (
         not sep
@@ -169,9 +171,18 @@ def _bind_address(value: Any, key: str) -> tuple[str, int]:
         or not (port_text.isascii() and port_text.isdigit())
         or int(port_text) > 65535
         or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text)
+        # A bare `::1:8471` is ambiguous, and `[name]` is not a literal.
+        or not (_is_ipv6(host) if bracketed else ":" not in host)
     ):
-        raise ConfigError(f"{key}: must be HOST:PORT with a port from 0 to 65535")
+        raise ConfigError(f"{key}: must be HOST:PORT with a port from 0 to 65535, an IPv6 host in brackets")
     return host, int(port_text)
+
+
+def _is_ipv6(host: str) -> bool:
+    try:
+        return isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address)
+    except ValueError:
+        return False
 
 
 def _private_file(path: Path, key: str) -> None:
