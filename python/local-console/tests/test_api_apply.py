@@ -1017,3 +1017,67 @@ def test_a_racing_retry_of_another_kind_is_still_a_conflict(env, monkeypatch) ->
     conflict = post_rollback(client, history_id, 1, operation_id=uid)
     assert conflict.status_code == 409 and conflict.json()["code"] == "operation_conflict"
     assert applier.in_flight(uid) is False
+
+
+# --- contract §8: 409 live_file_mismatch, and the operator's way out (README "Recovering") -------------
+
+
+def test_a_gateway_not_serving_the_live_file_is_live_file_mismatch(env) -> None:
+    client, gateway = env.client, env.gateway
+    version = edit_draft(client, rename_first_route)
+    before = env.live.read_bytes()
+    gateway.active_sha = "f" * 64  # gatewayd runs other bytes than the (applied) live file
+    assert client.get("/api/console/runtime").json()["apply"]["reason"] == "live_file_mismatch"
+    refused = post_apply(client, version)
+    assert refused.status_code == 409 and refused.json()["code"] == "live_file_mismatch"
+    assert refused.headers["content-type"].startswith("application/problem+json") and refused.json()["errors"] == []
+    history_id = client.get("/api/console/history").json()["entries"][-1]["history_id"]
+    rolled = post_rollback(client, history_id, 0)
+    assert rolled.status_code == 409 and rolled.json()["code"] == "live_file_mismatch"
+    assert env.live.read_bytes() == before
+    gateway._load()  # the way out: `gatewayd reload` (or a restart) so it serves the live file
+    assert post_apply(client, version).json()["state"] == "active"
+
+
+def _unknown_after_a_reload_that_never_ran(env) -> tuple[bytes, bytes]:
+    """An apply whose reload answer was lost and never ran: `unknown`, the file keeps the new bytes."""
+    client = env.client
+    client.app.state.services.apply.applier._verify_window = 0.3
+    old = env.live.read_bytes()
+    env.gateway.reload_replies = [Reply(500, {}, close_without_answer=True)]  # nothing recorded, nothing loaded
+    result = post_apply(client, edit_draft(client, rename_first_route)).json()
+    assert (result["state"], result["code"]) == ("unknown", "socket_error")
+    return old, env.live.read_bytes()
+
+
+def test_unknown_where_the_reload_never_ran_is_drift_then_mismatch_until_gatewayd_reloads(env) -> None:
+    client = env.client
+    _old, new = _unknown_after_a_reload_that_never_ran(env)
+    assert client.get("/api/console/runtime").json()["apply"]["reason"] == "live_config_drift"
+    refused = post_apply(client, edit_draft(client, lambda d: d["spec"]["routes"][0].update(id="third")))
+    assert refused.status_code == 409 and refused.json()["code"] == "live_config_drift"
+    assert post_adopt(client, 0).status_code == 200  # the live file (the new bytes) becomes the applied base
+    assert client.get("/api/console/runtime").json()["apply"]["reason"] == "live_file_mismatch"
+    version = edit_draft(client, lambda d: d["spec"]["routes"][0].update(id="fourth"))
+    assert post_apply(client, version).json()["code"] == "live_file_mismatch"
+    env.gateway._load()  # `gatewayd reload`: the runtime now serves the adopted file
+    assert sha256_hex(new) == env.gateway.active_sha
+    assert client.get("/api/console/runtime").json()["apply"] == {"enabled": True, "reason": None}
+    assert post_apply(client, version).json()["state"] == "active"
+
+
+def test_unknown_where_the_reload_never_ran_is_undone_by_restoring_the_previous_file(env) -> None:
+    client = env.client
+    old, _new = _unknown_after_a_reload_that_never_ran(env)
+    env.live.write_bytes(old)  # restore the previous revision by hand: the bytes gatewayd still serves
+    assert client.get("/api/console/runtime").json()["apply"] == {"enabled": True, "reason": None}
+
+
+def test_unknown_where_the_reload_did_run_is_closed_by_adopt(env) -> None:
+    client = env.client
+    _old, new = _unknown_after_a_reload_that_never_ran(env)
+    env.gateway._load()  # it did run after all (Runtime shows the new sha active)
+    assert client.get("/api/console/runtime").json()["runtime"]["status"]["config_sha256"] == sha256_hex(new)
+    assert client.get("/api/console/runtime").json()["apply"]["reason"] == "live_config_drift"
+    assert post_adopt(client, 0).status_code == 200
+    assert client.get("/api/console/runtime").json()["apply"] == {"enabled": True, "reason": None}

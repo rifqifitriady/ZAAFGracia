@@ -501,7 +501,9 @@ class Applier:
             except ApplyFileError as error:
                 raise _refused(error) from None
         if active_sha != live_sha:
-            raise ApplyRefused(409, "live_config_drift", "The running gateway does not serve the live file.")
+            # Contract §8: the file is the applied one, but gatewayd runs other bytes (a reload that never ran,
+            # or gatewayd started on another file). Adopt cannot fix it; a `gatewayd reload` or restart does.
+            raise ApplyRefused(409, "live_file_mismatch", "The running gateway does not serve the live file.")
         try:
             base = parse_json(live_bytes)
         except ValueError:
