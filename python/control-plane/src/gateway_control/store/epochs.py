@@ -14,11 +14,6 @@ async def get(conn: Connection, set_id: UUID) -> int:
     return int(row["epoch"])
 
 
-async def for_sets(conn: Connection, set_ids: list[UUID]) -> dict[UUID, int]:
-    cursor = await conn.execute("SELECT set_id, epoch FROM set_epochs WHERE set_id = ANY(%s)", (set_ids,))
-    return {row["set_id"]: int(row["epoch"]) for row in await cursor.fetchall()}
-
-
 async def fence(conn: Connection, set_id: UUID, actor: str) -> tuple[int, int]:
     """Raises the epoch to max(current, highest epoch a node of the set reported in Hello) + 1.
     Call inside a transaction that holds the set lock. Returns (previous, new)."""
