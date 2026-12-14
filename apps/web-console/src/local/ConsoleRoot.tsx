@@ -13,6 +13,7 @@ import { AuthLayout } from './AuthLayout';
 import { ChangePasswordPage } from './ChangePasswordPage';
 import { LocalSyncProvider } from './LocalSync';
 import { LoginPage } from './LoginPage';
+import { RuntimeProvider } from './Runtime';
 import { LocalSessionContext } from './session';
 
 type Mode =
@@ -306,9 +307,11 @@ function LocalConsole({ api }: { api: ConsoleApi }) {
               }}
             >
               <DraftProvider initialConfig={loaded.draft.draft} base={loaded.draft.base}>
-                <LocalSyncProvider api={guarded} initialVersion={loaded.draft.version} onUnsavedChange={onUnsavedChange}>
-                  <AppShell />
-                </LocalSyncProvider>
+                <RuntimeProvider api={guarded}>
+                  <LocalSyncProvider api={guarded} initialVersion={loaded.draft.version} onUnsavedChange={onUnsavedChange}>
+                    <AppShell />
+                  </LocalSyncProvider>
+                </RuntimeProvider>
               </DraftProvider>
             </LocalSessionContext.Provider>
           </UnsavedFormsContext.Provider>
