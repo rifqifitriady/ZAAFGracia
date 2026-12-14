@@ -26,7 +26,7 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | Access log schema 1 (one JSON line per request on stderr, queue 4096, drops counted) filtered by `telemetry.log_level`. See [Access log](#access-log) | Implemented (V7) |
 | Total request deadline (`timeouts.total_ms`, route `total_timeout_ms`): best effort, non-stream requests only. See [Total deadline](#total-deadline-and-resource-protection) | Implemented (V7) |
 | Web console (`apps/web-console`) | U1 example mode when opened alone (`pnpm dev`): one in-memory draft of the example config with a structure-only schema check. See [apps/web-console/README.md](apps/web-console/README.md). |
-| Local console U2 (`python/local-console`) | Implemented: `zaaf-console` serves the console on 127.0.0.1 with an `admin` sign-in (default `admin123`, must be changed at first sign-in), keeps one versioned draft of a `--config` file, and validates and explains it with the real `gatewayd check`/`explain` (static only). Apply is not available (U3). See [python/local-console/README.md](python/local-console/README.md). |
+| Local console U2 (`python/local-console`) | Implemented: `zaaf-console` serves the console on 127.0.0.1 with an `admin` sign-in (default `admin123`, must be changed at first sign-in), keeps one versioned draft of a `--config` file, and validates and explains it with the real `gatewayd check`/`explain` (static only). Apply is not available (U3). Live traffic (U3c): when the base config's `telemetry.metrics_address` is a loopback IP with a fixed port, the console reads gatewayd's `/metrics` every 5 s while someone looks and shows req/s, p95, 4xx and 5xx share per route and per upstream, plus upstream failures (no answer from the upstream) apart from 5xx, as charts with data tables on the Overview and route detail and as numbers on the Traffic map. Rates come from real scrapes only: gaps stay gaps, and otherwise it says why there are no numbers. See [python/local-console/README.md](python/local-console/README.md). |
 
 ## Build
 
@@ -195,7 +195,7 @@ It samples `/metrics` every 10 s and writes one JSON file with the raw `oha` out
 
 CI runs the same steps on Linux amd64 and arm64. Upstream h2c is verified there and on macOS arm64.
 
-Web console: see [apps/web-console/README.md](apps/web-console/README.md) (`pnpm test`, `pnpm test:e2e`). Local console: see [python/local-console/README.md](python/local-console/README.md) (`pytest`, `pnpm test:e2e:local`).
+Web console: see [apps/web-console/README.md](apps/web-console/README.md) (`pnpm test`, `pnpm test:e2e`). Local console: see [python/local-console/README.md](python/local-console/README.md) (`pytest`, `pnpm test:e2e:local`; live traffic against a real gatewayd: `pnpm test:e2e:traffic`).
 
 
 ## Layout

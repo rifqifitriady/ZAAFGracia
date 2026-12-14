@@ -4,7 +4,7 @@ import { matchSummary } from '../pages/routes/routeView';
 /**
  * The traffic map's model: what the draft configures, from clients to upstream instances. Built
  * from the draft only; nothing here is observed traffic. Live numbers arrive through
- * `TrafficFeed` once the console is connected to a running gateway with telemetry (V7 + U3).
+ * `TrafficFeed` when the console reads a running gateway's telemetry (V7 + U3c, `toTrafficMetrics`).
  */
 
 /** Long-lived stream kinds the gateway proxies (V3, see the repository README). */
@@ -77,16 +77,25 @@ export interface Topology {
 
 /**
  * Live numbers for one route or one upstream, from a running gateway's telemetry (V7), read
- * through the console once it can reach that gateway (U3). Every field is optional: a feed may
- * not carry all three. Nothing produces this today.
+ * through the console (U3c, `toTrafficMetrics`). Every field is optional: a number the gateway
+ * did not measure is left out, never shown as 0.
  */
 export interface TrafficMetrics {
   /** Requests per second over the feed's window. */
   requestsPerSecond?: number;
-  /** Share of responses that were errors over the window, 0 to 1. */
+  /** Share of responses that were errors (5xx) over the window, 0 to 1. */
   errorRate?: number;
+  /** Share of responses that were 4xx over the window, 0 to 1. */
+  clientErrorRate?: number;
+  /**
+   * Upstreams only: share of requests that got no answer from the upstream (connect, TLS, timeout,
+   * deadline), 0 to 1. Not part of `errorRate`.
+   */
+  upstreamFailureRate?: number;
   /** 95th percentile latency over the window, in milliseconds. */
   p95LatencyMs?: number;
+  /** p95 is above the largest bucket the gateway measures; `p95LatencyMs` is that bound. */
+  p95Capped?: boolean;
 }
 
 export interface TrafficFeed {
@@ -201,13 +210,18 @@ export function serviceTransport(service: Pick<TopoService, 'protocol' | 'tls'>)
   return service.tls.enabled ? `${version} over TLS` : version;
 }
 
-/** "120 req/s · 0.5% errors · p95 42 ms", with only the numbers the feed has; null when it has none. */
+/**
+ * "120 req/s · 0.5% errors · 2% 4xx · p95 42 ms" (plus "· 1% upstream failures" for upstreams), with
+ * only the numbers the feed has; null when it has none.
+ */
 export function formatMetrics(metrics: TrafficMetrics | undefined): string | null {
   if (!metrics) return null;
   const parts: string[] = [];
   if (metrics.requestsPerSecond !== undefined) parts.push(`${formatNumber(metrics.requestsPerSecond)} req/s`);
   if (metrics.errorRate !== undefined) parts.push(`${formatNumber(metrics.errorRate * 100)}% errors`);
-  if (metrics.p95LatencyMs !== undefined) parts.push(`p95 ${formatNumber(metrics.p95LatencyMs)} ms`);
+  if (metrics.clientErrorRate !== undefined) parts.push(`${formatNumber(metrics.clientErrorRate * 100)}% 4xx`);
+  if (metrics.upstreamFailureRate !== undefined) parts.push(`${formatNumber(metrics.upstreamFailureRate * 100)}% upstream failures`);
+  if (metrics.p95LatencyMs !== undefined) parts.push(`p95 ${metrics.p95Capped ? '> ' : ''}${formatNumber(metrics.p95LatencyMs)} ms`);
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 

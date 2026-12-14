@@ -2,7 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import type { UserEvent } from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError, type ConsoleApi } from '../api/client';
-import type { ApplyResult, ExplainResponse, RuntimeResponse, ValidationResult } from '../api/types';
+import type { ApplyResult, ExplainResponse, RuntimeResponse, TrafficResponse, ValidationResult } from '../api/types';
 import { applyResult, draftResponse, fakeApi, LOCAL_CONTEXT } from '../test/fakeApi';
 import { renderApp } from '../test/renderApp';
 
@@ -342,6 +342,9 @@ describe('local console mode', () => {
       }
       async adoptLive() {
         return { operation_id: '00000000-0000-4000-8000-000000000009', kind: 'adopt' as const, sha256: 'c'.repeat(64), audit_id: 1, warnings: [] };
+      }
+      async getTraffic(): Promise<TrafficResponse> {
+        return { available: false, reason: 'telemetry_disabled' };
       }
     }
     const { user } = renderApp('/', new ClassApi());
