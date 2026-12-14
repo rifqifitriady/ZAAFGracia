@@ -4,7 +4,9 @@ grpc API, mutual TLS with a certificate from the test CA, and queues so tests st
 
 from __future__ import annotations
 
+import json
 import queue
+import sys
 import threading
 import time
 from pathlib import Path
@@ -118,3 +120,21 @@ class FakeNode:
         self.call.cancel()
         self._reader.join(5)
         self.channel.close()
+
+
+def main(port: str, ca_file: str, cert_file: str, key_file: str, node_id: str) -> None:
+    """A node in a process of its own, so a test can stop it (SIGSTOP) and stall its reads: nothing
+    then reads the socket, and gRPC flow control stops the distributor's writes. It ACKs every
+    snapshot, prints `started` once Connect is open and, when the stream ends, its status."""
+    node = FakeNode(int(port), Path(ca_file), Path(cert_file), Path(key_file), hello(node_id))
+    print("started", flush=True)
+    while (message := node.recv(timeout=600)) is not None:
+        if message.HasField("snapshot"):
+            node.send(apply_result(node_id, message.snapshot))
+    code, details = node.ended()
+    print(json.dumps({"code": code.name, "details": details}), flush=True)
+    node.close()
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:6])

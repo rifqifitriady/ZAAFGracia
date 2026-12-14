@@ -5,9 +5,14 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
+import signal
 import socket
+import subprocess
+import sys
 import time
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -878,3 +883,125 @@ def test_a_restore_cancels_a_pending_retry_of_a_lost_revision(
     node.no_snapshot(3.5)  # past the retry's due time: the lost generation 3 is never sent again
     assert node.call.is_active()
     assert len(scheduled) == 1
+
+
+# --- stream liveness (owner decision OD2, security review M4) ------------------------------------
+
+
+class NodeProcess:
+    """A FakeNode in a process of its own (`fake_node.main`), which ACKs every snapshot. `pause`
+    stops the process (SIGSTOP): nothing reads its socket any more, so the distributor's writes stall
+    once the flow-control windows are full, as with a node that stopped reading."""
+
+    def __init__(self, running: RunningDistributor, test_ca: TestCa, node_id: str) -> None:
+        cert = test_ca.issue_client(f"{node_id}-{uuid.uuid4().hex[:8]}", [f"zaaf://node/{node_id}"])
+        script = Path(__file__).with_name("fake_node.py")
+        args = [str(running.port), str(test_ca.ca_file), str(cert.cert_file), str(cert.key_file), node_id]
+        self.process = subprocess.Popen([sys.executable, str(script), *args], stdout=subprocess.PIPE, text=True)
+        assert self.process.stdout is not None
+        assert self.process.stdout.readline().strip() == "started"
+
+    def pause(self) -> None:
+        os.kill(self.process.pid, signal.SIGSTOP)
+
+    def close(self) -> None:
+        if self.process.poll() is None:
+            os.kill(self.process.pid, signal.SIGCONT)
+            self.process.kill()
+        self.process.wait(10)
+        assert self.process.stdout is not None
+        self.process.stdout.close()
+
+
+@pytest.fixture
+def node_process(test_ca: TestCa) -> Iterator[Callable[..., NodeProcess]]:
+    started: list[NodeProcess] = []
+
+    def start(running: RunningDistributor, node_id: str = "edge-1") -> NodeProcess:
+        started.append(NodeProcess(running, test_ca, node_id))
+        return started[-1]
+
+    yield start
+    for node in started:
+        node.close()
+
+
+def big(n: int) -> dict[str, Any]:
+    """A document of about 3 MB: far more than gRPC's flow-control windows and socket buffers hold."""
+    return {**doc(n), "padding": "x" * 3_000_000}
+
+
+def wait_stalled(running: RunningDistributor, generation: int) -> None:
+    """Until the stream of edge-1 is writing `generation` and the write does not complete."""
+    wait_until(lambda: (running.distributor.sessions.by_node["edge-1"].newest or (0, 0))[1] == generation)
+    time.sleep(0.5)
+    assert running.distributor.sessions.by_node["edge-1"].in_flight is None, "the write completed"
+
+
+def test_a_node_that_stops_reading_is_closed_after_the_write_deadline(
+    start_distributor: Start, node_process: Callable[..., NodeProcess], database: str, payments: str,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sessions, "WRITE_TIMEOUT_SECONDS", 1.0)
+    running = start_distributor()
+    node = node_process(running)
+    running.wait_open("edge-1")
+    node.pause()
+    publish_document(database, payments, big(1))
+    wait_stalled(running, 1)
+    # Ended at the deadline; before OD2 the handler waited in the write for as long as the connection lived.
+    wait_until(lambda: not running.distributor._streams and not running.distributor.sessions.by_node, timeout=5)
+    assert ("stream_closed", "write_timeout") in events_for(capsys.readouterr().err, "edge-1")
+    wait_until(lambda: rows(database, "SELECT connected FROM node_status") == [(False,)])
+
+
+def test_superseding_a_stalled_stream_ends_its_handler(
+    start_distributor: Start, node_process: Callable[..., NodeProcess], database: str, payments: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A node that stops reading and reconnects, again and again: each superseded handler ends at once
+    (cancelled, not only sent a close event), so only one live handler is left. Before OD2 each one
+    stayed stuck in its write and outside the 1000-stream count."""
+    monkeypatch.setattr(sessions, "WRITE_TIMEOUT_SECONDS", 60.0)  # the deadline must not be what ends them
+    running = start_distributor()
+    by_node = running.distributor.sessions.by_node
+    older = None
+    for n in range(3):
+        # A small newest revision, so the fresh connection's flow-control windows stay small.
+        small = publish_document(database, payments, doc(n))
+        node = node_process(running)
+        # A new stream for edge-1 that ACKed the small revision, and no other live handler.
+        wait_until(lambda: by_node.get("edge-1") not in (None, older), timeout=10)
+        current = by_node["edge-1"]
+        wait_until(lambda: (current.newest or (0, 0))[1] == small and current.in_flight is None, timeout=10)
+        wait_until(lambda: len(running.distributor._streams) == 1, timeout=5)
+        node.pause()
+        wait_stalled(running, publish_document(database, payments, big(n)))
+        older = current
+    node_process(running)  # supersedes the last stalled one
+    wait_until(lambda: by_node.get("edge-1") is not older, timeout=10)
+    wait_until(lambda: len(running.distributor._streams) == 1, timeout=5)
+
+
+def test_the_stream_cap_counts_live_handlers_not_only_the_registry(
+    start_distributor: Start, node_process: Callable[..., NodeProcess], connect_node: Connect, database: str,
+    payments: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A superseded handler that has not ended yet still holds its stream and its snapshot, so it
+    counts against `MAX_STREAMS` (OD2). Here it waits for its closing status, which a stalled peer
+    never takes; before OD2 only the registry (one stream per node id) was counted."""
+    monkeypatch.setattr(sessions, "MAX_STREAMS", 2)
+    monkeypatch.setattr(sessions, "WRITE_TIMEOUT_SECONDS", 60.0)
+    monkeypatch.setattr(sessions, "CLOSE_TIMEOUT_SECONDS", 30.0)
+    register_node(database, "edge-2", payments)
+    running = start_distributor()
+    by_node = running.distributor.sessions.by_node
+    small = publish_document(database, payments, doc(1))
+    stalled = node_process(running)
+    wait_until(lambda: "edge-1" in by_node and by_node["edge-1"].newest == (1, small) and by_node["edge-1"].in_flight is None)
+    stalled.pause()
+    wait_stalled(running, publish_document(database, payments, big(2)))
+    older = by_node["edge-1"]
+    connect_node(running, "edge-1").snapshot()  # supersedes the stalled stream
+    assert by_node["edge-1"] is not older and len(running.distributor._streams) == 2
+    assert connect_node(running, "edge-2").ended() == (grpc.StatusCode.RESOURCE_EXHAUSTED, "too_many_streams")

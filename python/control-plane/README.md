@@ -298,7 +298,10 @@ installation. Exit codes:
 - Refusals end the stream with a gRPC status and a code: `UNAUTHENTICATED identity_invalid`,
   `PERMISSION_DENIED node_not_registered`, `INVALID_ARGUMENT hello_required` or `hello_timeout`,
   `PERMISSION_DENIED node_id_mismatch`, and `RESOURCE_EXHAUSTED too_many_streams` (over 1000
-  streams). A newer stream of the same node closes the older one with `ABORTED superseded`.
+  live streams, a superseded one counted until its handler has ended). A newer stream of the same
+  node closes the older one with `ABORTED superseded`.
+- A write to a node (snapshot or heartbeat) that does not complete within 30 s, because the node
+  stopped reading, closes the stream with `UNAVAILABLE write_timeout`.
 - On connect, a node gets its set's newest snapshot. A publish reaches every connected,
   compatible node within 2 s through `LISTEN`/`NOTIFY`, and within 7 s through the 5 s poll when
   notifications are lost. One snapshot per stream is unacknowledged at a time; while a node
