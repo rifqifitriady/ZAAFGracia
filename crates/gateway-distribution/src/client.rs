@@ -221,13 +221,13 @@ impl Fencing {
     /// active revision.
     pub fn on_outcome(
         &mut self,
-        verified: &VerifiedSnapshot,
+        revision: &RevisionKey,
         outcome: &ApplyOutcome,
     ) -> proto::ApplyResult {
-        let id = &verified.revision.snapshot_id;
+        let id = &revision.snapshot_id;
         match outcome {
             ApplyOutcome::Applied => {
-                self.active = Some(verified.revision.clone());
+                self.active = Some(revision.clone());
                 result(&self.node_id, id, true, self.active(), &[])
             }
             ApplyOutcome::Rejected(errors) => {
@@ -451,9 +451,25 @@ pub(crate) fn spawn_with(
     })
 }
 
+/// What an outcome is recorded against: the snapshot without its payload,
+/// which moved to the apply thread (no second copy of up to 4 MiB).
+struct Attempt {
+    deployment_set_id: String,
+    revision: RevisionKey,
+}
+
+impl Attempt {
+    fn of(verified: &VerifiedSnapshot) -> Self {
+        Self {
+            deployment_set_id: verified.deployment_set_id.clone(),
+            revision: verified.revision.clone(),
+        }
+    }
+}
+
 /// The one apply in flight, and the stream its snapshot came on.
 struct Pending {
-    verified: VerifiedSnapshot,
+    attempt: Attempt,
     outcome: oneshot::Receiver<ApplyOutcome>,
     stream_id: u64,
 }
@@ -549,7 +565,7 @@ impl Client {
                 _ = &mut sleep => return true,
                 outcome = next_outcome(&mut self.pending) => {
                     let pending = self.pending.take().expect("an apply was pending");
-                    let _ = self.finish(&pending.verified, &outcome, None);
+                    let _ = self.finish(&pending.attempt, &outcome, None);
                 }
                 command = commands.recv() => match command {
                     Some(Command::Reconnect) => {
@@ -739,7 +755,7 @@ impl Client {
                     let pending = self.pending.take().expect("an apply was pending");
                     // A result goes back only on the stream that sent the snapshot.
                     let reply_on = (pending.stream_id == stream_id).then_some(&tx);
-                    self.finish(&pending.verified, &outcome, reply_on)?;
+                    self.finish(&pending.attempt, &outcome, reply_on)?;
                     if let Some(snapshot) = queued.take() {
                         self.handle(snapshot, &tx, stream_id)?;
                     }
@@ -772,16 +788,17 @@ impl Client {
             }
             Step::Apply(verified) => {
                 let (reply_tx, reply_rx) = oneshot::channel();
-                if self.jobs.send((verified.clone(), reply_tx)).is_err() {
+                let attempt = Attempt::of(&verified);
+                if self.jobs.send((verified, reply_tx)).is_err() {
                     let failure = vec![ApplyFailure::new(
                         "INTERNAL",
                         "",
                         "the apply thread stopped",
                     )];
-                    return self.finish(&verified, &ApplyOutcome::Rejected(failure), Some(tx));
+                    return self.finish(&attempt, &ApplyOutcome::Rejected(failure), Some(tx));
                 }
                 self.pending = Some(Pending {
-                    verified,
+                    attempt,
                     outcome: reply_rx,
                     stream_id,
                 });
@@ -793,14 +810,14 @@ impl Client {
     /// Records an outcome and, when `tx` is given, answers on that stream.
     fn finish(
         &mut self,
-        verified: &VerifiedSnapshot,
+        attempt: &Attempt,
         outcome: &ApplyOutcome,
         tx: Option<&mpsc::Sender<proto::NodeMessage>>,
     ) -> Result<(), End> {
-        let reply = self.fencing.on_outcome(verified, outcome);
+        let reply = self.fencing.on_outcome(&attempt.revision, outcome);
         if matches!(outcome, ApplyOutcome::Applied) {
             self.status
-                .set_active(&verified.deployment_set_id, &verified.revision);
+                .set_active(&attempt.deployment_set_id, &attempt.revision);
         }
         self.report(&reply);
         match tx {
@@ -937,7 +954,7 @@ mod tests {
         let mut fencing = fencing();
         let v = verified(fencing.on_snapshot(snapshot(1, 3, b"{}"), &events));
         let nack = fencing.on_outcome(
-            &v,
+            &v.revision,
             &ApplyOutcome::Rejected(vec![ApplyFailure::new("INVALID_VALUE", "/spec", "bad")]),
         );
         assert_eq!(
@@ -946,7 +963,7 @@ mod tests {
         );
         assert_eq!(nack.errors[0].code, "INVALID_VALUE");
         assert!(fencing.active().is_none());
-        let ack = fencing.on_outcome(&v, &ApplyOutcome::Applied);
+        let ack = fencing.on_outcome(&v.revision, &ApplyOutcome::Applied);
         assert_eq!(ack.status, ApplyStatus::Ack as i32);
         assert_eq!(ack.active_revision.unwrap().generation, 3);
         assert_eq!(ack.attempted_snapshot_id, format!("{SET}/1/3"));
@@ -957,7 +974,7 @@ mod tests {
         let (events, seen) = events();
         let mut fencing = fencing();
         let v = verified(fencing.on_snapshot(snapshot(1, 3, b"{}"), &events));
-        fencing.on_outcome(&v, &ApplyOutcome::Applied);
+        fencing.on_outcome(&v.revision, &ApplyOutcome::Applied);
         let duplicate = reply(fencing.on_snapshot(snapshot(1, 3, b"{}"), &events));
         assert_eq!(duplicate.status, ApplyStatus::Ack as i32);
         let conflict = reply(fencing.on_snapshot(snapshot(1, 3, b"{ }"), &events));
@@ -1013,7 +1030,7 @@ mod tests {
         assert_eq!(hello.supported_payload_formats, [PAYLOAD_FORMAT]);
         assert!(hello.active_revision.is_none());
         let v = verified(fencing.on_snapshot(snapshot(4, 9, b"{}"), &events));
-        fencing.on_outcome(&v, &ApplyOutcome::Applied);
+        fencing.on_outcome(&v.revision, &ApplyOutcome::Applied);
         let Some(node_message::Payload::Hello(hello)) = fencing.hello().payload else {
             panic!()
         };
