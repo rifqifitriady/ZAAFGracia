@@ -1,0 +1,218 @@
+//! Runtime state of every configured policy, and the per-route evaluation:
+//! JWT first, then rate limits in the order the route lists them.
+
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use gateway_config::{JwksUrl, Policy, RateLimitKey, parse_jwks_url};
+
+use crate::decision::{Identity, Rejection};
+use crate::jwks::JwksCache;
+use crate::jwt::{JwtError, JwtRules, bearer_token, validate};
+use crate::rate_limit::{Admission, RateLimiter};
+
+/// One configured JWT policy's JWKS source, for the refresher.
+#[derive(Debug, Clone)]
+pub struct JwksSource {
+    pub policy_id: String,
+    pub url: JwksUrl,
+    pub refresh: Duration,
+    pub cache: Arc<JwksCache>,
+}
+
+/// One policy's runtime state and the fingerprint of the settings it was
+/// built from. A later reload (V6) can keep the state of a policy whose id and
+/// fingerprint are unchanged and rebuild the others.
+#[derive(Debug)]
+struct Prepared {
+    fingerprint: u64,
+    state: PolicyState,
+}
+
+#[derive(Debug)]
+enum PolicyState {
+    Jwt {
+        rules: JwtRules,
+        source: JwksSource,
+    },
+    RateLimit {
+        key: RateLimitKey,
+        limiter: RateLimiter,
+    },
+}
+
+/// Facts about one request that policies may read.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestFacts<'a> {
+    /// Every `Authorization` header value, in order.
+    pub authorization: &'a [&'a str],
+    /// The downstream peer's IP; `None` only for non-IP sockets.
+    pub client_ip: Option<IpAddr>,
+}
+
+/// The time a request is evaluated at: monotonic for freshness and buckets,
+/// wall clock for token claims.
+#[derive(Debug, Clone, Copy)]
+pub struct Now {
+    pub monotonic: Instant,
+    pub wall: SystemTime,
+}
+
+impl Now {
+    pub fn current() -> Self {
+        Self {
+            monotonic: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+}
+
+/// Runtime state of every policy of one configuration, keyed by policy id.
+/// Built by `PolicySet::new` (the prepare step, no I/O) and then published as
+/// part of a snapshot; nothing here is process-global.
+#[derive(Debug, Default)]
+pub struct PolicySet {
+    by_id: HashMap<String, Prepared>,
+}
+
+/// Deterministic hash of a policy's settings (its canonical JSON form).
+/// `DefaultHasher` is stable within one build, which is all an in-process
+/// reload comparison needs; its algorithm may change between Rust releases,
+/// so the value must not be persisted or compared across binaries.
+pub fn policy_fingerprint(policy: &Policy) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_string(policy)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+impl PolicySet {
+    /// Builds state for every policy of a compiled configuration (whose
+    /// `jwks_url`s and route bindings `compile_config` already validated).
+    pub fn new(policies: &[Policy]) -> Self {
+        let by_id = policies
+            .iter()
+            .filter_map(|policy| {
+                let state = match policy {
+                    Policy::Jwt(jwt) => PolicyState::Jwt {
+                        rules: JwtRules {
+                            issuer: jwt.issuer.clone(),
+                            audience: jwt.audience.clone(),
+                            clock_skew: Duration::from_secs(jwt.clock_skew_seconds),
+                        },
+                        source: JwksSource {
+                            policy_id: jwt.id.clone(),
+                            url: parse_jwks_url(&jwt.jwks_url)?,
+                            refresh: Duration::from_secs(jwt.refresh_seconds),
+                            cache: Arc::new(JwksCache::new(
+                                jwt.refresh_seconds,
+                                jwt.max_stale_seconds,
+                            )),
+                        },
+                    },
+                    Policy::LocalRateLimit(limit) => PolicyState::RateLimit {
+                        key: limit.key,
+                        limiter: RateLimiter::new(limit.rate_per_second, limit.burst),
+                    },
+                };
+                let prepared = Prepared {
+                    fingerprint: policy_fingerprint(policy),
+                    state,
+                };
+                Some((policy.id().to_string(), prepared))
+            })
+            .collect();
+        Self { by_id }
+    }
+
+    /// Every JWT policy's JWKS source.
+    pub fn jwks_sources(&self) -> Vec<JwksSource> {
+        self.by_id
+            .values()
+            .filter_map(|prepared| match &prepared.state {
+                PolicyState::Jwt { source, .. } => Some(source.clone()),
+                PolicyState::RateLimit { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The settings fingerprint the state of policy `id` was built from.
+    pub fn fingerprint(&self, id: &str) -> Option<u64> {
+        self.by_id.get(id).map(|p| p.fingerprint)
+    }
+
+    /// Evaluates the policies a route binds. `Ok` carries the validated
+    /// identity when the route has a JWT policy. Unknown ids fail closed.
+    /// Rate limits are checked in the order the route lists them, and each
+    /// spends its token before the next is checked: a request refused by a
+    /// later limit has still spent a token of the earlier ones.
+    pub fn evaluate(
+        &self,
+        policy_ids: &[String],
+        request: RequestFacts<'_>,
+        now: Now,
+    ) -> Result<Option<Identity>, Rejection> {
+        let mut identity = None;
+        for id in policy_ids {
+            let prepared = self.by_id.get(id).ok_or(Rejection::InvalidToken)?;
+            if let PolicyState::Jwt { rules, source } = &prepared.state {
+                identity = Some(check_jwt(id, rules, source, request, now)?);
+            }
+        }
+        for id in policy_ids {
+            if let Some(PolicyState::RateLimit { key, limiter }) =
+                self.by_id.get(id).map(|p| &p.state)
+            {
+                let key = match key {
+                    RateLimitKey::ClientIp => request
+                        .client_ip
+                        .map_or_else(|| "unknown".to_string(), |ip| ip.to_string()),
+                    // compile_config guarantees a JWT policy on the route.
+                    // The subject is scoped by the policy that validated it,
+                    // so equal `sub` values of different issuers never share
+                    // a bucket. Policy ids cannot contain NUL.
+                    RateLimitKey::JwtSubject => identity
+                        .as_ref()
+                        .map(|i| format!("{}\u{0}{}", i.policy_id, i.subject))
+                        .ok_or(Rejection::InvalidToken)?,
+                };
+                if let Admission::Limited { retry_after_secs } = limiter.check(&key, now.monotonic)
+                {
+                    return Err(Rejection::RateLimited { retry_after_secs });
+                }
+            }
+        }
+        Ok(identity)
+    }
+}
+
+fn check_jwt(
+    policy_id: &str,
+    rules: &JwtRules,
+    source: &JwksSource,
+    request: RequestFacts<'_>,
+    now: Now,
+) -> Result<Identity, Rejection> {
+    let token = bearer_token(request.authorization).ok_or(Rejection::MissingToken)?;
+    let keys = source
+        .cache
+        .keys(now.monotonic)
+        .ok_or(Rejection::KeysUnavailable)?;
+    match validate(token, rules, &keys, now.wall) {
+        Ok(claims) => Ok(Identity {
+            policy_id: policy_id.to_string(),
+            subject: claims.subject,
+        }),
+        Err(JwtError::UnknownKeyId) => {
+            // The issuer may have rotated keys: fetch early, but never wait.
+            source.cache.request_early_refresh(now.monotonic);
+            Err(Rejection::InvalidToken)
+        }
+        Err(_) => Err(Rejection::InvalidToken),
+    }
+}

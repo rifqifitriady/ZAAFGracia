@@ -1,0 +1,244 @@
+//! Configuration generations: what one published configuration owns, how a
+//! new one is prepared, and how retired ones are kept until no request pins
+//! them. The tracker is always the last owner of a retired generation, so the
+//! final drop (which joins Lua executor and JWKS refresh threads) runs on the
+//! janitor thread, never on a Pingora worker.
+
+use std::collections::HashSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gateway_config::{CompiledConfig, Problem};
+use serde_json::json;
+
+use crate::events::{Level, Telemetry, emit};
+use crate::jwks_refresh::JwksRefresher;
+use crate::plugin_step::PluginSet;
+use crate::snapshot::Snapshot;
+
+/// Retired generations kept without a drain deadline.
+pub const RETAINED_LIMIT: usize = 3;
+/// How long a generation beyond `RETAINED_LIMIT` may keep serving requests.
+pub const DRAIN_GRACE: Duration = Duration::from_secs(60);
+/// How often the janitor drops unpinned retired generations.
+pub const JANITOR_TICK: Duration = Duration::from_secs(1);
+
+/// One published configuration and the background work it owns.
+pub struct Generation {
+    pub snapshot: Arc<Snapshot>,
+    /// Keeps this generation's JWKS caches refreshed (V4). Replaced by the
+    /// process-wide registry in V6b.
+    pub jwks: Option<JwksRefresher>,
+}
+
+impl Generation {
+    /// Wraps a prepared snapshot and starts refreshing its JWKS sources.
+    pub fn new(snapshot: Snapshot) -> Self {
+        let jwks = JwksRefresher::start(snapshot.policies().jwks_sources());
+        Self {
+            snapshot: Arc::new(snapshot),
+            jwks,
+        }
+    }
+}
+
+/// Per-config state a reload replaced instead of carrying it over (V6b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reset {
+    /// `rate_limit`, `jwks` or `lua_pool`.
+    pub kind: &'static str,
+    pub id: String,
+}
+
+/// The result of preparing a candidate configuration.
+pub struct Prepared {
+    pub generation: Generation,
+    pub resets: Vec<Reset>,
+}
+
+/// Prepares `config` as generation `generation`. Blocking (file reads, DNS,
+/// Lua compilation): call on a reload thread. V6a rebuilds every per-config
+/// state; V6b carries unchanged state over from `previous`.
+pub fn prepare_generation(
+    config: CompiledConfig,
+    generation: u64,
+    config_dir: &Path,
+    _previous: &Arc<Snapshot>,
+) -> Result<Prepared, Problem> {
+    let plugins = PluginSet::prepare(&config, config_dir)?.map(Arc::new);
+    let snapshot = Snapshot::prepare(config, generation)?.with_plugins(plugins);
+    Ok(Prepared {
+        generation: Generation::new(snapshot),
+        resets: Vec::new(),
+    })
+}
+
+/// Waits until every JWKS cache of `generation` has keys, or `limit` passes.
+/// Publishing proceeds either way: a JWT route without keys fails closed.
+pub fn wait_for_jwks(generation: &Generation, limit: Duration) {
+    let sources = generation.snapshot.policies().jwks_sources();
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if sources
+            .iter()
+            .all(|s| s.cache.keys(Instant::now()).is_some())
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What `/v1/status` reports for one retired generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetainedInfo {
+    pub generation: u64,
+    /// Requests still pinning it (approximate: `strong_count - 1`).
+    pub pinned: usize,
+    pub draining: bool,
+}
+
+struct TrackerState {
+    active: Generation,
+    retired: Vec<Generation>,
+}
+
+/// Owner of the active generation and of every retired one.
+pub struct GenerationTracker {
+    state: Mutex<TrackerState>,
+}
+
+impl GenerationTracker {
+    pub fn new(active: Generation) -> Self {
+        Self {
+            state: Mutex::new(TrackerState {
+                active,
+                retired: Vec::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TrackerState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn active_snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.lock().active.snapshot)
+    }
+
+    /// Makes `next` the active generation (after `SnapshotStore::publish_shared`)
+    /// and retires the previous one. Of the retired generations a request still
+    /// pins, every one beyond the newest `RETAINED_LIMIT` gets a drain deadline
+    /// `now + DRAIN_GRACE`. Unpinned ones (waiting for the janitor) do not count.
+    pub fn activate(&self, next: Generation, now: Instant) {
+        let mut state = self.lock();
+        let previous = std::mem::replace(&mut state.active, next);
+        state.retired.push(previous);
+        let pinned: Vec<&Generation> = state
+            .retired
+            .iter()
+            .filter(|g| Arc::strong_count(&g.snapshot) > 1)
+            .collect();
+        let excess = pinned.len().saturating_sub(RETAINED_LIMIT);
+        for generation in &pinned[..excess] {
+            generation.snapshot.drain().start(now + DRAIN_GRACE);
+        }
+    }
+
+    /// Removes the retired generations no request pins any more and returns
+    /// them. The caller drops them outside the lock: dropping joins threads.
+    pub fn sweep(&self) -> Vec<Generation> {
+        let mut state = self.lock();
+        let (done, kept): (Vec<Generation>, Vec<Generation>) = std::mem::take(&mut state.retired)
+            .into_iter()
+            .partition(|g| Arc::strong_count(&g.snapshot) == 1);
+        state.retired = kept;
+        done
+    }
+
+    /// The route and backend ids of every generation held (the active one
+    /// and the retired ones). A reload publishes to the store just before it
+    /// activates here, so a request on a route new in that generation that
+    /// finishes inside that window, while the janitor prunes, loses its
+    /// samples (the series starts again with the next request).
+    pub fn live_ids(&self) -> (HashSet<String>, HashSet<String>) {
+        let state = self.lock();
+        let mut routes = HashSet::new();
+        let mut backends = HashSet::new();
+        for generation in std::iter::once(&state.active).chain(&state.retired) {
+            let config = generation.snapshot.config();
+            routes.extend(config.routes.iter().map(|r| r.id.clone()));
+            backends.extend(config.backends.iter().map(|b| b.id.clone()));
+        }
+        (routes, backends)
+    }
+
+    pub fn retained(&self) -> Vec<RetainedInfo> {
+        self.lock()
+            .retired
+            .iter()
+            .map(|g| RetainedInfo {
+                generation: g.snapshot.generation(),
+                pinned: Arc::strong_count(&g.snapshot) - 1,
+                draining: g.snapshot.drain().deadline().is_some(),
+            })
+            .collect()
+    }
+}
+
+/// Starts the thread that drops drained generations every `JANITOR_TICK`.
+pub fn spawn_janitor(
+    tracker: Arc<GenerationTracker>,
+    telemetry: Arc<dyn Telemetry>,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("generations".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(JANITOR_TICK);
+                let dropped = tracker.sweep();
+                let any_dropped = !dropped.is_empty();
+                for generation in dropped {
+                    let number = generation.snapshot.generation();
+                    // Dropping joins the generation's Lua and JWKS threads. A
+                    // panic there must not end the janitor: nothing would be
+                    // swept again.
+                    guarded("generation_drop", || drop(generation));
+                    emit(
+                        Level::Info,
+                        "generation_drained",
+                        json!({ "generation": number }),
+                    );
+                    guarded("generation_drained", || {
+                        telemetry.generation_drained(number)
+                    });
+                }
+                // After the drop, not at publish: a request still running on
+                // a retired generation would recreate what was pruned.
+                if any_dropped {
+                    guarded("generations_dropped", || {
+                        let (routes, backends) = tracker.live_ids();
+                        telemetry.generations_dropped(&routes, &backends)
+                    });
+                }
+                guarded("retained_generations", || {
+                    telemetry.retained_generations(tracker.retained().len() as u64)
+                });
+            }
+        })
+        .map(|_| ())
+}
+
+/// Runs a hook or a drop; a panic in it is logged (event `telemetry_hook_panicked`
+/// with the hook's name) and does not unwind into the caller's thread.
+pub(crate) fn guarded(hook: &'static str, call: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(call)).is_err() {
+        emit(
+            Level::Error,
+            "telemetry_hook_panicked",
+            json!({ "hook": hook }),
+        );
+    }
+}

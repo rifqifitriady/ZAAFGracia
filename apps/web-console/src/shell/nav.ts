@@ -9,6 +9,7 @@ import {
   Settings,
   ShieldCheck,
   Waypoints,
+  Workflow,
   type LucideIcon,
 } from 'lucide-react';
 
@@ -45,6 +46,7 @@ const rp = (slug: string) => `/reverse-proxy/${slug}`;
 /** Sidebar order follows docs/ui/REVERSE_PROXY_INGRESS_MENU.md §1. */
 export const navigation: NavEntry[] = [
   { label: 'Overview', path: '/', icon: LayoutDashboard },
+  { label: 'Traffic map', path: '/traffic', icon: Workflow },
   { label: 'API Routes', path: '/routes', icon: RouteIcon },
   { label: 'Upstreams', path: '/upstreams', icon: Server },
   { label: 'Policies', path: '/policies', icon: ShieldCheck },

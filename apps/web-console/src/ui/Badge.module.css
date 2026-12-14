@@ -7,9 +7,12 @@
   font-size: 13px;
   font-weight: 500;
   line-height: 1.6;
-  white-space: nowrap;
+  /* Short badges stay on one line; a long one (a validation failure message) wraps, never overflows. */
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .badge svg {
+  flex: none;
   width: 14px;
   height: 14px;
 }

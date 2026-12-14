@@ -1,56 +1,82 @@
+/*
+ * The sidebar: an inset purple panel (rail) or the drawer content. Its right edge is where the
+ * canvas begins, so the current item is drawn as a canvas-coloured tab that runs to that edge,
+ * with inverted corners above and below it (docs/ui/REDESIGN_2026-12.md §4).
+ */
 .sidebar {
+  --tab-radius: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
   height: 100%;
   overflow-y: auto;
-  padding: var(--space-6) var(--space-3);
-  background: linear-gradient(180deg, var(--color-sidebar-top), var(--color-sidebar-bottom));
-  color: #ffffff;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-sidebar-selection) transparent;
+  padding: var(--space-6) 0 var(--space-4) var(--space-4);
+  background: var(--color-sidebar-top);
+  color: var(--color-on-dark);
 }
+.rail {
+  border-radius: var(--radius-panel);
+}
+.drawer {
+  border-radius: 0 var(--radius-panel) var(--radius-panel) 0;
+}
+
 .brand {
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  padding: 0 var(--space-3) var(--space-6);
+  padding: 0 var(--space-4) 0 var(--space-2);
+}
+/* The drawer's close button sits top right. */
+.drawer .brand {
+  padding-right: 64px;
 }
 .logo {
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 36px;
+  flex: none;
+  width: 40px;
+  height: 40px;
   border-radius: var(--radius-control);
-  background: var(--color-primary);
-  font-weight: 700;
 }
 .product {
   display: block;
   font-weight: 600;
   font-size: 17px;
+  line-height: 1.25;
 }
 .subtitle {
   display: block;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--color-sidebar-muted);
 }
+
 .list,
 .children {
   list-style: none;
   margin: 0;
   padding: 0;
   display: grid;
-  gap: 2px;
+  gap: var(--space-1);
 }
 .children {
-  margin: 2px 0 var(--space-2) var(--space-6);
+  margin-top: var(--space-1);
 }
 .children[hidden] {
   display: none;
 }
+.children .link {
+  padding-left: 46px;
+}
+
 .link {
+  position: relative;
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  width: 100%;
-  min-height: 40px;
-  padding: var(--space-2) var(--space-3);
+  width: calc(100% - var(--space-4));
+  min-height: 44px;
+  padding: var(--space-2) var(--space-4);
   border: 0;
   border-radius: var(--radius-pill);
   background: transparent;
@@ -60,25 +86,68 @@
   text-align: left;
   text-decoration: none;
   cursor: pointer;
-  transition: background-color var(--transition-fast);
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
 }
 .link:hover {
-  background: rgb(255 255 255 / 8%);
-  color: #ffffff;
+  background: var(--color-sidebar-selection);
+  color: var(--color-on-dark);
 }
 .link:focus-visible {
-  outline: 3px solid #ffffff;
+  outline: 3px solid var(--color-on-dark);
   outline-offset: 1px;
 }
-.active,
 .groupActive {
-  color: #ffffff;
+  color: var(--color-on-dark);
 }
-.active {
-  background: var(--color-sidebar-selection);
+
+/* Current page: a tab in the canvas colour, joined to the canvas at the panel's right edge. */
+.active,
+.active:hover {
+  width: 100%;
+  background: var(--color-canvas);
+  color: var(--color-primary-hover);
   font-weight: 600;
-  box-shadow: inset 3px 0 0 #ffffff;
 }
+.rail .active {
+  border-radius: var(--radius-pill) 0 0 var(--radius-pill);
+}
+.rail .active::before,
+.rail .active::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  width: var(--tab-radius);
+  height: var(--tab-radius);
+  pointer-events: none;
+}
+.rail .active::before {
+  bottom: 100%;
+  background: radial-gradient(
+    circle at 0 0,
+    transparent calc(var(--tab-radius) - 0.5px),
+    var(--color-canvas) var(--tab-radius)
+  );
+}
+.rail .active::after {
+  top: 100%;
+  background: radial-gradient(
+    circle at 0 100%,
+    transparent calc(var(--tab-radius) - 0.5px),
+    var(--color-canvas) var(--tab-radius)
+  );
+}
+/* In the drawer the panel edge meets the scrim, not the canvas: a plain pill. */
+.drawer .active {
+  width: calc(100% - var(--space-4));
+}
+/* The white ring has no contrast on the tab; draw the primary ring inside it instead. */
+.active:focus-visible {
+  outline: 3px solid var(--color-primary);
+  outline-offset: -5px;
+}
+
 .icon {
   flex: none;
   width: 18px;
@@ -95,9 +164,10 @@
 }
 .planned {
   flex: none;
-  font-size: 11px;
-  padding: 0 var(--space-2);
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--color-sidebar-muted);
+  font-size: 12px;
+  font-weight: 400;
   color: var(--color-sidebar-muted);
+}
+.active .planned {
+  color: var(--color-muted);
 }

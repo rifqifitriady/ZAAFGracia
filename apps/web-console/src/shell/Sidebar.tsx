@@ -1,6 +1,7 @@
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useId, useState } from 'react';
 import { NavLink, useLocation } from 'react-router';
+import mark from '../assets/zaaf-gracia-mark-128.png';
 import { strings } from '../i18n/strings';
 import { isGroup, navigation, type NavEntry, type NavGroup, type NavItem } from './nav';
 import styles from './Sidebar.module.css';
@@ -61,13 +62,23 @@ function Group({ group, onNavigate }: { group: NavGroup; onNavigate?: () => void
   );
 }
 
-export function Sidebar({ entries = navigation, onNavigate }: { entries?: NavEntry[]; onNavigate?: () => void }) {
+/**
+ * `rail`: the inset panel beside the workspace (≥ 1200 px), whose current item is a tab cut into
+ * the panel. `drawer`: the same content inside the navigation drawer, current item as a pill.
+ */
+export function Sidebar({
+  entries = navigation,
+  onNavigate,
+  variant = 'rail',
+}: {
+  entries?: NavEntry[];
+  onNavigate?: () => void;
+  variant?: 'rail' | 'drawer';
+}) {
   return (
-    <nav aria-label={strings.nav.main} className={styles.sidebar}>
+    <nav aria-label={strings.nav.main} className={`${styles.sidebar} ${styles[variant]}`}>
       <div className={styles.brand}>
-        <span className={styles.logo} aria-hidden="true">
-          Z
-        </span>
+        <img src={mark} alt="" width={40} height={40} className={styles.logo} />
         <span>
           <span className={styles.product}>{strings.product}</span>
           <span className={styles.subtitle}>{strings.productSubtitle}</span>

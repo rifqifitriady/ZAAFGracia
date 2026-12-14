@@ -31,9 +31,25 @@ impl From<ConfigError> for LoadError {
 
 /// Reads, parses and compiles a configuration file.
 pub fn load(path: &Path) -> Result<CompiledConfig, LoadError> {
+    load_with_digest(path).map(|(config, _)| config)
+}
+
+/// Like `load`, and also returns the lower-case hex SHA-256 of the file bytes.
+pub fn load_with_digest(path: &Path) -> Result<(CompiledConfig, String), LoadError> {
     let bytes = read_bounded(path)?;
+    let digest = sha256_hex(&bytes);
     let native = parse_config(&bytes)?;
-    Ok(compile_config(native, &CompileContext::standalone())?)
+    Ok((
+        compile_config(native, &CompileContext::standalone())?,
+        digest,
+    ))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    openssl::sha::sha256(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, LoadError> {
@@ -61,4 +77,152 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, LoadError> {
         });
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A valid configuration whose exact bytes (indent of one space and two
+    /// trailing newlines) the digest below was computed from with Python's
+    /// `hashlib.sha256`.
+    const FIXED: &str = r#"{
+ "apiVersion": "gateway.example.org/v1alpha1",
+ "kind": "GatewayConfig",
+ "metadata": {
+  "name": "standalone-minimal"
+ },
+ "spec": {
+  "listeners": [
+   {
+    "id": "http",
+    "address": "127.0.0.1:8080",
+    "protocol": "HTTP",
+    "http2": false
+   }
+  ],
+  "admin": {
+   "socket_path": "/run/gateway/admin.sock"
+  },
+  "telemetry": {
+   "metrics_address": "127.0.0.1:9090",
+   "log_level": "info"
+  },
+  "limits": {
+   "max_in_flight": 1024,
+   "max_header_bytes": 32768,
+   "max_body_bytes": 16777216
+  },
+  "timeouts": {
+   "connect_ms": 1000,
+   "upstream_header_ms": 5000,
+   "idle_ms": 60000,
+   "total_ms": 0
+  },
+  "backends": [
+   {
+    "id": "echo",
+    "protocol": "HTTP1",
+    "load_balancing": "round_robin",
+    "endpoints": [
+     {
+      "address": "127.0.0.1:9000",
+      "weight": 1
+     }
+    ],
+    "tls": {
+     "enabled": false
+    }
+   }
+  ],
+  "routes": [
+   {
+    "id": "echo-route",
+    "listener_id": "http",
+    "hostnames": [
+     "api.localhost"
+    ],
+    "matches": [
+     {
+      "path": {
+       "type": "PathPrefix",
+       "value": "/api"
+      },
+      "methods": [
+       "GET",
+       "POST"
+      ]
+     }
+    ],
+    "action": {
+     "type": "forward",
+     "backend_refs": [
+      {
+       "backend_id": "echo",
+       "weight": 1
+      }
+     ]
+    },
+    "policy_ids": [],
+    "plugin_ids": []
+   }
+  ],
+  "policies": [],
+  "plugins": []
+ }
+}
+
+"#;
+    const FIXED_SHA256: &str = "9ff9a69b6171c8fb705d944993da05e0e97cf0e4bf588418476f0c9688a520f6";
+
+    fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("zaaf-config-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn sha256_matches_the_standard_test_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn the_digest_covers_the_exact_raw_file_bytes() {
+        let path = temp_file("fixed.json", FIXED.as_bytes());
+        let (config, digest) = load_with_digest(&path).ok().unwrap();
+        assert_eq!(digest, FIXED_SHA256);
+        assert_eq!(config.listeners.len(), 1);
+
+        // Whitespace the parser ignores still changes the digest.
+        let spaced = temp_file("spaced.json", format!("{FIXED}  \n").as_bytes());
+        let (spaced_config, spaced_digest) = load_with_digest(&spaced).ok().unwrap();
+        assert_ne!(spaced_digest, FIXED_SHA256);
+        assert_eq!(spaced_digest, sha256_hex(format!("{FIXED}  \n").as_bytes()));
+        assert_eq!(spaced_config.listeners.len(), config.listeners.len());
+    }
+
+    #[test]
+    fn load_returns_the_same_configuration() {
+        let path = temp_file("same.json", FIXED.as_bytes());
+        let plain = load(&path).ok().unwrap();
+        let (with_digest, _) = load_with_digest(&path).ok().unwrap();
+        assert_eq!(plain.native, with_digest.native);
+    }
+
+    #[test]
+    fn an_unreadable_or_invalid_file_has_no_digest() {
+        let missing = std::env::temp_dir().join("zaaf-no-such-config.json");
+        assert!(load_with_digest(&missing).is_err());
+        let bad = temp_file("bad.json", b"{ nope");
+        assert!(load_with_digest(&bad).is_err());
+    }
 }

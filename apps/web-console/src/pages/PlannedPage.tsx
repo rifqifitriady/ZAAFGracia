@@ -4,6 +4,7 @@ import type { NavItem } from '../shell/nav';
 import { Badge } from '../ui/Badge';
 import card from '../ui/Card.module.css';
 import { PageHeader } from '../ui/PageHeader';
+import styles from './PlannedPage.module.css';
 
 /** Template for navigation areas that have no real flow yet. No actions, by design. */
 export function PlannedPage({ item }: { item: NavItem }) {
@@ -18,8 +19,8 @@ export function PlannedPage({ item }: { item: NavItem }) {
           </Badge>
         }
       />
-      <section className={card.card}>
-        <p>{strings.planned.intro}</p>
+      <section className={`${card.card} ${styles.body}`}>
+        <p className={styles.intro}>{strings.planned.intro}</p>
         <h2 className={card.cardTitle}>{strings.planned.willDo}</h2>
         <p>{item.planned.description}</p>
         <h2 className={card.cardTitle}>{strings.planned.prerequisites}</h2>
