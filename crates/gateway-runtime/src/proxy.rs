@@ -376,12 +376,14 @@ impl ProxyHttp for GatewayProxy {
         ctx: &mut RequestCtx,
         client_reused: bool,
     ) -> Box<Error> {
+        let body_empty = session.as_mut().is_body_empty();
         let retry = stale_reuse_retry(&RetryFacts {
             reused_only: e.retry == RetryType::ReusedOnly,
             client_reused,
-            idempotent: session.req_header().method.is_idempotent(),
+            replayable: replayable_request(session.req_header(), body_empty),
             retry_buffer_truncated: session.as_ref().retry_buffer_truncated(),
             body_bytes_read: session.body_bytes_read(),
+            no_head_bytes: no_response_head_bytes(e.context.as_ref().map(|c| c.as_str())),
             response_started: ctx.upstream_status.is_some() || session.response_written().is_some(),
             stream: ctx.stream || session.was_upgraded(),
             already_retried: ctx.retried,
@@ -483,14 +485,22 @@ struct RetryFacts {
     /// response head hit end-of-stream or an OS-level read error, the
     /// typical failure of a pooled connection the upstream had closed.
     reused_only: bool,
-    /// The try used a connection taken from the pool.
+    /// The try used a connection taken from the pool. For an HTTP/2 backend
+    /// this holds only while Pingora's default `max_h2_streams` is 1
+    /// (`pingora-core-0.9.1/src/upstreams/peer.rs:599`): with more streams a
+    /// "reused" connection could be one busy with other requests, and the
+    /// retry would cover requests the upstream was still processing.
     client_reused: bool,
-    /// GET, HEAD, OPTIONS, TRACE, PUT or DELETE (`Method::is_idempotent`).
-    idempotent: bool,
+    /// A bodiless `GET`, `HEAD` or `OPTIONS` (`replayable_request`).
+    replayable: bool,
     /// More request body was read than Pingora's retry buffer holds.
     retry_buffer_truncated: bool,
     /// Request body bytes read from the client so far.
     body_bytes_read: usize,
+    /// Pingora's error says no byte of the response head had been read
+    /// (`no_response_head_bytes`). False for a partial head followed by a
+    /// close, which Pingora also marks `ReusedOnly`.
+    no_head_bytes: bool,
     /// The upstream response head arrived, or a response was written.
     response_started: bool,
     /// A WebSocket, gRPC or SSE request, or an upgraded connection.
@@ -500,22 +510,70 @@ struct RetryFacts {
     deadline_expired: bool,
 }
 
-/// The gateway's only retry: once, for a request whose reused pooled
-/// connection was closed by the upstream before a response head arrived,
-/// and before any request body byte was read. The first four conditions are Pingora 0.9.1's own
-/// default (`ProxyHttp::error_while_proxy`: idempotent method, untruncated
-/// retry buffer, `ReusedOnly` resolved by `client_reused`); the rest narrow
-/// it. Every other failure keeps retries off.
+/// The gateway's only retry: once, for a bodiless `GET`, `HEAD` or
+/// `OPTIONS` whose reused pooled connection was closed by the upstream
+/// before any byte of the response head arrived. `ReusedOnly` resolved by
+/// `client_reused` and an untruncated retry buffer are Pingora 0.9.1's own
+/// default (`ProxyHttp::error_while_proxy`); every other condition narrows
+/// it, and every other failure keeps retries off.
+///
+/// Defence in depth: `response_started` cannot be true while `ReusedOnly`
+/// holds (Pingora sets it only before a response head exists), and
+/// `retry_buffer_truncated` implies `body_bytes_read > 0`. They stay so
+/// that a Pingora change cannot widen the retry silently.
 fn stale_reuse_retry(f: &RetryFacts) -> bool {
     f.reused_only
         && f.client_reused
-        && f.idempotent
+        && f.replayable
         && !f.retry_buffer_truncated
         && f.body_bytes_read == 0
+        && f.no_head_bytes
         && !f.response_started
         && !f.stream
         && !f.already_retried
         && !f.deadline_expired
+}
+
+/// A request the stale-connection retry may send again: `GET`, `HEAD` or
+/// `OPTIONS` that declares no body in any way. A `Content-Length` (even 0),
+/// a `Transfer-Encoding` or an `Expect` header (`100-continue`) rules it
+/// out, and so does a body Pingora sees without them (an HTTP/2 request
+/// whose HEADERS frame did not end the stream). `PUT`, `DELETE` and `TRACE`
+/// are never retried, though RFC 9110 calls the first two idempotent: the
+/// project's retry profile (PRD FR-80, ADR-019) allows bodiless reads only.
+fn replayable_request(req: &RequestHeader, body_empty: bool) -> bool {
+    use pingora::http::Method;
+    matches!(req.method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && !req.headers.contains_key("content-length")
+        && !req.headers.contains_key("transfer-encoding")
+        && !req.headers.contains_key("expect")
+        && body_empty
+}
+
+/// Context Pingora 0.9.1 gives a failed HTTP/1.1 response-head read, both
+/// on end-of-stream and on an OS read error, the two `ReusedOnly` sites
+/// (`pingora-core-0.9.1/src/protocols/http/v1/client.rs:404-431`). The
+/// number after it is `already_read`, the response-head bytes already read
+/// from the upstream (`client.rs:368`).
+const H1_HEAD_READ_CONTEXT: &str = "while reading response headers, bytes already read: ";
+/// Context of the HTTP/2 `ReusedOnly` site, an IO error while waiting for
+/// the response HEADERS (`pingora-core-0.9.1/src/protocols/http/v2/client.rs:553-566`).
+/// h2 hands over a header block only whole, so there is no partial head.
+const H2_HEAD_READ_CONTEXT: &str = "while reading h2 header";
+
+/// True only when Pingora's error context proves that no byte of the
+/// response head had been read: exactly `bytes already read: 0` for
+/// HTTP/1.1, or the HTTP/2 head-read context. A partial head followed by a
+/// close is `ReusedOnly` in Pingora as well, but it shows the upstream had
+/// started answering, so it is not retried. Any other or missing context
+/// (for example a Pingora upgrade that reworded it) also gives false: the
+/// retry fails closed, and `pingora_context_*` unit tests fail loudly.
+fn no_response_head_bytes(context: Option<&str>) -> bool {
+    match context {
+        Some(H2_HEAD_READ_CONTEXT) => true,
+        Some(c) => c.strip_prefix(H1_HEAD_READ_CONTEXT) == Some("0"),
+        None => false,
+    }
 }
 
 /// Connect and read timeouts of a try, capped to what is left of the total
@@ -762,14 +820,15 @@ fn next_request_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        RequestCtx, RetryFacts, admit, classify, has_dot_segment, is_stream_request,
-        sanitize_forwarding_headers, stale_reuse_retry, tls_sni_is_valid,
+        H1_HEAD_READ_CONTEXT, RequestCtx, RetryFacts, admit, classify, has_dot_segment,
+        is_stream_request, no_response_head_bytes, replayable_request, sanitize_forwarding_headers,
+        stale_reuse_retry, tls_sni_is_valid,
     };
     use crate::limits::InFlight;
     use crate::snapshot::Snapshot;
     use gateway_config::{CompileContext, compile_config, parse_config};
     use pingora::http::RequestHeader;
-    use pingora::{Error, ErrorType};
+    use pingora::{Error, ErrorType, RetryType};
     use serde_json::{Value, json};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -888,9 +947,10 @@ mod tests {
         RetryFacts {
             reused_only: true,
             client_reused: true,
-            idempotent: true,
+            replayable: true,
             retry_buffer_truncated: false,
             body_bytes_read: 0,
+            no_head_bytes: true,
             response_started: false,
             stream: false,
             already_retried: false,
@@ -922,9 +982,9 @@ mod tests {
                 },
             ),
             (
-                "POST or PATCH",
+                "not a bodiless GET, HEAD or OPTIONS",
                 RetryFacts {
-                    idempotent: false,
+                    replayable: false,
                     ..base
                 },
             ),
@@ -939,6 +999,13 @@ mod tests {
                 "request body already read and sent",
                 RetryFacts {
                     body_bytes_read: 1,
+                    ..base
+                },
+            ),
+            (
+                "part of the response head already read",
+                RetryFacts {
+                    no_head_bytes: false,
                     ..base
                 },
             ),
@@ -973,6 +1040,114 @@ mod tests {
         ] {
             assert!(!stale_reuse_retry(&facts), "{name}");
         }
+    }
+
+    fn upstream_req(method: &str, headers: &[(&'static str, &str)]) -> RequestHeader {
+        let mut req = RequestHeader::build(method, b"/api/x", None).unwrap();
+        for (name, value) in headers {
+            req.insert_header(*name, *value).unwrap();
+        }
+        req
+    }
+
+    #[test]
+    fn only_bodiless_get_head_and_options_are_replayable() {
+        for method in ["GET", "HEAD", "OPTIONS"] {
+            assert!(
+                replayable_request(&upstream_req(method, &[]), true),
+                "{method}"
+            );
+        }
+        // Idempotent by RFC 9110 or not, every other method is never retried.
+        for method in ["PUT", "DELETE", "TRACE", "POST", "PATCH", "CONNECT"] {
+            assert!(
+                !replayable_request(&upstream_req(method, &[]), true),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_body_framing_or_expect_rules_out_a_replay() {
+        for header in [
+            ("content-length", "0"),
+            ("content-length", "5"),
+            ("transfer-encoding", "chunked"),
+            ("expect", "100-continue"),
+        ] {
+            assert!(
+                !replayable_request(&upstream_req("GET", &[header]), true),
+                "{header:?}"
+            );
+        }
+        // A body Pingora sees without framing headers (h2 DATA frames).
+        assert!(!replayable_request(&upstream_req("GET", &[]), false));
+    }
+
+    #[test]
+    fn only_a_head_read_with_no_byte_read_counts_as_no_response() {
+        assert!(no_response_head_bytes(Some(
+            "while reading response headers, bytes already read: 0"
+        )));
+        assert!(no_response_head_bytes(Some("while reading h2 header")));
+        for context in [
+            Some("while reading response headers, bytes already read: 18"),
+            Some("while reading response headers, bytes already read: 01"),
+            Some("while reading response headers, bytes already read: 0 "),
+            Some("while reading response headers"),
+            Some("something else entirely"),
+            None,
+        ] {
+            assert!(!no_response_head_bytes(context), "{context:?}");
+        }
+    }
+
+    /// The error Pingora 0.9.1 itself returns when an HTTP/1.1 upstream
+    /// sends `sent` and then closes the connection.
+    fn pingora_head_read_error(sent: &'static [u8]) -> Box<Error> {
+        use pingora::protocols::http::v1::client::HttpSession;
+        use tokio::io::AsyncWriteExt;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (client, mut upstream) = tokio::io::duplex(4096);
+            upstream.write_all(sent).await.unwrap();
+            drop(upstream);
+            let mut session = HttpSession::new(Box::new(client));
+            session.read_response().await.unwrap_err()
+        })
+    }
+
+    fn context(e: &Error) -> Option<&str> {
+        e.context.as_ref().map(|c| c.as_str())
+    }
+
+    /// Guards the pinned Pingora text: if an upgrade rewords the context,
+    /// this fails instead of the retry widening or silently stopping.
+    #[test]
+    fn pingora_context_of_a_close_before_any_head_byte_allows_the_retry() {
+        let e = pingora_head_read_error(b"");
+        assert_eq!(e.etype, ErrorType::ConnectionClosed);
+        assert_eq!(e.retry, RetryType::ReusedOnly);
+        assert_eq!(
+            context(&e),
+            Some("while reading response headers, bytes already read: 0")
+        );
+        assert!(no_response_head_bytes(context(&e)));
+    }
+
+    #[test]
+    fn pingora_context_of_a_partial_head_then_close_refuses_the_retry() {
+        let partial: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-";
+        let e = pingora_head_read_error(partial);
+        assert_eq!(e.etype, ErrorType::ConnectionClosed);
+        // Pingora still marks it ReusedOnly: only the context tells them apart.
+        assert_eq!(e.retry, RetryType::ReusedOnly);
+        let expected = format!("{H1_HEAD_READ_CONTEXT}{}", partial.len());
+        assert_eq!(context(&e), Some(expected.as_str()));
+        assert!(!no_response_head_bytes(context(&e)));
     }
 
     #[test]
