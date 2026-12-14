@@ -136,21 +136,23 @@ Everything is private (directory `0700`, files `0600`):
 |---|---|
 | `applied.json` | `{seq, sha256, history_id, generation_seen, applied_at_ms, status}` for what the console last wrote; `status` is `ok`, `restart_pending` or `inconsistent` |
 | `history/<13-digit ms>-<sha12>.json` | the revisions the console replaced, wrote or adopted, newest 20 kept (the applied one and the one a rollback needs are never pruned); Rollback restores one of them |
-| `audit.jsonl`, `audit.jsonl.1` ... `.4` | append-only activity log, 10 MiB per file and 5 files; each line holds `prev_hash` and `hash` (SHA-256 of the line's canonical JSON without `hash`), so a removed or edited line breaks the chain. Lines hold shas, codes, generations and JSON pointers, never configuration bodies, passwords, session ids or messages |
+| `audit.jsonl`, `audit.jsonl.1` ... `.4` | append-only activity log, 10 MiB per file and 5 files; each line holds `prev_hash` and `hash` (SHA-256 of the line's canonical JSON without `hash`), so a removed or edited line breaks the chain. Lines hold shas, codes, generations and JSON pointers, never configuration bodies, passwords, session ids or messages. A line is written whole or not at all (a failed write is cut back). A partial last line left by a crash is dropped at the next start; any other damaged line is skipped by the console with a warning in its log, so Apply, Rollback, Adopt and Activity keep working; only the hash chain no longer verifies across it (`AuditLog.verify()` is false) |
 | `apply.lock` | held with `flock` for the lifetime of the process; a second console on the same state directory exits 3 with `state_dir_in_use` |
 
 ### What the console checks, and what the gateway decides
 
 Before the file is touched (a refusal here writes nothing): the draft passes `gatewayd check`; the file is a
-regular file whose SHA-256 is the one the console last applied (otherwise `live_config_drift`: someone edited
-it, and **Adopt** takes it over as the new base); the gateway answers `/health/ready` and `/v1/status`; and
+regular file whose SHA-256 is the one the console last applied (otherwise 409 `live_config_drift`: someone
+edited it, and **Adopt** takes it over as the new base); the gateway answers `/health/ready` and `/v1/status`,
+and its `config_sha256` is the live file's (otherwise 409 `live_file_mismatch`: gatewayd runs other bytes, see
+[Recovering](#recovering); or 409 `restart_pending` while an acknowledged restart is still outstanding); and
 `restart_check.py`, an advisory copy of gatewayd's restart rules (listener count, id, address, protocol,
 http2, HTTPS certificate and key paths, `admin.socket_path`, `telemetry.metrics_address`), finds nothing, or
 you sent `acknowledge: "restart_pending"`. The gateway stays the authority: its own `RESTART_REQUIRED`
 answer is the backstop.
 
 The bytes that are checked, shown (as SHA-256), written and confirmed by the runtime are identical:
-`json.dumps(document, indent=2, ensure_ascii=False)` as UTF-8 plus a newline, at most 4 MiB.
+`json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False)` as UTF-8 plus a newline, at most 4 MiB.
 `/v1/status.config_sha256` is the SHA-256 of the raw file bytes, which is how the console confirms a reload.
 
 ### Outcomes
@@ -163,8 +165,11 @@ Once the file is written the HTTP status is 200 and `state` in the result is the
 | `rejected` | The gateway refused (for example `CONFIG_INVALID`), or the reload never ran. The old bytes were put back (`file_reverted`) and the runtime still serves them |
 | `restart_pending` | You acknowledged a change that needs a restart. The file holds the new bytes, the runtime still runs the old ones, and Apply stays disabled until the gateway restarts |
 | `unverified` | The reload ran but status shows another SHA-256 or generation (another actor reloaded). Nothing is reverted and no success is claimed |
-| `unknown` | The answer was lost and status did not settle it within 10 s. The file keeps the new bytes. Check **Activity**, then Adopt or Apply again |
+| `unknown` | The answer was lost and status did not settle it within 10 s. The file keeps the new bytes and the applied revision stays the old one, so Apply and Rollback are refused until you resolve it (see [Recovering](#recovering)) |
 | `inconsistent` | The revert itself failed. Applies are refused until the file is restored (the result names the history revision to restore) and adopted |
+
+An operation the console itself stopped in the middle (a crash or a kill) is closed later from evidence, with
+`code: "interrupted"` and one of the states above.
 
 A reload answered `reload_in_progress` or `busy` is retried 3 times, 2 s apart, before it is `rejected` with
 code `busy`. A gateway that answers 500 after publishing the new generation is `unverified`, never reverted.
@@ -187,7 +192,7 @@ unknown fields are refused, and `operation_id` is a lowercase UUID.
 
 | Method and path | Needs | Result |
 |---|---|---|
-| `GET /runtime` | | `{apply: {enabled, reason}, runtime}`: reachability, readiness, the gateway status, `live_sha256`, the applied state and flags (`drift`, `restart_pending`, `inconsistent`, `in_sync`); cached for 2 s |
+| `GET /runtime` | | `{apply: {enabled, reason}, runtime}`: reachability, readiness, the gateway status, `live_sha256`, the applied state and flags (`drift`, `file_ahead_of_runtime`, `restart_pending`, `inconsistent`, `in_sync`, `apply_in_progress`); cached for 2 s. `reason` is the first that applies of `gateway_unreachable`, `socket_permission_denied`, `gateway_not_ready`, `apply_in_progress`, `inconsistent`, `restart_pending`, `live_config_drift`, `live_file_mismatch` (`not_configured` without `--admin-socket`) |
 | `POST /apply` | `If-Match: "<draft version>"`; body `{operation_id, draft_version, password?, acknowledge?}` | the result above |
 | `GET /apply/{operation_id}` | | the stored result, 409 `apply_in_progress`, or 404 `operation_unknown` |
 | `POST /rollback` | `If-Match: "<applied seq>"`; body `{operation_id, history_id, password?, acknowledge?}` | the same pipeline with an older revision as the draft; the result has `kind: "rollback"` |
@@ -196,9 +201,50 @@ unknown fields are refused, and `operation_id` is a lowercase UUID.
 | `GET /activity` | | `{records}` from the audit log (`limit` 1 to 200, `before`, `kind`, `state`) |
 
 One apply, rollback or adopt runs at a time (409 `apply_in_progress`). `If-Match` is 428 when missing and 412
-`version_conflict` when stale. Rollback never downgrades a generation: it writes the old bytes as a new
-reload. An operation interrupted by a crash is closed from evidence (the live file and `/v1/status`) when the
-console next starts.
+`version_conflict` when stale; a retry of a finished operation is answered with its stored result before
+`If-Match` is looked at, so it is never 412. Rollback never downgrades a generation: it writes the old bytes as
+a new reload.
+
+An operation interrupted by a crash is closed from evidence (the live file and `/v1/status`), with
+`code: "interrupted"`. The console tries at startup. When the evidence is not there yet (gatewayd does not
+answer, or the interrupted reload could still finish: up to 45 s after it started), the operation stays in
+flight: `GET /runtime` reports `flags.apply_in_progress` (never drift), Apply is disabled with reason
+`apply_in_progress` (or `gateway_unreachable` while gatewayd is down), and `GET /apply/{operation_id}` answers
+409. The console tries again on every POST, on `GET /apply/{operation_id}`, and on `GET /runtime` and
+`GET /context` (at most every 2 s, and never while an operation runs). Once it settles, the outcome appears in
+Activity and the diff base moves to the revision now applied. **Adopt** closes a pending one at once as
+`unknown` and takes the live file as it is.
+
+### Recovering
+
+Look at **Runtime** first: `live_sha256` (the live file), `applied.sha256` (what the console last applied)
+and `status.config_sha256` (what gatewayd runs). Previous revisions are in `STATE_DIR/history/`, named
+`<ms>-<first 12 hex of the SHA-256>.json`; copy one back with the live file's mode and owner, for example
+`sudo install -m 0640 -o zaaf-console -g gateway /var/lib/zaaf-console/history/<id>.json /etc/gateway/managed/gateway.json`.
+
+- **`unknown`** (Apply and Rollback are refused with `live_config_drift`, Apply cannot simply be run again):
+  check **Activity** for the record and **Runtime** for what gatewayd runs.
+  - gatewayd runs the new bytes (the reload did happen): **Adopt live file**. Everything is in sync again.
+  - gatewayd still runs the old bytes (the reload never ran): either copy the previous revision back into
+    the live file (`previous_sha256` in the result names it), which needs nothing else; or **Adopt live file**
+    and then run `gatewayd reload --socket /run/gateway/admin.sock` so gatewayd loads it (until then Apply
+    is refused with `live_file_mismatch`). After either, apply a fresh draft as usual.
+- **`unverified`**: another actor reloaded while you applied. The applied revision stays the old one, so
+  Apply is refused with `live_config_drift`. When gatewayd runs the live file, **Adopt live file**. Otherwise
+  run `gatewayd reload --socket /run/gateway/admin.sock` first so it does, then Adopt; or copy back the
+  revision gatewayd runs (then Adopt if that is not the applied one).
+- **`live_file_mismatch`**: the live file is the applied revision, but gatewayd runs other bytes (for example a
+  reload that never ran, or gatewayd started on another file). **Adopt does not change this**: Adopt only
+  records the live file and never touches the gateway. Run `gatewayd reload --socket /run/gateway/admin.sock`
+  (or restart gatewayd) so it loads the live file. To keep what gatewayd runs instead, copy that revision
+  back into the live file, then **Adopt live file** if it is not the applied one.
+- **`inconsistent`**: copy the revision the result names (`restore_history_id`, also the `history_id` in
+  `applied.json`) back into the live file, then **Adopt live file**.
+- **`live_config_drift`** after an edit by hand: **Adopt live file** when gatewayd runs it (or after
+  `gatewayd reload`), or copy the applied revision back.
+- **`apply_in_progress`** with nothing running: an interrupted operation is waiting for evidence (see above).
+  Start gatewayd if it is down; a poll settles it once the evidence is there. **Adopt live file** ends the
+  wait at once.
 
 ### Example unit
 
