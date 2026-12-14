@@ -17,6 +17,7 @@ use serde_json::json;
 use crate::capability::{startup_warnings, unavailable_capabilities};
 use crate::events::{Level, Telemetry, emit};
 use crate::generation::{GenerationTracker, Prepared, guarded, wait_for_jwks};
+use crate::jwks_refresh::JwksRefreshers;
 use crate::restart::restart_required;
 use crate::snapshot::{Snapshot, SnapshotStore};
 
@@ -129,6 +130,9 @@ pub struct ReloaderParts {
     /// Set when a shutdown signal arrived.
     pub shutting_down: Arc<AtomicBool>,
     pub initial_sha256: String,
+    /// The process-wide JWKS refresher; every prepared generation's caches
+    /// are added to it (a carried-over cache already has its task).
+    pub jwks: Arc<JwksRefreshers>,
 }
 
 struct State {
@@ -147,6 +151,7 @@ pub struct Reloader {
     telemetry: Arc<dyn Telemetry>,
     ready: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
+    jwks: Arc<JwksRefreshers>,
     running: Mutex<()>,
     /// The thread of a prepare that outlived its deadline. While it runs,
     /// every reload is `busy`: at most one such thread exists, it never
@@ -187,6 +192,7 @@ impl Reloader {
             telemetry: parts.telemetry,
             ready: parts.ready,
             shutting_down: parts.shutting_down,
+            jwks: parts.jwks,
             running: Mutex::new(()),
             stuck_prepare: Mutex::new(None),
             state: Mutex::new(State {
@@ -298,6 +304,8 @@ impl Reloader {
             }
             Err(PrepareError::Panicked) => return ReloadOutcome::Internal,
         };
+        self.jwks
+            .add(prepared.generation.snapshot.policies().jwks_sources());
         wait_for_jwks(&prepared.generation, JWKS_PREFETCH);
         // Shutdown may have started during the prepare and the JWKS wait.
         // `prepared` is dropped here, on the reload thread.
@@ -320,6 +328,17 @@ impl Reloader {
             changed
         };
         self.tracker.activate(prepared.generation, Instant::now());
+        // The generation is published: a panicking hook is logged and the
+        // reload still reports `applied`. `config_published` applies the new
+        // log level first, so the `state_reset` lines below and the `reload`
+        // line follow the level this reload applies.
+        guarded("config_published", || {
+            self.telemetry.config_published(snapshot.config())
+        });
+        // One `state_reset` event line per reset, through the level-filtered
+        // event queue. The telemetry hook is told too; the gateway's own
+        // implementation counts nothing (no metric), so the line is the only
+        // record.
         for reset in &prepared.resets {
             emit(
                 Level::Info,
@@ -330,11 +349,6 @@ impl Reloader {
                 self.telemetry.state_reset(reset.kind, &reset.id)
             });
         }
-        // The generation is published: a panicking hook is logged and the
-        // reload still reports `applied`.
-        guarded("config_published", || {
-            self.telemetry.config_published(snapshot.config())
-        });
         guarded("retained_generations", || {
             self.telemetry
                 .retained_generations(self.tracker.retained().len() as u64)

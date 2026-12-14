@@ -338,7 +338,10 @@ mod tests {
 
     #[test]
     fn drop_detaches_a_worker_that_never_finishes() {
-        // The only test that detaches a worker, so it owns the reporter.
+        // The only test that detaches a worker, so it owns the reporter. The
+        // pool is shared the way generations share an executor: releasing
+        // one holder reports nothing; the last holder's drop joins (and
+        // detaches the stuck worker).
         static DETACHED: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
         set_detach_reporter(Box::new(|thread, timeout| {
             DETACHED.lock().unwrap().push((thread.to_string(), timeout));
@@ -347,17 +350,25 @@ mod tests {
         let (stuck, started, release) = blocking(&done);
         let (dropped_tx, dropped_rx) = channel();
         let dropper = std::thread::spawn(move || {
-            let pool = Pool::start(
-                "t",
-                vec![TestWorker, TestWorker],
-                4,
-                Duration::from_secs(60),
-                Duration::from_millis(50),
-            )
-            .unwrap();
+            let pool = Arc::new(
+                Pool::start(
+                    "t",
+                    vec![TestWorker, TestWorker],
+                    4,
+                    Duration::from_secs(60),
+                    Duration::from_millis(50),
+                )
+                .unwrap(),
+            );
+            let older = Arc::clone(&pool);
             assert!(pool.submit(stuck).is_ok());
             started.recv().unwrap();
             assert!(pool.submit(quick(&done)).is_ok());
+            drop(older);
+            assert!(
+                DETACHED.lock().unwrap().is_empty(),
+                "a holder that is not the last one joins nothing"
+            );
             drop(pool);
             let _ = dropped_tx.send(());
         });
