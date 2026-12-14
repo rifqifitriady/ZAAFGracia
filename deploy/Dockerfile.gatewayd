@@ -4,6 +4,13 @@
 #   docker run --read-only --tmpfs /run/gateway:mode=0750,uid=10001,gid=10001 \
 #     -v ./gateway.json:/etc/gateway/gateway.json:ro -p 8080:8080 \
 #     --stop-timeout 75 zaaf-gracia:0.1.0
+# - Config: the listener must bind 0.0.0.0:8080 (the shipped examples use
+#   127.0.0.1, which `-p` cannot reach; see deploy/tests/container-gateway.json),
+#   and the mounted file must be readable by uid 10001. Without the tmpfs the
+#   start fails with ADMIN_UNAVAILABLE (there is no /run/gateway in the image).
+# - HEALTHCHECK is a liveness check: /v1/status answers while the listeners are
+#   still starting and during the 55 s shutdown. Use /health/ready on the admin
+#   socket when you need readiness.
 # - Stop: SIGTERM drains for 55 s (60 s at most, even when idle); --stop-timeout 75
 #   keeps Docker from sending SIGKILL first (its default is 10 s).
 # - Admin socket: spec.admin.socket_path must be /run/gateway/admin.sock, on the

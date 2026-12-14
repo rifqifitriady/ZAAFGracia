@@ -37,6 +37,7 @@ echo "$version" >"$dir/VERSION"
 mkdir -p "$out"
 # Reproducible-ish: fixed owner, sorted entries, mtime from the commit.
 mtime="${SOURCE_DATE_EPOCH:-$(git -C "$repo" log -1 --format=%ct)}"
+# gzip -n keeps the name and time out of the gzip header.
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$mtime" \
-  -C "$stage" -czf "$out/$name.tar.gz" "$name"
+  -C "$stage" -cf - "$name" | gzip -n >"$out/$name.tar.gz"
 echo "$out/$name.tar.gz"

@@ -31,7 +31,8 @@ systemctl daemon-reload
 rm -rf /opt/zaaf-gracia
 
 if [[ $purge -eq 1 ]]; then
-  rm -rf /etc/gateway /var/lib/gateway
+  rm -rf /etc/gateway /var/lib/gateway /etc/systemd/system/gatewayd.service.d
+  systemctl daemon-reload
   if getent passwd gateway >/dev/null; then userdel gateway; fi
   if getent group gateway >/dev/null; then groupdel gateway; fi
   echo "removed zaaf-gracia, its configuration, state and service user"
