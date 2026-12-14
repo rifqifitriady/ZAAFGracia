@@ -1,0 +1,615 @@
+//! `gatewayd serve --managed BOOTSTRAP.json` and `gatewayd check --managed`
+//! (C2 spec §3). The bootstrap names the control plane, the identity files,
+//! the admin socket and the metrics address; listeners and routes come only
+//! from snapshots.
+//!
+//! Startup: bootstrap and identity, admin socket and metrics, the
+//! distribution client, `READY=1`. Until a snapshot is active no listener is
+//! bound and readiness is 503 `no_snapshot`. The first snapshot runs the
+//! standalone startup steps on the `managed-apply` thread; the main thread
+//! then serves it and the ACK goes out once every listener accepts. Later
+//! snapshots go through `Reloader::apply_bytes`.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use gateway_config::{CompiledConfig, Problem};
+use gateway_distribution::bootstrap::{self, Bootstrap, BootstrapError};
+use gateway_distribution::client::{self, ClientConfig, ClientHandle};
+use gateway_distribution::identity::{self, IdentityError, now_ms};
+use gateway_distribution::{
+    Apply, ApplyFailure, ApplyOutcome, EventLevel, Events, ManagedStatus, VerifiedSnapshot,
+};
+use gateway_runtime::{
+    AccessLog, Level, Loaded, METRICS_EXPOSED, ReloadOutcome, Reloader, Trigger, emit,
+    emit_lifecycle, set_level, startup_warnings, unavailable_capabilities,
+};
+use gateway_telemetry::Metrics;
+use serde_json::json;
+use tokio::signal::unix::{SignalKind, signal};
+
+use crate::cli::{Output, ServeArgs};
+use crate::serve::{
+    self, ACCESS_LOG_CAPACITY, CAPABILITIES, FirstGeneration, GenerationRun, SIGNAL_UNAVAILABLE,
+};
+use crate::{admin, config_file, exit, output, sighup};
+
+/// How long SIGTERM or SIGINT before the first snapshot may take to close
+/// the stream; the process then exits 0 (within 1 s in total).
+const STOP_WITHIN: Duration = Duration::from_millis(500);
+const WAIT_TICK: Duration = Duration::from_millis(50);
+/// Bootstrap fields named in startup problems.
+const BOOTSTRAP_ADMIN_POINTER: &str = "/admin/socket_path";
+const BOOTSTRAP_METRICS_POINTER: &str = "/telemetry/metrics_address";
+
+fn bootstrap_exit(error: &BootstrapError) -> u8 {
+    match error {
+        BootstrapError::Unreadable(_) => exit::IO,
+        BootstrapError::Invalid(_) => exit::CONFIG,
+    }
+}
+
+fn identity_exit(error: &IdentityError) -> u8 {
+    match error {
+        IdentityError::Unavailable(_) => exit::IO,
+        IdentityError::Invalid(_) => exit::CONFIG,
+    }
+}
+
+/// Bootstrap, identity and CA bundle, with the startup exit codes of §3.1.
+fn load_all(path: &Path, output: Output) -> Result<(Bootstrap, identity::Identity), u8> {
+    let bootstrap = bootstrap::load(path).map_err(|error| {
+        output::problems(output, &error.problems());
+        bootstrap_exit(&error)
+    })?;
+    let identity = identity::load(&bootstrap.certificate_file, &bootstrap.private_key_file)
+        .map_err(|error| {
+            output::problems(output, std::slice::from_ref(error.problem()));
+            identity_exit(&error)
+        })?;
+    identity::load_trust(&bootstrap.ca_file).map_err(|error| {
+        output::problems(output, std::slice::from_ref(error.problem()));
+        identity_exit(&error)
+    })?;
+    Ok((bootstrap, identity))
+}
+
+/// `gatewayd check --managed FILE`: no network access.
+pub fn check(path: &Path, output: Output) -> u8 {
+    let (bootstrap, identity) = match load_all(path, output) {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+    match output {
+        Output::Json => output::json(&json!({
+            "valid": true,
+            "node_id": identity.node_id,
+            "serial": identity.serial,
+            "not_after_ms": identity.not_after_ms,
+            "endpoint": bootstrap.endpoint,
+            "server_name": bootstrap.server_name,
+        })),
+        Output::Text => println!(
+            "managed bootstrap is valid: node `{}`, control plane {}",
+            identity.node_id, bootstrap.endpoint
+        ),
+    }
+    exit::OK
+}
+
+fn warn_line(event: &str, fields: serde_json::Value) {
+    let mut line = json!({ "level": "warn", "event": event });
+    if let (Some(line), Some(fields)) = (line.as_object_mut(), fields.as_object()) {
+        line.extend(fields.clone());
+    }
+    eprintln!("{line}");
+}
+
+fn events() -> Events {
+    Arc::new(|level, event, fields| {
+        let level = match level {
+            EventLevel::Error => Level::Error,
+            EventLevel::Warn => Level::Warn,
+            EventLevel::Info => Level::Info,
+            EventLevel::Debug => Level::Debug,
+        };
+        emit(level, event, fields);
+    })
+}
+
+/// Gauges `managed_connected`, `managed_epoch`, `managed_generation`;
+/// counters `managed_apply_total{result}` and `managed_reconnects_total`.
+fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
+    let s = Arc::clone(status);
+    metrics.register_gauge(
+        "managed_connected",
+        "1 while the control-plane stream is open.",
+        move || f64::from(u8::from(s.is_connected())),
+    );
+    let s = Arc::clone(status);
+    metrics.register_gauge(
+        "managed_epoch",
+        "Epoch of the active control-plane revision (0 before one).",
+        move || s.active_numbers().0 as f64,
+    );
+    let s = Arc::clone(status);
+    metrics.register_gauge(
+        "managed_generation",
+        "Generation of the active control-plane revision (0 before one).",
+        move || s.active_numbers().1 as f64,
+    );
+    let s = Arc::clone(status);
+    metrics.register_labelled_counter(
+        "managed_apply_total",
+        "Snapshots answered, by result.",
+        "result",
+        move || {
+            vec![
+                ("ack".into(), s.apply_ack.load(Ordering::Relaxed) as f64),
+                ("nack".into(), s.apply_nack.load(Ordering::Relaxed) as f64),
+            ]
+        },
+    );
+    let s = Arc::clone(status);
+    metrics.register_counter(
+        "managed_reconnects_total",
+        "Connection attempts after the first.",
+        move || s.reconnects.load(Ordering::Relaxed) as f64,
+    );
+}
+
+/// Compiles snapshot bytes like a configuration file. The bootstrap owns the
+/// admin socket and metrics address: different snapshot values are ignored,
+/// with one `managed_field_ignored` warning each (spec §3.5).
+fn load_snapshot(bootstrap: &Bootstrap, bytes: &[u8]) -> Result<Loaded, Vec<Problem>> {
+    let (config, sha256) = config_file::compile_bytes(bytes).map_err(|error| error.problems)?;
+    warn_ignored(&config, &bootstrap.admin_socket, bootstrap.metrics_address);
+    Ok(Loaded { config, sha256 })
+}
+
+fn warn_ignored(config: &CompiledConfig, admin_socket: &Path, metrics: SocketAddr) {
+    let spec = &config.native.spec;
+    if Path::new(&spec.admin.socket_path) != admin_socket {
+        emit(
+            Level::Warn,
+            "managed_field_ignored",
+            json!({ "pointer": "/spec/admin/socket_path" }),
+        );
+    }
+    if spec.telemetry.metrics_address.parse::<SocketAddr>().ok() != Some(metrics) {
+        emit(
+            Level::Warn,
+            "managed_field_ignored",
+            json!({ "pointer": "/spec/telemetry/metrics_address" }),
+        );
+    }
+}
+
+fn rejected(problems: Vec<Problem>) -> ApplyOutcome {
+    ApplyOutcome::Rejected(
+        problems
+            .into_iter()
+            .map(|p| ApplyFailure::new(p.code, p.pointer, p.message))
+            .collect(),
+    )
+}
+
+fn single(code: &str, message: &str) -> ApplyOutcome {
+    ApplyOutcome::Rejected(vec![ApplyFailure::new(code, "", message)])
+}
+
+/// The reload outcome as an ACK or NACK (spec §3.4).
+fn outcome(reload: ReloadOutcome) -> ApplyOutcome {
+    match reload {
+        ReloadOutcome::Applied { .. } => ApplyOutcome::Applied,
+        ReloadOutcome::Invalid(problems) | ReloadOutcome::RestartRequired(problems) => {
+            rejected(problems)
+        }
+        ReloadOutcome::Timeout => single(
+            "PREPARE_TIMEOUT",
+            "preparing the configuration took too long",
+        ),
+        ReloadOutcome::Busy => single("RELOAD_BUSY", "an earlier prepare has not finished"),
+        ReloadOutcome::ShuttingDown => single("SHUTTING_DOWN", "the gateway is shutting down"),
+        ReloadOutcome::NotReady | ReloadOutcome::Internal => {
+            single("INTERNAL", "the apply failed unexpectedly")
+        }
+    }
+}
+
+/// Handed from the `managed-apply` thread to the main thread.
+struct FirstSnapshot {
+    first: FirstGeneration,
+    sha256: String,
+    level: Level,
+    /// Fired by the readiness thread once every listener accepts.
+    acked: mpsc::Sender<()>,
+}
+
+struct ManagedApply {
+    bootstrap: Bootstrap,
+    reloader: OnceLock<Arc<Reloader>>,
+    first: Mutex<Option<mpsc::Sender<FirstSnapshot>>>,
+}
+
+impl Apply for ManagedApply {
+    fn apply(&self, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
+        match self.reloader.get() {
+            Some(reloader) => outcome(reloader.apply_bytes(Trigger::Managed, &snapshot.payload)),
+            None => self.apply_first(snapshot),
+        }
+    }
+}
+
+impl ManagedApply {
+    /// The standalone startup steps (spec §3.3 step 5). Any failure is a NACK
+    /// and the node keeps waiting; it never exits for a bad first snapshot.
+    fn apply_first(&self, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
+        let loaded = match load_snapshot(&self.bootstrap, &snapshot.payload) {
+            Ok(loaded) => loaded,
+            Err(problems) => return rejected(problems),
+        };
+        let unavailable = unavailable_capabilities(&loaded.config);
+        if !unavailable.is_empty() {
+            return rejected(unavailable);
+        }
+        // The snapshot's metrics address is ignored, so is its warning.
+        for warning in startup_warnings(&loaded.config)
+            .into_iter()
+            .filter(|w| w.code != METRICS_EXPOSED)
+        {
+            emit(
+                Level::Warn,
+                "config_warning",
+                json!({ "code": warning.code, "pointer": warning.pointer, "message": warning.message }),
+            );
+        }
+        let level = loaded.config.native.spec.telemetry.log_level.into();
+        let first = match serve::prepare_first(loaded.config, self.bootstrap.directory()) {
+            Ok(first) => first,
+            Err(problem) => return rejected(vec![problem]),
+        };
+        let Some(sender) = self.first.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return single("INTERNAL", "the first snapshot was already handed over");
+        };
+        let (acked, ready) = mpsc::channel();
+        let handed = FirstSnapshot {
+            first,
+            sha256: loaded.sha256,
+            level,
+            acked,
+        };
+        if sender.send(handed).is_err() {
+            return single("SHUTTING_DOWN", "the gateway is shutting down");
+        }
+        // No timeout here: the readiness thread exits the process with
+        // LISTENER_UNAVAILABLE (and no ACK) if the listeners never accept.
+        match ready.recv() {
+            Ok(()) => ApplyOutcome::Applied,
+            Err(_) => single("SHUTTING_DOWN", "the gateway is shutting down"),
+        }
+    }
+}
+
+/// SIGTERM and SIGINT while no snapshot is serving raise `stop`; once
+/// Pingora runs, its own handler shuts down and this one does nothing.
+fn install_stop_signals(stop: Arc<AtomicBool>, serving: Arc<AtomicBool>) -> std::io::Result<()> {
+    let (registered_tx, registered_rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("managed-signals".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = registered_tx.send(Err(error));
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let (mut term, mut int) = match (
+                    signal(SignalKind::terminate()),
+                    signal(SignalKind::interrupt()),
+                ) {
+                    (Ok(term), Ok(int)) => (term, int),
+                    (Err(error), _) | (_, Err(error)) => {
+                        let _ = registered_tx.send(Err(error));
+                        return;
+                    }
+                };
+                let _ = registered_tx.send(Ok(()));
+                loop {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = int.recv() => {}
+                    }
+                    if !serving.load(Ordering::SeqCst) {
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                }
+            });
+        })?;
+    registered_rx
+        .recv()
+        .map_err(|_| std::io::Error::other("the signal thread ended early"))?
+}
+
+fn signal_unavailable(output: Output, message: &str) -> u8 {
+    output::problems(output, &[Problem::new(SIGNAL_UNAVAILABLE, "", message)]);
+    exit::IO
+}
+
+pub fn run(args: &ServeArgs, path: &Path) -> u8 {
+    // 1. Signal handlers before anything slow, then bootstrap and identity.
+    let sighup = match sighup::install() {
+        Ok(slot) => slot,
+        Err(_) => return signal_unavailable(args.output, "cannot install the SIGHUP handler"),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let serving = Arc::new(AtomicBool::new(false));
+    if install_stop_signals(Arc::clone(&stop), Arc::clone(&serving)).is_err() {
+        return signal_unavailable(args.output, "cannot install the SIGTERM handler");
+    }
+    let (bootstrap, identity) = match load_all(path, args.output) {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+    if !identity.valid_at(now_ms() as i64) {
+        warn_line("identity_expired", json!({ "serial": identity.serial }));
+    }
+    if !bootstrap.metrics_address.ip().to_canonical().is_loopback() {
+        warn_line(
+            "config_warning",
+            json!({ "code": METRICS_EXPOSED, "pointer": BOOTSTRAP_METRICS_POINTER,
+                    "message": "the metrics endpoint is reachable from other hosts and has no authentication" }),
+        );
+    }
+    // A panic before the first generation serves is fatal, as in standalone.
+    serve::install_panic_hook();
+
+    // 2. Admin socket and metrics from the bootstrap; log level `info`.
+    let admin_socket = match serve::start_admin(&bootstrap.admin_socket) {
+        Ok(socket) => socket,
+        // `admin::bind` names the native field; here the bootstrap owns it.
+        Err(problem) => {
+            return serve::fail(
+                args.output,
+                Problem {
+                    pointer: BOOTSTRAP_ADMIN_POINTER.into(),
+                    ..problem
+                },
+            );
+        }
+    };
+    let log = AccessLog::start(ACCESS_LOG_CAPACITY);
+    let (telemetry, metrics_address) = match serve::start_telemetry(
+        &bootstrap.metrics_address.to_string(),
+        Level::Info,
+        BOOTSTRAP_METRICS_POINTER,
+        &log,
+    ) {
+        Ok(started) => started,
+        Err(problem) => return serve::fail(args.output, problem),
+    };
+    let status = Arc::new(ManagedStatus::new(&identity.node_id, &bootstrap.endpoint));
+    status.set_identity(
+        &identity.serial,
+        identity.not_after_ms,
+        identity.loaded_at_ms,
+    );
+    register_metrics(telemetry.metrics(), &status);
+    let admin = Arc::new(admin::AdminState::new(
+        CAPABILITIES.to_vec(),
+        Some(Arc::clone(&status)),
+    ));
+    let _admin_server = match admin::serve(admin_socket, Arc::clone(&admin)) {
+        Ok(server) => server,
+        Err(e) => {
+            return serve::fail(
+                args.output,
+                Problem::new(
+                    admin::ADMIN_UNAVAILABLE,
+                    BOOTSTRAP_ADMIN_POINTER,
+                    format!("cannot start the admin server: {}", e.kind()),
+                ),
+            );
+        }
+    };
+
+    // 3. The distribution client, then READY=1: "started" means the process
+    // and the admin socket are up; traffic readiness is /health/ready.
+    let (first_tx, first_rx) = mpsc::channel::<FirstSnapshot>();
+    let apply = Arc::new(ManagedApply {
+        bootstrap: bootstrap.clone(),
+        reloader: OnceLock::new(),
+        first: Mutex::new(Some(first_tx)),
+    });
+    emit_lifecycle(
+        "managed_started",
+        json!({
+            "node_id": identity.node_id,
+            "endpoint": bootstrap.endpoint,
+            "metrics_address": metrics_address.to_string(),
+        }),
+    );
+    let config = ClientConfig {
+        bootstrap: bootstrap.clone(),
+        identity,
+        runtime_version: env!("CARGO_PKG_VERSION").to_string(),
+        capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+    };
+    let client: Arc<ClientHandle> = match client::spawn(
+        config,
+        Arc::clone(&apply) as Arc<dyn Apply>,
+        events(),
+        Arc::clone(&status),
+    ) {
+        Ok(client) => Arc::new(client),
+        Err(_) => return signal_unavailable(args.output, "cannot start the distribution client"),
+    };
+    let on_hangup = Arc::clone(&client);
+    sighup.attach_managed(Box::new(move || {
+        emit(
+            Level::Info,
+            "managed_reconnect",
+            json!({ "trigger": "sighup" }),
+        );
+        on_hangup.reconnect_now();
+    }));
+    serve::notify_systemd();
+
+    // 4. Wait for the first snapshot, or for SIGTERM/SIGINT.
+    let handed = loop {
+        match first_rx.recv_timeout(WAIT_TICK) {
+            // A stop that raced the hand-over wins: dropping `handed` closes
+            // its `acked` channel, so the first snapshot is NACKed
+            // `SHUTTING_DOWN`, and its probe sockets are released.
+            Ok(handed) if !stop.load(Ordering::SeqCst) => break handed,
+            Err(RecvTimeoutError::Timeout) if !stop.load(Ordering::SeqCst) => {}
+            _ => {
+                admin.shutting_down.store(true, Ordering::SeqCst);
+                let _ = client.shutdown(STOP_WITHIN);
+                // `_admin_server` drops here and unlinks the socket.
+                return exit::OK;
+            }
+        }
+    };
+
+    // 6. Serve it; the ACK goes out from the readiness thread.
+    serving.store(true, Ordering::SeqCst);
+    set_level(handed.level);
+    let acked = handed.acked;
+    let reload_bootstrap = bootstrap.clone();
+    let apply_slot = Arc::clone(&apply);
+    let code = serve::serve_generation(
+        handed.first,
+        GenerationRun {
+            output: args.output,
+            sha256: handed.sha256,
+            reload_path: bootstrap.path.clone(),
+            reloader: Box::new(move |parts| {
+                Reloader::new_managed(
+                    parts,
+                    Box::new(move |bytes: &[u8]| load_snapshot(&reload_bootstrap, bytes)),
+                )
+            }),
+            telemetry,
+            metrics_address,
+            log,
+            admin,
+            admin_socket: None,
+            on_reloader: Box::new(move |reloader| {
+                let _ = apply_slot.reloader.set(reloader);
+            }),
+            on_ready: Box::new(move || {
+                let _ = acked.send(());
+            }),
+        },
+    );
+    let _ = client.shutdown(STOP_WITHIN);
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_distribution::bootstrap::parse;
+    use std::path::PathBuf;
+
+    fn bootstrap() -> Bootstrap {
+        let doc = json!({
+            "apiVersion": "gateway.example.org/v1alpha1",
+            "kind": "ManagedBootstrap",
+            "control_plane": { "endpoint": "https://127.0.0.1:8471" },
+            "identity": {
+                "certificate_file": "/etc/gateway/node.crt",
+                "private_key_file": "/etc/gateway/node.key",
+                "ca_file": "/etc/gateway/ca.pem"
+            },
+            "admin": { "socket_path": "/run/gateway/admin.sock" },
+            "telemetry": { "metrics_address": "127.0.0.1:9090" }
+        });
+        parse(
+            &serde_json::to_vec(&doc).unwrap(),
+            PathBuf::from("/etc/gateway/b.json"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reload_outcomes_map_to_the_spec_codes() {
+        assert_eq!(
+            outcome(ReloadOutcome::Applied {
+                generation: 2,
+                previous: 1,
+                changed: true,
+                warnings: vec![],
+            }),
+            ApplyOutcome::Applied
+        );
+        let restart = outcome(ReloadOutcome::RestartRequired(vec![Problem::new(
+            gateway_runtime::RESTART_REQUIRED,
+            "/spec/listeners/0/address",
+            "changing a listener address requires a restart",
+        )]));
+        let ApplyOutcome::Rejected(errors) = restart else {
+            panic!()
+        };
+        assert_eq!(
+            (errors[0].code.as_str(), errors[0].pointer.as_str()),
+            ("RESTART_REQUIRED", "/spec/listeners/0/address")
+        );
+        let code = |o: ReloadOutcome| match outcome(o) {
+            ApplyOutcome::Rejected(e) => e[0].code.clone(),
+            ApplyOutcome::Applied => "ACK".into(),
+        };
+        assert_eq!(code(ReloadOutcome::Timeout), "PREPARE_TIMEOUT");
+        assert_eq!(code(ReloadOutcome::Busy), "RELOAD_BUSY");
+        assert_eq!(code(ReloadOutcome::ShuttingDown), "SHUTTING_DOWN");
+        assert_eq!(code(ReloadOutcome::Internal), "INTERNAL");
+        assert_eq!(code(ReloadOutcome::NotReady), "INTERNAL");
+    }
+
+    #[test]
+    fn snapshots_compile_like_files_and_keep_the_digest() {
+        let bytes = include_bytes!("../../../examples/standalone/gateway-minimal.json");
+        let loaded = load_snapshot(&bootstrap(), bytes).unwrap();
+        assert_eq!(loaded.config.listeners.len(), 1);
+        assert_eq!(loaded.sha256.len(), 64);
+        assert!(load_snapshot(&bootstrap(), b"{ nope").is_err());
+    }
+
+    #[test]
+    fn a_first_snapshot_that_cannot_compile_is_nacked_and_keeps_waiting() {
+        let (tx, rx) = mpsc::channel();
+        let apply = ManagedApply {
+            bootstrap: bootstrap(),
+            reloader: OnceLock::new(),
+            first: Mutex::new(Some(tx)),
+        };
+        let snapshot = VerifiedSnapshot {
+            deployment_set_id: String::new(),
+            revision: gateway_distribution::RevisionKey {
+                source_id: String::new(),
+                epoch: 1,
+                generation: 1,
+                snapshot_id: String::new(),
+                payload_sha256: [0; 32],
+            },
+            required_capabilities: vec![],
+            payload: b"{\"apiVersion\": 1}".to_vec(),
+        };
+        assert!(matches!(apply.apply(&snapshot), ApplyOutcome::Rejected(_)));
+        assert!(rx.try_recv().is_err());
+        assert!(
+            apply.first.lock().unwrap().is_some(),
+            "still waiting for a first snapshot"
+        );
+    }
+}

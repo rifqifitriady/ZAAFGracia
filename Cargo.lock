@@ -725,6 +725,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "gateway-config",
+ "gateway-distribution",
  "gateway-runtime",
  "gateway-telemetry",
  "httparse",

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
 /// ZAAF Gracia API Gateway data plane.
 #[derive(Parser)]
@@ -12,11 +12,13 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Validate a configuration file without opening any socket.
+    /// Validate a configuration file, or a managed bootstrap and its identity,
+    /// without opening any socket.
     Check(CheckArgs),
     /// Show which route a request would select, without contacting upstreams.
     Explain(ExplainArgs),
-    /// Validate the configuration, then proxy traffic until SIGTERM or SIGINT.
+    /// Validate the configuration (or connect to the control plane with
+    /// `--managed`), then proxy traffic until SIGTERM or SIGINT.
     Serve(ServeArgs),
     /// Reload the configuration of a running gateway through its admin socket.
     Reload(AdminArgs),
@@ -32,10 +34,15 @@ pub enum Output {
 }
 
 #[derive(Args)]
+#[command(group(ArgGroup::new("source").required(true).args(["config", "managed"])))]
 pub struct CheckArgs {
     /// Path to the native JSON configuration.
     #[arg(long)]
-    pub config: PathBuf,
+    pub config: Option<PathBuf>,
+    /// Path to a managed bootstrap file; checks it and loads the identity,
+    /// with no network access.
+    #[arg(long)]
+    pub managed: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t)]
     pub output: Output,
 }
@@ -65,10 +72,15 @@ pub struct ExplainArgs {
 }
 
 #[derive(Args)]
+#[command(group(ArgGroup::new("source").required(true).args(["config", "managed"])))]
 pub struct ServeArgs {
     /// Path to the native JSON configuration.
     #[arg(long)]
-    pub config: PathBuf,
+    pub config: Option<PathBuf>,
+    /// Path to a managed bootstrap file: routes and listeners come from the
+    /// control plane.
+    #[arg(long)]
+    pub managed: Option<PathBuf>,
     /// Format of startup errors.
     #[arg(long, value_enum, default_value_t)]
     pub output: Output,
