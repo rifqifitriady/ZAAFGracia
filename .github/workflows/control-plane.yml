@@ -99,6 +99,13 @@ jobs:
         run: |
           scripts/gen_proto.sh .venv/bin/python
           git diff --exit-code -- src/gateway_control/proto
+          # `git diff` ignores untracked files: a regeneration that adds a file must fail too.
+          drift="$(git status --porcelain --untracked-files=all -- src/gateway_control/proto)"
+          if [ -n "$drift" ]; then
+            echo "$drift"
+            echo "::error::src/gateway_control/proto differs from a fresh regeneration"
+            exit 1
+          fi
       - name: Tests (PostgreSQL 17, real gatewayd)
         working-directory: python/control-plane
         env:
