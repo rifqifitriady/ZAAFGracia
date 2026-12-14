@@ -3,7 +3,10 @@ import { lazy, Suspense, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { useDraft } from '../draft/DraftProvider';
 import { strings } from '../i18n/strings';
+import { applyBlockedReason } from '../local/applyReadiness';
 import { useLocalSync, type LocalSync, type SaveStatus } from '../local/LocalSync';
+import { useRuntime } from '../local/Runtime';
+import { useLocalSession } from '../local/session';
 import { Badge, type BadgeTone } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
@@ -73,10 +76,39 @@ function Today() {
   );
 }
 
+/** Gateway state in local mode: from the admin socket when Apply is configured, else "not running". */
+function RuntimeBadge() {
+  const runtime = useRuntime();
+  const snapshot = runtime?.response?.runtime;
+  if (!snapshot) {
+    return (
+      <Badge tone="warning" icon={<Unplug aria-hidden="true" />}>
+        {strings.local.gatewayNotRunning}
+      </Badge>
+    );
+  }
+  let badge = <Badge tone="success">{strings.runtime.badgeReady}</Badge>;
+  if (!snapshot.reachable) badge = <Badge tone="danger">{strings.runtime.badgeUnreachable}</Badge>;
+  else if (snapshot.restarted) badge = <Badge tone="warning">{strings.runtime.badgeRestarted}</Badge>;
+  else if (!snapshot.ready) badge = <Badge tone="warning">{strings.runtime.badgeNotReady}</Badge>;
+  return (
+    <>
+      {badge}
+      {runtime.stale && <Badge tone="neutral">{strings.runtime.stale}</Badge>}
+    </>
+  );
+}
+
 export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
   const { draft, dirty, issues, dispatch } = useDraft();
   const local = useLocalSync();
+  const session = useLocalSession();
+  const runtime = useRuntime();
   const navigate = useNavigate();
+  // Server answer first; until the first runtime answer arrives, what the console reported at start.
+  const applyBlocked = local
+    ? applyBlockedReason(runtime?.response?.apply ?? session?.context.capabilities.apply ?? null, local, dirty)
+    : 'not_configured';
   const [confirmReset, setConfirmReset] = useState(false);
   const reset = local
     ? { label: strings.local.resetToBase, title: strings.local.resetConfirmTitle, body: strings.local.resetConfirmBody }
@@ -94,9 +126,13 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
           <div className={styles.badges}>
             <Today />
             <Badge tone="primary">{local ? strings.local.localDraft : strings.status.example}</Badge>
-            <Badge tone="warning" icon={<Unplug aria-hidden="true" />}>
-              {local ? strings.local.gatewayNotRunning : strings.status.notConnected}
-            </Badge>
+            {local ? (
+              <RuntimeBadge />
+            ) : (
+              <Badge tone="warning" icon={<Unplug aria-hidden="true" />}>
+                {strings.status.notConnected}
+              </Badge>
+            )}
             <Badge tone={dirty ? 'primary' : 'neutral'}>
               {dirty ? strings.status.draftModified : local ? strings.local.draftUnchanged : strings.status.draftUnchanged}
             </Badge>
@@ -165,13 +201,21 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
           )}
           <div className={styles.actionGroup}>
             <div className={styles.buttons}>
-              <Button variant="secondary" isDisabled aria-describedby="reason-apply">
+              {/* Opens Configuration, where the changes are reviewed before anything is written. */}
+              <Button
+                variant={applyBlocked === null ? 'primary' : 'secondary'}
+                isDisabled={applyBlocked !== null}
+                aria-describedby={applyBlocked !== null ? 'reason-apply' : undefined}
+                onPress={() => navigate('/configuration')}
+              >
                 {strings.actions.apply}
               </Button>
             </div>
-            <span id="reason-apply" className={styles.reason}>
-              {strings.actions.requiresRuntimeApply}
-            </span>
+            {applyBlocked !== null && (
+              <span id="reason-apply" className={styles.reason}>
+                {local ? (strings.apply.reasons[applyBlocked] ?? strings.apply.failed) : strings.actions.requiresRuntimeApply}
+              </span>
+            )}
           </div>
           <div className={styles.buttons}>
             <Button variant="quiet" onPress={() => downloadDraft(draft)}>

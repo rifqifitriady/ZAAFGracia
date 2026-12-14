@@ -4,6 +4,7 @@ import { Dialog, Modal, ModalOverlay } from 'react-aria-components';
 import { Outlet } from 'react-router';
 import { strings } from '../i18n/strings';
 import { LocalBanners } from '../local/LocalBanners';
+import { RuntimeBanners } from '../local/RuntimeBanners';
 import { Header } from './Header';
 import { Sidebar } from './Sidebar';
 import styles from './AppShell.module.css';
@@ -34,6 +35,7 @@ export function AppShell() {
       <div className={styles.main}>
         <Header onOpenMenu={() => setDrawerOpen(true)} />
         <main id="main" tabIndex={-1} className={styles.content}>
+          <RuntimeBanners />
           <LocalBanners />
           <Outlet />
         </main>
