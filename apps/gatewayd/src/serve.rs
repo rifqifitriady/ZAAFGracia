@@ -182,8 +182,10 @@ fn spawn_readiness(addresses: Vec<SocketAddr>, ready: Arc<AtomicBool>) {
                     "ready",
                     json!({ "listeners": addresses.len() }),
                 );
-                ready.store(true, Ordering::SeqCst);
+                // FATAL first: a reload admitted once `ready` is up may panic
+                // in prepare, and that must not exit the process.
                 FATAL.store(false, Ordering::SeqCst);
+                ready.store(true, Ordering::SeqCst);
             } else {
                 eprintln!(
                     "{}",
