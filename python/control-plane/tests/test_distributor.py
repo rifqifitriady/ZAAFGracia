@@ -577,3 +577,27 @@ def test_a_stream_refused_at_accept_is_logged_once(
     assert connect_node(running).ended() == expected
     wait_until(lambda: not running.distributor._streams)
     assert events_for(capsys.readouterr().err, "edge-1") == [("stream_refused", expected[1])]
+
+
+# --- status writes -------------------------------------------------------------------------------
+
+
+def test_a_failed_seen_flush_keeps_the_marks_for_the_next_one() -> None:
+    """Clearing the marks before a failing write lost them: two failed flushes then showed live
+    nodes as disconnected (90 s window) until their next message."""
+    import asyncio
+    import contextlib
+    from types import SimpleNamespace
+
+    from gateway_control.distributor.status import StatusWriter
+
+    class DownDatabase:
+        @contextlib.asynccontextmanager
+        async def connection(self) -> Any:
+            raise Problem(503, "database_unavailable", "The database is unavailable.")
+            yield
+
+    open_streams = [SimpleNamespace(node_id="edge-1", seen=True), SimpleNamespace(node_id="edge-2", seen=False)]
+    with pytest.raises(Problem):
+        asyncio.run(StatusWriter(DownDatabase()).flush_seen(open_streams))  # type: ignore[arg-type]
+    assert [s.seen for s in open_streams] == [True, False]
