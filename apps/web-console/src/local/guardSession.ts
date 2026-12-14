@@ -1,5 +1,5 @@
 import { ApiError, endsSession, type ActivityQuery, type ConsoleApi } from '../api/client';
-import type { ApplyOptions, ExplainRequest } from '../api/types';
+import type { ApplyOptions, ExplainRequest, TrafficWindow } from '../api/types';
 
 /** How a session ended: signed out (401), or a password change is required first. */
 export type Lost = 'signedOut' | 'mustChange';
@@ -40,5 +40,6 @@ export function guardSession(api: ConsoleApi, onLost: (kind: Lost) => void): Con
     getHistory: guard(() => api.getHistory()),
     getActivity: guard((query?: ActivityQuery) => api.getActivity(query)),
     adoptLive: guard((seq: number, id: string) => api.adoptLive(seq, id)),
+    getTraffic: guard((window: TrafficWindow) => api.getTraffic(window)),
   };
 }
