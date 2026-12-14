@@ -237,8 +237,17 @@ def test_policies_run_before_plugins(start_gateway, echo, port, tmp_path, jwks, 
 
 
 def lua_pool_resets(gw) -> list[dict]:
-    lines = [json.loads(line) for line in gw.log_path.read_text().splitlines() if line.startswith("{")]
-    return [e for e in lines if e.get("event") == "state_reset" and e.get("kind") == "lua_pool"]
+    resets = []
+    for line in gw.log_path.read_text().splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue  # a line still being written
+        if event.get("event") == "state_reset" and event.get("kind") == "lua_pool":
+            resets.append(event)
+    return resets
 
 
 def test_a_reload_shares_the_lua_executor_until_a_bundle_changes(start_gateway, echo, port, tmp_path):

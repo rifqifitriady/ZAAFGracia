@@ -245,24 +245,25 @@ def reload_ok(gw, generation: int) -> None:
 
 def test_an_unchanged_rate_limit_keeps_its_bucket_and_a_changed_one_starts_full(start_gateway, echo, port):
     upstream = echo().address
-    gw = start_gateway(policy_config(port, upstream, [limit_policy("ip", "client_ip", 1, 20)], ["ip"]))
-    assert sum(get(gw).status_code == 200 for _ in range(25)) <= 21
+    gw = start_gateway(policy_config(port, upstream, [limit_policy("ip", "client_ip", 1, 100)], ["ip"]))
+    assert sum(get(gw).status_code == 200 for _ in range(105)) <= 101
     started = time.monotonic()
 
-    same = policy_config(port, upstream, [limit_policy("ip", "client_ip", 1, 20)], ["ip"])
+    same = policy_config(port, upstream, [limit_policy("ip", "client_ip", 1, 100)], ["ip"])
     same["spec"]["timeouts"]["idle_ms"] = 61000  # a real change elsewhere
     gw.write_config(same)
     reload_ok(gw, 2)
-    allowed = sum(get(gw).status_code == 200 for _ in range(20))
+    allowed = sum(get(gw).status_code == 200 for _ in range(100))
     elapsed = time.monotonic() - started
     # Refill is 1 token per second: a carried bucket allows about `elapsed`
-    # more; a fresh one would allow all 20.
+    # more; a fresh one would allow all 100. Burst 100 keeps the two apart
+    # while the reload and the requests take under about 98 s.
     assert allowed <= int(elapsed) + 2, (allowed, elapsed)
     assert not stderr_events(gw, "state_reset")
 
-    gw.write_config(policy_config(port, upstream, [limit_policy("ip", "client_ip", 1, 30)], ["ip"]))
+    gw.write_config(policy_config(port, upstream, [limit_policy("ip", "client_ip", 1, 110)], ["ip"]))
     reload_ok(gw, 3)
-    assert sum(get(gw).status_code == 200 for _ in range(30)) >= 25
+    assert sum(get(gw).status_code == 200 for _ in range(110)) >= 100
     resets = stderr_events(gw, "state_reset")
     assert [(e["kind"], e["id"]) for e in resets] == [("rate_limit", "ip")], resets
 
