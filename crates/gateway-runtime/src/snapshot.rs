@@ -191,38 +191,63 @@ impl Snapshot {
 
     /// Picks a backend by the route's weights, then an endpoint of it. A
     /// backend whose `health` leaves no usable or admittable endpoint is
-    /// skipped, and the pick is repeated over the route's other backends
-    /// with weights renormalised over them, each backend tried at most once
-    /// (spec §4.2; selection before any upstream I/O, not a retry). `Err`
-    /// only when no backend of the route has one. `route` must belong to
-    /// this snapshot.
+    /// skipped (spec §4.2 step 4; selection before any upstream I/O, not a
+    /// retry). `Err` only when no backend of the route has one. `route` must
+    /// belong to this snapshot.
+    ///
+    /// When the route's first pick is skipped, the set of backends it may
+    /// fall back to is built once: every other backend without `health` or
+    /// with `HealthSelector::available`. One draw from that set, with the
+    /// weights renormalised over it on that set's own rotation
+    /// (`WeightedCursor::next_index_among`), chooses the backend. While
+    /// health is stable every fallback draws from the same set, so the
+    /// shares are exact. Only if the drawn backend lost its last endpoint
+    /// in between (a race) is it removed and the draw repeated. Each backend
+    /// is tried at most once (`backend_refs` never repeats a backend; the
+    /// set is keyed by backend anyway).
     pub fn pick(&self, route: &CompiledRoute) -> Result<Upstream<'_>, NoHealthyUpstream<'_>> {
-        let now = Instant::now();
+        // The clock is read only for a backend with `health`.
+        let mut now = None;
         let cursor = &self.route_cursors[&route.id];
-        let first = cursor.next_index();
-        if let Some(upstream) = self.pick_backend(route.backend_refs[first].backend_index, now) {
+        let first = route.backend_refs[cursor.next_index()].backend_index;
+        if let Some(upstream) = self.pick_backend(first, &mut now) {
             return Ok(upstream);
         }
-        let mut untried = vec![true; route.backend_refs.len()];
-        untried[first] = false;
-        while let Some(i) = cursor.next_index_among(&untried) {
-            untried[i] = false;
-            if let Some(upstream) = self.pick_backend(route.backend_refs[i].backend_index, now) {
+        let at = *now.get_or_insert_with(Instant::now);
+        let mut allowed: Vec<bool> = route
+            .backend_refs
+            .iter()
+            .map(|r| {
+                r.backend_index != first
+                    && self
+                        .health
+                        .backend(r.backend_index)
+                        .is_none_or(|selector| selector.available(at))
+            })
+            .collect();
+        while let Some(i) = cursor.next_index_among(&allowed) {
+            let index = route.backend_refs[i].backend_index;
+            if let Some(upstream) = self.pick_backend(index, &mut now) {
                 return Ok(upstream);
+            }
+            for (flag, r) in allowed.iter_mut().zip(&route.backend_refs) {
+                if r.backend_index == index {
+                    *flag = false;
+                }
             }
         }
         Err(NoHealthyUpstream {
-            backend: &self.config.backends[route.backend_refs[first].backend_index],
+            backend: &self.config.backends[first],
         })
     }
 
     /// An endpoint of backend `index`: by its weights without `health`, or
-    /// through its `HealthSelector`.
-    fn pick_backend(&self, index: usize, now: Instant) -> Option<Upstream<'_>> {
+    /// through its `HealthSelector` at `now` (read on first use).
+    fn pick_backend(&self, index: usize, now: &mut Option<Instant>) -> Option<Upstream<'_>> {
         let (endpoint, ticket) = match self.health.backend(index) {
             None => (self.backend_cursors[index].next_index(), None),
             Some(selector) => {
-                let chosen = selector.pick(now)?;
+                let chosen = selector.pick(*now.get_or_insert_with(Instant::now))?;
                 (chosen.index, chosen.ticket)
             }
         };

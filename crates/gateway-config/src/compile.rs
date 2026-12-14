@@ -309,18 +309,29 @@ pub fn compile_config(
         for (j, m) in r.matches.iter().enumerate() {
             matches.push(compile_match(m, &format!("{p}/matches/{j}"), &mut problems));
         }
-        let mut backend_refs = Vec::new();
+        let mut backend_refs: Vec<CompiledBackendRef> = Vec::new();
         for (j, b) in r.action.backend_refs.iter().enumerate() {
+            let pointer = format!("{p}/action/backend_refs/{j}/backend_id");
             match backend_ids.get(b.backend_id.as_str()) {
+                // A route tries each backend at most once per request (E3),
+                // so a repeated backend is refused, not merged.
+                Some(&backend_index)
+                    if backend_refs
+                        .iter()
+                        .any(|r| r.backend_index == backend_index) =>
+                {
+                    problems.push(Problem::new(
+                        codes::DUPLICATE_REFERENCE,
+                        pointer,
+                        "backend is listed more than once",
+                    ))
+                }
                 Some(&backend_index) => backend_refs.push(CompiledBackendRef {
                     backend_index,
                     backend_id: b.backend_id.clone(),
                     weight: b.weight,
                 }),
-                None => problems.push(unknown_reference(
-                    format!("{p}/action/backend_refs/{j}/backend_id"),
-                    "backend",
-                )),
+                None => problems.push(unknown_reference(pointer, "backend")),
             }
         }
         check_refs(

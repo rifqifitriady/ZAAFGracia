@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
-use gateway_runtime::{Cause, EndpointState, HealthReset, PassiveOutcome, Snapshot};
+use gateway_runtime::{
+    Cause, EndpointState, HealthReset, PassiveOutcome, Snapshot, UpstreamHealth,
+};
 use serde_json::{Value, json};
 
 const FAIL: PassiveOutcome = PassiveOutcome::Failure(Cause::Connect);
@@ -149,6 +151,50 @@ fn weights_are_renormalised_over_backends_with_a_usable_endpoint() {
     let picks = picked(&s, 300);
     let count = |id: &str| picks.iter().filter(|b| *b == id).count();
     assert_eq!((count("a"), count("b"), count("c")), (0, 100, 200));
+}
+
+/// Picks per backend over `n` requests, every backend with passive health
+/// and those in `down` ejected (review I1: two or more skipped).
+fn shares(refs: &[(&str, u64)], down: &[&str], n: usize) -> Vec<usize> {
+    let backends = refs
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _))| backend(id, &[9000 + i as u16], Some(passive())))
+        .collect();
+    let s = Snapshot::prepare(compile(&doc(backends, refs)), 1).unwrap();
+    for (i, (id, _)) in refs.iter().enumerate() {
+        if down.contains(id) {
+            eject_all(&s, i);
+        }
+    }
+    let picks = picked(&s, n);
+    refs.iter()
+        .map(|(id, _)| picks.iter().filter(|b| b == id).count())
+        .collect()
+}
+
+#[test]
+fn two_skipped_backends_of_equal_weight_leave_an_exact_split() {
+    let refs = [("a", 1), ("b", 1), ("c", 1), ("d", 1)];
+    assert_eq!(shares(&refs, &["a", "b"], 2400), [0, 0, 1200, 1200]);
+    let refs = [("a", 1), ("b", 1), ("c", 1), ("d", 2)];
+    assert_eq!(shares(&refs, &["a", "b"], 3000), [0, 0, 1000, 2000]);
+}
+
+#[test]
+fn two_skipped_backends_of_unequal_weight_leave_the_renormalised_weights() {
+    let refs = [("a", 4), ("b", 3), ("c", 4), ("d", 4), ("e", 1)];
+    assert_eq!(shares(&refs, &["a", "c"], 9600), [0, 3600, 0, 4800, 1200]);
+    // Exact over every whole rotation, not only in the long run.
+    assert_eq!(shares(&refs, &["a", "c"], 16), [0, 6, 0, 8, 2]);
+}
+
+#[test]
+fn one_skipped_backend_keeps_the_others_one_to_two() {
+    assert_eq!(
+        shares(&[("a", 1), ("b", 1), ("c", 2)], &["a"], 300),
+        [0, 100, 200]
+    );
 }
 
 #[test]
@@ -341,4 +387,123 @@ fn status_and_gauge_list_only_backends_with_health() {
         (("zeta".to_string(), "127.0.0.1:9000".to_string()), 1.0),
     ];
     assert_eq!(rows, expected, "backend id, then configuration order");
+}
+
+/// The first state of backend 0 is shared with `next` (no reset), or
+/// replaced by a fresh one reported as a reset of `127.0.0.1:9000`.
+fn assert_reset(first: &Snapshot, next: &Snapshot, resets: &[HealthReset]) {
+    assert!(!Arc::ptr_eq(&state(first, 0, 0), &state(next, 0, 0)));
+    assert_eq!(resets, [reset("pool", 9000)]);
+}
+
+#[test]
+fn a_changed_protocol_is_a_reset() {
+    let first_doc = doc(
+        vec![backend("pool", &[9000], Some(passive()))],
+        &[("pool", 1)],
+    );
+    let first = Snapshot::prepare(compile(&first_doc), 1).unwrap();
+    let mut changed = first_doc.clone();
+    changed["spec"]["backends"][0]["protocol"] = json!("HTTP2");
+    let (second, resets) = next(&first, &changed);
+    assert_reset(&first, &second, &resets);
+}
+
+#[test]
+fn a_changed_tls_block_is_a_reset() {
+    let mut first_doc = doc(
+        vec![backend("pool", &[9000], Some(passive()))],
+        &[("pool", 1)],
+    );
+    first_doc["spec"]["backends"][0]["tls"] =
+        json!({ "enabled": true, "server_name": "a.internal" });
+    let first = Snapshot::prepare(compile(&first_doc), 1).unwrap();
+    let (same, resets) = next(&first, &first_doc);
+    assert!(resets.is_empty());
+    assert!(Arc::ptr_eq(&state(&first, 0, 0), &state(&same, 0, 0)));
+    let mut changed = first_doc.clone();
+    changed["spec"]["backends"][0]["tls"]["server_name"] = json!("b.internal");
+    let (second, resets) = next(&first, &changed);
+    assert_reset(&first, &second, &resets);
+    let mut plain = first_doc.clone();
+    plain["spec"]["backends"][0]["tls"] = json!({ "enabled": false });
+    let (third, resets) = next(&first, &plain);
+    assert_reset(&first, &third, &resets);
+}
+
+#[test]
+fn a_changed_resolved_address_or_pool_key_is_a_reset() {
+    let config = compile(&doc(
+        vec![backend("pool", &[9000], Some(passive()))],
+        &[("pool", 1)],
+    ));
+    let addresses = vec![vec!["127.0.0.1:9000".parse().unwrap()]];
+    let moved = vec![vec!["127.0.0.2:9000".parse().unwrap()]];
+    let (baseline, _) = UpstreamHealth::carry_over(&config, &addresses, &[7], None);
+    let (same, resets) = UpstreamHealth::carry_over(&config, &addresses, &[7], Some(&baseline));
+    assert!(resets.is_empty());
+    let kept = &baseline.backend(0).unwrap().states()[0];
+    assert!(Arc::ptr_eq(kept, &same.backend(0).unwrap().states()[0]));
+    for (addresses, pool_key) in [(&moved, 7), (&addresses, 8)] {
+        let (next, resets) =
+            UpstreamHealth::carry_over(&config, addresses, &[pool_key], Some(&baseline));
+        assert_eq!(resets, [reset("pool", 9000)]);
+        assert!(!Arc::ptr_eq(kept, &next.backend(0).unwrap().states()[0]));
+    }
+}
+
+/// A self-signed certificate, distinct at every call (fresh key).
+fn ca_pem() -> Vec<u8> {
+    use openssl::asn1::Asn1Time;
+    use openssl::ec::{EcGroup, EcKey};
+    use openssl::hash::MessageDigest;
+    use openssl::nid::Nid;
+    use openssl::pkey::PKey;
+    use openssl::x509::{X509, X509NameBuilder};
+
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", "pool.internal").unwrap();
+    let name = name.build();
+    let mut builder = X509::builder().unwrap();
+    builder.set_version(2).unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_issuer_name(&name).unwrap();
+    builder.set_pubkey(&key).unwrap();
+    builder
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+        .unwrap();
+    builder.sign(&key, MessageDigest::sha256()).unwrap();
+    builder.build().to_pem().unwrap()
+}
+
+#[test]
+fn new_ca_file_contents_at_the_same_path_are_a_reset() {
+    let dir = std::env::temp_dir().join(format!("gw-health-ca-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ca.pem");
+    let pem = ca_pem();
+    std::fs::write(&path, &pem).unwrap();
+    let mut first_doc = doc(
+        vec![backend("pool", &[9000], Some(passive()))],
+        &[("pool", 1)],
+    );
+    first_doc["spec"]["backends"][0]["tls"] = json!({
+        "enabled": true, "server_name": "pool.internal", "ca_file": path.to_str().unwrap()
+    });
+    let first = Snapshot::prepare(compile(&first_doc), 1).unwrap();
+    // The same contents written again: shared.
+    std::fs::write(&path, &pem).unwrap();
+    let (same, resets) = next(&first, &first_doc);
+    assert!(resets.is_empty());
+    assert!(Arc::ptr_eq(&state(&first, 0, 0), &state(&same, 0, 0)));
+    // Another CA at the same path: reset.
+    std::fs::write(&path, ca_pem()).unwrap();
+    let (second, resets) = next(&first, &first_doc);
+    assert_reset(&first, &second, &resets);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -166,6 +166,9 @@ pub struct EndpointState {
     endpoint: String,
     health: CompiledHealth,
     version: AtomicU64,
+    /// Mirror of the passive epoch, written under `inner` at each change,
+    /// so the request path reads it without the mutex (review m2).
+    epoch: AtomicU64,
     inner: Mutex<Inner>,
     /// Closed when this state is dropped; the probe task waits on the
     /// receiver and ends at once (spec §3).
@@ -202,6 +205,7 @@ impl EndpointState {
             endpoint: endpoint.to_string(),
             health,
             version: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
             inner: Mutex::new(inner),
             _cancel: cancel,
             probe_cancel: Mutex::new(Some(probe_cancel)),
@@ -244,6 +248,7 @@ impl EndpointState {
                 budget: p.settings.half_open_requests,
             };
             p.epoch += 1;
+            self.publish_epoch(p.epoch);
             self.bump();
         }
     }
@@ -290,9 +295,16 @@ impl EndpointState {
     }
 
     /// The current state epoch (0 without `passive`): what a request
-    /// admitted now carries in its ticket.
+    /// admitted now carries in its ticket. One atomic load, no lock: a
+    /// transition racing with it gives the old or the new epoch, and either
+    /// is judged by the epoch rule when the outcome is recorded.
     pub fn epoch(&self) -> u64 {
-        self.lock().passive.as_ref().map_or(0, |p| p.epoch)
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Mirrors a new passive epoch; called under `inner` after each change.
+    fn publish_epoch(&self, epoch: u64) {
+        self.epoch.store(epoch, Ordering::Release);
     }
 
     /// Takes one half-open unit; returns the period's epoch for the ticket.
@@ -416,6 +428,7 @@ impl EndpointState {
                         p.mode = Passive::Healthy { failures: 0 };
                         p.recovered_at = Some(now);
                         p.epoch += 1;
+                        self.publish_epoch(p.epoch);
                         self.bump();
                         Some(Transition::Recovered {
                             reason: Reason::Passive,
@@ -454,6 +467,7 @@ impl EndpointState {
             until: now + Duration::from_millis(ms),
         };
         p.epoch += 1;
+        self.publish_epoch(p.epoch);
         *ejected_at = Some(now);
         self.bump();
         Transition::Ejected {
@@ -921,6 +935,24 @@ mod tests {
             e.record_passive(FAIL, Some(fresh), t1).is_some(),
             "the streak survived"
         );
+    }
+
+    #[test]
+    fn the_epoch_is_read_without_the_endpoint_mutex() {
+        let e = std::sync::Arc::new(endpoint(health(
+            None,
+            Some(passive(1, 1_000, 8_000, 1)),
+            100,
+        )));
+        eject(&e, None, Instant::now());
+        let expected = e.lock().passive.as_ref().unwrap().epoch;
+        let held = e.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::sync::Arc::clone(&e);
+        std::thread::spawn(move || tx.send(reader.epoch()).unwrap());
+        let read = rx.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        assert_eq!(read, Ok(expected), "epoch() must not wait for the mutex");
     }
 
     #[test]
