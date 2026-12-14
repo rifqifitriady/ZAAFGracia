@@ -488,3 +488,29 @@ def test_an_idp_that_fails_at_start_is_not_ready_over_http(make_client: Any, iss
     assert (ready.status_code, ready.json()) == (503, {"status": "not_ready", "reasons": ["idp_unavailable"]})
     me = client.get("/api/v1/me", headers=token_for("alice", "gc-viewers"))
     assert (me.status_code, me.json()["code"]) == (503, "idp_unavailable")
+
+
+# --- the skew is accepted on both sides, and a token never reaches the log (M6) ------------------
+
+
+@pytest.mark.parametrize("claim", ["nbf", "iat"])
+def test_nbf_and_iat_within_the_30_second_skew_are_accepted(verifier: TokenVerifier, issuer: FakeIssuer, rsa_key: SigningKey, claim: str) -> None:
+    now = int(time.time())
+    assert verify(verifier, issuer.token(rsa_key, **{claim: now + 20})).subject == "alice"
+    assert reason(verifier, issuer.token(rsa_key, **{claim: now + 40})) == "not_yet_valid"
+
+
+def test_a_rejected_token_never_appears_in_the_log(verifier: TokenVerifier, issuer: FakeIssuer, rsa_key: SigningKey, capsys: pytest.CaptureFixture[str]) -> None:
+    now = int(time.time())
+    tokens = [
+        issuer.token(rsa_key, "canary-subject", exp=now - 3600),
+        issuer.token(rsa_key, "canary-subject", aud="canary-audience"),
+        issuer.token(SigningKey("rsa-1"), "canary-subject"),
+        issuer.token(rsa_key, "canary-subject", header={"alg": "none"}),
+    ]
+    capsys.readouterr()
+    for token in tokens:
+        reason(verifier, token)
+    err = capsys.readouterr().err
+    assert "canary" not in err
+    assert not any(part in err for token in tokens for part in token.split(".") if len(part) > 8)
