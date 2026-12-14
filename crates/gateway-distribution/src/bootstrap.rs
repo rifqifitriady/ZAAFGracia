@@ -109,6 +109,10 @@ fn invalid(pointer: &str, message: &str) -> Problem {
 pub fn parse(bytes: &[u8], path: PathBuf) -> Result<Bootstrap, Vec<Problem>> {
     let document: Value = serde_json::from_slice(bytes)
         .map_err(|_| vec![invalid("", "the bootstrap file is not valid JSON")])?;
+    // As in the native config: every reader must see the same document.
+    if let Ok(Some(pointer)) = gateway_config::find_duplicate_key(bytes) {
+        return Err(vec![invalid(&pointer, "duplicate key")]);
+    }
     let mut problems = Vec::new();
     let top = object(&document, "", &TOP_KEYS, &TOP_KEYS, &mut problems);
     let Some(top) = top else {
@@ -272,21 +276,37 @@ fn absolute_path(value: &Value, pointer: &str, problems: &mut Vec<Problem>) -> O
     }
 }
 
-/// `https://<host>:<port>`: explicit port, no path, query, fragment or
-/// userinfo, at most 255 characters.
+/// `https://<host>:<port>`, at most 255 characters, exactly the schema's
+/// pattern: the host is letters, digits, `.` and `-`, or a bracketed IPv6
+/// address (which must also parse); the port is 1 to 65535 in decimal with
+/// no sign and no leading zero; no path, query, fragment or userinfo.
 fn endpoint(value: &Value, problems: &mut Vec<Problem>) -> Option<(String, String, u16)> {
     const POINTER: &str = "/control_plane/endpoint";
     let text = string(value, POINTER, 1, 255, problems)?;
     let parsed = text.strip_prefix("https://").and_then(|authority| {
-        if authority.contains(['/', '?', '#', '@']) {
-            return None;
-        }
         let (host, port) = authority.rsplit_once(':')?;
-        let port: u16 = port.parse().ok().filter(|p| *p > 0)?;
+        let digits = !port.is_empty()
+            && port.len() <= 5
+            && !port.starts_with('0')
+            && port.bytes().all(|b| b.is_ascii_digit());
+        let port: u16 = port.parse().ok().filter(|_| digits)?;
         let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
         let host = match bare {
-            Some(v6) => v6.parse::<std::net::Ipv6Addr>().ok()?.to_string(),
-            None if !host.is_empty() && !host.contains([':', '[', ']']) => host.to_string(),
+            Some(v6)
+                if v6
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') =>
+            {
+                v6.parse::<std::net::Ipv6Addr>().ok()?.to_string()
+            }
+            Some(_) => return None,
+            None if !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') =>
+            {
+                host.to_string()
+            }
             None => return None,
         };
         Some((host, port))
@@ -388,6 +408,33 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_keys_are_refused_at_the_repeated_key() {
+        let base = serde_json::to_string(&doc()).unwrap();
+        for (text, pointer) in [
+            (
+                base.replace(
+                    r#""ca_file":"/etc/gateway/ca.pem""#,
+                    r#""ca_file":"/etc/gateway/ca.pem","ca_file":"/tmp/other.pem""#,
+                ),
+                "/identity/ca_file",
+            ),
+            (
+                base.replacen('{', r#"{"kind":"ManagedBootstrap","#, 1),
+                "/kind",
+            ),
+        ] {
+            assert_ne!(text, base);
+            let problems = parse(text.as_bytes(), PathBuf::from("/x")).unwrap_err();
+            assert_eq!(problems.len(), 1, "{text}");
+            assert_eq!(
+                (problems[0].code, problems[0].pointer.as_str()),
+                (BOOTSTRAP_INVALID, pointer)
+            );
+            assert_eq!(problems[0].message, "duplicate key");
+        }
+    }
+
+    #[test]
     fn unknown_and_missing_fields_have_pointers() {
         let mut d = doc();
         d["extra"] = json!(1);
@@ -445,14 +492,112 @@ mod tests {
         assert!(problems.iter().all(|p| !p.message.contains("secret-host")));
     }
 
-    /// The Rust parser and the committed schema list the same keys.
-    #[test]
-    fn the_schema_lists_the_same_keys() {
+    fn schema() -> Value {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../contracts/config/managed-bootstrap-v1alpha1.schema.json"
         );
-        let schema: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// The endpoint rule agrees with the schema's pattern on every vector.
+    /// gatewayd additionally parses a bracketed host as IPv6, which a
+    /// pattern cannot fully express.
+    #[test]
+    fn the_endpoint_rule_matches_the_schema_pattern() {
+        let schema = schema();
+        let endpoint = &schema["properties"]["control_plane"]["properties"]["endpoint"];
+        assert_eq!(endpoint["maxLength"], json!(255));
+        let pattern = regex::Regex::new(endpoint["pattern"].as_str().unwrap()).unwrap();
+        let rust = |text: &str| {
+            let mut d = doc();
+            d["control_plane"]["endpoint"] = json!(text);
+            parse_doc(&d).is_ok()
+        };
+        for good in [
+            "https://cp.example:8471",
+            "https://CP-1.Example:443",
+            "https://10.0.0.1:1",
+            "https://cp:65535",
+            "https://[::1]:8471",
+            "https://[2001:db8::1]:8471",
+            "https://[::ffff:10.0.0.1]:8471",
+        ] {
+            assert!(pattern.is_match(good), "schema refuses {good}");
+            assert!(rust(good), "gatewayd refuses {good}");
+        }
+        for bad in [
+            "http://cp.example:8471",
+            "HTTPS://cp.example:8471",
+            " https://cp.example:8471",
+            "https://cp.example",
+            "https://cp.example:",
+            "https://cp.example:0",
+            "https://cp.example:08471",
+            "https://cp.example:0008471",
+            "https://cp.example:+8471",
+            "https://cp.example:-1",
+            "https://cp.example:65536",
+            "https://cp.example:99999",
+            "https://cp.example:84 71",
+            "https://cp.example:8471/",
+            "https://cp.example:8471/v1",
+            "https://cp.example:8471?x=1",
+            "https://cp.example:8471#f",
+            "https://user@cp.example:8471",
+            "https://::1:8471",
+            "https://:8471",
+            "https://cp example:8471",
+            "https://cp\texample:8471",
+            "https://cp_example:8471",
+            "https://cp.ex\u{e4}mple:8471",
+            "https://cp%2eexample:8471",
+            "https://[fe80::1%25en0]:8471",
+            "https://[cp.example]:8471",
+        ] {
+            assert!(!pattern.is_match(bad), "schema accepts {bad}");
+            assert!(!rust(bad), "gatewayd accepts {bad}");
+        }
+        for ipv6_only in ["https://[1::2::3]:8471", "https://[:]:8471"] {
+            assert!(pattern.is_match(ipv6_only), "{ipv6_only}");
+            assert!(!rust(ipv6_only), "{ipv6_only}");
+        }
+    }
+
+    /// String bounds in the schema are the ones the parser enforces.
+    #[test]
+    fn the_schema_bounds_match_the_parser() {
+        let schema = schema();
+        let props = &schema["properties"];
+        for key in IDENTITY_KEYS {
+            let node = &props["identity"]["properties"][key];
+            assert_eq!(node["pattern"], json!("^/"), "{key}");
+            assert_eq!(node["maxLength"], json!(4096), "{key}");
+            let mut d = doc();
+            d["identity"][key] = json!(format!("/{}", "a".repeat(4095)));
+            assert!(parse_doc(&d).is_ok(), "{key}");
+            d["identity"][key] = json!(format!("/{}", "a".repeat(4096)));
+            assert_eq!(pointers(&d), [format!("/identity/{key}")]);
+        }
+        let server_name = &props["control_plane"]["properties"]["server_name"];
+        assert_eq!(
+            (&server_name["minLength"], &server_name["maxLength"]),
+            (&json!(1), &json!(253))
+        );
+        for (section, key) in [("admin", "socket_path"), ("telemetry", "metrics_address")] {
+            let node = &props[section]["properties"][key];
+            assert_eq!(
+                (&node["minLength"], &node["maxLength"]),
+                (&json!(1), &json!(512)),
+                "{key}"
+            );
+        }
+    }
+
+    /// The Rust parser and the committed schema list the same keys.
+    #[test]
+    fn the_schema_lists_the_same_keys() {
+        let schema = schema();
         let keys = |v: &Value| -> Vec<String> {
             let mut k: Vec<String> = v["properties"]
                 .as_object()

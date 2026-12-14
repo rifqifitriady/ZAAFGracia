@@ -16,6 +16,7 @@ pub use compile::{
     CompiledEndpoint, CompiledListener, CompiledMatch, CompiledRoute, JwksUrl, PathRule,
     compile_config, parse_jwks_url,
 };
+pub use duplicate::find_duplicate_key;
 pub use error::{ConfigError, Problem, codes};
 pub use model::*;
 pub use parse::parse_config;
