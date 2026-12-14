@@ -1,6 +1,7 @@
 //! Reconnect backoff (spec §10): after the n-th consecutive failed or ended
 //! stream, wait `uniform(0.5·b, b)` with `b = min(60 s, 1 s · 2^(n−1))`. The
-//! count resets after a stream stayed open 60 s, and on SIGHUP.
+//! count resets after a stream stayed open 60 s (counted from the answer to
+//! Hello), and on SIGHUP.
 
 use std::time::Duration;
 
@@ -31,6 +32,7 @@ impl Rng {
 
 pub struct Backoff {
     failures: u32,
+    stable: Duration,
     rng: Rng,
 }
 
@@ -39,6 +41,7 @@ impl Backoff {
     pub fn new(seed: u64) -> Self {
         Self {
             failures: 0,
+            stable: STABLE_STREAM,
             rng: Rng(if seed == 0 {
                 0x9E37_79B9_7F4A_7C15
             } else {
@@ -56,6 +59,12 @@ impl Backoff {
         Self::new(nanos ^ (u64::from(std::process::id()) << 32))
     }
 
+    /// Replaces `STABLE_STREAM` (tests use shorter streams).
+    pub fn with_stable(mut self, stable: Duration) -> Self {
+        self.stable = stable;
+        self
+    }
+
     pub fn failures(&self) -> u32 {
         self.failures
     }
@@ -67,7 +76,7 @@ impl Backoff {
     /// The delay before the next attempt, given how long the stream that
     /// just ended stayed open (`Duration::ZERO` when it never opened).
     pub fn after_stream(&mut self, open_for: Duration) -> Duration {
-        if open_for >= STABLE_STREAM {
+        if open_for >= self.stable {
             self.failures = 0;
         }
         self.failures = self.failures.saturating_add(1);
