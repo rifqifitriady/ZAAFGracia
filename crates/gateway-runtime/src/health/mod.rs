@@ -2,9 +2,13 @@
 //! selection that leaves excluded endpoints out, the probe scheduler and the
 //! Pingora prober. Spec: docs/design/specs/2026-12-14-upstream-health-e3-design.md.
 
+mod select;
 mod state;
 
-pub use state::{Admission, EndpointState, EndpointStatus, EndpointView, Jitter, SplitMix};
+pub use select::{BackendHealthStatus, Chosen, HealthSelector, HealthTicket};
+pub use state::{
+    Admission, Admitted, EndpointState, EndpointStatus, EndpointView, Jitter, SplitMix,
+};
 
 /// Why an endpoint left or rejoined traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

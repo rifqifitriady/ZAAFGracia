@@ -86,6 +86,34 @@ pub enum EndpointStatus {
     Ejected,
 }
 
+/// What a request took when it was admitted, for `record_passive`: the
+/// endpoint's state epoch and whether it took a half-open unit. An outcome
+/// whose epoch is no longer the endpoint's current one belongs to an ended
+/// period (ejected, half-open or recovered since) and is ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Admitted {
+    pub epoch: u64,
+    pub half_open: bool,
+}
+
+impl Admitted {
+    /// A request admitted to a healthy endpoint.
+    pub fn normal(epoch: u64) -> Self {
+        Self {
+            epoch,
+            half_open: false,
+        }
+    }
+
+    /// A request that took a half-open unit of that period.
+    pub fn half_open(epoch: u64) -> Self {
+        Self {
+            epoch,
+            half_open: true,
+        }
+    }
+}
+
 /// One consistent read of an endpoint for selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EndpointView {
@@ -116,9 +144,11 @@ struct PassiveState {
     /// The ejection count `n` (spec §4.1).
     ejections: u32,
     recovered_at: Option<Instant>,
-    /// Bumped at every entry into half-open. A half-open ticket carries it,
-    /// so only the first outcome of that period decides and a unit is only
-    /// ever returned into the period it came from.
+    /// Bumped at every passive transition: ejection, entry into half-open
+    /// and recovery. A ticket carries the epoch it was admitted in, so an
+    /// outcome from an ended period is ignored, only the first outcome of a
+    /// half-open period decides, and a unit is only ever returned into the
+    /// period it came from.
     epoch: u64,
 }
 
@@ -259,6 +289,12 @@ impl EndpointState {
         self.lock().ejected_at
     }
 
+    /// The current state epoch (0 without `passive`): what a request
+    /// admitted now carries in its ticket.
+    pub fn epoch(&self) -> u64 {
+        self.lock().passive.as_ref().map_or(0, |p| p.epoch)
+    }
+
     /// Takes one half-open unit; returns the period's epoch for the ticket.
     pub fn take_half_open(&self, now: Instant) -> Option<u64> {
         let mut guard = self.lock();
@@ -336,54 +372,62 @@ impl EndpointState {
         }
     }
 
-    /// One real-traffic outcome (spec §4.1 "Passive"). `half_open` is the
-    /// epoch of the half-open unit the request took, if any.
+    /// One real-traffic outcome (spec §4.1 "Passive"). `admitted` is what the
+    /// request took when it was admitted; `None` stands for a request
+    /// admitted to a healthy endpoint in the current period.
     pub fn record_passive(
         &self,
         outcome: PassiveOutcome,
-        half_open: Option<u64>,
+        admitted: Option<Admitted>,
         now: Instant,
     ) -> Option<Transition> {
         let mut guard = self.lock();
         let inner = &mut *guard;
         self.refresh(inner, now);
         let p = inner.passive.as_mut()?;
-        match (p.mode, half_open) {
-            (Passive::Healthy { failures }, None) => match outcome {
-                PassiveOutcome::Success => {
-                    p.mode = Passive::Healthy { failures: 0 };
-                    None
-                }
-                PassiveOutcome::Failure(cause) => {
-                    let failures = failures + 1;
-                    if failures < p.settings.consecutive_failures {
-                        p.mode = Passive::Healthy { failures };
-                        return None;
+        match (p.mode, admitted) {
+            (Passive::Healthy { failures }, a)
+                if a.is_none_or(|a| !a.half_open && a.epoch == p.epoch) =>
+            {
+                match outcome {
+                    PassiveOutcome::Success => {
+                        p.mode = Passive::Healthy { failures: 0 };
+                        None
                     }
-                    let max = Duration::from_millis(p.settings.max_ejection_ms);
-                    if p.recovered_at
-                        .is_none_or(|at| now.saturating_duration_since(at) >= max)
-                    {
-                        p.ejections = 0;
+                    PassiveOutcome::Failure(cause) => {
+                        let failures = failures + 1;
+                        if failures < p.settings.consecutive_failures {
+                            p.mode = Passive::Healthy { failures };
+                            return None;
+                        }
+                        let max = Duration::from_millis(p.settings.max_ejection_ms);
+                        if p.recovered_at
+                            .is_none_or(|at| now.saturating_duration_since(at) >= max)
+                        {
+                            p.ejections = 0;
+                        }
+                        Some(self.eject(p, &mut inner.ejected_at, &mut *inner.jitter, cause, now))
                     }
-                    Some(self.eject(p, &mut inner.ejected_at, &mut *inner.jitter, cause, now))
                 }
-            },
-            (Passive::HalfOpen { .. }, Some(epoch)) if epoch == p.epoch => match outcome {
-                PassiveOutcome::Success => {
-                    p.mode = Passive::Healthy { failures: 0 };
-                    p.recovered_at = Some(now);
-                    self.bump();
-                    Some(Transition::Recovered {
-                        reason: Reason::Passive,
-                    })
+            }
+            (Passive::HalfOpen { .. }, Some(a)) if a.half_open && a.epoch == p.epoch => {
+                match outcome {
+                    PassiveOutcome::Success => {
+                        p.mode = Passive::Healthy { failures: 0 };
+                        p.recovered_at = Some(now);
+                        p.epoch += 1;
+                        self.bump();
+                        Some(Transition::Recovered {
+                            reason: Reason::Passive,
+                        })
+                    }
+                    PassiveOutcome::Failure(cause) => {
+                        Some(self.eject(p, &mut inner.ejected_at, &mut *inner.jitter, cause, now))
+                    }
                 }
-                PassiveOutcome::Failure(cause) => {
-                    Some(self.eject(p, &mut inner.ejected_at, &mut *inner.jitter, cause, now))
-                }
-            },
-            // Ejected, a decided half-open period, or a request admitted
-            // before the ejection: nothing to decide.
+            }
+            // Ejected, a decided half-open period, or a request admitted in
+            // an earlier period: nothing to decide.
             _ => None,
         }
     }
@@ -409,6 +453,7 @@ impl EndpointState {
         p.mode = Passive::Ejected {
             until: now + Duration::from_millis(ms),
         };
+        p.epoch += 1;
         *ejected_at = Some(now);
         self.bump();
         Transition::Ejected {
@@ -452,8 +497,8 @@ mod tests {
 
     /// Records one failure (from half-open when `half_open` is that unit's
     /// epoch) and returns the ejection time it caused.
-    fn eject(e: &EndpointState, half_open: Option<u64>, now: Instant) -> u64 {
-        match e.record_passive(FAIL, half_open, now) {
+    fn eject(e: &EndpointState, admitted: Option<Admitted>, now: Instant) -> u64 {
+        match e.record_passive(FAIL, admitted, now) {
             Some(Transition::Ejected {
                 ejection_ms: Some(ms),
                 ..
@@ -557,7 +602,7 @@ mod tests {
         for _ in 0..5 {
             now += ms(*times.last().unwrap());
             let epoch = e.take_half_open(now).expect("half-open at expiry");
-            times.push(eject(&e, Some(epoch), now));
+            times.push(eject(&e, Some(Admitted::half_open(epoch)), now));
         }
         assert_eq!(times, [30_000, 60_000, 120_000, 240_000, 300_000, 300_000]);
     }
@@ -592,7 +637,7 @@ mod tests {
         let t1 = t0 + ms(1_000);
         let epoch = e.take_half_open(t1).unwrap();
         assert_eq!(
-            e.record_passive(OK, Some(epoch), t1),
+            e.record_passive(OK, Some(Admitted::half_open(epoch)), t1),
             Some(Transition::Recovered {
                 reason: Reason::Passive
             })
@@ -602,7 +647,10 @@ mod tests {
         assert_eq!(eject(&e, None, t2), 2_000);
         let t3 = t2 + ms(2_000);
         let epoch = e.take_half_open(t3).unwrap();
-        assert!(e.record_passive(OK, Some(epoch), t3).is_some());
+        assert!(
+            e.record_passive(OK, Some(Admitted::half_open(epoch)), t3)
+                .is_some()
+        );
         // Healthy for max_ejection_ms: n starts over.
         let t4 = t3 + ms(10_000);
         assert_eq!(
@@ -638,8 +686,15 @@ mod tests {
         let t1 = t0 + ms(1_000);
         let a = e.take_half_open(t1).unwrap();
         let b = e.take_half_open(t1).unwrap();
-        assert!(e.record_passive(OK, Some(a), t1).is_some());
-        assert_eq!(e.record_passive(FAIL, Some(b), t1), None, "decided already");
+        assert!(
+            e.record_passive(OK, Some(Admitted::half_open(a)), t1)
+                .is_some()
+        );
+        assert_eq!(
+            e.record_passive(FAIL, Some(Admitted::half_open(b)), t1),
+            None,
+            "decided already"
+        );
         assert_eq!(e.admission(t1), Admission::Usable);
 
         // A failure decides the other way: ejected again with n + 1.
@@ -647,8 +702,12 @@ mod tests {
         let t2 = t1 + ms(2_000);
         let a = e.take_half_open(t2).unwrap();
         let b = e.take_half_open(t2).unwrap();
-        assert_eq!(eject(&e, Some(a), t2), 4_000);
-        assert_eq!(e.record_passive(OK, Some(b), t2), None, "decided already");
+        assert_eq!(eject(&e, Some(Admitted::half_open(a)), t2), 4_000);
+        assert_eq!(
+            e.record_passive(OK, Some(Admitted::half_open(b)), t2),
+            None,
+            "decided already"
+        );
         assert_eq!(e.admission(t2), Admission::Excluded);
     }
 
@@ -664,7 +723,7 @@ mod tests {
         assert_eq!(e.admission(t1), Admission::HalfOpen);
         let again = e.take_half_open(t1).unwrap();
         // A unit of an earlier half-open period is never returned into a later one.
-        assert_eq!(eject(&e, Some(again), t1), 2_000);
+        assert_eq!(eject(&e, Some(Admitted::half_open(again)), t1), 2_000);
         let t2 = t1 + ms(2_000);
         let fresh = e.take_half_open(t2).unwrap();
         e.return_half_open(unit);
@@ -728,7 +787,10 @@ mod tests {
             // Recovers at expiry, then fails again half a second later.
             now += ms(ejected);
             let epoch = e.take_half_open(now).unwrap();
-            assert!(e.record_passive(OK, Some(epoch), now).is_some());
+            assert!(
+                e.record_passive(OK, Some(Admitted::half_open(epoch)), now)
+                    .is_some()
+            );
             now += ms(500);
         }
     }
@@ -763,7 +825,7 @@ mod tests {
         let unit = e.take_half_open(t1).unwrap();
         e.lock().passive.as_mut().unwrap().ejections = u32::MAX;
         assert_eq!(
-            eject(&e, Some(unit), t1),
+            eject(&e, Some(Admitted::half_open(unit)), t1),
             10_000,
             "capped at max_ejection_ms"
         );
@@ -797,6 +859,68 @@ mod tests {
             Fixed::new(&[f64::NAN]),
         );
         assert_eq!(eject(&e, None, Instant::now()), 1_000);
+    }
+
+    #[test]
+    fn the_epoch_advances_at_each_transition_and_only_then() {
+        let e = endpoint(health(None, Some(passive(2, 1_000, 10_000, 1)), 100));
+        let t0 = Instant::now();
+        let e0 = e.epoch();
+        assert_eq!(e.record_passive(FAIL, None, t0), None);
+        assert_eq!(
+            e.epoch(),
+            e0,
+            "a failure below the threshold is no transition"
+        );
+        eject(&e, None, t0);
+        let e1 = e.epoch();
+        assert!(e1 > e0, "ejection");
+        let t1 = t0 + ms(1_000);
+        assert_eq!(e.admission(t0 + ms(999)), Admission::Excluded);
+        assert_eq!(e.epoch(), e1);
+        let unit = e.take_half_open(t1).unwrap();
+        let e2 = e.epoch();
+        assert!(e2 > e1, "half-open");
+        assert!(
+            e.record_passive(OK, Some(Admitted::half_open(unit)), t1)
+                .is_some()
+        );
+        assert!(e.epoch() > e2, "recovery");
+    }
+
+    #[test]
+    fn an_outcome_from_an_earlier_epoch_is_ignored() {
+        let e = endpoint(health(None, Some(passive(2, 1_000, 10_000, 1)), 100));
+        let t0 = Instant::now();
+        // Two requests admitted while healthy; two failures eject.
+        let old = Admitted::normal(e.epoch());
+        assert_eq!(e.record_passive(FAIL, Some(old), t0), None);
+        assert!(e.record_passive(FAIL, Some(old), t0).is_some());
+        let t1 = t0 + ms(1_000);
+        let unit = e.take_half_open(t1).unwrap();
+        assert!(
+            e.record_passive(OK, Some(Admitted::half_open(unit)), t1)
+                .is_some()
+        );
+        assert_eq!(e.admission(t1), Admission::Usable);
+        // Slow requests of the earlier period report after the recovery.
+        let v = e.version();
+        assert_eq!(e.record_passive(FAIL, Some(old), t1), None);
+        assert_eq!(e.record_passive(FAIL, Some(old), t1), None);
+        assert_eq!(e.admission(t1), Admission::Usable, "not re-ejected");
+        assert_eq!(e.version(), v);
+        // They do not count towards the new period's streak either.
+        let fresh = Admitted::normal(e.epoch());
+        assert_eq!(e.record_passive(FAIL, Some(fresh), t1), None);
+        assert_eq!(
+            e.record_passive(OK, Some(old), t1),
+            None,
+            "no reset by a stale success"
+        );
+        assert!(
+            e.record_passive(FAIL, Some(fresh), t1).is_some(),
+            "the streak survived"
+        );
     }
 
     #[test]
