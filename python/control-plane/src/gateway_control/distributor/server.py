@@ -265,10 +265,15 @@ async def _connect(d: Distributor, request_iterator: AsyncIterator[pb.NodeMessag
     if handler is not None:
         d._streams.add(handler)
     code = "node_closed"
+    opened = False  # a stream refused at the accept write logs `stream_refused` only, never `stream_closed`
     try:
-        if not await d.status.accepted(session):
-            code = "node_not_registered"
-            return await _refuse(context, grpc.StatusCode.PERMISSION_DENIED, code, peer)
+        try:
+            registered = await d.status.accepted(session)
+        except Problem as problem:  # database_unavailable or database_timeout; the node backs off
+            return await _refuse(context, grpc.StatusCode.UNAVAILABLE, problem.code, peer)
+        if not registered:
+            return await _refuse(context, grpc.StatusCode.PERMISSION_DENIED, "node_not_registered", peer)
+        opened = True
         log("stream_opened", node_id=peer.node_id, set_id=set_id, serial=peer.serial, peer=context.peer())
         await context.send_initial_metadata(())
         await _run(d, session, messages, context)
@@ -294,7 +299,8 @@ async def _connect(d: Distributor, request_iterator: AsyncIterator[pb.NodeMessag
             await d.status.closed(session)
         except Exception as error:  # noqa: BLE001 - startup marks every node disconnected again
             log("status_write_failed", level="error", node_id=session.node_id, reason=type(error).__name__)
-        log("stream_closed", node_id=peer.node_id, code=code)
+        if opened:
+            log("stream_closed", node_id=peer.node_id, code=code)
         if handler is not None:
             d._streams.discard(handler)
 

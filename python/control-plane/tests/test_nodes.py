@@ -230,9 +230,12 @@ def test_control_characters_are_refused_with_422(client: TestClient, payments: s
         assert (response.status_code, response.json()["errors"][0]["pointer"]) == (422, "/description"), repr(description)
     trailing = register(client, admin, "edge-1\n", payments)
     assert (trailing.status_code, trailing.json()["errors"][0]["pointer"]) == (422, "/node_id")
-    for path in ("edge-1%0A", "edge%00", "a%2Fb"):
-        assert client.get(f"/api/v1/node-identities/{path}", headers=admin).status_code in (404, 422)
-    assert client.get("/api/v1/node-identities/edge-1%0A", headers=admin).status_code == 422
+    # An invalid node id in a path is 422 with pointer "" (constraints decision 10); an encoded
+    # slash makes another path, which no route matches.
+    for path in ("edge-1%0A", "edge%00", "Edge", "-edge", "a" * 64):
+        response = client.get(f"/api/v1/node-identities/{path}", headers=admin)
+        assert (response.status_code, [e["pointer"] for e in response.json()["errors"]]) == (422, [""]), path
+    assert client.get("/api/v1/node-identities/a%2Fb", headers=admin).status_code == 404
     assert client.get("/api/v1/node-identities", params={"after": "Bad\n"}, headers=admin).status_code == 422
     assert client.put("/api/v1/node-identities/edge-1", json={"set_id": payments, "description": "a\x00"}, headers=admin).status_code == 422
     assert rows_count(client, admin) == 0

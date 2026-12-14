@@ -19,6 +19,7 @@ from fake_node import FakeNode, apply_result, heartbeat, hello
 from pki import TestCa
 
 from gateway_control.distributor import outbox_consumer, sessions
+from gateway_control.problems import Problem
 from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.store.drafts import canonical_bytes
 
@@ -300,9 +301,15 @@ def test_logs_never_carry_the_payload_or_a_key(
     node = connect_node(running)
     snapshot = node.snapshot()
     node.send(apply_result("edge-1", snapshot, ack=False, errors=(pb.ApplyError(code="X", pointer="/p", message=f"msg-{canary}"),)))
-    time.sleep(0.5)
-    err = capsys.readouterr().err
-    assert '"event":"snapshot_sent"' in err and '"event":"apply_result"' in err
+    err = ""
+
+    def logged() -> bool:
+        nonlocal err
+        err += capsys.readouterr().err
+        return '"event":"apply_result"' in err
+
+    wait_until(logged)
+    assert '"event":"snapshot_sent"' in err
     assert canary not in err and "PRIVATE KEY" not in err and running.distributor.settings.dsn not in err
     assert outbox_consumer.POLL_SECONDS == 5.0 and sessions.APPLY_TIMEOUT_SECONDS == 120.0
 
@@ -535,3 +542,38 @@ def test_an_ipv6_listen_address_binds_and_serves(
     with socket.create_connection(("::1", health_port), timeout=5) as conn:
         conn.sendall(b"GET /health/live HTTP/1.1\r\nhost: x\r\n\r\n")
         assert conn.recv(4096).startswith(b"HTTP/1.1 200 ")
+
+
+# --- one event per refusal -----------------------------------------------------------------------
+
+
+def events_for(err: str, node_id: str) -> list[tuple[str, str | None]]:
+    found = [json.loads(line) for line in err.splitlines() if line.startswith("{")]
+    return [(e["event"], e.get("code")) for e in found if e.get("node_id") == node_id and e["event"].startswith("stream_")]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        (False, (grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")),
+        (Problem(503, "database_unavailable", "The database is unavailable."), (grpc.StatusCode.UNAVAILABLE, "database_unavailable")),
+    ],
+)
+def test_a_stream_refused_at_accept_is_logged_once(
+    start_distributor: Start, connect_node: Connect, payments: str, capsys: pytest.CaptureFixture[str],
+    outcome: bool | Problem, expected: tuple[grpc.StatusCode, str],
+) -> None:
+    """The registration deleted (or the database failing) between the lookup and the accept write:
+    one `stream_refused`, never also a `stream_closed` for a stream that was never opened."""
+    running = start_distributor()
+
+    async def accepted(_session: Any) -> bool:
+        if isinstance(outcome, Problem):
+            raise outcome
+        return outcome
+
+    running.distributor.status.accepted = accepted  # type: ignore[method-assign]
+    capsys.readouterr()
+    assert connect_node(running).ended() == expected
+    wait_until(lambda: not running.distributor._streams)
+    assert events_for(capsys.readouterr().err, "edge-1") == [("stream_refused", expected[1])]
