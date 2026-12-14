@@ -351,6 +351,23 @@ def test_a_client_that_stalls_its_upload_never_ejects_a_healthy_endpoint(start_g
     assert len(events(gw, "endpoint_ejected", endpoint=only.address)) == 1, "the half-open stall was counted as a failure"
 
 
+def test_a_refused_connection_counts_for_a_request_with_a_body(start_gateway, controlled, port):
+    # The gateway reads a request body only once the upstream connection is open, so a POST whose
+    # connection is refused still has its body unread. That is no client's doing: it counts.
+    up, down = controlled("up"), controlled("down")
+    down.set("down")
+    pool = with_health(backend("pool", up.address, down.address), passive={"consecutive_failures": 1, "ejection_ms": 60000})
+    gw = start_gateway(make_config(port, [pool]))
+    with httpx.Client(timeout=10) as client:
+        statuses = [client.post(f"{gw.url}/api/p{i}", headers=HOST, content=b"x" * 100).status_code for i in range(8)]
+    # Round-robin up, down: the first failure ejects `down`, and every later POST goes to `up`.
+    assert statuses == [200, 502] + [200] * 6, statuses
+    ejected = wait_for(lambda: events(gw, "endpoint_ejected", endpoint=down.address))
+    assert len(ejected) == 1
+    assert (ejected[0]["reason"], ejected[0]["cause"], ejected[0]["ejections"]) == ("passive", "connect", 1)
+    assert up.requests("POST", prefix="/api/p") == 7
+
+
 def test_max_ejected_percent_keeps_the_oldest_ejected_endpoint_in_traffic(start_gateway, controlled, port):
     servers = [controlled(f"e{i}") for i in range(4)]
     pool = with_health(
