@@ -24,7 +24,7 @@ pub const METRICS_UNAVAILABLE: &str = "METRICS_UNAVAILABLE";
 const SIGNAL_UNAVAILABLE: &str = "SIGNAL_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced.
-const CAPABILITIES: [&str; 8] = [
+const CAPABILITIES: [&str; 11] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -33,6 +33,9 @@ const CAPABILITIES: [&str; 8] = [
     "local_rate_limit",
     "lua_plugins",
     "reload",
+    "metrics",
+    "log_level",
+    "total_deadline",
 ];
 
 /// Access log queue length; entries beyond it are dropped and counted.
