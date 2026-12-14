@@ -6,7 +6,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -61,8 +61,9 @@ fn unavailable(message: impl Into<String>) -> Problem {
 
 /// Binds the admin socket: the directory must exist and not be writable by
 /// every user; a stale socket file is replaced; a live socket or any other
-/// file is refused. Binds a temporary name, sets mode 0660, then renames it
-/// into place so the socket is never reachable with wider permissions.
+/// file is refused. Binds inside a private 0700 directory, sets mode 0660,
+/// then renames the socket into place, so it is never reachable by other
+/// users with wider permissions.
 pub fn bind(path: &Path) -> Result<AdminSocket, Problem> {
     let parent = path
         .parent()
@@ -105,28 +106,29 @@ pub fn bind(path: &Path) -> Result<AdminSocket, Problem> {
             )));
         }
     }
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(format!(".tmp.{}", std::process::id()));
-    let temporary = PathBuf::from(temporary);
-    if let Ok(meta) = std::fs::symlink_metadata(&temporary) {
-        if !meta.file_type().is_socket() {
-            return Err(unavailable(
-                "the admin socket's temporary path exists and is not a socket",
-            ));
-        }
-        let _ = std::fs::remove_file(&temporary);
+    // Bind inside a fresh 0700 directory next to the target, so nobody else
+    // can reach the socket while its mode still follows the umask (0777 &
+    // !umask); then chmod 0660 and rename it out. The directory's mode is
+    // fixed at creation and the umask can only clear bits of it.
+    let staging = parent.join(format!(".gatewayd-admin.{}", std::process::id()));
+    if std::fs::symlink_metadata(&staging).is_ok() {
+        // Left behind by an earlier process with this pid that died mid-bind.
+        let _ = std::fs::remove_dir_all(&staging);
     }
-    let listener = UnixListener::bind(&temporary)
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staging)
         .map_err(|e| unavailable(format!("cannot bind the admin socket: {}", e.kind())))?;
-    let finish = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o660))
-        .and_then(|()| std::fs::rename(&temporary, path));
-    if let Err(e) = finish {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(unavailable(format!(
-            "cannot bind the admin socket: {}",
-            e.kind()
-        )));
-    }
+    let temporary = staging.join("socket");
+    let bound = UnixListener::bind(&temporary).and_then(|listener| {
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o660))?;
+        std::fs::rename(&temporary, path)?;
+        Ok(listener)
+    });
+    let _ = std::fs::remove_file(&temporary);
+    let _ = std::fs::remove_dir(&staging);
+    let listener =
+        bound.map_err(|e| unavailable(format!("cannot bind the admin socket: {}", e.kind())))?;
     Ok(AdminSocket {
         listener,
         path: path.to_path_buf(),
@@ -531,6 +533,20 @@ mod tests {
         );
         drop(socket);
         assert!(!path.exists(), "the socket file is removed on drop");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn binding_leaves_no_staging_directory_behind() {
+        let dir = private_dir();
+        let path = dir.join("admin.sock");
+        let socket = bind(&path).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("admin.sock")]);
+        drop(socket);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
