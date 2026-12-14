@@ -265,6 +265,7 @@ def test_parse_accepts_a_well_formed_answer() -> None:
         pytest.param(answer(b'\xef\xbb\xbf{"a": 1}'), id="bom"),
         pytest.param(answer(b'{"a":' + b"[" * 200_000 + b"]" * 200_000 + b"}"), id="deeply-nested"),
         pytest.param(answer(b'{"a": ' + b"9" * 20_000 + b"}"), id="huge-integer"),
+        pytest.param(b"HTTP/1.1 200 OK\r\ncontent-length: " + b"9" * 5000 + b"\r\n\r\n{}", id="huge-content-length"),
     ],
 )
 def test_parse_refuses_malformed_answers_as_protocol_errors(raw: bytes) -> None:
@@ -423,3 +424,8 @@ def test_a_connect_timeout_is_unreachable_and_not_sent(monkeypatch) -> None:
     with pytest.raises(AdminError) as error:
         run(AdminClient(Path("/nowhere/admin.sock"), connect_timeout=0.1).status())
     assert error.value.kind == "unreachable" and error.value.sent is False
+
+
+def test_parse_accepts_a_zero_padded_length_of_any_size() -> None:
+    """Review N1: the length is compared as digits, so leading zeros (valid HTTP) never reach the int limit."""
+    assert _parse(b"HTTP/1.1 200 OK\r\ncontent-length: " + b"0" * 5000 + b"2\r\n\r\n{}").body == {}

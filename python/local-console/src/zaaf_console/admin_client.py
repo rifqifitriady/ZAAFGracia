@@ -139,7 +139,9 @@ def _parse(raw: bytes) -> AdminResponse:
             raise _protocol("The gateway answer uses unsupported encoding.")
     if len(lengths) != 1:  # missing, or two different values
         raise _protocol("The gateway answer is malformed.")
-    if int(next(iter(lengths))) != len(body):
+    length = next(iter(lengths)).lstrip(b"0") or b"0"
+    # Compared as digits, never converted when longer than the cap: `int()` refuses more than 4300 digits.
+    if len(length) > len(str(RESPONSE_CAP)) or int(length) != len(body):
         raise _protocol("The gateway answer was cut short.")
     try:
         payload = json.loads(body.decode("utf-8"), parse_constant=_reject_constant)

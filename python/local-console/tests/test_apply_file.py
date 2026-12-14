@@ -91,6 +91,78 @@ def test_failed_write_leaves_old_file_and_no_temp(tmp_path: Path, monkeypatch) -
     assert [p.name for p in f.path.parent.iterdir()] == ["gateway.json"]
 
 
+class _TempMetadata:
+    """Records fchmod/fchown/fsync on the temp file, and reports a foreign group for it so fchown runs."""
+
+    def __init__(self, monkeypatch, *, fail_fchown: bool = False) -> None:
+        import threading
+
+        self.calls: list[str] = []
+        self.temp_fds: set[int] = set()
+        me = threading.get_ident()  # threads left by other tests also call os.*: never record theirs
+        real_open, real_fstat = os.open, os.fstat
+        real_fchmod, real_fchown, real_fsync = os.fchmod, os.fchown, os.fsync
+
+        def mine() -> bool:
+            return threading.get_ident() == me
+
+        def opener(path, flags, mode=0o777, *, dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if mine() and str(path).endswith(".tmp"):
+                self.temp_fds.add(fd)
+            return fd
+
+        def fstat(fd):
+            info = real_fstat(fd)
+            if mine() and fd in self.temp_fds:
+                return type("Info", (), {"st_gid": info.st_gid + 1, "st_mode": info.st_mode})()
+            return info
+
+        def fchmod(fd, mode):
+            if mine():
+                self.calls.append("fchmod" if fd in self.temp_fds else "fchmod-other")
+            real_fchmod(fd, mode)
+
+        def fchown(fd, uid, gid):
+            if not mine():
+                return real_fchown(fd, uid, gid)
+            self.calls.append("fchown")
+            if fail_fchown:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return real_fchown(fd, uid, gid)  # the target's own group: the test cannot rely on a second one
+
+        def fsync(fd):
+            if mine():
+                self.calls.append("fsync-temp" if fd in self.temp_fds else "fsync-dir")
+            real_fsync(fd)
+
+        for name, fn in (("open", opener), ("fstat", fstat), ("fchmod", fchmod), ("fchown", fchown), ("fsync", fsync)):
+            monkeypatch.setattr(os, name, fn)
+
+
+def test_temp_metadata_is_set_before_the_one_fsync(tmp_path: Path, monkeypatch) -> None:
+    """Review N4: mode and group are copied first, then one fsync covers data and metadata, then the dir."""
+    f = live(tmp_path)
+    old = f.read()
+    recorder = _TempMetadata(monkeypatch)
+    assert f.replace(b'{"a":2}\n', expected_sha256=sha256_hex(old)) is True
+    monkeypatch.undo()
+    assert recorder.calls == ["fchmod", "fchown", "fsync-temp", "fsync-dir"]
+    assert f.read() == b'{"a":2}\n'
+
+
+def test_a_failed_fchown_leaves_the_old_file_and_no_temp(tmp_path: Path, monkeypatch) -> None:
+    """Review N4: the temp file is removed when copying the group fails."""
+    f = live(tmp_path)
+    old = f.read()
+    recorder = _TempMetadata(monkeypatch, fail_fchown=True)
+    with pytest.raises(ApplyFileError) as error:
+        f.replace(b'{"a":2}\n', expected_sha256=sha256_hex(old))
+    monkeypatch.undo()
+    assert error.value.code == "file_write_failed" and "fsync-temp" not in recorder.calls
+    assert f.read() == old and [p.name for p in f.path.parent.iterdir()] == ["gateway.json"]
+
+
 def test_history_keeps_newest_twenty_and_dedups(tmp_path: Path) -> None:
     history = History(tmp_path / "state")
     ids = [history.save(f'{{"n":{i}}}\n'.encode(), now_ms=1_000_000 + i) for i in range(25)]
@@ -133,15 +205,17 @@ def test_clock_stepping_backwards_never_prunes_the_new_revision(tmp_path: Path) 
 
 
 def test_prune_never_deletes_the_given_id_even_when_it_sorts_last(tmp_path: Path) -> None:
+    """U3 fixes 1-2 review N3: the revision must be one `list()` accepts, or the guard is never exercised."""
     history = History(tmp_path / "state")
     for i in range(25):
         history.save(f'{{"n":{i}}}\n'.encode(), now_ms=1_000_000 + i)
-    oldest_id = "0000000000001-" + "a" * 12
-    # simulate a revision that sorts last but is the one just saved
     data = b'{"x":1}\n'
+    oldest_id = f"0000000000001-{sha256_hex(data)[:12]}"  # hash-valid, and older than every other revision
     (history._dir / f"{oldest_id}.json").write_bytes(data)
+    assert history.list()[-1].history_id == oldest_id and len(history.list()) == 21
     history._prune(oldest_id)
-    assert (history._dir / f"{oldest_id}.json").exists()
+    kept = [e.history_id for e in history.list()]
+    assert oldest_id in kept and len(kept) == 20
 
 
 def test_history_floor_is_five_even_when_asked_for_fewer(tmp_path: Path) -> None:
@@ -190,8 +264,43 @@ def test_stale_history_temp_files_are_removed_at_start(tmp_path: Path) -> None:
     history = History(tmp_path / "state")
     stale = history._dir / ".0000000001000-aaaaaaaaaaaa.deadbeef.tmp"
     stale.write_bytes(b"{")
+    old = stale.stat().st_mtime - 3600
+    os.utime(stale, (old, old))
     History(tmp_path / "state")
     assert not stale.exists()
+
+
+def test_a_fresh_temp_file_is_left_to_the_save_that_owns_it(tmp_path: Path) -> None:
+    """Review N5: a second History on the same dir must not delete a temp file mid-save."""
+    history = History(tmp_path / "state")
+    fresh = history._dir / ".0000000001000-aaaaaaaaaaaa.feedface.tmp"
+    fresh.write_bytes(b"{")
+    History(tmp_path / "state")
+    assert fresh.exists()
+
+
+def test_a_fifo_in_the_history_dir_never_blocks(tmp_path: Path) -> None:
+    """Review N2: History.load opens with O_NONBLOCK and requires a regular file."""
+    import threading
+
+    history = History(tmp_path / "state")
+    good = history.save(b'{"a":1}\n', now_ms=1_000)
+    fifo_id = "0000000003000-" + "c" * 12
+    os.mkfifo(history._dir / f"{fifo_id}.json")
+    outcome: dict = {}
+
+    def work() -> None:
+        try:
+            history.load(fifo_id)
+        except ApplyFileError as error:
+            outcome["load"] = error.code
+        outcome["list"] = [e.history_id for e in history.list()]
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(5)
+    assert not worker.is_alive(), "History blocked on a FIFO"
+    assert outcome == {"load": "history_corrupt", "list": [good]}
 
 
 def test_history_files_are_private(tmp_path: Path) -> None:
