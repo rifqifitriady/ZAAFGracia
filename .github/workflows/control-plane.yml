@@ -1,0 +1,98 @@
+name: control-plane
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "python/control-plane/**"
+      - "apps/gatewayd/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "contracts/config/**"
+      - "examples/standalone/**"
+      - ".github/workflows/control-plane.yml"
+  pull_request:
+    paths:
+      - "python/control-plane/**"
+      - "apps/gatewayd/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "contracts/config/**"
+      - "examples/standalone/**"
+      - ".github/workflows/control-plane.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: control-plane-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  OPENSSL_NO_VENDOR: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  control-plane:
+    name: Control plane (Linux amd64, PostgreSQL 17)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        # postgres:17 (17.12), image built 2026-11-24; digest of the multi-arch index, re-checked 2026-12-14.
+        image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+        env:
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake libssl-dev pkg-config python3-venv
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustc "+$RUST_TOOLCHAIN" -Vv
+      # Restores the crate registry and the release build of gatewayd, so a warm run rebuilds only
+      # what changed instead of a cold Pingora build. Caches written by a pull request stay scoped
+      # to that pull request; main's cache is written only by runs on main.
+      - name: Cache cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: control-plane-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            control-plane-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Build gatewayd
+        run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
+      - name: Install the control plane (hash-checked)
+        working-directory: python/control-plane
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements.lock
+          .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+      - name: Tests (PostgreSQL 17, real gatewayd)
+        working-directory: python/control-plane
+        env:
+          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres password=ci-only-password dbname=postgres"
+          ZAAF_GATEWAYD: ${{ github.workspace }}/target/release/gatewayd
+        run: .venv/bin/python -m pytest -q

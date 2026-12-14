@@ -25,7 +25,7 @@ Scope: v0.2 (milestone M2, managed mode) starts with two parallel tracks: **C1**
 
 Files: `python/control-plane/{pyproject.toml,requirements.lock,requirements-build.in,README.md}`, `src/gateway_control/{app,cli,settings,auth,rbac,validate,publish,audit,problems,logs}.py`, `src/gateway_control/store/{pool,sets,drafts,validations,revisions,roles,audit,outbox,migrate}.py`, `src/gateway_control/migrations/0001_initial.sql` (package data, so an installed service can migrate itself), `tests/`.
 
-**CLI.** `gateway-control serve --config FILE` and `gateway-control migrate --config FILE [--check]`. Exit codes mirror `gatewayd`: 0 ok, 1 `--check` found pending migrations, 2 invalid config or arguments, 3 database unreachable within 10 s or schema not at the latest migration (`serve` never migrates by itself).
+**CLI.** `gateway-control serve --config FILE` and `gateway-control migrate --config FILE [--check]`. Exit codes mirror `gatewayd`: 0 ok, 1 `--check` found pending migrations, 2 invalid config or arguments, 3 database unreachable within 10 s, schema not at the latest migration, any other database error (`database_error: <class> (SQLSTATE …)`, never the server message or DSN) or an unknown recorded migration (`migration_unknown`) (`serve` never migrates by itself).
 
 **Config file** (JSON, read once at startup, unknown keys rejected, exit 2 on any error):
 
@@ -111,7 +111,7 @@ Response 200 (also when invalid; invalidity is a result, not a request error): `
 **`PUT …/draft`** (editor). Body `{"document": <JSON object>}`. Canonicalise (§5.2), then `UPDATE drafts … WHERE set_id = $1 AND version = $2` setting `version + 1`; zero rows is 412. The audit row (`draft.update`) is in the same transaction. 200 `{version, content_sha256, updated_by, updated_at}` with the new `ETag`. A write neither validates nor invalidates anything.
 
 **`POST …/publish`** (publisher). Header `If-Match: "<current generation>"` (`"0"` before the first publish). Body `{"draft_version": <int>}`, required, so the publisher publishes the version they reviewed. One transaction, `READ COMMITTED`, `SET LOCAL lock_timeout = '5s'`, `SET LOCAL statement_timeout = '10s'`:
-1. `SELECT … FROM deployment_sets WHERE id = $1 FOR UPDATE`. Lock timeout gives 503 `set_busy` with `Retry-After: 1`.
+1. `SELECT … FROM deployment_sets WHERE id = $1 FOR NO KEY UPDATE` (serialises publishes of the set without blocking the `FOR KEY SHARE` locks that foreign-key checks from draft, validation and audit writes take; controller decision 2026-12-14). Lock timeout gives 503 `set_busy` with `Retry-After: 1`. A `statement_timeout` anywhere in a request gives 503 `database_timeout` with `Retry-After: 1`, never 500.
 2. Current generation ≠ `If-Match` → 412 `generation_conflict`.
 3. Read the draft; `version` ≠ `draft_version` → 412 `version_conflict`; NULL document → 409 `draft_empty`.
 4. Compute `content_sha256` of the draft bytes; no `validations` row for `(set_id, sha, current gatewayd_version)` with `valid = true` → 409 `not_validated` (a passing result from an older or newer `gatewayd` does not count: after a `gatewayd` upgrade the draft must be validated again; owner decision 2026-12-14).
@@ -138,7 +138,7 @@ Response 200 (also when invalid; invalidity is a result, not a request error): `
 | `PUT /role-assignments` | admin of the scope | Body `{subject, set_id: uuid \| null, role}`; upsert; 200. Global rows need global admin; set rows need admin on that set. |
 | `DELETE /role-assignments?subject=…[&set_id=…]` | admin of the scope | Omitted `set_id` means the global row. 204; absent row 404 `role_assignment_not_found`. |
 
-**Errors.** Every error is `application/problem+json` `{type: "about:blank", title, status, code, request_id, errors?: [{code, pointer, message}]}`; `pointer` is an RFC 6901 pointer into the request body. Codes beyond those named above: 401 `authentication_required`, `invalid_token`; 403 `forbidden`; 404 `not_found`; 405 `method_not_allowed`; 413 `payload_too_large`; 415 `unsupported_media_type`; 422 `request_invalid`; 500 `internal` (generic title; details only in the log); 503 `database_unavailable`, `idp_unavailable`.
+**Errors.** Every error is `application/problem+json` `{type: "about:blank", title, status, code, request_id, errors?: [{code, pointer, message}]}`; `pointer` is an RFC 6901 pointer into the request body. Codes beyond those named above: 401 `authentication_required`, `invalid_token`; 403 `forbidden`; 404 `not_found`; 405 `method_not_allowed`; 413 `payload_too_large`; 415 `unsupported_media_type`; 422 `request_invalid`; 500 `internal` (generic title; details only in the log); 503 `database_unavailable`, `idp_unavailable`, `database_timeout` (a `statement_timeout`, or a `lock_timeout` outside the publish set lock; `Retry-After: 1`). `set_busy` is only the publish set-lock timeout.
 
 **HTTP rules.**
 - Request body cap 4 MiB (4,194,304 bytes): a larger `Content-Length` is refused before reading, and a streamed body is cut at the cap; both give 413 `payload_too_large`.
@@ -198,7 +198,7 @@ New `.github/workflows/control-plane.yml`, hardened like the others:
 - **Hardening:** `permissions: contents: read`; actions pinned by full commit SHA; `actions/checkout` with `persist-credentials: false`; a concurrency group with `cancel-in-progress`.
 - **Job:** `ubuntu-24.04`, `timeout-minutes: 30`. Service container `postgres:17`, pinned by image digest when the workflow is written, with a health check and a CI-only password.
 - **Steps:**
-  1. Build `gatewayd` with Rust 1.99.1 (`cargo build --release --locked -p gatewayd`).
+  1. Build `gatewayd` with Rust 1.99.1 (`cargo build --release --locked -p gatewayd`), after restoring a cargo cache (registry and `target/`, `actions/cache` pinned by SHA, keyed on the toolchain and `Cargo.lock`) so the job stays well inside its 30 minutes.
   2. Install with `--require-hashes --only-binary=:all:`.
   3. Run `pytest -q` with `GATEWAY_CONTROL_TEST_DSN` and `ZAAF_GATEWAYD` set.
 
@@ -210,7 +210,7 @@ New `.github/workflows/control-plane.yml`, hardened like the others:
   - IP C1 asks for a "source ownership conflict stays 409" test. In C1 every set is owned by the control plane and no other source exists, so that test moves to C2, where a node with a file-owned config can enrol.
   - `PROJECT_STRUCTURE.md` lists `python/control-plane/migrations/0001_initial.sql` and module names `models`, `repository` and `publication`. C1 uses `src/gateway_control/migrations/`, `store/` and `publish.py`, and updates `PROJECT_STRUCTURE.md`.
 - **Risks:**
-  - Validation results are tied to content, not to the `gatewayd` version. After a `gatewayd` upgrade an old pass still counts until someone re-validates. The node's own prepare (C2 NACK) stays the final authority.
+  - Validation results are tied to the content and to the `gatewayd` version that ran the check (owner decision 2026-12-14): after a `gatewayd` upgrade a draft must be validated again before publish. The validator's version can still differ from a node's `gatewayd`; the node's own prepare (C2 NACK) stays the final authority.
   - `gatewayd check` is static: it cannot see certificate, CA or plugin files on nodes, so a validated revision can still be rejected by a node.
   - The copied runner can drift from U2. Mitigation: both copies carry the same tests for timeout, output cap and temp-dir cleanup.
   - Overrides can only raise roles, so an IdP misconfiguration that grants `admin` cannot be corrected inside the control plane.

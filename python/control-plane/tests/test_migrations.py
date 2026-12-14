@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+import uuid
+from pathlib import Path
+
+import psycopg
+import pytest
+from conftest import PgServer
+
+from gateway_control.store.migrate import Migration, MigrationError, load_migrations, migrate, pending
+
+TABLES = {"deployment_sets", "drafts", "validations", "revisions", "audit_log", "outbox", "role_assignments", "schema_migrations"}
+
+
+def connect(dsn: str) -> psycopg.Connection:
+    return psycopg.connect(dsn, autocommit=True)
+
+
+def test_the_package_ships_0001_initial() -> None:
+    migrations = load_migrations()
+    assert [(m.version, m.name) for m in migrations] == [(1, "initial")]
+    assert len(migrations[0].sha256) == 64
+
+
+def test_fresh_apply_then_rerun_is_a_no_op(empty_database: str) -> None:
+    with connect(empty_database) as conn:
+        assert [m.version for m in pending(conn, load_migrations())] == [1]
+        assert migrate(conn, load_migrations()) == [1]
+        assert migrate(conn, load_migrations()) == []
+        assert pending(conn, load_migrations()) == []
+        tables = {r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")}
+        recorded = conn.execute("SELECT version, name, sha256 FROM schema_migrations").fetchall()
+    assert tables == TABLES
+    assert recorded == [(1, "initial", load_migrations()[0].sha256)]
+
+
+def test_a_changed_migration_is_refused(empty_database: str) -> None:
+    original = load_migrations()
+    tampered = [Migration(1, "initial", original[0].sql + "\n-- edited\n", hashlib.sha256(b"edited").hexdigest())]
+    with connect(empty_database) as conn:
+        migrate(conn, original)
+        with pytest.raises(MigrationError) as error:
+            migrate(conn, tampered)
+        assert error.value.code == "migration_checksum_mismatch"
+        with pytest.raises(MigrationError):
+            pending(conn, tampered)
+
+
+def test_a_failing_migration_rolls_back_alone(empty_database: str) -> None:
+    broken = [*load_migrations(), Migration(2, "broken", "CREATE TABLE later (id int); SELECT 1/0;", "0" * 64)]
+    with connect(empty_database) as conn:
+        with pytest.raises(psycopg.errors.DivisionByZero):
+            migrate(conn, broken)
+        assert [r[0] for r in conn.execute("SELECT version FROM schema_migrations")] == [1]
+        assert conn.execute("SELECT to_regclass('later')").fetchone() == (None,)
+
+
+def test_concurrent_runners_serialise(empty_database: str) -> None:
+    results: list[list[int]] = []
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def runner() -> None:
+        try:
+            with connect(empty_database) as conn:
+                barrier.wait()
+                results.append(migrate(conn, load_migrations()))
+        except BaseException as error:  # noqa: BLE001 - reported below
+            errors.append(error)
+
+    threads = [threading.Thread(target=runner) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert errors == []
+    assert sorted(results) == [[], [1]]
+
+
+def test_migrate_needs_an_autocommit_connection(empty_database: str) -> None:
+    with psycopg.connect(empty_database) as conn:  # autocommit off
+        with pytest.raises(ValueError, match="autocommit"):
+            migrate(conn, load_migrations())
+        assert conn.execute("SELECT to_regclass('schema_migrations')").fetchone() == (None,)  # nothing ran, no lock taken
+
+
+class _UnlockFails:
+    """A connection whose advisory unlock fails, as when the connection dropped mid-migration."""
+
+    def __init__(self, conn: psycopg.Connection) -> None:
+        self._conn = conn
+        self.autocommit = conn.autocommit
+
+    def execute(self, query: object, *args: object, **kwargs: object) -> psycopg.Cursor:
+        if isinstance(query, str) and "pg_advisory_unlock" in query:
+            raise psycopg.OperationalError("the connection is lost")
+        return self._conn.execute(query, *args, **kwargs)  # type: ignore[arg-type]
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._conn, name)
+
+
+def test_a_failed_unlock_never_hides_the_original_error(empty_database: str) -> None:
+    broken = [*load_migrations(), Migration(2, "broken", "SELECT 1/0;", "0" * 64)]
+    with connect(empty_database) as conn:
+        with pytest.raises(psycopg.errors.DivisionByZero):
+            migrate(_UnlockFails(conn), broken)  # type: ignore[arg-type]
+
+
+def test_a_failed_unlock_after_success_is_not_an_error(empty_database: str) -> None:
+    with connect(empty_database) as conn:
+        assert migrate(_UnlockFails(conn), load_migrations()) == [1]  # type: ignore[arg-type]
+
+
+def test_a_dropped_connection_raises_the_connection_error(empty_database: str) -> None:
+    drop = Migration(2, "drop", "SELECT pg_terminate_backend(pg_backend_pid());", "0" * 64)
+    with connect(empty_database) as conn:
+        with pytest.raises(psycopg.OperationalError):
+            migrate(conn, [*load_migrations(), drop])
+
+
+def test_the_lock_is_released_after_a_failure(empty_database: str) -> None:
+    broken = [*load_migrations(), Migration(2, "broken", "SELECT 1/0;", "0" * 64)]
+    with connect(empty_database) as first, connect(empty_database) as second:
+        with pytest.raises(psycopg.errors.DivisionByZero):
+            migrate(first, broken)
+        assert second.execute("SELECT pg_try_advisory_lock(7302021401)").fetchone() == (True,)
+
+
+def test_load_migrations_reads_a_directory(tmp_path: Path) -> None:
+    (tmp_path / "0002_second.sql").write_text("SELECT 2;")
+    (tmp_path / "0001_first.sql").write_text("SELECT 1;")
+    (tmp_path / "notes.txt").write_text("ignored")
+    assert [m.name for m in load_migrations(tmp_path)] == ["first", "second"]
+
+
+# --- triggers ------------------------------------------------------------------------------------
+
+
+def _set(conn: psycopg.Connection) -> uuid.UUID:
+    row = conn.execute("INSERT INTO deployment_sets (name) VALUES (%s) RETURNING id", (f"s-{uuid.uuid4().hex[:8]}",)).fetchone()
+    assert row is not None
+    conn.execute("INSERT INTO drafts (set_id) VALUES (%s)", (row[0],))
+    return row[0]
+
+
+def _revision(conn: psycopg.Connection, set_id: uuid.UUID, generation: int, document: bytes | None = None, sha: bytes | None = None) -> None:
+    document = document if document is not None else b'{"generation":%d}' % generation
+    conn.execute(
+        """INSERT INTO revisions (set_id, generation, content_sha256, document, published_by, draft_version)
+           VALUES (%s, %s, %s, %s, 'test', 1)""",
+        (set_id, generation, sha if sha is not None else hashlib.sha256(document).digest(), document),
+    )
+
+
+def test_generations_must_be_gapless(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        for wrong in (0, 2):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                _revision(conn, set_id, wrong)
+        _revision(conn, set_id, 1)
+        with pytest.raises(psycopg.errors.CheckViolation):
+            _revision(conn, set_id, 3)
+        with pytest.raises(psycopg.errors.CheckViolation):
+            _revision(conn, set_id, 1)
+        _revision(conn, set_id, 2)
+        other = _set(conn)
+        _revision(conn, other, 1)  # generations are per set
+        assert conn.execute("SELECT generation FROM revisions WHERE set_id = %s ORDER BY 1", (set_id,)).fetchall() == [(1,), (2,)]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE revisions SET published_by = 'mallory'",
+        "DELETE FROM revisions",
+        "TRUNCATE revisions CASCADE",
+        "UPDATE audit_log SET actor = 'mallory'",
+        "DELETE FROM audit_log",
+        "TRUNCATE audit_log",
+    ],
+)
+def test_revisions_and_audit_are_append_only(database: str, statement: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        _revision(conn, set_id, 1)
+        conn.execute(
+            "INSERT INTO audit_log (actor, action, result, request_id) VALUES ('a', 'draft.update', 'ok', %s)",
+            (uuid.uuid4(),),
+        )
+        with pytest.raises(psycopg.errors.RestrictViolation):
+            conn.execute(statement)
+        assert conn.execute("SELECT count(*) FROM revisions").fetchone() == (1,)
+        assert conn.execute("SELECT count(*) FROM audit_log").fetchone() == (1,)
+
+
+def test_one_global_and_one_set_override_per_subject(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        insert = "INSERT INTO role_assignments (subject, set_id, role, granted_by) VALUES ('bob', %s, 'editor', 'root')"
+        conn.execute(insert, (None,))
+        conn.execute(insert, (set_id,))
+        for scope in (None, set_id):
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                conn.execute(insert, (scope,))
+
+
+# --- hardening that cannot be added after release (M5) -------------------------------------------
+
+
+def test_a_set_cannot_be_renamed_or_re_keyed(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        name = conn.execute("SELECT name FROM deployment_sets WHERE id = %s", (set_id,)).fetchone()
+        assert name is not None
+        with pytest.raises(psycopg.errors.RestrictViolation, match="immutable"):
+            conn.execute("UPDATE deployment_sets SET name = 'renamed' WHERE id = %s", (set_id,))
+        with pytest.raises(psycopg.errors.RestrictViolation, match="immutable"):
+            conn.execute("UPDATE deployment_sets SET id = gen_random_uuid() WHERE id = %s", (set_id,))
+        conn.execute("UPDATE deployment_sets SET name = name WHERE id = %s", (set_id,))  # a no-op is not a rename
+        conn.execute("UPDATE deployment_sets SET created_at = now() WHERE id = %s", (set_id,))
+        assert conn.execute("SELECT name FROM deployment_sets WHERE id = %s", (set_id,)).fetchone() == name
+
+
+def test_a_revision_sha_must_be_the_sha256_of_its_document(database: str) -> None:
+    document = b'{"routes":[]}'
+    with connect(database) as conn:
+        set_id = _set(conn)
+        for wrong in (hashlib.sha256(b"other").digest(), b"\x00" * 32):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                _revision(conn, set_id, 1, document, wrong)
+        _revision(conn, set_id, 1, document)
+        stored = conn.execute("SELECT content_sha256 = sha256(document) FROM revisions WHERE set_id = %s", (set_id,)).fetchone()
+        assert stored == (True,)
+
+
+# --- the test cluster (M6) -----------------------------------------------------------------------
+
+
+def test_the_cluster_the_tests_start_has_no_tcp_listener(pg: PgServer) -> None:
+    """With GATEWAY_CONTROL_TEST_DSN (CI) the server is the postgres:17 service, not ours to judge."""
+    if not pg.started_here:
+        assert os.environ.get("GATEWAY_CONTROL_TEST_DSN")
+        return
+    with pg.admin() as conn:
+        assert conn.execute("SHOW listen_addresses").fetchone() == ("",)
+        assert conn.execute("SELECT inet_server_addr()").fetchone() == (None,)  # we are on the Unix socket
+        socket_dir = conn.execute("SHOW unix_socket_directories").fetchone()
+    assert socket_dir is not None and oct(os.stat(socket_dir[0]).st_mode & 0o777) == "0o700"
+    assert pg.admin_dsn.startswith("host=/")
+
+
+# --- constraints Tasks 5-8 rely on (M6) ----------------------------------------------------------
+
+
+def test_a_validation_is_per_set_sha_and_gatewayd_version(database: str) -> None:
+    sha = hashlib.sha256(b"doc").digest()
+    insert = "INSERT INTO validations (set_id, content_sha256, gatewayd_version, valid, errors) VALUES (%s, %s, %s, true, '[]')"
+    with connect(database) as conn:
+        set_id = _set(conn)
+        conn.execute(insert, (set_id, sha, "gatewayd 0.1.0"))
+        conn.execute(insert, (set_id, sha, "gatewayd 0.2.0"))  # same document, another gatewayd: its own row
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            conn.execute(insert, (set_id, sha, "gatewayd 0.1.0"))
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(insert, (set_id, sha, ""))
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(insert, (set_id, b"short", "gatewayd 0.3.0"))
+        too_many = "INSERT INTO validations (set_id, content_sha256, gatewayd_version, valid, errors) VALUES (%s, %s, 'v', false, %s::jsonb)"
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(too_many, (set_id, sha, json.dumps([{"code": "x"}] * 201)))
+        conn.execute(too_many, (set_id, hashlib.sha256(b"other").digest(), json.dumps([{"code": "x"}] * 200)))
+
+
+def test_the_outbox_follows_revisions(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        insert = "INSERT INTO outbox (set_id, generation) VALUES (%s, %s)"
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            conn.execute(insert, (set_id, 1))  # no such revision
+        _revision(conn, set_id, 1)
+        conn.execute(insert, (set_id, 1))
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            conn.execute(insert, (set_id, 1))
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            conn.execute(insert, (uuid.uuid4(), 1))
+
+
+def test_outbox_rows_are_never_deleted(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        _revision(conn, set_id, 1)
+        conn.execute("INSERT INTO outbox (set_id, generation) VALUES (%s, 1)", (set_id,))
+        with pytest.raises(psycopg.errors.RestrictViolation, match="outbox rows are never deleted"):
+            conn.execute("DELETE FROM outbox")
+        with pytest.raises(psycopg.errors.RestrictViolation, match="outbox rows are never deleted"):
+            conn.execute("TRUNCATE outbox")
+        conn.execute("UPDATE outbox SET delivered_at = now()")  # marking delivered is still allowed
+        assert conn.execute("SELECT count(*) FROM outbox WHERE delivered_at IS NOT NULL").fetchone() == (1,)
