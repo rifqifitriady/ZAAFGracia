@@ -31,6 +31,10 @@ pub const MAX_CONNECTIONS: usize = 8;
 /// unread data makes Linux reset the connection, which can discard the reply.
 const LINGER: Duration = Duration::from_secs(1);
 const LINGER_BYTES: usize = 64 * 1024;
+/// The accept thread's own drain after a `busy` reply: what has already
+/// arrived, at most this many bytes and this long.
+const BUSY_DRAIN_BYTES: usize = 4 * 1024;
+const BUSY_DRAIN: Duration = Duration::from_millis(50);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -184,8 +188,17 @@ fn accept_loop(listener: UnixListener, state: Arc<AdminState>) {
                 stream.write_all(&problem(503, "busy", "too many admin connections", &[]).bytes());
             let _ = stream.shutdown(Shutdown::Write);
             if stream.set_nonblocking(true).is_ok() {
+                // Bounded by bytes and time: a client that keeps streaming
+                // must not hold the accept thread.
                 let mut sink = [0u8; 1024];
-                while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+                let mut drained = 0;
+                let until = Instant::now() + BUSY_DRAIN;
+                while drained < BUSY_DRAIN_BYTES && Instant::now() < until {
+                    match stream.read(&mut sink) {
+                        Ok(n) if n > 0 => drained += n,
+                        _ => break,
+                    }
+                }
             }
             continue;
         }
