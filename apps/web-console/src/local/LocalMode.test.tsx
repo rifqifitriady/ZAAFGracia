@@ -341,7 +341,7 @@ describe('local console mode', () => {
         return { records: [] };
       }
       async adoptLive() {
-        return { operation_id: 'x', sha256: 'c'.repeat(64), audit_id: 1 };
+        return { operation_id: '00000000-0000-4000-8000-000000000009', kind: 'adopt' as const, sha256: 'c'.repeat(64), audit_id: 1, warnings: [] };
       }
     }
     const { user } = renderApp('/', new ClassApi());

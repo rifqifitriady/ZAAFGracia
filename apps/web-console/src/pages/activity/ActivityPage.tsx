@@ -10,7 +10,7 @@ import { PageHeader } from '../../ui/PageHeader';
 
 const t = strings.activity;
 const KINDS = ['apply', 'rollback', 'adopt_base', 'apply_refused', 'reauth_failed'];
-const STATES = ['active', 'rejected', 'restart_pending', 'unverified', 'unknown', 'inconsistent'];
+const STATES = ['active', 'rejected', 'restart_pending', 'unverified', 'unknown', 'inconsistent', 'refused'];
 
 const label = (map: Record<string, string>, key: string) => (Object.hasOwn(map, key) ? map[key]! : key);
 
@@ -136,6 +136,7 @@ export function ActivityPage() {
                   <th scope="col">{t.columns.user}</th>
                   <th scope="col">{t.columns.state}</th>
                   <th scope="col">{t.columns.generation}</th>
+                  <th scope="col">{t.columns.duration}</th>
                 </tr>
               </thead>
               <tbody>
@@ -146,6 +147,7 @@ export function ActivityPage() {
                     <td>{record.user ?? '—'}</td>
                     <td>{result(record)}</td>
                     <td>{`${record.generation_before ?? '—'} → ${record.generation_after ?? '—'}`}</td>
+                    <td>{typeof record.duration_ms === 'number' ? t.duration(record.duration_ms) : '—'}</td>
                   </tr>
                 ))}
               </tbody>

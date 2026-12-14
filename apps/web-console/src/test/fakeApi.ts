@@ -56,6 +56,7 @@ export function applyResult(overrides: Partial<ApplyResult> = {}): ApplyResult {
     problems: [],
     file_reverted: false,
     audit_id: 7,
+    restore_history_id: null,
     ...overrides,
   };
 }
@@ -96,7 +97,13 @@ export function fakeApi(overrides: Partial<ConsoleApi> = {}) {
     rollback: vi.fn<ConsoleApi['rollback']>(async () => applyResult({ kind: 'rollback' })),
     getHistory: vi.fn<ConsoleApi['getHistory']>(async () => ({ applied_seq: 2, entries: [] })),
     getActivity: vi.fn<ConsoleApi['getActivity']>(async () => ({ records: [] })),
-    adoptLive: vi.fn<ConsoleApi['adoptLive']>(async () => ({ operation_id: 'x', sha256: 'c'.repeat(64), audit_id: 8 })),
+    adoptLive: vi.fn<ConsoleApi['adoptLive']>(async (_seq, operationId) => ({
+      operation_id: operationId,
+      kind: 'adopt' as const,
+      sha256: 'c'.repeat(64),
+      audit_id: 8,
+      warnings: [],
+    })),
   };
   return Object.assign(api, overrides);
 }

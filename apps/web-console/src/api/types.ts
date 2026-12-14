@@ -10,7 +10,8 @@ export interface SessionInfo {
 export interface ApplyCapability {
   enabled: boolean;
   /** Null when enabled. Server reasons: not_configured, gateway_unreachable, socket_permission_denied,
-   * gateway_not_ready, live_config_drift, live_file_mismatch, restart_pending, inconsistent. */
+   * gateway_not_ready, live_config_drift, live_file_mismatch, restart_pending, inconsistent; newer servers
+   * also apply_in_progress and applied_state_invalid. Any other reason gets neutral copy. */
   reason: string | null;
 }
 
@@ -94,7 +95,17 @@ export interface DiffResponse {
   restart_required?: Problem[];
 }
 
-/** gatewayd `GET /v1/status` as relayed by the console (field names: verify against merged V6). */
+/** One gatewayd listener in `/v1/status` (V6 `admin.rs`: `[{ id, address }]`). */
+export interface RuntimeListener {
+  id: string;
+  address: string;
+}
+
+/**
+ * gatewayd `GET /v1/status` as relayed by the console (V6 `admin.rs` `status()`). When gatewayd answers
+ * with a non-200 the console still sends the object, with all ten fields null: never read `status !==
+ * null` as "there is data".
+ */
 export interface RuntimeStatus {
   version: string | null;
   generation: number | null;
@@ -102,7 +113,7 @@ export interface RuntimeStatus {
   activated_at_ms: number | null;
   ready: boolean | null;
   shutting_down: boolean | null;
-  listeners: unknown;
+  listeners: RuntimeListener[] | null;
   retained_generations: Array<{ generation: number; pinned: number; draining: boolean }> | null;
   last_reload: { at_ms: number; trigger: string; result: string; problems: Problem[] } | null;
   capabilities: string[] | null;
@@ -111,9 +122,24 @@ export interface RuntimeStatus {
 export interface RuntimeFlags {
   drift: boolean;
   file_ahead_of_runtime: boolean;
+  /** Clears itself once the restarted gateway serves the written file; key on this, never on `applied.status`. */
   restart_pending: boolean;
   inconsistent: boolean;
+  /** Can be true together with `inconsistent` (file restored by hand, not adopted yet): `inconsistent` wins. */
   in_sync: boolean;
+  /** Newer servers: an apply, rollback or adopt is running, so drift and file-ahead are not reported. */
+  apply_in_progress?: boolean;
+}
+
+/** What the console last applied (`STATE_DIR/applied.json`). */
+export interface AppliedState {
+  seq: number;
+  sha256: string;
+  /** `ok | restart_pending | inconsistent`. */
+  status: string;
+  applied_at_ms: number;
+  /** Null when the revision is not in history. While `inconsistent`, the revision to restore. */
+  history_id: string | null;
 }
 
 export interface RuntimeSnapshot {
@@ -123,8 +149,13 @@ export interface RuntimeSnapshot {
   reasons: string[];
   status: RuntimeStatus | null;
   live_sha256: string | null;
-  applied: { seq: number; sha256: string; status: string; applied_at_ms: number; history_id: string } | null;
+  /**
+   * Null when nothing was applied yet, and also when `applied.json` cannot be read; the second case
+   * comes with `flags.drift` true and Adopt cannot work (it answers 500 `applied_state_invalid`).
+   */
+  applied: AppliedState | null;
   flags: RuntimeFlags;
+  /** True in the one snapshot that noticed a gatewayd restart; the browser keeps showing it for 15 s. */
   restarted: boolean;
 }
 
@@ -136,21 +167,39 @@ export interface RuntimeResponse {
 
 export type ApplyState = 'active' | 'rejected' | 'restart_pending' | 'unverified' | 'unknown' | 'inconsistent';
 
-/** POST /api/console/apply and /rollback (always 200 once the file was written; `state` is the truth). */
+/**
+ * POST /api/console/apply and /rollback (always 200 once the file was written; `state` is the truth).
+ * A result rebuilt from the audit log (after a console restart) has empty `warnings`, problems with an
+ * empty `message`, `changed: null` and `restore_history_id: null`.
+ */
 export interface ApplyResult {
   operation_id: string;
   kind: 'apply' | 'rollback';
   state: ApplyState;
+  /** Contract §5 codes, plus `interrupted` (the console stopped mid-operation and settled it on restart). */
   code: string | null;
   draft_version: number | null;
   sha256: string;
   previous_sha256: string;
   generation: { before: number | null; after: number | null };
   changed: boolean | null;
-  warnings: unknown[];
+  /** Console codes (live_write_not_durable, audit_write_failed, applied_state_not_saved) or gatewayd's. */
+  warnings: Problem[];
   problems: Problem[];
   file_reverted: boolean;
-  audit_id: number;
+  /** Null when the outcome could not be written to the audit log (with the warning audit_write_failed). */
+  audit_id: number | null;
+  /** On `inconsistent`: the revision to restore to the live file. Null otherwise, or when rebuilt. */
+  restore_history_id: string | null;
+}
+
+/** POST /api/console/adopt-live: the live file became the applied revision. */
+export interface AdoptResult {
+  operation_id: string;
+  kind: 'adopt';
+  sha256: string;
+  audit_id: number | null;
+  warnings: Problem[];
 }
 
 export interface ApplyOptions {
@@ -173,19 +222,36 @@ export interface HistoryResponse {
   entries: HistoryEntry[];
 }
 
+/** An audit record's state: a terminal ApplyState, or `refused` (a write-time refusal, newer servers). */
+export type ActivityState = ApplyState | 'refused';
+
+/** One line of `STATE_DIR/audit.jsonl` (spec §3.5); fields depend on `kind` and `phase`. */
 export interface ActivityRecord {
   seq: number;
   ts_ms: number;
+  /** apply, rollback, adopt_base, apply_refused, reauth_failed. */
   kind: string;
+  /** `started` / `finished` for apply and rollback; `single` for adopt_base, apply_refused, reauth_failed. */
   phase?: string;
-  state?: string;
+  state?: ActivityState;
+  /** A §5 code, a refusal code, or `interrupted` on records the console settled after a restart. */
   code?: string | null;
   user?: string;
+  /** Absent on reauth_failed. */
   operation_id?: string;
-  sha_before?: string;
-  sha_after?: string;
+  draft_version?: number | null;
+  /** Rollback: the revision restored. */
+  history_id?: string | null;
+  sha_before?: string | null;
+  sha_after?: string | null;
   generation_before?: number | null;
   generation_after?: number | null;
   file_reverted?: boolean;
+  durable?: boolean | null;
   problems?: Array<{ code: string; pointer: string }>;
+  problem_count?: number;
+  http_status?: number;
+  duration_ms?: number;
+  prev_hash?: string;
+  hash?: string;
 }

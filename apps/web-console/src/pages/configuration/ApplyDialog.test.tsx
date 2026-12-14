@@ -224,6 +224,22 @@ describe('ApplyDialog refusals', () => {
     expect(within(s.dialog).getByText('/spec/listeners/0/tls')).toBeInTheDocument();
   });
 
+  it('a validator timeout (504 gatewayd_timeout) is a refusal: its own copy, no polling (Task 5 C1)', async () => {
+    const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new ApiError(504, 'gatewayd_timeout', 'x', {}))) });
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('The validator (gatewayd check) did not answer in time. Nothing was written.');
+    expect(s.recover).not.toHaveBeenCalled();
+  });
+
+  it('lists invalid_request items without an empty code (Task 5 C4)', async () => {
+    const s = setup();
+    s.run.mockRejectedValueOnce(new ApiError(400, 'invalid_request', 'x', { errors: [{ pointer: '/operation_id', message: 'bad id' }] }));
+    await s.press(s.confirm());
+    const item = within(s.dialog).getByText('/operation_id').closest('li')!;
+    expect(item).toHaveTextContent('/operation_id bad id');
+    expect(item).not.toHaveTextContent('()');
+  });
+
   it('an unmapped refusal names its code and that nothing was written', async () => {
     const s = setup();
     s.run.mockRejectedValueOnce(new ApiError(409, 'something_new', 'detail with a value', {}));

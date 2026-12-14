@@ -20,6 +20,7 @@ import {
   refusalMessage,
   restartRefusalPointers,
 } from './applyOutcome';
+import { ProblemLine } from './ApplyResultCard';
 
 const t = strings.apply;
 const o = strings.applyOutcome;
@@ -282,7 +283,7 @@ export function ApplyDialog({
               <ul className={view.list}>
                 {problems.map((problem, index) => (
                   <li key={`${index}-${problem.pointer}`}>
-                    <code>{problem.pointer || '/'}</code> {problem.message} ({problem.code})
+                    <ProblemLine problem={problem} />
                   </li>
                 ))}
               </ul>

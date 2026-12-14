@@ -52,6 +52,20 @@ describe('Activity page', () => {
     expect(getActivity).toHaveBeenLastCalledWith({ before: 7 });
   });
 
+  it('filters by the refused state and shows the duration (Task 5 E1, E3)', async () => {
+    const api = fakeApi({
+      getActivity: vi.fn(async () => ({
+        records: [record(4, { kind: 'apply', phase: 'finished', state: 'refused', code: 'file_write_failed', duration_ms: 1234, http_status: 500 })],
+      })),
+    });
+    const { user } = renderApp('/activity', api);
+    const table = await screen.findByRole('table', { name: 'Apply, rollback and adopt events, newest first' });
+    expect(within(table).getByText('Refused (file_write_failed)')).toBeInTheDocument();
+    expect(within(table).getByText('1.2 s')).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('Result'), 'refused');
+    await waitFor(() => expect(api.getActivity).toHaveBeenLastCalledWith({ state: 'refused' }));
+  });
+
   it('says so when the log cannot be loaded', async () => {
     renderApp('/activity', fakeApi({ getActivity: vi.fn(async () => Promise.reject(new Error('boom'))) }));
     const message = await screen.findByText('The activity log could not be loaded.');

@@ -89,7 +89,7 @@ function RuntimeBadge() {
   }
   let badge = <Badge tone="success">{strings.runtime.badgeReady}</Badge>;
   if (!snapshot.reachable) badge = <Badge tone="danger">{strings.runtime.badgeUnreachable}</Badge>;
-  else if (snapshot.restarted) badge = <Badge tone="warning">{strings.runtime.badgeRestarted}</Badge>;
+  else if (snapshot.restarted || runtime.restarted) badge = <Badge tone="warning">{strings.runtime.badgeRestarted}</Badge>;
   else if (!snapshot.ready) badge = <Badge tone="warning">{strings.runtime.badgeNotReady}</Badge>;
   return (
     <>

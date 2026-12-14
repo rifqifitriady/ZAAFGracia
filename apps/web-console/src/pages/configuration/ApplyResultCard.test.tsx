@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
 import type { ApplyResult } from '../../api/types';
@@ -42,9 +42,72 @@ describe('ApplyResultCard', () => {
     expect(screen.getByText('The previous file was restored.')).toBeInTheDocument();
   });
 
-  it('names an unknown code without inventing a meaning', () => {
+  it('names an unknown code without inventing a meaning or blaming the gateway (Task 5 A5)', () => {
     show(applyResult({ state: 'unknown', code: 'brand_new' }));
-    expect(screen.getByText(/The gateway reported brand_new\./)).toBeInTheDocument();
+    expect(screen.getByText(/Result code: brand_new\./)).toBeInTheDocument();
+    expect(screen.queryByText(/gateway reported brand_new/)).not.toBeInTheDocument();
+  });
+
+  it('says an interrupted operation was settled by the console, not the gateway (Task 5 A5)', () => {
+    show(applyResult({ state: 'active', code: 'interrupted' }));
+    expect(screen.getByText(/The console stopped during this operation/)).toBeInTheDocument();
+  });
+
+  it('shows warnings as text, with copy for the console codes, never as JSON (Task 5 A1, A3)', () => {
+    const card = show(
+      applyResult({
+        audit_id: null,
+        warnings: [
+          { code: 'audit_write_failed', pointer: '', message: 'server text' },
+          { code: 'DEPRECATED_FIELD', pointer: '/spec/x', message: 'x is deprecated' },
+        ],
+      }),
+    );
+    expect(card).toHaveTextContent('The outcome could not be written to the audit log.');
+    expect(card).toHaveTextContent('/spec/x x is deprecated');
+    expect(card).not.toHaveTextContent('{');
+    expect(card).not.toHaveTextContent('server text');
+  });
+
+  it('names the revision to restore on inconsistent, from the result or from applied.json (Task 5 A2)', () => {
+    show(applyResult({ state: 'inconsistent', code: 'revert_failed', restore_history_id: '1700000000001-aaaaaaaaaaaa' }));
+    expect(screen.getByText('Restore revision 1700000000001-aaaaaaaaaaaa to the live file, then adopt it.')).toBeInTheDocument();
+    cleanup();
+    render(
+      <ApplyResultCard
+        result={applyResult({ state: 'inconsistent', restore_history_id: null })}
+        restoreFallback="1700000000002-bbbbbbbbbbbb"
+        onCheckStatus={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Restore revision 1700000000002-bbbbbbbbbbbb to the live file, then adopt it.')).toBeInTheDocument();
+    cleanup();
+    show(applyResult({ state: 'inconsistent', restore_history_id: null }));
+    expect(screen.getByText('Restore the last applied revision to the live file, then adopt it.')).toBeInTheDocument();
+  });
+
+  it('a result rebuilt from the audit log shows code copy where the message is empty (Task 5 A6)', () => {
+    const card = show(
+      applyResult({
+        state: 'rejected',
+        changed: null,
+        problems: [
+          { code: 'CONFIG_INVALID', pointer: '/spec/routes/0', message: '' },
+          { code: 'TLS_UNAVAILABLE', pointer: '/spec/listeners/0/tls', message: '' },
+        ],
+      }),
+    );
+    expect(card).toHaveTextContent('/spec/routes/0 The gateway refused the configuration as invalid. (CONFIG_INVALID)');
+    expect(card).toHaveTextContent('/spec/listeners/0/tls (TLS_UNAVAILABLE)');
+  });
+
+  it('does not break on another kind of outcome replayed for a reused id (Task 5 A4)', () => {
+    const adopt = { operation_id: 'x', kind: 'adopt', sha256: 'c'.repeat(64), audit_id: 1, warnings: [] } as unknown as ApplyResult;
+    render(<ApplyResultCard result={adopt} onCheckStatus={vi.fn()} />);
+    const card = screen.getByRole('region', { name: 'Apply result' });
+    expect(card).toHaveTextContent('Outcome unknown');
+    expect(card).toHaveTextContent('— → —');
+    expect(card).not.toHaveTextContent(SUCCESS);
   });
 
   it('titles a rollback as one', () => {

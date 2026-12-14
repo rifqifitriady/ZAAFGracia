@@ -15,6 +15,11 @@ export interface Runtime {
   error: string | null;
   /** True when the last successful answer is older than 15 s (or there is none yet). */
   stale: boolean;
+  /**
+   * True for 15 s after an answer reported a gatewayd restart. The server reports it in one cached
+   * snapshot only, which a 5 s poll (or another tab) can miss or show for a moment.
+   */
+  restarted: boolean;
   refresh: () => Promise<void>;
   /** Pages that show runtime state register while mounted; polling runs only while one is registered. */
   subscribe: () => () => void;
@@ -48,6 +53,7 @@ export function RuntimeProvider({ api, children }: { api: ConsoleApi; children: 
   // One request at a time: a slow answer is never overtaken or doubled by the next tick.
   const inflight = useRef<Promise<void> | null>(null);
   const fetchedAtRef = useRef<number | null>(null);
+  const [restartedAt, setRestartedAt] = useState<number | null>(null);
 
   const refresh = useCallback((): Promise<void> => {
     if (inflight.current) return inflight.current;
@@ -56,6 +62,7 @@ export function RuntimeProvider({ api, children }: { api: ConsoleApi; children: 
         const response = await api.getRuntime();
         const at = Date.now();
         fetchedAtRef.current = at;
+        if (response.runtime?.restarted) setRestartedAt(at);
         setState({ response, fetchedAt: at, error: null });
         setNow(at);
       } catch (error) {
@@ -94,6 +101,13 @@ export function RuntimeProvider({ api, children }: { api: ConsoleApi; children: 
     return () => clearInterval(timer);
   }, []);
 
+  // The restart notice ends 15 s after it was seen.
+  useEffect(() => {
+    if (restartedAt === null) return;
+    const timer = setTimeout(() => setRestartedAt(null), Math.max(0, restartedAt + RUNTIME_STALE_MS - Date.now()));
+    return () => clearTimeout(timer);
+  }, [restartedAt]);
+
   // Polling runs only while a page that shows runtime state is mounted, and not while the tab is hidden.
   useEffect(() => {
     if (subscribers === 0) return;
@@ -115,9 +129,10 @@ export function RuntimeProvider({ api, children }: { api: ConsoleApi; children: 
   }, [subscribers, refresh]);
 
   const stale = state.fetchedAt === null || now - state.fetchedAt > RUNTIME_STALE_MS;
+  const restarted = restartedAt !== null;
   const value = useMemo<Runtime>(
-    () => ({ ...state, stale, refresh, subscribe, rebaseFromServer, api }),
-    [state, stale, refresh, subscribe, rebaseFromServer, api],
+    () => ({ ...state, stale, restarted, refresh, subscribe, rebaseFromServer, api }),
+    [state, stale, restarted, refresh, subscribe, rebaseFromServer, api],
   );
   return <RuntimeContext.Provider value={value}>{children}</RuntimeContext.Provider>;
 }
