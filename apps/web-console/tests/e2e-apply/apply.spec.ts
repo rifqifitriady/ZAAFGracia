@@ -1,5 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 
@@ -7,6 +8,10 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
  * Apply end to end: the built console served by zaaf-console in apply mode, against a real gatewayd with
  * its admin socket and a real upstream (scripts/local-e2e-apply-server.py). One server state, tests in
  * order: each one builds on what the one before it left behind.
+ *
+ * A retry (CI) runs the whole group again on the same server, so nothing assumes a cold start: the first
+ * sign-in accepts a password changed by an earlier attempt, the gateway is put back on its first
+ * configuration before the applies, and counts are of this attempt's own audit records.
  */
 
 const NEW_PASSWORD = 'correct horse battery staple';
@@ -17,6 +22,13 @@ const NEW_HOST = 'api.e2e.test';
 
 test.skip(process.env.ZAAF_E2E_APPLY !== '1', 'needs a gatewayd with the admin socket (set ZAAF_E2E_APPLY=1)');
 test.describe.configure({ mode: 'serial' });
+
+// When this attempt started (ms since the epoch, the server's clock is the same machine's): its audit
+// records are the ones at or after it. Set per attempt, so a retry or --repeat-each counts only its own.
+let attemptStart = 0;
+test.beforeAll(() => {
+  attemptStart = Date.now();
+});
 
 type Config = { spec: { listeners: { address: string }[]; backends: { tls?: unknown }[]; routes: { hostnames: string[]; matches: { path: { value: string } }[] }[] } };
 type Status = { generation: number; config_sha256: string };
@@ -33,6 +45,20 @@ async function signIn(page: Page, password: string) {
   await page.getByLabel('Username', { exact: true }).fill('admin');
   await page.getByLabel('Password', { exact: true }).fill(password);
   await page.getByRole('button', { name: 'Sign in' }).click();
+}
+
+/**
+ * The first sign-in of an attempt: the default password, which forces a change; or, when an earlier
+ * attempt on this server already changed it (a retry), the new password. True when the change was forced.
+ */
+async function firstSignIn(page: Page): Promise<boolean> {
+  await signIn(page, 'admin123');
+  const forced = page.getByRole('heading', { level: 1, name: 'Change the default password' });
+  const refused = page.getByRole('alert').filter({ hasText: 'Incorrect username or password.' });
+  await expect(forced.or(refused)).toBeVisible();
+  if (await forced.isVisible()) return true;
+  await signedIn(page);
+  return false;
 }
 
 async function signedIn(page: Page) {
@@ -58,6 +84,69 @@ function gatewayStatus(host: string): Promise<number> {
     req.on('error', reject);
     req.end();
   });
+}
+
+type Stack = { live: string; admin_socket: string; initial: string };
+const stack = (): Stack => JSON.parse(readFileSync('.local-e2e-apply-stack.json', 'utf8')) as Stack;
+
+/** POST /v1/reload on gatewayd's admin socket, as `gatewayd reload` does (no body). */
+function reloadGateway(socketPath: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      { socketPath, method: 'POST', path: '/v1/reload', headers: { host: 'admin', 'content-length': '0' }, timeout: 45_000 },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('gatewayd did not answer the reload')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+type RuntimeAnswer = {
+  apply: { enabled: boolean; reason: string | null };
+  runtime: { live_sha256: string | null; status: Status; applied: { seq: number; sha256: string } | null };
+};
+
+/**
+ * Puts the stack back where a fresh one starts: the gateway runs its first configuration, the live file
+ * holds it, the console has it as the applied revision and the draft matches it. A cold start needs none of
+ * this; a retried attempt finds what the earlier one left (an applied host, a pending restart). It does what
+ * the U3a README's "Recovering" section tells an operator: restore the file, reload gatewayd, adopt.
+ */
+async function startFromFirstConfiguration(page: Page) {
+  const facts = stack();
+  const initial = readFileSync(facts.initial);
+  const sha = createHash('sha256').update(initial).digest('hex');
+  const runtime = async () => (await (await page.request.get('/api/console/runtime')).json()) as RuntimeAnswer;
+  let now = await runtime();
+  if (now.runtime.status.config_sha256 !== sha || now.runtime.live_sha256 !== sha) {
+    writeFileSync(facts.live, initial);
+    expect(await reloadGateway(facts.admin_socket)).toBe(200);
+    await expect.poll(async () => (await runtime()).runtime.status.config_sha256, { timeout: 15_000 }).toBe(sha);
+    now = await runtime();
+  }
+  if (now.runtime.applied !== null && now.runtime.applied.sha256 !== sha) {
+    const adopted = await page.request.post('/api/console/adopt-live', {
+      headers: { ...CSRF, 'If-Match': `"${now.runtime.applied.seq}"`, 'Content-Type': 'application/json' },
+      data: { operation_id: crypto.randomUUID() },
+    });
+    expect(adopted.status()).toBe(200);
+  }
+  await saveDraft(page, () => undefined);
+  await expect.poll(async () => (await runtime()).apply, { timeout: 15_000 }).toEqual({ enabled: true, reason: null });
+}
+
+type AuditRecord = { kind: string; state?: string; code?: string; ts_ms: number; acknowledge_restart?: boolean };
+
+/** This attempt's audit records (newest first). */
+async function attemptRecords(page: Page): Promise<AuditRecord[]> {
+  const answer = await page.request.get('/api/console/activity?limit=200');
+  expect(answer.status()).toBe(200);
+  const { records } = (await answer.json()) as { records: AuditRecord[] };
+  return records.filter((record) => record.ts_ms >= attemptStart);
 }
 
 async function readDraft(page: Page): Promise<{ version: number; draft: Config; base: Config }> {
@@ -132,8 +221,11 @@ test('the first sign-in forces a password change before anything else', async ({
   await signIn(page, 'not-the-password');
   await expect(page.getByRole('alert')).toContainText('Incorrect username or password.');
 
-  await signIn(page, 'admin123');
-  await expect(page.getByRole('heading', { level: 1, name: 'Change the default password' })).toBeVisible();
+  if (!(await firstSignIn(page))) {
+    // A retry: an earlier attempt on this server changed the password, so there is nothing to force.
+    await expect(page.getByText('Gateway ready')).toBeVisible();
+    return;
+  }
   // Nothing of the console, Apply included, works before the password is changed.
   expect((await page.request.get('/api/console/draft')).status()).toBe(403);
   const apply = await page.request.post('/api/console/apply', {
@@ -148,10 +240,14 @@ test('the first sign-in forces a password change before anything else', async ({
   await page.getByRole('button', { name: 'Change password' }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
   await expect(page.getByText('Gateway ready')).toBeVisible();
+  // Apply mode: the context line never says "gateway not running" next to "Gateway ready" (final review I4).
+  await expect(page.getByText('Local console · source: file · apply through the admin socket')).toBeVisible();
+  await expect(page.getByText(/gateway not running/i)).toHaveCount(0);
 });
 
 test('the Gateways page shows the real running gateway, in sync with the live file', async ({ page }) => {
   await signedIn(page);
+  await startFromFirstConfiguration(page);
   await page.goto('/gateways');
   await expect(page.getByRole('heading', { level: 1, name: 'Gateways' })).toBeVisible();
   const status = await runtimeStatus(page);
@@ -295,7 +391,7 @@ test('Rollback from History puts the previous revision back on the real gateway'
   // Newest first: the rejected attempt (kept in the history, with its result), the applied revision, and
   // the file the gateway started with (no author: it was written before the console).
   await expect(history.getByRole('cell', { name: 'Current', exact: true })).toHaveCount(1);
-  await expect(history.getByRole('row').filter({ hasText: 'Rejected' })).toHaveCount(1);
+  await expect(history.getByRole('row').filter({ hasText: 'Rejected' }).first()).toBeVisible();
   await expect(history.getByRole('row').filter({ hasText: 'Active' }).filter({ hasText: 'Current' })).toContainText('admin');
   await expectNoAxeViolations(page);
 
@@ -372,17 +468,29 @@ test('Activity lists what happened, with its result', async ({ page }) => {
   const table = page.getByRole('table', { name: 'Apply, rollback and adopt events, newest first' });
   await expect(table).toBeVisible();
   const rows = table.getByRole('row');
-  await expect(rows.filter({ hasText: 'Apply (write only, restart pending)' }).filter({ hasText: 'Restart pending' })).toHaveCount(1);
-  await expect(rows.filter({ hasText: 'Rollback' }).filter({ hasText: 'Active' })).toHaveCount(1);
-  await expect(rows.filter({ hasText: /^.*Apply.*Rejected/ })).toHaveCount(1);
-  await expect(rows.filter({ hasText: 'Apply refused' }).filter({ hasText: 'CONFIG_INVALID' })).toHaveCount(1);
-  await expect(rows.filter({ hasText: 'Apply refused' }).filter({ hasText: 'RESTART_REQUIRED' })).toHaveCount(1);
-  await expect(rows.filter({ hasText: 'Password check failed' })).toHaveCount(1);
+  // Exactly what this attempt did, from its own audit records (a retry on the same server adds to the log).
+  const mine = await attemptRecords(page);
+  const count = (kind: string, state?: string, code?: string) =>
+    mine.filter((r) => r.kind === kind && (state === undefined || r.state === state) && (code === undefined || r.code === code)).length;
+  expect(count('apply', 'restart_pending')).toBe(1);
+  expect(count('rollback', 'active')).toBe(1);
+  expect(count('apply', 'rejected')).toBe(1);
+  expect(count('apply', 'active')).toBe(1);
+  expect(count('apply_refused', undefined, 'CONFIG_INVALID')).toBe(1);
+  expect(count('apply_refused', undefined, 'RESTART_REQUIRED')).toBe(1);
+  expect(count('reauth_failed')).toBe(1);
+  // The page lists them, newest first.
+  await expect(rows.filter({ hasText: 'Apply (write only, restart pending)' }).filter({ hasText: 'Restart pending' }).first()).toBeVisible();
+  await expect(rows.filter({ hasText: 'Rollback' }).filter({ hasText: 'Active' }).first()).toBeVisible();
+  await expect(rows.filter({ hasText: /^.*Apply.*Rejected/ }).first()).toBeVisible();
+  await expect(rows.filter({ hasText: 'Apply refused' }).filter({ hasText: 'CONFIG_INVALID' }).first()).toBeVisible();
+  await expect(rows.filter({ hasText: 'Apply refused' }).filter({ hasText: 'RESTART_REQUIRED' }).first()).toBeVisible();
+  await expect(rows.filter({ hasText: 'Password check failed' }).first()).toBeVisible();
   // The first apply: Active, by admin, with the generation change.
-  await expect(rows.filter({ hasText: 'Apply' }).filter({ hasText: 'Active' }).filter({ hasText: 'admin' })).toHaveCount(1);
+  await expect(rows.filter({ hasText: 'Apply' }).filter({ hasText: 'Active' }).filter({ hasText: 'admin' }).first()).toBeVisible();
 
   await page.getByLabel('Result', { exact: true }).selectOption('rejected');
-  await expect(rows.filter({ hasText: 'Rejected' })).toHaveCount(1);
+  await expect(rows.filter({ hasText: 'Rejected' }).first()).toBeVisible();
   await expect(rows.filter({ hasText: 'Restart pending' })).toHaveCount(0);
 });
 

@@ -17,11 +17,15 @@ export default defineConfig({
   // waits out the short re-authentication window. The budget is a ceiling, not a wait.
   timeout: 90_000,
   expect: { timeout: 15_000 },
-  // One retry on CI only. The tests run in order on one state, so Playwright retries the whole serial group.
+  // One retry on CI only. The tests run in order on one state, so Playwright retries the whole serial group
+  // on the same server: the spec does not assume a cold start (the first sign-in accepts the password an
+  // earlier attempt set, the gateway is put back on its first configuration, and it counts only this
+  // attempt's audit records). Check with --repeat-each=2.
   retries: process.env.CI ? 1 : 0,
   forbidOnly: !!process.env.CI,
   reporter: process.env.CI ? [['list'], ['html', { open: 'never', outputFolder: 'playwright-report/apply' }]] : 'list',
-  use: { baseURL: 'http://127.0.0.1:8093', trace: 'retain-on-failure' },
+  // A missing element fails in 15 s, not after the whole test budget.
+  use: { baseURL: 'http://127.0.0.1:8093', trace: 'retain-on-failure', actionTimeout: 15_000 },
   projects: [{ name: 'desktop-1440', use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 900 } } }],
   webServer:
     process.env.ZAAF_E2E_APPLY === '1'
