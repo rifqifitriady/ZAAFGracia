@@ -230,8 +230,12 @@ struct FirstSnapshot {
     acked: mpsc::Sender<()>,
 }
 
+/// Compiles snapshot bytes (`load_snapshot`; a stand-in in tests).
+type Load = fn(&Bootstrap, &[u8]) -> Result<Loaded, Vec<Problem>>;
+
 struct ManagedApply {
     bootstrap: Bootstrap,
+    load: Load,
     reloader: OnceLock<Arc<Reloader>>,
     first: Mutex<Option<mpsc::Sender<FirstSnapshot>>>,
 }
@@ -247,15 +251,46 @@ impl Apply for ManagedApply {
 
 impl ManagedApply {
     /// The standalone startup steps (spec §3.3 step 5). Any failure is a NACK
-    /// and the node keeps waiting; it never exits for a bad first snapshot.
+    /// and the node keeps waiting; it never exits for a bad first snapshot,
+    /// not even when preparing it panics.
     fn apply_first(&self, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
-        let loaded = match load_snapshot(&self.bootstrap, &snapshot.payload) {
-            Ok(loaded) => loaded,
-            Err(problems) => return rejected(problems),
+        let (first, sha256, level) = match serve::contained(|| self.prepare_first(snapshot)) {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(outcome)) => return outcome,
+            // The hook logged it; the probes and plugins dropped on unwind.
+            Err(_) => return single("INTERNAL", "the apply failed unexpectedly"),
         };
+        let Some(sender) = self.first.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return single("INTERNAL", "the first snapshot was already handed over");
+        };
+        let (acked, ready) = mpsc::channel();
+        let handed = FirstSnapshot {
+            first,
+            sha256,
+            level,
+            acked,
+        };
+        if sender.send(handed).is_err() {
+            return single("SHUTTING_DOWN", "the gateway is shutting down");
+        }
+        // No timeout here: the readiness thread exits the process with
+        // LISTENER_UNAVAILABLE (and no ACK) if the listeners never accept.
+        match ready.recv() {
+            Ok(()) => ApplyOutcome::Applied,
+            Err(_) => single("SHUTTING_DOWN", "the gateway is shutting down"),
+        }
+    }
+
+    /// Compile, checks and `serve::prepare_first`: the part that runs
+    /// control-plane input, with panics contained.
+    fn prepare_first(
+        &self,
+        snapshot: &VerifiedSnapshot,
+    ) -> Result<(FirstGeneration, String, Level), ApplyOutcome> {
+        let loaded = (self.load)(&self.bootstrap, &snapshot.payload).map_err(rejected)?;
         let unavailable = unavailable_capabilities(&loaded.config);
         if !unavailable.is_empty() {
-            return rejected(unavailable);
+            return Err(rejected(unavailable));
         }
         // The snapshot's metrics address is ignored, so is its warning.
         for warning in startup_warnings(&loaded.config)
@@ -269,29 +304,9 @@ impl ManagedApply {
             );
         }
         let level = loaded.config.native.spec.telemetry.log_level.into();
-        let first = match serve::prepare_first(loaded.config, self.bootstrap.directory()) {
-            Ok(first) => first,
-            Err(problem) => return rejected(vec![problem]),
-        };
-        let Some(sender) = self.first.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            return single("INTERNAL", "the first snapshot was already handed over");
-        };
-        let (acked, ready) = mpsc::channel();
-        let handed = FirstSnapshot {
-            first,
-            sha256: loaded.sha256,
-            level,
-            acked,
-        };
-        if sender.send(handed).is_err() {
-            return single("SHUTTING_DOWN", "the gateway is shutting down");
-        }
-        // No timeout here: the readiness thread exits the process with
-        // LISTENER_UNAVAILABLE (and no ACK) if the listeners never accept.
-        match ready.recv() {
-            Ok(()) => ApplyOutcome::Applied,
-            Err(_) => single("SHUTTING_DOWN", "the gateway is shutting down"),
-        }
+        let first = serve::prepare_first(loaded.config, self.bootstrap.directory())
+            .map_err(|problem| rejected(vec![problem]))?;
+        Ok((first, loaded.sha256, level))
     }
 }
 
@@ -370,7 +385,9 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
                     "message": "the metrics endpoint is reachable from other hosts and has no authentication" }),
         );
     }
-    // A panic before the first generation serves is fatal, as in standalone.
+    // A panic before the first generation serves is fatal, as in standalone,
+    // except while the `managed-apply` thread prepares a first snapshot:
+    // that panic is contained and NACKed `INTERNAL` (`serve::contained`).
     serve::install_panic_hook();
 
     // 2. Admin socket and metrics from the bootstrap; log level `info`.
@@ -427,6 +444,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
     let (first_tx, first_rx) = mpsc::channel::<FirstSnapshot>();
     let apply = Arc::new(ManagedApply {
         bootstrap: bootstrap.clone(),
+        load: load_snapshot,
         reloader: OnceLock::new(),
         first: Mutex::new(Some(first_tx)),
     });
@@ -590,10 +608,21 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let apply = ManagedApply {
             bootstrap: bootstrap(),
+            load: load_snapshot,
             reloader: OnceLock::new(),
             first: Mutex::new(Some(tx)),
         };
-        let snapshot = VerifiedSnapshot {
+        let snapshot = verified(b"{\"apiVersion\": 1}");
+        assert!(matches!(apply.apply(&snapshot), ApplyOutcome::Rejected(_)));
+        assert!(rx.try_recv().is_err());
+        assert!(
+            apply.first.lock().unwrap().is_some(),
+            "still waiting for a first snapshot"
+        );
+    }
+
+    fn verified(payload: &[u8]) -> VerifiedSnapshot {
+        VerifiedSnapshot {
             deployment_set_id: String::new(),
             revision: gateway_distribution::RevisionKey {
                 source_id: String::new(),
@@ -603,13 +632,67 @@ mod tests {
                 payload_sha256: [0; 32],
             },
             required_capabilities: vec![],
-            payload: b"{\"apiVersion\": 1}".to_vec(),
+            payload: payload.to_vec(),
+        }
+    }
+
+    const CHILD_ENV: &str = "GATEWAYD_MANAGED_CHILD";
+
+    /// Runs `test` (an `#[ignore]`d re-exec helper below) in a child
+    /// process: the panic hook and `FATAL` are process-wide.
+    fn run_child(test: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--ignored", "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap()
+    }
+
+    fn panicking_load(_: &Bootstrap, _: &[u8]) -> Result<Loaded, Vec<Problem>> {
+        panic!("secret-payload-must-not-be-logged")
+    }
+
+    /// Re-exec helper: the startup hook is installed (`FATAL` set, as for
+    /// the whole wait for the first snapshot), the first prepare panics.
+    #[test]
+    #[ignore = "re-exec helper for a_panic_in_the_first_prepare_is_nacked_and_the_node_keeps_waiting"]
+    fn first_prepare_panic_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        serve::install_panic_hook();
+        let (tx, rx) = mpsc::channel();
+        let apply = ManagedApply {
+            bootstrap: bootstrap(),
+            load: panicking_load,
+            reloader: OnceLock::new(),
+            first: Mutex::new(Some(tx)),
         };
-        assert!(matches!(apply.apply(&snapshot), ApplyOutcome::Rejected(_)));
+        let ApplyOutcome::Rejected(errors) = apply.apply(&verified(b"{}")) else {
+            panic!("a panicking first prepare must be a NACK")
+        };
+        assert_eq!(errors[0].code, "INTERNAL");
         assert!(rx.try_recv().is_err());
-        assert!(
-            apply.first.lock().unwrap().is_some(),
-            "still waiting for a first snapshot"
-        );
+        assert!(apply.first.lock().unwrap().is_some(), "still waiting");
+        println!("NACKED");
+        // Containment ends with the prepare: this thread is fatal again.
+        panic!("secret-payload-must-not-be-logged");
+    }
+
+    #[test]
+    fn a_panic_in_the_first_prepare_is_nacked_and_the_node_keeps_waiting() {
+        let out = run_child("managed::tests::first_prepare_panic_child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stdout.contains("NACKED"), "{stdout}\n{stderr}");
+        assert_eq!(out.status.code(), Some(3), "{stderr}");
+        let panics: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.contains("\"event\":\"runtime_panic\""))
+            .collect();
+        assert_eq!(panics.len(), 2, "{stderr}");
+        assert!(panics[0].contains("\"fatal\":false"), "{stderr}");
+        assert!(panics[1].contains("\"fatal\":true"), "{stderr}");
+        assert!(!stderr.contains("secret-payload"), "{stderr}");
     }
 }

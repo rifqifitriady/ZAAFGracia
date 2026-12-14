@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -79,6 +80,31 @@ fn probe_listeners(listeners: &[CompiledListener]) -> Result<Vec<TcpListener>, P
 /// any panic terminates the process. Cleared by the readiness thread.
 static FATAL: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// Set on the `managed-apply` thread while it prepares a first snapshot
+    /// (see `contained`): a panic there is a NACK even while `FATAL` is set.
+    static CONTAINED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with panics on this thread contained: the hook logs them as not
+/// fatal and `f`'s panic comes back as `Err`. A managed node waits for its
+/// first snapshot with `FATAL` set for as long as the control plane takes,
+/// and that snapshot is control-plane input: a panic preparing it must be
+/// a NACK, not an exit that systemd would turn into a restart loop on the
+/// same revision (spec §3.3 step 5). Panics on other threads, and on this
+/// one outside `f`, stay fatal. Standalone never calls it.
+pub(crate) fn contained<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CONTAINED.with(|c| c.set(false));
+        }
+    }
+    CONTAINED.with(|c| c.set(true));
+    let _reset = Reset;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+}
+
 /// Pingora has no panic containment of its own, but tokio contains panics in
 /// request tasks (the connection is dropped, the process lives). That is the
 /// behaviour wanted once serving: Pingora and h2 have panics reachable from
@@ -87,8 +113,8 @@ static FATAL: AtomicBool = AtomicBool::new(false);
 /// listeners in spawned tokio tasks and `expect`s the result, so a bind failure
 /// would panic a task that tokio swallows, leaving a running process with a
 /// dead listener. The hook therefore always logs one safe JSON line and exits
-/// with `exit::IO` only while `FATAL` is set (or on the access-log thread, see
-/// below). Unlike `panic = "abort"` it behaves identically in debug builds
+/// with `exit::IO` only while `FATAL` is set and the panicking thread is not
+/// inside `contained` (or on the access-log thread, see below). Unlike `panic = "abort"` it behaves identically in debug builds
 /// (the CLI tests). The line never carries the panic payload.
 pub(crate) fn install_panic_hook() {
     FATAL.store(true, Ordering::SeqCst);
@@ -98,7 +124,8 @@ pub(crate) fn install_panic_hook() {
         // in normal operation. If it ever dies the gateway would silently stop
         // producing access logs, so that is treated as fatal in every phase.
         let on_access_log_thread = std::thread::current().name() == Some(ACCESS_LOG_THREAD);
-        let fatal = FATAL.load(Ordering::SeqCst) || on_access_log_thread;
+        let contained = CONTAINED.try_with(Cell::get).unwrap_or(false);
+        let fatal = (FATAL.load(Ordering::SeqCst) && !contained) || on_access_log_thread;
         let location = info
             .location()
             .map(|l| format!("{}:{}", safe_source_path(l.file()), l.line()))
@@ -110,6 +137,8 @@ pub(crate) fn install_panic_hook() {
             "fatal": fatal,
             "message": if fatal {
                 "the gateway hit an unrecoverable runtime error and is exiting"
+            } else if contained {
+                "preparing the first snapshot failed unexpectedly; it is refused and the gateway keeps waiting"
             } else {
                 "a request task panicked; its connection was dropped and the gateway keeps serving"
             }
