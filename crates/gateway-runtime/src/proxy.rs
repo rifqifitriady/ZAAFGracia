@@ -10,7 +10,7 @@ use gateway_config::{BackendProtocol, RequestMeta, select_route};
 use gateway_policy::{Identity, Rejection};
 use gateway_telemetry::{Observation, PluginOutcome, PolicyOutcome, StreamGuard, access_line};
 use pingora::http::{RequestHeader, ResponseHeader};
-use pingora::protocols::ALPN;
+use pingora::protocols::{ALPN, Digest};
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorSource, ErrorType, Result, RetryType};
@@ -100,6 +100,10 @@ pub struct RequestCtx {
     /// The current try ended with the ADR-019 stale-connection signal
     /// (`stale_signal`): neutral for passive health.
     stale_try: bool,
+    /// The current try's upstream connection is open (TLS handshake
+    /// included): set by `connected_to_upstream`, reset by `upstream_peer`.
+    /// Only after that can a client's unfinished body be what failed it.
+    upstream_connected: bool,
     _stream_guard: Option<StreamGuard>,
     _permit: Option<InFlightPermit>,
 }
@@ -134,6 +138,7 @@ impl RequestCtx {
             retried: false,
             retry_peer: None,
             stale_try: false,
+            upstream_connected: false,
             _stream_guard: None,
             _permit: None,
         }
@@ -282,8 +287,10 @@ impl ProxyHttp for GatewayProxy {
         let snapshot = Arc::clone(&ctx.snapshot);
         let timeouts = snapshot.config().native.spec.timeouts;
         // A new try; `error_while_proxy` says whether it ends with the
-        // stale-connection signal.
+        // stale-connection signal, `connected_to_upstream` whether its
+        // connection opened.
         ctx.stale_try = false;
+        ctx.upstream_connected = false;
         // The stale-connection retry: same endpoint, no new pick, timeouts
         // capped again to what is left of the total deadline. The timings
         // keep the first try's start, so `upstream_ms` covers both tries.
@@ -335,6 +342,20 @@ impl ProxyHttp for GatewayProxy {
         ctx.upstream_started = Some(Instant::now());
         ctx.health = upstream.ticket;
         Ok(Box::new(peer))
+    }
+
+    async fn connected_to_upstream(
+        &self,
+        _session: &mut Session,
+        _reused: bool,
+        _peer: &HttpPeer,
+        #[cfg(unix)] _fd: std::os::unix::io::RawFd,
+        #[cfg(windows)] _sock: std::os::windows::io::RawSocket,
+        _digest: Option<&Digest>,
+        ctx: &mut RequestCtx,
+    ) -> Result<()> {
+        ctx.upstream_connected = true;
+        Ok(())
     }
 
     async fn upstream_request_filter(
@@ -456,12 +477,17 @@ impl ProxyHttp for GatewayProxy {
         }
         ctx.error = Some(code);
         // The final try's failure (spec §5). Neutral codes drop the ticket,
-        // which returns a half-open unit. So does any failure while the
-        // client had not sent its whole request body: a client that stalls
-        // its upload past `upstream_header_ms` must not eject the endpoint.
+        // which returns a half-open unit. So does a failure on an open
+        // connection while the client had not sent its whole request body:
+        // a client that stalls its upload past `upstream_header_ms` must not
+        // eject the endpoint.
         if let Some(ticket) = ctx.health.take()
-            && let Some(outcome) =
-                passive_failure(e, code, ctx.stale_try, session.as_mut().is_body_done())
+            && let Some(outcome) = passive_failure(
+                e,
+                code,
+                ctx.stale_try,
+                upload_unfinished(ctx.upstream_connected, session.as_mut().is_body_done()),
+            )
             && let Some((state, transition)) = ticket.record(outcome, Instant::now())
         {
             health::report(&*self.telemetry, &state, &transition);
@@ -613,34 +639,41 @@ fn head_outcome(status: u16) -> Option<PassiveOutcome> {
 /// access log reports as `code` (`classify`, after the deadline
 /// substitution).
 ///
-/// `request_body_done` is Pingora's `is_body_done()` on the downstream
-/// session at the time of the failure: true for a bodiless request and for
-/// one whose body the gateway has read to its end. While it is false any
-/// failure is neutral (spec §5, controller decision 2026-12-14): the
-/// upstream read timeout runs while the body is still being forwarded, so a
-/// client that pauses its upload would otherwise turn its own stall into a
-/// `timeout` against a healthy endpoint, and enough such clients could
-/// eject every endpoint. Pingora reads the body only once the upstream
-/// connection is open, so a request with a body that fails to connect is
-/// neutral as well (README, Known limitations). Upgrades and streams follow
-/// the same rule; a `101` has already taken the ticket at its head.
-///
-/// Otherwise an HTTP/2 stream the upstream reset before the final head is
-/// logged `upstream_invalid` but counts as a `connect` failure (spec §5,
-/// controller decision 2026-12-14), and `failure_outcome` decides the rest.
+/// A failure while `upload_unfinished` (see there) is neutral (spec §5,
+/// controller decision 2026-12-14). Otherwise an HTTP/2 stream the upstream
+/// reset before the final head is logged `upstream_invalid` but counts as a
+/// `connect` failure (spec §5, controller decision 2026-12-14), and
+/// `failure_outcome` decides the rest.
 fn passive_failure(
     e: &Error,
     code: &str,
     stale_try: bool,
-    request_body_done: bool,
+    upload_unfinished: bool,
 ) -> Option<PassiveOutcome> {
-    if !request_body_done {
+    if upload_unfinished {
         return None;
     }
     if !stale_try && h2_stream_reset_by_upstream(e) {
         return Some(PassiveOutcome::Failure(Cause::Connect));
     }
     failure_outcome(code, stale_try)
+}
+
+/// The try failed on an open upstream connection (`connected`) while the
+/// gateway had not yet read the client's whole request body (`body_done`
+/// is Pingora's `is_body_done()`: true for a bodiless request and for one
+/// read to its end). The upstream read timeout runs while the body is
+/// still being forwarded, so a client that pauses its upload would
+/// otherwise turn its own stall into a `timeout` against a healthy
+/// endpoint, and enough such clients could eject every endpoint.
+///
+/// A connect, TLS-handshake or connect-timeout failure happens before the
+/// connection is open, so it counts whatever the body state: no client can
+/// cause one, and Pingora has not started reading the body then anyway.
+/// Upgrades and streams follow the same rule; a `101` has already taken
+/// the ticket at its head.
+fn upload_unfinished(connected: bool, body_done: bool) -> bool {
+    connected && !body_done
 }
 
 /// What h2 0.4 prints for a `RST_STREAM` the peer sent (`h2::Error`'s
@@ -965,7 +998,7 @@ mod tests {
         H1_HEAD_READ_CONTEXT, RequestCtx, RetryFacts, admit, classify, failure_outcome,
         has_dot_segment, head_outcome, is_stream_request, no_response_head_bytes, passive_failure,
         replayable_request, sanitize_forwarding_headers, stale_reuse_retry, stale_signal,
-        tls_sni_is_valid,
+        tls_sni_is_valid, upload_unfinished,
     };
     use crate::health::{Cause, PassiveOutcome};
     use crate::limits::InFlight;
@@ -1538,7 +1571,7 @@ mod tests {
         ] {
             let e = upstream_error(etype.clone());
             assert_eq!(
-                passive_failure(&e, classify(&e).1, false, true),
+                passive_failure(&e, classify(&e).1, false, false),
                 expected,
                 "{etype:?}"
             );
@@ -1546,7 +1579,7 @@ mod tests {
         // A client gone is never the endpoint's fault.
         let client = Error::new(ErrorType::ConnectionClosed);
         assert_eq!(
-            passive_failure(&client, classify(&client).1, false, true),
+            passive_failure(&client, classify(&client).1, false, false),
             None
         );
     }
@@ -1557,20 +1590,20 @@ mod tests {
         // The access log keeps `upstream_invalid` (spec §5).
         assert_eq!(classify(&reset), (502, "upstream_invalid"));
         assert_eq!(
-            passive_failure(&reset, classify(&reset).1, false, true),
+            passive_failure(&reset, classify(&reset).1, false, false),
             Some(PassiveOutcome::Failure(Cause::Connect))
         );
         let refused = h2_error(
             "stream error received: refused stream before processing any application logic",
         );
         assert_eq!(
-            passive_failure(&refused, classify(&refused).1, false, true),
+            passive_failure(&refused, classify(&refused).1, false, false),
             Some(PassiveOutcome::Failure(Cause::Connect))
         );
         // Kept off: a stale try, and h2 errors that are not a stream reset
         // by the upstream (a GOAWAY, a reset h2 itself sent, a protocol error).
         assert_eq!(
-            passive_failure(&reset, classify(&reset).1, true, true),
+            passive_failure(&reset, classify(&reset).1, true, false),
             None
         );
         for other in [
@@ -1581,7 +1614,7 @@ mod tests {
         ] {
             let e = h2_error(other);
             assert_eq!(
-                passive_failure(&e, classify(&e).1, false, true),
+                passive_failure(&e, classify(&e).1, false, false),
                 None,
                 "{other}"
             );
@@ -1593,39 +1626,59 @@ mod tests {
             H2Cause("stream error received: x"),
         );
         assert_eq!(
-            passive_failure(&downstream, classify(&downstream).1, false, true),
+            passive_failure(&downstream, classify(&downstream).1, false, false),
             None
         );
     }
 
     #[test]
-    fn any_failure_before_the_client_finished_its_request_body_is_neutral() {
-        // Every failure that counts once the body is complete, the 504 of a
-        // client that paused its upload past `upstream_header_ms` first.
-        let failures = [
-            upstream_error(ErrorType::ReadTimedout),
-            upstream_error(ErrorType::WriteTimedout),
-            upstream_error(ErrorType::ConnectTimedout),
-            upstream_error(ErrorType::WriteError),
-            upstream_error(ErrorType::ConnectionClosed),
-            upstream_error(ErrorType::ConnectRefused),
-            upstream_error(ErrorType::TLSHandshakeFailure),
-            h2_error("stream error received: unexpected internal error encountered"),
-        ];
-        for e in &failures {
-            let code = classify(e).1;
-            assert!(
-                passive_failure(e, code, false, true).is_some(),
-                "{e}: a failure once the body is complete"
-            );
-            assert_eq!(
-                passive_failure(e, code, false, false),
-                None,
-                "{e}: neutral while the body is incomplete"
-            );
-        }
+    fn a_failure_on_an_open_connection_before_the_client_finished_its_body_is_neutral() {
+        // Only an open connection with an unfinished body is the client's
+        // possible doing.
+        assert!(upload_unfinished(true, false));
+        assert!(!upload_unfinished(true, true), "body complete");
+        assert!(!upload_unfinished(false, false), "connect phase");
+        assert!(!upload_unfinished(false, true));
+        // Failures on an open connection, the 504 of a client that paused
+        // its upload past `upstream_header_ms` first: neutral while the body
+        // is unfinished, failures once it is complete.
         let timeout = upstream_error(ErrorType::ReadTimedout);
         assert_eq!(classify(&timeout), (504, "upstream_timeout"));
+        for e in [
+            timeout,
+            upstream_error(ErrorType::WriteTimedout),
+            upstream_error(ErrorType::WriteError),
+            upstream_error(ErrorType::ConnectionClosed),
+            upstream_error(ErrorType::ReadError),
+            h2_error("stream error received: unexpected internal error encountered"),
+        ] {
+            let code = classify(&e).1;
+            assert_eq!(
+                passive_failure(&e, code, false, upload_unfinished(true, false)),
+                None,
+                "{e}: neutral while the body is unfinished"
+            );
+            assert!(
+                passive_failure(&e, code, false, upload_unfinished(true, true)).is_some(),
+                "{e}: a failure once the body is complete"
+            );
+        }
+        // Connect-phase failures count whatever the body state: Pingora has
+        // not opened the connection, let alone read the body.
+        for (etype, cause) in [
+            (ErrorType::ConnectRefused, Cause::Connect),
+            (ErrorType::ConnectNoRoute, Cause::Connect),
+            (ErrorType::ConnectTimedout, Cause::Timeout),
+            (ErrorType::TLSHandshakeFailure, Cause::Tls),
+            (ErrorType::InvalidCert, Cause::Tls),
+        ] {
+            let e = upstream_error(etype.clone());
+            assert_eq!(
+                passive_failure(&e, classify(&e).1, false, upload_unfinished(false, false)),
+                Some(PassiveOutcome::Failure(cause)),
+                "{etype:?}"
+            );
+        }
         // Neutral stays neutral either way.
         let invalid = upstream_error(ErrorType::InvalidHTTPHeader);
         assert_eq!(
