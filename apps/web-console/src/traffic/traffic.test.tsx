@@ -294,9 +294,18 @@ describe('useTraffic', () => {
 describe('traffic on the overview and the route detail', () => {
   it('shows why traffic is unavailable instead of empty charts', async () => {
     renderApp('/', fakeApi({ getRuntime: vi.fn(async () => runtimeResponse()) }));
-    expect(await screen.findByText('Traffic needs telemetry.metrics_address in the applied configuration.')).toBeInTheDocument();
+    expect(await screen.findByText('Traffic needs telemetry.metrics_address in the configuration the gateway runs.')).toBeInTheDocument();
     expect(screen.queryByRole('img', { name: /Requests per second/ })).not.toBeInTheDocument();
     expect(screen.queryByText('No gateway is connected. Configuration changes are not live.')).toBeNull();
+  });
+
+  it('says when the configuration the gateway runs is not known, in apply mode', async () => {
+    renderApp('/', fakeApi({
+      getRuntime: vi.fn(async () => runtimeResponse()),
+      getTraffic: vi.fn(async () => ({ available: false as const, reason: 'running_config_unknown' })),
+    }));
+    expect(await screen.findByText(/The gateway runs a configuration the console does not have/)).toBeInTheDocument();
+    expect(screen.queryByRole('img', { name: /Requests per second/ })).not.toBeInTheDocument();
   });
 
   it('says it is collecting the first samples while the console warms up', async () => {
