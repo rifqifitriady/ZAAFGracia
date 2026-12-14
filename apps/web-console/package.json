@@ -17,7 +17,8 @@
     "lint": "eslint .",
     "test": "vitest run",
     "test:e2e": "playwright test",
-    "test:e2e:local": "playwright test --config playwright.local.config.ts"
+    "test:e2e:local": "playwright test --config playwright.local.config.ts",
+    "test:e2e:traffic": "playwright test --config playwright.traffic.config.ts"
   },
   "dependencies": {
     "ajv": "8.20.0",

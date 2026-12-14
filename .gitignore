@@ -23,3 +23,5 @@ apps/web-console/dist/
 apps/web-console/test-results/
 apps/web-console/playwright-report/
 apps/web-console/.local-e2e-state/
+apps/web-console/.local-e2e-traffic-state/
+apps/web-console/.local-e2e-traffic-listener
