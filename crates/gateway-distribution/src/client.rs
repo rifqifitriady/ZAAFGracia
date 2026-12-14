@@ -1,12 +1,14 @@
 //! The distribution client (spec §4, §5, §10): one mTLS `Connect` stream at a
 //! time on the `managed-client` thread (its own current-thread tokio
 //! runtime), snapshots applied on the `managed-apply` thread, heartbeats every
-//! 10 s while an apply runs, reconnect with backoff.
+//! 10 s while an apply runs, reconnect with backoff. A panic on the client
+//! thread restarts the client after the same backoff (see `spawn_with`).
 //!
 //! `Fencing` holds every decision that needs no I/O and is unit-tested; the
 //! async loop only moves messages. No lock is held across an `.await`, and
 //! nothing here writes to stderr: every line goes through `Events`.
 
+use std::cell::RefCell;
 use std::convert::Infallible;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -39,9 +41,14 @@ pub const DECODE_CAP: usize = 8 * 1024 * 1024;
 pub const ENCODE_CAP: usize = 256 * 1024;
 /// TCP, TLS and the HTTP/2 handshake together.
 const CHANNEL_TIMEOUT: Duration = Duration::from_secs(15);
-/// `last_error` once the client thread has died: the node keeps serving
-/// its active revision but is no longer managed (see `spawn_with`).
-pub const CLIENT_FAILED: &str = "CLIENT_FAILED the distribution client stopped";
+/// `last_error` after the client failed (a panic on its thread): the node
+/// keeps serving its active revision, and the client restarts after the
+/// reconnect backoff (see `spawn_with`).
+pub const CLIENT_FAILED: &str = "CLIENT_FAILED the distribution client failed";
+/// The client thread's name. The embedding process's panic hook can use it
+/// to recognise a client panic and hand its location to
+/// `note_panic_location`.
+pub const CLIENT_THREAD: &str = "managed-client";
 /// Outbound messages buffered for the RPC. Sends never wait: a full queue
 /// means the control plane stopped reading, and the stream is ended.
 const OUTBOUND: usize = 16;
@@ -372,6 +379,26 @@ impl ClientHandle {
 
 type Job = (VerifiedSnapshot, oneshot::Sender<ApplyOutcome>);
 
+thread_local! {
+    /// Where the last panic on this (client) thread happened, from the hook.
+    static PANIC_AT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Called by a panic hook on `CLIENT_THREAD`: `location` (already reduced to
+/// what is safe to log) goes into the `managed_client_failed` line that the
+/// client writes once the panic has unwound. Never the panic payload.
+pub fn note_panic_location(location: String) {
+    let _ = PANIC_AT.try_with(|at| *at.borrow_mut() = Some(location));
+}
+
+/// Takes the location noted on this thread, if any.
+pub fn take_panic_location() -> Option<String> {
+    PANIC_AT
+        .try_with(|at| at.borrow_mut().take())
+        .ok()
+        .flatten()
+}
+
 /// Starts the `managed-apply` and `managed-client` threads.
 pub fn spawn(
     config: ClientConfig,
@@ -400,25 +427,8 @@ pub(crate) fn spawn_with(
         })?;
     let (commands, mut commands_rx) = mpsc::unbounded_channel();
     let client = std::thread::Builder::new()
-        .name("managed-client".into())
+        .name(CLIENT_THREAD.into())
         .spawn(move || {
-            let report = Arc::clone(&events);
-            let reported = Arc::clone(&status);
-            let failed = move |reason: &str| {
-                reported.failed(CLIENT_FAILED);
-                report(
-                    EventLevel::Error,
-                    "managed_client_failed",
-                    json!({ "reason": reason }),
-                );
-            };
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(_) => return failed("runtime"),
-            };
             let mut client = Client {
                 fencing: Fencing::new(
                     &config.identity.node_id,
@@ -430,19 +440,37 @@ pub(crate) fn spawn_with(
                 events,
                 status,
                 jobs: jobs_tx,
+                backoff: Backoff::from_entropy().with_stable(timing.stable),
                 timing,
                 pending: None,
                 stream_id: 0,
+                opened: None,
             };
             // Before the first snapshot serves, the gateway's panic hook
-            // exits the process here (a dead client would strand the node).
-            // Later, a panic would leave the node serving its revision but
-            // unmanaged: it must not still look connected (spec §10).
-            let ran = catch_unwind(AssertUnwindSafe(|| {
-                runtime.block_on(client.run(&mut commands_rx))
-            }));
-            if ran.is_err() {
-                failed("panic");
+            // exits the process on a panic here (a dead client would strand
+            // the node). Once serving, a panic is caught: the node keeps
+            // serving its revision and the client restarts, on a fresh
+            // runtime, after the reconnect backoff. The crash counts as an
+            // ended stream, so consecutive crashes wait longer and only a
+            // stable stream resets the count (spec §10).
+            let mut resume = None;
+            loop {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(_) => return client.stopped(),
+                };
+                let ran = catch_unwind(AssertUnwindSafe(|| {
+                    runtime.block_on(client.run(&mut commands_rx, resume))
+                }));
+                // Drops whatever the crashed run left on the runtime.
+                drop(runtime);
+                if ran.is_ok() {
+                    return;
+                }
+                resume = Some(client.crashed());
             }
         })?;
     Ok(ClientHandle {
@@ -502,24 +530,44 @@ struct Client {
     events: Events,
     status: Arc<ManagedStatus>,
     jobs: std::sync::mpsc::Sender<Job>,
+    /// Kept across streams and across restarts after a panic.
+    backoff: Backoff,
     timing: Timing,
     /// Kept across streams: an apply outlives the stream that started it,
     /// and its outcome still moves the active revision.
     pending: Option<Pending>,
     /// Number of the stream opened last (1, 2, ...).
     stream_id: u64,
+    /// When the current stream's Hello was answered; `None` between streams.
+    opened: Option<Instant>,
 }
 
 impl Client {
-    async fn run(&mut self, commands: &mut mpsc::UnboundedReceiver<Command>) {
-        let identity = &self.config.identity;
-        self.status.set_identity(
-            &identity.serial,
-            identity.not_after_ms,
-            identity.loaded_at_ms,
-        );
-        let mut backoff = Backoff::from_entropy().with_stable(self.timing.stable);
-        let mut first = true;
+    /// Streams until shutdown. `resume` is the delay after a panic: the
+    /// restarted client waits it out (like any reconnect) before its first
+    /// attempt. The fencing state and a pending apply survive the restart.
+    async fn run(
+        &mut self,
+        commands: &mut mpsc::UnboundedReceiver<Command>,
+        resume: Option<Duration>,
+    ) {
+        let mut first = match resume {
+            None => {
+                let identity = &self.config.identity;
+                self.status.set_identity(
+                    &identity.serial,
+                    identity.not_after_ms,
+                    identity.loaded_at_ms,
+                );
+                true
+            }
+            Some(delay) => {
+                if !self.wait(delay, commands).await {
+                    return;
+                }
+                false
+            }
+        };
         loop {
             if !first {
                 self.status.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -530,13 +578,13 @@ impl Client {
             let (reason, level) = match end {
                 End::Shutdown => return,
                 End::Reconnect => {
-                    backoff.reset();
+                    self.backoff.reset();
                     self.status.disconnected("reconnect requested", now_ms());
                     continue;
                 }
                 End::Failed(reason, level) | End::Closed(reason, level) => (reason, level),
             };
-            let delay = backoff.after_stream(open_for);
+            let delay = self.backoff.after_stream(open_for);
             self.status
                 .disconnected(&reason, now_ms() + delay.as_millis() as u64);
             (self.events)(
@@ -544,10 +592,47 @@ impl Client {
                 "managed_disconnected",
                 json!({ "reason": reason, "retry_in_ms": delay.as_millis() as u64 }),
             );
-            if !self.wait(delay, &mut backoff, commands).await {
+            if !self.wait(delay, commands).await {
                 return;
             }
         }
+    }
+
+    /// After a panic unwound out of `run`: the crash ends the stream like
+    /// any failure, so the backoff grows across consecutive crashes and
+    /// resets only when the crashed stream had been stable. The node shows
+    /// disconnected, `CLIENT_FAILED`, with the next attempt's time; one
+    /// `managed_client_failed` line at `error`. Returns the delay.
+    fn crashed(&mut self) -> Duration {
+        let open_for = self.opened.take().map_or(Duration::ZERO, |at| at.elapsed());
+        let delay = self.backoff.after_stream(open_for);
+        let retry_in_ms = delay.as_millis() as u64;
+        self.status
+            .disconnected(CLIENT_FAILED, now_ms() + retry_in_ms);
+        let mut fields = json!({ "reason": "panic", "retry_in_ms": retry_in_ms });
+        if let Some(location) = take_panic_location() {
+            fields["location"] = json!(location);
+        }
+        // The sink is the gateway's; a panic in it must not end the thread
+        // (nor leave its location for the next crash's line).
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            (self.events)(EventLevel::Error, "managed_client_failed", fields)
+        }));
+        let _ = take_panic_location();
+        delay
+    }
+
+    /// No runtime for the client: it cannot run at all. Disconnected for
+    /// good (no next attempt), one `managed_client_failed` line.
+    fn stopped(&self) {
+        self.status.failed(CLIENT_FAILED);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            (self.events)(
+                EventLevel::Error,
+                "managed_client_failed",
+                json!({ "reason": "runtime" }),
+            )
+        }));
     }
 
     /// Sleeps `delay` before the next attempt. An apply that ends meanwhile
@@ -555,7 +640,6 @@ impl Client {
     async fn wait(
         &mut self,
         delay: Duration,
-        backoff: &mut Backoff,
         commands: &mut mpsc::UnboundedReceiver<Command>,
     ) -> bool {
         let sleep = tokio::time::sleep(delay);
@@ -569,7 +653,7 @@ impl Client {
                 }
                 command = commands.recv() => match command {
                     Some(Command::Reconnect) => {
-                        backoff.reset();
+                        self.backoff.reset();
                         return true;
                     }
                     Some(Command::Shutdown) | None => return false,
@@ -639,7 +723,7 @@ impl Client {
             Ok(open) => open,
             Err(end) => return (end, Duration::ZERO),
         };
-        let opened = Instant::now();
+        self.opened = Some(Instant::now());
         self.stream_id += 1;
         self.status.connected_at(now_ms());
         (self.events)(
@@ -647,10 +731,12 @@ impl Client {
             "managed_connected",
             json!({ "node_id": self.config.identity.node_id }),
         );
-        match self.session(open, commands).await {
+        let end = match self.session(open, commands).await {
             Ok(never) => match never {},
-            Err(end) => (end, opened.elapsed()),
-        }
+            Err(end) => end,
+        };
+        let open_for = self.opened.take().map_or(Duration::ZERO, |at| at.elapsed());
+        (end, open_for)
     }
 
     /// TLS from the current identity and trust, the channel, then `Connect`
@@ -1219,13 +1305,29 @@ mod tests {
         start_with(label, cp, ca, None, fast())
     }
 
+    /// Decides, per event name, whether the test sink panics.
+    type Panics = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+    /// Panics on the first `times` events named `name`.
+    fn panic_on(name: &'static str, times: usize) -> Panics {
+        let left = std::sync::Mutex::new(times);
+        Arc::new(move |event| {
+            let mut left = left.lock().unwrap_or_else(|e| e.into_inner());
+            let hit = event == name && *left > 0;
+            if hit {
+                *left -= 1;
+            }
+            hit
+        })
+    }
+
     /// `start`, with an `Events` sink that panics (on the client thread)
-    /// right after recording the event named `panic_on`.
+    /// right after recording an event that `panics` picks.
     fn start_with(
         label: &str,
         cp: &FakeCp,
         ca: Ca,
-        panic_on: Option<&'static str>,
+        panics: Option<Panics>,
         timing: Timing,
     ) -> Node {
         let dir = testpki::dir(label);
@@ -1238,7 +1340,7 @@ mod tests {
         let (recorded, seen) = events();
         let events: Events = Arc::new(move |level, name, fields| {
             recorded(level, name, fields);
-            if Some(name) == panic_on {
+            if panics.as_ref().is_some_and(|p| p(name)) {
                 panic!("the events sink panicked");
             }
         });
@@ -1496,24 +1598,114 @@ mod tests {
         held.abort();
     }
 
+    /// The `retry_in_ms` of the first `n` `managed_client_failed` lines.
+    async fn crash_delays(node: &Node, n: usize) -> Vec<u64> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let found: Vec<u64> = node
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, name, _)| name == "managed_client_failed")
+                .map(|(_, _, f)| f["retry_in_ms"].as_u64().expect("a retry delay"))
+                .collect();
+            if found.len() >= n {
+                return found[..n].to_vec();
+            }
+            assert!(Instant::now() < deadline, "{} crashes of {n}", found.len());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     #[tokio::test]
-    async fn a_panic_on_the_client_thread_marks_the_node_disconnected() {
+    async fn a_panic_after_serving_restarts_the_client_and_it_reconnects() {
         let ca = testpki::ca_named("loop CA 6");
         let mut cp = FakeCp::start(&ca).await;
-        let node = start_with("client-panic", &cp, ca, Some("managed_connected"), fast());
+        let node = start_with(
+            "client-panic",
+            &cp,
+            ca,
+            Some(panic_on("managed_connected", 1)),
+            fast(),
+        );
         let (stream, _) = cp.opened().await;
+        let before = now_ms();
         cp.hello(stream).await;
-        // The stream was open (connected) when the client thread died.
+        // The stream was open (connected) when the client thread panicked.
         let (level, fields) = node.event("managed_client_failed", |_| true).await;
         assert_eq!(
             (level, &fields["reason"]),
             (EventLevel::Error, &json!("panic"))
         );
+        let retry = fields["retry_in_ms"].as_u64().unwrap();
+        assert!((500..=1000).contains(&retry), "the first backoff: {fields}");
+
+        // Disconnected, with a real next attempt, until the new stream's
+        // Hello is answered.
         assert!(!node.status.is_connected(), "managed_connected stays 1");
         let json = node.status.to_json();
         assert_eq!(json["control_plane"]["connected"], false);
         assert_eq!(json["control_plane"]["last_error"], CLIENT_FAILED);
+        let next = json["control_plane"]["next_attempt_at_ms"]
+            .as_u64()
+            .expect("a next attempt");
+        assert!(next >= before + retry, "{next} < {before} + {retry}");
+
+        // The restarted client reconnects.
+        let (second, _) = cp.opened().await;
+        assert!(second > stream);
+        cp.hello(second).await;
+        let deadline = Instant::now() + WAIT;
+        while !node.status.is_connected() {
+            assert!(Instant::now() < deadline, "never connected again");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let json = node.status.to_json();
+        assert_eq!(json["control_plane"]["last_error"], Value::Null);
         assert_eq!(json["control_plane"]["next_attempt_at_ms"], Value::Null);
+        assert_eq!(node.status.reconnects.load(Ordering::Relaxed), 1);
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn consecutive_crashes_back_off_and_a_stable_stream_starts_over() {
+        let ca = testpki::ca_named("loop CA 8");
+        let mut cp = FakeCp::start(&ca).await;
+        let timing = Timing {
+            stable: Duration::from_millis(300),
+            ..fast()
+        };
+        // Two crashes right after Hello, then one in a stream that had
+        // stayed open longer than `stable`.
+        let connected = panic_on("managed_connected", 2);
+        let applied = panic_on("managed_apply", 1);
+        let panics: Panics = Arc::new(move |name| connected(name) || applied(name));
+        let mut node = start_with("client-crashes", &cp, ca, Some(panics), timing);
+        for _ in 0..2 {
+            let (stream, _) = cp.opened().await;
+            cp.hello(stream).await;
+        }
+        let (third, _) = cp.opened().await;
+        cp.hello(third).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        cp.send(snap(1));
+        assert_eq!(node.called().await, id(1));
+        node.release.send(ApplyOutcome::Applied).unwrap();
+
+        let delays = crash_delays(&node, 3).await;
+        assert!((500..=1000).contains(&delays[0]), "{delays:?}");
+        assert!((1000..=2000).contains(&delays[1]), "grows: {delays:?}");
+        assert!(
+            (500..=1000).contains(&delays[2]),
+            "a stable stream resets: {delays:?}"
+        );
+
+        // The active revision survived the restart: the next Hello has it.
+        let (fourth, _) = cp.opened().await;
+        let hello = cp.hello(fourth).await;
+        assert_eq!(hello.active_revision.unwrap().generation, 1);
+        assert_eq!(node.status.active_numbers(), (1, 1));
         assert!(node.handle.shutdown(Duration::from_secs(1)));
     }
 
