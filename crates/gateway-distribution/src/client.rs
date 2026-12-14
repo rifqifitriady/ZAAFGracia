@@ -874,6 +874,9 @@ impl Client {
     }
 
     /// Records an outcome and, when `tx` is given, answers on that stream.
+    /// The fencing state is updated first, in one assignment, and everything
+    /// after it may panic: a crash mid-finish leaves the true active revision,
+    /// which the restarted client's Hello reports (spec §10).
     fn finish(
         &mut self,
         attempt: &Attempt,
