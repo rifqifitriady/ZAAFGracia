@@ -37,8 +37,9 @@ async def accepted(
     cert_serial: str,
     cert_not_after: datetime,
     reported: Revision,
-) -> None:
-    await conn.execute(
+) -> datetime:
+    """Returns the row's new `connected_at`, which identifies this stream to `closed`."""
+    cursor = await conn.execute(
         """INSERT INTO node_status (node_id, connected, connected_at, last_seen_at, runtime_version, capabilities,
                                     payload_formats, cert_serial, cert_not_after, reported_epoch, reported_generation,
                                     reported_sha256)
@@ -48,9 +49,14 @@ async def accepted(
                runtime_version = EXCLUDED.runtime_version, capabilities = EXCLUDED.capabilities,
                payload_formats = EXCLUDED.payload_formats, cert_serial = EXCLUDED.cert_serial,
                cert_not_after = EXCLUDED.cert_not_after, reported_epoch = EXCLUDED.reported_epoch,
-               reported_generation = EXCLUDED.reported_generation, reported_sha256 = EXCLUDED.reported_sha256""",
+               reported_generation = EXCLUDED.reported_generation, reported_sha256 = EXCLUDED.reported_sha256
+           RETURNING connected_at""",
         (node_id, runtime_version, capabilities, payload_formats, cert_serial, cert_not_after, *reported),
     )
+    row = await cursor.fetchone()
+    assert row is not None
+    connected_at: datetime = row["connected_at"]
+    return connected_at
 
 
 async def sent(conn: Connection, node_id: str, epoch: int, generation: int) -> None:
@@ -87,9 +93,13 @@ async def result(
     )
 
 
-async def closed(conn: Connection, node_id: str) -> None:
+async def closed(conn: Connection, node_id: str, connected_at: datetime | None = None) -> None:
+    """With `connected_at`, only while the row still belongs to that stream: a newer stream of the
+    node that was accepted meanwhile stays connected."""
     await conn.execute(
-        "UPDATE node_status SET connected = false, disconnected_at = now() WHERE node_id = %s", (node_id,)
+        """UPDATE node_status SET connected = false, disconnected_at = now()
+           WHERE node_id = %s AND (%s::timestamptz IS NULL OR connected_at = %s)""",
+        (node_id, connected_at, connected_at),
     )
 
 
