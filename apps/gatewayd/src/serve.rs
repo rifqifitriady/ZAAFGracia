@@ -6,19 +6,37 @@ use std::time::{Duration, Instant};
 
 use gateway_config::{CompiledConfig, CompiledListener, Problem, codes};
 use gateway_runtime::{
-    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, GatewayTelemetry, JwksRefresher,
-    PLUGIN_UNAVAILABLE, PluginSet, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE,
-    build_server, emit_lifecycle, install_pingora_log, install_sink, listener_tls, run_args,
-    set_level, startup_warnings, unavailable_capabilities,
+    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, GatewayTelemetry, Generation,
+    GenerationTracker, Loaded, PLUGIN_UNAVAILABLE, PREPARE_TIMEOUT, PluginSet, Reloader,
+    ReloaderParts, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE, build_server,
+    emit_lifecycle, install_pingora_log, install_sink, listener_tls, prepare_generation, run_args,
+    set_level, spawn_janitor, startup_warnings, unavailable_capabilities,
 };
 use gateway_telemetry::{Metrics, MetricsServer};
 use serde_json::json;
 
 use crate::cli::ServeArgs;
-use crate::{config_file, exit, output};
+use crate::{admin, config_file, exit, output, sighup};
 
 pub const LISTENER_UNAVAILABLE: &str = "LISTENER_UNAVAILABLE";
 pub const METRICS_UNAVAILABLE: &str = "METRICS_UNAVAILABLE";
+/// A startup thread or signal handler could not be created.
+const SIGNAL_UNAVAILABLE: &str = "SIGNAL_UNAVAILABLE";
+
+/// Capabilities `/v1/status` lists as enforced.
+const CAPABILITIES: [&str; 11] = [
+    "routing",
+    "https_listeners",
+    "upstream_tls",
+    "streams",
+    "jwt",
+    "local_rate_limit",
+    "lua_plugins",
+    "reload",
+    "metrics",
+    "log_level",
+    "total_deadline",
+];
 
 /// Access log queue length; entries beyond it are dropped and counted.
 const ACCESS_LOG_CAPACITY: usize = 4096;
@@ -158,13 +176,20 @@ fn wait_for_listeners(addresses: &[SocketAddr], timeout: Duration) -> bool {
 /// Ends the startup phase once every listener accepts connections: logs
 /// `event=ready` and lets request-path panics stop being fatal. If they never
 /// do (Pingora gave up binding), reports `LISTENER_UNAVAILABLE` and exits.
-fn spawn_readiness(addresses: Vec<SocketAddr>, listeners: usize) {
+/// Raises `ready` for the admin socket, which is already serving by then.
+/// `addresses` also holds the metrics endpoint; `listeners` counts only the
+/// proxy listeners.
+fn spawn_readiness(addresses: Vec<SocketAddr>, listeners: usize, ready: Arc<AtomicBool>) {
     std::thread::Builder::new()
         .name("readiness".into())
         .spawn(move || {
             if wait_for_listeners(&addresses, READY_TIMEOUT) {
+                // Never filtered by log_level: operators wait for this line.
                 emit_lifecycle("ready", json!({ "listeners": listeners }));
+                // FATAL first: a reload admitted once `ready` is up may panic
+                // in prepare, and that must not exit the process.
                 FATAL.store(false, Ordering::SeqCst);
+                ready.store(true, Ordering::SeqCst);
             } else {
                 eprintln!(
                     "{}",
@@ -192,16 +217,18 @@ fn overlaps(a: SocketAddr, b: SocketAddr) -> bool {
 /// endpoints are I/O (3); unusable TLS material or plugins are configuration (1).
 fn exit_code(problem: &Problem) -> u8 {
     match problem.code {
-        TLS_UNAVAILABLE | ENDPOINT_UNRESOLVED | PLUGIN_UNAVAILABLE | METRICS_UNAVAILABLE => {
-            exit::IO
-        }
+        TLS_UNAVAILABLE
+        | ENDPOINT_UNRESOLVED
+        | PLUGIN_UNAVAILABLE
+        | METRICS_UNAVAILABLE
+        | admin::ADMIN_UNAVAILABLE => exit::IO,
         _ => exit::CONFIG,
     }
 }
 
-/// Opens the admin socket (V6). The seam opens nothing.
-fn start_admin(_config: &CompiledConfig) -> Result<(), Problem> {
-    Ok(())
+/// Binds the admin socket (V6a). Serving starts once the reloader exists.
+fn start_admin(config: &CompiledConfig) -> Result<admin::AdminSocket, Problem> {
+    admin::bind(Path::new(&config.native.spec.admin.socket_path))
 }
 
 /// Applies `log_level`, routes Pingora's own log and the event lines through
@@ -236,7 +263,7 @@ fn start_telemetry(
     let dropped = log.clone();
     metrics.register_counter(
         "access_log_dropped_total",
-        "Access log lines dropped because the queue was full.",
+        "Access-log and event lines dropped because the queue was full.",
         move || dropped.dropped() as f64,
     );
     Ok((Arc::new(GatewayTelemetry::new(metrics)), server.address()))
@@ -249,11 +276,42 @@ fn fail(args: &ServeArgs, problem: Problem) -> u8 {
 }
 
 pub fn run(args: &ServeArgs) -> u8 {
-    let config = match config_file::load(&args.config) {
-        Ok(config) => config,
+    // Before anything slow: SIGHUP's default action would end the process.
+    let sighup = match sighup::install() {
+        Ok(slot) => slot,
+        Err(_) => {
+            output::problems(
+                args.output,
+                &[Problem::new(
+                    SIGNAL_UNAVAILABLE,
+                    "",
+                    "cannot install the SIGHUP handler",
+                )],
+            );
+            return exit::IO;
+        }
+    };
+
+    let (config, sha256) = match config_file::load_with_digest(&args.config) {
+        Ok(loaded) => loaded,
         Err(error) => {
             output::problems(args.output, &error.problems);
             return error.exit_code;
+        }
+    };
+    // A reload never takes a path from a caller: it re-reads this one.
+    let config_path = match std::fs::canonicalize(&args.config) {
+        Ok(path) => path,
+        Err(e) => {
+            output::problems(
+                args.output,
+                &[Problem::new(
+                    config_file::IO_ERROR,
+                    "",
+                    format!("cannot resolve the configuration path: {}", e.kind()),
+                )],
+            );
+            return exit::IO;
         }
     };
 
@@ -276,12 +334,12 @@ pub fn run(args: &ServeArgs) -> u8 {
     };
 
     // Plugin bundles are read and compiled, and the Lua executor started,
-    // before any socket is bound. `plugin_root` is relative to the file.
-    let config_dir = args
-        .config
+    // before any socket is bound. `plugin_root` is relative to the file, as
+    // resolved (a symlinked configuration behaves as a reload does).
+    let config_dir = config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or(Path::new("/"));
     let plugins = match PluginSet::prepare(&config, config_dir) {
         Ok(plugins) => plugins.map(Arc::new),
         Err(problem) => return fail(args, problem),
@@ -314,15 +372,70 @@ pub fn run(args: &ServeArgs) -> u8 {
     };
     // Admin and telemetry start after every configuration error has been
     // reported, and before the listeners are released to Pingora.
-    if let Err(problem) = start_admin(snapshot.config()) {
-        return fail(args, problem);
-    }
+    let admin_socket = match start_admin(snapshot.config()) {
+        Ok(socket) => socket,
+        Err(problem) => return fail(args, problem),
+    };
     let log = AccessLog::start(ACCESS_LOG_CAPACITY);
     let (telemetry, metrics_address) = match start_telemetry(snapshot.config(), &log) {
         Ok(started) => started,
         Err(problem) => return fail(args, problem),
     };
-    let store = Arc::new(SnapshotStore::new(snapshot));
+    // `Generation::new` starts the generation's JWKS refresher: JWT routes
+    // answer 503 jwks_unavailable until the first fetch succeeds.
+    let first = Generation::new(snapshot);
+    let store = Arc::new(SnapshotStore::new_shared(Arc::clone(&first.snapshot)));
+    let tracker = Arc::new(GenerationTracker::new(first));
+    if spawn_janitor(Arc::clone(&tracker), telemetry.clone()).is_err() {
+        output::problems(
+            args.output,
+            &[Problem::new(
+                SIGNAL_UNAVAILABLE,
+                "",
+                "cannot start the generation janitor",
+            )],
+        );
+        return exit::IO;
+    }
+    let ready = Arc::new(AtomicBool::new(false));
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let reloader = Arc::new(Reloader::new(ReloaderParts {
+        path: config_path,
+        loader: Box::new(|path: &Path| {
+            config_file::load_with_digest(path)
+                .map(|(config, sha256)| Loaded { config, sha256 })
+                .map_err(|error| error.problems)
+        }),
+        prepare: Box::new(prepare_generation),
+        prepare_timeout: PREPARE_TIMEOUT,
+        store: Arc::clone(&store),
+        tracker: Arc::clone(&tracker),
+        telemetry: telemetry.clone(),
+        ready: Arc::clone(&ready),
+        shutting_down: Arc::clone(&shutting_down),
+        initial_sha256: sha256,
+    }));
+    sighup.attach(Arc::clone(&reloader));
+    let admin_state = Arc::new(admin::AdminState {
+        reloader: Arc::clone(&reloader),
+        ready: Arc::clone(&ready),
+        shutting_down: Arc::clone(&shutting_down),
+        listeners: json!(listeners),
+        capabilities: CAPABILITIES.to_vec(),
+    });
+    let _admin = match admin::serve(admin_socket, admin_state) {
+        Ok(server) => server,
+        Err(e) => {
+            return fail(
+                args,
+                Problem::new(
+                    admin::ADMIN_UNAVAILABLE,
+                    "/spec/admin/socket_path",
+                    format!("cannot start the admin server: {}", e.kind()),
+                ),
+            );
+        }
+    };
     let metrics = Arc::clone(telemetry.metrics());
     let generation = Arc::clone(&store);
     metrics.register_gauge(
@@ -330,8 +443,8 @@ pub fn run(args: &ServeArgs) -> u8 {
         "Configuration generation serving new requests.",
         move || generation.load().generation() as f64,
     );
-    // Read from the store at scrape time, so a reload (V6) that publishes a
-    // new snapshot is followed without re-registering.
+    // Read from the store at scrape time, so a reload that publishes a new
+    // snapshot is followed without re-registering.
     let jwks_store = Arc::clone(&store);
     metrics.register_labelled_gauge(
         "jwks_age_seconds",
@@ -363,8 +476,6 @@ pub fn run(args: &ServeArgs) -> u8 {
                 .map_or(0, PluginSet::queue_depth) as f64
         },
     );
-    // JWT routes answer 503 jwks_unavailable until the first fetch succeeds.
-    let jwks = JwksRefresher::start(store.load().policies().jwks_sources());
     let hooks = ServerHooks {
         telemetry,
         metrics: Some(metrics),
@@ -383,9 +494,9 @@ pub fn run(args: &ServeArgs) -> u8 {
     let listener_count = addresses.len();
     let mut ready_addresses = addresses;
     ready_addresses.push(metrics_address);
-    spawn_readiness(ready_addresses, listener_count);
-    server.run(run_args());
-    drop(jwks);
+    spawn_readiness(ready_addresses, listener_count, Arc::clone(&ready));
+    server.run(run_args(Arc::clone(&shutting_down)));
+    // `_admin` drops at the end of `run` and unlinks the socket.
     exit::OK
 }
 

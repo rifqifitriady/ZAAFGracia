@@ -125,6 +125,30 @@ def backend(backend_id: str, *addresses: str, protocol: str = "HTTP1", tls: dict
     }
 
 
+def admin_request(socket_path: str, method: str, path: str, raw: bytes | None = None, timeout: float = 40) -> tuple[int, dict]:
+    """One HTTP/1.1 request over the admin Unix socket. `raw` replaces the
+    whole request (for malformed-input tests). Returns (status, JSON body)."""
+    import socket as _socket
+
+    request = raw or f"{method} {path} HTTP/1.1\r\nhost: gatewayd\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".encode()
+    with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(socket_path)
+        sock.sendall(request)
+        chunks = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    data = b"".join(chunks)
+    if not data:
+        return 0, {}
+    head, _, body = data.partition(b"\r\n\r\n")
+    status = int(head.split(b" ", 2)[1])
+    return status, json.loads(body) if body else {}
+
+
 class Gateway:
     def __init__(self, config: dict, workdir: Path, env: dict[str, str] | None = None):
         listener = config["spec"]["listeners"][0]
@@ -133,6 +157,8 @@ class Gateway:
         self.url = f"{scheme}://127.0.0.1:{self.port}"
         config_path = workdir / "gateway.json"
         config_path.write_text(json.dumps(config))
+        self.config_path = config_path
+        self.admin_socket = config["spec"]["admin"]["socket_path"]
         self.log_path = workdir / "gatewayd.stderr"
         self._log = open(self.log_path, "wb")
         self.proc = subprocess.Popen(
@@ -154,6 +180,17 @@ class Gateway:
                 return
             time.sleep(0.05)
         raise RuntimeError(f"gatewayd was not ready within 40s:\n{self.log_path.read_text()}")
+
+    def write_config(self, config: dict) -> None:
+        """Replaces the configuration file in place (for a reload). The admin
+        socket path stays the same, since changing it needs a restart."""
+        config["spec"]["admin"]["socket_path"] = self.admin_socket
+        tmp = self.config_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(config))
+        os.replace(tmp, self.config_path)
+
+    def admin(self, method: str, path: str, raw: bytes | None = None) -> tuple[int, dict]:
+        return admin_request(self.admin_socket, method, path, raw)
 
     def lines(self) -> list[dict]:
         return [json.loads(line) for line in self.log_path.read_text().splitlines() if line.startswith("{")]

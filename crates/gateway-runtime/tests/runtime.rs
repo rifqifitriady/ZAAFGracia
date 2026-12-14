@@ -114,20 +114,14 @@ fn warnings_name_every_unapplied_setting() {
     }]);
     let warnings = startup_warnings(&compile(&doc));
     assert!(warnings.iter().all(|w| w.code == NOT_ENFORCED));
-    assert_eq!(
-        pointers(&warnings),
-        ["/spec/admin/socket_path", "/spec/policies/0",]
-    );
+    assert_eq!(pointers(&warnings), ["/spec/policies/0"]);
 }
 
 #[test]
 fn warnings_are_split_by_owner() {
     let doc = example("gateway-minimal.json");
     let config = compile(&doc);
-    assert_eq!(
-        pointers(&admin_warnings(&config)),
-        ["/spec/admin/socket_path"]
-    );
+    assert!(admin_warnings(&config).is_empty());
     assert!(telemetry_warnings(&config).is_empty());
 }
 
