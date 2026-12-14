@@ -11,8 +11,8 @@ Scope: one sub-project with its own plan, worktree and PR. v0.2 runs two tracks:
 | Detection | Active probes **and** passive outlier detection, each optional per backend. A backend without `health` behaves exactly as today. |
 | Contract | Schema change: optional `health` object on `$defs/backend`. `apps/web-console/src/contract/native-config.ts` is regenerated using `pnpm gen:types`; `pnpm check:types` (the console drift check) stays green. No console form changes. |
 | Initial state | A new endpoint (startup, new endpoint, or reset by reload) starts **healthy**. A reload or restart never opens a 503 window while the first probes run. |
-| All excluded | 503 `no_healthy_upstream`, decided in `upstream_peer` before any upstream I/O. No retry to another endpoint, no fallback to another backend of the route. |
-| Route backend weights | Honoured as configured: a pick that lands on a backend with no usable endpoint is 503, even when another backend of the same route is healthy (no skipping at backend level). |
+| All excluded | 503 `no_healthy_upstream`, decided in `upstream_peer` before any upstream I/O, only when **every** backend of the route has no usable endpoint. No retry after a request was sent. |
+| Route backend weights | Owner decision 2026-12-14: the weighted backend pick skips a backend with no usable endpoint and picks among the route's remaining backends, with weights renormalised over those that have a usable endpoint. This is selection before any upstream I/O, not a retry, so it is safe for every method. A backend without `health` always counts as usable. |
 | Retry | E3 adds none. ADR-019 stays exactly as it is. A try that ends with the stale-connection signal is neutral for passive detection (§5). |
 | Probe threads | One process-wide `upstream-health` thread with a current-thread tokio runtime (same shape as `jwks-refresh`), never a Pingora worker. At most 64 probes in flight. |
 | Reload | V6b carry-over: endpoint state is kept when its key (§6) is unchanged, else reset with a `state_reset` event of the new kind `upstream_health`. |
@@ -96,7 +96,7 @@ Backends without `health` keep today's `WeightedCursor` path unchanged. For a ba
 1. Compute the excluded set `E` = endpoints that are `active` unhealthy, passively ejected, or half-open without budget; apply the cap (§4.3).
 2. If some admittable half-open endpoint exists, the request goes to the one with the lowest index and takes one budget unit (atomic decrement; a failed decrement moves on).
 3. Otherwise pick by weighted round-robin over the usable endpoints, keeping their configured weights.
-4. If there is no usable endpoint and no admittable half-open one: `upstream_peer` returns 503 `no_healthy_upstream` with retry off.
+4. If there is no usable endpoint and no admittable half-open one, that backend is skipped and the route's weighted pick is repeated over the remaining backends (each backend tried at most once per request, before any upstream I/O). Only when no backend of the route has a usable endpoint does `upstream_peer` return 503 `no_healthy_upstream`, with retry off.
 
 Performance: endpoint state is shared `Arc` state; each change bumps an atomic version. A backend's selection view (usable list plus its own `WeightedCursor`) is cached per generation and rebuilt under a per-backend `Mutex` when a member's version changed; the rotation restarts at each rebuild, as it does at a reload. The lock is held only for O(endpoints) bookkeeping, never across I/O or `.await`; with nothing ejected the path is a few atomic loads. A state change is visible to the next selection in every generation holding the endpoint.
 
