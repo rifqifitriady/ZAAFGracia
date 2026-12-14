@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import threading
 import uuid
 from pathlib import Path
 
 import psycopg
 import pytest
+from conftest import PgServer
 
 from gateway_control.store.migrate import Migration, MigrationError, load_migrations, migrate, pending
 
@@ -234,3 +237,55 @@ def test_a_revision_sha_must_be_the_sha256_of_its_document(database: str) -> Non
         _revision(conn, set_id, 1, document)
         stored = conn.execute("SELECT content_sha256 = sha256(document) FROM revisions WHERE set_id = %s", (set_id,)).fetchone()
         assert stored == (True,)
+
+
+# --- the test cluster (M6) -----------------------------------------------------------------------
+
+
+def test_the_cluster_the_tests_start_has_no_tcp_listener(pg: PgServer) -> None:
+    """With GATEWAY_CONTROL_TEST_DSN (CI) the server is the postgres:17 service, not ours to judge."""
+    if not pg.started_here:
+        assert os.environ.get("GATEWAY_CONTROL_TEST_DSN")
+        return
+    with pg.admin() as conn:
+        assert conn.execute("SHOW listen_addresses").fetchone() == ("",)
+        assert conn.execute("SELECT inet_server_addr()").fetchone() == (None,)  # we are on the Unix socket
+        socket_dir = conn.execute("SHOW unix_socket_directories").fetchone()
+    assert socket_dir is not None and oct(os.stat(socket_dir[0]).st_mode & 0o777) == "0o700"
+    assert pg.admin_dsn.startswith("host=/")
+
+
+# --- constraints Tasks 5-8 rely on (M6) ----------------------------------------------------------
+
+
+def test_a_validation_is_per_set_sha_and_gatewayd_version(database: str) -> None:
+    sha = hashlib.sha256(b"doc").digest()
+    insert = "INSERT INTO validations (set_id, content_sha256, gatewayd_version, valid, errors) VALUES (%s, %s, %s, true, '[]')"
+    with connect(database) as conn:
+        set_id = _set(conn)
+        conn.execute(insert, (set_id, sha, "gatewayd 0.1.0"))
+        conn.execute(insert, (set_id, sha, "gatewayd 0.2.0"))  # same document, another gatewayd: its own row
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            conn.execute(insert, (set_id, sha, "gatewayd 0.1.0"))
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(insert, (set_id, sha, ""))
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(insert, (set_id, b"short", "gatewayd 0.3.0"))
+        too_many = "INSERT INTO validations (set_id, content_sha256, gatewayd_version, valid, errors) VALUES (%s, %s, 'v', false, %s::jsonb)"
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(too_many, (set_id, sha, json.dumps([{"code": "x"}] * 201)))
+        conn.execute(too_many, (set_id, hashlib.sha256(b"other").digest(), json.dumps([{"code": "x"}] * 200)))
+
+
+def test_the_outbox_follows_revisions(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        insert = "INSERT INTO outbox (set_id, generation) VALUES (%s, %s)"
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            conn.execute(insert, (set_id, 1))  # no such revision
+        _revision(conn, set_id, 1)
+        conn.execute(insert, (set_id, 1))
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            conn.execute(insert, (set_id, 1))
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            conn.execute(insert, (uuid.uuid4(), 1))

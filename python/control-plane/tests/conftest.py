@@ -69,6 +69,7 @@ def fake_gatewayd(tmp_path: Path) -> Callable[[str], Path]:
 @dataclass(frozen=True)
 class PgServer:
     admin_dsn: str
+    started_here: bool = False  # True for the throwaway cluster this session started (Unix socket only)
 
     def dsn(self, dbname: str) -> str:
         return make_conninfo(self.admin_dsn, dbname=dbname)
@@ -122,7 +123,7 @@ def pg() -> Iterator[PgServer]:
              "-o", f"-c listen_addresses='' -c unix_socket_directories={sockets} -c fsync=off", "start"],
             check=True, capture_output=True, timeout=90,
         )
-        server = PgServer(f"host={sockets} port=5432 user=postgres dbname=postgres")
+        server = PgServer(f"host={sockets} port=5432 user=postgres dbname=postgres", started_here=True)
         _require_17(server)
         yield server
     finally:
