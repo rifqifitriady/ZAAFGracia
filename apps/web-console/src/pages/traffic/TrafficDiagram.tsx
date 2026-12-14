@@ -178,10 +178,10 @@ function ServiceGroup({ node }: { node: LaidService }) {
 }
 
 /**
- * The map itself, drawn in SVG from the layout. Routes and upstreams are links to their inspector
+ * The map itself, drawn in SVG from the layout, at `size` when given (the zoom level of MapCanvas). Routes and upstreams are links to their inspector
  * or editor; every other shape is decoration here, because the list view carries the same facts.
  */
-export function TrafficDiagram({ layout }: { layout: Layout }) {
+export function TrafficDiagram({ layout, size }: { layout: Layout; size?: { width: number; height: number } }) {
   const arrow = useId();
   const { clients, gateway } = layout;
   const gap = { from: GEOMETRY.route.x + GEOMETRY.route.w, to: GEOMETRY.service.x };
@@ -189,7 +189,8 @@ export function TrafficDiagram({ layout }: { layout: Layout }) {
     <svg
       viewBox={`0 0 ${layout.width} ${layout.height}`}
       className={styles.svg}
-      style={{ maxWidth: layout.width }}
+      // `size` (from the zoomable canvas) replaces the fit-the-card width rules once it is measured.
+      style={size ? { width: size.width, height: size.height, minWidth: 0, maxWidth: 'none' } : { maxWidth: layout.width }}
       role="group"
     >
       <defs>

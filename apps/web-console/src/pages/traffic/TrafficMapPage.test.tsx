@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { screen, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { loadExampleConfig } from '../../draft/example';
 import { fakeApi, liveTraffic } from '../../test/fakeApi';
@@ -96,6 +96,56 @@ describe('Traffic map', () => {
     renderWithDraft(<TrafficMapPage />, draft);
     expect(screen.getByText('The draft has no listeners or routes yet, so there is nothing to draw.')).toBeInTheDocument();
     expect(screen.queryByRole('region', { name: 'Traffic map diagram' })).toBeNull();
+  });
+
+  describe('zoom', () => {
+    const level = () => screen.getByRole('group', { name: 'Zoom' }).querySelector('span[aria-hidden="true"]')!.textContent;
+
+    it('zooms in and out in steps, stops at the limits without dropping focus, and resets', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      const zoomIn = screen.getByRole('button', { name: 'Zoom in' });
+      const zoomOut = screen.getByRole('button', { name: 'Zoom out' });
+      const reset = screen.getByRole('button', { name: 'Reset zoom' });
+      expect(level()).toBe('100%');
+      expect(reset).toHaveAttribute('aria-disabled', 'true');
+      await user.click(zoomIn);
+      expect(level()).toBe('125%');
+      for (let i = 0; i < 10; i++) await user.click(zoomIn);
+      expect(level()).toBe('250%');
+      expect(zoomIn).toHaveAttribute('aria-disabled', 'true');
+      expect(zoomIn).toHaveFocus();
+      await user.click(reset);
+      expect(level()).toBe('100%');
+      for (let i = 0; i < 4; i++) await user.click(zoomOut);
+      expect(level()).toBe('50%');
+      expect(zoomOut).toHaveAttribute('aria-disabled', 'true');
+    });
+
+    it('answers +, - and 0 while the map has focus, and announces the settled level politely', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      screen.getByRole('region', { name: 'Traffic map diagram' }).focus();
+      await user.keyboard('++');
+      expect(level()).toBe('150%');
+      const status = within(screen.getByRole('group', { name: 'Zoom' })).getByRole('status');
+      await waitFor(() => expect(status).toHaveTextContent('Zoom 150%'));
+      await user.keyboard('-');
+      expect(level()).toBe('125%');
+      await user.keyboard('0');
+      expect(level()).toBe('100%');
+      await waitFor(() => expect(status).toHaveTextContent('Zoom 100%'));
+    });
+
+    it('keeps Tab moving: from the map region to its nodes, then on to the zoom buttons', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
+      diagram.focus();
+      await user.tab();
+      expect(diagram).toContainElement(document.activeElement as HTMLElement);
+      const links = within(diagram).getAllByRole('link');
+      for (let i = 1; i < links.length; i++) await user.tab();
+      await user.tab();
+      expect(screen.getByRole('button', { name: 'Zoom out' })).toHaveFocus();
+    });
   });
 
   describe('motion on live edges (WCAG 2.2.2)', () => {

@@ -88,6 +88,66 @@ test('traffic map: keyboard reaches the route node and opens the inspector; phon
   await expect(page.getByRole('complementary', { name: 'echo-route' })).toBeVisible();
 });
 
+test('traffic map: zoom in, out and reset by buttons, keys and Ctrl + wheel; drag pans without opening a node', async ({ page }) => {
+  test.skip((page.viewportSize()?.width ?? 0) < 768, 'Phones get the list view instead of the map');
+  await page.goto('/traffic');
+  const diagram = page.getByRole('region', { name: 'Traffic map diagram' });
+  const controls = page.getByRole('group', { name: 'Zoom' });
+  const zoomIn = controls.getByRole('button', { name: 'Zoom in' });
+  const zoomOut = controls.getByRole('button', { name: 'Zoom out' });
+  const reset = controls.getByRole('button', { name: 'Reset zoom' });
+  const drawing = diagram.locator('svg').first();
+  const width = async () => (await drawing.boundingBox())!.width;
+  await expect(controls).toContainText('100%');
+  const base = await width();
+
+  await zoomIn.click();
+  await expect(controls).toContainText('125%');
+  expect((await width()) / base).toBeCloseTo(1.25, 2);
+  await expect(controls.getByRole('status')).toHaveText('Zoom 125%');
+  await expectNoAxeViolations(page);
+
+  // Drag pans the zoomed map, and the press that ends the drag does not open the node under it.
+  const box = (await diagram.boundingBox())!;
+  const before = await diagram.evaluate((el) => [el.scrollLeft, el.scrollTop]);
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 3);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2 - 120, box.y + box.height / 3 - 40, { steps: 8 });
+  await page.mouse.up();
+  const after = await diagram.evaluate((el) => [el.scrollLeft, el.scrollTop]);
+  expect(after[0]! + after[1]!).toBeGreaterThan(before[0]! + before[1]!);
+  await expect(page).toHaveURL(/\/traffic$/);
+
+  // Keys work while focus is on the map; Ctrl + wheel zooms around the pointer.
+  await diagram.focus();
+  await page.keyboard.press('-');
+  await expect(controls).toContainText('100%');
+  await page.keyboard.press('-');
+  await expect(controls).toContainText('75%');
+  await page.keyboard.press('0');
+  await expect(controls).toContainText('100%');
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 3);
+  await page.keyboard.down('Control');
+  await page.mouse.wheel(0, -100);
+  await page.keyboard.up('Control');
+  await expect.poll(width).toBeGreaterThan(base * 1.1);
+
+  await reset.click();
+  await expect(controls).toContainText('100%');
+  expect(await width()).toBeCloseTo(base, 0);
+  await expect(reset).toHaveAttribute('aria-disabled', 'true');
+  for (let i = 0; i < 2; i++) await zoomOut.click();
+  await expect(controls).toContainText('50%');
+  expect((await width()) / base).toBeCloseTo(0.5, 2);
+  // At the limit the button says so but keeps focus.
+  await expect(zoomOut).toHaveAttribute('aria-disabled', 'true');
+  await zoomOut.focus();
+  await page.keyboard.press('Enter');
+  await expect(zoomOut).toBeFocused();
+  await expect(controls).toContainText('50%');
+  await expectNoHorizontalPageScroll(page);
+});
+
 test('the browser tab shows the ZAAF Gracia icon: favicon links resolve to served images', async ({ page }) => {
   await page.goto('/');
   const icons = await page.locator('link[rel="icon"], link[rel="apple-touch-icon"]').evaluateAll((links) =>
