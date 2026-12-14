@@ -8,7 +8,16 @@
 //!   h2c in plaintext); the head is bounded by h2's header-list limit.
 //!
 //! Certificate and hostname verification are always on: a non-empty SNI
-//! turns them on, and `ca` sets the trust roots for this connect.
+//! turns them on, and `ca` sets the trust roots for this connect. An empty
+//! `server_name` (Pingora would then verify nothing) is refused as `tls`.
+//!
+//! The `active.path` pattern allows `<`, `>` and `` ` ``, which the `http`
+//! crate refuses in a URI (so in an h2 `:path`). Both protocols send them
+//! percent-encoded (`%3C`, `%3E`, `%60`), which RFC 3986 requires anyway
+//! and servers decode to the same path, so an `HTTP1` and an `HTTP2`
+//! backend probe the same target.
+
+use std::borrow::Cow;
 
 use async_trait::async_trait;
 use pingora::connectors::TransportConnector;
@@ -46,7 +55,8 @@ impl PingoraProber {
             .await
             .map_err(|e| connect_cause(&e))?;
         let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n\r\n",
+            request_target(path),
             target.host
         );
         stream
@@ -64,15 +74,18 @@ impl PingoraProber {
             .get_http_session(peer)
             .await
             .map_err(|e| connect_cause(&e))?;
-        let mut request =
-            RequestHeader::build("GET", path.as_bytes(), None).map_err(|_| Cause::Status)?;
+        // The request cannot fail to build for any `path` or `host` the
+        // schema accepts (tested for every allowed byte). Should it, that is
+        // not the upstream's answer, so it is not `status`.
+        let mut request = RequestHeader::build("GET", request_target(path).as_bytes(), None)
+            .map_err(|_| Cause::Connect)?;
         // h2: the `Host` header becomes `:authority`.
         request
             .insert_header("host", target.host.as_str())
-            .map_err(|_| Cause::Status)?;
+            .map_err(|_| Cause::Connect)?;
         request
             .insert_header("user-agent", USER_AGENT)
-            .map_err(|_| Cause::Status)?;
+            .map_err(|_| Cause::Connect)?;
         session
             .write_request_header(Box::new(request))
             .await
@@ -102,6 +115,11 @@ impl Default for PingoraProber {
 #[async_trait]
 impl Prober for PingoraProber {
     async fn probe(&self, target: &ProbeTarget) -> Result<(), Cause> {
+        // Compile never yields an empty name on a TLS backend; refuse one
+        // here rather than connect with verification off.
+        if target.server_name.as_deref() == Some("") {
+            return Err(Cause::Tls);
+        }
         let peer = peer(target);
         match (&target.path, target.http2) {
             (None, _) => self
@@ -129,6 +147,24 @@ fn peer(target: &ProbeTarget) -> HttpPeer {
     peer
 }
 
+/// The request target as sent: `<`, `>` and `` ` `` percent-encoded, the
+/// only bytes of the `active.path` pattern that a URI may not carry raw.
+fn request_target(path: &str) -> Cow<'_, str> {
+    if !path.contains(['<', '>', '`']) {
+        return Cow::Borrowed(path);
+    }
+    let mut encoded = String::with_capacity(path.len() + 8);
+    for c in path.chars() {
+        match c {
+            '<' => encoded.push_str("%3C"),
+            '>' => encoded.push_str("%3E"),
+            '`' => encoded.push_str("%60"),
+            c => encoded.push(c),
+        }
+    }
+    Cow::Owned(encoded)
+}
+
 /// The probe `cause` of a failure to get a connection.
 fn connect_cause(error: &pingora::Error) -> Cause {
     use pingora::ErrorType::*;
@@ -147,20 +183,30 @@ fn in_range(status: u16, (min, max): (u16, u16)) -> Result<(), Cause> {
     }
 }
 
-/// Reads an HTTP/1.x response head of at most `MAX_PROBE_HEAD_BYTES` and
-/// returns its status. A head that does not end within the cap, or a bad
-/// status line, is `Status`; a connection that ends first is `Connect`.
+/// Reads the final HTTP/1.x response head and returns its status. Interim
+/// `1xx` heads (other than `101`, which is final) are skipped; every head
+/// read counts against one `MAX_PROBE_HEAD_BYTES` budget. A head that does
+/// not end within it, or a bad status line, is `Status`; a connection that
+/// ends first is `Connect`. A head may end in `CRLF CRLF` or bare `LF LF`.
 async fn read_status<R: AsyncRead + Unpin>(reader: &mut R) -> Result<u16, Cause> {
     let mut head = Vec::with_capacity(1024);
+    let mut skipped = 0;
     let mut buf = [0u8; 1024];
     loop {
-        if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
-            return parse_status_line(&head[..end]).ok_or(Cause::Status);
+        if let Some((end, terminator)) = head_end(&head) {
+            let status = parse_status_line(&head[..end]).ok_or(Cause::Status)?;
+            if (100..200).contains(&status) && status != 101 {
+                head.drain(..end + terminator);
+                skipped += end + terminator;
+                continue;
+            }
+            return Ok(status);
         }
-        if head.len() >= MAX_PROBE_HEAD_BYTES {
+        let used = skipped + head.len();
+        if used >= MAX_PROBE_HEAD_BYTES {
             return Err(Cause::Status);
         }
-        let room = (MAX_PROBE_HEAD_BYTES - head.len()).min(buf.len());
+        let room = (MAX_PROBE_HEAD_BYTES - used).min(buf.len());
         let read = reader
             .read(&mut buf[..room])
             .await
@@ -172,9 +218,21 @@ async fn read_status<R: AsyncRead + Unpin>(reader: &mut R) -> Result<u16, Cause>
     }
 }
 
+/// Where the first head in `bytes` ends: `(offset, terminator length)`.
+fn head_end(bytes: &[u8]) -> Option<(usize, usize)> {
+    let crlf = bytes.windows(4).position(|w| w == b"\r\n\r\n");
+    let lf = bytes.windows(2).position(|w| w == b"\n\n");
+    match (crlf, lf) {
+        (Some(c), Some(l)) if l < c => Some((l, 2)),
+        (Some(c), _) => Some((c, 4)),
+        (None, Some(l)) => Some((l, 2)),
+        (None, None) => None,
+    }
+}
+
 /// `HTTP/1.x SSS ...` to `SSS` (100 to 599).
 fn parse_status_line(head: &[u8]) -> Option<u16> {
-    let line = head.split(|&b| b == b'\r').next()?;
+    let line = head.split(|&b| b == b'\r' || b == b'\n').next()?;
     let line = std::str::from_utf8(line).ok()?;
     let mut parts = line.splitn(3, ' ');
     let version = parts.next()?;
@@ -194,7 +252,10 @@ mod tests {
     use std::net::{SocketAddr, TcpListener};
     use std::time::Duration;
 
+    use pingora::upstreams::peer::Peer;
+
     use super::*;
+    use crate::tls::CaBundle;
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -330,6 +391,138 @@ mod tests {
         let (address, server) = serve_once(reply);
         assert_eq!(probe(target(address, Some("/healthz"), (500, 599))), Ok(()));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn every_path_the_schema_accepts_builds_an_http2_request() {
+        // The `active.path` pattern: `/` then `[!-"$-~]`, so every visible
+        // ASCII byte but `#`.
+        for byte in (b'!'..=b'~').filter(|b| *b != b'#') {
+            let path = format!("/a{}b", byte as char);
+            let wire = request_target(&path);
+            assert!(
+                RequestHeader::build("GET", wire.as_bytes(), None).is_ok(),
+                "{path} as {wire}"
+            );
+        }
+        assert_eq!(request_target("/h?x=<a>`"), "/h?x=%3Ca%3E%60");
+        assert_eq!(request_target("/healthz?full=1"), "/healthz?full=1");
+    }
+
+    #[test]
+    fn an_http1_probe_sends_the_same_encoded_path() {
+        let (address, server) = serve_once(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        assert_eq!(
+            probe(target(address, Some("/h?x=<a>`"), (200, 399))),
+            Ok(())
+        );
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with("GET /h?x=%3Ca%3E%60 HTTP/1.1\r\n"),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn interim_heads_are_skipped_within_the_same_8_kib() {
+        runtime().block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            server
+                .write_all(b"HTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\nHTTP/1.1 503 No\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(read_status(&mut client).await, Ok(503));
+
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            server
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(read_status(&mut client).await, Ok(200));
+
+            // 101 is final: nothing follows it on this connection.
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            server
+                .write_all(b"HTTP/1.1 101 Switching\r\n\r\nHTTP/1.1 200 OK\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(read_status(&mut client).await, Ok(101));
+
+            // The cap covers every head read, interim ones included.
+            let mut interim = b"HTTP/1.1 103 Early Hints\r\n".to_vec();
+            interim.resize(MAX_PROBE_HEAD_BYTES / 2 - 4, b'a');
+            interim.extend_from_slice(b"\r\n\r\n");
+            let mut last = b"HTTP/1.1 200 OK\r\n".to_vec();
+            last.resize(MAX_PROBE_HEAD_BYTES / 2 - 4, b'a');
+            last.extend_from_slice(b"\r\n\r\n");
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            server.write_all(&interim).await.unwrap();
+            server.write_all(&last).await.unwrap();
+            assert_eq!(read_status(&mut client).await, Ok(200), "8 KiB in all");
+            let mut longer = interim[..interim.len() - 4].to_vec();
+            longer.extend_from_slice(b"a\r\n\r\n");
+            let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+            server.write_all(&longer).await.unwrap();
+            server.write_all(&last).await.unwrap();
+            assert_eq!(read_status(&mut client).await, Err(Cause::Status));
+        });
+    }
+
+    #[test]
+    fn a_head_ending_in_bare_line_feeds_is_read() {
+        runtime().block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            server
+                .write_all(b"HTTP/1.1 204 OK\nx: y\n\n")
+                .await
+                .unwrap();
+            drop(server);
+            assert_eq!(read_status(&mut client).await, Ok(204));
+        });
+    }
+
+    #[test]
+    fn a_tls_probe_peer_always_verifies_the_server_name() {
+        let address: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let ca: CaBundle = std::sync::Arc::new(Vec::new().into_boxed_slice());
+        let mut tls = target(address, Some("/h"), (200, 399));
+        tls.server_name = Some("api.internal".into());
+        tls.ca = Some(ca.clone());
+        tls.http2 = true;
+        let p = peer(&tls);
+        assert!(p.tls());
+        assert_eq!(p.sni(), "api.internal");
+        assert!(p.options.verify_cert && p.options.verify_hostname);
+        assert!(std::sync::Arc::ptr_eq(p.options.ca.as_ref().unwrap(), &ca));
+        assert_eq!(p.options.connection_timeout, Some(tls.timeout));
+        assert_eq!(p.options.total_connection_timeout, Some(tls.timeout));
+        assert_eq!(p.options.read_timeout, None);
+        assert_eq!(p.options.alpn, ALPN::H2);
+
+        tls.http2 = false;
+        tls.ca = None;
+        let p = peer(&tls);
+        assert!(p.tls() && p.options.verify_cert && p.options.verify_hostname);
+        assert!(p.options.ca.is_none(), "the system trust store");
+        assert_eq!(p.options.alpn, ALPN::H1);
+
+        let plain = peer(&target(address, None, (200, 399)));
+        assert!(!plain.tls());
+    }
+
+    #[test]
+    fn an_empty_server_name_is_refused_before_connecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut t = target(listener.local_addr().unwrap(), None, (200, 399));
+        // Pingora turns verification off for an empty SNI.
+        t.server_name = Some(String::new());
+        assert_eq!(probe(t), Err(Cause::Tls));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "no connection was opened"
+        );
     }
 
     #[test]
