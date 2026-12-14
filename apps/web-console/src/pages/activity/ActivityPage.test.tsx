@@ -60,7 +60,7 @@ describe('Activity page', () => {
     });
     const { user } = renderApp('/activity', api);
     const table = await screen.findByRole('table', { name: 'Apply, rollback and adopt events, newest first' });
-    expect(within(table).getByText('Refused (file_write_failed)')).toBeInTheDocument();
+    expect(within(table).getByText('Refused (file_write_failed, HTTP 500)')).toBeInTheDocument();
     expect(within(table).getByText('1.2 s')).toBeInTheDocument();
     await user.selectOptions(screen.getByLabelText('Result'), 'refused');
     await waitFor(() => expect(api.getActivity).toHaveBeenLastCalledWith({ state: 'refused' }));
@@ -70,6 +70,21 @@ describe('Activity page', () => {
     renderApp('/activity');
     expect(await screen.findByRole('heading', { level: 1, name: 'Activity' })).toBeInTheDocument();
     expect(screen.getAllByText('Requires runtime apply (U3)').length).toBeGreaterThan(0);
+  });
+
+  it('shows a write-time refusal with its HTTP status and a write-only apply (contract §7)', async () => {
+    const api = fakeApi({
+      getActivity: vi.fn(async () => ({
+        records: [
+          record(6, { state: 'refused', code: 'live_file_bind_mounted', http_status: 409 }),
+          record(5, { state: 'restart_pending', acknowledge_restart: true, http_status: 200 }),
+        ],
+      })),
+    });
+    renderApp('/activity', api);
+    const table = await screen.findByRole('table', { name: 'Apply, rollback and adopt events, newest first' });
+    expect(within(table).getByText('Refused (live_file_bind_mounted, HTTP 409)')).toBeInTheDocument();
+    expect(within(table).getByText('Apply (write only, restart pending)')).toBeInTheDocument();
   });
 
   it('says so when the log cannot be loaded', async () => {

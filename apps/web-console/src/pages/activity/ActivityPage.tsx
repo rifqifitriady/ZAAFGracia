@@ -16,9 +16,16 @@ const label = (map: Record<string, string>, key: string) => (Object.hasOwn(map, 
 
 function result(record: ActivityRecord): string {
   const state = record.state ? label(strings.apply.states, record.state) : null;
-  const code = record.code ?? null;
-  if (state && code) return `${state} (${code})`;
-  return state ?? code ?? '—';
+  // A refusal's HTTP status says which kind it was (for example 409 bind mount, 500 write failure).
+  const status = typeof record.http_status === 'number' && record.http_status !== 200 ? t.httpStatus(record.http_status) : null;
+  const detail = [record.code, status].filter(Boolean).join(', ');
+  if (state && detail) return `${state} (${detail})`;
+  return state ?? (detail || '—');
+}
+
+function event(record: ActivityRecord): string {
+  const kind = label(t.kinds, record.kind);
+  return record.acknowledge_restart ? `${kind} (${t.writeOnly})` : kind;
 }
 
 type Page = { records: ActivityRecord[]; more: boolean };
@@ -143,7 +150,7 @@ export function ActivityPage() {
                 {records.map((record) => (
                   <tr key={record.seq}>
                     <th scope="row">{new Date(record.ts_ms).toLocaleString()}</th>
-                    <td>{label(t.kinds, record.kind)}</td>
+                    <td>{event(record)}</td>
                     <td>{record.user ?? '—'}</td>
                     <td>{result(record)}</td>
                     <td>{`${record.generation_before ?? '—'} → ${record.generation_after ?? '—'}`}</td>

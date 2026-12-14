@@ -213,6 +213,7 @@ describe('runtime answers of the U3a server (Task 5 B, D)', () => {
 
   it.each([
     ['live_file_invalid', 422, /cannot be adopted/],
+    ['operation_conflict', 409, /already used for another kind of operation/],
     ['applied_state_invalid', 500, /adopting cannot fix that/],
     ['brand_new', 409, /refused to adopt the live file \(brand_new\)/],
   ])('has Adopt copy for %s, never "Apply failed." (B2)', async (code, status, copy) => {
