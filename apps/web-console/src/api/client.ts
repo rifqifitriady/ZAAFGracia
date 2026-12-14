@@ -1,9 +1,15 @@
 import { strings } from '../i18n/strings';
 import type {
+  ActivityRecord,
+  ApplyOptions,
+  ApplyResult,
   ConsoleContext,
+  DiffResponse,
   DraftResponse,
   ExplainRequest,
   ExplainResponse,
+  HistoryResponse,
+  RuntimeResponse,
   SessionInfo,
   ValidationResult,
 } from './types';
@@ -68,6 +74,25 @@ export interface ConsoleApi {
   putDraft(json: string, version: number): Promise<{ version: number }>;
   validate(): Promise<ValidationResult>;
   explain(request: ExplainRequest): Promise<ExplainResponse>;
+  getDiff(): Promise<DiffResponse>;
+  getRuntime(): Promise<RuntimeResponse>;
+  /** `draftVersion` goes in If-Match and the body; `operationId` makes a retried request idempotent. */
+  apply(draftVersion: number, operationId: string, options?: ApplyOptions): Promise<ApplyResult>;
+  getApplyOperation(operationId: string): Promise<ApplyResult>;
+  /** `appliedSeq` (from getHistory) goes in If-Match so two tabs cannot roll back twice. */
+  rollback(historyId: string, appliedSeq: number, operationId: string, options?: ApplyOptions): Promise<ApplyResult>;
+  getHistory(): Promise<HistoryResponse>;
+  getActivity(query?: { kind?: string; state?: string; before?: number }): Promise<{ records: ActivityRecord[] }>;
+  adoptLive(appliedSeq: number, operationId: string): Promise<{ operation_id: string; sha256: string; audit_id: number }>;
+}
+
+function applyBody(operationId: string, options: ApplyOptions, extra: Record<string, unknown>): string {
+  return JSON.stringify({
+    operation_id: operationId,
+    ...extra,
+    ...(options.password === undefined ? {} : { password: options.password }),
+    ...(options.acknowledgeRestart ? { acknowledge: 'restart_pending' } : {}),
+  });
 }
 
 const JSON_TYPE = /^application\/(problem\+)?json\b/i;
@@ -124,5 +149,33 @@ export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...ar
       call<{ version: number }>('PUT', '/api/console/draft', json, { 'If-Match': `"${version}"` }),
     validate: () => call<ValidationResult>('POST', '/api/console/validate'),
     explain: (request) => call<ExplainResponse>('POST', '/api/console/explain', JSON.stringify(request)),
+    getDiff: () => call<DiffResponse>('GET', '/api/console/diff'),
+    getRuntime: () => call<RuntimeResponse>('GET', '/api/console/runtime'),
+    apply: (draftVersion, operationId, options = {}) =>
+      call<ApplyResult>('POST', '/api/console/apply', applyBody(operationId, options, { draft_version: draftVersion }), {
+        'If-Match': `"${draftVersion}"`,
+      }),
+    getApplyOperation: (operationId) =>
+      call<ApplyResult>('GET', `/api/console/apply/${encodeURIComponent(operationId)}`),
+    rollback: (historyId, appliedSeq, operationId, options = {}) =>
+      call<ApplyResult>('POST', '/api/console/rollback', applyBody(operationId, options, { history_id: historyId }), {
+        'If-Match': `"${appliedSeq}"`,
+      }),
+    getHistory: () => call<HistoryResponse>('GET', '/api/console/history'),
+    getActivity: (query = {}) => {
+      const params = new URLSearchParams();
+      if (query.kind) params.set('kind', query.kind);
+      if (query.state) params.set('state', query.state);
+      if (query.before !== undefined) params.set('before', String(query.before));
+      const suffix = params.size > 0 ? `?${params}` : '';
+      return call<{ records: ActivityRecord[] }>('GET', `/api/console/activity${suffix}`);
+    },
+    adoptLive: (appliedSeq, operationId) =>
+      call<{ operation_id: string; sha256: string; audit_id: number }>(
+        'POST',
+        '/api/console/adopt-live',
+        JSON.stringify({ operation_id: operationId }),
+        { 'If-Match': `"${appliedSeq}"` },
+      ),
   };
 }
