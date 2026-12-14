@@ -15,6 +15,10 @@ use serde_json::json;
 use crate::events::{Level, Telemetry, emit};
 use crate::generation::guarded;
 
+/// Gateway error code when no backend of the route has a usable endpoint
+/// (503, decided before any upstream I/O, never retried).
+pub const NO_HEALTHY_UPSTREAM: &str = "no_healthy_upstream";
+
 mod probe;
 mod registry;
 mod select;

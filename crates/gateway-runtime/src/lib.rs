@@ -38,8 +38,8 @@ pub use generation::{
 pub use health::{
     Admission, Admitted, BackendHealthStatus, Cause, Chosen, EndpointState, EndpointStatus,
     EndpointView, HEALTH_THREAD, HealthProbes, HealthReset, HealthSelector, HealthTicket, Jitter,
-    MAX_PROBE_HEAD_BYTES, MAX_PROBES_IN_FLIGHT, PassiveOutcome, PingoraProber, ProbeTarget, Prober,
-    Reason, SplitMix, Transition, UpstreamHealth,
+    MAX_PROBE_HEAD_BYTES, MAX_PROBES_IN_FLIGHT, NO_HEALTHY_UPSTREAM, PassiveOutcome, PingoraProber,
+    ProbeTarget, Prober, Reason, SplitMix, Transition, UpstreamHealth,
 };
 pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefreshers};
 pub use lifecycle::{Drain, GENERATION_DRAINED, Lifecycle};

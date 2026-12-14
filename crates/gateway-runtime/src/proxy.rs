@@ -19,6 +19,7 @@ use serde_json::json;
 use crate::access_log::AccessLog;
 use crate::deadline::{DEADLINE_EXCEEDED, Deadline};
 use crate::events::{self, Telemetry};
+use crate::health::{self, Cause, HealthTicket, NO_HEALTHY_UPSTREAM, PassiveOutcome};
 use crate::lifecycle::Lifecycle;
 use crate::limits::{InFlight, InFlightPermit, request_head_bytes};
 use crate::plugin_step;
@@ -54,6 +55,12 @@ impl GatewayProxy {
 }
 
 pub struct RequestCtx {
+    /// Passive-health bookkeeping of the chosen endpoint (E3). Taken when
+    /// the final outcome is recorded; dropped otherwise, which returns a
+    /// half-open unit. Kept across the stale-connection retry, which reuses
+    /// the same endpoint. Declared before `snapshot` so it drops first: a
+    /// returned unit lands while the request's generation is still pinned.
+    health: Option<HealthTicket>,
     snapshot: Arc<Snapshot>,
     request_id: String,
     started: Instant,
@@ -90,6 +97,9 @@ pub struct RequestCtx {
     /// The peer of the try that failed, reused by `upstream_peer` for the
     /// retry so it goes to the same backend endpoint without a new pick.
     retry_peer: Option<Box<HttpPeer>>,
+    /// The current try ended with the ADR-019 stale-connection signal
+    /// (`stale_signal`): neutral for passive health.
+    stale_try: bool,
     _stream_guard: Option<StreamGuard>,
     _permit: Option<InFlightPermit>,
 }
@@ -100,6 +110,7 @@ impl RequestCtx {
         let lifecycle = Lifecycle::pinned(Arc::clone(snapshot.drain()));
         let body_limit = snapshot.config().native.spec.limits.max_body_bytes;
         RequestCtx {
+            health: None,
             snapshot,
             request_id: next_request_id(),
             started: Instant::now(),
@@ -122,6 +133,7 @@ impl RequestCtx {
             upstream_status: None,
             retried: false,
             retry_peer: None,
+            stale_try: false,
             _stream_guard: None,
             _permit: None,
         }
@@ -269,9 +281,13 @@ impl ProxyHttp for GatewayProxy {
     ) -> Result<Box<HttpPeer>> {
         let snapshot = Arc::clone(&ctx.snapshot);
         let timeouts = snapshot.config().native.spec.timeouts;
+        // A new try; `error_while_proxy` says whether it ends with the
+        // stale-connection signal.
+        ctx.stale_try = false;
         // The stale-connection retry: same endpoint, no new pick, timeouts
         // capped again to what is left of the total deadline. The timings
         // keep the first try's start, so `upstream_ms` covers both tries.
+        // `ctx.health` stays: the retry's outcome is the one recorded.
         if let Some(mut peer) = ctx.retry_peer.take() {
             set_peer_timeouts(&mut peer, &ctx.deadline, ctx.stream, &timeouts);
             return Ok(peer);
@@ -279,9 +295,21 @@ impl ProxyHttp for GatewayProxy {
         let index = ctx.route_index.ok_or_else(|| {
             Error::explain(ErrorType::InternalError, "upstream_peer without a route")
         })?;
-        let upstream = snapshot
-            .pick(&snapshot.config().routes[index])
-            .map_err(|_| Error::explain(ErrorType::InternalError, "no healthy upstream"))?;
+        let upstream = match snapshot.pick(&snapshot.config().routes[index]) {
+            Ok(upstream) => upstream,
+            Err(none) => {
+                // No backend of the route has a usable endpoint: refused
+                // before any upstream I/O, never retried (spec §4.3).
+                ctx.backend_id = Some(none.backend.id.clone());
+                ctx.pre_upstream = Some(ctx.started.elapsed());
+                let mut e = Error::explain(
+                    ErrorType::Custom(NO_HEALTHY_UPSTREAM),
+                    "no backend of the route has a usable endpoint",
+                );
+                e.set_retry(false);
+                return Err(e);
+            }
+        };
 
         let tls = upstream.backend.tls.as_ref();
         let sni = tls.map(|t| t.server_name.clone()).unwrap_or_default();
@@ -305,6 +333,7 @@ impl ProxyHttp for GatewayProxy {
         ctx.upstream = Some(upstream.address);
         ctx.pre_upstream = Some(ctx.started.elapsed());
         ctx.upstream_started = Some(Instant::now());
+        ctx.health = upstream.ticket;
         Ok(Box::new(peer))
     }
 
@@ -331,6 +360,16 @@ impl ProxyHttp for GatewayProxy {
     ) -> Result<()> {
         ctx.upstream_status = Some(upstream_response.status.as_u16());
         ctx.upstream_time = ctx.upstream_started.map(|t| t.elapsed());
+        // The outcome is fixed at the head (spec §5): a slow client or a long
+        // stream never holds a half-open unit past it.
+        if let Some(ticket) = ctx.health.take()
+            && let Some((state, transition)) = ticket.record(
+                head_outcome(upstream_response.status.as_u16()),
+                Instant::now(),
+            )
+        {
+            health::report(&*self.telemetry, &state, &transition);
+        }
         Ok(())
     }
 
@@ -379,7 +418,7 @@ impl ProxyHttp for GatewayProxy {
         client_reused: bool,
     ) -> Box<Error> {
         let body_empty = session.as_mut().is_body_empty();
-        let retry = stale_reuse_retry(&RetryFacts {
+        let facts = RetryFacts {
             reused_only: e.retry == RetryType::ReusedOnly,
             client_reused,
             replayable: replayable_request(session.req_header(), body_empty),
@@ -390,7 +429,11 @@ impl ProxyHttp for GatewayProxy {
             stream: ctx.stream || session.was_upgraded(),
             already_retried: ctx.retried,
             deadline_expired: ctx.deadline.expired(),
-        });
+        };
+        let retry = stale_reuse_retry(&facts);
+        // Retried or not, a try that ended with the stale signal is neutral
+        // for passive health (spec §5).
+        ctx.stale_try = stale_signal(&facts);
         let mut e = e.more_context(format!("peer: {peer}"));
         e.set_retry(retry);
         if retry {
@@ -412,6 +455,14 @@ impl ProxyHttp for GatewayProxy {
             code = DEADLINE_EXCEEDED;
         }
         ctx.error = Some(code);
+        // The final try's failure (spec §5). Neutral codes drop the ticket,
+        // which returns a half-open unit.
+        if let Some(ticket) = ctx.health.take()
+            && let Some(outcome) = failure_outcome(code, ctx.stale_try)
+            && let Some((state, transition)) = ticket.record(outcome, Instant::now())
+        {
+            health::report(&*self.telemetry, &state, &transition);
+        }
         if status != 0 && session.response_written().is_none() {
             let _ = respond(session, ctx, status, code).await;
         }
@@ -536,6 +587,38 @@ fn stale_reuse_retry(f: &RetryFacts) -> bool {
         && !f.deadline_expired
 }
 
+/// The ADR-019 stale-connection signal: a reused pooled connection that
+/// Pingora marked `ReusedOnly` and that closed before any byte of the
+/// response head. It says nothing about the endpoint, whether or not the
+/// request is retried, so passive health ignores the try (spec §5).
+fn stale_signal(f: &RetryFacts) -> bool {
+    f.reused_only && f.client_reused && f.no_head_bytes
+}
+
+/// Passive outcome of an upstream response head: 5xx is a failure.
+fn head_outcome(status: u16) -> PassiveOutcome {
+    if (500..=599).contains(&status) {
+        PassiveOutcome::Failure(Cause::Status5xx)
+    } else {
+        PassiveOutcome::Success
+    }
+}
+
+/// Passive outcome of a final try that failed with gateway code `code`;
+/// `None` is neutral: the total deadline, `upstream_invalid`, a client gone,
+/// or a try that ended with the stale signal.
+fn failure_outcome(code: &str, stale_try: bool) -> Option<PassiveOutcome> {
+    if stale_try {
+        return None;
+    }
+    match code {
+        "upstream_unavailable" => Some(PassiveOutcome::Failure(Cause::Connect)),
+        "upstream_tls" => Some(PassiveOutcome::Failure(Cause::Tls)),
+        "upstream_timeout" => Some(PassiveOutcome::Failure(Cause::Timeout)),
+        _ => None,
+    }
+}
+
 /// A request the stale-connection retry may send again: `GET`, `HEAD` or
 /// `OPTIONS` that declares no body in any way. A `Content-Length` (even 0),
 /// a `Transfer-Encoding` or an `Expect` header (`100-continue`) rules it
@@ -630,6 +713,7 @@ pub fn classify(e: &Error) -> (u16, &'static str) {
     let upstream = matches!(e.esource(), ErrorSource::Upstream);
     match e.etype() {
         Custom(crate::lifecycle::GENERATION_DRAINED) => (503, "generation_drained"),
+        Custom(code) if *code == NO_HEALTHY_UPSTREAM => (503, NO_HEALTHY_UPSTREAM),
         HTTPStatus(413) => (413, "body_too_large"),
         Custom(code) if *code == DEADLINE_EXCEEDED => (504, DEADLINE_EXCEEDED),
         HTTPStatus(code) => (*code, "gateway_error"),
@@ -822,10 +906,12 @@ fn next_request_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        H1_HEAD_READ_CONTEXT, RequestCtx, RetryFacts, admit, classify, has_dot_segment,
-        is_stream_request, no_response_head_bytes, replayable_request, sanitize_forwarding_headers,
-        stale_reuse_retry, tls_sni_is_valid,
+        H1_HEAD_READ_CONTEXT, RequestCtx, RetryFacts, admit, classify, failure_outcome,
+        has_dot_segment, head_outcome, is_stream_request, no_response_head_bytes,
+        replayable_request, sanitize_forwarding_headers, stale_reuse_retry, stale_signal,
+        tls_sni_is_valid,
     };
+    use crate::health::{Cause, PassiveOutcome};
     use crate::limits::InFlight;
     use crate::snapshot::Snapshot;
     use gateway_config::{CompileContext, compile_config, parse_config};
@@ -1243,5 +1329,86 @@ mod tests {
         request.append_header("x-forwarded-for", "6.6.6.6").unwrap();
         sanitize_forwarding_headers(&mut request, None).unwrap();
         assert!(request.headers.get("x-forwarded-for").is_none());
+    }
+
+    #[test]
+    fn no_healthy_upstream_is_503() {
+        let e = Error::explain(
+            ErrorType::Custom(crate::health::NO_HEALTHY_UPSTREAM),
+            "none",
+        );
+        assert_eq!(classify(&e), (503, "no_healthy_upstream"));
+    }
+
+    #[test]
+    fn a_response_head_is_a_passive_success_below_500() {
+        for status in [100, 101, 200, 304, 404, 499] {
+            assert_eq!(head_outcome(status), PassiveOutcome::Success, "{status}");
+        }
+        for status in [500, 503, 599] {
+            assert_eq!(
+                head_outcome(status),
+                PassiveOutcome::Failure(Cause::Status5xx),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn final_failures_map_to_passive_outcomes() {
+        assert_eq!(
+            failure_outcome("upstream_unavailable", false),
+            Some(PassiveOutcome::Failure(Cause::Connect))
+        );
+        assert_eq!(
+            failure_outcome("upstream_tls", false),
+            Some(PassiveOutcome::Failure(Cause::Tls))
+        );
+        assert_eq!(
+            failure_outcome("upstream_timeout", false),
+            Some(PassiveOutcome::Failure(Cause::Timeout))
+        );
+        for neutral in [
+            "deadline_exceeded",
+            "upstream_invalid",
+            "client_closed",
+            "generation_drained",
+            "body_too_large",
+            "internal_error",
+            "no_healthy_upstream",
+        ] {
+            assert_eq!(failure_outcome(neutral, false), None, "{neutral}");
+        }
+        for code in ["upstream_unavailable", "upstream_tls", "upstream_timeout"] {
+            assert_eq!(
+                failure_outcome(code, true),
+                None,
+                "a stale try is neutral: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_stale_signal_does_not_depend_on_whether_the_request_is_retried() {
+        assert!(stale_signal(&stale_get()));
+        // A POST on a stale pooled connection is not retried (ADR-019) and
+        // answered 502, but it says nothing about the endpoint either.
+        assert!(stale_signal(&RetryFacts {
+            replayable: false,
+            body_bytes_read: 12,
+            ..stale_get()
+        }));
+        assert!(!stale_signal(&RetryFacts {
+            client_reused: false,
+            ..stale_get()
+        }));
+        assert!(!stale_signal(&RetryFacts {
+            reused_only: false,
+            ..stale_get()
+        }));
+        assert!(!stale_signal(&RetryFacts {
+            no_head_bytes: false,
+            ..stale_get()
+        }));
     }
 }
