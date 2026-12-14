@@ -25,7 +25,7 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | Total request deadline (`timeouts.total_ms`) | Not yet; reported as `NOT_ENFORCED` when greater than 0 |
 | Metrics endpoint, log levels | Not yet (V7); `telemetry.metrics_address` and `log_level` are reported as `NOT_ENFORCED` |
 | Web console (`apps/web-console`) | U1 example mode when opened alone (`pnpm dev`): one in-memory draft of the example config with a structure-only schema check. See [apps/web-console/README.md](apps/web-console/README.md). |
-| Local console U2 (`python/local-console`) | Implemented: `zaaf-console` serves the console on 127.0.0.1 with an `admin` sign-in (default `admin123`, must be changed at first sign-in), keeps one versioned draft of a `--config` file, and validates and explains it with the real `gatewayd check`/`explain` (static only). Apply is not available (U3). See [python/local-console/README.md](python/local-console/README.md). |
+| Local console U2 and U3a (`python/local-console`) | Implemented: `zaaf-console` serves the console on 127.0.0.1 with an `admin` sign-in (default `admin123`, must be changed at first sign-in), keeps one versioned draft of a `--config` file, and validates and explains it with the real `gatewayd check`/`explain` (static only). U3a (local mode, needs gatewayd V6a or newer): with `--admin-socket`, Apply, Rollback, runtime status and an audit log are implemented in the backend; the browser UI for them is U3b (not yet in this branch). The V8 installer option for `/etc/gateway/managed/` is a follow-up. See [python/local-console/README.md](python/local-console/README.md). |
 
 ## Build
 
