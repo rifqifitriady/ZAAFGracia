@@ -2,8 +2,9 @@
 
 `gateway-control` is the managed-mode admin service: authenticated, role-checked draft, validate
 and publish of native gateway configuration per **deployment set**, an immutable revision store with
-an audit log, and a transactional outbox (C1). Its distributor (C2) sends each published revision
-to the registered nodes of the set over mTLS gRPC; see [Distributor (C2)](#distributor-c2).
+an audit log, and a transactional outbox (C1). Its distributor (C2) sends the newest published
+revision to the registered nodes of the set over mTLS gRPC (revisions published while a node is
+busy or away coalesce into the newest); see [Distributor (C2)](#distributor-c2).
 
 - Storage: PostgreSQL 17. Validation: the real `gatewayd check`, run as a bounded subprocess.
 - Admin authentication: Bearer tokens from any standard OIDC identity provider (RS256 or ES256).
@@ -277,6 +278,9 @@ installation. Exit codes:
 | 2 | An invalid config file, no `distributor` section, or a distributor file that is unusable (unreadable, a key file whose mode is not 0600 or 0400, a certificate and key that do not match, a CA file that is not PEM). |
 | 3 | The database is unreachable within 10 s or fails during startup, the schema is behind, or the listen or health address cannot be bound. |
 
+The example listens on every interface (`0.0.0.0:8471`), which nodes on other hosts need. Before
+you do that, restrict the port as described under [Exposing the distributor](#exposing-the-distributor).
+
 ```json
 "distributor": {
   "listen": {"address": "0.0.0.0:8471"},
@@ -310,8 +314,9 @@ installation. Exit codes:
 - A snapshot NACKed only with temporary codes (`RELOAD_BUSY`, `PREPARE_TIMEOUT`, `NOT_READY`) is
   sent again on the same stream after 1 s, doubling to 60 s. The backoff starts over on an ACK, a
   newer revision or a new stream. Every other NACK (`RESTART_REQUIRED`, `GENERATION_STALE`,
-  `GENERATION_CONFLICT`, `INTERNAL`, configuration errors, ...) is never resent; the node keeps its
-  active revision until the next publish or a restart.
+  `GENERATION_CONFLICT`, `INTERNAL`, configuration errors, ...) is not resent on that stream: the
+  node keeps its active revision until a newer snapshot arrives (a publish or a fence) or a new
+  stream (a reconnect or a restart) sends the set's newest snapshot again.
 - Compatibility: a snapshot lists `required_capabilities` derived from the document:
   - always `routing` and `managed`;
   - `https_listeners`, `upstream_tls`, `jwt`, `local_rate_limit` and `lua_plugins` when the
@@ -330,6 +335,30 @@ installation. Exit codes:
   notifications are lost), but there is no CRL or OCSP. Issue node certificates valid for at most
   30 days. A live stream is closed with `UNAUTHENTICATED certificate_expired` when its
   certificate's `notAfter` passes.
+
+- gRPC limits: a keepalive PING every 20 s (also without data) that must be answered within
+  10 s; a TLS handshake must complete within 5 s; a connection with no RPC for 30 s is closed; every
+  connection is renewed after about 1 h (5 min grace for its stream); at most 1100 RPCs at once.
+- Debugging refused handshakes: the distributor writes only JSON lines on stderr and silences
+  gRPC's own C-core log (`GRPC_VERBOSITY=NONE`), so a TLS failure such as an untrusted node
+  certificate leaves no line. Start it with `GRPC_VERBOSITY=INFO` (or `DEBUG`) in the environment to
+  see gRPC's plain-text handshake errors on stderr, then remove it again.
+
+### Exposing the distributor
+
+Nothing in front of the TLS handshake limits connections: a peer that can reach the port, even
+without a certificate, can hold idle TCP connections (each for up to the 5 s handshake timeout)
+until the process runs out of file descriptors, and then no node can connect. Until E9 adds a cap
+in front of TLS:
+
+- Make `listen.address` reachable only from the node networks, with a firewall or security group
+  (for example nftables `ip saddr 10.20.0.0/16 tcp dport 8471 accept` followed by a drop for port
+  8471).
+- Limit concurrent connections per source address, for example nftables
+  `tcp dport 8471 ct state new meter dist { ip saddr ct count over 16 } reject`. A node uses one
+  connection; allow a few for reconnects.
+- Raise the file-descriptor limit of the unit that runs the distributor: `LimitNOFILE=65536` under
+  `[Service]` (the systemd default of 1024 is exhausted by about 1000 idle connections).
 
 The node side (bootstrap, identity rotation, NACK codes, reconnects) is described in
 [Managed mode](../../docs/OPERATIONS.md#managed-mode-c2).
