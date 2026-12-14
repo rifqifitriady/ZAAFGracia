@@ -164,3 +164,13 @@ print(json.dumps({{"valid": True}}))
 def test_non_finite_numbers_are_never_written(fake_gatewayd: Callable[[str], Path]) -> None:
     with pytest.raises(ValueError):
         run(GatewaydRunner(fake_gatewayd('print("{}")')).check({"x": float("nan")}))
+
+
+def test_check_bytes_validates_exactly_the_given_bytes(gatewayd_bin: Path) -> None:
+    from zaaf_console.apply_file import serialise
+
+    document = json.loads(EXAMPLE_CONFIG.read_text())
+    result = run(GatewaydRunner(gatewayd_bin).check_bytes(serialise(document)))
+    assert result.exit_code == 0 and result.payload["valid"] is True
+    broken = run(GatewaydRunner(gatewayd_bin).check_bytes(b'{"apiVersion": 1}\n'))
+    assert broken.exit_code == 1 and broken.payload["errors"]
