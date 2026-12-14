@@ -104,14 +104,19 @@ async def _replay_or_claim(svc: Any, operation_id: str, kind: str) -> dict[str, 
     applier = svc.apply.applier
     await applier.reconcile()  # a dangling `started` record becomes an outcome before anyone looks it up
     stored = await run_in_threadpool(applier.stored_outcome, operation_id)
-    if stored is not None:
-        if stored.get("kind") != kind:
-            raise Problem(409, "operation_conflict", "This operation id was used for another kind of operation.",
-                          errors=[])
-        return stored
-    if not applier.claim(operation_id):
-        raise Problem(409, "apply_in_progress", "This operation is still running.", errors=[])
-    return None
+    if stored is None:
+        if not applier.claim(operation_id):
+            raise Problem(409, "apply_in_progress", "This operation is still running.", errors=[])
+        # The same operation may have finished while the lookup above ran in the threadpool: answer its outcome
+        # before any If-Match check, so a replay never answers 412 (U3a final review I3, contract §8).
+        stored = applier.result(operation_id)
+        if stored is None:
+            return None
+        applier.release(operation_id)
+    if stored.get("kind") != kind:
+        raise Problem(409, "operation_conflict", "This operation id was used for another kind of operation.",
+                      errors=[])
+    return stored
 
 
 async def _audit(svc: Any, record: dict[str, Any]) -> None:

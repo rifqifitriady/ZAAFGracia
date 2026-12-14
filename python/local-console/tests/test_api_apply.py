@@ -979,3 +979,41 @@ def test_a_settled_reconcile_found_by_a_result_poll_moves_the_base(env) -> None:
     assert done.status_code == 200 and done.json()["state"] == "active"
     assert client.get("/api/console/draft").json()["base"]["spec"]["routes"][0]["id"] == "renamed-route"
     assert client.get("/api/console/diff").json()["changes"] != []  # the draft is kept; the base moved
+
+
+# --- U3a final review I3 (contract §1, §8): a replay never answers 412, for Rollback too ----------------
+
+
+def test_a_rollback_retry_that_races_the_first_finish_replays_never_412(env, monkeypatch) -> None:
+    """The retry's audit lookup began while the first rollback ran; it finished before the claim."""
+    client = env.client
+    assert post_apply(client, edit_draft(client, rename_first_route)).status_code == 200
+    history_id = client.get("/api/console/history").json()["entries"][-1]["history_id"]
+    uid = op_id()
+    first = post_rollback(client, history_id, 1, operation_id=uid)
+    assert first.status_code == 200 and first.json()["state"] == "active"
+    generation = env.gateway.generation
+    applier = client.app.state.services.apply.applier
+    real_stored = applier.stored_outcome
+    lookups: list[str] = []
+
+    def lookup_before_the_finish(operation_id: str):
+        lookups.append(operation_id)
+        return None if len(lookups) == 1 else real_stored(operation_id)  # scanned before the outcome was stored
+
+    monkeypatch.setattr(applier, "stored_outcome", lookup_before_the_finish)
+    retry = post_rollback(client, history_id, 1, operation_id=uid)  # the If-Match the first one reviewed
+    assert retry.status_code == 200 and retry.json() == first.json()
+    assert env.gateway.generation == generation and applier.in_flight(uid) is False
+
+
+def test_a_racing_retry_of_another_kind_is_still_a_conflict(env, monkeypatch) -> None:
+    client = env.client
+    uid = op_id()
+    assert post_apply(client, edit_draft(client, rename_first_route), operation_id=uid).status_code == 200
+    applier = client.app.state.services.apply.applier
+    monkeypatch.setattr(applier, "stored_outcome", lambda _operation_id: None)
+    history_id = client.get("/api/console/history").json()["entries"][-1]["history_id"]
+    conflict = post_rollback(client, history_id, 1, operation_id=uid)
+    assert conflict.status_code == 409 and conflict.json()["code"] == "operation_conflict"
+    assert applier.in_flight(uid) is False
