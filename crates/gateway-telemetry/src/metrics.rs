@@ -1,0 +1,1136 @@
+//! In-house Prometheus registry (text format 0.0.4). Fixed families, fixed
+//! buckets; no dependency. One mutex guards the counters. A scrape holds it
+//! only to copy them: text is formatted, scrape-time sources are read and
+//! `/proc` is scanned after it is released, so requests are not held up.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::observation::{Observation, PluginOutcome, PolicyOutcome};
+use crate::redaction::label_value;
+
+/// Most labelled series kept across all families, a hard bound. New label
+/// sets beyond `MAX_SERIES - OVERFLOW_RESERVE` are counted under the `OTHER`
+/// route or backend label instead. A route that already has series keeps
+/// them, but a new status class or error for it then goes to `OTHER`, so
+/// `requests_total` and `request_duration_seconds_count` for that route can
+/// disagree once the budget is used up.
+pub const MAX_SERIES: usize = 1024;
+/// Label sets kept free for `OTHER` series, so overflow does not take the
+/// total past `MAX_SERIES`. Overflow sets differ only by closed enums
+/// (status class, error code, reason), so this is far more than they need;
+/// should it ever run out, an observation whose `OTHER` set does not exist
+/// yet is left out of that family (the access log still has the request).
+const OVERFLOW_RESERVE: usize = 64;
+/// Route or backend label used once the series budget is reached.
+pub const OTHER: &str = "_other";
+/// Route label of requests that matched no route.
+pub const UNMATCHED: &str = "_none";
+
+const PREFIX: &str = "gatewayd_";
+const DURATION_BUCKETS: [f64; 12] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+/// Sub-millisecond resolution for the gateway's own processing time.
+const STAGE_BUCKETS: [f64; 10] = [
+    0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1,
+];
+/// Most buckets of any histogram: counts are a fixed array, so copying a
+/// histogram for a scrape allocates nothing.
+const MAX_BUCKETS: usize = 12;
+
+#[derive(Debug, Clone)]
+struct Histogram {
+    bounds: &'static [f64],
+    /// Only the first `bounds.len()` entries are used.
+    counts: [u64; MAX_BUCKETS],
+    count: u64,
+    sum: f64,
+}
+
+impl Histogram {
+    fn new(bounds: &'static [f64]) -> Self {
+        assert!(bounds.len() <= MAX_BUCKETS);
+        Self {
+            bounds,
+            counts: [0; MAX_BUCKETS],
+            count: 0,
+            sum: 0.0,
+        }
+    }
+
+    fn observe(&mut self, value: Duration) {
+        let seconds = value.as_secs_f64();
+        for (bound, count) in self.bounds.iter().zip(self.counts.iter_mut()) {
+            if seconds <= *bound {
+                *count += 1;
+            }
+        }
+        self.count += 1;
+        self.sum += seconds;
+    }
+}
+
+type Gauge = Arc<dyn Fn() -> f64 + Send + Sync>;
+type LabelledGauge = Arc<dyn Fn() -> Vec<(String, f64)> + Send + Sync>;
+
+#[derive(Clone)]
+struct Source {
+    name: &'static str,
+    help: &'static str,
+    kind: &'static str,
+    read: Gauge,
+}
+
+#[derive(Clone)]
+struct LabelledSource {
+    name: &'static str,
+    help: &'static str,
+    label: &'static str,
+    read: LabelledGauge,
+}
+
+/// The counters. `Clone` is the scrape's snapshot.
+#[derive(Default, Clone)]
+struct Inner {
+    series: usize,
+    requests: BTreeMap<(String, &'static str, &'static str), u64>,
+    request_duration: BTreeMap<String, Histogram>,
+    stage_pre_upstream: Option<Histogram>,
+    upstream_time: BTreeMap<String, Histogram>,
+    upstream_responses: BTreeMap<(String, &'static str), u64>,
+    overload: u64,
+    reloads: BTreeMap<&'static str, u64>,
+    last_reload_seconds: Option<f64>,
+    retained_generations: Option<u64>,
+    auth_rejections: BTreeMap<(String, &'static str), u64>,
+    rate_limited: BTreeMap<String, u64>,
+    plugin_failures: BTreeMap<(String, &'static str), u64>,
+}
+
+/// Family names `render` writes itself (without `PREFIX`).
+const BUILT_IN: [&str; 14] = [
+    "build_info",
+    "requests_total",
+    "request_duration_seconds",
+    "stage_duration_seconds",
+    "upstream_response_seconds",
+    "upstream_responses_total",
+    "overload_rejections_total",
+    "active_streams",
+    "reload_total",
+    "last_reload_timestamp_seconds",
+    "retained_generations",
+    "auth_rejections_total",
+    "rate_limited_total",
+    "plugin_failures_total",
+];
+
+/// Values read at scrape time. A separate lock: they are copied (cheap
+/// `Arc`s) and then called with no lock held.
+#[derive(Default, Clone)]
+struct Sources {
+    plain: Vec<Source>,
+    labelled: Vec<LabelledSource>,
+}
+
+impl Sources {
+    fn taken(&self, name: &str) -> bool {
+        BUILT_IN.contains(&name)
+            || self.plain.iter().any(|s| s.name == name)
+            || self.labelled.iter().any(|s| s.name == name)
+    }
+}
+
+/// Returns the map entry for `key`, or for `overflow()` once the regular
+/// budget (`MAX_SERIES - OVERFLOW_RESERVE`) is used up; `None` when even the
+/// overflow set would be a new series past `MAX_SERIES`. `series` counts
+/// label sets across all families.
+fn slot<'m, K: Ord, V>(
+    map: &'m mut BTreeMap<K, V>,
+    key: K,
+    overflow: impl FnOnce() -> K,
+    series: &mut usize,
+    new: impl FnOnce() -> V,
+) -> Option<&'m mut V> {
+    let key = if map.contains_key(&key) || *series < MAX_SERIES - OVERFLOW_RESERVE {
+        key
+    } else {
+        let overflow = overflow();
+        if !map.contains_key(&overflow) && *series >= MAX_SERIES {
+            return None;
+        }
+        overflow
+    };
+    if !map.contains_key(&key) {
+        *series += 1;
+    }
+    Some(map.entry(key).or_insert_with(new))
+}
+
+/// The process-wide metrics registry.
+pub struct Metrics {
+    inner: Mutex<Inner>,
+    sources: Mutex<Sources>,
+    active_streams: AtomicI64,
+    version: &'static str,
+}
+
+/// Decrements `active_streams` when the stream ends.
+pub struct StreamGuard(Arc<Metrics>);
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.0.active_streams.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Metrics {
+    /// `version` is reported in `gatewayd_build_info`.
+    pub fn new(version: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(Inner::default()),
+            sources: Mutex::new(Sources::default()),
+            active_streams: AtomicI64::new(0),
+            version,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        // A panic while holding the lock leaves plain counters behind; they
+        // are still safe to read and update.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sources(&self) -> std::sync::MutexGuard<'_, Sources> {
+        self.sources.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records one finished request.
+    pub fn observe(&self, obs: &Observation<'_>) {
+        // Allocated before the lock: observe runs on the proxy's workers.
+        let route = obs.route_id.unwrap_or(UNMATCHED).to_string();
+        let response_backend = obs.backend_id.map(|b| b.to_string());
+        let upstream_class = upstream_status_class(obs.upstream_status, obs.error);
+        let backend = obs.backend_id.zip(obs.upstream_time);
+        let backend = backend.map(|(b, time)| (b.to_string(), time));
+        let class = status_class(obs.status);
+        let error = obs.error.unwrap_or("none");
+        let other = || OTHER.to_string();
+        let mut inner = self.lock();
+        let Inner {
+            series,
+            requests,
+            request_duration,
+            stage_pre_upstream,
+            upstream_time,
+            upstream_responses,
+            overload,
+            auth_rejections,
+            rate_limited,
+            plugin_failures,
+            ..
+        } = &mut *inner;
+        if let Some(count) = slot(
+            requests,
+            (route.clone(), class, error),
+            || (other(), class, error),
+            series,
+            || 0,
+        ) {
+            *count += 1;
+        }
+        if let Some(h) = slot(request_duration, route.clone(), other, series, || {
+            Histogram::new(&DURATION_BUCKETS)
+        }) {
+            h.observe(obs.duration);
+        }
+        if let Some(pre) = obs.pre_upstream {
+            stage_pre_upstream
+                .get_or_insert_with(|| Histogram::new(&STAGE_BUCKETS))
+                .observe(pre);
+        }
+        if let Some((backend, time)) = backend
+            && let Some(h) = slot(upstream_time, backend, other, series, || {
+                Histogram::new(&DURATION_BUCKETS)
+            })
+        {
+            h.observe(time);
+        }
+        if let Some(backend) = response_backend
+            && let Some(upstream_class) = upstream_class
+            && let Some(count) = slot(
+                upstream_responses,
+                (backend, upstream_class),
+                || (other(), upstream_class),
+                series,
+                || 0,
+            )
+        {
+            *count += 1;
+        }
+        if obs.error == Some("overloaded") {
+            *overload += 1;
+        }
+        let count = match obs.policy {
+            Some(PolicyOutcome::AuthRejected { reason }) => slot(
+                auth_rejections,
+                (route.clone(), reason),
+                || (other(), reason),
+                series,
+                || 0,
+            ),
+            Some(PolicyOutcome::RateLimited) => {
+                slot(rate_limited, route.clone(), other, series, || 0)
+            }
+            _ => None,
+        };
+        if let Some(count) = count {
+            *count += 1;
+        }
+        let failure = match obs.plugin {
+            Some(PluginOutcome::Failed { code }) => Some(code),
+            Some(PluginOutcome::Overloaded) => Some("plugin_overloaded"),
+            _ => None,
+        };
+        if let Some(code) = failure
+            && let Some(count) = slot(
+                plugin_failures,
+                (route, code),
+                || (other(), code),
+                series,
+                || 0,
+            )
+        {
+            *count += 1;
+        }
+    }
+
+    /// Counts one more active stream until the guard is dropped.
+    pub fn stream_started(self: &Arc<Self>) -> StreamGuard {
+        self.active_streams.fetch_add(1, Ordering::Relaxed);
+        StreamGuard(Arc::clone(self))
+    }
+
+    /// Records a reload outcome (closed set) and its time (Unix seconds).
+    pub fn reload_result(&self, result: &'static str, unix_seconds: f64) {
+        let mut inner = self.lock();
+        *inner.reloads.entry(result).or_insert(0) += 1;
+        inner.last_reload_seconds = Some(unix_seconds);
+    }
+
+    /// Number of retired configuration generations still held (draining).
+    pub fn set_retained_generations(&self, count: u64) {
+        self.lock().retained_generations = Some(count);
+    }
+
+    /// Drops every series whose route label `keep` rejects (`_none` and
+    /// `_other` are always kept), freeing room under `MAX_SERIES`. V6 calls
+    /// it with `retain_backends` after a reload, once the old generation has
+    /// drained: a request still running on it would recreate a pruned series.
+    pub fn retain_routes(&self, keep: &dyn Fn(&str) -> bool) {
+        let kept = |route: &str| route == UNMATCHED || route == OTHER || keep(route);
+        let mut inner = self.lock();
+        let before = inner.requests.len()
+            + inner.request_duration.len()
+            + inner.auth_rejections.len()
+            + inner.rate_limited.len()
+            + inner.plugin_failures.len();
+        inner.requests.retain(|(r, _, _), _| kept(r));
+        inner.request_duration.retain(|r, _| kept(r));
+        inner.auth_rejections.retain(|(r, _), _| kept(r));
+        inner.rate_limited.retain(|r, _| kept(r));
+        inner.plugin_failures.retain(|(r, _), _| kept(r));
+        let after = inner.requests.len()
+            + inner.request_duration.len()
+            + inner.auth_rejections.len()
+            + inner.rate_limited.len()
+            + inner.plugin_failures.len();
+        inner.series -= before - after;
+    }
+
+    /// Drops every `upstream_response_seconds` series whose backend label
+    /// `keep` rejects (`_other` is always kept), freeing room under
+    /// `MAX_SERIES`. V6 calls it next to `retain_routes`, after the old
+    /// generation has drained.
+    pub fn retain_backends(&self, keep: &dyn Fn(&str) -> bool) {
+        let mut inner = self.lock();
+        let before = inner.upstream_time.len() + inner.upstream_responses.len();
+        inner.upstream_time.retain(|b, _| b == OTHER || keep(b));
+        inner
+            .upstream_responses
+            .retain(|(b, _), _| b == OTHER || keep(b));
+        let after = inner.upstream_time.len() + inner.upstream_responses.len();
+        inner.series -= before - after;
+    }
+
+    /// Adds an unlabelled gauge read at scrape time. Returns `false`, and
+    /// adds nothing, when `name` is already taken (see `register`).
+    pub fn register_gauge(
+        &self,
+        name: &'static str,
+        help: &'static str,
+        read: impl Fn() -> f64 + Send + Sync + 'static,
+    ) -> bool {
+        self.register(name, help, "gauge", read)
+    }
+
+    /// Adds an unlabelled counter read at scrape time. Returns `false`, and
+    /// adds nothing, when `name` is already taken (see `register`).
+    pub fn register_counter(
+        &self,
+        name: &'static str,
+        help: &'static str,
+        read: impl Fn() -> f64 + Send + Sync + 'static,
+    ) -> bool {
+        self.register(name, help, "counter", read)
+    }
+
+    /// A name registered twice, or one a built-in family uses, would repeat
+    /// its HELP/TYPE lines, and Prometheus then rejects the whole scrape. So
+    /// the first registration of a name wins and later ones are refused.
+    fn register(
+        &self,
+        name: &'static str,
+        help: &'static str,
+        kind: &'static str,
+        read: impl Fn() -> f64 + Send + Sync + 'static,
+    ) -> bool {
+        let mut sources = self.sources();
+        if sources.taken(name) {
+            return false;
+        }
+        sources.plain.push(Source {
+            name,
+            help,
+            kind,
+            read: Arc::new(read),
+        });
+        true
+    }
+
+    /// Adds a gauge with one label (a configuration id) read at scrape time.
+    /// Returns `false`, and adds nothing, when `name` is already taken (see
+    /// `register`).
+    pub fn register_labelled_gauge(
+        &self,
+        name: &'static str,
+        help: &'static str,
+        label: &'static str,
+        read: impl Fn() -> Vec<(String, f64)> + Send + Sync + 'static,
+    ) -> bool {
+        let mut sources = self.sources();
+        if sources.taken(name) {
+            return false;
+        }
+        sources.labelled.push(LabelledSource {
+            name,
+            help,
+            label,
+            read: Arc::new(read),
+        });
+        true
+    }
+
+    /// The Prometheus text exposition (format 0.0.4).
+    pub fn render(&self) -> String {
+        // Copy under the locks, then release them before any formatting,
+        // source read or `/proc` scan.
+        let inner = self.lock().clone();
+        let sources = self.sources().clone();
+        let mut out = String::new();
+        header(&mut out, "build_info", "Build information.", "gauge");
+        let _ = writeln!(
+            out,
+            "{PREFIX}build_info{{version=\"{}\"}} 1",
+            label_value(self.version)
+        );
+
+        header(
+            &mut out,
+            "requests_total",
+            "Requests by route, status class and gateway error code.",
+            "counter",
+        );
+        for ((route, class, error), value) in &inner.requests {
+            let _ = writeln!(
+                out,
+                "{PREFIX}requests_total{{route=\"{}\",status_class=\"{class}\",error=\"{error}\"}} {value}",
+                label_value(route)
+            );
+        }
+        histograms(
+            &mut out,
+            "request_duration_seconds",
+            "Request duration by route.",
+            "route",
+            &inner.request_duration,
+        );
+        if let Some(stage) = &inner.stage_pre_upstream {
+            let mut one = BTreeMap::new();
+            one.insert("pre_upstream".to_string(), stage.clone());
+            histograms(
+                &mut out,
+                "stage_duration_seconds",
+                "Gateway processing time before the upstream is chosen.",
+                "stage",
+                &one,
+            );
+        }
+        histograms(
+            &mut out,
+            "upstream_response_seconds",
+            "Time from choosing the upstream to its response head, by backend.",
+            "backend",
+            &inner.upstream_time,
+        );
+        labelled_counters(
+            &mut out,
+            "upstream_responses_total",
+            "Upstream outcomes by backend and status class (2xx, 3xx, 4xx, 5xx; error = no response because of a connect, TLS, timeout or protocol failure or the total deadline).",
+            &inner
+                .upstream_responses
+                .iter()
+                .map(|((b, class), v)| {
+                    (
+                        format!("backend=\"{}\",status_class=\"{class}\"", label_value(b)),
+                        *v,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        header(
+            &mut out,
+            "overload_rejections_total",
+            "Requests refused because max_in_flight was reached.",
+            "counter",
+        );
+        let _ = writeln!(out, "{PREFIX}overload_rejections_total {}", inner.overload);
+        header(&mut out, "active_streams", "Open stream requests.", "gauge");
+        let _ = writeln!(
+            out,
+            "{PREFIX}active_streams {}",
+            self.active_streams.load(Ordering::Relaxed).max(0)
+        );
+        header(&mut out, "reload_total", "Reloads by result.", "counter");
+        for (result, value) in &inner.reloads {
+            let _ = writeln!(out, "{PREFIX}reload_total{{result=\"{result}\"}} {value}");
+        }
+        if let Some(seconds) = inner.last_reload_seconds {
+            header(
+                &mut out,
+                "last_reload_timestamp_seconds",
+                "Time of the last reload attempt.",
+                "gauge",
+            );
+            let _ = writeln!(
+                out,
+                "{PREFIX}last_reload_timestamp_seconds {}",
+                Number(seconds)
+            );
+        }
+        if let Some(count) = inner.retained_generations {
+            header(
+                &mut out,
+                "retained_generations",
+                "Retired configuration generations still held (draining).",
+                "gauge",
+            );
+            let _ = writeln!(out, "{PREFIX}retained_generations {count}");
+        }
+        labelled_counters(
+            &mut out,
+            "auth_rejections_total",
+            "Requests rejected by a JWT policy, by route and reason.",
+            &inner
+                .auth_rejections
+                .iter()
+                .map(|((r, reason), v)| {
+                    (
+                        format!("route=\"{}\",reason=\"{reason}\"", label_value(r)),
+                        *v,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        labelled_counters(
+            &mut out,
+            "rate_limited_total",
+            "Requests rejected by a local rate limit, by route.",
+            &inner
+                .rate_limited
+                .iter()
+                .map(|(r, v)| (format!("route=\"{}\"", label_value(r)), *v))
+                .collect::<Vec<_>>(),
+        );
+        labelled_counters(
+            &mut out,
+            "plugin_failures_total",
+            "Lua plugin failures by route and code.",
+            &inner
+                .plugin_failures
+                .iter()
+                .map(|((r, code), v)| (format!("route=\"{}\",code=\"{code}\"", label_value(r)), *v))
+                .collect::<Vec<_>>(),
+        );
+        for source in &sources.plain {
+            header(&mut out, source.name, source.help, source.kind);
+            let _ = writeln!(out, "{PREFIX}{} {}", source.name, Number((source.read)()));
+        }
+        for source in &sources.labelled {
+            header(&mut out, source.name, source.help, "gauge");
+            for (label, value) in (source.read)() {
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}{}{{{}=\"{}\"}} {}",
+                    source.name,
+                    source.label,
+                    label_value(&label),
+                    Number(value)
+                );
+            }
+        }
+        for (name, help, value) in process_metrics() {
+            let _ = writeln!(
+                out,
+                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {}",
+                Number(value)
+            );
+        }
+        out
+    }
+
+    /// Number of labelled series currently kept (for tests and the cap).
+    pub fn series(&self) -> usize {
+        self.lock().series
+    }
+}
+
+fn status_class(status: Option<u16>) -> &'static str {
+    match status {
+        Some(100..=199) => "1xx",
+        Some(200..=299) => "2xx",
+        Some(300..=399) => "3xx",
+        Some(400..=499) => "4xx",
+        Some(500..=599) => "5xx",
+        _ => "none",
+    }
+}
+
+/// Closed class of what a backend answered: the status class of its
+/// response, or `error` when it gave none because of an upstream failure
+/// (`upstream_*` codes, or the total deadline). 1xx (an upgrade's 101)
+/// counts as `2xx`: the upstream accepted the request. A request that ended
+/// for a client-side or gateway reason without an upstream response
+/// (`client_closed`, `body_too_large`, a drained generation) is not an
+/// upstream outcome and gets no sample.
+fn upstream_status_class(status: Option<u16>, error: Option<&str>) -> Option<&'static str> {
+    match status {
+        Some(100..=299) => Some("2xx"),
+        Some(300..=399) => Some("3xx"),
+        Some(400..=499) => Some("4xx"),
+        Some(500..=599) => Some("5xx"),
+        _ => match error {
+            Some(code) if code.starts_with("upstream_") || code == "deadline_exceeded" => {
+                Some("error")
+            }
+            _ => None,
+        },
+    }
+}
+
+/// A sample value in the exposition's spelling: `+Inf`, `-Inf` and `NaN`
+/// where Rust would write `inf`, `-inf` and `NaN`.
+struct Number(f64);
+
+impl std::fmt::Display for Number {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            v if v.is_nan() => f.write_str("NaN"),
+            f64::INFINITY => f.write_str("+Inf"),
+            f64::NEG_INFINITY => f.write_str("-Inf"),
+            v => write!(f, "{v}"),
+        }
+    }
+}
+
+fn header(out: &mut String, name: &str, help: &str, kind: &str) {
+    let _ = writeln!(
+        out,
+        "# HELP {PREFIX}{name} {help}\n# TYPE {PREFIX}{name} {kind}"
+    );
+}
+
+fn labelled_counters(out: &mut String, name: &str, help: &str, rows: &[(String, u64)]) {
+    header(out, name, help, "counter");
+    for (labels, value) in rows {
+        let _ = writeln!(out, "{PREFIX}{name}{{{labels}}} {value}");
+    }
+}
+
+fn histograms(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    label: &str,
+    series: &BTreeMap<String, Histogram>,
+) {
+    header(out, name, help, "histogram");
+    for (key, h) in series {
+        let key = label_value(key);
+        for (bound, count) in h.bounds.iter().zip(&h.counts) {
+            let _ = writeln!(
+                out,
+                "{PREFIX}{name}_bucket{{{label}=\"{key}\",le=\"{bound}\"}} {count}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "{PREFIX}{name}_bucket{{{label}=\"{key}\",le=\"+Inf\"}} {}\n{PREFIX}{name}_sum{{{label}=\"{key}\"}} {}\n{PREFIX}{name}_count{{{label}=\"{key}\"}} {}",
+            h.count,
+            Number(h.sum),
+            h.count
+        );
+    }
+}
+
+/// Resident memory and open file descriptors, read from `/proc` at scrape
+/// time. Empty where `/proc` does not exist (macOS).
+fn process_metrics() -> Vec<(&'static str, &'static str, f64)> {
+    let mut out = Vec::new();
+    if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
+        && let Some(pages) = statm
+            .split_whitespace()
+            .nth(1)
+            .and_then(|p| p.parse::<f64>().ok())
+    {
+        out.push((
+            "process_resident_memory_bytes",
+            "Resident memory size in bytes.",
+            pages * 4096.0,
+        ));
+    }
+    if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+        out.push((
+            "process_open_fds",
+            "Number of open file descriptors.",
+            entries.count() as f64,
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obs(route: Option<&'static str>, status: u16) -> Observation<'static> {
+        Observation {
+            route_id: route,
+            status: Some(status),
+            duration: Duration::from_millis(3),
+            ..Observation::default()
+        }
+    }
+
+    #[test]
+    fn requests_are_counted_by_route_class_and_error() {
+        let m = Metrics::new("0.1.0");
+        m.observe(&obs(Some("api"), 200));
+        m.observe(&obs(Some("api"), 201));
+        m.observe(&Observation {
+            error: Some("no_route"),
+            ..obs(None, 404)
+        });
+        let text = m.render();
+        assert!(text.contains(
+            "gatewayd_requests_total{route=\"api\",status_class=\"2xx\",error=\"none\"} 2"
+        ));
+        assert!(text.contains(
+            "gatewayd_requests_total{route=\"_none\",status_class=\"4xx\",error=\"no_route\"} 1"
+        ));
+        assert!(text.contains("gatewayd_build_info{version=\"0.1.0\"} 1"));
+    }
+
+    #[test]
+    fn histogram_buckets_are_cumulative() {
+        let m = Metrics::new("t");
+        m.observe(&obs(Some("api"), 200)); // 3 ms
+        let text = m.render();
+        assert!(
+            text.contains("gatewayd_request_duration_seconds_bucket{route=\"api\",le=\"0.005\"} 1")
+        );
+        assert!(
+            text.contains("gatewayd_request_duration_seconds_bucket{route=\"api\",le=\"+Inf\"} 1")
+        );
+        assert!(text.contains("gatewayd_request_duration_seconds_count{route=\"api\"} 1"));
+    }
+
+    #[test]
+    fn series_are_capped_and_overflow_to_other() {
+        let m = Metrics::new("t");
+        let routes: Vec<String> = (0..2 * MAX_SERIES).map(|i| format!("r{i}")).collect();
+        for route in &routes {
+            let route: &'static str = Box::leak(route.clone().into_boxed_str());
+            m.observe(&obs(Some(route), 200));
+        }
+        assert!(m.series() <= MAX_SERIES, "{}", m.series());
+        let text = m.render();
+        assert!(text.contains("route=\"_other\""));
+        assert!(!text.contains(&format!("route=\"r{}\"", 2 * MAX_SERIES - 1)));
+    }
+
+    #[test]
+    fn removed_routes_are_pruned() {
+        let m = Metrics::new("t");
+        m.observe(&obs(Some("old"), 200));
+        m.observe(&obs(Some("new"), 200));
+        let before = m.series();
+        m.retain_routes(&|r| r == "new");
+        assert!(m.series() < before);
+        let text = m.render();
+        assert!(!text.contains("route=\"old\""));
+        assert!(text.contains("route=\"new\""));
+    }
+
+    fn leak(s: String) -> &'static str {
+        Box::leak(s.into_boxed_str())
+    }
+
+    #[test]
+    fn removed_backends_are_pruned() {
+        let m = Metrics::new("t");
+        for i in 0..1100 {
+            m.observe(&Observation {
+                backend_id: Some(leak(format!("b{i}"))),
+                upstream_time: Some(Duration::from_millis(1)),
+                ..obs(Some("api"), 200)
+            });
+        }
+        let full = m.series();
+        assert!(m.render().contains("backend=\"_other\""));
+        m.retain_backends(&|b| b == "b0" || b == "b1");
+        assert!(m.series() < full / 2, "{} of {full}", m.series());
+        let text = m.render();
+        assert!(!text.contains("backend=\"b2\""));
+        assert!(text.contains("backend=\"b1\""));
+        // The freed room is usable again: a new route gets its own series.
+        m.observe(&obs(Some("fresh"), 200));
+        assert!(m.render().contains("route=\"fresh\""));
+    }
+
+    #[test]
+    fn the_series_cap_is_a_hard_bound() {
+        let m = Metrics::new("t");
+        let statuses = [200, 301, 404, 503, 101];
+        let errors = ["none", "a", "b", "c", "d", "e", "f", "g"];
+        for i in 0..2 * MAX_SERIES {
+            let route = leak(format!("r{i}"));
+            for status in statuses {
+                for error in errors {
+                    m.observe(&Observation {
+                        error: Some(error),
+                        ..obs(Some(route), status)
+                    });
+                }
+            }
+        }
+        assert!(m.series() <= MAX_SERIES, "{}", m.series());
+        let text = m.render();
+        let labelled = text
+            .lines()
+            .filter(|l| l.starts_with("gatewayd_requests_total{"))
+            .count();
+        assert!(labelled > 0 && labelled <= MAX_SERIES);
+        // Overflow traffic is still counted, under `_other`.
+        assert!(text.contains(
+            "gatewayd_requests_total{route=\"_other\",status_class=\"5xx\",error=\"g\"}"
+        ));
+    }
+
+    #[test]
+    fn policy_and_plugin_outcomes_have_their_own_families() {
+        let m = Metrics::new("t");
+        m.observe(&Observation {
+            policy: Some(PolicyOutcome::AuthRejected { reason: "expired" }),
+            ..obs(Some("api"), 401)
+        });
+        m.observe(&Observation {
+            policy: Some(PolicyOutcome::RateLimited),
+            ..obs(Some("api"), 429)
+        });
+        m.observe(&Observation {
+            plugin: Some(PluginOutcome::Overloaded),
+            ..obs(Some("api"), 503)
+        });
+        let text = m.render();
+        assert!(
+            text.contains("gatewayd_auth_rejections_total{route=\"api\",reason=\"expired\"} 1")
+        );
+        assert!(text.contains("gatewayd_rate_limited_total{route=\"api\"} 1"));
+        assert!(text.contains(
+            "gatewayd_plugin_failures_total{route=\"api\",code=\"plugin_overloaded\"} 1"
+        ));
+    }
+
+    #[test]
+    fn upstream_responses_are_counted_by_backend_and_class() {
+        let m = Metrics::new("t");
+        let one = |backend, upstream_status: Option<u16>| Observation {
+            backend_id: Some(backend),
+            upstream_status,
+            ..obs(Some("api"), upstream_status.unwrap_or(502))
+        };
+        for status in [Some(200), Some(204), Some(101), Some(301), Some(404)] {
+            m.observe(&one("a", status));
+        }
+        m.observe(&one("a", Some(503)));
+        m.observe(&Observation {
+            error: Some("upstream_unavailable"),
+            ..one("a", None)
+        });
+        m.observe(&one("b", Some(200)));
+        m.observe(&obs(Some("api"), 404)); // no backend chosen: not counted
+        let text = m.render();
+        let count = |b: &str, c: &str| {
+            text.lines()
+                .find_map(|l| {
+                    l.strip_prefix(&format!(
+                        "gatewayd_upstream_responses_total{{backend=\"{b}\",status_class=\"{c}\"}} "
+                    ))
+                })
+                .map(|v| v.parse::<u64>().unwrap())
+        };
+        assert_eq!(count("a", "2xx"), Some(3));
+        assert_eq!(count("a", "3xx"), Some(1));
+        assert_eq!(count("a", "4xx"), Some(1));
+        assert_eq!(count("a", "5xx"), Some(1));
+        assert_eq!(count("a", "error"), Some(1));
+        assert_eq!(count("b", "2xx"), Some(1));
+        assert_eq!(
+            text.matches("gatewayd_upstream_responses_total{").count(),
+            6
+        );
+    }
+
+    #[test]
+    fn client_outcomes_are_not_backend_errors() {
+        let m = Metrics::new("t");
+        let one = |error: &'static str| Observation {
+            backend_id: Some("b"),
+            upstream_status: None,
+            error: Some(error),
+            ..obs(Some("api"), 503)
+        };
+        for error in ["client_closed", "body_too_large", "generation_drained"] {
+            m.observe(&one(error));
+        }
+        assert!(!m.render().contains("gatewayd_upstream_responses_total{"));
+        for error in [
+            "upstream_unavailable",
+            "upstream_timeout",
+            "upstream_tls",
+            "upstream_invalid",
+            "deadline_exceeded",
+        ] {
+            m.observe(&one(error));
+        }
+        assert!(
+            m.render().contains(
+                "gatewayd_upstream_responses_total{backend=\"b\",status_class=\"error\"} 5"
+            )
+        );
+    }
+
+    #[test]
+    fn upstream_responses_obey_the_series_cap_and_pruning() {
+        let m = Metrics::new("t");
+        for i in 0..2 * MAX_SERIES {
+            for status in [200, 404, 503] {
+                m.observe(&Observation {
+                    backend_id: Some(leak(format!("b{i}"))),
+                    upstream_status: Some(status),
+                    ..obs(None, status)
+                });
+            }
+        }
+        assert!(m.series() <= MAX_SERIES, "{}", m.series());
+        let text = m.render();
+        assert!(text.contains(
+            "gatewayd_upstream_responses_total{backend=\"_other\",status_class=\"5xx\"}"
+        ));
+        m.retain_backends(&|b| b == "b0");
+        let text = m.render();
+        assert!(!text.contains("backend=\"b1\""));
+        assert!(
+            text.contains(
+                "gatewayd_upstream_responses_total{backend=\"b0\",status_class=\"2xx\"} 1"
+            )
+        );
+        assert!(m.series() < 16, "{}", m.series());
+    }
+
+    #[test]
+    fn active_streams_follow_their_guards() {
+        let m = Metrics::new("t");
+        let a = m.stream_started();
+        let _b = m.stream_started();
+        assert!(m.render().contains("gatewayd_active_streams 2"));
+        drop(a);
+        assert!(m.render().contains("gatewayd_active_streams 1"));
+    }
+
+    #[test]
+    fn registered_sources_are_read_at_scrape() {
+        let m = Metrics::new("t");
+        let value = Arc::new(AtomicI64::new(3));
+        let read = Arc::clone(&value);
+        m.register_gauge("in_flight", "Requests in flight.", move || {
+            read.load(Ordering::Relaxed) as f64
+        });
+        assert!(m.render().contains("gatewayd_in_flight 3"));
+        value.store(5, Ordering::Relaxed);
+        assert!(m.render().contains("gatewayd_in_flight 5"));
+    }
+
+    #[test]
+    fn requests_are_recorded_while_a_scrape_reads_its_sources() {
+        let m = Metrics::new("t");
+        let observer = Arc::clone(&m);
+        // Read in the middle of a scrape: records a request on another
+        // thread and waits for it. Were the registry lock held while sources
+        // are read, that request could not be recorded until the scrape
+        // ended, and the gauge would read 0 after the 5 s wait.
+        m.register_gauge("probe", "Test probe.", move || {
+            let (done, recorded) = std::sync::mpsc::channel();
+            let observer = Arc::clone(&observer);
+            std::thread::spawn(move || {
+                observer.observe(&obs(Some("api"), 200));
+                let _ = done.send(());
+            });
+            f64::from(u8::from(
+                recorded.recv_timeout(Duration::from_secs(5)).is_ok(),
+            ))
+        });
+        let text = m.render();
+        assert!(
+            text.contains("gatewayd_probe 1"),
+            "observe waited for the scrape"
+        );
+    }
+
+    /// Run with `cargo test --release -p gateway-telemetry -- --ignored
+    /// --nocapture observe_latency`: prints `observe` latency with and
+    /// without a client scraping in a loop.
+    #[test]
+    #[ignore = "benchmark"]
+    fn observe_latency_under_a_looping_scraper() {
+        fn run(scrape: bool) -> [Duration; 5] {
+            let m = Metrics::new("t");
+            for i in 0..MAX_SERIES {
+                m.observe(&Observation {
+                    backend_id: Some("b"),
+                    upstream_time: Some(Duration::from_millis(1)),
+                    ..obs(Some(leak(format!("r{i}"))), 200)
+                });
+            }
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let scraper = scrape.then(|| {
+                let (m, stop) = (Arc::clone(&m), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::hint::black_box(m.render());
+                    }
+                })
+            });
+            let started = std::time::Instant::now();
+            let observers: Vec<_> = (0..4)
+                .map(|t| {
+                    let m = Arc::clone(&m);
+                    std::thread::spawn(move || {
+                        let route = leak(format!("r{t}"));
+                        (0..50_000)
+                            .map(|_| {
+                                let started = std::time::Instant::now();
+                                m.observe(&obs(Some(route), 200));
+                                started.elapsed()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut all: Vec<Duration> = observers
+                .into_iter()
+                .flat_map(|o| o.join().unwrap())
+                .collect();
+            let wall = started.elapsed();
+            stop.store(true, Ordering::Relaxed);
+            if let Some(s) = scraper {
+                s.join().unwrap();
+            }
+            all.sort();
+            let at = |q: f64| all[((all.len() - 1) as f64 * q) as usize];
+            [at(0.5), at(0.99), at(0.999), at(1.0), wall]
+        }
+        for scrape in [false, true] {
+            let [p50, p99, p999, max, wall] = run(scrape);
+            println!(
+                "scraper={scrape}: observe p50={p50:?} p99={p99:?} p999={p999:?} \
+                 max={max:?}; 4x50k observes took {wall:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_metric_names_are_rejected() {
+        let m = Metrics::new("t");
+        m.register_gauge("in_flight", "Requests in flight.", || 1.0);
+        m.register_counter("in_flight", "Again.", || 2.0);
+        m.register_labelled_gauge("in_flight", "Again.", "id", Vec::new);
+        // A built-in family name is taken too.
+        m.register_gauge("requests_total", "Clash.", || 3.0);
+        let text = m.render();
+        // A second HELP/TYPE for one name fails the whole scrape.
+        assert_eq!(text.matches("# TYPE gatewayd_in_flight ").count(), 1);
+        assert!(text.contains("gatewayd_in_flight 1\n"));
+        assert_eq!(text.matches("# TYPE gatewayd_requests_total ").count(), 1);
+        assert!(!text.contains("gatewayd_requests_total 3"));
+    }
+
+    #[test]
+    fn special_values_use_the_prometheus_spelling() {
+        let m = Metrics::new("t");
+        m.register_gauge("up_inf", "Test.", || f64::INFINITY);
+        m.register_gauge("down_inf", "Test.", || f64::NEG_INFINITY);
+        m.register_gauge("nan", "Test.", || f64::NAN);
+        let text = m.render();
+        assert!(text.contains("gatewayd_up_inf +Inf\n"), "{text}");
+        assert!(text.contains("gatewayd_down_inf -Inf\n"));
+        assert!(text.contains("gatewayd_nan NaN\n"));
+    }
+
+    #[test]
+    fn every_series_line_belongs_to_a_declared_family() {
+        let m = Metrics::new("t");
+        m.observe(&obs(Some("api"), 200));
+        m.reload_result("ok", 1.0);
+        let text = m.render();
+        let declared: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("# TYPE "))
+            .map(|l| l.split(' ').next().unwrap())
+            .collect();
+        for line in text.lines().filter(|l| !l.starts_with('#')) {
+            let name = line.split(['{', ' ']).next().unwrap();
+            let family = ["_bucket", "_sum", "_count"]
+                .iter()
+                .find_map(|s| name.strip_suffix(s))
+                .filter(|f| declared.contains(f))
+                .unwrap_or(name);
+            assert!(declared.contains(&family), "undeclared: {line}");
+        }
+    }
+}

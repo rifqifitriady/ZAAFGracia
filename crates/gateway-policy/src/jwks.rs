@@ -182,6 +182,15 @@ impl JwksCache {
         (now.saturating_duration_since(*fetched) <= self.max_stale).then(|| Arc::clone(keys))
     }
 
+    /// Time since the last successful fetch; `None` before the first one.
+    pub fn age(&self, now: Instant) -> Option<Duration> {
+        let state = self.state();
+        state
+            .current
+            .as_ref()
+            .map(|(_, fetched)| now.saturating_duration_since(*fetched))
+    }
+
     /// Records a successful fetch.
     pub fn store(&self, keys: KeySet, now: Instant) {
         let mut state = self.state();
