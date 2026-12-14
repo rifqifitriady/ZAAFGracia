@@ -832,3 +832,17 @@ def test_outcome_records_carry_http_status_and_duration(env) -> None:
     closing = [r for r in lines if r["phase"] in ("finished", "single")]
     assert [(r["kind"], r["http_status"]) for r in closing] == [("apply", 200), ("adopt_base", 200)]
     assert all(type(r["duration_ms"]) is int and r["duration_ms"] >= 0 for r in closing)
+
+
+def test_a_claimed_operation_is_in_flight_until_released(env) -> None:
+    sock, live_path, state = env
+    applier = make_applier(sock, live_path, state)
+    try:
+        assert applier.claim("op-1") and applier.in_flight("op-1")
+        assert not applier.claim("op-1")  # the same id twice: already in flight
+        assert applier.claim("op-2")
+        applier.release("op-1")
+        applier.release("op-1")  # idempotent
+        assert not applier.in_flight("op-1") and applier.in_flight("op-2")
+    finally:
+        applier.close()

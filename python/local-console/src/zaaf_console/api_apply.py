@@ -1,8 +1,10 @@
 """Console API for U3: runtime status, Apply, Rollback, history, activity and Adopt live file.
 
 For every POST the order is: apply mode, body, replay of a
-stored outcome (§1, before If-Match, re-auth and the lock), an operation still running (§2), If-Match, the
-version check, re-auth (Apply and Rollback), then the applier. Refusals before the write are problem+json
+stored outcome (§1, before If-Match, re-auth and the lock), the same operation still in flight (§2, 409),
+then the operation is claimed (in flight from here, so a poll of `GET /apply/{id}` is 409, never 404), then
+If-Match, the version check, re-auth (Apply and Rollback) and the applier. The claim is released when the
+request ends; a refused request is not stored. Refusals before the write are problem+json
 with `errors[]`; once the file is written the answer is 200 and `state` is the truth.
 
 Blocking work (audit reads and appends, history, applied.json, argon2) runs in a worker thread.
@@ -94,14 +96,17 @@ def _if_match(request: Request) -> int:
     return int(match.group(1))
 
 
-async def _replay_or_busy(svc: Any, operation_id: str) -> dict[str, Any] | None:
-    """§1: a stored outcome is answered as is (200). §2: the same operation still running is 409."""
+async def _replay_or_claim(svc: Any, operation_id: str) -> dict[str, Any] | None:
+    """§1: a stored outcome is answered as is (200). §2: the same operation still in flight is 409.
+
+    Otherwise the operation is claimed (in flight from here, before re-auth, `gatewayd check` and the reload),
+    and the caller must release it in `finally`. A request refused later is released and not stored."""
     applier = svc.apply.applier
     await applier.reconcile()  # a dangling `started` record becomes an outcome before anyone looks it up
     stored = await run_in_threadpool(applier.stored_outcome, operation_id)
     if stored is not None:
         return stored
-    if applier.in_flight(operation_id):
+    if not applier.claim(operation_id):
         raise Problem(409, "apply_in_progress", "This operation is still running.", errors=[])
     return None
 
@@ -179,8 +184,15 @@ async def apply(request: Request, session: Annotated[Session, Depends(active_ses
     started = time.monotonic()
     svc = _apply_services(request)
     body = await _body(request, ApplyBody)
-    if (stored := await _replay_or_busy(svc, body.operation_id)) is not None:
+    if (stored := await _replay_or_claim(svc, body.operation_id)) is not None:
         return stored
+    try:
+        return await _apply_claimed(request, svc, session, body, started)
+    finally:
+        svc.apply.applier.release(body.operation_id)
+
+
+async def _apply_claimed(request: Request, svc: Any, session: Session, body: ApplyBody, started: float) -> dict[str, Any]:
     if_match = _if_match(request)
     draft = svc.drafts.get()
     if if_match != draft.version or body.draft_version != draft.version:
@@ -219,8 +231,17 @@ async def rollback(request: Request, session: Annotated[Session, Depends(active_
     started = time.monotonic()
     svc = _apply_services(request)
     body = await _body(request, RollbackBody)
-    if (stored := await _replay_or_busy(svc, body.operation_id)) is not None:
+    if (stored := await _replay_or_claim(svc, body.operation_id)) is not None:
         return stored
+    try:
+        return await _rollback_claimed(request, svc, session, body, started)
+    finally:
+        svc.apply.applier.release(body.operation_id)
+
+
+async def _rollback_claimed(
+    request: Request, svc: Any, session: Session, body: RollbackBody, started: float
+) -> dict[str, Any]:
     if_match = _if_match(request)
     seq = await _applied_seq(svc)
     if if_match != seq:
@@ -281,8 +302,15 @@ async def adopt_live(request: Request, session: Annotated[Session, Depends(activ
     started = time.monotonic()
     svc = _apply_services(request)
     body = await _body(request, AdoptBody)
-    if (stored := await _replay_or_busy(svc, body.operation_id)) is not None:
+    if (stored := await _replay_or_claim(svc, body.operation_id)) is not None:
         return stored
+    try:
+        return await _adopt_claimed(request, svc, session, body, started)
+    finally:
+        svc.apply.applier.release(body.operation_id)
+
+
+async def _adopt_claimed(request: Request, svc: Any, session: Session, body: AdoptBody, started: float) -> dict[str, Any]:
     if_match = _if_match(request)
     applier = svc.apply.applier
     replayed = applier.result(body.operation_id) is not None

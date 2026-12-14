@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
+import threading
 import uuid
 from pathlib import Path
 
@@ -20,7 +22,7 @@ def op_id() -> str:
     return str(uuid.uuid4())
 
 
-def build_client(live: Path, state: Path, gatewayd_bin: Path, clock, socket: Path):
+def build_client(live: Path, state: Path, gatewayd_bin: Path, clock, socket: Path, runner=None):
     from fastapi.testclient import TestClient
 
     from zaaf_console.app import Settings, create_app
@@ -30,7 +32,7 @@ def build_client(live: Path, state: Path, gatewayd_bin: Path, clock, socket: Pat
         config_path=live, base=load_base(live), gatewayd=gatewayd_bin, state_dir=state,
         port=PORT, static_dir=None, admin_socket=socket,
     )
-    return TestClient(create_app(settings, hasher=FAST_HASHER, clock=clock), base_url=BASE_URL)
+    return TestClient(create_app(settings, hasher=FAST_HASHER, clock=clock, gatewayd=runner), base_url=BASE_URL)
 
 
 class ApplyEnv:
@@ -43,12 +45,13 @@ class ApplyEnv:
         self.live = managed / "gateway.json"
         self.live.write_bytes(serialise(EXAMPLE))
         self.state = tmp_path / "state"
+        self.runner = None  # a GatewaydRunner stand-in for the next start()
         self.gateway = FakeGateway(fake, self.live)
         self.client = self.start()
         sign_in_and_change_password(self.client)
 
     def start(self):
-        return build_client(self.live, self.state, self.gatewayd_bin, self.clock, self.sockdir / "admin.sock")
+        return build_client(self.live, self.state, self.gatewayd_bin, self.clock, self.sockdir / "admin.sock", self.runner)
 
     def restart(self):
         """Stops this console (releasing apply.lock) and starts a new one on the same state dir, signed in."""
@@ -658,3 +661,96 @@ def test_audit_records_carry_http_status_and_duration(apply_env) -> None:
     ]
     assert all(type(r["duration_ms"]) is int and r["duration_ms"] >= 0 for r in records)
     assert "wrong" not in json.dumps(records)
+
+
+# --- in flight from the moment the request is accepted (console polling, U3b Task 9) -----------------
+
+
+class GatedRunner:
+    """The real gatewayd runner, but `check_bytes` waits until the test lets it go."""
+
+    def __init__(self, gatewayd_bin: Path) -> None:
+        from zaaf_console.gatewayd import GatewaydRunner
+
+        self.real = GatewaydRunner(gatewayd_bin)
+        self.entered = threading.Event()
+        self.proceed = threading.Event()
+
+    async def check_bytes(self, data: bytes):
+        self.entered.set()
+        while not self.proceed.is_set():
+            await asyncio.sleep(0.01)
+        return await self.real.check_bytes(data)
+
+    def __getattr__(self, name: str):
+        return getattr(self.real, name)
+
+
+def test_a_poll_during_a_slow_check_is_409_never_404(env) -> None:
+    env.runner = GatedRunner(env.gatewayd_bin)
+    client = env.restart()
+    version = edit_draft(client, rename_first_route)
+    uid = op_id()
+    answers: list = []
+    worker = threading.Thread(target=lambda: answers.append(post_apply(client, version, operation_id=uid)))
+    worker.start()
+    try:
+        assert env.runner.entered.wait(10)
+        polled = client.get(f"/api/console/apply/{uid}")
+        assert polled.status_code == 409 and polled.json()["code"] == "apply_in_progress"
+    finally:
+        env.runner.proceed.set()
+        worker.join(20)
+    assert answers[0].status_code == 200 and answers[0].json()["state"] == "active"
+    done = client.get(f"/api/console/apply/{uid}")
+    assert done.status_code == 200 and done.json() == answers[0].json()
+
+
+def test_a_poll_during_reauth_hashing_is_409_never_404(env, monkeypatch) -> None:
+    client, clock = env.client, env.clock
+    auth = client.app.state.services.auth
+    entered, proceed = threading.Event(), threading.Event()
+    real_verify = auth.verify
+
+    def slow_verify(username: str, password: str):
+        entered.set()
+        proceed.wait(10)
+        return real_verify(username, password)
+
+    monkeypatch.setattr(auth, "verify", slow_verify)
+    clock.advance(11 * 60)
+    version = edit_draft(client, rename_first_route)
+    uid = op_id()
+    answers: list = []
+    worker = threading.Thread(
+        target=lambda: answers.append(post_apply(client, version, operation_id=uid, password="wrong"))
+    )
+    worker.start()
+    try:
+        assert entered.wait(10)
+        polled = client.get(f"/api/console/apply/{uid}")
+        assert polled.status_code == 409 and polled.json()["code"] == "apply_in_progress"
+        same = post_apply(client, version, operation_id=uid)
+        assert same.status_code == 409 and same.json()["code"] == "apply_in_progress"
+    finally:
+        proceed.set()
+        worker.join(20)
+    assert answers[0].status_code == 403 and answers[0].json()["code"] == "reauth_failed"
+    # Refused: released and not stored, so a poll is 404 and a retry is evaluated again.
+    assert client.get(f"/api/console/apply/{uid}").json()["code"] == "operation_unknown"
+    retried = post_apply(client, version, operation_id=uid, password=NEW_PASSWORD)
+    assert retried.status_code == 200 and retried.json()["state"] == "active"
+
+
+def test_a_refused_request_releases_its_claim(apply_env) -> None:
+    client, *_ = apply_env
+    uid = op_id()
+    for refused in (
+        client.post("/api/console/apply", json={"operation_id": uid, "draft_version": 1}, headers=CSRF),  # 428
+        post_apply(client, 1, operation_id=uid, if_match='"7"'),  # 412
+        post_rollback(client, "0000000000001-aaaaaaaaaaaa", 0, operation_id=uid),  # 404 history_not_found
+        post_adopt(client, 5, operation_id=uid),  # 412 under the applier lock
+    ):
+        assert refused.status_code in (404, 412, 428)
+        assert client.get(f"/api/console/apply/{uid}").json()["code"] == "operation_unknown"
+    assert client.app.state.services.apply.applier.in_flight(uid) is False
