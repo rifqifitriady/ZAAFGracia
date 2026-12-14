@@ -1,0 +1,147 @@
+"""A fake control plane for node-side tests (C2 spec §11): a grpc.aio
+`ConfigurationService` with mutual TLS from the test CA that sends crafted
+snapshots the real distributor never produces, and records every Hello and
+ApplyResult a node sends.
+
+It runs on its own event loop in a background thread, so tests stay
+synchronous: `send(snapshot(...))`, then `result()`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import queue
+import threading
+
+import grpc
+from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_control.proto.gateway.control.v1 import control_pb2_grpc as rpc
+
+from pki import Issued, TestCa
+
+PAYLOAD_FORMAT = "gateway.example.org/v1alpha1+json"
+SET_ID = "6f1c1b7e-2f0a-4c55-9d43-0d1f5a3b9e21"
+HEARTBEAT_SECONDS = 10.0
+
+
+def snapshot(
+    document: bytes,
+    *,
+    epoch: int = 1,
+    generation: int = 1,
+    set_id: str = SET_ID,
+    source_id: str | None = None,
+    sha256: bytes | None = None,
+    required: tuple[str, ...] = ("routing", "managed"),
+    secrets: tuple[pb.SecretMaterial, ...] = (),
+) -> pb.Snapshot:
+    """A snapshot of `document` that passes every envelope check unless an
+    argument says otherwise."""
+    revision = pb.Revision(
+        source_id=source_id or f"control-plane:{set_id}",
+        epoch=str(epoch),
+        generation=generation,
+        snapshot_id=f"{set_id}/{epoch}/{generation}",
+        payload_sha256=sha256 if sha256 is not None else hashlib.sha256(document).digest(),
+    )
+    return pb.Snapshot(
+        deployment_set_id=set_id,
+        revision=revision,
+        payload_format=PAYLOAD_FORMAT,
+        runtime_config_json=document,
+        required_capabilities=list(required),
+        secrets=list(secrets),
+    )
+
+
+class _Servicer(rpc.ConfigurationServiceServicer):
+    def __init__(self, fake: FakeControlPlane) -> None:
+        self.fake = fake
+
+    async def Connect(self, request_iterator, context):  # noqa: N802 (gRPC method name)
+        first = await anext(request_iterator)
+        self.fake.hellos.put(first.hello)
+        await context.send_initial_metadata(())
+        outbound: asyncio.Queue[pb.ControlMessage] = asyncio.Queue()
+        self.fake._outbound = outbound
+        self.fake._connected.set()
+
+        async def read() -> None:
+            async for message in request_iterator:
+                if message.HasField("apply_result"):
+                    self.fake.results.put(message.apply_result)
+
+        reader = asyncio.create_task(read())
+        sequence = 0
+        try:
+            while not reader.done():
+                try:
+                    message = await asyncio.wait_for(outbound.get(), HEARTBEAT_SECONDS)
+                except TimeoutError:
+                    sequence += 1
+                    message = pb.ControlMessage(heartbeat=pb.Heartbeat(sequence=sequence))
+                if message is None:
+                    await context.abort(grpc.StatusCode.UNAVAILABLE, "closed_by_test")
+                await context.write(message)
+        finally:
+            self.fake._connected.clear()
+            reader.cancel()
+
+
+class FakeControlPlane:
+    """Listens on 127.0.0.1:`port`; trusts client certificates from `ca`."""
+
+    def __init__(self, ca: TestCa, server: Issued) -> None:
+        self.hellos: queue.Queue[pb.Hello] = queue.Queue()
+        self.results: queue.Queue[pb.ApplyResult] = queue.Queue()
+        self._outbound: asyncio.Queue | None = None
+        self._connected = threading.Event()
+        self._loop = asyncio.new_event_loop()
+        started = threading.Event()
+        self._thread = threading.Thread(target=self._run, args=(ca, server, started), daemon=True)
+        self._thread.start()
+        started.wait(10)
+
+    def _run(self, ca: TestCa, server: Issued, started: threading.Event) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_until_complete(self._start(ca, server))
+        started.set()
+        self._loop.run_forever()
+
+    async def _start(self, ca: TestCa, server: Issued) -> None:
+        self._server = grpc.aio.server(options=[("grpc.max_send_message_length", 16 * 1024 * 1024)])
+        rpc.add_ConfigurationServiceServicer_to_server(_Servicer(self), self._server)
+        credentials = grpc.ssl_server_credentials(
+            [(server.key_file.read_bytes(), server.cert_file.read_bytes())],
+            root_certificates=ca.ca_file.read_bytes(),
+            require_client_auth=True,
+        )
+        self.port = self._server.add_secure_port("127.0.0.1:0", credentials)
+        await self._server.start()
+
+    def _call(self, coroutine, timeout: float = 10):
+        return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result(timeout)
+
+    def send(self, message: pb.Snapshot, timeout: float = 30) -> None:
+        """Writes `message` on the node's open stream (waits for one)."""
+        assert self._connected.wait(timeout), "no node is connected"
+        outbound = self._outbound
+        self._call(outbound.put(pb.ControlMessage(snapshot=message)))
+
+    def close_stream(self, timeout: float = 30) -> None:
+        """Ends the open stream with UNAVAILABLE; the node reconnects."""
+        assert self._connected.wait(timeout), "no node is connected"
+        outbound = self._outbound
+        self._call(outbound.put(None))
+
+    def hello(self, timeout: float = 30) -> pb.Hello:
+        return self.hellos.get(timeout=timeout)
+
+    def result(self, timeout: float = 90) -> pb.ApplyResult:
+        return self.results.get(timeout=timeout)
+
+    def stop(self) -> None:
+        self._call(self._server.stop(0))
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(10)
