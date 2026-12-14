@@ -252,7 +252,16 @@ cargo test --workspace --locked
 cargo build --release --locked -p gatewayd
 python3 -m venv .venv-e2e
 .venv-e2e/bin/pip install -r tests/integration/requirements.txt
-.venv-e2e/bin/python -m pytest tests/integration -q
+.venv-e2e/bin/python -m pytest tests/integration -q \
+  --ignore=tests/integration/test_distribution.py --ignore=tests/integration/test_fencing.py
+```
+
+The two managed-mode end-to-end files need the control plane and PostgreSQL 17 (`initdb` from `PG_BIN` or `PATH`, or a server in `GATEWAY_CONTROL_TEST_DSN`). They run in the control-plane venv, as in `control-plane.yml`:
+
+```sh
+python/control-plane/.venv/bin/python -m pip install -r tests/integration/requirements.txt
+PG_BIN="$(brew --prefix postgresql@17)/bin" GATEWAYD_BIN="$PWD/target/release/gatewayd" \
+  python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py
 ```
 
 `tests/performance/baseline.py` runs the NFR-02/03 profile: a constant request rate (default 1000 requests/s for 900 s over 100 routes) against one local echo upstream through `gatewayd serve`. It needs the release binary, the packages in `tests/integration/requirements.txt` and the load generator [`oha`](https://github.com/hatoo/oha) on `PATH` (or `--oha PATH`):
