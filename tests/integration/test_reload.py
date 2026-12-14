@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 
 import httpx
 
-from conftest import backend, make_config
+from conftest import REPO, backend, make_config
+from jwks_server import JwksServer
+
+# Fixtures and helpers of the V4 policy tests and the V5 Lua tests (pytest
+# finds a fixture imported into the module).
+from test_lua import upstream_headers, with_plugin  # noqa: F401
+from test_policy import (  # noqa: F401
+    get, jwks, jwt_policy, limit_policy, policy_config, signing_key, trust,
+)
 
 HOST = {"host": "api.localhost"}
 WORKERS = 4
@@ -210,3 +219,180 @@ def test_requests_pinned_to_retired_generations_finish_and_the_oldest_starts_dra
         assert stream.body.decode().count("data: ") == 3
     # With nothing pinning them any more the janitor drops all retired generations.
     wait_for(lambda: gw.admin("GET", "/v1/status")[1]["retained_generations"] == [], timeout=30)
+
+
+# V6b: state of unchanged definitions survives a reload; changed state resets
+# and is reported as a `state_reset` event.
+
+def stderr_events(gw, event: str) -> list[dict]:
+    events = []
+    for line in gw.log_path.read_text().splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue  # a line still being written
+        if parsed.get("event") == event:
+            events.append(parsed)
+    return events
+
+
+def reload_ok(gw, generation: int) -> None:
+    status, body = gw.admin("POST", "/v1/reload")
+    assert status == 200 and body["generation"] == generation, body
+
+
+def test_an_unchanged_rate_limit_keeps_its_bucket_and_a_changed_one_starts_full(start_gateway, echo, port):
+    upstream = echo().address
+    gw = start_gateway(policy_config(port, upstream, [limit_policy("ip", "client_ip", 1, 100)], ["ip"]))
+    started = time.monotonic()
+    drained = sum(get(gw).status_code == 200 for _ in range(105))
+    # Burst 100 plus 1 token per second refilled while the 105 requests ran
+    # (a slow CI runner takes several seconds for them).
+    assert drained <= 100 + int(time.monotonic() - started) + 1, drained
+
+    same = policy_config(port, upstream, [limit_policy("ip", "client_ip", 1, 100)], ["ip"])
+    same["spec"]["timeouts"]["idle_ms"] = 61000  # a real change elsewhere
+    gw.write_config(same)
+    reload_ok(gw, 2)
+    allowed = sum(get(gw).status_code == 200 for _ in range(100))
+    elapsed = time.monotonic() - started
+    # Refill is 1 token per second: a carried bucket allows about `elapsed`
+    # more; a fresh one would allow all 100. Burst 100 keeps the two apart
+    # while the reload and the requests take under about 98 s.
+    assert allowed <= int(elapsed) + 2, (allowed, elapsed)
+    assert not stderr_events(gw, "state_reset")
+
+    gw.write_config(policy_config(port, upstream, [limit_policy("ip", "client_ip", 1, 110)], ["ip"]))
+    reload_ok(gw, 3)
+    assert sum(get(gw).status_code == 200 for _ in range(110)) >= 100
+    resets = stderr_events(gw, "state_reset")
+    assert [(e["kind"], e["id"]) for e in resets] == [("rate_limit", "ip")], resets
+
+
+def test_an_unchanged_jwks_cache_is_not_refetched(start_gateway, echo, port, jwks, trust, signing_key):
+    upstream = echo().address
+    gw = start_gateway(policy_config(port, upstream, [jwt_policy(jwks.url)], ["jwt"]), env=trust)
+    token = signing_key.token()
+    wait_for(lambda: get(gw, token).status_code == 200)
+    fetches = jwks.fetches
+
+    same = policy_config(port, upstream, [jwt_policy(jwks.url)], ["jwt"])
+    same["spec"]["timeouts"]["idle_ms"] = 61000
+    gw.write_config(same)
+    reload_ok(gw, 2)
+    assert get(gw, token).status_code == 200, "keys carried over: no 503 window"
+    time.sleep(1.5)  # a refetch would have happened by now
+    assert jwks.fetches == fetches
+    assert not stderr_events(gw, "state_reset")
+
+
+def jwks_age(gw) -> float | None:
+    for line in gw.metrics().splitlines():
+        if line.startswith('gatewayd_jwks_age_seconds{policy="jwt"} '):
+            return float(line.rsplit(" ", 1)[1])
+    return None
+
+
+def test_jwks_age_follows_a_carried_cache_and_the_registry_refresh(start_gateway, echo, port, jwks, trust, signing_key):
+    """V6b x V7: a carried cache keeps its `jwks_age_seconds` across a reload
+    (no refetch, no reset to 0), and the process-wide refresher's next fetch
+    of that cache resets the age, once per refresh period."""
+    upstream = echo().address
+
+    def config(idle_ms: int) -> dict:
+        doc = policy_config(port, upstream, [jwt_policy(jwks.url, refresh_seconds=10)], ["jwt"])
+        doc["spec"]["timeouts"]["idle_ms"] = idle_ms
+        return doc
+
+    gw = start_gateway(config(60000), env=trust)
+    token = signing_key.token()
+    wait_for(lambda: get(gw, token).status_code == 200)
+    fetches = jwks.fetches
+    wait_for(lambda: (jwks_age(gw) or 0) >= 1.0)
+    before = jwks_age(gw)
+
+    gw.write_config(config(61000))
+    reload_ok(gw, 2)
+    after = jwks_age(gw)
+    assert jwks.fetches == fetches, "a carried cache is not refetched by a reload"
+    assert after is not None and after >= before, (before, after)
+
+    # The registry refreshes the carried cache once its 10 s period is up.
+    wait_for(lambda: jwks.fetches > fetches, timeout=20)
+    wait_for(lambda: (jwks_age(gw) or 99) < after)
+    assert jwks.fetches == fetches + 1, "one task per cache: one fetch per period"
+
+
+def test_state_reset_lines_follow_the_log_level_the_reload_applies(start_gateway, echo, port):
+    """One `state_reset` line per reset, written at `info` through the level
+    filter, after the reload has applied its own `log_level`."""
+    upstream = echo().address
+
+    def config(burst_a: int, burst_b: int, level: str) -> dict:
+        policies = [limit_policy("a", "client_ip", 1, burst_a), limit_policy("b", "client_ip", 1, burst_b)]
+        doc = policy_config(port, upstream, policies, ["a", "b"])
+        doc["spec"]["telemetry"]["log_level"] = level
+        return doc
+
+    gw = start_gateway(config(50, 50, "info"))
+    # Policy `a` changes and the level becomes `warn`: `a` is reset, but its
+    # line is filtered by the level this reload applies.
+    gw.write_config(config(51, 50, "warn"))
+    reload_ok(gw, 2)
+    # Policy `b` changes and the level is back to `info`: exactly one line,
+    # for `b`. (Filtering by the previous level would log `a` instead.)
+    gw.write_config(config(51, 51, "info"))
+    reload_ok(gw, 3)
+    wait_for(lambda: any(e.get("generation") == 3 for e in stderr_events(gw, "reload")))
+    resets = stderr_events(gw, "state_reset")
+    assert [(e["level"], e["kind"], e["id"]) for e in resets] == [("info", "rate_limit", "b")], resets
+
+
+def test_a_new_unreachable_jwks_url_is_published_and_fails_closed(start_gateway, echo, port, ca, trust, signing_key):
+    issued = ca.issue("gone", ["localhost"])
+    gone = JwksServer(issued.cert_file, issued.key_file, [signing_key])
+    gone.stop()  # the URL now refuses connections
+    upstream = echo().address
+    gw = start_gateway(make_config(port, [backend("echo", upstream)]), env=trust)
+    gw.write_config(policy_config(port, upstream, [jwt_policy(gone.url)], ["jwt"]))
+    started = time.monotonic()
+    reload_ok(gw, 2)
+    assert time.monotonic() - started < 15, "bounded by the 5 s prefetch"
+    response = get(gw, signing_key.token())
+    assert response.status_code == 503
+    assert response.json()["code"] == "jwks_unavailable"
+
+
+def test_lua_plugin_config_changes_apply_and_the_executor_is_reused(start_gateway, echo, port):
+    root = str(REPO / "plugins" / "lua")
+
+    def config(value: str, threads: int = 2) -> dict:
+        executor = {"threads": threads, "queue_capacity": 64, "queue_timeout_ms": 1000}
+        return with_plugin(
+            make_config(port, [backend("echo", upstream)]), root, "add-header", {"value": value}, executor
+        )
+
+    def seen() -> list[str]:
+        r = httpx.get(f"{gw.url}/api/x", headers=HOST)
+        assert r.status_code == 200, r.text
+        return [v for k, v in upstream_headers(r) if k == "x-gateway"]
+
+    upstream = echo().address
+    gw = start_gateway(config("blue"))
+    assert seen() == ["blue"]
+
+    # Only the plugin `config` changes: the executor is shared (no reset)
+    # and the new generation passes the new config.
+    gw.write_config(config("green"))
+    reload_ok(gw, 2)
+    assert seen() == ["green"]
+    assert not [e for e in stderr_events(gw, "state_reset") if e["kind"] == "lua_pool"]
+
+    # Executor sizing changes: a new executor, reported once.
+    gw.write_config(config("green", threads=3))
+    reload_ok(gw, 3)
+    assert seen() == ["green"]
+    resets = [e for e in stderr_events(gw, "state_reset") if e["kind"] == "lua_pool"]
+    assert [e["id"] for e in resets] == ["lua_executor"], resets

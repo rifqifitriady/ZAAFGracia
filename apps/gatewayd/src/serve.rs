@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use gateway_config::{CompiledConfig, CompiledListener, Problem, codes};
 use gateway_runtime::{
     ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, GatewayTelemetry, Generation,
-    GenerationTracker, Loaded, PLUGIN_UNAVAILABLE, PREPARE_TIMEOUT, PluginSet, Reloader,
-    ReloaderParts, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE, build_server,
+    GenerationTracker, JwksRefreshers, Loaded, PLUGIN_UNAVAILABLE, PREPARE_TIMEOUT, PluginSet,
+    Reloader, ReloaderParts, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE, build_server,
     emit_lifecycle, install_pingora_log, install_sink, listener_tls, prepare_generation, run_args,
     set_level, spawn_janitor, startup_warnings, unavailable_capabilities,
 };
@@ -389,9 +389,26 @@ pub fn run(args: &ServeArgs) -> u8 {
         Ok(started) => started,
         Err(problem) => return fail(args, problem),
     };
-    // `Generation::new` starts the generation's JWKS refresher: JWT routes
-    // answer 503 jwks_unavailable until the first fetch succeeds.
+    // The process-wide JWKS refresher (one `jwks-refresh` thread) starts
+    // after telemetry, so its lines go through the event queue. Every JWKS
+    // cache of the first generation is registered with it; JWT routes answer
+    // 503 jwks_unavailable until a cache's first fetch succeeds.
+    let jwks = match JwksRefreshers::start() {
+        Ok(jwks) => jwks,
+        Err(_) => {
+            output::problems(
+                args.output,
+                &[Problem::new(
+                    SIGNAL_UNAVAILABLE,
+                    "",
+                    "cannot start the JWKS refresher",
+                )],
+            );
+            return exit::IO;
+        }
+    };
     let first = Generation::new(snapshot);
+    jwks.add(first.snapshot.policies().jwks_sources());
     let store = Arc::new(SnapshotStore::new_shared(Arc::clone(&first.snapshot)));
     let tracker = Arc::new(GenerationTracker::new(first));
     if spawn_janitor(Arc::clone(&tracker), telemetry.clone()).is_err() {
@@ -422,6 +439,7 @@ pub fn run(args: &ServeArgs) -> u8 {
         ready: Arc::clone(&ready),
         shutting_down: Arc::clone(&shutting_down),
         initial_sha256: sha256,
+        jwks: Arc::clone(&jwks),
     }));
     sighup.attach(Arc::clone(&reloader));
     let admin_state = Arc::new(admin::AdminState {
