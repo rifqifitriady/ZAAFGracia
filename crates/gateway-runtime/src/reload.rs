@@ -36,6 +36,14 @@ pub struct Loaded {
 /// Reads and compiles the configuration file.
 pub type Loader = dyn Fn(&Path) -> Result<Loaded, Vec<Problem>> + Send + Sync;
 
+/// Compiles configuration bytes received from the control plane (managed
+/// mode). Same compile path and 4 MiB cap as `Loader`.
+pub type BytesLoader = dyn Fn(&[u8]) -> Result<Loaded, Vec<Problem>> + Send + Sync;
+
+/// The changes a reload cannot apply in place: `restart_required` for a
+/// file, `restart_required_managed` for control-plane snapshots.
+pub type RestartCheck = fn(&CompiledConfig, &CompiledConfig) -> Vec<Problem>;
+
 /// Prepares a configuration as a generation, given the active snapshot.
 pub type PrepareFn =
     dyn Fn(CompiledConfig, u64, &Path, &Arc<Snapshot>) -> Result<Prepared, Problem> + Send + Sync;
@@ -44,6 +52,8 @@ pub type PrepareFn =
 pub enum Trigger {
     Admin,
     Signal,
+    /// A snapshot from the control plane (C2).
+    Managed,
 }
 
 impl Trigger {
@@ -51,6 +61,7 @@ impl Trigger {
         match self {
             Trigger::Admin => "admin",
             Trigger::Signal => "sighup",
+            Trigger::Managed => "managed",
         }
     }
 }
@@ -144,6 +155,8 @@ pub struct Reloader {
     path: PathBuf,
     config_dir: PathBuf,
     loader: Box<Loader>,
+    bytes_loader: Option<Box<BytesLoader>>,
+    restart_check: RestartCheck,
     prepare: Arc<PrepareFn>,
     prepare_timeout: Duration,
     store: Arc<SnapshotStore>,
@@ -174,7 +187,29 @@ enum PrepareError {
 }
 
 impl Reloader {
+    /// A reloader for a configuration file (`gatewayd serve --config`).
     pub fn new(parts: ReloaderParts) -> Self {
+        Self::build(parts, None, restart_required)
+    }
+
+    /// A reloader for control-plane snapshots (`gatewayd serve --managed`):
+    /// `apply_bytes` compiles with `bytes_loader`, and the restart check
+    /// ignores the bootstrap-owned admin socket and metrics address.
+    /// `parts.path` is the bootstrap file; snapshot-relative paths resolve
+    /// against its directory. `parts.loader` is never called.
+    pub fn new_managed(parts: ReloaderParts, bytes_loader: Box<BytesLoader>) -> Self {
+        Self::build(
+            parts,
+            Some(bytes_loader),
+            crate::restart::restart_required_managed,
+        )
+    }
+
+    fn build(
+        parts: ReloaderParts,
+        bytes_loader: Option<Box<BytesLoader>>,
+        restart_check: RestartCheck,
+    ) -> Self {
         let config_dir = parts
             .path
             .parent()
@@ -185,6 +220,8 @@ impl Reloader {
             path: parts.path,
             config_dir,
             loader: parts.loader,
+            bytes_loader,
+            restart_check,
             prepare: Arc::from(parts.prepare),
             prepare_timeout: parts.prepare_timeout,
             store: parts.store,
@@ -225,6 +262,26 @@ impl Reloader {
     /// Runs one reload. With `wait` false (admin) a running reload makes this
     /// one `Busy`; with `wait` true (SIGHUP) it runs after the running one.
     pub fn reload(&self, trigger: Trigger, wait: bool) -> ReloadOutcome {
+        self.reload_with(trigger, wait, &|| (self.loader)(&self.path))
+    }
+
+    /// Applies configuration bytes from the control plane through the same
+    /// stages as `reload` (managed mode). Waits for a running apply; only a
+    /// prepare stuck past its deadline makes it `Busy`. `Internal` when this
+    /// reloader was not built with `new_managed`.
+    pub fn apply_bytes(&self, trigger: Trigger, bytes: &[u8]) -> ReloadOutcome {
+        let Some(bytes_loader) = self.bytes_loader.as_ref() else {
+            return self.finish(trigger, ReloadOutcome::Internal);
+        };
+        self.reload_with(trigger, true, &|| bytes_loader(bytes))
+    }
+
+    fn reload_with(
+        &self,
+        trigger: Trigger,
+        wait: bool,
+        load: &dyn Fn() -> Result<Loaded, Vec<Problem>>,
+    ) -> ReloadOutcome {
         if !self.ready.load(Ordering::SeqCst) {
             return self.finish(trigger, ReloadOutcome::NotReady);
         }
@@ -249,7 +306,7 @@ impl Reloader {
         // A panic anywhere in the pipeline (a post-publish hook included) is
         // outcome `internal`: the caller gets an answer, `last` is updated and
         // the SIGHUP thread survives.
-        let outcome = catch_unwind(AssertUnwindSafe(|| self.run())).unwrap_or_else(|_| {
+        let outcome = catch_unwind(AssertUnwindSafe(|| self.run(load))).unwrap_or_else(|_| {
             emit(
                 Level::Error,
                 "reload_panicked",
@@ -276,20 +333,24 @@ impl Reloader {
         }
     }
 
-    fn run(&self) -> ReloadOutcome {
+    fn run(&self, load: &dyn Fn() -> Result<Loaded, Vec<Problem>>) -> ReloadOutcome {
         if self.prepare_is_stuck() {
             return ReloadOutcome::Busy;
         }
-        let loaded = match (self.loader)(&self.path) {
-            Ok(loaded) => loaded,
-            Err(problems) => return ReloadOutcome::Invalid(problems),
-        };
+        match load() {
+            Ok(loaded) => self.run_loaded(loaded),
+            Err(problems) => ReloadOutcome::Invalid(problems),
+        }
+    }
+
+    /// Every stage after load, shared by `reload` and `apply_bytes`.
+    fn run_loaded(&self, loaded: Loaded) -> ReloadOutcome {
         let unavailable = unavailable_capabilities(&loaded.config);
         if !unavailable.is_empty() {
             return ReloadOutcome::Invalid(unavailable);
         }
         let active = self.store.load();
-        let restart = restart_required(active.config(), &loaded.config);
+        let restart = (self.restart_check)(active.config(), &loaded.config);
         if !restart.is_empty() {
             return ReloadOutcome::RestartRequired(restart);
         }
@@ -427,5 +488,121 @@ impl Reloader {
             });
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::NoTelemetry;
+    use crate::generation::{Generation, prepare_generation};
+    use gateway_config::{CompileContext, compile_config, parse_config};
+    use serde_json::{Value, json};
+
+    const MINIMAL: &str = include_str!("../../../examples/standalone/gateway-minimal.json");
+
+    fn compile(bytes: &[u8]) -> Result<Loaded, Vec<Problem>> {
+        let native = parse_config(bytes).map_err(|e| e.problems)?;
+        let config =
+            compile_config(native, &CompileContext::standalone()).map_err(|e| e.problems)?;
+        let sha256 = openssl::sha::sha256(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok(Loaded { config, sha256 })
+    }
+
+    fn parts() -> ReloaderParts {
+        let first = Snapshot::prepare(compile(MINIMAL.as_bytes()).ok().unwrap().config, 1).unwrap();
+        let generation = Generation::new(first);
+        ReloaderParts {
+            path: PathBuf::from("/etc/gateway/bootstrap.json"),
+            loader: Box::new(|_| Err(Vec::new())),
+            prepare: Box::new(prepare_generation),
+            prepare_timeout: PREPARE_TIMEOUT,
+            store: Arc::new(SnapshotStore::new_shared(Arc::clone(&generation.snapshot))),
+            tracker: Arc::new(GenerationTracker::new(generation)),
+            telemetry: Arc::new(NoTelemetry),
+            ready: Arc::new(AtomicBool::new(true)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            initial_sha256: "first".into(),
+            jwks: JwksRefreshers::start().unwrap(),
+        }
+    }
+
+    fn doc() -> Value {
+        serde_json::from_str(MINIMAL).unwrap()
+    }
+
+    fn bytes(doc: &Value) -> Vec<u8> {
+        serde_json::to_vec(doc).unwrap()
+    }
+
+    #[test]
+    fn apply_bytes_runs_the_reload_pipeline_with_the_managed_trigger() {
+        let reloader = Reloader::new_managed(parts(), Box::new(compile));
+        let mut next = doc();
+        next["spec"]["routes"][0]["matches"][0]["path"]["value"] = json!("/v2");
+        let payload = bytes(&next);
+        let outcome = reloader.apply_bytes(Trigger::Managed, &payload);
+        assert!(
+            matches!(
+                outcome,
+                ReloadOutcome::Applied {
+                    generation: 2,
+                    previous: 1,
+                    changed: true,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(reloader.active().generation, 2);
+        assert_eq!(
+            reloader.active().config_sha256,
+            compile(&payload).ok().unwrap().sha256
+        );
+        let last = reloader.last().unwrap();
+        assert_eq!((last.trigger.as_str(), last.result), ("managed", "ok"));
+    }
+
+    #[test]
+    fn invalid_bytes_and_listener_changes_keep_the_active_generation() {
+        let reloader = Reloader::new_managed(parts(), Box::new(compile));
+        assert!(matches!(
+            reloader.apply_bytes(Trigger::Managed, b"{ nope"),
+            ReloadOutcome::Invalid(_)
+        ));
+        let mut moved = doc();
+        moved["spec"]["listeners"][0]["address"] = json!("127.0.0.1:18089");
+        match reloader.apply_bytes(Trigger::Managed, &bytes(&moved)) {
+            ReloadOutcome::RestartRequired(problems) => {
+                assert_eq!(problems[0].pointer, "/spec/listeners/0/address");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(reloader.active().generation, 1);
+    }
+
+    #[test]
+    fn managed_apply_ignores_the_bootstrap_owned_fields() {
+        let reloader = Reloader::new_managed(parts(), Box::new(compile));
+        let mut other = doc();
+        other["spec"]["admin"]["socket_path"] = json!("/run/elsewhere/admin.sock");
+        other["spec"]["telemetry"]["metrics_address"] = json!("127.0.0.1:19999");
+        assert!(matches!(
+            reloader.apply_bytes(Trigger::Managed, &bytes(&other)),
+            ReloadOutcome::Applied { .. }
+        ));
+    }
+
+    #[test]
+    fn a_file_reloader_refuses_bytes() {
+        let reloader = Reloader::new(parts());
+        assert!(matches!(
+            reloader.apply_bytes(Trigger::Managed, MINIMAL.as_bytes()),
+            ReloadOutcome::Internal
+        ));
+        assert_eq!(reloader.active().generation, 1);
     }
 }

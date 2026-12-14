@@ -41,10 +41,10 @@ pub use pingora_log::install_pingora_log;
 pub use plugin_step::{PLUGIN_INVALID, PLUGIN_UNAVAILABLE, PluginSet};
 pub use proxy::{GatewayProxy, RequestCtx, classify};
 pub use reload::{
-    ActiveInfo, JWKS_PREFETCH, Loaded, Loader, PREPARE_TIMEOUT, PrepareFn, ReloadOutcome,
-    ReloadReport, Reloader, ReloaderParts, Trigger,
+    ActiveInfo, BytesLoader, JWKS_PREFETCH, Loaded, Loader, PREPARE_TIMEOUT, PrepareFn,
+    ReloadOutcome, ReloadReport, Reloader, ReloaderParts, RestartCheck, Trigger,
 };
-pub use restart::{RESTART_REQUIRED, restart_required};
+pub use restart::{RESTART_REQUIRED, restart_required, restart_required_managed};
 pub use server::{
     GRACE_PERIOD_SECONDS, NoUpgradeShutdown, SHUTDOWN_TIMEOUT_SECONDS, ServerHooks, build_server,
     run_args,
