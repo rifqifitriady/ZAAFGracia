@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -65,7 +66,13 @@ def create_app(
     # expiring while the machine sleeps) and the lockout uses the monotonic clock.
     sessions = SessionStore(clock) if clock else SessionStore()
     throttle = LoginThrottle(clock) if clock else LoginThrottle()
-    app = FastAPI(title="ZAAF Gracia local console", docs_url=None, redoc_url=None, openapi_url=None)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        yield
+        await app.state.services.traffic.stop()  # the poller ends with the app, not by accident
+
+    app = FastAPI(title="ZAAF Gracia local console", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.services = Services(
         settings=settings,
         auth=AuthStore.open(settings.state_dir, hasher),
