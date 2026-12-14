@@ -118,11 +118,12 @@ pub(crate) fn contained<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
 /// inside `contained` (or on the access-log thread, see below). Unlike `panic = "abort"` it behaves identically in debug builds
 /// (the CLI tests). The line never carries the panic payload.
 ///
-/// Once serving, a panic on the distribution client's thread gets its own
-/// non-fatal event, `managed_client_panic`, instead of "a request task
-/// panicked": the client restarts, or a task on its runtime that tokio caught
-/// ends its stream. Every panic still gets exactly one line, with its own
-/// location.
+/// Once serving, the managed mode's two threads get their own non-fatal
+/// events instead of "a request task panicked": `managed_client_panic` on the
+/// distribution client's thread (the client restarts, or a task on its
+/// runtime that tokio caught ends its stream) and `managed_apply_panic` on the
+/// apply thread (the snapshot is NACKed `INTERNAL`). Every panic still gets
+/// exactly one line, with its own location.
 pub(crate) fn install_panic_hook() {
     FATAL.store(true, Ordering::SeqCst);
     std::panic::set_hook(Box::new(|info| {
@@ -152,6 +153,11 @@ pub(crate) fn install_panic_hook() {
             (
                 "managed_client_panic",
                 "the distribution client panicked; it restarts or its stream ends, and the gateway keeps serving",
+            )
+        } else if thread.name() == Some(client::APPLY_THREAD) {
+            (
+                "managed_apply_panic",
+                "applying a snapshot failed unexpectedly; it is refused as INTERNAL and the gateway keeps serving",
             )
         } else {
             (
@@ -802,6 +808,28 @@ mod tests {
         println!("SURVIVED");
     }
 
+    /// Serving phase, on the managed-apply thread: `run_apply` catches the
+    /// panic (a NACK `INTERNAL`); the line names the apply, not a request.
+    #[test]
+    #[ignore = "re-exec helper for panic_hook_names_an_apply_thread_panic"]
+    fn panic_hook_apply_thread_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        install_panic_hook();
+        FATAL.store(false, std::sync::atomic::Ordering::SeqCst);
+        let caught = std::thread::Builder::new()
+            .name(client::APPLY_THREAD.into())
+            .spawn(|| {
+                std::panic::catch_unwind(|| panic!("secret-payload-must-not-be-logged")).is_err()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        child_check!(caught, "the apply thread's panic was not caught");
+        println!("SURVIVED");
+    }
+
     /// Startup phase, on the distribution client's thread: still fatal.
     #[test]
     #[ignore = "re-exec helper for panic_hook_names_a_client_thread_panic"]
@@ -857,6 +885,21 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(3), "{stderr}");
         assert!(stderr.contains("\"fatal\":true"), "{stderr}");
+        assert!(!stderr.contains("secret-payload"), "{stderr}");
+    }
+
+    #[test]
+    fn panic_hook_names_an_apply_thread_panic() {
+        let out = run_child("serve::tests::panic_hook_apply_thread_child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+        assert!(stdout.contains("SURVIVED"), "{stdout}\n{stderr}");
+        let lines = hook_lines(&stderr);
+        assert_eq!(lines.len(), 1, "{stderr}");
+        assert_eq!(lines[0]["event"], "managed_apply_panic", "{stderr}");
+        assert_eq!(lines[0]["fatal"], false, "{stderr}");
+        assert!(!stderr.contains("request task"), "{stderr}");
         assert!(!stderr.contains("secret-payload"), "{stderr}");
     }
 

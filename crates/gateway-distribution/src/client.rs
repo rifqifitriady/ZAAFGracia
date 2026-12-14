@@ -48,6 +48,10 @@ pub const CLIENT_FAILED: &str = "CLIENT_FAILED the distribution client failed";
 /// to log a client panic as such (its line carries the location; the
 /// client's own `managed_client_failed` line carries the retry).
 pub const CLIENT_THREAD: &str = "managed-client";
+/// The thread that runs `Apply::apply`, one snapshot at a time. A panic there
+/// is caught and NACKed `INTERNAL`; the embedding process's panic hook can use
+/// the name to log it as such.
+pub const APPLY_THREAD: &str = "managed-apply";
 /// Outbound messages buffered for the RPC. Sends never wait: a full queue
 /// means the control plane stopped reading, and the stream is ended.
 const OUTBOUND: usize = 16;
@@ -398,7 +402,7 @@ pub(crate) fn spawn_with(
     let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<Job>();
     // Ends when the client thread drops `jobs_tx` and no apply is running.
     let applier = std::thread::Builder::new()
-        .name("managed-apply".into())
+        .name(APPLY_THREAD.into())
         .spawn(move || {
             while let Ok((snapshot, reply)) = jobs_rx.recv() {
                 let _ = reply.send(run_apply(apply.as_ref(), &snapshot));
