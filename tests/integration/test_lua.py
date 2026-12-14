@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -271,6 +272,10 @@ def test_a_reload_shares_the_lua_executor_until_a_bundle_changes(start_gateway, 
     assert status == 200 and body["generation"] == 2, body
     assert tag() == ["v1"]
     assert lua_pool_resets(gw) == [], "an unchanged reload shares the executor"
+    # The janitor drops generation 1, which shared the executor (and prunes
+    # series): generation 2 keeps a working executor.
+    wait_for_event(gw, "generation_drained", generation=1)
+    assert tag() == ["v1"]
 
     write_bundle(root, "tag", set_header("x-tag", "v2"))
     status, body = gw.admin("POST", "/v1/reload")
@@ -278,3 +283,32 @@ def test_a_reload_shares_the_lua_executor_until_a_bundle_changes(start_gateway, 
     assert tag() == ["v2"], "the new generation runs the new bundle code"
     resets = lua_pool_resets(gw)
     assert [r["id"] for r in resets] == ["lua_executor"], resets
+    # Dropping generation 2, the last holder of the replaced executor, joins
+    # its idle threads at once: nothing is detached, and generation 3 runs.
+    wait_for_event(gw, "generation_drained", generation=2)
+    assert tag() == ["v2"]
+    assert log_events(gw, "lua_worker_detached") == []
+
+
+def log_events(gw, event: str) -> list[dict]:
+    found = []
+    for line in gw.log_path.read_text().splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue  # a line still being written
+        if parsed.get("event") == event:
+            found.append(parsed)
+    return found
+
+
+def wait_for_event(gw, event: str, **fields) -> dict:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        for parsed in log_events(gw, event):
+            if all(parsed.get(k) == v for k, v in fields.items()):
+                return parsed
+        time.sleep(0.1)
+    raise AssertionError(f"no {event} {fields} line")
