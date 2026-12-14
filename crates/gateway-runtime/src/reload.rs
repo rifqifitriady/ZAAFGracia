@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::capability::{startup_warnings, unavailable_capabilities};
 use crate::events::{Level, Telemetry, emit};
-use crate::generation::{GenerationTracker, Prepared, guarded, wait_for_jwks};
+use crate::generation::{GenerationTracker, Prepared, Reset, guarded, wait_for_jwks};
 use crate::jwks_refresh::JwksRefreshers;
 use crate::restart::restart_required;
 use crate::snapshot::{Snapshot, SnapshotStore};
@@ -340,11 +340,7 @@ impl Reloader {
         // implementation counts nothing (no metric), so the line is the only
         // record.
         for reset in &prepared.resets {
-            let mut fields = json!({ "kind": reset.kind, "id": reset.id });
-            if let Some(endpoint) = &reset.endpoint {
-                fields["endpoint"] = json!(endpoint);
-            }
-            emit(Level::Info, "state_reset", fields);
+            emit(Level::Info, "state_reset", state_reset_fields(reset));
             guarded("state_reset", || {
                 self.telemetry.state_reset(reset.kind, &reset.id)
             });
@@ -427,5 +423,44 @@ impl Reloader {
             });
         }
         outcome
+    }
+}
+
+/// Fields of a `state_reset` line: `kind` and `id`, plus `endpoint` (the
+/// address as written) for an `upstream_health` reset only.
+fn state_reset_fields(reset: &Reset) -> serde_json::Value {
+    let mut fields = json!({ "kind": reset.kind, "id": reset.id });
+    if let Some(endpoint) = &reset.endpoint {
+        fields["endpoint"] = json!(endpoint);
+    }
+    fields
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Reset, state_reset_fields};
+
+    #[test]
+    fn a_health_reset_line_names_its_endpoint_and_a_policy_reset_does_not() {
+        let health = Reset {
+            kind: "upstream_health",
+            id: "echo".into(),
+            endpoint: Some("127.0.0.1:9000".into()),
+        };
+        assert_eq!(
+            state_reset_fields(&health),
+            json!({ "kind": "upstream_health", "id": "echo", "endpoint": "127.0.0.1:9000" })
+        );
+        let policy = Reset {
+            kind: "rate_limit",
+            id: "ip".into(),
+            endpoint: None,
+        };
+        assert_eq!(
+            state_reset_fields(&policy),
+            json!({ "kind": "rate_limit", "id": "ip" })
+        );
     }
 }
