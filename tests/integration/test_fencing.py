@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import queue
 import re
 import signal
 import socket
@@ -19,11 +20,13 @@ import httpx
 import pytest
 
 from conftest import backend
-from control_plane import ControlPlane, ManagedNode, document, wait_for
+from control_plane import ControlPlane, ManagedNode, document, keep_logs_on_failure, wait_for
 from fake_control_plane import PAYLOAD_FORMAT, SET_ID, FakeControlPlane, pb, snapshot
 from pgcluster import PgServer, postgres_17
 from pki import TestCa
 from upstreams import EchoServer, free_port
+
+__all__ = ["keep_logs_on_failure"]  # autouse: logs of a failed test are kept (control_plane.py)
 
 ACK, NACK = pb.APPLY_STATUS_ACK, pb.APPLY_STATUS_NACK
 OTHER_SET = "0b7c2f61-2f5e-4c0a-8a0e-5e1b9d7f3c42"
@@ -39,9 +42,11 @@ def fake(ca: TestCa) -> Iterator[FakeControlPlane]:
 @pytest.fixture
 def node(ca: TestCa, fake: FakeControlPlane) -> Iterator[ManagedNode]:
     managed = ManagedNode(ca, "edge-1", fake.port)
-    assert fake.hello().node_id == "edge-1"
-    yield managed
-    managed.stop()
+    try:
+        assert fake.hello().node_id == "edge-1"
+        yield managed
+    finally:
+        managed.stop()
 
 
 @pytest.fixture
@@ -250,32 +255,85 @@ def test_sigterm_while_the_first_snapshot_prepares_exits_0_within_one_second(
     node.signal(signal.SIGTERM)
     assert node.proc.wait(5) == 0
     assert time.monotonic() - sent <= 1.0
-    assert fake.results.empty(), "no ACK for an abandoned prepare"
+    with pytest.raises(queue.Empty):  # no ApplyResult for an abandoned prepare, not even late
+        fake.results.get(timeout=0.5)
     assert not Path(node.socket).exists()
     assert not any(line.get("event") in ("starting", "ready") for line in node.lines())
 
 
-@pytest.mark.parametrize("delay", [0.0, 0.002, 0.01, 0.03])
-def test_sigterm_at_the_hand_over_to_serving_is_kept(node: ManagedNode, fake: FakeControlPlane, ca: TestCa, echo: Any, delay: float) -> None:
-    """Owner decision D2: SIGTERM right as the prepared first snapshot is handed to the main thread
-    and Pingora starts. Whichever side of the hand-over it lands on, it is never lost: the node
-    exits 0 at once (the first-snapshot wait, or `NoUpgradeShutdown::early_stop`), or, when
-    Pingora's own handler took it, it is in its graceful shutdown (`shutting_down`)."""
+# Where a SIGTERM around the hand-over lands (`managed.rs` `run`, `server.rs` `NoUpgradeShutdown`):
+WAIT = "first-snapshot wait"  # before the hand-over: `wait_for_first` sees `stop`, exit 0
+EARLY_STOP = "early stop"  # handed over, before Pingora's handler: `early_stop`, FastShutdown, exit 0
+GRACEFUL = "Pingora graceful"  # Pingora's handler took it: GracefulTerminate, 55 s grace
+
+
+def stop_branch(node: ManagedNode, port: int) -> str:
+    """Sends SIGTERM and returns the branch that handled it, asserting what that branch must do.
+    The two fast branches exit 0 within 1 s (spec §3.3 step 4); `starting` tells them apart. The
+    graceful one is accepted only after the hand-over (`starting` logged) and only when Pingora
+    really began its shutdown: listeners closed and readiness `shutting_down` while the process
+    sits in the grace period. A node stuck anywhere else fails."""
+    node.signal(signal.SIGTERM)
+    try:
+        code = node.proc.wait(1.0)
+    except subprocess.TimeoutExpired:
+        events = [line.get("event") for line in node.lines()]
+        assert "starting" in events, f"{GRACEFUL}? alive 1 s after SIGTERM but never handed over: {events}"
+        status, body = node.request("GET", "/health/ready")
+        assert status == 503 and "shutting_down" in body.get("reasons", []), f"{GRACEFUL}: {status} {body}"
+        assert not accepts(port), f"{GRACEFUL}: the listener still accepts"
+        node.proc.kill()  # skip the 55 s grace period (a second signal is not watched any more)
+        node.proc.wait(10)
+        return GRACEFUL
+    events = [line.get("event") for line in node.lines()]
+    branch = EARLY_STOP if "starting" in events else WAIT
+    assert code == 0, f"{branch}: exit {code}"
+    return branch
+
+
+def test_sigterm_once_pingora_started_is_kept(node: ManagedNode, fake: FakeControlPlane, echo: Any, record_property: Any) -> None:
+    """D2, anchored on the node's own `starting` line (logged by the main thread after the
+    hand-over, right before Pingora runs): the stop is never lost. It is either the early stop
+    (exit 0 within 1 s) or Pingora's graceful shutdown; never the first-snapshot wait."""
+    port = free_port()
+    data = json.dumps(document(port, node.socket, [backend("echo-a", echo("echo-a").address)])).encode()
+    fake.send(snapshot(data, generation=1))
+    wait_for(lambda: node.events("starting"), 10, "the hand-over (`starting`)")
+    branch = stop_branch(node, port)
+    record_property("branch", branch)
+    print(f"SIGTERM after `starting`: {branch}")
+    assert branch in (EARLY_STOP, GRACEFUL), branch
+
+
+def test_sigterm_once_serving_is_a_graceful_shutdown(node: ManagedNode, fake: FakeControlPlane, echo: Any) -> None:
+    """D2, anchored on the first ACK (sent once `ready` is logged): Pingora's handler is registered,
+    so SIGTERM is its graceful terminate, as in standalone."""
+    port = free_port()
+    data = json.dumps(document(port, node.socket, [backend("echo-a", echo("echo-a").address)])).encode()
+    fake.send(snapshot(data, generation=1))
+    assert fake.result().status == ACK
+    assert node.events("ready")
+    assert stop_branch(node, port) == GRACEFUL
+
+
+@pytest.mark.parametrize("delay", [0.0, 0.002, 0.01])
+def test_sigterm_at_the_hand_over_is_kept_on_either_side(
+    node: ManagedNode, fake: FakeControlPlane, ca: TestCa, echo: Any, delay: float, record_property: Any
+) -> None:
+    """D2 probe for the early-stop branch, which no external anchor reaches deterministically: the
+    window between `wait_for_first` taking the snapshot and Pingora registering its handler has no
+    observable line. The first prepare is held on a FIFO CA file, released, and SIGTERM follows
+    after `delay`. On macOS 2 ms and 10 ms land in the early stop; on a slower machine they may land
+    on another side, which `stop_branch` checks just as strictly. The branch is recorded."""
     port = free_port()
     data, fifo = blocking_ca_document(node, port, echo)
     fake.send(snapshot(data, generation=1))
     wait_for(lambda: release(fifo, ca.ca_file.read_bytes()), 10, "the first prepare to read the CA file")
     if delay:
         time.sleep(delay)
-    node.signal(signal.SIGTERM)
-    try:
-        assert node.proc.wait(2) == 0
-    except subprocess.TimeoutExpired:
-        # Pingora registered its handler first: a graceful terminate, so the stop was kept.
-        status, body = node.request("GET", "/health/ready")
-        assert status == 503 and "shutting_down" in body["reasons"], body
-        node.proc.kill()  # skip the 55 s grace period (a later SIGINT is not watched any more)
-        node.proc.wait(10)
+    branch = stop_branch(node, port)
+    record_property("branch", branch)
+    print(f"SIGTERM {delay * 1000:g} ms after the release: {branch}")
 
 
 # --- fence through the real control plane --------------------------------------------------------
