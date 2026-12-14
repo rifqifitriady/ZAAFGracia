@@ -25,7 +25,7 @@ from fastapi import Request
 from gateway_control.logs import log
 from gateway_control.problems import Problem
 from gateway_control.services import get_services
-from gateway_control.settings import OidcSettings
+from gateway_control.settings import OidcSettings, is_valid_https_url
 
 MAX_TOKEN_BYTES = 8192
 CLOCK_SKEW_SECONDS = 30
@@ -81,15 +81,17 @@ class IdpClient:
     async def fetch(self, url: str, cap: int) -> dict[str, Any]:
         if not url.startswith("https://"):
             raise FetchFailed("not_https")
+        if not is_valid_https_url(url):
+            raise FetchFailed("invalid_url")
         try:
             raw = await asyncio.wait_for(self._get(url, cap), FETCH_TIMEOUT_SECONDS)
         except FetchFailed:
             raise
-        except (httpx2.HTTPError, ssl.SSLError, OSError, TimeoutError) as error:
+        except Exception as error:  # noqa: BLE001 - httpx2 errors, TLS, OSError, timeouts and anyio's ExceptionGroup alike
             raise FetchFailed("unreachable") from error
         try:
             value = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        except Exception as error:  # noqa: BLE001 - invalid UTF-8, invalid JSON, nesting too deep
             raise FetchFailed("not_json") from error
         if not isinstance(value, dict):
             raise FetchFailed("not_json")
@@ -248,7 +250,7 @@ class KeyCache:
                 if (
                     discovery.get("issuer") != self._oidc.issuer
                     or not isinstance(jwks_uri, str)
-                    or not jwks_uri.startswith("https://")
+                    or not is_valid_https_url(jwks_uri)
                 ):
                     log("oidc_discovery_invalid", level="warn")
                     return False
@@ -256,6 +258,9 @@ class KeyCache:
             keys = parse_jwks(await self._client.fetch(self._jwks_uri, JWKS_CAP_BYTES))
         except FetchFailed as error:
             log("oidc_fetch_failed", level="warn", reason=error.reason)
+            return False
+        except Exception:  # noqa: BLE001 - whatever else goes wrong, the IdP counts as unavailable
+            log("oidc_fetch_failed", level="warn", reason="internal")
             return False
         self._keys, self._fetched_at = keys, self._clock()
         return True

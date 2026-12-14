@@ -149,11 +149,41 @@ def _string(value: Any, key: str) -> str:
     return value
 
 
+HOST_RE = re.compile(r"[a-z0-9_-]+(\.[a-z0-9_-]+)*\.?")
+
+
+def is_valid_https_url(text: str) -> bool:
+    """True for an `https://` URL with a usable host and, if given, a port from 1 to 65535.
+
+    Never raises: a malformed URL (bad IPv6 literal, non-numeric or out-of-range port, empty DNS
+    label, whitespace or control characters) is simply not valid."""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return False
+    try:
+        parts = urlsplit(text)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or not host:
+        return False
+    if port is not None and not 1 <= port <= 65535:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    try:
+        ascii_host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    return HOST_RE.fullmatch(ascii_host) is not None
+
+
 def _https_url(value: Any, key: str) -> str:
     text = _string(value, key)
-    parts = urlsplit(text)
-    if parts.scheme != "https" or not parts.hostname:
-        raise ConfigError(f"{key}: must be an https:// URL")
+    if not is_valid_https_url(text):
+        raise ConfigError(f"{key}: must be an https:// URL with a host and a port from 1 to 65535")
     return text
 
 
