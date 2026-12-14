@@ -1,0 +1,297 @@
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiError, BackendUnavailable, NoAnswer } from '../../api/client';
+import type { ApplyOptions, ApplyResult } from '../../api/types';
+import { applyResult } from '../../test/fakeApi';
+import { ApplyDialog, type ApplyDialogProps } from './ApplyDialog';
+import { RESULT_POLL_LIMIT_MS, RESULT_POLL_MS } from './applyOutcome';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const inProgress = () => new ApiError(409, 'apply_in_progress', 'busy', {});
+const notKnown = () => new ApiError(404, 'operation_unknown', 'unknown', {});
+
+/** Unmount while the clock is still fake, then let React Aria's pending focus frames run. */
+function endFakeTimers() {
+  cleanup();
+  vi.runOnlyPendingTimers();
+  vi.useRealTimers();
+}
+
+type Run = (operationId: string, options: ApplyOptions) => Promise<ApplyResult>;
+type Recover = (operationId: string) => Promise<ApplyResult>;
+
+function setup(props: Partial<ApplyDialogProps> = {}) {
+  const run = vi.fn<Run>(async () => applyResult());
+  const recover = vi.fn<Recover>(async () => applyResult());
+  const onDone = vi.fn();
+  const onCancel = vi.fn();
+  const onUnresolved = vi.fn();
+  const all: ApplyDialogProps = {
+    isOpen: true,
+    title: 'Apply to the live gateway?',
+    body: '1 change will be written to the live file and the gateway will reload.',
+    confirmLabel: 'Apply',
+    restartPointers: [],
+    run,
+    recover,
+    onDone,
+    onCancel,
+    onUnresolved,
+    ...props,
+  };
+  render(<ApplyDialog {...all} />);
+  const dialog = screen.getByRole('alertdialog', { name: all.title });
+  const confirm = () => within(dialog).getByRole('button', { name: all.confirmLabel });
+  // Fake timers: flush promises and advance the clock inside act.
+  const wait = (ms = 0) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+  const press = async (el: HTMLElement) => {
+    fireEvent.click(el);
+    await wait();
+  };
+  return { run: all.run as typeof run, recover: all.recover as typeof recover, onDone, onCancel, onUnresolved, dialog, confirm, wait, press };
+}
+
+describe('ApplyDialog with a lost answer (contract §6)', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(endFakeTimers);
+
+  it.each([
+    ['no answer', () => new NoAnswer()],
+    ['a non-JSON 5xx', () => new ApiError(504, 'http_error', 'Server error (504).', {})],
+    ['an unexpected JSON 5xx', () => new ApiError(500, 'internal', 'boom', {})],
+    ['a non-API answer', () => new BackendUnavailable()],
+  ])('after %s checks the stored result instead of reporting a failure', async (_name, failure) => {
+    const s = setup({ run: vi.fn<Run>(async () => Promise.reject(failure())) });
+    let answer: (result: ApplyResult) => void = () => {};
+    s.recover.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('status')).toHaveTextContent('Checking the result…');
+    expect(s.dialog).not.toHaveTextContent(/failed/i);
+    const id = s.run.mock.calls[0]![0];
+    expect(id).toMatch(UUID);
+    expect(s.recover).toHaveBeenCalledWith(id);
+    await act(async () => answer(applyResult({ state: 'rejected' })));
+    expect(s.onDone).toHaveBeenCalledWith(expect.objectContaining({ state: 'rejected' }));
+  });
+
+  it('keeps polling every 2 s while the operation is still running (409, §2)', async () => {
+    const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new NoAnswer())) });
+    s.recover.mockRejectedValueOnce(inProgress()).mockRejectedValueOnce(inProgress()).mockResolvedValueOnce(applyResult());
+    await s.press(s.confirm());
+    expect(s.recover).toHaveBeenCalledTimes(1);
+    await s.wait(RESULT_POLL_MS - 1);
+    expect(s.recover).toHaveBeenCalledTimes(1);
+    await s.wait(1);
+    expect(s.recover).toHaveBeenCalledTimes(2);
+    expect(s.onDone).not.toHaveBeenCalled();
+    await s.wait(RESULT_POLL_MS);
+    expect(s.recover).toHaveBeenCalledTimes(3);
+    expect(s.onDone).toHaveBeenCalledWith(expect.objectContaining({ state: 'active' }));
+  });
+
+  it('gives up after 60 s with "Outcome unknown — check Activity", never "failed"', async () => {
+    const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new NoAnswer())) });
+    s.recover.mockRejectedValue(new NoAnswer());
+    await s.press(s.confirm());
+    await s.wait(RESULT_POLL_LIMIT_MS - 1);
+    expect(screen.queryByText(/Outcome unknown — check Activity/)).not.toBeInTheDocument();
+    await s.wait(1);
+    expect(s.recover).toHaveBeenCalledTimes(RESULT_POLL_LIMIT_MS / RESULT_POLL_MS + 1);
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('Outcome unknown — check Activity');
+    expect(s.dialog).not.toHaveTextContent(/failed/i);
+    expect(within(s.dialog).getByRole('button', { name: 'Check again' })).toHaveFocus();
+    await s.wait(RESULT_POLL_MS * 10);
+    expect(s.recover).toHaveBeenCalledTimes(RESULT_POLL_LIMIT_MS / RESULT_POLL_MS + 1);
+
+    await s.press(within(s.dialog).getByRole('button', { name: 'Close' }));
+    expect(s.onUnresolved).toHaveBeenCalledWith(s.run.mock.calls[0]![0]);
+    expect(s.onCancel).not.toHaveBeenCalled();
+  });
+
+  it('retries with the same operation id (§1) and keeps buttons off while checking', async () => {
+    const s = setup();
+    s.run.mockRejectedValueOnce(new NoAnswer());
+    s.recover.mockRejectedValue(notKnown());
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('The console has no record of this request');
+    expect(s.dialog).toHaveTextContent('Trying again is safe');
+    await s.press(s.confirm());
+    expect(s.run).toHaveBeenCalledTimes(2);
+    expect(s.run.mock.calls[1]![0]).toBe(s.run.mock.calls[0]![0]);
+    expect(s.onDone).toHaveBeenCalledTimes(1);
+  });
+
+  it('after a lost answer, a 409 on the retry is our own run: it polls instead of saying busy', async () => {
+    const s = setup();
+    s.run.mockRejectedValueOnce(new NoAnswer()).mockRejectedValueOnce(inProgress());
+    s.recover.mockRejectedValueOnce(notKnown()).mockRejectedValueOnce(inProgress()).mockResolvedValueOnce(applyResult());
+    await s.press(s.confirm());
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('status')).toHaveTextContent('Checking the result…');
+    expect(within(s.dialog).getByRole('button', { name: 'Apply' })).toBeDisabled();
+    expect(within(s.dialog).getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    await s.wait(RESULT_POLL_MS);
+    expect(s.onDone).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('ApplyDialog refusals', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(endFakeTimers);
+
+  it('a first 409 is another operation: it says so and does not poll', async () => {
+    const s = setup({ run: vi.fn<Run>(async () => Promise.reject(inProgress())) });
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('Another apply or rollback is running.');
+    expect(s.recover).not.toHaveBeenCalled();
+    expect(s.confirm()).toBeEnabled();
+  });
+
+  it('a JSON 5xx refusal from the contract list says nothing was written and does not poll', async () => {
+    const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new ApiError(503, 'gateway_unreachable', 'x', {}))) });
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('Nothing was written.');
+    expect(s.recover).not.toHaveBeenCalled();
+  });
+
+  it('a 429 lockout shows the wait, keeps the dialog open and Apply off until it is over (§3)', async () => {
+    const s = setup();
+    s.run
+      .mockRejectedValueOnce(new ApiError(403, 'reauth_required', 'x', {}))
+      .mockRejectedValueOnce(new ApiError(429, 'login_locked', 'x', {}, 30));
+    await s.press(s.confirm());
+    const password = within(s.dialog).getByLabelText('Password');
+    fireEvent.change(password, { target: { value: 'wrong' } });
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('Too many failed attempts. Try again in 30 seconds.');
+    expect(password).toHaveValue('');
+    expect(password).toHaveFocus();
+    fireEvent.change(password, { target: { value: 'right' } });
+    expect(s.confirm()).toBeDisabled();
+    await s.wait(30_000);
+    expect(s.confirm()).toBeEnabled();
+    expect(s.onCancel).not.toHaveBeenCalled();
+  });
+
+  it('a wrong password is cleared, marked invalid and focused again', async () => {
+    const s = setup();
+    s.run
+      .mockRejectedValueOnce(new ApiError(403, 'reauth_required', 'x', {}))
+      .mockRejectedValueOnce(new ApiError(403, 'reauth_failed', 'x', {}));
+    await s.press(s.confirm());
+    const password = within(s.dialog).getByLabelText('Password');
+    expect(password).toHaveFocus();
+    fireEvent.change(password, { target: { value: 'wrong' } });
+    await s.press(s.confirm());
+    expect(s.run.mock.calls[1]![1]).toEqual({ password: 'wrong' });
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('The password is incorrect.');
+    expect(password).toHaveValue('');
+    expect(password).toHaveAttribute('aria-invalid', 'true');
+    expect(password).toHaveFocus();
+  });
+
+  it('a 409 RESTART_REQUIRED shows the pointers and the explicit write-only choice', async () => {
+    const s = setup({ kind: 'rollback', confirmLabel: 'Roll back', title: 'Roll back the live gateway?' });
+    s.run.mockRejectedValueOnce(
+      new ApiError(409, 'RESTART_REQUIRED', 'x', {
+        errors: [{ code: 'RESTART_REQUIRED', pointer: '/spec/listeners/0/address', message: 'm' }],
+      }),
+    );
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByText('/spec/listeners/0/address')).toBeInTheDocument();
+    expect(s.confirm()).toBeDisabled();
+    fireEvent.click(within(s.dialog).getByRole('checkbox', { name: 'Write file, restart pending' }));
+    await s.press(s.confirm());
+    expect(s.run.mock.calls[1]![1]).toEqual({ acknowledgeRestart: true });
+  });
+
+  it('a 412 on Rollback names the applied configuration, not the draft', async () => {
+    const s = setup({ kind: 'rollback', confirmLabel: 'Roll back', title: 'Roll back the live gateway?' });
+    s.run.mockRejectedValueOnce(new ApiError(412, 'version_conflict', 'x', {}));
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('The applied configuration changed');
+  });
+
+  it('a 422 lists the problems with their pointers', async () => {
+    const s = setup();
+    s.run.mockRejectedValueOnce(
+      new ApiError(422, 'CONFIG_INVALID', 'x', { errors: [{ code: 'TLS_UNAVAILABLE', pointer: '/spec/listeners/0/tls', message: 'cannot read' }] }),
+    );
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('The draft is not valid.');
+    expect(within(s.dialog).getByText('/spec/listeners/0/tls')).toBeInTheDocument();
+  });
+
+  it('an unmapped refusal names its code and that nothing was written', async () => {
+    const s = setup();
+    s.run.mockRejectedValueOnce(new ApiError(409, 'something_new', 'detail with a value', {}));
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('The console refused the request (something_new). Nothing was written.');
+    expect(s.dialog).not.toHaveTextContent('detail with a value');
+  });
+
+  it('a lost session ends quietly: no message, no polling', async () => {
+    const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new ApiError(401, 'unauthorized', 'x', {}))) });
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('');
+    expect(s.recover).not.toHaveBeenCalled();
+  });
+});
+
+describe('ApplyDialog focus', () => {
+  function Host({ run }: { run: Run }) {
+    const [open, setOpen] = useState(false);
+    return (
+      <>
+        <button type="button" onClick={() => setOpen(true)}>
+          Open
+        </button>
+        {open && (
+          <ApplyDialog
+            isOpen
+            title="Apply to the live gateway?"
+            body="b"
+            confirmLabel="Apply"
+            restartPointers={[]}
+            run={run}
+            recover={async () => applyResult()}
+            onDone={() => setOpen(false)}
+            onCancel={() => setOpen(false)}
+          />
+        )}
+      </>
+    );
+  }
+
+  it('starts on Cancel, traps Tab inside and returns focus to the opener on Escape', async () => {
+    const user = userEvent.setup();
+    render(<Host run={async () => applyResult()} />);
+    const opener = screen.getByRole('button', { name: 'Open' });
+    await user.click(opener);
+    const dialog = await screen.findByRole('alertdialog');
+    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    await user.tab();
+    expect(within(dialog).getByRole('button', { name: 'Apply' })).toHaveFocus();
+    await user.tab();
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    await vi.waitFor(() => expect(opener).toHaveFocus());
+  });
+
+  it('cannot be dismissed while the request runs', async () => {
+    const user = userEvent.setup();
+    let answer: (result: ApplyResult) => void = () => {};
+    render(<Host run={() => new Promise((resolve) => (answer = resolve))} />);
+    await user.click(screen.getByRole('button', { name: 'Open' }));
+    const dialog = await screen.findByRole('alertdialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Apply' }));
+    expect(within(dialog).getByRole('status')).toHaveTextContent('Apply in progress: Validating → Writing → Reloading → Verifying');
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    await act(async () => answer(applyResult()));
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+});
