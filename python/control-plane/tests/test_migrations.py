@@ -78,6 +78,56 @@ def test_concurrent_runners_serialise(empty_database: str) -> None:
     assert sorted(results) == [[], [1]]
 
 
+def test_migrate_needs_an_autocommit_connection(empty_database: str) -> None:
+    with psycopg.connect(empty_database) as conn:  # autocommit off
+        with pytest.raises(ValueError, match="autocommit"):
+            migrate(conn, load_migrations())
+        assert conn.execute("SELECT to_regclass('schema_migrations')").fetchone() == (None,)  # nothing ran, no lock taken
+
+
+class _UnlockFails:
+    """A connection whose advisory unlock fails, as when the connection dropped mid-migration."""
+
+    def __init__(self, conn: psycopg.Connection) -> None:
+        self._conn = conn
+        self.autocommit = conn.autocommit
+
+    def execute(self, query: object, *args: object, **kwargs: object) -> psycopg.Cursor:
+        if isinstance(query, str) and "pg_advisory_unlock" in query:
+            raise psycopg.OperationalError("the connection is lost")
+        return self._conn.execute(query, *args, **kwargs)  # type: ignore[arg-type]
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._conn, name)
+
+
+def test_a_failed_unlock_never_hides_the_original_error(empty_database: str) -> None:
+    broken = [*load_migrations(), Migration(2, "broken", "SELECT 1/0;", "0" * 64)]
+    with connect(empty_database) as conn:
+        with pytest.raises(psycopg.errors.DivisionByZero):
+            migrate(_UnlockFails(conn), broken)  # type: ignore[arg-type]
+
+
+def test_a_failed_unlock_after_success_is_not_an_error(empty_database: str) -> None:
+    with connect(empty_database) as conn:
+        assert migrate(_UnlockFails(conn), load_migrations()) == [1]  # type: ignore[arg-type]
+
+
+def test_a_dropped_connection_raises_the_connection_error(empty_database: str) -> None:
+    drop = Migration(2, "drop", "SELECT pg_terminate_backend(pg_backend_pid());", "0" * 64)
+    with connect(empty_database) as conn:
+        with pytest.raises(psycopg.OperationalError):
+            migrate(conn, [*load_migrations(), drop])
+
+
+def test_the_lock_is_released_after_a_failure(empty_database: str) -> None:
+    broken = [*load_migrations(), Migration(2, "broken", "SELECT 1/0;", "0" * 64)]
+    with connect(empty_database) as first, connect(empty_database) as second:
+        with pytest.raises(psycopg.errors.DivisionByZero):
+            migrate(first, broken)
+        assert second.execute("SELECT pg_try_advisory_lock(7302021401)").fetchone() == (True,)
+
+
 def test_load_migrations_reads_a_directory(tmp_path: Path) -> None:
     (tmp_path / "0002_second.sql").write_text("SELECT 2;")
     (tmp_path / "0001_first.sql").write_text("SELECT 1;")
