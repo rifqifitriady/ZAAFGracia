@@ -227,7 +227,10 @@ fn reload_when_free(reloader: &Reloader) -> ReloadOutcome {
 #[test]
 fn a_timed_out_prepare_blocks_reloads_until_it_finishes() {
     let (prepare, entered, release) = gated_prepare();
-    let f = fixture_with(prepare, Duration::from_millis(100));
+    // The gate makes the first timeout deterministic whatever the deadline is;
+    // the deadline also applies to the real prepares that follow the release,
+    // so it must stay far above a debug-build prepare on a loaded host.
+    let f = fixture_with(prepare, Duration::from_secs(1));
     assert_eq!(f.reloader.reload(Trigger::Admin, false).result(), "timeout");
     entered.recv_timeout(Duration::from_secs(10)).unwrap();
     // The stuck prepare is still alive: no second one may start beside it.
