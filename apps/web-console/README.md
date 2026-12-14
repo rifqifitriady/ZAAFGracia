@@ -47,8 +47,11 @@ detail charts and data tables, with axe. Same `ZAAF_CONSOLE_PYTHON` and `ZAAF_GA
 Live traffic in local mode: the Overview card (window 1, 5 or 15 min), each route's detail (15 min) and
 the Traffic map (5 min) poll `GET /api/runtime/traffic` every 5 s while open. Charts draw straight
 segments between real samples, start the y axis at 0, leave gaps where nothing was measured, and offer
-the samples as a table. Without numbers the console says why (no `metrics_address`, not loopback,
-port 0, not answering, still collecting the first samples).
+the samples as a table. The metrics address is the one in the configuration gatewayd runs: with
+`--admin-socket` the console finds it by the `config_sha256` gatewayd reports, so a restart-pending change
+counts only after the restart. Without numbers the console says why (no `metrics_address`, not loopback,
+port 0, not answering, still collecting the first samples, and with `--admin-socket` a gateway that does not
+answer or runs a configuration the console does not have).
 
 ## Apply in local mode (U3)
 
