@@ -263,7 +263,7 @@ fn start_telemetry(
     let dropped = log.clone();
     metrics.register_counter(
         "access_log_dropped_total",
-        "Access log lines dropped because the queue was full.",
+        "Access-log and event lines dropped because the queue was full.",
         move || dropped.dropped() as f64,
     );
     Ok((Arc::new(GatewayTelemetry::new(metrics)), server.address()))
