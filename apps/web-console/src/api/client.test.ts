@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import { ApiError, BackendUnavailable, createHttpConsoleApi, endsSession, NoAnswer } from './client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiError, BackendUnavailable, createHttpConsoleApi, endsSession, NoAnswer, REQUEST_TIMEOUT_MS, RUNTIME_REQUEST_TIMEOUT_MS } from './client';
 
 const OP1 = '00000000-0000-4000-8000-000000000001';
 const OP2 = '00000000-0000-4000-8000-000000000002';
@@ -188,5 +188,46 @@ describe('console API client', () => {
     expect(endsSession(new ApiError(403, 'reauth_required', 'x', {}))).toBe(false);
     expect(endsSession(new ApiError(403, 'reauth_failed', 'x', {}))).toBe(false);
     expect(endsSession(new ApiError(401, 'unauthenticated', 'x', {}))).toBe(true);
+  });
+
+  describe('request deadlines (Task 8 M2)', () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    /** A fetch that never answers, like a black-holed connection; it records the abort signal. */
+    function hanging() {
+      const signals: AbortSignal[] = [];
+      const fetchMock = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
+        signals.push(init!.signal!);
+        return new Promise<Response>(() => undefined);
+      });
+      return { fetchMock, signals };
+    }
+
+    it('gives up on a runtime poll after 10 s, so one hung request cannot stop polling', async () => {
+      const { fetchMock, signals } = hanging();
+      const outcome = createHttpConsoleApi(fetchMock).getRuntime().catch((e: unknown) => e);
+      let settled = false;
+      void outcome.then(() => (settled = true));
+      await vi.advanceTimersByTimeAsync(RUNTIME_REQUEST_TIMEOUT_MS - 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await outcome).toBeInstanceOf(NoAnswer);
+      expect(signals[0]!.aborted).toBe(true);
+    });
+
+    it('gives every other call a deadline too', async () => {
+      const { fetchMock, signals } = hanging();
+      const outcome = createHttpConsoleApi(fetchMock).getDraft().catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+      expect(await outcome).toBeInstanceOf(NoAnswer);
+      expect(signals[0]!.aborted).toBe(true);
+    });
+
+    it('clears the deadline once the answer is in', async () => {
+      const api = createHttpConsoleApi(vi.fn().mockResolvedValue(respond(200, { version: 1 })));
+      await api.getDraft();
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 });

@@ -1,10 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
+import type { RuntimeFlags } from '../api/types';
 import { strings } from '../i18n/strings';
-import { warningText } from '../pages/configuration/applyOutcome';
+import { newOperationId, warningText } from '../pages/configuration/applyOutcome';
 import { Button } from '../ui/Button';
 import { adoptErrorMessage } from './applyErrors';
 import styles from './LocalBanners.module.css';
 import { useRuntime } from './Runtime';
+
+const NO_FLAGS: RuntimeFlags = {
+  drift: false,
+  file_ahead_of_runtime: false,
+  restart_pending: false,
+  inconsistent: false,
+  in_sync: false,
+};
 
 /**
  * Restart pending, file ahead of runtime, outside edit (with Adopt) and inconsistent: above every page.
@@ -29,16 +38,18 @@ export function RuntimeBanners() {
     else document.getElementById('main')?.focus();
   }, [settled]);
 
-  const snapshot = runtime?.response?.runtime;
-  if (!runtime || !snapshot) return null;
-  const { flags } = snapshot;
+  if (!runtime) return null;
+  // Before the first answer the same tree renders with every flag off: the live region below already
+  // exists, so a state present in the first answer is announced.
+  const snapshot = runtime.response?.runtime ?? null;
+  const flags = snapshot?.flags ?? NO_FLAGS;
   // While an operation runs the live file is briefly ahead of applied.json; that is not an outside edit.
   const running = flags.apply_in_progress === true;
   // applied.json cannot be read (no applied state, yet the readable live file counts as drift): Adopt
   // reads it too and would always fail, so it is not offered.
   const appliedUnreadable =
     runtime.response?.apply.reason === 'applied_state_invalid' ||
-    (snapshot.applied === null && snapshot.live_sha256 !== null && flags.drift);
+    (snapshot !== null && snapshot.applied === null && snapshot.live_sha256 !== null && flags.drift);
 
   const adopt = async () => {
     setAdopting(true);
@@ -46,11 +57,13 @@ export function RuntimeBanners() {
     setAdoptNotice(null);
     let ok = false;
     try {
-      const result = await runtime.api.adoptLive(snapshot.applied?.seq ?? 0, crypto.randomUUID());
+      // newOperationId also works over plain http on a LAN address, where crypto.randomUUID is missing.
+      const result = await runtime.api.adoptLive(snapshot?.applied?.seq ?? 0, newOperationId());
       const warnings = Array.isArray(result.warnings) ? result.warnings : [];
       if (warnings.length > 0) setAdoptNotice([strings.banners.adopted, ...warnings.map(warningText)].join(' '));
       await runtime.rebaseFromServer();
-      await runtime.refresh();
+      // A poll that started before Adopt may still be running; its answer would bring the banner back.
+      await runtime.refresh({ fresh: true });
       ok = true;
     } catch (error) {
       setAdoptError(adoptErrorMessage(error));

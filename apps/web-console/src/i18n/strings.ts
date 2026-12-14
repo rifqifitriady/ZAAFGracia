@@ -405,6 +405,10 @@ export const strings = {
     badgeRestarted: 'Gateway restarted',
     badgeNotConfigured: 'Apply not configured',
     stale: 'Status is more than 15 seconds old',
+    // No runtime answer yet, or the last request failed: the badge must not claim a state.
+    badgeChecking: 'Checking gateway…',
+    badgeUnknown: 'Gateway status unknown',
+    unavailable: 'Status unavailable',
     refresh: 'Refresh',
   },
 
@@ -424,7 +428,11 @@ export const strings = {
       no_changes: 'Nothing to apply: the draft matches the applied configuration.',
       apply_in_progress: 'An apply, rollback or adopt is running.',
       applied_state_invalid: 'The console cannot read what it last applied (applied.json).',
+      live_dir_unavailable: 'The live configuration directory is not available.',
+      live_file_bind_mounted: 'The live file is a bind mount and cannot be replaced.',
     } as Record<string, string>,
+    // A disabled Apply whose reason has no copy: nothing was attempted, so never "failed".
+    unavailable: 'Apply is not available right now.',
     reviewAndApply: 'Review and apply',
     dialogTitle: 'Apply to the live gateway?',
     dialogBody: (count: number) =>
@@ -492,7 +500,6 @@ export const strings = {
       precondition_required: 'The request did not say which version was reviewed. Reload the page and review again.',
       invalid_request: 'The console could not read the request. Reload the page and try again.',
     } as Record<string, string>,
-    failed: 'Apply failed.',
     // Contract §6: an answer lost after the request may follow the write, so it is never "failed".
     outcomeUnknown: 'No answer came back. The change may have been applied. Check the status before trying again.',
   },

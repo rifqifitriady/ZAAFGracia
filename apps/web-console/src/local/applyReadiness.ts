@@ -1,5 +1,11 @@
 import type { ApplyCapability } from '../api/types';
+import { strings } from '../i18n/strings';
 import type { LocalSync } from './LocalSync';
+
+/** The copy for a `strings.apply.reasons` key; a reason without copy reads neutrally, never as a failure. */
+export function applyReasonText(reason: string): string {
+  return Object.hasOwn(strings.apply.reasons, reason) ? strings.apply.reasons[reason]! : strings.apply.unavailable;
+}
 
 /**
  * Why Apply cannot run now, or null when it can. Server reasons first (gateway, live file), then the

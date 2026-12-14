@@ -3,7 +3,7 @@ import { lazy, Suspense, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { useDraft } from '../draft/DraftProvider';
 import { strings } from '../i18n/strings';
-import { applyBlockedReason } from '../local/applyReadiness';
+import { applyBlockedReason, applyReasonText } from '../local/applyReadiness';
 import { useLocalSync, type LocalSync, type SaveStatus } from '../local/LocalSync';
 import { useRuntime } from '../local/Runtime';
 import { useLocalSession } from '../local/session';
@@ -76,25 +76,36 @@ function Today() {
   );
 }
 
-/** Gateway state in local mode: from the admin socket when Apply is configured, else "not running". */
+/**
+ * Gateway state in local mode: from the admin socket when Apply is configured, else "not running".
+ * It never claims a state it does not have: before the first answer it says it is checking (or, when
+ * that request failed, that the state is unknown), and a stale answer loses its colour.
+ */
 function RuntimeBadge() {
   const runtime = useRuntime();
-  const snapshot = runtime?.response?.runtime;
-  if (!snapshot) {
-    return (
-      <Badge tone="warning" icon={<Unplug aria-hidden="true" />}>
-        {strings.local.gatewayNotRunning}
-      </Badge>
-    );
+  const session = useLocalSession();
+  const r = strings.runtime;
+  const notRunning = (
+    <Badge tone="warning" icon={<Unplug aria-hidden="true" />}>
+      {strings.local.gatewayNotRunning}
+    </Badge>
+  );
+  if (!runtime?.response) {
+    // Without --admin-socket (as the console said at start) U2 behaviour is unchanged.
+    if (!runtime || session?.context.capabilities.apply.reason === 'not_configured') return notRunning;
+    return <Badge tone="neutral">{runtime.error ? r.badgeUnknown : r.badgeChecking}</Badge>;
   }
-  let badge = <Badge tone="success">{strings.runtime.badgeReady}</Badge>;
-  if (!snapshot.reachable) badge = <Badge tone="danger">{strings.runtime.badgeUnreachable}</Badge>;
-  else if (snapshot.restarted || runtime.restarted) badge = <Badge tone="warning">{strings.runtime.badgeRestarted}</Badge>;
-  else if (!snapshot.ready) badge = <Badge tone="warning">{strings.runtime.badgeNotReady}</Badge>;
+  const snapshot = runtime.response.runtime;
+  if (!snapshot) return notRunning;
+  let tone: BadgeTone = 'success';
+  let text: string = r.badgeReady;
+  if (!snapshot.reachable) [tone, text] = ['danger', r.badgeUnreachable];
+  else if (snapshot.restarted || runtime.restarted) [tone, text] = ['warning', r.badgeRestarted];
+  else if (!snapshot.ready) [tone, text] = ['warning', r.badgeNotReady];
   return (
     <>
-      {badge}
-      {runtime.stale && <Badge tone="neutral">{strings.runtime.stale}</Badge>}
+      <Badge tone={runtime.stale ? 'neutral' : tone}>{text}</Badge>
+      {runtime.stale && <Badge tone="neutral">{runtime.error ? r.unavailable : r.stale}</Badge>}
     </>
   );
 }
@@ -213,7 +224,7 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
             </div>
             {applyBlocked !== null && (
               <span id="reason-apply" className={styles.reason}>
-                {local ? (strings.apply.reasons[applyBlocked] ?? strings.apply.failed) : strings.actions.requiresRuntimeApply}
+                {local ? applyReasonText(applyBlocked) : strings.actions.requiresRuntimeApply}
               </span>
             )}
           </div>
