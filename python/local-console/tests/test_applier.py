@@ -1119,7 +1119,13 @@ def test_a_pipeline_cancelled_with_its_loop_is_reconciled_from_evidence(env) -> 
     async def body(applier, gw, live_path, state):
         gw.reload_replies = [Reply(200, {"generation": 2, "previous": 1, "changed": True, "warnings": []}, delay=0.3)]
         caller = asyncio.create_task(applier.run(op(2, doc("a"))))
-        await asyncio.sleep(0.1)
+        # Cancel only once the reload request has reached the fake (it pops its scripted reply on arrival
+        # and then holds it for 0.3 s), so the file is written and the reload is in flight on any machine.
+        for _ in range(500):
+            if not gw.reload_replies:
+                break
+            await asyncio.sleep(0.01)
+        assert not gw.reload_replies, "the reload never reached the fake gateway"
         for task in list(applier._tasks):
             task.cancel()
         with pytest.raises(asyncio.CancelledError):
