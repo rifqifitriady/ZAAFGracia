@@ -1,5 +1,19 @@
-import { describe, expect, it, vi } from 'vitest';
-import { ApiError, BackendUnavailable, createHttpConsoleApi, NoAnswer } from './client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  APPLY_REQUEST_TIMEOUT_MS,
+  ApiError,
+  BackendUnavailable,
+  createHttpConsoleApi,
+  endsSession,
+  NoAnswer,
+  REQUEST_TIMEOUT_MS,
+  RUNTIME_REQUEST_TIMEOUT_MS,
+} from './client';
+
+const OP1 = '00000000-0000-4000-8000-000000000001';
+const OP2 = '00000000-0000-4000-8000-000000000002';
+const OP3 = '00000000-0000-4000-8000-000000000003';
+const OP4 = '00000000-0000-4000-8000-000000000004';
 
 function respond(status: number, body: unknown, type = 'application/json') {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -120,5 +134,124 @@ describe('console API client', () => {
     expect((await answer('7'))?.retryAfter).toBe(7);
     expect((await answer('soon'))?.retryAfter).toBeNull();
     expect((await answer('Wed, 21 Oct 2026 07:28:00 GMT'))?.retryAfter).toBeNull();
+  });
+
+  it('applies with If-Match, the draft version, the operation id and the optional password and restart acknowledgement', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => respond(200, { state: 'active' }));
+    const api = createHttpConsoleApi(fetchMock);
+    await api.apply(5, OP1);
+    await api.apply(5, OP2, { password: 'pw', acknowledgeRestart: true });
+    const [url, first] = fetchMock.mock.calls[0]!;
+    expect(url).toBe('/api/console/apply');
+    expect(first).toMatchObject({ method: 'POST' });
+    expect(first.headers['If-Match']).toBe('"5"');
+    expect(JSON.parse(first.body)).toEqual({ operation_id: OP1, draft_version: 5 });
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({
+      operation_id: OP2,
+      draft_version: 5,
+      password: 'pw',
+      acknowledge: 'restart_pending',
+    });
+  });
+
+  it('rolls back with the applied seq in If-Match and the history id in the body', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => respond(200, { state: 'active' }));
+    await createHttpConsoleApi(fetchMock).rollback('1700000000001-aaaaaaaaaaaa', 9, OP3);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe('/api/console/rollback');
+    expect(init.headers['If-Match']).toBe('"9"');
+    expect(JSON.parse(init.body)).toEqual({ operation_id: OP3, history_id: '1700000000001-aaaaaaaaaaaa' });
+  });
+
+  it('adopts the live file, reads operations and filters the activity list', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => respond(200, { records: [] }));
+    const api = createHttpConsoleApi(fetchMock);
+    await api.adoptLive(4, OP4);
+    await api.getApplyOperation('a/b');
+    await api.getActivity();
+    await api.getActivity({ kind: 'apply', state: 'rejected', before: 12 });
+    const urls = fetchMock.mock.calls.map((c) => c[0]);
+    expect(urls).toEqual([
+      '/api/console/adopt-live',
+      '/api/console/apply/a%2Fb',
+      '/api/console/activity',
+      '/api/console/activity?kind=apply&state=rejected&before=12',
+    ]);
+    expect(fetchMock.mock.calls[0]![1].headers['If-Match']).toBe('"4"');
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ operation_id: OP4 });
+  });
+
+  it('builds the activity query without URLSearchParams.size, which older browsers lack (Task 7 M4)', async () => {
+    const size = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, 'size');
+    Object.defineProperty(URLSearchParams.prototype, 'size', { configurable: true, get: () => undefined });
+    try {
+      const fetchMock = vi.fn().mockImplementation(async () => respond(200, { records: [] }));
+      await createHttpConsoleApi(fetchMock).getActivity({ kind: 'apply', state: 'rejected', before: 12 });
+      expect(fetchMock.mock.calls[0]![0]).toBe('/api/console/activity?kind=apply&state=rejected&before=12');
+    } finally {
+      if (size) Object.defineProperty(URLSearchParams.prototype, 'size', size);
+    }
+  });
+
+  it('does not treat a 403 re-auth answer as a lost session', () => {
+    expect(endsSession(new ApiError(403, 'reauth_required', 'x', {}))).toBe(false);
+    expect(endsSession(new ApiError(403, 'reauth_failed', 'x', {}))).toBe(false);
+    expect(endsSession(new ApiError(401, 'unauthenticated', 'x', {}))).toBe(true);
+  });
+
+  describe('request deadlines (Task 8 M2)', () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    /** A fetch that never answers, like a black-holed connection; it records the abort signal. */
+    function hanging() {
+      const signals: AbortSignal[] = [];
+      const fetchMock = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
+        signals.push(init!.signal!);
+        return new Promise<Response>(() => undefined);
+      });
+      return { fetchMock, signals };
+    }
+
+    it('gives up on a runtime poll after 10 s, so one hung request cannot stop polling', async () => {
+      const { fetchMock, signals } = hanging();
+      const outcome = createHttpConsoleApi(fetchMock).getRuntime().catch((e: unknown) => e);
+      let settled = false;
+      void outcome.then(() => (settled = true));
+      await vi.advanceTimersByTimeAsync(RUNTIME_REQUEST_TIMEOUT_MS - 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await outcome).toBeInstanceOf(NoAnswer);
+      expect(signals[0]!.aborted).toBe(true);
+    });
+
+    it('gives Apply and Rollback 60 s, then reports no answer (an unknown outcome, Task 9 I1)', async () => {
+      const { fetchMock, signals } = hanging();
+      const api = createHttpConsoleApi(fetchMock);
+      const apply = api.apply(1, OP1).catch((e: unknown) => e);
+      const rollback = api.rollback('1700000000001-aaaaaaaaaaaa', 3, OP2).catch((e: unknown) => e);
+      let settled = false;
+      void apply.then(() => (settled = true));
+      await vi.advanceTimersByTimeAsync(APPLY_REQUEST_TIMEOUT_MS - 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await apply).toBeInstanceOf(NoAnswer);
+      expect(await rollback).toBeInstanceOf(NoAnswer);
+      expect(signals.every((signal) => signal.aborted)).toBe(true);
+    });
+
+    it('gives every other call a deadline too', async () => {
+      const { fetchMock, signals } = hanging();
+      const outcome = createHttpConsoleApi(fetchMock).getDraft().catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+      expect(await outcome).toBeInstanceOf(NoAnswer);
+      expect(signals[0]!.aborted).toBe(true);
+    });
+
+    it('clears the deadline once the answer is in', async () => {
+      const api = createHttpConsoleApi(vi.fn().mockResolvedValue(respond(200, { version: 1 })));
+      await api.getDraft();
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 });
