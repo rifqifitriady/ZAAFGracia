@@ -235,8 +235,9 @@ def test_the_status_and_reload_field_names_are_the_ones_the_console_reads(consol
     status = real_gateway.status()
     assert set(status) == {
         "version", "generation", "config_sha256", "activated_at_ms", "ready", "shutting_down", "listeners",
-        "retained_generations", "last_reload", "capabilities",
+        "retained_generations", "last_reload", "capabilities", "managed",
     }  # fmt: skip
+    assert status["managed"] is None  # standalone: no control plane (C2)
     assert status["ready"] is True and status["shutting_down"] is False and status["last_reload"] is None
     assert {"reload"} <= set(status["capabilities"])
     ready = asyncio.run(real_gateway.admin().ready())
