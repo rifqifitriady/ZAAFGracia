@@ -692,6 +692,11 @@ export const strings = {
     // Owner's wording: no live numbers until telemetry (V7) and a running gateway (U3) exist.
     liveNotice: 'Live traffic appears when the console is connected to a running gateway with telemetry (V7 + U3)',
     loading: 'Loading the traffic map…',
+    // With a live feed (local mode, U3c): the topology is still the draft's, the numbers are measured.
+    liveBadge: 'Live · last 5 min',
+    introLive:
+      'How a request travels through the draft configuration, from clients to upstream instances. The numbers on the edges are measured by the running gateway over the last 5 minutes; routes and upstreams it does not know show none.',
+    liveLine: (numbers: string) => `Live: ${numbers}`,
     empty: 'The draft has no listeners or routes yet, so there is nothing to draw.',
     region: 'Traffic map diagram',
     columns: { clients: 'Clients', listeners: 'Listeners', gateway: 'Gateway', routes: 'Routes', upstreams: 'Upstreams' },
@@ -733,6 +738,49 @@ export const strings = {
       { name: 'OpenTelemetry export', task: 'V7, FR-38' },
       { name: 'Canary and mirroring', task: 'R4' },
     ],
+  },
+
+  liveTraffic: {
+    window: 'Window',
+    windows: { '1m': '1 min', '5m': '5 min', '15m': '15 min' },
+    loading: 'Loading live traffic…',
+    unavailable: {
+      telemetry_disabled: 'Traffic needs telemetry.metrics_address in the configuration.',
+      metrics_not_loopback: 'The metrics address is not a loopback address, so the console does not read it.',
+      metrics_port_unknown: 'The metrics port is chosen at startup (port 0), so the console cannot find it.',
+      metrics_unreachable: 'The gateway metrics endpoint is not answering.',
+      metrics_invalid: 'The gateway metrics could not be read.',
+      metrics_too_large: 'The gateway metrics answer is too large.',
+      warming_up: 'Collecting the first samples…',
+      // Browser-side: the console itself did not answer the traffic request.
+      request_failed: 'The console did not answer the traffic request. Trying again every 5 seconds.',
+    } as Record<string, string>,
+    unknownReason: (reason: string) => `Traffic is not available (${reason}).`,
+    rps: 'Requests per second',
+    p95: 'p95 latency',
+    ratio4xx: '4xx share',
+    ratio5xx: '5xx share',
+    ratioError: 'Upstream failures',
+    routes: 'Routes',
+    upstreams: 'Upstreams',
+    route: 'Route',
+    upstream: 'Upstream',
+    routeNames: { _none: 'No route matched', _other: 'Other routes' } as Record<string, string>,
+    upstreamFailuresNote:
+      'Upstream failures are requests that got no answer from the upstream: connection refused or reset, a TLS error, a timeout or the request deadline. They are not counted in the 5xx share, which only counts 5xx answers the upstream sent.',
+    showTable: 'Show data table',
+    hideTable: 'Hide data table',
+    tableRegion: (title: string) => `${title}: data`,
+    time: 'Time',
+    noData: 'No requests in this window.',
+    capped: (ms: string) => `over ${ms}`,
+    cappedNote: 'p95 is above the largest latency bucket the gateway measures (30 s) in this window; the chart shows that bound.',
+    notMeasured: 'not measured',
+    summary: (title: string, latest: string, max: string, gaps: boolean) =>
+      `${title}: latest ${latest}, maximum ${max}${gaps ? ', with gaps where nothing was measured' : ''}.`,
+    summaryEmpty: (title: string) => `${title}: nothing was measured in this window.`,
+    section: (routeId: string) => `Traffic: ${routeId}`,
+    routeIntro: 'The last 15 minutes, measured by the running gateway.',
   },
 
   planned: {

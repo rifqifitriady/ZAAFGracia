@@ -1,6 +1,6 @@
 import { vi } from 'vitest';
 import { ApiError, type ConsoleApi } from '../api/client';
-import type { ApplyResult, ConsoleContext, DraftResponse, RuntimeResponse } from '../api/types';
+import type { ApplyResult, ConsoleContext, DraftResponse, RuntimeResponse, TrafficResponse } from '../api/types';
 import { loadExampleConfig } from '../draft/example';
 
 export const LOCAL_CONTEXT: ConsoleContext = {
@@ -41,6 +41,67 @@ export function runtimeResponse(
       restarted: false,
       ...overrides,
     },
+  };
+}
+
+/** The real response shape (Task 11 report, fix wave): backends carry a separate `ratio_error`. */
+export function liveTraffic(): Extract<TrafficResponse, { available: true }> {
+  return {
+    available: true,
+    reason: null,
+    window_s: 300,
+    step_s: 5,
+    from_ms: 1_000,
+    to_ms: 11_000,
+    routes: [
+      {
+        route_id: 'echo-route',
+        rps: 20,
+        ratio_4xx: 0.06,
+        ratio_5xx: 0.04,
+        p95_ms: 19.4,
+        p95_capped: false,
+        series: { t: [6_000, 11_000], rps: [20, null], p95_ms: [19.4, null], ratio_4xx: [0.06, null], ratio_5xx: [0.04, null] },
+      },
+      {
+        route_id: 'other',
+        rps: 5,
+        ratio_4xx: 0,
+        ratio_5xx: 0,
+        p95_ms: 30_000,
+        p95_capped: true,
+        series: { t: [6_000, 11_000], rps: [5, 5], p95_ms: [4, 30_000], ratio_4xx: [0, 0], ratio_5xx: [0, 0] },
+      },
+    ],
+    backends: [
+      {
+        backend_id: 'echo',
+        rps: 19.2,
+        ratio_4xx: 0.05,
+        ratio_5xx: 0.02,
+        ratio_error: 0.1,
+        p95_ms: 9.7,
+        p95_capped: false,
+        series: {
+          t: [6_000, 11_000],
+          rps: [19.2, null],
+          p95_ms: [9.7, null],
+          ratio_4xx: [0.05, null],
+          ratio_5xx: [0.02, null],
+          ratio_error: [0.1, null],
+        },
+      },
+      {
+        backend_id: 'timing-only',
+        rps: null,
+        ratio_4xx: null,
+        ratio_5xx: null,
+        ratio_error: null,
+        p95_ms: 3,
+        p95_capped: false,
+        series: { t: [6_000, 11_000], rps: [null, null], p95_ms: [3, null], ratio_4xx: [null, null], ratio_5xx: [null, null], ratio_error: [null, null] },
+      },
+    ],
   };
 }
 
@@ -115,6 +176,8 @@ export function fakeApi(overrides: Partial<ConsoleApi> = {}) {
       audit_id: 8,
       warnings: [],
     })),
+    // A base config without telemetry.metrics_address: the console has no traffic to read.
+    getTraffic: vi.fn<ConsoleApi['getTraffic']>(async () => ({ available: false as const, reason: 'telemetry_disabled' })),
   };
   return Object.assign(api, overrides);
 }

@@ -102,6 +102,13 @@ describe('labels', () => {
       '120 req/s · 0.5% errors · p95 42.3 ms',
     );
     expect(formatMetrics({ p95LatencyMs: 812 })).toBe('p95 812 ms');
+    // 4xx and upstream failures (backends only) are their own numbers, never folded into "errors".
+    expect(formatMetrics({ requestsPerSecond: 20, errorRate: 0.04, clientErrorRate: 0.06, p95LatencyMs: 19.4 })).toBe(
+      '20 req/s · 4% errors · 6% 4xx · p95 19.4 ms',
+    );
+    expect(formatMetrics({ errorRate: 0, upstreamFailureRate: 0.25 })).toBe('0% errors · 25% upstream failures');
+    // A capped p95 is the largest finite bucket bound: the real value is above it.
+    expect(formatMetrics({ p95LatencyMs: 30_000, p95Capped: true })).toBe('p95 > 30000 ms');
     expect(formatShare(0.75)).toBe('75%');
     expect(formatShare(1 / 3)).toBe('33%');
   });

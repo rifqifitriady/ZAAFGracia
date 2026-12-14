@@ -1,6 +1,7 @@
 import { screen, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { loadExampleConfig } from '../../draft/example';
+import { fakeApi, liveTraffic } from '../../test/fakeApi';
 import { renderApp } from '../../test/renderApp';
 import { renderWithDraft } from '../../test/renderWithDraft';
 import { trafficFixture } from '../../traffic/fixture';
@@ -35,6 +36,28 @@ describe('Traffic map', () => {
     const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
     expect(within(diagram).getByText('120 req/s · 2% errors · p95 41 ms')).toBeInTheDocument();
     expect(within(diagram).getAllByText('90 req/s')).toHaveLength(2);
+  });
+
+  it('draws the running gateway’s numbers in local mode and repeats them in the list', async () => {
+    // Local mode's draft is the example: route echo-route sends to upstream echo.
+    const api = fakeApi({ getTraffic: vi.fn(async () => liveTraffic()) });
+    renderApp('/traffic', api);
+    const diagram = await screen.findByRole('region', { name: 'Traffic map diagram' });
+    expect(await within(diagram).findByText('20 req/s · 4% errors · 6% 4xx · p95 19.4 ms')).toBeInTheDocument();
+    expect(within(diagram).getByText('19.2 req/s · 2% errors · 5% 4xx · 10% upstream failures · p95 9.7 ms')).toBeInTheDocument();
+    expect(api.getTraffic).toHaveBeenLastCalledWith('5m');
+    expect(screen.queryByText(NOTICE)).toBeNull();
+    expect(screen.getByText('Live · last 5 min')).toBeInTheDocument();
+    const list = screen.getByRole('region', { name: 'Topology as a list' });
+    expect(within(list).getByText('Live: 20 req/s · 4% errors · 6% 4xx · p95 19.4 ms')).toBeInTheDocument();
+    expect(within(list).getByText('Live: 19.2 req/s · 2% errors · 5% 4xx · 10% upstream failures · p95 9.7 ms')).toBeInTheDocument();
+  });
+
+  it('keeps the notice in local mode and says why live traffic is missing', async () => {
+    renderApp('/traffic', fakeApi());
+    expect(await screen.findByText('Traffic needs telemetry.metrics_address in the configuration.')).toBeInTheDocument();
+    expect(screen.getByRole('note')).toHaveTextContent(NOTICE);
+    expect(screen.queryByText(/req\/s/)).toBeNull();
   });
 
   it('links routes to the inspector and upstreams to the editor, skipping a missing upstream', () => {

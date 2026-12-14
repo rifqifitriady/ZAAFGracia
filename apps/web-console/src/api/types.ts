@@ -258,3 +258,66 @@ export interface ActivityRecord {
   prev_hash?: string;
   hash?: string;
 }
+
+/**
+ * Per-step values from two real scrapes of gatewayd's `/metrics`; null where the step had no usable
+ * pair of scrapes or no requests. Never smoothed and never interpolated: draw a null as a gap.
+ */
+export interface TrafficSeries {
+  t: number[];
+  rps: Array<number | null>;
+  p95_ms: Array<number | null>;
+  ratio_4xx: Array<number | null>;
+  ratio_5xx: Array<number | null>;
+}
+
+/** A backend's series also carries the share of upstream failures. */
+export interface BackendTrafficSeries extends TrafficSeries {
+  ratio_error: Array<number | null>;
+}
+
+interface TrafficRowBase {
+  /** Null for a backend with latency samples but no outcome counters (nothing is invented). */
+  rps: number | null;
+  /** Share of responses that were 4xx / 5xx over the window; null only when there were no responses. */
+  ratio_4xx: number | null;
+  ratio_5xx: number | null;
+  p95_ms: number | null;
+  /** True when p95 is above the largest finite histogram bound (30 s) and that bound is shown instead. */
+  p95_capped: boolean;
+}
+
+/** gatewayd labels unmatched requests `_none` and routes over its label limit `_other`. */
+export interface RouteTrafficRow extends TrafficRowBase {
+  route_id: string;
+  series: TrafficSeries;
+}
+
+export interface BackendTrafficRow extends TrafficRowBase {
+  backend_id: string;
+  /**
+   * Upstream failures: attempts that got no response at all (connect, TLS, timeout or protocol failure,
+   * or the total deadline). Kept apart from `ratio_5xx`, which counts only real HTTP 5xx answers.
+   */
+  ratio_error: number | null;
+  series: BackendTrafficSeries;
+}
+
+/**
+ * GET /api/runtime/traffic. `reason` when unavailable: telemetry_disabled, metrics_not_loopback,
+ * metrics_port_unknown, metrics_unreachable, metrics_invalid, metrics_too_large or warming_up.
+ */
+export type TrafficResponse =
+  | { available: false; reason: string }
+  | {
+      available: true;
+      reason: null;
+      window_s: number;
+      step_s: number;
+      from_ms: number;
+      to_ms: number;
+      routes: RouteTrafficRow[];
+      backends: BackendTrafficRow[];
+    };
+
+export type TrafficWindow = '1m' | '5m' | '15m';
