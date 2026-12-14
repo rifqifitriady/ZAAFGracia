@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiError, BackendUnavailable, createHttpConsoleApi, NoAnswer } from './client';
+import { ApiError, BackendUnavailable, createHttpConsoleApi, endsSession, NoAnswer } from './client';
 
 function respond(status: number, body: unknown, type = 'application/json') {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -120,5 +120,56 @@ describe('console API client', () => {
     expect((await answer('7'))?.retryAfter).toBe(7);
     expect((await answer('soon'))?.retryAfter).toBeNull();
     expect((await answer('Wed, 21 Oct 2026 07:28:00 GMT'))?.retryAfter).toBeNull();
+  });
+
+  it('applies with If-Match, the draft version, the operation id and the optional password and restart acknowledgement', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => respond(200, { state: 'active' }));
+    const api = createHttpConsoleApi(fetchMock);
+    await api.apply(5, 'op-1');
+    await api.apply(5, 'op-2', { password: 'pw', acknowledgeRestart: true });
+    const [url, first] = fetchMock.mock.calls[0]!;
+    expect(url).toBe('/api/console/apply');
+    expect(first).toMatchObject({ method: 'POST' });
+    expect(first.headers['If-Match']).toBe('"5"');
+    expect(JSON.parse(first.body)).toEqual({ operation_id: 'op-1', draft_version: 5 });
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({
+      operation_id: 'op-2',
+      draft_version: 5,
+      password: 'pw',
+      acknowledge: 'restart_pending',
+    });
+  });
+
+  it('rolls back with the applied seq in If-Match and the history id in the body', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => respond(200, { state: 'active' }));
+    await createHttpConsoleApi(fetchMock).rollback('h-1', 9, 'op-3');
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe('/api/console/rollback');
+    expect(init.headers['If-Match']).toBe('"9"');
+    expect(JSON.parse(init.body)).toEqual({ operation_id: 'op-3', history_id: 'h-1' });
+  });
+
+  it('adopts the live file, reads operations and filters the activity list', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => respond(200, { records: [] }));
+    const api = createHttpConsoleApi(fetchMock);
+    await api.adoptLive(4, 'op-4');
+    await api.getApplyOperation('a/b');
+    await api.getActivity();
+    await api.getActivity({ kind: 'apply', state: 'rejected', before: 12 });
+    const urls = fetchMock.mock.calls.map((c) => c[0]);
+    expect(urls).toEqual([
+      '/api/console/adopt-live',
+      '/api/console/apply/a%2Fb',
+      '/api/console/activity',
+      '/api/console/activity?kind=apply&state=rejected&before=12',
+    ]);
+    expect(fetchMock.mock.calls[0]![1].headers['If-Match']).toBe('"4"');
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ operation_id: 'op-4' });
+  });
+
+  it('does not treat a 403 re-auth answer as a lost session', () => {
+    expect(endsSession(new ApiError(403, 'reauth_required', 'x', {}))).toBe(false);
+    expect(endsSession(new ApiError(403, 'reauth_failed', 'x', {}))).toBe(false);
+    expect(endsSession(new ApiError(401, 'unauthenticated', 'x', {}))).toBe(true);
   });
 });
