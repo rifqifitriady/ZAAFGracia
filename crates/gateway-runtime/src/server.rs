@@ -125,7 +125,10 @@ pub struct NoUpgradeShutdown<W> {
     /// this flag. It is read once, right after that first poll: if set, the
     /// server shuts down at once (`FastShutdown`; it has served for
     /// milliseconds at most, like a stop while waiting for a snapshot).
-    /// Every later signal reaches the inner watcher. `None` in standalone.
+    /// Every later signal reaches the inner watcher. A signal that lands
+    /// between that first poll and the flag read raises both; the flag is
+    /// then read first and the result is `FastShutdown`. `None` in
+    /// standalone.
     pub early_stop: Option<Arc<AtomicBool>>,
 }
 
@@ -284,7 +287,10 @@ mod tests {
         assert!(poll.is_pending());
         assert!((registered, flagged) == (true, false));
 
-        // A signal both saw: the inner watcher's kind wins.
+        // A signal the inner watcher already reports at its first poll: its
+        // kind wins over the flag. (A signal that lands after that poll but
+        // before the flag is read is seen through the flag instead, so it
+        // gives `FastShutdown`; the stop is honoured either way.)
         let flag = Arc::new(AtomicBool::new(false));
         let watch = NoUpgradeShutdown {
             inner: Fixed(|| ShutdownSignal::GracefulTerminate),
