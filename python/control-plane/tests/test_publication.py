@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import itertools
 import stat
 import threading
 import time
@@ -308,6 +309,77 @@ def test_racing_publishes_hold_when_the_server_default_is_stricter(
     responses = racing_publishes(make_app(), roles["publisher"], set_id, 0, version, 6)
     assert sorted(r.status_code for r in responses) == [201] + [412] * 5
     assert rows(database, "SELECT generation FROM revisions") == [(1,)]
+
+
+@pytest.mark.parametrize("publishers", [2, 20])
+def test_simultaneous_publishes_give_one_201(
+    client: TestClient, make_app: Callable[..., FastAPI], roles: dict[str, dict[str, str]], database: str, publishers: int
+) -> None:
+    """Spec §11: two, and twenty (twice the pool size), publishers with the same If-Match."""
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    responses = racing_publishes(make_app(), roles["publisher"], set_id, 0, version, publishers)
+    assert sorted(r.status_code for r in responses) == [201] + [412] * (publishers - 1)
+    assert {r.json()["code"] for r in responses if r.status_code == 412} <= {"generation_conflict"}
+    assert rows(database, "SELECT (SELECT count(*) FROM revisions), (SELECT count(*) FROM outbox)") == [(1, 1)]
+    assert rows(database, "SELECT result, count(*) FROM audit_log WHERE action = 'revision.publish' GROUP BY result ORDER BY result") == [
+        ("conflict", publishers - 1), ("ok", 1)
+    ]
+
+
+def test_counts_stay_equal_after_a_stress_run_with_crashes(
+    client: TestClient, make_app: Callable[..., FastAPI], roles: dict[str, dict[str, str]], database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two sets, rounds of 10 racing publishers per set, and every third publish that reaches the
+    end of its transaction crashing before COMMIT. Whatever wins or crashes, every committed
+    revision has exactly one outbox row and one `ok` audit row, and nothing else has either."""
+    sets = [create_set(client, roles["admin"], name) for name in ("payments", "orders")]
+    calls = itertools.count(1)
+
+    async def every_third_crashes(conn: Any, set_id: Any, generation: int) -> None:
+        if next(calls) % 3 == 0:
+            raise RuntimeError("injected-stress-crash")
+
+    monkeypatch.setattr(publish_module, "before_commit", every_third_crashes)
+    versions, generations = dict.fromkeys(sets, 0), dict.fromkeys(sets, 0)
+    statuses: list[int] = []
+    for round_ in range(1, 16):
+        pending = [s for s in sets if generations[s] < 5]
+        if not pending:
+            break
+        for index, set_id in enumerate(pending):
+            versions[set_id] = ready_draft(client, roles, set_id, variant(round_ * 10 + index), versions[set_id])
+
+        async def scenario(http: httpx2.AsyncClient) -> list[tuple[str, httpx2.Response]]:
+            requests = [
+                (s, http.post(f"/api/v1/deployment-sets/{s}/publish", json={"draft_version": versions[s]},
+                              headers={**roles["publisher"], "If-Match": f'"{generations[s]}"'}))
+                for s in pending for _ in range(10)
+            ]
+            responses = await asyncio.gather(*(request for _, request in requests))
+            return [(s, r) for (s, _), r in zip(requests, responses, strict=True)]
+
+        results = asyncio.run(run_app(make_app(), scenario))
+        for set_id in pending:
+            mine = [r for s, r in results if s == set_id]
+            assert {r.status_code for r in mine} <= {201, 412, 500}
+            assert {r.json()["code"] for r in mine if r.status_code != 201} <= {"generation_conflict", "internal"}
+            won = [r for r in mine if r.status_code == 201]
+            assert len(won) <= 1
+            if won:
+                assert won[0].json()["generation"] == generations[set_id] + 1
+                generations[set_id] += 1
+        statuses += [r.status_code for _, r in results]
+    assert generations == dict.fromkeys(sets, 5)
+    assert statuses.count(201) == 10 and statuses.count(500) >= 1
+
+    committed = sorted((str(s), g) for s in sets for g in range(1, 6))
+    assert sorted(rows(database, "SELECT set_id::text, generation FROM revisions")) == committed
+    assert sorted(rows(database, "SELECT set_id::text, generation FROM outbox WHERE delivered_at IS NULL")) == committed
+    assert sorted(rows(database, """SELECT set_id::text, (details->>'generation')::bigint FROM audit_log
+                                    WHERE action = 'revision.publish' AND result = 'ok'""")) == committed
+    assert rows(database, """SELECT count(*) FROM audit_log WHERE action = 'revision.publish' AND result = 'error'
+                             AND details->>'problem_code' = 'internal' AND NOT details ? 'generation'""") == [(statuses.count(500),)]
 
 
 def paused_publish(monkeypatch: pytest.MonkeyPatch) -> tuple[asyncio.Event, asyncio.Event]:
