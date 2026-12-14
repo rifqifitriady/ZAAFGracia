@@ -662,6 +662,7 @@ dependencies = [
  "hyper-util",
  "openssl",
  "prost",
+ "regex",
  "serde_json",
  "tokio",
  "tokio-openssl",
