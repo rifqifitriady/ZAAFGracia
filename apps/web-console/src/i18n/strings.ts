@@ -64,6 +64,7 @@ export const strings = {
     userMenu: 'Account',
     roles: { administrator: 'Administrator' },
     changePassword: 'Change password',
+    loadingPage: 'Loading the page…',
   },
 
   nav: {

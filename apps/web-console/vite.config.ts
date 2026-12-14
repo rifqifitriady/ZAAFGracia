@@ -8,9 +8,9 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 export default defineConfig({
   plugins: [react()],
   server: { port: 5173, strictPort: true, fs: { allow: [repoRoot] } },
-  // Ajv, React Aria and the shared console code make one main chunk of about 800 kB (U3c: 799 kB after the
-  // live traffic copy moved into its lazy chunk). Acceptable for an admin console; splitting it by route is
-  // the real fix, so raise this limit only with a measured reason.
+  // Ajv, React Aria and the shared console code make the main chunk. It reached 800.5 kB when U3c met U3b,
+  // so the editor, Explain, Configuration, Gateways and Activity pages are split by route (src/routes.tsx):
+  // about 740 kB now. Keep it under this limit by splitting, not by raising it.
   build: { chunkSizeWarningLimit: 800 },
   test: {
     environment: 'jsdom',
