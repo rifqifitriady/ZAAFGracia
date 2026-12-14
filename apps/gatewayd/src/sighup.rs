@@ -3,6 +3,7 @@
 //! Signals that arrive while a reload runs are coalesced by tokio into one
 //! more `recv`, so they cause at most one re-run.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 
 use gateway_runtime::{Level, Reloader, Trigger, emit};
@@ -52,8 +53,21 @@ pub fn install() -> std::io::Result<Arc<SighupSlot>> {
                 while hangups.recv().await.is_some() {
                     match thread_slot.reloader.get() {
                         // Blocking is fine: this runtime runs nothing else.
+                        // `reload` contains its own panics; this guard keeps the
+                        // thread alive (tokio's handler stays installed, so a dead
+                        // thread would swallow every later SIGHUP).
                         Some(reloader) => {
-                            reloader.reload(Trigger::Signal, true);
+                            if catch_unwind(AssertUnwindSafe(|| {
+                                reloader.reload(Trigger::Signal, true)
+                            }))
+                            .is_err()
+                            {
+                                emit(
+                                    Level::Error,
+                                    "reload_panicked",
+                                    json!({ "trigger": "sighup" }),
+                                );
+                            }
                         }
                         None => emit(
                             Level::Warn,

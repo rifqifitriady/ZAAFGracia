@@ -5,6 +5,7 @@ import { strings } from '../i18n/strings';
 import { Button } from '../ui/Button';
 import f from '../ui/forms.module.css';
 import styles from './AuthPage.module.css';
+import { AuthLayout } from './AuthLayout';
 import { signInFailure, type AuthFailure } from './authErrors';
 import { useLockout } from './useLockout';
 
@@ -61,9 +62,8 @@ export function LoginPage({
   const described = invalid ? errorId : undefined;
 
   return (
-    <main className={styles.page}>
+    <AuthLayout>
       <form className={styles.card} onSubmit={onSubmit}>
-        <p className={styles.brand}>{strings.product}</p>
         <h1 ref={headingRef} tabIndex={-1} className={styles.title}>
           {t.signInTitle}
         </h1>
@@ -114,6 +114,6 @@ export function LoginPage({
           {busy ? t.signingIn : t.signIn}
         </Button>
       </form>
-    </main>
+    </AuthLayout>
   );
 }

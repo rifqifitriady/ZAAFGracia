@@ -1,11 +1,17 @@
 //! Total request deadline (`timeouts.total_ms`, route `total_timeout_ms`).
 //!
-//! The seam only reserves the place: `check` runs before every request and
-//! response body chunk. V7 arms the deadline in `request_filter`.
+//! Best effort on Pingora 0.9.1: the deadline shortens the connect, upstream
+//! read and downstream write timeouts and is checked before the response head
+//! and before every body chunk. The upstream read timeout is fixed before the
+//! request is sent, so a stall after the first response chunk can overshoot
+//! the deadline by up to that timeout.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use pingora::Result;
+use pingora::{Error, ErrorType, Result};
+
+/// Gateway error code (and Pingora custom error) for an expired deadline.
+pub const DEADLINE_EXCEEDED: &str = "deadline_exceeded";
 
 /// The deadline of one request; `None` means no deadline applies.
 #[derive(Debug, Default)]
@@ -19,9 +25,69 @@ impl Deadline {
         Self { at: None }
     }
 
-    /// Called before each request and response body chunk.
+    /// A deadline `total_ms` after `started`; 0 means none.
+    pub fn start(started: Instant, total_ms: u64) -> Self {
+        Self {
+            at: (total_ms > 0).then(|| started + Duration::from_millis(total_ms)),
+        }
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.at.is_some()
+    }
+
+    pub fn expired(&self) -> bool {
+        self.at.is_some_and(|at| Instant::now() >= at)
+    }
+
+    /// `timeout`, shortened to the time left (at least 1 ms, so a timeout
+    /// fires instead of meaning "none").
+    pub fn cap(&self, timeout: Duration) -> Duration {
+        match self.at {
+            Some(at) => timeout
+                .min(at.saturating_duration_since(Instant::now()))
+                .max(Duration::from_millis(1)),
+            None => timeout,
+        }
+    }
+
+    /// Called before the response head and before each body chunk.
     pub fn check(&self) -> Result<()> {
-        let _ = self.at;
+        if self.expired() {
+            return Error::e_explain(
+                ErrorType::Custom(DEADLINE_EXCEEDED),
+                "total request deadline exceeded",
+            );
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_means_no_deadline() {
+        let d = Deadline::start(Instant::now(), 0);
+        assert!(!d.is_set());
+        assert!(d.check().is_ok());
+        assert_eq!(d.cap(Duration::from_secs(5)), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn cap_shortens_to_the_time_left() {
+        let d = Deadline::start(Instant::now(), 200);
+        assert!(d.cap(Duration::from_secs(5)) <= Duration::from_millis(200));
+        assert_eq!(d.cap(Duration::from_millis(10)), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn an_expired_deadline_fails_the_check_with_its_code() {
+        let d = Deadline::start(Instant::now() - Duration::from_secs(1), 100);
+        assert!(d.expired());
+        let e = d.check().unwrap_err();
+        assert_eq!(e.etype(), &ErrorType::Custom(DEADLINE_EXCEEDED));
+        assert_eq!(d.cap(Duration::from_secs(5)), Duration::from_millis(1));
     }
 }

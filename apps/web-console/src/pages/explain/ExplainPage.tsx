@@ -1,3 +1,4 @@
+import { CircleCheck } from 'lucide-react';
 import { useId, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router';
 import { ApiError, endsSession } from '../../api/client';
@@ -6,6 +7,7 @@ import { useDraft } from '../../draft/DraftProvider';
 import { strings } from '../../i18n/strings';
 import { useLocalSync } from '../../local/LocalSync';
 import { routePath } from '../../paths';
+import { Badge } from '../../ui/Badge';
 import { Button } from '../../ui/Button';
 import f from '../../ui/forms.module.css';
 import { PageHeader } from '../../ui/PageHeader';
@@ -56,7 +58,7 @@ export function ExplainPage() {
     return (
       <>
         <PageHeader title={t.title} />
-        <p>{t.requiresLocal}</p>
+        <p className={styles.intro}>{t.requiresLocal}</p>
       </>
     );
   }
@@ -82,98 +84,105 @@ export function ExplainPage() {
   return (
     <>
       <PageHeader title={t.title} />
-      <p className={styles.note}>{t.intro}</p>
-      <form className={f.form} onSubmit={onSubmit} noValidate>
-        <fieldset className={f.fieldset}>
-          <legend className="visually-hidden">{t.title}</legend>
-          <div className={f.row}>
-            <div className={f.field}>
-              <label className={f.label} htmlFor="explain-method">
-                {t.method}
-              </label>
-              <select id="explain-method" className={f.select} value={method} onChange={(e) => setMethod(e.target.value)}>
-                {METHODS.map((m) => (
-                  <option key={m}>{m}</option>
-                ))}
-              </select>
+      <p className={styles.intro}>{t.intro}</p>
+      <div className={styles.layout}>
+        <div className={styles.formColumn}>
+          <form className={f.form} onSubmit={onSubmit} noValidate>
+            <fieldset className={f.fieldset}>
+              <legend className="visually-hidden">{t.title}</legend>
+              <div className={f.row}>
+                <div className={f.field}>
+                  <label className={f.label} htmlFor="explain-method">
+                    {t.method}
+                  </label>
+                  <select id="explain-method" className={f.select} value={method} onChange={(e) => setMethod(e.target.value)}>
+                    {METHODS.map((m) => (
+                      <option key={m}>{m}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className={f.field}>
+                  <label className={f.label} htmlFor="explain-host">
+                    {t.host}
+                  </label>
+                  <input id="explain-host" className={f.input} value={host} onChange={(e) => setHost(e.target.value)} />
+                </div>
+                <div className={f.field}>
+                  <label className={f.label} htmlFor="explain-listener">
+                    {t.listener}
+                  </label>
+                  <select
+                    id="explain-listener"
+                    className={f.select}
+                    value={listener}
+                    onChange={(e) => setListener(e.target.value)}
+                  >
+                    <option value="">{t.anyListener}</option>
+                    {draft.spec.listeners.map((l) => (
+                      <option key={l.id} value={l.id}>
+                        {l.id}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className={f.field}>
+                <label className={f.label} htmlFor="explain-path">
+                  {t.path}
+                </label>
+                <input
+                  id="explain-path"
+                  className={`${f.input} mono`}
+                  value={path}
+                  aria-describedby="explain-path-help"
+                  onChange={(e) => setPath(e.target.value)}
+                />
+                <span id="explain-path-help" className={f.help}>
+                  {t.pathHelp}
+                </span>
+              </div>
+              <div className={f.field}>
+                <label className={f.label} htmlFor="explain-headers">
+                  {t.headers}
+                </label>
+                <textarea
+                  id="explain-headers"
+                  ref={headersRef}
+                  className={`${f.textarea} mono`}
+                  value={headerText}
+                  aria-describedby="explain-headers-help"
+                  onChange={(e) => setHeaderText(e.target.value)}
+                />
+                <span id="explain-headers-help" className={f.help}>
+                  {t.headersHelp}
+                </span>
+              </div>
+            </fieldset>
+            <div>
+              <Button type="submit" variant="primary" isDisabled={outcome.kind === 'running'}>
+                {outcome.kind === 'running' ? t.running : t.submit}
+              </Button>
             </div>
-            <div className={f.field}>
-              <label className={f.label} htmlFor="explain-host">
-                {t.host}
-              </label>
-              <input id="explain-host" className={f.input} value={host} onChange={(e) => setHost(e.target.value)} />
-            </div>
-            <div className={f.field}>
-              <label className={f.label} htmlFor="explain-listener">
-                {t.listener}
-              </label>
-              <select
-                id="explain-listener"
-                className={f.select}
-                value={listener}
-                onChange={(e) => setListener(e.target.value)}
-              >
-                <option value="">{t.anyListener}</option>
-                {draft.spec.listeners.map((l) => (
-                  <option key={l.id} value={l.id}>
-                    {l.id}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-          <div className={f.field}>
-            <label className={f.label} htmlFor="explain-path">
-              {t.path}
-            </label>
-            <input
-              id="explain-path"
-              className={`${f.input} mono`}
-              value={path}
-              aria-describedby="explain-path-help"
-              onChange={(e) => setPath(e.target.value)}
-            />
-            <span id="explain-path-help" className={f.help}>
-              {t.pathHelp}
-            </span>
-          </div>
-          <div className={f.field}>
-            <label className={f.label} htmlFor="explain-headers">
-              {t.headers}
-            </label>
-            <textarea
-              id="explain-headers"
-              ref={headersRef}
-              className={`${f.textarea} mono`}
-              value={headerText}
-              aria-describedby="explain-headers-help"
-              onChange={(e) => setHeaderText(e.target.value)}
-            />
-            <span id="explain-headers-help" className={f.help}>
-              {t.headersHelp}
-            </span>
-          </div>
-        </fieldset>
-        <div>
-          <Button type="submit" variant="primary" isDisabled={outcome.kind === 'running'}>
-            {outcome.kind === 'running' ? t.running : t.submit}
-          </Button>
-        </div>
-      </form>
+          </form>
 
-      {outcome.kind === 'error' && (
-        <p role="alert" className={styles.error}>
-          {outcome.message}
-        </p>
-      )}
-      <div aria-live="polite">
-        {outcome.kind === 'done' &&
-          // A result describes one saved version; once the draft moves on it is not shown.
-          (outcome.result.version === local.serverVersion && local.saveStatus === 'saved' ? (
-            <ExplainResult id={resultId} result={outcome.result} />
+          {outcome.kind === 'error' && (
+            <p role="alert" className={styles.formError}>
+              {outcome.message}
+            </p>
+          )}
+        </div>
+        <div aria-live="polite" className={styles.answer}>
+          {outcome.kind === 'done' ? (
+            // A result describes one saved version; once the draft moves on it is not shown.
+            outcome.result.version === local.serverVersion && local.saveStatus === 'saved' ? (
+              <ExplainResult id={resultId} result={outcome.result} />
+            ) : (
+              <p className={styles.waiting}>{t.stale}</p>
+            )
           ) : (
-            <p className={styles.note}>{t.stale}</p>
-          ))}
+            <p className={styles.waiting}>{t.waiting}</p>
+          )}
+        </div>
       </div>
     </>
   );
@@ -183,12 +192,12 @@ function ExplainResult({ id, result }: { id: string; result: ExplainResponse }) 
   return (
     <section className={styles.result} aria-labelledby={id}>
       <h2 id={id}>{t.resultHeading}</h2>
-      <p className={styles.note}>
+      <p className={styles.resultNote}>
         {t.noTraffic} {t.forVersion(result.version)}.
       </p>
       {!result.valid ? (
         <>
-          <p className={styles.error}>{t.invalidDraft}</p>
+          <p className={styles.resultError}>{t.invalidDraft}</p>
           <ul>
             {result.errors.map((e, index) => (
               <li key={`${index}-${e.pointer}-${e.code}`}>
@@ -200,22 +209,29 @@ function ExplainResult({ id, result }: { id: string; result: ExplainResponse }) 
       ) : !result.matched || !result.route_id ? (
         <p>{t.noMatch}</p>
       ) : (
-        <dl className={styles.facts}>
-          <dt>{t.route}</dt>
-          <dd>
-            <Link to={routePath(result.route_id)}>{result.route_id}</Link>
-          </dd>
-          <dt>{t.listenerResult}</dt>
-          <dd>{result.listener_id}</dd>
-          <dt>{t.policies}</dt>
-          <dd>{result.policy_ids && result.policy_ids.length > 0 ? result.policy_ids.join(', ') : t.noPolicies}</dd>
-          <dt>{t.upstreams}</dt>
-          <dd>
-            {(result.action?.backend_refs ?? [])
-              .map((ref) => `${ref.backend_id} (${t.weight(ref.weight)})`)
-              .join(', ')}
-          </dd>
-        </dl>
+        <>
+          <p>
+            <Badge tone="success" icon={<CircleCheck aria-hidden="true" />}>
+              {t.matched}
+            </Badge>
+          </p>
+          <dl className={styles.facts}>
+            <dt>{t.route}</dt>
+            <dd>
+              <Link to={routePath(result.route_id)}>{result.route_id}</Link>
+            </dd>
+            <dt>{t.listenerResult}</dt>
+            <dd>{result.listener_id}</dd>
+            <dt>{t.policies}</dt>
+            <dd>{result.policy_ids && result.policy_ids.length > 0 ? result.policy_ids.join(', ') : t.noPolicies}</dd>
+            <dt>{t.upstreams}</dt>
+            <dd>
+              {(result.action?.backend_refs ?? [])
+                .map((ref) => `${ref.backend_id} (${t.weight(ref.weight)})`)
+                .join(', ')}
+            </dd>
+          </dl>
+        </>
       )}
     </section>
   );

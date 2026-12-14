@@ -42,6 +42,7 @@ def test_health_status_and_socket_mode(start_gateway, echo, port):
     assert body["generation"] == 1 and body["ready"] is True and body["shutting_down"] is False
     assert len(body["config_sha256"]) == 64
     assert body["retained_generations"] == [] and body["last_reload"] is None
+    assert {"reload", "metrics", "log_level", "total_deadline"} <= set(body["capabilities"])
     assert gw.admin("GET", "/nope")[0] == 404
     status, problem = gw.admin("GET", "/v1/reload")
     assert status == 405 and problem["code"] == "method_not_allowed"

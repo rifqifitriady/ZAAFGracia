@@ -57,6 +57,9 @@ fn minimal(listener: &str, socket: &Path) -> Value {
     let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     doc["spec"]["listeners"][0]["address"] = json!(listener);
     doc["spec"]["admin"]["socket_path"] = json!(socket.to_string_lossy());
+    // Port 0: gateways started in parallel must not share the example's
+    // fixed metrics port.
+    doc["spec"]["telemetry"]["metrics_address"] = json!("127.0.0.1:0");
     doc
 }
 

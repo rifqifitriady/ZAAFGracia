@@ -212,3 +212,17 @@ def test_subject_rate_limits_are_per_subject(start_gateway, echo, port, jwks, tr
     assert get(gw, bob).status_code == 200
     # Refused tokens never reach the limiter: no token is 401, not 429.
     assert get(gw).status_code == 401
+
+
+def test_jwks_refresh_lines_follow_log_level(start_gateway, echo, port, jwks, trust, signing_key):
+    """`jwks_refreshed` is an info event: at `warn` it is not written."""
+    config = policy_config(port, echo().address, [jwt_policy(jwks.url, refresh_seconds=1)], ["jwt"])
+    config["spec"]["telemetry"]["log_level"] = "warn"
+    gw = start_gateway(config, env=trust)
+    wait_for(lambda: get(gw, signing_key.token()).status_code == 200)
+    # Refreshes run one after another, so the first two have finished (and
+    # would have logged) once the third reached the server.
+    wait_for(lambda: jwks.fetches >= 3)
+    text = gw.log_path.read_text()
+    assert '"jwks_refreshed"' not in text
+    assert gw.event("ready")  # lifecycle lines are never filtered
