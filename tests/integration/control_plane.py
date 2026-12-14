@@ -6,7 +6,11 @@
 - `ManagedNode`: `gatewayd serve --managed` with a node certificate from the test CA.
 
 Imported only by `test_distribution.py` and `test_fencing.py`, which run in the control-plane
-venv (control-plane.yml); rust.yml ignores both.
+venv (control-plane.yml); rust.yml and package.yml ignore both.
+
+When a test fails, `keep_logs_on_failure` copies the logs of every process the harness started for
+it (node stderr, Admin API and distributor stderr) to `$ZAAF_E2E_LOGS/<test>/` (default
+`target/e2e-logs`); control-plane.yml uploads that directory as an artifact.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from conftest import REPO, admin_request, gatewayd_bin
 from pki import Issued, TestCa
@@ -37,6 +42,38 @@ from pgcluster import PgServer, create_database, drop_database  # noqa: E402
 
 GATEWAY_CONTROL = [sys.executable, "-m", "gateway_control"]
 ADMIN_GROUP = "gc-admins"
+
+
+# Log files of the processes started for the running test: (label, path).
+_LOGS: list[tuple[str, Path]] = []
+
+
+def keep_log(label: str, path: Path) -> None:
+    _LOGS.append((label, path))
+
+
+@pytest.fixture(autouse=True)
+def keep_logs_on_failure(request: pytest.FixtureRequest) -> Any:
+    """Autouse in the files that import it. Torn down last, after the processes stopped; the call
+    report is logged by then, so a failure in setup or in the test shows in `testsfailed`."""
+    _LOGS.clear()
+    failed = request.session.testsfailed
+    yield
+    if request.session.testsfailed > failed:
+        target = Path(os.environ.get("ZAAF_E2E_LOGS", REPO / "target" / "e2e-logs"))
+        target = target / "".join(c if c.isalnum() or c in "-_." else "_" for c in request.node.nodeid)
+        target.mkdir(parents=True, exist_ok=True)
+        for n, (label, path) in enumerate(_LOGS):
+            if path.exists():
+                shutil.copyfile(path, target / f"{n:02d}-{label}.log")
+    _LOGS.clear()
+
+
+def json_lines(text: str) -> list[dict[str, Any]]:
+    """The complete JSON lines of a log another process is still writing: a last line without its
+    newline may be half-written and is left for the next read."""
+    lines = text.split("\n")[:-1]
+    return [json.loads(line) for line in lines if line.startswith("{")]
 
 
 def wait_for(condition: Callable[[], Any], timeout: float, what: str) -> Any:
@@ -72,22 +109,35 @@ class ControlPlane:
     def __init__(self, pg: PgServer, workdir: Path, ca: TestCa) -> None:
         self.pg = pg
         self.workdir = workdir
+        self.api: subprocess.Popen[bytes] | None = None
+        self.distributor: subprocess.Popen[bytes] | None = None
+        self.http: httpx.Client | None = None
+        self.issuer: FakeIssuer | None = None
+        keep_log("api", workdir / "api.stderr")
+        keep_log("distributor", workdir / "distributor.stderr")
         self.database = create_database(pg, "template0")
-        self.dsn = pg.dsn(self.database)
+        try:
+            self._start(ca)
+        except BaseException:
+            self.stop()  # what started so far; the fixture never yields
+            raise
+
+    def _start(self, ca: TestCa) -> None:
+        self.dsn = self.pg.dsn(self.database)
         self.key = SigningKey("rsa-1")
-        self.issuer = FakeIssuer(ca, [self.key])
+        self.issuer = issuer = FakeIssuer(ca, [self.key])
         server = ca.issue("distributor", ["127.0.0.1"])
         server.key_file.chmod(0o600)
-        dsn_file = workdir / "dsn"
+        dsn_file = self.workdir / "dsn"
         dsn_file.write_text(self.dsn)
         dsn_file.chmod(0o600)
         self.api_port = free_port()
-        self.config = workdir / "control-plane.json"
+        self.config = self.workdir / "control-plane.json"
         self.settings: dict[str, Any] = {
             "listen": {"address": f"127.0.0.1:{self.api_port}"},
             "database": {"dsn_file": str(dsn_file)},
             "gatewayd": {"binary": str(gatewayd_bin())},
-            "oidc": {"issuer": self.issuer.issuer, "audience": AUDIENCE, "role_claim": ["groups"], "ca_file": str(self.issuer.ca_file)},
+            "oidc": {"issuer": issuer.issuer, "audience": AUDIENCE, "role_claim": ["groups"], "ca_file": str(issuer.ca_file)},
             "role_mapping": {"global": {ADMIN_GROUP: "admin"}},
             "distributor": {
                 # Port 0 for the first start; `start_distributor` then pins the bound port, so a
@@ -105,8 +155,7 @@ class ControlPlane:
         self.api = self._spawn("serve", "api.stderr")
         self.http = httpx.Client(base_url=f"http://127.0.0.1:{self.api_port}", timeout=30)
         wait_for(self._api_ready, 30, "the Admin API")
-        self.headers = {"Authorization": f"Bearer {self.issuer.token(self.key, 'root', groups=[ADMIN_GROUP])}"}
-        self.distributor: subprocess.Popen[bytes] | None = None
+        self.headers = {"Authorization": f"Bearer {issuer.token(self.key, 'root', groups=[ADMIN_GROUP])}"}
         self.start_distributor()
 
     def _spawn(self, command: str, log: str) -> subprocess.Popen[bytes]:
@@ -114,6 +163,7 @@ class ControlPlane:
             return subprocess.Popen([*GATEWAY_CONTROL, command, "--config", str(self.config)], stderr=stderr)
 
     def _api_ready(self) -> bool:
+        assert self.http is not None
         try:
             return self.http.get("/health/ready").status_code == 200
         except httpx.HTTPError:
@@ -123,8 +173,7 @@ class ControlPlane:
         return (self.workdir / "distributor.stderr").read_text()
 
     def distributor_events(self, name: str) -> list[dict[str, Any]]:
-        lines = [json.loads(line) for line in self.distributor_log().splitlines() if line.startswith("{")]
-        return [line for line in lines if line.get("event") == name]
+        return [line for line in json_lines(self.distributor_log()) if line.get("event") == name]
 
     def start_distributor(self) -> None:
         before = len(self.distributor_events("distributor_listening")) if (self.workdir / "distributor.stderr").exists() else 0
@@ -150,13 +199,17 @@ class ControlPlane:
                     process.wait(10)
                 except subprocess.TimeoutExpired:
                     process.kill()
-        self.http.close()
-        self.issuer.stop()
+                    process.wait(10)
+        if self.http is not None:
+            self.http.close()
+        if self.issuer is not None:
+            self.issuer.stop()
         drop_database(self.pg, self.database)
 
     # --- Admin API ------------------------------------------------------------------------------
 
     def call(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        assert self.http is not None
         return self.http.request(method, f"/api/v1{path}", headers={**self.headers, **kwargs.pop("headers", {})}, **kwargs)
 
     def create_set(self, name: str) -> str:
@@ -212,6 +265,7 @@ class ManagedNode:
             "telemetry": {"metrics_address": "127.0.0.1:0"},
         }))
         self.log_path = self.dir / "gatewayd.stderr"
+        keep_log(f"node-{node_id}", self.log_path)
         self.start()
 
     def install(self, issued: Issued) -> None:
@@ -225,7 +279,12 @@ class ManagedNode:
     def start(self) -> None:
         with open(self.log_path, "ab") as stderr:
             self.proc = subprocess.Popen([str(gatewayd_bin()), "serve", "--managed", str(self.bootstrap)], stderr=stderr)
-        wait_for(lambda: self.request("GET", "/health/live")[0] == 200, 30, "the admin socket")
+        try:
+            wait_for(lambda: self.request("GET", "/health/live")[0] == 200, 30, "the admin socket")
+        except BaseException:
+            self.proc.kill()  # never orphan a node whose start failed
+            self.proc.wait(10)
+            raise
 
     def request(self, method: str, path: str) -> tuple[int, dict[str, Any]]:
         try:
@@ -237,7 +296,7 @@ class ManagedNode:
         return self.request("GET", "/v1/status")[1]
 
     def lines(self) -> list[dict[str, Any]]:
-        return [json.loads(line) for line in self.log_path.read_text().splitlines() if line.startswith("{")]
+        return json_lines(self.log_path.read_text())
 
     def events(self, name: str) -> list[dict[str, Any]]:
         return [line for line in self.lines() if line.get("event") == name]

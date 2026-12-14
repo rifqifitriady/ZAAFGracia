@@ -19,13 +19,15 @@ import psycopg
 import pytest
 
 from conftest import REPO, backend
-from control_plane import ControlPlane, ManagedNode, document, private_dir, wait_for
+from control_plane import ControlPlane, ManagedNode, document, keep_logs_on_failure, private_dir, wait_for
 from fake_node import FakeNode, apply_result, hello, pb
 from pgcluster import PgServer, postgres_17
 from pki import TestCa
 from upstreams import free_port
 
 from gateway_control.distributor.capabilities import NAMES
+
+__all__ = ["keep_logs_on_failure"]  # autouse: logs of a failed test are kept (control_plane.py)
 
 
 @pytest.fixture(scope="module")
