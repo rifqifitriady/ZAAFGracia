@@ -15,10 +15,12 @@ use serde_json::json;
 use crate::events::{Level, Telemetry, emit};
 use crate::generation::guarded;
 
+mod probe;
 mod registry;
 mod select;
 mod state;
 
+pub use probe::{MAX_PROBE_HEAD_BYTES, PingoraProber};
 pub use registry::{HEALTH_THREAD, HealthProbes, MAX_PROBES_IN_FLIGHT, ProbeTarget, Prober};
 pub use select::{BackendHealthStatus, Chosen, HealthSelector, HealthTicket};
 pub use state::{
