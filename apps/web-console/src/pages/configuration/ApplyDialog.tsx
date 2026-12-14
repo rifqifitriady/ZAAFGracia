@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useId, useRef, useState } from 'react';
 import { Dialog, Heading, Modal, ModalOverlay } from 'react-aria-components';
 import { APPLY_REQUEST_TIMEOUT_MS, ApiError, endsSession, RUNTIME_REQUEST_TIMEOUT_MS, TimedOut } from '../../api/client';
 import type { ApplyOptions, ApplyResult, Problem } from '../../api/types';
@@ -92,9 +92,16 @@ export function ApplyDialog({
   const passwordRef = useRef<HTMLInputElement>(null);
   const checkAgainRef = useRef<HTMLButtonElement>(null);
   const alertRef = useRef<HTMLParagraphElement>(null);
-  const alive = useRef(true);
-  // Each look-up loop holds a number; Close or a newer loop changes it, and the old loop stops.
+  // False while the dialog is hidden or gone. A session that ends sends the console to sign-in, which
+  // hides it (React <Activity>) and runs this component's effect cleanups while its state is kept.
+  const visible = useRef(true);
+  // Each look-up loop holds a number; Close, hiding or a newer loop changes it, and the old loop stops.
   const loop = useRef(0);
+  // Each POST holds a number; hiding changes it, so an answer that arrives while the console is hidden
+  // is dropped. The look-up that runs when the dialog is shown again reads the stored result instead.
+  const attempt = useRef(0);
+  // A look-up ended by the session: the dialog looks again once it is shown after sign-in.
+  const lookAgainOnShow = useRef(false);
   const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
   const id = useId();
 
@@ -103,12 +110,25 @@ export function ApplyDialog({
     timers.current.clear();
   };
 
+  /**
+   * Shown again after sign-in with an operation that was running or being looked up: its answer was
+   * dropped while hidden, so the stored result is looked up by the kept operation id (§2, §6).
+   */
+  const resumeOnShow = useEffectEvent(() => {
+    const again = lookAgainOnShow.current;
+    lookAgainOnShow.current = false;
+    if (again || phase === 'running' || phase === 'checking') void check({ kind: 'no_answer', trigger: null });
+  });
+
+  // Runs on mount and every time the console is shown again; the cleanup runs on hide and on unmount.
   useEffect(() => {
-    alive.current = true;
+    visible.current = true;
     const pending = timers.current;
+    resumeOnShow();
     return () => {
-      alive.current = false;
+      visible.current = false;
       loop.current += 1;
+      attempt.current += 1;
       for (const timer of pending) clearTimeout(timer);
       pending.clear();
     };
@@ -160,7 +180,7 @@ export function ApplyDialog({
   const leaving = phase === 'checking' || phase === 'unresolved';
 
   const finish = (result: ApplyResult) => {
-    if (!alive.current) return;
+    if (!visible.current) return;
     setPhase('done');
     onDone(result);
   };
@@ -171,7 +191,7 @@ export function ApplyDialog({
    */
   const check = async (cause: Cause) => {
     const mine = ++loop.current;
-    const live = () => alive.current && loop.current === mine;
+    const live = () => visible.current && loop.current === mine;
     setPhase('checking');
     setMessage(null);
     const deadline = Date.now() + RESULT_POLL_LIMIT_MS;
@@ -183,7 +203,13 @@ export function ApplyDialog({
         if (live()) finish(result);
         return;
       } catch (error) {
-        if (!live() || endsSession(error)) return;
+        if (!live()) return;
+        if (endsSession(error)) {
+          // The console goes to sign-in and hides; this look-up stops and runs again once it is shown.
+          lookAgainOnShow.current = true;
+          setPhase('unresolved');
+          return;
+        }
         if (error instanceof ApiError && error.status === 404) {
           // Not known: never received, or refused before anything was written. With a 409 on our
           // retry, the running operation is someone else's. A problem answer that started the
@@ -227,6 +253,8 @@ export function ApplyDialog({
   };
 
   const confirm = async () => {
+    const mine = ++attempt.current;
+    const current = () => visible.current && attempt.current === mine;
     setPhase('running');
     setMessage(null);
     setProblems([]);
@@ -240,7 +268,16 @@ export function ApplyDialog({
       // The deadline is above the server's worst case; reaching it means the outcome is unknown (§6).
       result = await withDeadline(run(operationId, options), APPLY_REQUEST_TIMEOUT_MS);
     } catch (error) {
-      if (!alive.current || endsSession(error)) return;
+      if (endsSession(error)) {
+        // 401, or 403 password_change_required: refused before anything ran (§8 order), so the dialog
+        // is usable again after sign-in. Unless a look-up already started after the console was shown.
+        if (attempt.current === mine || !visible.current) {
+          attempt.current += 1;
+          setPhase('idle');
+        }
+        return;
+      }
+      if (!current()) return;
       if (outcomeUnknown(error)) {
         setUncertain(true);
         await check({ kind: 'no_answer', trigger: error });
@@ -254,7 +291,7 @@ export function ApplyDialog({
       refused(error);
       return;
     }
-    finish(result);
+    if (current()) finish(result);
   };
 
   const close = () => {

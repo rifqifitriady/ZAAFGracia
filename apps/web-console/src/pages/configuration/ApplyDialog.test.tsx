@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useState } from 'react';
+import { Activity, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, BackendUnavailable, NoAnswer } from '../../api/client';
 import type { ApplyOptions, ApplyResult } from '../../api/types';
@@ -431,5 +431,121 @@ describe('ApplyDialog focus', () => {
     expect(screen.getByRole('alertdialog')).toBeInTheDocument();
     await act(async () => answer(applyResult()));
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+});
+
+describe('ApplyDialog when the session ends (final review I2)', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(endFakeTimers);
+
+  const wait = (ms = 0) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+
+  /** The dialog inside <Activity>, as ConsoleRoot holds the console while the user signs in again. */
+  function held(props: Partial<ApplyDialogProps> = {}) {
+    const all: ApplyDialogProps = {
+      isOpen: true,
+      title: 'Apply to the live gateway?',
+      body: '1 change will be written to the live file and the gateway will reload.',
+      confirmLabel: 'Apply',
+      restartPointers: [],
+      run: vi.fn<Run>(async () => applyResult()),
+      recover: vi.fn<Recover>(async () => applyResult()),
+      onDone: vi.fn(),
+      onCancel: vi.fn(),
+      onUnresolved: vi.fn(),
+      ...props,
+    };
+    const ui = (shown: boolean) => (
+      <Activity mode={shown ? 'visible' : 'hidden'}>
+        <ApplyDialog {...all} />
+      </Activity>
+    );
+    const view = render(ui(true));
+    const dialog = screen.getByRole('alertdialog', { name: all.title });
+    const button = (name: string) => within(dialog).getByRole('button', { name, hidden: true });
+    return {
+      ...all,
+      run: all.run as ReturnType<typeof vi.fn<Run>>,
+      recover: all.recover as ReturnType<typeof vi.fn<Recover>>,
+      onDone: all.onDone as ReturnType<typeof vi.fn>,
+      dialog,
+      button,
+      hide: () => act(async () => void view.rerender(ui(false))),
+      show: () => act(async () => void view.rerender(ui(true))),
+    };
+  }
+
+  it('a POST answered 401 leaves the dialog usable: nothing ran, Cancel and Apply work again', async () => {
+    const h = held({ run: vi.fn<Run>(async () => Promise.reject(new ApiError(401, 'unauthenticated', 'x', {}))) });
+    fireEvent.click(h.button('Apply'));
+    await wait();
+    await h.hide();
+    await h.show();
+    expect(h.button('Cancel')).toBeEnabled();
+    expect(h.button('Apply')).toBeEnabled();
+    expect(within(h.dialog).getByRole('status', { hidden: true })).toHaveTextContent('');
+    expect(h.recover).not.toHaveBeenCalled();
+    fireEvent.click(h.button('Cancel'));
+    expect(h.onCancel).toHaveBeenCalled();
+  });
+
+  it('a 401 that hides the console before the POST answer arrives still leaves the dialog usable', async () => {
+    let reject: (error: unknown) => void = () => {};
+    const h = held({ run: vi.fn<Run>(() => new Promise((_, no) => (reject = no))) });
+    fireEvent.click(h.button('Apply'));
+    await wait();
+    await h.hide();
+    await act(async () => reject(new ApiError(401, 'unauthenticated', 'x', {})));
+    await h.show();
+    expect(h.button('Cancel')).toBeEnabled();
+    expect(h.recover).not.toHaveBeenCalled();
+  });
+
+  it('an answer that arrives while the console is hidden is not lost: shown again, it looks up the stored result', async () => {
+    let answer: (result: ApplyResult) => void = () => {};
+    const h = held({ run: vi.fn<Run>(() => new Promise((resolve) => (answer = resolve))) });
+    fireEvent.click(h.button('Apply'));
+    await wait();
+    const id = h.run.mock.calls[0]![0];
+    await h.hide();
+    await act(async () => answer(applyResult({ state: 'active' })));
+    expect(h.onDone).not.toHaveBeenCalled();
+    h.recover.mockResolvedValueOnce(applyResult({ state: 'active', operation_id: id }));
+    await h.show();
+    await wait();
+    expect(h.recover).toHaveBeenCalledWith(id);
+    expect(h.onDone).toHaveBeenCalledTimes(1);
+    expect(h.onDone).toHaveBeenCalledWith(expect.objectContaining({ state: 'active' }));
+  });
+
+  it('shown again while the POST still runs, it polls (409) until the stored result is there, and reports it once', async () => {
+    let answer: (result: ApplyResult) => void = () => {};
+    const h = held({ run: vi.fn<Run>(() => new Promise((resolve) => (answer = resolve))) });
+    fireEvent.click(h.button('Apply'));
+    await wait();
+    await h.hide();
+    h.recover.mockRejectedValueOnce(inProgress()).mockResolvedValueOnce(applyResult({ state: 'rejected' }));
+    await h.show();
+    await wait();
+    expect(within(h.dialog).getByRole('status', { hidden: true })).toHaveTextContent('Checking the result…');
+    await act(async () => answer(applyResult({ state: 'rejected' })));
+    expect(h.onDone).not.toHaveBeenCalled();
+    await wait(RESULT_POLL_MS);
+    expect(h.onDone).toHaveBeenCalledTimes(1);
+  });
+
+  it('a look-up answered 401 says the outcome is unknown, and looks again once the console is shown', async () => {
+    const h = held({ run: vi.fn<Run>(async () => Promise.reject(new NoAnswer())) });
+    h.recover.mockRejectedValueOnce(new ApiError(401, 'unauthenticated', 'x', {}));
+    fireEvent.click(h.button('Apply'));
+    await wait();
+    expect(within(h.dialog).getByRole('alert', { hidden: true })).toHaveTextContent('Outcome unknown — check Activity');
+    expect(within(h.dialog).getByRole('status', { hidden: true })).not.toHaveTextContent('Checking the result…');
+    await h.hide();
+    h.recover.mockResolvedValueOnce(applyResult({ state: 'active' }));
+    await h.show();
+    await wait();
+    expect(h.recover).toHaveBeenCalledTimes(2);
+    expect(h.onDone).toHaveBeenCalledWith(expect.objectContaining({ state: 'active' }));
   });
 });

@@ -87,6 +87,12 @@ jobs:
         run: pnpm test:e2e:local
         env:
           CI: "true"
+      - name: Apply browser tests (real gatewayd with the admin socket)
+        working-directory: apps/web-console
+        run: pnpm test:e2e:apply
+        env:
+          CI: "true"
+          ZAAF_E2E_APPLY: "1"
       - name: Live traffic browser tests (real gatewayd metrics)
         working-directory: apps/web-console
         run: pnpm test:e2e:traffic
@@ -100,6 +106,8 @@ jobs:
           path: |
             apps/web-console/test-results/local/
             apps/web-console/playwright-report/local/
+            apps/web-console/test-results/apply/
+            apps/web-console/playwright-report/apply/
             apps/web-console/test-results/traffic/
             apps/web-console/playwright-report/traffic/
           retention-days: 14

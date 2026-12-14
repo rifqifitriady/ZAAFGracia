@@ -53,6 +53,15 @@ describe('refusalMessage', () => {
     expect(text).not.toContain('server detail');
   });
 
+  it('gives 409 live_file_mismatch the §8 recovery steps, and says nothing was written', () => {
+    const text = refusalMessage(problem(409, 'live_file_mismatch'), 'apply');
+    expect(text).toBe(
+      'The gateway runs a configuration other than the live file. Nothing was written. Reload or restart gatewayd so it loads the live file, or restore the revision it runs and adopt it. Adopting alone does not fix this.',
+    );
+    expect(refusalMessage(problem(409, 'live_file_mismatch'), 'rollback')).toBe(text);
+    expect(outcomeUnknown(problem(409, 'live_file_mismatch'))).toBe(false);
+  });
+
   it('reads the restart pointers only from RESTART_REQUIRED', () => {
     const body = { errors: [{ code: 'RESTART_REQUIRED', pointer: '/spec/listeners/0', message: 'm' }] };
     expect(restartRefusalPointers(problem(409, 'RESTART_REQUIRED', body))).toEqual(['/spec/listeners/0']);

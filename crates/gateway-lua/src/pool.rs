@@ -5,16 +5,40 @@
 //! drop the queue closes, queued jobs are still delivered (run or expired),
 //! and the threads are joined, waiting at most the join timeout. A thread
 //! still busy after that (a job that never ends) is detached with a warning
-//! on stderr instead of hanging the caller; it ends by itself once its job
-//! returns and the queue is drained.
+//! (through `set_detach_reporter`, else on stderr) instead of hanging the
+//! caller; it ends by itself once its job returns and the queue is drained.
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Receives the name of a worker thread detached on drop and the join
+/// timeout it outlived.
+pub type DetachReporter = dyn Fn(&str, Duration) + Send + Sync;
+
+static DETACH_REPORTER: OnceLock<Box<DetachReporter>> = OnceLock::new();
+
+/// Sends the "worker detached" warning to `report` instead of stderr. The
+/// first call wins. A pool is dropped on whichever thread releases it last
+/// (in `gatewayd serve`, a reload or janitor thread), and a direct stderr
+/// write there blocks while nobody reads stderr.
+pub fn set_detach_reporter(report: Box<DetachReporter>) {
+    let _ = DETACH_REPORTER.set(report);
+}
+
+fn report_detached(thread: &str, join_timeout: Duration) {
+    match DETACH_REPORTER.get() {
+        Some(report) => report(thread, join_timeout),
+        None => eprintln!(
+            "warning: worker thread {thread} did not stop within {} ms; detaching it",
+            join_timeout.as_millis()
+        ),
+    }
+}
 
 pub(crate) trait Worker<J>: Send + 'static {
     /// Runs a job that was picked up in time.
@@ -122,11 +146,7 @@ impl<J> Drop for Pool<J> {
                 // The thread has left its loop: joining it is immediate.
                 let _ = handle.join();
             } else {
-                eprintln!(
-                    "warning: worker thread {} did not stop within {} ms; detaching it",
-                    handle.thread().name().unwrap_or("?"),
-                    self.join_timeout.as_millis()
-                );
+                report_detached(handle.thread().name().unwrap_or("?"), self.join_timeout);
             }
         }
     }
@@ -318,21 +338,37 @@ mod tests {
 
     #[test]
     fn drop_detaches_a_worker_that_never_finishes() {
+        // The only test that detaches a worker, so it owns the reporter. The
+        // pool is shared the way generations share an executor: releasing
+        // one holder reports nothing; the last holder's drop joins (and
+        // detaches the stuck worker).
+        static DETACHED: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+        set_detach_reporter(Box::new(|thread, timeout| {
+            DETACHED.lock().unwrap().push((thread.to_string(), timeout));
+        }));
         let (done, results) = channel();
         let (stuck, started, release) = blocking(&done);
         let (dropped_tx, dropped_rx) = channel();
         let dropper = std::thread::spawn(move || {
-            let pool = Pool::start(
-                "t",
-                vec![TestWorker, TestWorker],
-                4,
-                Duration::from_secs(60),
-                Duration::from_millis(50),
-            )
-            .unwrap();
+            let pool = Arc::new(
+                Pool::start(
+                    "t",
+                    vec![TestWorker, TestWorker],
+                    4,
+                    Duration::from_secs(60),
+                    Duration::from_millis(50),
+                )
+                .unwrap(),
+            );
+            let older = Arc::clone(&pool);
             assert!(pool.submit(stuck).is_ok());
             started.recv().unwrap();
             assert!(pool.submit(quick(&done)).is_ok());
+            drop(older);
+            assert!(
+                DETACHED.lock().unwrap().is_empty(),
+                "a holder that is not the last one joins nothing"
+            );
             drop(pool);
             let _ = dropped_tx.send(());
         });
@@ -342,6 +378,11 @@ mod tests {
             "dropping the pool must not wait for a stuck job"
         );
         dropper.join().unwrap();
+        let detached = DETACHED.lock().unwrap().clone();
+        assert_eq!(detached.len(), 1, "{detached:?}");
+        // Either worker may have taken the stuck job.
+        assert!(detached[0].0.starts_with("t-"), "{detached:?}");
+        assert_eq!(detached[0].1, Duration::from_millis(50));
         assert_eq!(
             results.recv_timeout(ANSWER),
             Ok("ran"),

@@ -1,18 +1,60 @@
-//! Per-request lifecycle checks owned by the reload work (V6).
+//! Per-request lifecycle checks for the reload work (V6).
 //!
-//! The seam only reserves the place: `check_chunk` runs before every request
-//! and response body chunk, so V6 can end requests pinned to a generation
-//! whose drain deadline has passed without touching `proxy.rs` again.
+//! A request pins its generation's `Drain`. When the generation tracker gives
+//! that generation a drain deadline and the deadline passes, the next request
+//! or response body chunk fails with `generation_drained` and Pingora closes
+//! the connection (WebSocket frames included: the seam checks before the
+//! upgraded-body early return).
 
-use pingora::Result;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
-/// Lifecycle state of one request. The seam version never ends a request.
+use pingora::{Error, ErrorType, Result};
+
+/// Error type of a request ended because its generation's drain deadline passed.
+pub const GENERATION_DRAINED: &str = "generation_drained";
+
+/// The drain deadline of one generation; set at most once.
 #[derive(Debug, Default)]
-pub struct Lifecycle;
+pub struct Drain {
+    deadline: OnceLock<Instant>,
+}
+
+impl Drain {
+    /// Sets the deadline. Returns false if one was already set.
+    pub fn start(&self, deadline: Instant) -> bool {
+        self.deadline.set(deadline).is_ok()
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline.get().copied()
+    }
+
+    pub fn expired(&self, now: Instant) -> bool {
+        self.deadline.get().is_some_and(|deadline| now >= *deadline)
+    }
+}
+
+/// Lifecycle state of one request.
+#[derive(Debug, Default)]
+pub struct Lifecycle {
+    drain: Option<Arc<Drain>>,
+}
 
 impl Lifecycle {
+    /// The lifecycle of a request pinned to the generation owning `drain`.
+    pub fn pinned(drain: Arc<Drain>) -> Self {
+        Self { drain: Some(drain) }
+    }
+
     /// Called before each request and response body chunk.
     pub fn check_chunk(&self) -> Result<()> {
-        Ok(())
+        match &self.drain {
+            Some(drain) if drain.expired(Instant::now()) => Err(Error::explain(
+                ErrorType::Custom(GENERATION_DRAINED),
+                "the request's configuration generation was drained",
+            )),
+            _ => Ok(()),
+        }
     }
 }

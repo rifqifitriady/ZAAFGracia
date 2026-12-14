@@ -49,6 +49,13 @@ export function useRuntimePolling(): void {
 
 type Answer = { response: RuntimeResponse | null; error: string | null };
 
+/** Which applied revision an answer reports; undefined without --admin-socket. */
+function appliedKey(response: RuntimeResponse): string | null | undefined {
+  if (!response.runtime) return undefined;
+  const applied = response.runtime.applied;
+  return applied ? `${applied.seq}:${applied.sha256}` : null;
+}
+
 export function RuntimeProvider({ api, children }: { api: ConsoleApi; children: ReactNode }) {
   const { dispatch } = useDraft();
   const [answer, setAnswer] = useState<Answer>({ response: null, error: null });
@@ -61,10 +68,47 @@ export function RuntimeProvider({ api, children }: { api: ConsoleApi; children: 
   const inflight = useRef<Promise<void> | null>(null);
   const fetchedAtRef = useRef<number | null>(null);
   const [restartedAt, setRestartedAt] = useState<number | null>(null);
+  // The applied revision the draft's base was last loaded for; undefined until the first answer.
+  const baseFor = useRef<string | null | undefined>(undefined);
+  const rebasing = useRef(false);
+
+  const rebaseFromServer = useCallback(async () => {
+    const draft = await api.getDraft();
+    dispatch({ type: 'rebase', base: draft.base });
+  }, [api, dispatch]);
+
+  /**
+   * The applied revision moved without this tab's own Apply, Rollback or Adopt: another tab, or a
+   * reconcile the server finished on a poll (contract §7, §8). The server's diff base moved with it,
+   * so the draft's base follows; the draft itself, unsaved input included, is kept. One at a time; a
+   * failure keeps the old mark, so the next poll tries again.
+   */
+  const followApplied = useCallback(
+    (key: string | null | undefined) => {
+      if (key === undefined) return;
+      if (baseFor.current === undefined) {
+        // The first answer: the base came from the same server moments ago.
+        baseFor.current = key;
+        return;
+      }
+      if (key === baseFor.current || rebasing.current) return;
+      rebasing.current = true;
+      rebaseFromServer()
+        .then(() => {
+          baseFor.current = key;
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          rebasing.current = false;
+        });
+    },
+    [rebaseFromServer],
+  );
 
   const fetchOnce = useCallback(async () => {
     try {
       const response = await api.getRuntime();
+      followApplied(appliedKey(response));
       const at = Date.now();
       fetchedAtRef.current = at;
       if (response.runtime?.restarted) setRestartedAt(at);
@@ -81,7 +125,7 @@ export function RuntimeProvider({ api, children }: { api: ConsoleApi; children: 
       const message = error instanceof Error ? error.message : String(error);
       setAnswer((previous) => (previous.error === message ? previous : { ...previous, error: message }));
     }
-  }, [api]);
+  }, [api, followApplied]);
 
   const refresh = useCallback(
     async (options: RefreshOptions = {}): Promise<void> => {
@@ -112,11 +156,6 @@ export function RuntimeProvider({ api, children }: { api: ConsoleApi; children: 
       setSubscribers((n) => n - 1);
     };
   }, []);
-
-  const rebaseFromServer = useCallback(async () => {
-    const draft = await api.getDraft();
-    dispatch({ type: 'rebase', base: draft.base });
-  }, [api, dispatch]);
 
   useEffect(() => {
     void refresh();

@@ -5,6 +5,7 @@ mod access_log;
 mod capability;
 mod deadline;
 mod events;
+mod generation;
 mod jwks_refresh;
 mod lifecycle;
 mod limits;
@@ -12,6 +13,8 @@ mod pingora_log;
 mod plugin_step;
 mod policy_step;
 mod proxy;
+mod reload;
+mod restart;
 mod server;
 mod snapshot;
 mod telemetry;
@@ -27,12 +30,21 @@ pub use deadline::{DEADLINE_EXCEEDED, Deadline};
 pub use events::{
     Level, NoTelemetry, Telemetry, emit, emit_lifecycle, install_sink, level, set_level,
 };
-pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefresher};
-pub use lifecycle::Lifecycle;
+pub use generation::{
+    DRAIN_GRACE, Generation, GenerationTracker, JANITOR_TICK, Prepared, RETAINED_LIMIT, Reset,
+    RetainedInfo, prepare_generation, spawn_janitor, wait_for_jwks,
+};
+pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefreshers};
+pub use lifecycle::{Drain, GENERATION_DRAINED, Lifecycle};
 pub use limits::{InFlight, InFlightPermit, request_head_bytes};
 pub use pingora_log::install_pingora_log;
 pub use plugin_step::{PLUGIN_INVALID, PLUGIN_UNAVAILABLE, PluginSet};
 pub use proxy::{GatewayProxy, RequestCtx, classify};
+pub use reload::{
+    ActiveInfo, JWKS_PREFETCH, Loaded, Loader, PREPARE_TIMEOUT, PrepareFn, ReloadOutcome,
+    ReloadReport, Reloader, ReloaderParts, Trigger,
+};
+pub use restart::{RESTART_REQUIRED, restart_required};
 pub use server::{
     GRACE_PERIOD_SECONDS, NoUpgradeShutdown, SHUTDOWN_TIMEOUT_SECONDS, ServerHooks, build_server,
     run_args,
