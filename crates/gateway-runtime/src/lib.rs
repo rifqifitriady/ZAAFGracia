@@ -37,8 +37,9 @@ pub use generation::{
 };
 pub use health::{
     Admission, Admitted, BackendHealthStatus, Cause, Chosen, EndpointState, EndpointStatus,
-    EndpointView, HealthReset, HealthSelector, HealthTicket, Jitter, PassiveOutcome, Reason,
-    SplitMix, Transition, UpstreamHealth,
+    EndpointView, HEALTH_THREAD, HealthProbes, HealthReset, HealthSelector, HealthTicket, Jitter,
+    MAX_PROBES_IN_FLIGHT, PassiveOutcome, ProbeTarget, Prober, Reason, SplitMix, Transition,
+    UpstreamHealth,
 };
 pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefreshers};
 pub use lifecycle::{Drain, GENERATION_DRAINED, Lifecycle};
