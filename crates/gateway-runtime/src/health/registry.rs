@@ -7,6 +7,14 @@
 //! `MAX_PROBES_IN_FLIGHT` probes run at once; `timeout_ms` starts once a
 //! permit is held, and a task that waits a whole interval for one skips that
 //! round without changing health.
+//!
+//! Each probe runs in its own sub-task (as `jwks_refresh` runs each fetch),
+//! so a panic inside a `Prober` ends that probe only: it counts as a failed
+//! probe with cause `connect` (spec §3 allows no other cause) and an
+//! `upstream_probe_panicked` event, and the endpoint's task carries on. A
+//! task that still ends while its state lives (a panic elsewhere, or the
+//! runtime going away) hands its claim back to the state, so the next `add`
+//! for that endpoint starts a new task.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -115,9 +123,8 @@ impl HealthProbes {
                             continue;
                         };
                         tokio::spawn(probe_loop(
-                            endpoint,
-                            target,
-                            cancel,
+                            Claim::new(endpoint, cancel),
+                            Arc::new(target),
                             Arc::clone(&prober),
                             Arc::clone(&permits),
                             Arc::clone(&telemetry),
@@ -194,6 +201,68 @@ impl Drop for Running {
     }
 }
 
+/// A task's claim on its endpoint state's cancel receiver. If the task ends
+/// while the state lives on (a panic outside the probe, or the runtime being
+/// dropped), the receiver goes back to the state, so a later `add` for the
+/// endpoint starts a new task instead of finding the claim taken. When the
+/// state is gone there is nothing to give back.
+struct Claim {
+    endpoint: Weak<EndpointState>,
+    cancel: Option<oneshot::Receiver<()>>,
+}
+
+impl Claim {
+    fn new(endpoint: Weak<EndpointState>, cancel: oneshot::Receiver<()>) -> Self {
+        Self {
+            endpoint,
+            cancel: Some(cancel),
+        }
+    }
+
+    fn cancel(&mut self) -> &mut oneshot::Receiver<()> {
+        self.cancel
+            .as_mut()
+            .expect("the receiver is held until the claim is dropped")
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let (Some(cancel), Some(state)) = (self.cancel.take(), self.endpoint.upgrade()) {
+            state.return_probe_cancel(cancel);
+        }
+    }
+}
+
+/// A probe's sub-task, aborted when this handle is dropped (a probe that
+/// timed out, or whose endpoint went away): dropping a bare `JoinHandle`
+/// would only detach it, leaving the probe and its connection running.
+struct ProbeTask(tokio::task::JoinHandle<Result<(), Cause>>);
+
+impl Future for ProbeTask {
+    type Output = Result<Result<(), Cause>, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl Drop for ProbeTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Delay before an endpoint's first probe: `interval × U[0, 1)`.
+fn first_delay(interval: Duration, unit: f64) -> Duration {
+    interval.mul_f64(unit)
+}
+
+/// Pause after a probe finished: `interval × U[0.9, 1.1]`.
+fn next_delay(interval: Duration, unit: f64) -> Duration {
+    interval.mul_f64(0.9 + 0.2 * unit)
+}
+
 /// Runs `work` unless `cancel` resolves first (its sender lives in the
 /// endpoint state and is dropped with it). `None` when cancelled; `work` is
 /// dropped either way before this returns.
@@ -217,17 +286,16 @@ async fn until_cancelled<F: Future>(
 /// One endpoint's probe task (spec §3): first probe at `U[0, interval)`,
 /// then `interval × U[0.9, 1.1]` after each probe finished.
 async fn probe_loop(
-    endpoint: Weak<EndpointState>,
-    target: ProbeTarget,
-    mut cancel: oneshot::Receiver<()>,
+    mut claim: Claim,
+    target: Arc<ProbeTarget>,
     prober: Arc<dyn Prober>,
     permits: Arc<Semaphore>,
     telemetry: Arc<dyn Telemetry>,
     _running: Running,
 ) {
     let mut jitter = SplitMix::new();
-    let first = target.interval.mul_f64(jitter.unit());
-    if until_cancelled(&mut cancel, tokio::time::sleep(first))
+    let first = first_delay(target.interval, jitter.unit());
+    if until_cancelled(claim.cancel(), tokio::time::sleep(first))
         .await
         .is_none()
     {
@@ -235,7 +303,7 @@ async fn probe_loop(
     }
     loop {
         let acquire = tokio::time::timeout(target.interval, Arc::clone(&permits).acquire_owned());
-        let permit = match until_cancelled(&mut cancel, acquire).await {
+        let permit = match until_cancelled(claim.cancel(), acquire).await {
             None | Some(Ok(Err(_))) => return,
             Some(Ok(Ok(permit))) => permit,
             Some(Err(_)) => {
@@ -248,30 +316,53 @@ async fn probe_loop(
             }
         };
         let started = Instant::now();
-        let probe = tokio::time::timeout(target.timeout, prober.probe(&target));
-        let Some(outcome) = until_cancelled(&mut cancel, probe).await else {
+        // The permit moves into the sub-task and is released only when the
+        // probe future is dropped (finished, panicked or aborted), so the
+        // bound counts the probes really running.
+        let task = {
+            let (prober, target) = (Arc::clone(&prober), Arc::clone(&target));
+            ProbeTask(tokio::spawn(async move {
+                let _permit = permit;
+                prober.probe(&target).await
+            }))
+        };
+        let probe = tokio::time::timeout(target.timeout, task);
+        let Some(outcome) = until_cancelled(claim.cancel(), probe).await else {
             return;
         };
-        drop(permit);
-        let (result, duration) = match outcome {
-            Ok(result) => (result, started.elapsed()),
+        let (result, duration, panicked) = match outcome {
+            Ok(Ok(result)) => (result, started.elapsed(), false),
+            // A panic inside the prober is a failed probe, not the end of
+            // the task (jwks_refresh does the same for a fetch).
+            Ok(Err(error)) if error.is_panic() => (Err(Cause::Connect), started.elapsed(), true),
+            // Cancelled from outside: only the runtime going away does that.
+            Ok(Err(_)) => return,
             // A timed-out probe is observed at its timeout (spec §7).
-            Err(_) => (Err(Cause::Timeout), target.timeout),
+            Err(_) => (Err(Cause::Timeout), target.timeout, false),
         };
+        // Upgrade first: once the state is gone its backend may already be
+        // pruned from the metrics, and a sample would recreate the series.
+        let Some(state) = claim.endpoint.upgrade() else {
+            return;
+        };
+        if panicked {
+            emit(
+                Level::Error,
+                "upstream_probe_panicked",
+                json!({ "backend": state.backend(), "endpoint": state.endpoint() }),
+            );
+        }
         let label = if result.is_ok() { "success" } else { "failure" };
         guarded("upstream_probe", || {
             telemetry.upstream_probe(&target.backend, label, Some(duration))
         });
-        let Some(state) = endpoint.upgrade() else {
-            return;
-        };
         if let Some(transition) = state.record_probe(result, Instant::now()) {
             report(&*telemetry, &state, &transition);
         }
         // Never keep the state alive across a sleep.
         drop(state);
-        let pause = target.interval.mul_f64(0.9 + 0.2 * jitter.unit());
-        if until_cancelled(&mut cancel, tokio::time::sleep(pause))
+        let pause = next_delay(target.interval, jitter.unit());
+        if until_cancelled(claim.cancel(), tokio::time::sleep(pause))
             .await
             .is_none()
         {
@@ -515,6 +606,83 @@ mod tests {
             || e.admission(Instant::now()) == Admission::Usable
         ));
         drop(probes);
+    }
+
+    /// Panics while `panic` is set, then answers `Ok`. Counts its calls.
+    #[derive(Default)]
+    struct Panicky {
+        panic: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Prober for Panicky {
+        async fn probe(&self, _target: &ProbeTarget) -> Result<(), Cause> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.panic.load(Ordering::SeqCst) {
+                panic!("prober panicked");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_panicking_probe_is_a_failure_and_the_task_carries_on() {
+        let prober = Arc::new(Panicky::default());
+        prober.panic.store(true, Ordering::SeqCst);
+        let recorder = Arc::new(Recorder::default());
+        let probes = HealthProbes::start_with(prober.clone(), recorder.clone()).unwrap();
+        let e = endpoint("api", 2);
+        probes.add(vec![(Arc::downgrade(&e), target("api", 100, 50))]);
+        assert!(wait_until(
+            || e.admission(Instant::now()) == Admission::Excluded
+        ));
+        assert!(recorder.count("api", "failure") >= 2);
+        assert!(wait_until(|| prober.calls.load(Ordering::SeqCst) >= 3));
+        assert_eq!(probes.live(), 1, "a probe panic never ends the task");
+        prober.panic.store(false, Ordering::SeqCst);
+        assert!(wait_until(
+            || e.admission(Instant::now()) == Admission::Usable
+        ));
+        assert_eq!(probes.live(), 1);
+    }
+
+    #[test]
+    fn an_add_after_the_task_ended_starts_a_new_one() {
+        let e = endpoint("api", 1);
+        let first =
+            HealthProbes::start_with(Arc::new(Answer(Mutex::new(Ok(())))), Arc::new(NoTelemetry))
+                .unwrap();
+        first.add(vec![(Arc::downgrade(&e), target("api", 100, 50))]);
+        assert!(wait_until(|| first.live() == 1));
+        // The task dies while the state lives on.
+        drop(first);
+        let answer = Arc::new(Answer(Mutex::new(Err(Cause::Status))));
+        let second = HealthProbes::start_with(answer.clone(), Arc::new(NoTelemetry)).unwrap();
+        second.add(vec![(Arc::downgrade(&e), target("api", 100, 50))]);
+        assert!(wait_until(|| second.live() == 1));
+        assert!(wait_until(
+            || e.admission(Instant::now()) == Admission::Excluded
+        ));
+    }
+
+    #[test]
+    fn a_task_that_panics_outside_the_probe_hands_its_claim_back() {
+        let e = endpoint("api", 1);
+        let cancel = e.take_probe_cancel().unwrap();
+        let claim = Claim::new(Arc::downgrade(&e), cancel);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let ended = runtime.block_on(async move {
+            tokio::spawn(async move {
+                let _claim = claim;
+                panic!("task panicked");
+            })
+            .await
+        });
+        assert!(ended.unwrap_err().is_panic());
+        assert!(e.take_probe_cancel().is_some(), "a later add can claim it");
     }
 
     #[test]
