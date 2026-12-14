@@ -27,12 +27,21 @@ systemctl is-active --quiet gatewayd || fail "not active after install"
 [[ "$(stat -c '%a %U:%G' /etc/gateway/gateway.json)" == "640 root:gateway" ]] || fail "config mode"
 [[ "$(readlink /opt/zaaf-gracia/current)" == "/opt/zaaf-gracia/releases/$version" ]] || fail "current symlink"
 
-step "status and reload over the admin socket"
-sudo -u gateway /opt/zaaf-gracia/current/gatewayd status --socket /run/gateway/admin.sock >/dev/null \
-  || fail "gatewayd status"
+step "admin socket, status, reload and metrics"
+gatewayd=/opt/zaaf-gracia/current/gatewayd
+socket=/run/gateway/admin.sock
+[[ "$(stat -c '%a %U:%G' /run/gateway)" == "750 gateway:gateway" ]] || fail "/run/gateway mode"
+[[ "$(stat -c '%a %U:%G' "$socket")" == "660 gateway:gateway" ]] || fail "admin socket mode"
+generation() {
+  sudo -u gateway "$gatewayd" status --socket "$socket" --output json |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["generation"])'
+}
+before="$(generation)" || fail "gatewayd status"
 pid="$(main_pid)"
 sudo systemctl reload gatewayd || fail "systemctl reload"
 [[ "$(main_pid)" == "$pid" ]] || fail "reload restarted the process"
+[[ "$(generation)" -gt "$before" ]] || fail "reload did not publish a new generation"
+curl -fsS http://127.0.0.1:9090/metrics | grep -q '^gatewayd_' || fail "metrics endpoint"
 
 step "re-install keeps an edited config"
 sudo python3 - <<'PY'
@@ -65,6 +74,15 @@ sudo cp "$work/good.json" /etc/gateway/gateway.json
 sudo systemctl reset-failed gatewayd
 sudo systemctl start gatewayd
 systemctl is-active --quiet gatewayd || fail "not active after config repair"
+
+step "a rejected reload keeps the running configuration"
+before="$(generation)"
+sudo cp /etc/gateway/gateway.json "$work/good.json"
+echo '{' | sudo tee /etc/gateway/gateway.json >/dev/null
+if sudo systemctl reload gatewayd; then fail "reload accepted an invalid config"; fi
+sudo cp "$work/good.json" /etc/gateway/gateway.json
+[[ "$(generation)" == "$before" ]] || fail "a rejected reload changed the generation"
+[[ "$(http_status)" == 404 ]] || fail "gateway stopped answering after a rejected reload"
 
 step "SIGTERM drain stays within TimeoutStopSec"
 start=$(date +%s)

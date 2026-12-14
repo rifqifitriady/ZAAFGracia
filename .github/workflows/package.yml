@@ -5,6 +5,7 @@ on:
     paths:
       - "deploy/**"
       - "docs/runbooks/**"
+      - "examples/standalone/**"
       - "tests/performance/short_soak.py"
       - "apps/gatewayd/src/sd_notify.rs"
       - ".github/workflows/package.yml"

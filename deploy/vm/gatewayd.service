@@ -12,16 +12,26 @@ User=gateway
 Group=gateway
 ExecStartPre=/opt/zaaf-gracia/current/gatewayd check --config /etc/gateway/gateway.json
 ExecStart=/opt/zaaf-gracia/current/gatewayd serve --config /etc/gateway/gateway.json
+# `systemctl reload` runs as User=gateway and talks to the admin socket (mode 0660,
+# group gateway). It waits for the answer (at most 45 s),
+# exits non-zero with the problems on a rejected config, and the running
+# configuration stays in place. SIGHUP does the same without the report.
 ExecReload=/opt/zaaf-gracia/current/gatewayd reload --socket /run/gateway/admin.sock
 KillSignal=SIGTERM
-# Readiness waits up to 35 s for listeners; DNS and TLS loading come first.
+# READY=1 is sent right after the {"event":"ready"} line, once every listener
+# and the metrics endpoint accept connections (at most 35 s, after DNS and
+# TLS loading; the admin socket is already serving by then). A failed notify is only a warning, so systemd
+# would then time the start out here.
 TimeoutStartSec=60
-# SIGTERM drains for up to 60 s; 15 s margin before SIGKILL.
+# SIGTERM: Pingora always waits its 55 s grace period, then up to 5 s to stop
+# (55 s even when idle, 60 s at most); 15 s margin before SIGKILL.
 TimeoutStopSec=75
 Restart=on-failure
 RestartSec=2
 # Exit 1 (invalid config) and 2 (usage) will not fix themselves on restart.
 RestartPreventExitStatus=1 2
+# /run/gateway, owned by gateway:gateway, holds the admin socket
+# (/run/gateway/admin.sock). The directory must not be writable by every user.
 RuntimeDirectory=gateway
 RuntimeDirectoryMode=0750
 StateDirectory=gateway
