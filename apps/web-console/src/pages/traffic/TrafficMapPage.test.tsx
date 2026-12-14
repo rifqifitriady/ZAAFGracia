@@ -1,0 +1,76 @@
+import { screen, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { loadExampleConfig } from '../../draft/example';
+import { renderApp } from '../../test/renderApp';
+import { renderWithDraft } from '../../test/renderWithDraft';
+import { trafficFixture } from '../../traffic/fixture';
+import type { TrafficFeed } from '../../traffic/topology';
+import TrafficMapPage from './TrafficMapPage';
+
+const NOTICE = 'Live traffic appears when the console is connected to a running gateway with telemetry (V7 + U3)';
+
+describe('Traffic map', () => {
+  it('is in the navigation and the overview links to it', async () => {
+    const { user } = renderApp('/');
+    await user.click(await screen.findByRole('link', { name: 'Open the traffic map' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Traffic map' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Traffic map' })).toHaveAttribute('aria-current', 'page');
+  });
+
+  it('says live traffic is not available and draws no numbers without a feed', () => {
+    renderWithDraft(<TrafficMapPage />, trafficFixture());
+    expect(screen.getByRole('note')).toHaveTextContent(NOTICE);
+    expect(screen.queryByText(/req\/s|errors|p95/)).toBeNull();
+  });
+
+  it('writes the feed’s numbers on the edges and drops the notice when a feed is given', () => {
+    const feed: TrafficFeed = {
+      observedAt: '2026-12-13T12:00:00Z',
+      windowSeconds: 60,
+      routes: { orders: { requestsPerSecond: 120, errorRate: 0.02, p95LatencyMs: 41 } },
+      backends: { web: { requestsPerSecond: 90 } },
+    };
+    renderWithDraft(<TrafficMapPage feed={feed} />, trafficFixture());
+    expect(screen.queryByText(NOTICE)).toBeNull();
+    const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
+    expect(within(diagram).getByText('120 req/s · 2% errors · p95 41 ms')).toBeInTheDocument();
+    expect(within(diagram).getAllByText('90 req/s')).toHaveLength(2);
+  });
+
+  it('links routes to the inspector and upstreams to the editor, skipping a missing upstream', () => {
+    renderWithDraft(<TrafficMapPage />, trafficFixture());
+    const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
+    expect(within(diagram).getByRole('link', { name: 'Route orders' })).toHaveAttribute('href', '/routes/orders');
+    expect(within(diagram).getByRole('link', { name: 'Service grpc-orders' })).toHaveAttribute('href', '/upstreams/grpc-orders/edit');
+    expect(within(diagram).queryByRole('link', { name: 'Service ghost' })).toBeNull();
+    expect(within(diagram).getByText('Not in the draft')).toBeInTheDocument();
+  });
+
+  it('gives the same topology as nested lists', () => {
+    renderWithDraft(<TrafficMapPage />, trafficFixture());
+    const list = screen.getByRole('region', { name: 'Topology as a list' });
+    expect(within(list).getByText('Streams: gRPC, WebSocket, SSE')).toBeInTheDocument();
+    expect(within(list).getByText('Pipeline: JWT (login) → Rate limit (per-user) → Lua (add-header)')).toBeInTheDocument();
+    expect(within(list).getByText('Listener gone (not in the draft)')).toBeInTheDocument();
+    expect(within(list).getByRole('link', { name: 'legacy' })).toHaveAttribute('href', '/routes/legacy');
+    expect(within(list).getByText('Not used by any route')).toBeInTheDocument();
+  });
+
+  it('keeps planned capabilities out of the diagram, in a collapsed legend', () => {
+    renderWithDraft(<TrafficMapPage />, trafficFixture());
+    const legend = screen.getByText('Planned capabilities').closest('details')!;
+    expect(legend).not.toHaveAttribute('open');
+    expect(within(legend).getByText('HTTP/3 (QUIC)')).toBeInTheDocument();
+    const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
+    expect(within(diagram).queryByText(/HTTP\/3|ACME|OpenTelemetry|Canary|discovery/)).toBeNull();
+  });
+
+  it('says there is nothing to draw for a draft without listeners and routes', () => {
+    const draft = loadExampleConfig();
+    draft.spec.listeners = [];
+    draft.spec.routes = [];
+    renderWithDraft(<TrafficMapPage />, draft);
+    expect(screen.getByText('The draft has no listeners or routes yet, so there is nothing to draw.')).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Traffic map diagram' })).toBeNull();
+  });
+});

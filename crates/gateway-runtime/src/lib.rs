@@ -9,6 +9,7 @@ mod generation;
 mod jwks_refresh;
 mod lifecycle;
 mod limits;
+mod pingora_log;
 mod plugin_step;
 mod policy_step;
 mod proxy;
@@ -16,16 +17,19 @@ mod reload;
 mod restart;
 mod server;
 mod snapshot;
+mod telemetry;
 mod tls;
 mod weighted;
 
 pub use access_log::{ACCESS_LOG_THREAD, AccessLog};
 pub use capability::{
-    CAPABILITY_UNAVAILABLE, NOT_ENFORCED, admin_warnings, startup_warnings, telemetry_warnings,
-    unavailable_capabilities,
+    CAPABILITY_UNAVAILABLE, METRICS_EXPOSED, NOT_ENFORCED, admin_warnings, startup_warnings,
+    telemetry_warnings, unavailable_capabilities,
 };
-pub use deadline::Deadline;
-pub use events::{Level, NoTelemetry, Telemetry, emit};
+pub use deadline::{DEADLINE_EXCEEDED, Deadline};
+pub use events::{
+    Level, NoTelemetry, Telemetry, emit, emit_lifecycle, install_sink, level, set_level,
+};
 pub use generation::{
     DRAIN_GRACE, Generation, GenerationTracker, JANITOR_TICK, Prepared, RETAINED_LIMIT, Reset,
     RetainedInfo, prepare_generation, spawn_janitor, wait_for_jwks,
@@ -33,6 +37,7 @@ pub use generation::{
 pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefresher};
 pub use lifecycle::{Drain, GENERATION_DRAINED, Lifecycle};
 pub use limits::{InFlight, InFlightPermit, request_head_bytes};
+pub use pingora_log::install_pingora_log;
 pub use plugin_step::{PLUGIN_INVALID, PLUGIN_UNAVAILABLE, PluginSet};
 pub use proxy::{GatewayProxy, RequestCtx, classify};
 pub use reload::{
@@ -45,5 +50,6 @@ pub use server::{
     run_args,
 };
 pub use snapshot::{ENDPOINT_UNRESOLVED, Snapshot, SnapshotStore, StaleGeneration, Upstream};
+pub use telemetry::GatewayTelemetry;
 pub use tls::{CaBundle, TLS_INVALID, TLS_UNAVAILABLE, listener_tls};
 pub use weighted::WeightedCursor;

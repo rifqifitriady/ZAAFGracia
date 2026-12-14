@@ -1,5 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import { expectControlBorder, expectDraftBarClear } from '../e2e/layout';
 
 const WCAG_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
 const NEW_PASSWORD = 'correct horse battery staple';
@@ -72,6 +73,31 @@ test('validate shows a Rust error on the field, and fixing it validates clean', 
   await page.getByRole('button', { name: 'Save to draft' }).click();
   await page.getByRole('button', { name: 'Validate' }).click();
   await expect(validationStatus(page)).toContainText('No errors');
+});
+
+test('at 1200 px the local draft bar keeps all three checks clear of the actions', async ({ page }) => {
+  await page.setViewportSize({ width: 1200, height: 900 });
+  await signedIn(page);
+  await expectDraftBarClear(page);
+  await page.getByRole('button', { name: 'Validate', exact: true }).click();
+  await expect(validationStatus(page)).toContainText('No errors');
+  await expectDraftBarClear(page);
+});
+
+test('the user menu shows who is signed in and offers Change password and Log out', async ({ page }) => {
+  await signedIn(page);
+  const account = page.getByRole('button', { name: /^Signed in as admin/ });
+  await expect(account).toContainText('Administrator');
+  await expectControlBorder(account);
+  await account.click();
+  await expect(page.getByRole('menuitem', { name: 'Change password' })).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: 'Log out' })).toBeVisible();
+  await expectNoAxeViolations(page);
+  await page.getByRole('menuitem', { name: 'Change password' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Change password' })).toBeVisible();
+  await expectNoAxeViolations(page);
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
 });
 
 test('explain shows the route the draft selects without sending traffic', async ({ page }) => {

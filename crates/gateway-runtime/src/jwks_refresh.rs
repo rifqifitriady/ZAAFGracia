@@ -25,6 +25,8 @@ use pingora::protocols::ALPN;
 use pingora::upstreams::peer::HttpPeer;
 use serde_json::json;
 
+use crate::events::{self, Level};
+
 /// Name of the refresh thread.
 pub const JWKS_REFRESH_THREAD: &str = "jwks-refresh";
 /// How often each task checks whether a fetch is due.
@@ -111,12 +113,17 @@ async fn refresh_loop(source: JwksSource, connector: Arc<Connector>, stop: Arc<A
                 Ok(keys) => {
                     let count = keys.len();
                     source.cache.store(keys, Instant::now());
-                    log("info", "jwks_refreshed", &source, json!({ "keys": count }));
+                    log(
+                        Level::Info,
+                        "jwks_refreshed",
+                        &source,
+                        json!({ "keys": count }),
+                    );
                 }
                 Err(reason) => {
                     next_attempt = Instant::now() + source.refresh.min(FAILURE_RETRY);
                     log(
-                        "warn",
+                        Level::Warn,
                         "jwks_refresh_failed",
                         &source,
                         json!({ "reason": reason }),
@@ -146,13 +153,14 @@ async fn bounded<T>(
     }
 }
 
-/// One log line per fetch outcome. Never includes the URL, keys or bodies.
-fn log(level: &str, event: &str, source: &JwksSource, extra: serde_json::Value) {
-    let mut line = json!({ "level": level, "event": event, "policy_id": source.policy_id });
-    if let (Some(line), Some(extra)) = (line.as_object_mut(), extra.as_object()) {
-        line.extend(extra.clone());
+/// One event per fetch outcome, filtered by `telemetry.log_level` like
+/// every other line. Never includes the URL, keys or bodies.
+fn log(level: Level, event: &str, source: &JwksSource, extra: serde_json::Value) {
+    let mut fields = json!({ "policy_id": source.policy_id });
+    if let (Some(fields), Some(extra)) = (fields.as_object_mut(), extra.as_object()) {
+        fields.extend(extra.clone());
     }
-    eprintln!("{line}");
+    events::emit(level, event, fields);
 }
 
 /// Fetches and parses the JWKS, trying each resolved address in order.

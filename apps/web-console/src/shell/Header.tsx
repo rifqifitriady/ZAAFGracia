@@ -1,22 +1,19 @@
-import { CircleCheck, Download, LogOut, Menu, RotateCcw, TriangleAlert, Unplug } from 'lucide-react';
-import { useState } from 'react';
+import { ArrowRight, CircleCheck, Download, Menu, RotateCcw, TriangleAlert, Unplug } from 'lucide-react';
+import { lazy, Suspense, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { useDraft } from '../draft/DraftProvider';
 import { strings } from '../i18n/strings';
 import { useLocalSync, type LocalSync, type SaveStatus } from '../local/LocalSync';
-import { useLocalSession } from '../local/session';
 import { Badge, type BadgeTone } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
-import { useUnsavedForms } from '../ui/unsavedForms';
 import { downloadDraft } from './exportDraft';
+import { FindPlaceholder } from './FindPlaceholder';
+import { UserMenu } from './UserMenu';
 import styles from './Header.module.css';
 
-const disabledActions = [
-  { id: 'validate', label: strings.actions.validate, reason: strings.actions.requiresLocalConsole },
-  { id: 'explain', label: strings.actions.explain, reason: strings.actions.requiresLocalConsole },
-  { id: 'apply', label: strings.actions.apply, reason: strings.actions.requiresRuntimeApply },
-] as const;
+// The combobox brings React Aria's collection code (~130 kB); load it in its own chunk.
+const FindInDraft = lazy(() => import('./FindInDraft').then((module) => ({ default: module.FindInDraft })));
 
 const saveTone: Record<SaveStatus, BadgeTone> = {
   saved: 'success',
@@ -28,8 +25,8 @@ const saveTone: Record<SaveStatus, BadgeTone> = {
 
 function SaveState({ local }: { local: LocalSync }) {
   return (
-    <div className={styles.schemaStatus} role="status" aria-live="polite" aria-atomic="true">
-      <span className={styles.schemaLabel}>{strings.sync.statusLabel}:</span>{' '}
+    <div className={styles.status} role="status" aria-live="polite" aria-atomic="true">
+      <span className={styles.statusLabel}>{strings.sync.statusLabel}:</span>{' '}
       <Badge tone={saveTone[local.saveStatus]}>{strings.sync[local.saveStatus]}</Badge>
     </div>
   );
@@ -53,68 +50,72 @@ function ValidationState({ local }: { local: LocalSync }) {
     );
   }
   return (
-    <div className={styles.schemaStatus} role="status" aria-live="polite" aria-atomic="true">
-      <span className={styles.schemaLabel}>{strings.validation.label}:</span> {badge}
+    <div className={styles.status} role="status" aria-live="polite" aria-atomic="true">
+      <span className={styles.statusLabel}>{strings.validation.label}:</span> {badge}
     </div>
+  );
+}
+
+/** Today's date for the top bar; the console has no other clock. */
+function Today() {
+  const now = new Date();
+  const iso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const label = new Intl.DateTimeFormat(strings.shell.locale, {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  }).format(now);
+  return (
+    <time className={styles.date} dateTime={iso}>
+      {label}
+    </time>
   );
 }
 
 export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
   const { draft, dirty, issues, dispatch } = useDraft();
-  const session = useLocalSession();
   const local = useLocalSync();
   const navigate = useNavigate();
   const [confirmReset, setConfirmReset] = useState(false);
-  const forms = useUnsavedForms();
-  const [loggingOut, setLoggingOut] = useState(false);
-  const [confirmLogout, setConfirmLogout] = useState(false);
   const reset = local
     ? { label: strings.local.resetToBase, title: strings.local.resetConfirmTitle, body: strings.local.resetConfirmBody }
     : { label: strings.actions.resetToExample, title: strings.actions.resetConfirmTitle, body: strings.actions.resetConfirmBody };
 
-  // Save waiting edits first; if they cannot be saved (conflict, error) or a form is still open with
-  // edits, ask before throwing them away.
-  const logout = async () => {
-    if (!session) return;
-    setLoggingOut(true);
-    const saved = !local || local.saveStatus === 'saved' || (await local.flush()) !== null;
-    setLoggingOut(false);
-    if (saved && !forms?.any()) session.logout();
-    else setConfirmLogout(true);
-  };
-
   return (
     <header className={styles.header}>
-      <div className={styles.context}>
+      <div className={styles.topBar}>
         <button type="button" className={styles.menuButton} onClick={onOpenMenu}>
           <Menu aria-hidden="true" />
           <span className="visually-hidden">{strings.nav.openMenu}</span>
         </button>
-        <p className={styles.workspace}>{local ? strings.local.workspaceContext : strings.workspaceContext}</p>
-        <div className={styles.badges}>
-          <Badge tone="primary">{local ? strings.local.localDraft : strings.status.example}</Badge>
-          <Badge tone="warning" icon={<Unplug aria-hidden="true" />}>
-            {local ? strings.local.gatewayNotRunning : strings.status.notConnected}
-          </Badge>
-          <Badge tone={dirty ? 'primary' : 'neutral'}>
-            {dirty ? strings.status.draftModified : local ? strings.local.draftUnchanged : strings.status.draftUnchanged}
-          </Badge>
-        </div>
-        {session && (
-          <div className={styles.session}>
-            <span>{strings.local.signedInAs(session.user)}</span>
-            <Button variant="quiet" isDisabled={loggingOut} onPress={() => void logout()}>
-              <LogOut aria-hidden="true" />
-              {strings.local.logout}
-            </Button>
+        <div className={styles.context}>
+          <p className={styles.workspace}>{local ? strings.local.workspaceContext : strings.workspaceContext}</p>
+          <div className={styles.badges}>
+            <Today />
+            <Badge tone="primary">{local ? strings.local.localDraft : strings.status.example}</Badge>
+            <Badge tone="warning" icon={<Unplug aria-hidden="true" />}>
+              {local ? strings.local.gatewayNotRunning : strings.status.notConnected}
+            </Badge>
+            <Badge tone={dirty ? 'primary' : 'neutral'}>
+              {dirty ? strings.status.draftModified : local ? strings.local.draftUnchanged : strings.status.draftUnchanged}
+            </Badge>
           </div>
-        )}
+        </div>
+        <div className={styles.find}>
+          <Suspense fallback={<FindPlaceholder />}>
+            <FindInDraft />
+          </Suspense>
+        </div>
+        <div className={styles.user}>
+          <UserMenu />
+        </div>
       </div>
 
-      <div className={styles.toolbar}>
-        <div className={styles.statusGroup}>
-          <div className={styles.schemaStatus} role="status" aria-live="polite" aria-atomic="true">
-            <span className={styles.schemaLabel}>{strings.schemaCheck.label}:</span>{' '}
+      <div className={styles.draftBar}>
+        <div className={styles.statusGroup} role="group" aria-label={strings.shell.draftChecks}>
+          <div className={styles.status} role="status" aria-live="polite" aria-atomic="true">
+            <span className={styles.statusLabel}>{strings.schemaCheck.label}:</span>{' '}
             {issues.length === 0 ? (
               <Badge tone="success" icon={<CircleCheck aria-hidden="true" />}>
                 {strings.schemaCheck.ok}
@@ -129,48 +130,59 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
           {local && <SaveState local={local} />}
         </div>
 
-        <div className={styles.actions}>
+        <div className={styles.actions} role="group" aria-label={strings.shell.draftActions}>
           {local ? (
-            <>
-              <Button
-                variant="secondary"
-                isDisabled={local.validation.state === 'running'}
-                onPress={() => void local.validate()}
-              >
-                {strings.actions.validate}
-              </Button>
-              <Button variant="secondary" onPress={() => navigate('/explain')}>
-                {strings.actions.explain}
-              </Button>
-              <div className={styles.disabledAction}>
-                <Button variant="secondary" isDisabled aria-describedby="reason-apply">
-                  {strings.actions.apply}
+            <div className={styles.actionGroup}>
+              <div className={styles.buttons}>
+                <Button
+                  variant="secondary"
+                  isDisabled={local.validation.state === 'running'}
+                  onPress={() => void local.validate()}
+                >
+                  {strings.actions.validate}
                 </Button>
-                <span id="reason-apply" className={styles.reason}>
-                  {strings.actions.requiresRuntimeApply}
-                </span>
+                <Button variant="secondary" onPress={() => navigate('/explain')}>
+                  {strings.actions.explain}
+                  <ArrowRight aria-hidden="true" />
+                </Button>
               </div>
-            </>
+            </div>
           ) : (
-            disabledActions.map((action) => (
-              <div key={action.id} className={styles.disabledAction}>
-                <Button variant="secondary" isDisabled aria-describedby={`reason-${action.id}`}>
-                  {action.label}
+            // Validate and Explain share one written reason, read as each button's description.
+            <div className={styles.actionGroup}>
+              <div className={styles.buttons}>
+                <Button variant="secondary" isDisabled aria-describedby="reason-local">
+                  {strings.actions.validate}
                 </Button>
-                <span id={`reason-${action.id}`} className={styles.reason}>
-                  {action.reason}
-                </span>
+                <Button variant="secondary" isDisabled aria-describedby="reason-local">
+                  {strings.actions.explain}
+                </Button>
               </div>
-            ))
+              <span id="reason-local" className={styles.reason}>
+                {strings.actions.requiresLocalConsole}
+              </span>
+            </div>
           )}
-          <Button variant="quiet" onPress={() => downloadDraft(draft)}>
-            <Download aria-hidden="true" />
-            {strings.actions.exportJson}
-          </Button>
-          <Button variant="quiet" isDisabled={!dirty} onPress={() => setConfirmReset(true)}>
-            <RotateCcw aria-hidden="true" />
-            {reset.label}
-          </Button>
+          <div className={styles.actionGroup}>
+            <div className={styles.buttons}>
+              <Button variant="secondary" isDisabled aria-describedby="reason-apply">
+                {strings.actions.apply}
+              </Button>
+            </div>
+            <span id="reason-apply" className={styles.reason}>
+              {strings.actions.requiresRuntimeApply}
+            </span>
+          </div>
+          <div className={styles.buttons}>
+            <Button variant="quiet" onPress={() => downloadDraft(draft)}>
+              <Download aria-hidden="true" />
+              {strings.actions.exportJson}
+            </Button>
+            <Button variant="quiet" isDisabled={!dirty} onPress={() => setConfirmReset(true)}>
+              <RotateCcw aria-hidden="true" />
+              {reset.label}
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -185,19 +197,6 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
         onConfirm={() => {
           dispatch({ type: 'reset' });
           setConfirmReset(false);
-        }}
-      />
-      <ConfirmDialog
-        isOpen={confirmLogout}
-        title={strings.local.logoutConfirmTitle}
-        body={strings.local.logoutConfirmBody}
-        confirmLabel={strings.local.logoutConfirm}
-        cancelLabel={strings.local.logoutCancel}
-        tone="danger"
-        onCancel={() => setConfirmLogout(false)}
-        onConfirm={() => {
-          setConfirmLogout(false);
-          session?.logout();
         }}
       />
     </header>

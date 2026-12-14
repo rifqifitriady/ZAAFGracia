@@ -5,10 +5,10 @@
   display: grid;
   place-items: center;
   padding: var(--space-4);
-  background: rgb(32 26 50 / 45%);
+  background: var(--color-scrim);
 }
 .modal {
-  width: min(440px, 100%);
+  width: min(460px, 100%);
 }
 .dialog {
   background: var(--color-surface);

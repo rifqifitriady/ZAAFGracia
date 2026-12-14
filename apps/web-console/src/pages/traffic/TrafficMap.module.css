@@ -1,0 +1,338 @@
+.intro {
+  margin: calc(-1 * var(--space-3)) 0 var(--space-4);
+  max-width: 80ch;
+  color: var(--color-muted);
+}
+.notice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-bottom: var(--space-5);
+  padding: var(--space-3) var(--space-5);
+  border: 1px dashed var(--color-control-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+}
+.notice svg {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  color: var(--color-warning);
+}
+.notice p {
+  margin: 0;
+}
+.empty {
+  color: var(--color-muted);
+}
+
+/* The diagram (adapted from the reference proxy diagram): dark pill nodes on a light canvas. */
+.mapCard {
+  padding: var(--space-5) var(--space-4);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+}
+.scroller {
+  overflow-x: auto;
+  border-radius: var(--radius-control);
+}
+.svg {
+  display: block;
+  width: 100%;
+  min-width: 900px;
+  height: auto;
+  margin-inline: auto;
+  font-family: var(--font-ui);
+}
+.columnCaption {
+  fill: var(--color-muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+.edgeCaption {
+  fill: var(--color-muted);
+  font-size: 12px;
+}
+.upstreamBox {
+  fill: none;
+  stroke: var(--color-control-border);
+  stroke-width: 1.5;
+  stroke-dasharray: 2 6;
+  stroke-linecap: round;
+}
+.edge {
+  fill: none;
+  stroke: var(--color-muted);
+}
+.arrowHead {
+  fill: var(--color-muted);
+}
+/* A halo in the card colour keeps edge text readable where a curve passes under it. */
+.edgeLabel,
+.metricsLabel {
+  paint-order: stroke;
+  stroke: var(--color-surface);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+  font-size: 12px;
+}
+.edgeLabel {
+  fill: var(--color-muted);
+}
+.metricsLabel {
+  fill: var(--color-ink);
+  font-weight: 500;
+}
+/* Only edges with live numbers move; nothing moves today, and never with reduced motion. */
+.live {
+  stroke-dasharray: 6 6;
+  animation: flow 1.2s linear infinite;
+}
+@keyframes flow {
+  to {
+    stroke-dashoffset: -12;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live {
+    animation: none;
+  }
+}
+
+.node {
+  fill: var(--color-sidebar-bottom);
+  transition: fill var(--transition-fast);
+}
+.nodeTitle {
+  fill: var(--color-on-dark);
+  font-size: 14px;
+  font-weight: 600;
+}
+.nodeMeta {
+  fill: var(--color-sidebar-muted);
+  font-size: 12px;
+}
+.nodeMetaStrong {
+  fill: var(--color-on-dark);
+  font-size: 13px;
+  font-weight: 500;
+}
+.nodeIcon {
+  color: var(--color-on-dark);
+}
+.chip {
+  fill: var(--color-sidebar-selection);
+}
+.chipQuiet {
+  fill: none;
+  stroke: var(--color-on-dark-line);
+}
+.chipText {
+  fill: var(--color-on-dark);
+  font-size: 11px;
+  font-weight: 500;
+}
+.instanceText {
+  fill: var(--color-on-dark);
+  font-size: 13px;
+  font-family: var(--font-mono);
+}
+.instanceShare {
+  fill: var(--color-sidebar-muted);
+  font-size: 12px;
+}
+.gateway {
+  fill: var(--color-surface);
+  stroke: var(--color-control-border);
+  stroke-width: 1.5;
+}
+.gatewayName {
+  fill: var(--color-ink);
+  font-size: 15px;
+  font-weight: 600;
+}
+.gatewayMeta {
+  fill: var(--color-muted);
+  font-size: 12px;
+}
+.groupBox {
+  fill: var(--color-canvas);
+  stroke: var(--color-control-border);
+  stroke-width: 1.5;
+  stroke-dasharray: 2 5;
+  stroke-linecap: round;
+}
+.groupBoxMissing {
+  fill: var(--color-danger-tint);
+  stroke: var(--color-danger);
+  stroke-width: 1.5;
+  stroke-dasharray: 2 5;
+  stroke-linecap: round;
+}
+.groupTitle {
+  fill: var(--color-ink);
+  font-size: 14px;
+  font-weight: 600;
+}
+.groupMeta {
+  fill: var(--color-muted);
+  font-size: 12px;
+}
+.groupMissing {
+  fill: var(--color-danger);
+  font-size: 12px;
+  font-weight: 500;
+}
+.groupHit {
+  fill: transparent;
+}
+/* Descriptive text drawn over a linked node lets clicks through to the link underneath. */
+.passThrough {
+  pointer-events: none;
+}
+
+/* Routes and upstreams are links: hover lightens the node, focus draws a ring around it. */
+.nodeLink {
+  cursor: pointer;
+  outline: none;
+}
+.nodeLink:hover .node {
+  fill: var(--color-primary-hover);
+}
+.nodeLink:hover .groupTitle {
+  text-decoration: underline;
+}
+.focusRing {
+  fill: none;
+  stroke: var(--color-primary);
+  stroke-width: 3;
+  opacity: 0;
+}
+.nodeLink:focus-visible .focusRing {
+  opacity: 1;
+}
+
+/* Below the map: the list view (text alternative) and the planned capabilities. */
+.below {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr);
+  gap: var(--space-5);
+  align-items: start;
+  margin-top: var(--space-5);
+}
+.listCard,
+.planned {
+  padding: var(--space-6);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+  min-width: 0;
+}
+.cardTitle {
+  font-size: 18px;
+}
+.cardIntro {
+  margin: var(--space-1) 0 var(--space-4);
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.listHeading {
+  margin: var(--space-5) 0 var(--space-2);
+  font-size: 15px;
+}
+.list {
+  margin: 0;
+  padding-left: var(--space-5);
+  display: grid;
+  gap: var(--space-3);
+}
+.listNested {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-5);
+  display: grid;
+  gap: var(--space-1);
+  font-size: 14px;
+  color: var(--color-muted);
+}
+.listNested .listNested {
+  color: var(--color-muted);
+}
+.listName {
+  font-weight: 600;
+}
+.listLink {
+  color: var(--color-primary-hover);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.listMeta {
+  color: var(--color-muted);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.listMissing {
+  color: var(--color-danger);
+  font-size: 14px;
+}
+.planned summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 44px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+.planned summary::-webkit-details-marker {
+  display: none;
+}
+.summaryIcon {
+  width: 18px;
+  height: 18px;
+  color: var(--color-muted);
+  transition: transform var(--transition-fast);
+}
+.planned[open] .summaryIcon {
+  transform: rotate(90deg);
+}
+.plannedList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+.plannedList li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+/* Greyed and dashed: clearly not part of the live configuration. */
+.plannedPill {
+  padding: var(--space-1) var(--space-4);
+  border: 1px dashed var(--color-control-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-subtle);
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.plannedTask {
+  color: var(--color-muted);
+  font-size: 13px;
+  font-family: var(--font-mono);
+}
+
+@media (max-width: 1199px) {
+  .below {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+/* Phones: the list view is the map. */
+@media (max-width: 767px) {
+  .mapCard {
+    display: none;
+  }
+}
