@@ -198,7 +198,7 @@ New `.github/workflows/control-plane.yml`, hardened like the others:
 - **Hardening:** `permissions: contents: read`; actions pinned by full commit SHA; `actions/checkout` with `persist-credentials: false`; a concurrency group with `cancel-in-progress`.
 - **Job:** `ubuntu-24.04`, `timeout-minutes: 30`. Service container `postgres:17`, pinned by image digest when the workflow is written, with a health check and a CI-only password.
 - **Steps:**
-  1. Build `gatewayd` with Rust 1.99.1 (`cargo build --release --locked -p gatewayd`).
+  1. Build `gatewayd` with Rust 1.99.1 (`cargo build --release --locked -p gatewayd`), after restoring a cargo cache (registry and `target/`, `actions/cache` pinned by SHA, keyed on the toolchain and `Cargo.lock`) so the job stays well inside its 30 minutes.
   2. Install with `--require-hashes --only-binary=:all:`.
   3. Run `pytest -q` with `GATEWAY_CONTROL_TEST_DSN` and `ZAAF_GATEWAYD` set.
 
