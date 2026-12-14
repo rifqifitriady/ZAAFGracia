@@ -16,13 +16,15 @@ import httpx2
 import psycopg
 import psycopg.sql
 import pytest
-from conftest import create_set, example_document, publish, put_draft, rows, run_app, validate
+from conftest import create_set, example_document, execute, publish, put_draft, rows, run_app, validate
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from gateway_control import publish as publish_module
 from gateway_control.problems import BIGINT_MAX
+from gateway_control.store import pool as pool_module
 from gateway_control.store.drafts import canonical_bytes, sha256_hex
+from gateway_control.store.pool import Database
 from gateway_control.validate import GatewaydRunner
 
 
@@ -379,9 +381,14 @@ def test_a_publish_during_a_validation_counts_only_stored_results(
     assert late.status_code == 201
 
 
-def hold_the_set_row(dsn: str, set_id: str) -> psycopg.Connection:
+def hold_the_set_row(dsn: str, set_id: str, strength: str = "NO KEY UPDATE") -> psycopg.Connection:
+    """Another transaction holding the set row; by default the lock a publish takes."""
+    query = {
+        "NO KEY UPDATE": "SELECT id FROM deployment_sets WHERE id = %s FOR NO KEY UPDATE",
+        "UPDATE": "SELECT id FROM deployment_sets WHERE id = %s FOR UPDATE",
+    }[strength]
     conn = psycopg.connect(dsn)
-    conn.execute("SELECT id FROM deployment_sets WHERE id = %s FOR UPDATE", (set_id,))
+    conn.execute(query, (set_id,))
     return conn
 
 
@@ -394,25 +401,16 @@ def nothing_was_published(database: str) -> bool:
 def test_a_set_locked_for_5_seconds_is_set_busy(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
     set_id = create_set(client, roles["admin"])
     version = ready_draft(client, roles, set_id, variant(1), 0)
-    holder = hold_the_set_row(database, set_id)
-    result: dict[str, Any] = {}
+    holder = hold_the_set_row(database, set_id)  # as another publish would
     started = time.monotonic()
-    worker = threading.Thread(target=lambda: result.update(response=publish(client, roles["publisher"], set_id, 0, version)))
-    worker.start()
     try:
-        # The 503's audit row needs the set row too (foreign key), so it can be written only
-        # after the holder lets go; wait for the lock timeout itself before releasing.
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline and not rows(
-            database, "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'INSERT INTO audit_log%%' AND wait_event_type = 'Lock'"
-        ):
-            time.sleep(0.05)
+        # The 503's audit row takes FOR KEY SHARE on the set row (foreign key), which the held
+        # FOR NO KEY UPDATE does not block, so the refusal is audited while the holder still holds.
+        response = publish(client, roles["publisher"], set_id, 0, version)
     finally:
         holder.rollback()
         holder.close()
-    worker.join(30)
-    response = result["response"]
-    assert 4.5 <= time.monotonic() - started
+    assert 4.5 <= time.monotonic() - started < 9
     assert (response.status_code, response.json()["code"], response.headers["Retry-After"]) == (503, "set_busy", "1")
     assert nothing_was_published(database)
     assert rows(database, "SELECT result, details FROM audit_log WHERE action = 'revision.publish'") == [
@@ -449,6 +447,172 @@ def test_a_publish_whose_backend_dies_publishes_nothing(
         ("error", "database_unavailable")
     ]
     assert publish(client, roles["publisher"], set_id, 0, version).status_code == 201
+
+
+# --- locks and timeouts (spec §7, controller decisions 2026-12-14) ------------------------------
+
+
+def lock_waiter_appears(dsn: str, query_like: str, timeout: float = 5.0) -> bool:
+    """True once a backend of this database waits for a lock while running a matching query."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if rows(dsn, "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE %s",
+                (query_like,)):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_an_open_publish_holds_back_publishes_but_not_draft_writes_validations_or_audit_rows(
+    client: TestClient, make_app: Callable[..., FastAPI], roles: dict[str, dict[str, str]], database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Publish locks the set row FOR NO KEY UPDATE: a second publish waits for it, but the FOR KEY
+    SHARE lock that every foreign-key check to the set takes (audit, validation rows) does not."""
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    base = f"/api/v1/deployment-sets/{set_id}"
+    publisher = {**roles["publisher"], "If-Match": '"0"'}
+
+    async def scenario(http: httpx2.AsyncClient) -> dict[str, Any]:
+        inside, release = paused_publish(monkeypatch)
+        first = asyncio.ensure_future(http.post(f"{base}/publish", json={"draft_version": version}, headers=publisher))
+        await asyncio.wait_for(inside.wait(), 10)
+        seen: dict[str, Any] = {}
+        try:
+            # Each of these writes an audit row (and the validation a validations row) on the set
+            # while the first publish holds it; none may wait for that publish to commit.
+            seen["edit"] = await asyncio.wait_for(http.put(
+                f"{base}/draft", json={"document": variant(2)}, headers={**roles["editor"], "If-Match": f'"{version}"'}), 3)
+            seen["checked"] = await asyncio.wait_for(http.post(f"{base}/draft/validate", headers=roles["editor"]), 5)
+            seen["denied"] = await asyncio.wait_for(http.post(
+                f"{base}/publish", json={"draft_version": version}, headers={**roles["editor"], "If-Match": '"0"'}), 3)
+            second = asyncio.ensure_future(http.post(f"{base}/publish", json={"draft_version": version}, headers=publisher))
+            seen["second_waits"] = await asyncio.to_thread(lock_waiter_appears, database, "%FOR NO KEY UPDATE%")
+            seen["both_open"] = not first.done() and not second.done()
+        finally:
+            release.set()
+        seen["first"], seen["second"] = await first, await second
+        return seen
+
+    seen = asyncio.run(run_app(make_app(), scenario))
+    assert (seen["edit"].status_code, seen["edit"].json()["version"]) == (200, version + 1)
+    assert (seen["checked"].status_code, seen["checked"].json()["valid"]) == (200, True)
+    assert seen["denied"].status_code == 403
+    assert seen["second_waits"] and seen["both_open"]
+    assert (seen["first"].status_code, seen["first"].json()["draft_version"]) == (201, version)
+    assert (seen["second"].status_code, seen["second"].json()["code"]) == (412, "generation_conflict")
+    assert rows(database, "SELECT action, result, count(*) FROM audit_log GROUP BY action, result ORDER BY action, result") == [
+        ("deployment_set.create", "ok", 1), ("draft.update", "ok", 2), ("draft.validate", "ok", 2),
+        ("revision.publish", "conflict", 1), ("revision.publish", "denied", 1), ("revision.publish", "ok", 1),
+    ]
+
+
+def test_a_statement_timeout_in_a_publish_is_503_database_timeout(
+    client: TestClient, roles: dict[str, dict[str, str]], database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+
+    async def slow(conn: Any, set_id: Any, generation: int) -> None:
+        await conn.execute("SET LOCAL statement_timeout = '100ms'")
+        await conn.execute("SELECT pg_sleep(5)")
+
+    monkeypatch.setattr(publish_module, "before_commit", slow)
+    response = publish(client, roles["publisher"], set_id, 0, version)
+    assert (response.status_code, response.json()["code"], response.headers["Retry-After"]) == (503, "database_timeout", "1")
+    assert nothing_was_published(database)
+    assert rows(database, "SELECT result, details->>'problem_code' FROM audit_log WHERE action = 'revision.publish'") == [
+        ("error", "database_timeout")
+    ]
+    monkeypatch.undo()
+    assert publish(client, roles["publisher"], set_id, 0, version).status_code == 201
+
+
+def test_every_pool_connection_bounds_lock_waits_and_statements(database: str) -> None:
+    async def scenario() -> Any:
+        db = Database(database)
+        await db.open()
+        try:
+            async with db.connection() as conn:
+                cursor = await conn.execute(
+                    "SELECT current_setting('lock_timeout') AS lock_timeout, current_setting('statement_timeout') AS statement_timeout"
+                )
+                return await cursor.fetchone()
+        finally:
+            await db.close()
+
+    assert asyncio.run(scenario()) == {"lock_timeout": "5s", "statement_timeout": "10s"}
+
+
+def slow_draft_updates(database: str) -> None:
+    execute(database, "CREATE FUNCTION slow_draft() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(3); RETURN NEW; END $$")
+    execute(database, "CREATE TRIGGER slow_draft BEFORE UPDATE ON drafts FOR EACH ROW EXECUTE FUNCTION slow_draft()")
+
+
+def test_a_statement_timeout_in_any_request_is_503_database_timeout(
+    make_client: Callable[..., TestClient], roles: dict[str, dict[str, str]], database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pool_module, "STATEMENT_TIMEOUT", "200ms")
+    client = make_client()
+    set_id = create_set(client, roles["admin"])
+    slow_draft_updates(database)
+    started = time.monotonic()
+    response = put_draft(client, roles["editor"], set_id, variant(1), 0)
+    assert time.monotonic() - started < 2.5
+    assert (response.status_code, response.json()["code"], response.headers["Retry-After"]) == (503, "database_timeout", "1")
+    assert rows(database, "SELECT version FROM drafts") == [(0,)]
+    assert rows(database, "SELECT result, details->>'problem_code' FROM audit_log WHERE action = 'draft.update'") == [
+        ("error", "database_timeout")
+    ]
+
+
+def test_a_draft_write_that_cannot_lock_its_row_in_time_is_set_busy(
+    make_client: Callable[..., TestClient], roles: dict[str, dict[str, str]], database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pool_module, "LOCK_TIMEOUT", "300ms")
+    client = make_client()
+    set_id = create_set(client, roles["admin"])
+    holder = psycopg.connect(database)
+    holder.execute("SELECT version FROM drafts WHERE set_id = %s FOR UPDATE", (set_id,))
+    started = time.monotonic()
+    try:
+        response = put_draft(client, roles["editor"], set_id, variant(1), 0)
+        elapsed = time.monotonic() - started
+    finally:
+        holder.rollback()
+        holder.close()
+    assert elapsed < 2.5
+    assert (response.status_code, response.json()["code"], response.headers["Retry-After"]) == (503, "set_busy", "1")
+    assert rows(database, "SELECT result, details->>'problem_code' FROM audit_log WHERE action = 'draft.update'") == [
+        ("error", "set_busy")
+    ]
+    assert put_draft(client, roles["editor"], set_id, variant(1), 0).status_code == 200
+
+
+def test_a_write_behind_an_outside_lock_on_the_set_row_gives_up_after_the_lock_timeout(
+    make_client: Callable[..., TestClient], roles: dict[str, dict[str, str]], database: str,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """C1 never takes FOR UPDATE on a set row, but an operator's session might. The draft's audit
+    row (a foreign-key check) waits for it at most the lock timeout instead of forever."""
+    monkeypatch.setattr(pool_module, "LOCK_TIMEOUT", "300ms")
+    client = make_client()
+    set_id = create_set(client, roles["admin"])
+    capsys.readouterr()
+    holder = hold_the_set_row(database, set_id, "UPDATE")
+    started = time.monotonic()
+    try:
+        response = put_draft(client, roles["editor"], set_id, variant(1), 0)
+        elapsed = time.monotonic() - started
+    finally:
+        holder.rollback()
+        holder.close()
+    assert elapsed < 2.5
+    assert (response.status_code, response.json()["code"], response.headers["Retry-After"]) == (503, "set_busy", "1")
+    assert rows(database, "SELECT version FROM drafts") == [(0,)]
+    # The refusal's own audit row needs the same lock: it is given up as well, and that is logged.
+    assert rows(database, "SELECT count(*) FROM audit_log WHERE action = 'draft.update'") == [(0,)]
+    assert '"event":"audit_write_failed"' in capsys.readouterr().err
 
 
 # --- beyond the brief: crash safety and NOTIFY ---------------------------------------------------
