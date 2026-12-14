@@ -8,6 +8,7 @@ import {
   NoAnswer,
   REQUEST_TIMEOUT_MS,
   RUNTIME_REQUEST_TIMEOUT_MS,
+  TRAFFIC_REQUEST_TIMEOUT_MS,
 } from './client';
 
 const OP1 = '00000000-0000-4000-8000-000000000001';
@@ -193,6 +194,16 @@ describe('console API client', () => {
     }
   });
 
+  it('reads live traffic for a window with a plain GET', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => respond(200, { available: false, reason: 'warming_up' }));
+    const answer = await createHttpConsoleApi(fetchMock).getTraffic('15m');
+    expect(answer).toEqual({ available: false, reason: 'warming_up' });
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe('/api/runtime/traffic?window=15m');
+    expect(init.method).toBe('GET');
+    expect(init.headers['X-ZAAF-Console']).toBeUndefined();
+  });
+
   it('does not treat a 403 re-auth answer as a lost session', () => {
     expect(endsSession(new ApiError(403, 'reauth_required', 'x', {}))).toBe(false);
     expect(endsSession(new ApiError(403, 'reauth_failed', 'x', {}))).toBe(false);
@@ -238,6 +249,19 @@ describe('console API client', () => {
       expect(await apply).toBeInstanceOf(NoAnswer);
       expect(await rollback).toBeInstanceOf(NoAnswer);
       expect(signals.every((signal) => signal.aborted)).toBe(true);
+    });
+
+    it('gives up on a traffic poll after 10 s, so one hung request cannot stop the 5 s polling', async () => {
+      const { fetchMock, signals } = hanging();
+      const outcome = createHttpConsoleApi(fetchMock).getTraffic('5m').catch((e: unknown) => e);
+      let settled = false;
+      void outcome.then(() => (settled = true));
+      await vi.advanceTimersByTimeAsync(TRAFFIC_REQUEST_TIMEOUT_MS - 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await outcome).toBeInstanceOf(NoAnswer);
+      expect(signals[0]!.aborted).toBe(true);
+      expect(TRAFFIC_REQUEST_TIMEOUT_MS).toBe(10_000);
     });
 
     it('gives every other call a deadline too', async () => {

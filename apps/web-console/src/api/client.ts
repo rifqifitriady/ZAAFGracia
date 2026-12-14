@@ -12,6 +12,8 @@ import type {
   HistoryResponse,
   RuntimeResponse,
   SessionInfo,
+  TrafficResponse,
+  TrafficWindow,
   ValidationResult,
 } from './types';
 
@@ -72,6 +74,11 @@ export const RUNTIME_REQUEST_TIMEOUT_MS = 10_000;
  * 45 s). Reaching it means the outcome is unknown (contract §6), never that the operation failed.
  */
 export const APPLY_REQUEST_TIMEOUT_MS = 60_000;
+/**
+ * Live traffic is polled every 5 s; the server answers within its 2 s scrape budget. A hung answer is
+ * dropped after 10 s so the next poll can start.
+ */
+export const TRAFFIC_REQUEST_TIMEOUT_MS = 10_000;
 
 /** Retry-After in delay-seconds form; an HTTP date or garbage gives null. */
 function retryAfterSeconds(header: string | null): number | null {
@@ -107,6 +114,8 @@ export interface ConsoleApi {
   /** Newest first; `before` is an exclusive seq, `limit` 1–200 (server default 50). */
   getActivity(query?: ActivityQuery): Promise<{ records: ActivityRecord[] }>;
   adoptLive(appliedSeq: number, operationId: string): Promise<AdoptResult>;
+  /** Live rates, error shares and p95 from the gateway's loopback `/metrics` (U3c). */
+  getTraffic(window: TrafficWindow): Promise<TrafficResponse>;
 }
 
 export interface ActivityQuery {
@@ -251,5 +260,7 @@ export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...ar
         JSON.stringify({ operation_id: operationId }),
         { 'If-Match': `"${appliedSeq}"` },
       ),
+    getTraffic: (window) =>
+      call<TrafficResponse>('GET', `/api/runtime/traffic?window=${encodeURIComponent(window)}`, undefined, {}, TRAFFIC_REQUEST_TIMEOUT_MS),
   };
 }
