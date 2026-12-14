@@ -288,6 +288,69 @@ def test_a_client_abort_before_the_head_returns_the_half_open_unit(start_gateway
     assert body["upstream_health"] == [{"backend": "pool", "endpoints": 1, "healthy": 1, "half_open": 0, "ejected": 0, "excluded": 0}]
 
 
+def start_stalled_upload(gw, path: str) -> socket.socket:
+    """Opens a `POST path` that declares a 10-byte body and sends only 5 of them: the client stalls
+    its upload. The caller reads the answer with `status_of` and closes the socket."""
+    raw = socket.create_connection(("127.0.0.1", gw.port), timeout=15)
+    raw.sendall(f"POST {path} HTTP/1.1\r\nHost: api.localhost\r\nContent-Length: 10\r\n\r\n12345".encode())
+    return raw
+
+
+def status_of(raw: socket.socket) -> int:
+    """The status of the response head read from `raw`, which it then closes."""
+    with raw:
+        head = b""
+        while b"\r\n" not in head:
+            chunk = raw.recv(256)
+            assert chunk, f"closed before a status line: {head!r}"
+            head += chunk
+    return int(head.split(b" ", 2)[1])
+
+
+def stalled_upload(gw, path: str) -> int:
+    return status_of(start_stalled_upload(gw, path))
+
+
+def test_a_client_that_stalls_its_upload_never_ejects_a_healthy_endpoint(start_gateway, controlled, port):
+    # The upstream reads the whole declared body before it answers, as most servers do, so a stalled
+    # upload outlasts upstream_header_ms and the client gets 504 upstream_timeout. That is the
+    # client's doing: neutral for passive health (spec §5), while the same 504 on a complete request
+    # still counts.
+    only = controlled("only")
+    pool = with_health(backend("pool", only.address), passive={"consecutive_failures": 2, "ejection_ms": 1000, "half_open_requests": 1})
+    gw = start_gateway(make_config(port, [pool], timeouts={"upstream_header_ms": 1000}))
+    # Six stalled uploads, three at a time, so that their outcomes are consecutive: three times what
+    # would eject the endpoint if they counted.
+    with ThreadPoolExecutor(3) as pool_:
+        statuses = list(pool_.map(lambda i: stalled_upload(gw, f"/api/stall/{i}"), range(6)))
+    assert statuses == [504] * 6
+    entries = gw.access_log(until=lambda e: len(e) >= 6)
+    assert sorted((e["path"], e["status"], e["error"]) for e in entries) == [(f"/api/stall/{i}", 504, "upstream_timeout") for i in range(6)]
+    assert only.requests(prefix="/api/stall") == 6, "every stalled upload reached the upstream"
+    assert not events(gw, "endpoint_ejected"), "a stalled upload ejected a healthy endpoint"
+    with httpx.Client(timeout=10) as client:
+        assert get(client, gw, "/api/after-stalls").status_code == 200
+        # A real upstream timeout on a complete request still counts: two eject the endpoint.
+        only.set("hang")
+        hung = [client.post(f"{gw.url}/api/hang/{i}", headers=HOST, content=b"0123456789") for i in range(2)]
+        assert [r.status_code for r in hung] == [504, 504]
+        assert {r.json()["code"] for r in hung} == {"upstream_timeout"}
+        event = wait_for(lambda: events(gw, "endpoint_ejected", endpoint=only.address))[0]
+        assert (event["reason"], event["cause"], event["ejections"]) == ("passive", "timeout", 1)
+        # Half-open: a stalled upload takes the one unit and gives it back without a verdict.
+        only.set("ok")
+        time.sleep(event["ejection_ms"] / 1000 + 0.3)
+        raw = start_stalled_upload(gw, "/api/half-open-stall")
+        assert wait_for(lambda: only.requests(prefix="/api/half-open-stall") == 1, timeout=5), "the stalled upload is not the half-open request"
+        held = get(client, gw, "/api/while-held")
+        assert (held.status_code, held.json()["code"]) == (503, "no_healthy_upstream"), "the stall holds the unit"
+        assert status_of(raw) == 504
+        after = get(client, gw, "/api/after-half-open")
+        assert after.status_code == 200, after.text
+    assert wait_for(lambda: events(gw, "endpoint_recovered", endpoint=only.address, reason="passive"))
+    assert len(events(gw, "endpoint_ejected", endpoint=only.address)) == 1, "the half-open stall was counted as a failure"
+
+
 def test_max_ejected_percent_keeps_the_oldest_ejected_endpoint_in_traffic(start_gateway, controlled, port):
     servers = [controlled(f"e{i}") for i in range(4)]
     pool = with_health(
