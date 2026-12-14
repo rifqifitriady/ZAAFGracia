@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gateway.example.org/schemas/managed-bootstrap-v1alpha1.schema.json",
+  "title": "ManagedBootstrap v1alpha1: what gatewayd serve --managed reads before its first snapshot",
+  "description": "At most 65536 bytes. Routes and listeners come only from the control plane. The node id is taken from the certificate's single zaaf://node/<node-id> URI SAN, never from this file. gatewayd also checks what JSON Schema cannot: the private key file mode has no world bits, and metrics_address parses as an IP address and port.",
+  "type": "object",
+  "properties": {
+    "apiVersion": { "const": "gateway.example.org/v1alpha1" },
+    "kind": { "const": "ManagedBootstrap" },
+    "control_plane": {
+      "type": "object",
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "maxLength": 255,
+          "pattern": "^https://([^/?#@\\[\\]:]+|\\[[0-9A-Fa-f:.]+\\]):[0-9]{1,5}$",
+          "description": "https://<host>:<port> with an explicit port and no path, query or userinfo."
+        },
+        "server_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "description": "Name verified in the distributor certificate and sent as SNI. Default: the endpoint host."
+        }
+      },
+      "required": ["endpoint"],
+      "additionalProperties": false
+    },
+    "identity": {
+      "type": "object",
+      "properties": {
+        "certificate_file": { "type": "string", "pattern": "^/", "description": "PEM leaf, then optional intermediates." },
+        "private_key_file": { "type": "string", "pattern": "^/", "description": "PEM private key; the file mode must have no world bits." },
+        "ca_file": { "type": "string", "pattern": "^/", "description": "PEM bundle trusted for the distributor's server certificate." }
+      },
+      "required": ["certificate_file", "private_key_file", "ca_file"],
+      "additionalProperties": false
+    },
+    "admin": {
+      "type": "object",
+      "properties": {
+        "socket_path": { "type": "string", "minLength": 1, "maxLength": 512 }
+      },
+      "required": ["socket_path"],
+      "additionalProperties": false
+    },
+    "telemetry": {
+      "type": "object",
+      "properties": {
+        "metrics_address": { "type": "string", "minLength": 1, "maxLength": 512 }
+      },
+      "required": ["metrics_address"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["apiVersion", "kind", "control_plane", "identity", "admin", "telemetry"],
+  "additionalProperties": false
+}
