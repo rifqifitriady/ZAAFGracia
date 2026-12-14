@@ -601,3 +601,29 @@ def test_a_failed_seen_flush_keeps_the_marks_for_the_next_one() -> None:
     with pytest.raises(Problem):
         asyncio.run(StatusWriter(DownDatabase()).flush_seen(open_streams))  # type: ignore[arg-type]
     assert [s.seen for s in open_streams] == [True, False]
+
+
+def test_the_compatibility_is_written_only_when_it_changes(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    """Every offer wrote `node_status` before the snapshot, even when nothing changed: a publish to
+    many streams queued one extra write per stream ahead of the sends (spec §7.3 latency path)."""
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    writes: list[list[str]] = []
+    real = running.distributor.status.compatibility
+
+    async def counted(session: Any, missing: list[str]) -> None:
+        writes.append(missing)
+        await real(session, missing)
+
+    running.distributor.status.compatibility = counted  # type: ignore[method-assign]
+    node = connect_node(running)
+    for generation in (1, 2, 3):
+        snapshot = node.snapshot()
+        assert snapshot.revision.generation == generation
+        node.send(apply_result("edge-1", snapshot))
+        if generation < 3:
+            publish_document(database, payments, doc(generation + 1))
+    assert writes == [[]]
+    assert rows(database, "SELECT compatibility FROM node_status WHERE node_id = 'edge-1'") == [("compatible",)]
