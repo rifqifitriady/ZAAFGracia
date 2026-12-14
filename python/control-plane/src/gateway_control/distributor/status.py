@@ -73,7 +73,14 @@ class StatusWriter:
         seen = [s for s in sessions if s.seen]
         if not seen:
             return
+        # Cleared before the write, so a message received while it runs marks the session again;
+        # restored when the write fails, so the next flush still writes them.
         for session in seen:
             session.seen = False
-        async with self.db.connection() as conn, conn.transaction():
-            await status_store.seen(conn, [s.node_id for s in seen])
+        try:
+            async with self.db.connection() as conn, conn.transaction():
+                await status_store.seen(conn, [s.node_id for s in seen])
+        except BaseException:
+            for session in seen:
+                session.seen = True
+            raise
