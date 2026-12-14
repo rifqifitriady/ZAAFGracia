@@ -8,7 +8,6 @@
 //! async loop only moves messages. No lock is held across an `.await`, and
 //! nothing here writes to stderr: every line goes through `Events`.
 
-use std::cell::RefCell;
 use std::convert::Infallible;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -46,8 +45,8 @@ const CHANNEL_TIMEOUT: Duration = Duration::from_secs(15);
 /// reconnect backoff (see `spawn_with`).
 pub const CLIENT_FAILED: &str = "CLIENT_FAILED the distribution client failed";
 /// The client thread's name. The embedding process's panic hook can use it
-/// to recognise a client panic and hand its location to
-/// `note_panic_location`.
+/// to log a client panic as such (its line carries the location; the
+/// client's own `managed_client_failed` line carries the retry).
 pub const CLIENT_THREAD: &str = "managed-client";
 /// Outbound messages buffered for the RPC. Sends never wait: a full queue
 /// means the control plane stopped reading, and the stream is ended.
@@ -379,26 +378,6 @@ impl ClientHandle {
 
 type Job = (VerifiedSnapshot, oneshot::Sender<ApplyOutcome>);
 
-thread_local! {
-    /// Where the last panic on this (client) thread happened, from the hook.
-    static PANIC_AT: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
-/// Called by a panic hook on `CLIENT_THREAD`: `location` (already reduced to
-/// what is safe to log) goes into the `managed_client_failed` line that the
-/// client writes once the panic has unwound. Never the panic payload.
-pub fn note_panic_location(location: String) {
-    let _ = PANIC_AT.try_with(|at| *at.borrow_mut() = Some(location));
-}
-
-/// Takes the location noted on this thread, if any.
-pub fn take_panic_location() -> Option<String> {
-    PANIC_AT
-        .try_with(|at| at.borrow_mut().take())
-        .ok()
-        .flatten()
-}
-
 /// Starts the `managed-apply` and `managed-client` threads.
 pub fn spawn(
     config: ClientConfig,
@@ -609,16 +588,13 @@ impl Client {
         let retry_in_ms = delay.as_millis() as u64;
         self.status
             .disconnected(CLIENT_FAILED, now_ms() + retry_in_ms);
-        let mut fields = json!({ "reason": "panic", "retry_in_ms": retry_in_ms });
-        if let Some(location) = take_panic_location() {
-            fields["location"] = json!(location);
-        }
-        // The sink is the gateway's; a panic in it must not end the thread
-        // (nor leave its location for the next crash's line).
+        // The panic's location is in the hook's own line, written as it
+        // happened. The sink is the gateway's; a panic in it must not end
+        // the thread.
+        let fields = json!({ "reason": "panic", "retry_in_ms": retry_in_ms });
         let _ = catch_unwind(AssertUnwindSafe(|| {
             (self.events)(EventLevel::Error, "managed_client_failed", fields)
         }));
-        let _ = take_panic_location();
         delay
     }
 
