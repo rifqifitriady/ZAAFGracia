@@ -5,16 +5,13 @@ import contextlib
 import hashlib
 import json
 import os
-import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -26,9 +23,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from fake_node import FakeNode, hello
 from oidc_issuer import AUDIENCE, FakeIssuer, SigningKey
+from pgcluster import PgServer, create_database, drop_database, postgres_17
 from pki import TestCa
-from psycopg import sql
-from psycopg.conninfo import make_conninfo
 
 from gateway_control.app import create_app
 from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
@@ -73,107 +69,37 @@ def fake_gatewayd(tmp_path: Path) -> Callable[[str], Path]:
 # --- PostgreSQL 17 -------------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class PgServer:
-    admin_dsn: str
-    started_here: bool = False  # True for the throwaway cluster this session started (Unix socket only)
-
-    def dsn(self, dbname: str) -> str:
-        return make_conninfo(self.admin_dsn, dbname=dbname)
-
-    def admin(self) -> psycopg.Connection:
-        return psycopg.connect(self.admin_dsn, autocommit=True, connect_timeout=10)
-
-
-def _require_17(server: PgServer) -> None:
-    with server.admin() as conn:
-        row = conn.execute("SHOW server_version_num").fetchone()
-    assert row is not None
-    if int(row[0]) // 10000 != 17:
-        pytest.fail(f"PostgreSQL 17 is required; the test server reports server_version_num {row[0]}", pytrace=False)
-
-
-def _pg_bin() -> Path | None:
-    if os.environ.get("PG_BIN"):
-        return Path(os.environ["PG_BIN"])
-    found = shutil.which("initdb")
-    return Path(found).parent if found else None
-
-
 @pytest.fixture(scope="session")
 def pg() -> Iterator[PgServer]:
     """GATEWAY_CONTROL_TEST_DSN (CI), else a throwaway cluster from initdb on a private Unix socket."""
-    dsn = os.environ.get("GATEWAY_CONTROL_TEST_DSN")
-    if dsn:
-        server = PgServer(dsn)
-        _require_17(server)
+    with postgres_17() as server:
         yield server
-        return
-    bin_dir = _pg_bin()
-    if bin_dir is None or not (bin_dir / "initdb").is_file():
-        pytest.fail(
-            "PostgreSQL 17 not found. Install it (macOS: `brew install postgresql@17`, then "
-            '`export PG_BIN="$(brew --prefix postgresql@17)/bin"`) or set GATEWAY_CONTROL_TEST_DSN.',
-            pytrace=False,
-        )
-    # Unix socket paths are limited to about 104 bytes on macOS: keep the directory short.
-    root = Path(tempfile.mkdtemp(prefix="gcpg-", dir="/tmp"))
-    data, sockets = root / "data", root / "sock"
-    sockets.mkdir(mode=0o700)
-    try:
-        subprocess.run(
-            [bin_dir / "initdb", "-D", data, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--no-locale"],
-            check=True, capture_output=True, timeout=120,
-        )
-        subprocess.run(
-            [bin_dir / "pg_ctl", "-D", data, "-l", root / "server.log", "-w", "-t", "60",
-             "-o", f"-c listen_addresses='' -c unix_socket_directories={sockets} -c fsync=off", "start"],
-            check=True, capture_output=True, timeout=90,
-        )
-        server = PgServer(f"host={sockets} port=5432 user=postgres dbname=postgres", started_here=True)
-        _require_17(server)
-        yield server
-    finally:
-        subprocess.run([bin_dir / "pg_ctl", "-D", data, "-m", "immediate", "-w", "stop"], capture_output=True, timeout=60)
-        shutil.rmtree(root, ignore_errors=True)
-
-
-def _create_db(server: PgServer, template: str) -> str:
-    name = "gc_" + uuid.uuid4().hex[:16]
-    with server.admin() as conn:
-        conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(name), sql.Identifier(template)))
-    return name
-
-
-def _drop_db(server: PgServer, name: str) -> None:
-    with server.admin() as conn:
-        conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
 
 
 @pytest.fixture(scope="session")
 def migrated_template(pg: PgServer) -> Iterator[str]:
     """A database with every migration applied; each test clones it."""
-    name = _create_db(pg, "template0")
+    name = create_database(pg, "template0")
     with psycopg.connect(pg.dsn(name), autocommit=True) as conn:
         migrate(conn, load_migrations())
     yield name
-    _drop_db(pg, name)
+    drop_database(pg, name)
 
 
 @pytest.fixture
 def database(pg: PgServer, migrated_template: str) -> Iterator[str]:
     """DSN of a fresh, migrated database."""
-    name = _create_db(pg, migrated_template)
+    name = create_database(pg, migrated_template)
     yield pg.dsn(name)
-    _drop_db(pg, name)
+    drop_database(pg, name)
 
 
 @pytest.fixture
 def empty_database(pg: PgServer) -> Iterator[str]:
     """DSN of a fresh database with no schema at all."""
-    name = _create_db(pg, "template0")
+    name = create_database(pg, "template0")
     yield pg.dsn(name)
-    _drop_db(pg, name)
+    drop_database(pg, name)
 
 
 # --- fake OIDC issuer ----------------------------------------------------------------------------
