@@ -809,3 +809,42 @@ def test_runtime_shows_no_drift_while_an_apply_runs(env) -> None:
     assert answers[0].json()["state"] == "active"
     after = client.get("/api/console/runtime").json()
     assert after["runtime"]["flags"]["drift"] is False and after["apply"] == {"enabled": True, "reason": None}
+
+
+def test_an_operation_id_of_another_kind_is_a_conflict(apply_env) -> None:
+    """Task 4 review M4: an id is replayed only by the route that ran it."""
+    client = apply_env[0]
+    uid = op_id()
+    assert post_apply(client, edit_draft(client, rename_first_route), operation_id=uid).status_code == 200
+    adopt = post_adopt(client, 1, operation_id=uid)
+    assert adopt.status_code == 409 and adopt.json()["code"] == "operation_conflict"
+    history_id = client.get("/api/console/history").json()["entries"][-1]["history_id"]
+    rollback = post_rollback(client, history_id, 1, operation_id=uid)
+    assert rollback.status_code == 409 and rollback.json()["code"] == "operation_conflict"
+    assert post_apply(client, 2, operation_id=uid).status_code == 200  # the same route still replays
+
+
+def test_a_poll_settles_a_deferred_reconcile(env) -> None:
+    """Task 4 review M3: an operation reconcile could not settle is 409 while it waits, then its outcome."""
+    import time
+
+    client = env.client
+    client.app.state.services.apply.applier.close()
+    old = env.live.read_bytes()
+    changed = copy.deepcopy(EXAMPLE)
+    rename_first_route(changed)
+    new = serialise(changed)
+    crashed = op_id()
+    AuditLog(env.state).append({
+        "kind": "apply", "phase": "started", "operation_id": crashed, "user": "admin", "draft_version": 2,
+        "history_id": None, "sha_before": sha256_hex(old), "sha_after": sha256_hex(new), "generation_before": 1,
+    })
+    env.live.write_bytes(new)
+    env.gateway.last_reload = {"at_ms": int(time.time() * 1000) - 600_000, "trigger": "admin", "result": "ok",
+                               "problems": []}
+    client = env.restart()
+    waiting = client.get(f"/api/console/apply/{crashed}")
+    assert waiting.status_code == 409 and waiting.json()["code"] == "apply_in_progress"
+    env.gateway._load()  # the interrupted reload published
+    done = client.get(f"/api/console/apply/{crashed}")
+    assert done.status_code == 200 and (done.json()["state"], done.json()["code"]) == ("active", "interrupted")

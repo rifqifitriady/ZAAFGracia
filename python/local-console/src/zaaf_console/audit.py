@@ -36,7 +36,7 @@ REFUSED = "refused"
 RECORD_FIELDS = frozenset({
     "kind", "phase", "state", "code", "operation_id", "user", "draft_version", "history_id",
     "sha_before", "sha_after", "generation_before", "generation_after", "file_reverted", "durable",
-    "problems", "problem_count", "http_status", "duration_ms",
+    "problems", "problem_count", "http_status", "duration_ms", "acknowledge_restart",
 })
 PROBLEM_FIELDS = frozenset({"code", "pointer"})
 MAX_TEXT = 256  # identifiers, codes, shas and JSON pointers; anything longer is likely a value

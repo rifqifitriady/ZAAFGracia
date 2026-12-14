@@ -96,8 +96,9 @@ def _if_match(request: Request) -> int:
     return int(match.group(1))
 
 
-async def _replay_or_claim(svc: Any, operation_id: str) -> dict[str, Any] | None:
-    """§1: a stored outcome is answered as is (200). §2: the same operation still in flight is 409.
+async def _replay_or_claim(svc: Any, operation_id: str, kind: str) -> dict[str, Any] | None:
+    """§1: a stored outcome is answered as is (200), by the route that ran it (another kind of operation with
+    that id is 409 `operation_conflict`, Task 4 review M4). §2: the same operation still in flight is 409.
 
     Otherwise the operation is claimed (in flight from here, before re-auth, `gatewayd check` and the reload),
     and the caller must release it in `finally`. A request refused later is released and not stored."""
@@ -105,6 +106,9 @@ async def _replay_or_claim(svc: Any, operation_id: str) -> dict[str, Any] | None
     await applier.reconcile()  # a dangling `started` record becomes an outcome before anyone looks it up
     stored = await run_in_threadpool(applier.stored_outcome, operation_id)
     if stored is not None:
+        if stored.get("kind") != kind:
+            raise Problem(409, "operation_conflict", "This operation id was used for another kind of operation.",
+                          errors=[])
         return stored
     if not applier.claim(operation_id):
         raise Problem(409, "apply_in_progress", "This operation is still running.", errors=[])
@@ -184,7 +188,7 @@ async def apply(request: Request, session: Annotated[Session, Depends(active_ses
     started = time.monotonic()
     svc = _apply_services(request)
     body = await _body(request, ApplyBody)
-    if (stored := await _replay_or_claim(svc, body.operation_id)) is not None:
+    if (stored := await _replay_or_claim(svc, body.operation_id, "apply")) is not None:
         return stored
     try:
         return await _apply_claimed(request, svc, session, body, started)
@@ -217,9 +221,10 @@ async def apply_result(request: Request, operation_id: str) -> dict[str, Any]:
     applier = svc.apply.applier
     if (stored := applier.result(operation_id)) is not None:
         return stored
+    if not applier.busy():
+        await applier.reconcile()  # settles a deferred interrupted operation once the evidence is there (M3)
     if applier.in_flight(operation_id):
         raise Problem(409, "apply_in_progress", "This operation is still running.", errors=[])
-    await applier.reconcile()
     stored = await run_in_threadpool(applier.stored_outcome, operation_id)
     if stored is None:
         raise unknown
@@ -231,7 +236,7 @@ async def rollback(request: Request, session: Annotated[Session, Depends(active_
     started = time.monotonic()
     svc = _apply_services(request)
     body = await _body(request, RollbackBody)
-    if (stored := await _replay_or_claim(svc, body.operation_id)) is not None:
+    if (stored := await _replay_or_claim(svc, body.operation_id, "rollback")) is not None:
         return stored
     try:
         return await _rollback_claimed(request, svc, session, body, started)
@@ -302,7 +307,7 @@ async def adopt_live(request: Request, session: Annotated[Session, Depends(activ
     started = time.monotonic()
     svc = _apply_services(request)
     body = await _body(request, AdoptBody)
-    if (stored := await _replay_or_claim(svc, body.operation_id)) is not None:
+    if (stored := await _replay_or_claim(svc, body.operation_id, "adopt")) is not None:
         return stored
     try:
         return await _adopt_claimed(request, svc, session, body, started)

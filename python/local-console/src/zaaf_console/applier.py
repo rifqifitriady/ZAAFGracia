@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from zaaf_console.admin_client import AdminClient, AdminError, AdminResponse
+from zaaf_console.admin_client import RELOAD_TIMEOUT, AdminClient, AdminError, AdminResponse
 from zaaf_console.apply_file import (
     MAX_CONFIG_BYTES,
     Applied,
@@ -54,6 +54,9 @@ RETRY_DELAY = 2.0
 VERIFY_WINDOW = 10.0
 POLL_INTERVAL = 1.0
 RESULTS_KEPT = 64
+# A reload whose console stopped still runs to its end in gatewayd (it never watches the client); after this
+# long since the `started` record it has either finished (and stamped `last_reload`) or never ran (Task 4 M3).
+RELOAD_BOUND_MS = int(RELOAD_TIMEOUT * 1000)
 AUDIT_PROBLEMS_KEPT = PROBLEMS_KEPT
 # admin.rs: 409 `reload_in_progress` (another reload, or a timed-out prepare still running) and
 # 503 `busy` (connection limit, answered without reading the request). Neither reloaded anything.
@@ -180,6 +183,7 @@ class Applier:
         # state for this process, and every later operation tries to save it first.
         self._pending_applied: Applied | None = None
         self._tasks: set[asyncio.Task[Any]] = set()  # critical sections that outlive a cancelled caller (I2)
+        self._unsettled: str | None = None  # a dangling operation reconcile could not settle yet (M3)
 
     def close(self) -> None:
         if self._lock_fd >= 0:
@@ -229,7 +233,7 @@ class Applier:
 
     def in_flight(self, operation_id: str) -> bool:
         """True while that operation is claimed or runs (U3-api-contract §2: 409 `apply_in_progress`, not 404)."""
-        return self._running == operation_id or operation_id in self._claimed
+        return self._running == operation_id or operation_id in self._claimed or self._unsettled == operation_id
 
     def claim(self, operation_id: str) -> bool:
         """Registers an operation the API accepted, before its slow steps (re-auth hashing, `gatewayd check`,
@@ -305,6 +309,14 @@ class Applier:
         if not task.cancelled():
             task.exception()  # retrieved: a caller that stopped waiting must not leave it "never retrieved"
 
+    def _replay(self, operation_id: str, kind: str) -> dict[str, Any] | None:
+        """The stored outcome of `operation_id`, if it was an operation of this kind; another kind is a conflict
+        (Task 4 review M4: an adopt must never replay an apply, with empty bytes as the new base)."""
+        stored = self._results.get(operation_id)
+        if stored is not None and stored.get("kind") != kind:
+            raise ApplyRefused(409, "operation_conflict", "This operation id was used for another kind of operation.")
+        return stored
+
     def _store(self, operation_id: str, result: dict[str, Any]) -> None:
         self._results[operation_id] = result
         while len(self._results) > RESULTS_KEPT:
@@ -323,7 +335,7 @@ class Applier:
         """"Adopt live file": the live bytes become the applied revision (after an outside edit or a failed revert).
 
         A stored outcome for `operation_id` is replayed (with the bytes that were adopted)."""
-        if (stored := self._results.get(operation_id)) is not None:
+        if (stored := self._replay(operation_id, "adopt")) is not None:
             return stored, self._adopted.get(operation_id, b"")
 
         async def body() -> tuple[dict[str, Any], bytes]:
@@ -335,7 +347,9 @@ class Applier:
         return await self._exclusive(operation_id, body)
 
     async def _adopt_locked(self, operation_id: str, user: str, expected_seq: int) -> tuple[dict[str, Any], bytes]:
-        await self._reconcile_once()
+        # Adopt is the operator saying "the live file is the truth": an operation reconcile could not settle yet
+        # is closed as `unknown` first, so it can never be reverted over the adopted file later.
+        await self._reconcile_once(force=True)
         try:
             applied = self._current_applied()
             seq = applied.seq if applied is not None else 0
@@ -367,11 +381,13 @@ class Applier:
     # --- apply / rollback ----------------------------------------------------------------------
 
     async def run(self, op: Operation) -> dict[str, Any]:
-        if (stored := self._results.get(op.operation_id)) is not None:
+        if (stored := self._replay(op.operation_id, op.kind)) is not None:
             return stored
 
         async def body() -> dict[str, Any]:
             await self._reconcile_once()
+            if self._unsettled is not None:
+                raise ApplyRefused(409, "apply_in_progress", "An interrupted operation is still settling; try again.")
             result = await self._run_locked(op)
             self._store(op.operation_id, result)
             return result
@@ -617,6 +633,7 @@ class Applier:
             "kind": op.kind, "phase": phase, "operation_id": op.operation_id, "user": op.user,
             "draft_version": op.draft_version, "history_id": op.history_id,
             "sha_before": run.old_sha, "sha_after": run.new_sha, "generation_before": run.generation_before,
+            "acknowledge_restart": op.acknowledge_restart,  # reconcile closes an interrupted one as restart_pending
         }
 
     def _close_refused(self, run: _Run, refused: ApplyRefused) -> None:
@@ -684,48 +701,98 @@ class Applier:
 
     # --- restart reconciliation ----------------------------------------------------------------
 
-    async def _reconcile_once(self) -> None:
-        """Closes a `started` record left by a console that stopped mid-operation (spec §3.3), as `interrupted`."""
+    async def _reconcile_once(self, *, force: bool = False) -> None:
+        """Closes a `started` record left by a console that stopped mid-operation (spec §3.3), as `interrupted`,
+        from what the gateway and the live file show. When that cannot be told yet (status unreachable, or the
+        interrupted reload may still publish) it is deferred: the operation stays in flight and the next call
+        tries again. `force` (adopt) closes such a record as `unknown` instead."""
         if self._reconciled:
             return
-        self._reconciled = True
         try:
             latest = _dangling_started(self._audit)
         except (ValueError, KeyError, TypeError, AttributeError, OSError):
             _log.exception("The audit log could not be read; a dangling operation was not reconciled.")
+            self._reconciled = True
             return
         if latest is None:
+            self._reconciled, self._unsettled = True, None
             return
-        status = await self._status_or_none() or {}
-        active, generation = status.get("config_sha256"), status.get("generation")
-        try:
-            live = self._live.read()
-        except ApplyFileError:
-            live = None
-        live_sha = sha256_hex(live) if live is not None else None
-        before, after = latest.get("sha_before"), latest.get("sha_after")
-        if live is not None and live_sha == after and active == after:
-            state = "active"
-            try:
-                applied = self._current_applied()
-                if applied is not None and applied.sha256 != after:
-                    now = self._now_ms()
-                    write_applied(self._state_dir, Applied(
-                        applied.seq + 1, after, self._history.save(live, now),
-                        generation if _is_int(generation) else None, now, "ok",
-                    ))
-            except ApplyFileError:
-                _log.exception("The applied state could not be brought up to date after an interrupted apply.")
-        elif live_sha == before and active == before:
-            state = "rejected"
-        else:
-            state = "unknown"
+        settled = await self._settle_interrupted(latest)
+        if settled is None and not force:
+            self._unsettled = latest.get("operation_id") if isinstance(latest.get("operation_id"), str) else None
+            return
+        state, reverted, generation = settled or ("unknown", False, None)
         keys = ("kind", "operation_id", "user", "draft_version", "history_id", "sha_before", "sha_after", "generation_before")
         self._audit_finish({
             **{k: latest.get(k) for k in keys}, "phase": "finished", "state": state, "code": "interrupted",
-            "generation_after": generation if state == "active" and _is_int(generation) else None,
-            "file_reverted": False, "durable": None, "problems": [], "problem_count": 0,
+            "generation_after": generation, "file_reverted": reverted, "durable": None, "problems": [],
+            "problem_count": 0,
         }, [])
+        self._reconciled, self._unsettled = True, None
+
+    async def _settle_interrupted(self, started: dict[str, Any]) -> tuple[str, bool, int | None] | None:
+        """(state, file_reverted, generation_after) for an interrupted operation, or None when it cannot be told yet."""
+        status = await self._status_or_none()
+        if status is None:
+            return None  # deferred: never a guessed outcome while the gateway does not answer
+        active, generation = status.get("config_sha256"), status.get("generation")
+        generation = generation if _is_int(generation) else None
+        try:
+            live: bytes | None = self._live.read()
+        except ApplyFileError:
+            live = None
+        live_sha = sha256_hex(live) if live is not None else None
+        before, after = started.get("sha_before"), started.get("sha_after")
+        if live is not None and live_sha == after and active == after:
+            self._record_interrupted(after, live, generation, "ok")
+            return "active", False, generation
+        if live_sha == before and active == before:
+            return "rejected", False, None  # nothing was written, or it was already put back
+        if live is None or live_sha != after or active != before or before == after:
+            return "unknown", False, None
+        # The live file holds the new bytes and the runtime the old ones.
+        if started.get("acknowledge_restart") is True:
+            self._record_interrupted(after, live, None, "restart_pending")
+            return "restart_pending", False, None
+        started_ms = started.get("ts_ms")
+        ran_and_failed = _is_int(started_ms) and self._ran_and_failed_since(status, started_ms)
+        too_late = _is_int(started_ms) and self._now_ms() - started_ms >= RELOAD_BOUND_MS
+        if not (ran_and_failed or too_late):
+            return None  # deferred: the interrupted reload may still publish the new bytes
+        return self._revert_interrupted(before, after)
+
+    def _record_interrupted(self, sha: str, live: bytes, generation: int | None, status: str) -> None:
+        """applied.json for an interrupted write that is now known to be live (or written, restart pending)."""
+        try:
+            applied = self._current_applied()
+            if applied is not None and (applied.sha256 != sha or applied.status != status):
+                now = self._now_ms()
+                seq = applied.seq if applied.sha256 == sha else applied.seq + 1
+                self._save_applied(Applied(seq, sha, self._history.save(live, now), generation, now, status), [])
+        except ApplyFileError:
+            _log.exception("The applied state could not be brought up to date after an interrupted apply.")
+
+    def _revert_interrupted(self, before: str, after: str) -> tuple[str, bool, int | None]:
+        """The interrupted reload ran and failed, or can no longer run: put the old bytes back from history."""
+        try:
+            entry = next((e for e in self._history.list() if e.sha256 == before), None)
+            old = self._history.load(entry.history_id) if entry is not None else None
+        except ApplyFileError:
+            entry, old = None, None
+        if entry is None or old is None:
+            return "unknown", False, None
+        try:
+            self._live.replace(old, expected_sha256=after)
+        except ApplyFileError:
+            try:
+                applied = self._current_applied()
+            except ApplyFileError:
+                applied = None
+            if applied is not None:
+                self._save_applied(Applied(applied.seq, applied.sha256, entry.history_id, applied.generation_seen,
+                                           applied.applied_at_ms, "inconsistent"), [])
+            return "inconsistent", False, None
+        return "rejected", True, None
 
 
 def _dangling_started(audit: AuditLog) -> dict[str, Any] | None:

@@ -188,7 +188,7 @@ def test_append_accepts_every_record_field(tmp_path: Path) -> None:
         "history_id": "1765600000000-0123456789ab", "sha_before": "a" * 64, "sha_after": "b" * 64,
         "generation_before": 4, "generation_after": None, "file_reverted": True, "durable": False,
         "problems": [{"code": "TLS_UNAVAILABLE", "pointer": "/spec/listeners/0/tls"}], "problem_count": 1,
-        "http_status": 200, "duration_ms": 1234,
+        "http_status": 200, "duration_ms": 1234, "acknowledge_restart": False,
     }
     assert set(record) == RECORD_FIELDS
     assert {k: v for k, v in log.append(record).items() if k in record} == record
