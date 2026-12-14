@@ -52,8 +52,14 @@ impl Jitter for SplitMix {
     }
 }
 
-/// `value × U[0.9, 1.1]`, rounded.
+/// `value × U[0.9, 1.1]`, rounded. `Jitter` is a public trait, so `unit` is
+/// clamped to [0, 1] and a non-finite value counts as the midpoint.
 fn jittered(value: u64, unit: f64) -> u64 {
+    let unit = if unit.is_finite() {
+        unit.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
     (value as f64 * (0.9 + 0.2 * unit)).round() as u64
 }
 
@@ -283,7 +289,8 @@ impl EndpointState {
             if *budget == 0 {
                 self.bump();
             }
-            *budget += 1;
+            // Never above the configured budget, even for a double return.
+            *budget = budget.saturating_add(1).min(p.settings.half_open_requests);
         }
     }
 
@@ -391,7 +398,7 @@ impl EndpointState {
         cause: Cause,
         now: Instant,
     ) -> Transition {
-        p.ejections += 1;
+        p.ejections = p.ejections.saturating_add(1);
         let factor = 2u64.saturating_pow(p.ejections - 1);
         let d = p
             .settings
@@ -745,6 +752,51 @@ mod tests {
         assert!(v2 > v1, "entering half-open is a change");
         assert!(e.take_half_open(t0 + ms(1_000)).is_some());
         assert!(e.version() > v2, "the last unit excludes the endpoint");
+    }
+
+    #[test]
+    fn the_ejection_count_saturates_instead_of_overflowing() {
+        let e = endpoint(health(None, Some(passive(1, 1_000, 10_000, 1)), 100));
+        let t0 = Instant::now();
+        eject(&e, None, t0);
+        let t1 = t0 + ms(10_000);
+        let unit = e.take_half_open(t1).unwrap();
+        e.lock().passive.as_mut().unwrap().ejections = u32::MAX;
+        assert_eq!(
+            eject(&e, Some(unit), t1),
+            10_000,
+            "capped at max_ejection_ms"
+        );
+        assert_eq!(e.lock().passive.as_ref().unwrap().ejections, u32::MAX);
+    }
+
+    #[test]
+    fn a_returned_unit_never_lifts_the_budget_above_half_open_requests() {
+        let e = endpoint(health(None, Some(passive(1, 1_000, 10_000, 1)), 100));
+        let t0 = Instant::now();
+        eject(&e, None, t0);
+        let t1 = t0 + ms(1_000);
+        let unit = e.take_half_open(t1).unwrap();
+        e.return_half_open(unit);
+        e.return_half_open(unit);
+        assert!(e.take_half_open(t1).is_some());
+        assert_eq!(e.take_half_open(t1), None, "a double return adds no unit");
+    }
+
+    #[test]
+    fn a_non_finite_or_out_of_range_jitter_value_is_clamped() {
+        assert_eq!(jittered(1_000, f64::NAN), 1_000, "NaN counts as 0.5");
+        assert_eq!(jittered(1_000, f64::INFINITY), 1_000);
+        assert_eq!(jittered(1_000, f64::NEG_INFINITY), 1_000);
+        assert_eq!(jittered(1_000, -3.0), 900);
+        assert_eq!(jittered(1_000, 7.0), 1_100);
+        let e = EndpointState::new(
+            "api",
+            "10.0.0.1:80",
+            health(None, Some(passive(1, 1_000, 10_000, 1)), 100),
+            Fixed::new(&[f64::NAN]),
+        );
+        assert_eq!(eject(&e, None, Instant::now()), 1_000);
     }
 
     #[test]
