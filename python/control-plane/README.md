@@ -333,13 +333,16 @@ The node side (bootstrap, identity rotation, NACK codes, reconnects) is describe
 
 ## Node registration
 
-Admins of a deployment set register its nodes. Every change is audited (`node_identity.create`,
-`node_identity.update`, `node_identity.delete`); the description never reaches the audit log.
+Only a global admin registers a node (`POST`); a set admin gets 403, even for its own set. Node
+ids are one namespace across sets and the registration decides which set's config a node runs, so
+a set admin could otherwise claim another team's node. Admins of the node's set read, describe and
+delete it. Every change is audited (`node_identity.create`, `node_identity.update`,
+`node_identity.delete`); the description never reaches the audit log.
 
 | Method and path | Notes |
 |---|---|
 | `GET /api/v1/node-identities?set_id=&after=&limit=` | nodes of the sets where you are admin; `limit` ≤ 500 (default 100), `next_after` |
-| `POST /api/v1/node-identities` | `{node_id, set_id, description?}` → 201; 409 `node_identity_exists` |
+| `POST /api/v1/node-identities` | global admin; `{node_id, set_id, description?}` → 201; 409 `node_identity_exists` |
 | `GET /api/v1/node-identities/{node_id}` | 404 `node_identity_not_found` |
 | `PUT /api/v1/node-identities/{node_id}` | `{set_id, description}`; another `set_id` is 409 `node_identity_set_immutable` |
 | `DELETE /api/v1/node-identities/{node_id}` | 204; the node's live stream is closed, and it keeps serving its active config |
