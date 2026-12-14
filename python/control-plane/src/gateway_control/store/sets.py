@@ -39,8 +39,12 @@ async def get(conn: Connection, set_id: UUID) -> DeploymentSet | None:
 
 
 async def lock(conn: Connection, set_id: UUID) -> None:
-    """Row lock on the set for the rest of the transaction (publish serialisation)."""
-    await conn.execute("SELECT id FROM deployment_sets WHERE id = %s FOR UPDATE", (set_id,))
+    """Row lock on the set for the rest of the transaction (publish serialisation).
+
+    FOR NO KEY UPDATE conflicts with itself, so publishes of one set run one at a time, but not with
+    the FOR KEY SHARE lock every foreign-key check to the set takes: draft, validation and audit
+    writes on the set do not wait for a publish to commit."""
+    await conn.execute("SELECT id FROM deployment_sets WHERE id = %s FOR NO KEY UPDATE", (set_id,))
 
 
 async def all_sets(conn: Connection) -> list[DeploymentSet]:
