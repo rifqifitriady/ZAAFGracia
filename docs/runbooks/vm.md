@@ -11,16 +11,17 @@ Supported: Ubuntu 24.04 LTS (OpenSSL 3, glibc 2.39), amd64 or arm64, with system
    tar -xzf zaaf-gracia-<version>-linux-<arch>.tar.gz
    sudo ./zaaf-gracia-<version>-linux-<arch>/deploy/vm/install.sh
    ```
-4. Check: `systemctl status gatewayd` shows `active (running)`; `journalctl -u gatewayd` has one `{"event":"ready"}` line.
+4. Check: `systemctl status gatewayd` shows `active (running)`; `journalctl -u gatewayd` has one `{"event":"ready"}` line. The unit is `Type=notify`: systemd marks it active only after that line, so a start that never reaches it fails after 60 s.
 
 `install.sh` is idempotent. It creates the system user and group `gateway` (no login), installs the binary to `/opt/zaaf-gracia/releases/<version>/gatewayd` and points `/opt/zaaf-gracia/current` at it, creates `/etc/gateway` (0750 `root:gateway`) and `/var/lib/gateway`, seeds `/etc/gateway/gateway.json` (0640) from `examples/standalone/gateway-minimal.json` only if it does not exist, runs `gatewayd check`, installs `/etc/systemd/system/gatewayd.service`, enables it and restarts it. `--no-start` skips the restart.
 
 ## Configure
 
-- Edit `/etc/gateway/gateway.json` (keep owner `root:gateway`, mode 0640), then `sudo systemctl reload gatewayd`. A rejected config leaves the running one in place; `systemctl reload` reports the failure and `journalctl -u gatewayd` shows the problems.
-- Listener, `admin.socket_path` or `telemetry.metrics_address` changes need `sudo systemctl restart gatewayd` (`RESTART_REQUIRED`).
+- Edit `/etc/gateway/gateway.json` (keep owner `root:gateway`, mode 0640), then `sudo systemctl reload gatewayd`. The unit runs `gatewayd reload --socket /run/gateway/admin.sock`, which applies the file atomically without dropping connections; old generations drain for up to 60 s. A rejected config (invalid, or a restart-only change) leaves the running one in place: `systemctl reload` fails and prints the problem codes and JSON pointers, which `journalctl -u gatewayd` also holds. `sudo kill -HUP $(systemctl show -p MainPID --value gatewayd)` triggers the same reload without a report.
+- A reload does not carry rate-limit buckets, JWKS caches or Lua state into the new generation (planned as V6b): they start empty. Validate a candidate first with `gatewayd check --config FILE`.
+- Listener, `admin.socket_path` or `telemetry.metrics_address` changes, and certificate or key rotation, need `sudo systemctl restart gatewayd` (a reload answers `RESTART_REQUIRED`). A restart takes about 55 s even when idle (see Stop below).
 - Use absolute paths for `tls.certificate_file`, `tls.private_key_file`, `tls.ca_file` and `plugin_root` (the unit runs with working directory `/`). Lua bundles shipped in the tarball are at `/opt/zaaf-gracia/current/plugins/lua`.
-- Keep `admin.socket_path` at `/run/gateway/admin.sock`: the unit creates `/run/gateway` (0750 `gateway:gateway`) and `ExecReload` uses that path.
+- Keep `admin.socket_path` at `/run/gateway/admin.sock`: the unit creates `/run/gateway` (`RuntimeDirectory`, 0750 `gateway:gateway`) and `ExecReload` uses that path. The gateway creates the socket with mode 0660, group `gateway`; anyone in that group can read status and trigger reloads, so add only trusted operators.
 - Ports below 1024 need a capability. Add a drop-in with `sudo systemctl edit gatewayd`:
   ```ini
   [Service]
@@ -30,10 +31,14 @@ Supported: Ubuntu 24.04 LTS (OpenSSL 3, glibc 2.39), amd64 or arm64, with system
 
 ## Operate
 
-- Status: `sudo -u gateway /opt/zaaf-gracia/current/gatewayd status --socket /run/gateway/admin.sock` (members of group `gateway` may run it; exit 3 means unreachable or no permission).
-- Metrics: `curl http://127.0.0.1:9090/metrics` (loopback by default).
-- Logs: `journalctl -u gatewayd`. Access log lines include `client_ip`, which is personal data: set journald retention to your policy.
-- Stop: `systemctl stop` sends SIGTERM; in-flight requests drain for up to 60 s, and systemd kills after 75 s.
+- Status: `sudo -u gateway /opt/zaaf-gracia/current/gatewayd status --socket /run/gateway/admin.sock` (members of group `gateway` may run it; exit 3 means unreachable or no permission). It prints the generation, readiness, the config SHA-256 and the last reload; add `--output json` for the version and the full status. `curl --unix-socket /run/gateway/admin.sock http://gatewayd/health/ready` answers 200 when ready and 503 with `reasons` otherwise.
+- Metrics: `curl http://127.0.0.1:9090/metrics` (Prometheus text, no authentication; `telemetry.metrics_address` is loopback in the shipped examples). A non-loopback address logs `METRICS_EXPOSED`; if you expose it, restrict it with a firewall. A busy port stops the start with `METRICS_UNAVAILABLE` (exit 3).
+- Logs: `journalctl -u gatewayd` holds stderr: one JSON access-log line per request (schema 1) plus event lines (`starting`, `ready`, `reload`, `generation_drained`). `telemetry.log_level` (`error`, `warn`, `info`, `debug`) selects which requests are logged; a reload applies a new level. Access log lines include `client_ip`, which is personal data: set journald retention to your policy.
+- Stop: `systemctl stop` sends SIGTERM. The gateway reports not ready, then always waits the full 55 s grace period (60 s at most), even when idle; systemd kills after 75 s. SIGINT stops at once without draining.
+
+## Managed configuration (console)
+
+`install.sh` does not create a separate directory for a console-managed config. A deployment where the local console writes the live file (console plan U3) can use `/etc/gateway/managed/` (mode 2750, owned by the console user, group `gateway`), put `gateway.json` there (0640, console user and group `gateway`), point `ExecStartPre` and `ExecStart` at it with a drop-in (`sudo systemctl edit gatewayd`) and add the console user to group `gateway` (it then reaches `/etc/gateway` and the admin socket). This is documented, not packaged; the installer option is a follow-up.
 
 ## Remove
 
