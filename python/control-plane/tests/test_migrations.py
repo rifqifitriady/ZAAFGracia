@@ -145,11 +145,12 @@ def _set(conn: psycopg.Connection) -> uuid.UUID:
     return row[0]
 
 
-def _revision(conn: psycopg.Connection, set_id: uuid.UUID, generation: int) -> None:
+def _revision(conn: psycopg.Connection, set_id: uuid.UUID, generation: int, document: bytes | None = None, sha: bytes | None = None) -> None:
+    document = document if document is not None else b'{"generation":%d}' % generation
     conn.execute(
         """INSERT INTO revisions (set_id, generation, content_sha256, document, published_by, draft_version)
            VALUES (%s, %s, %s, %s, 'test', 1)""",
-        (set_id, generation, hashlib.sha256(str(generation).encode()).digest(), b"{}"),
+        (set_id, generation, sha if sha is not None else hashlib.sha256(document).digest(), document),
     )
 
 
@@ -204,3 +205,32 @@ def test_one_global_and_one_set_override_per_subject(database: str) -> None:
         for scope in (None, set_id):
             with pytest.raises(psycopg.errors.UniqueViolation):
                 conn.execute(insert, (scope,))
+
+
+# --- hardening that cannot be added after release (M5) -------------------------------------------
+
+
+def test_a_set_cannot_be_renamed_or_re_keyed(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        name = conn.execute("SELECT name FROM deployment_sets WHERE id = %s", (set_id,)).fetchone()
+        assert name is not None
+        with pytest.raises(psycopg.errors.RestrictViolation, match="immutable"):
+            conn.execute("UPDATE deployment_sets SET name = 'renamed' WHERE id = %s", (set_id,))
+        with pytest.raises(psycopg.errors.RestrictViolation, match="immutable"):
+            conn.execute("UPDATE deployment_sets SET id = gen_random_uuid() WHERE id = %s", (set_id,))
+        conn.execute("UPDATE deployment_sets SET name = name WHERE id = %s", (set_id,))  # a no-op is not a rename
+        conn.execute("UPDATE deployment_sets SET created_at = now() WHERE id = %s", (set_id,))
+        assert conn.execute("SELECT name FROM deployment_sets WHERE id = %s", (set_id,)).fetchone() == name
+
+
+def test_a_revision_sha_must_be_the_sha256_of_its_document(database: str) -> None:
+    document = b'{"routes":[]}'
+    with connect(database) as conn:
+        set_id = _set(conn)
+        for wrong in (hashlib.sha256(b"other").digest(), b"\x00" * 32):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                _revision(conn, set_id, 1, document, wrong)
+        _revision(conn, set_id, 1, document)
+        stored = conn.execute("SELECT content_sha256 = sha256(document) FROM revisions WHERE set_id = %s", (set_id,)).fetchone()
+        assert stored == (True,)
