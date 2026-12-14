@@ -682,11 +682,11 @@ def test_a_temporary_nack_is_resent_with_a_doubling_backoff_until_an_ack(
     node = connect_node(running)
     snapshot = node.snapshot()
     waits = []
-    for code in ("RELOAD_BUSY", "PREPARE_TIMEOUT", "RELOAD_BUSY", "PREPARE_TIMEOUT"):
+    for code in ("RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY", "RELOAD_BUSY", "NOT_READY"):
         node.send(nack("edge-1", snapshot, code))
         waits.append(resent_after(node, snapshot.revision.snapshot_id))
     # 0.25, 0.5, 1.0, then capped at 1.0 (each measured from the NACK, so a little more).
-    for wait, expected in zip(waits, (0.25, 0.5, 1.0, 1.0), strict=True):
+    for wait, expected in zip(waits, (0.25, 0.5, 1.0, 1.0, 1.0), strict=True):
         assert expected - 0.05 <= wait < expected + 0.6, waits
     node.send(apply_result("edge-1", snapshot))
     node.no_snapshot(1.5)
