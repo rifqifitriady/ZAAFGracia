@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -234,3 +235,80 @@ def test_policies_run_before_plugins(start_gateway, echo, port, tmp_path, jwks, 
     r = get(gw, token, "/fail")
     assert r.status_code == 500
     assert r.json()["code"] == "plugin_failed"
+
+
+def lua_pool_resets(gw) -> list[dict]:
+    resets = []
+    for line in gw.log_path.read_text().splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue  # a line still being written
+        if event.get("event") == "state_reset" and event.get("kind") == "lua_pool":
+            resets.append(event)
+    return resets
+
+
+def test_a_reload_shares_the_lua_executor_until_a_bundle_changes(start_gateway, echo, port, tmp_path):
+    """V6b: an unchanged reload keeps the executor (no `lua_pool` reset); a
+    changed bundle script starts a new one that runs the new code, and the
+    reload reports one `lua_pool` reset."""
+    root = tmp_path / "bundles"
+    write_bundle(root, "tag", set_header("x-tag", "v1"))
+    up = echo()
+    config = with_plugin(make_config(port, [backend("echo", up.address)]), str(root), "tag")
+    gw = start_gateway(config)
+
+    def tag() -> list[str]:
+        r = httpx.get(f"{gw.url}/api/x", headers=HOST)
+        assert r.status_code == 200, r.text
+        return [v for k, v in upstream_headers(r) if k == "x-tag"]
+
+    assert tag() == ["v1"]
+
+    status, body = gw.admin("POST", "/v1/reload")
+    assert status == 200 and body["generation"] == 2, body
+    assert tag() == ["v1"]
+    assert lua_pool_resets(gw) == [], "an unchanged reload shares the executor"
+    # The janitor drops generation 1, which shared the executor (and prunes
+    # series): generation 2 keeps a working executor.
+    wait_for_event(gw, "generation_drained", generation=1)
+    assert tag() == ["v1"]
+
+    write_bundle(root, "tag", set_header("x-tag", "v2"))
+    status, body = gw.admin("POST", "/v1/reload")
+    assert status == 200 and body["generation"] == 3, body
+    assert tag() == ["v2"], "the new generation runs the new bundle code"
+    resets = lua_pool_resets(gw)
+    assert [r["id"] for r in resets] == ["lua_executor"], resets
+    # Dropping generation 2, the last holder of the replaced executor, joins
+    # its idle threads at once: nothing is detached, and generation 3 runs.
+    wait_for_event(gw, "generation_drained", generation=2)
+    assert tag() == ["v2"]
+    assert log_events(gw, "lua_worker_detached") == []
+
+
+def log_events(gw, event: str) -> list[dict]:
+    found = []
+    for line in gw.log_path.read_text().splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue  # a line still being written
+        if parsed.get("event") == event:
+            found.append(parsed)
+    return found
+
+
+def wait_for_event(gw, event: str, **fields) -> dict:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        for parsed in log_events(gw, event):
+            if all(parsed.get(k) == v for k, v in fields.items()):
+                return parsed
+        time.sleep(0.1)
+    raise AssertionError(f"no {event} {fields} line")

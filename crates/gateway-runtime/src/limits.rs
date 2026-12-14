@@ -3,11 +3,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pingora::http::RequestHeader;
 
-/// Process-wide cap on concurrently handled requests (`limits.max_in_flight`).
-#[derive(Debug)]
+/// Process-wide count of concurrently handled requests. The limit comes from
+/// the snapshot each request pins (`limits.max_in_flight`), so a reload that
+/// changes it applies to the next request without a restart.
+#[derive(Debug, Default)]
 pub struct InFlight {
     current: AtomicU64,
-    max: u64,
 }
 
 /// Releases its slot when dropped, i.e. when the request context ends.
@@ -15,16 +16,14 @@ pub struct InFlight {
 pub struct InFlightPermit(Arc<InFlight>);
 
 impl InFlight {
-    pub fn new(max: u64) -> Arc<Self> {
-        Arc::new(Self {
-            current: AtomicU64::new(0),
-            max,
-        })
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
     }
 
-    pub fn try_acquire(self: &Arc<Self>) -> Option<InFlightPermit> {
+    /// Takes a slot if fewer than `max` are in use.
+    pub fn try_acquire(self: &Arc<Self>, max: u64) -> Option<InFlightPermit> {
         let previous = self.current.fetch_add(1, Ordering::AcqRel);
-        if previous >= self.max {
+        if previous >= max {
             self.current.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
@@ -59,14 +58,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn permits_are_bounded_and_released_on_drop() {
-        let limit = InFlight::new(2);
-        let a = limit.try_acquire().unwrap();
-        let _b = limit.try_acquire().unwrap();
-        assert!(limit.try_acquire().is_none());
-        assert_eq!(limit.current(), 2);
+    fn permits_are_bounded_by_the_callers_limit_and_released_on_drop() {
+        let limit = InFlight::new();
+        let a = limit.try_acquire(2).unwrap();
+        let _b = limit.try_acquire(2).unwrap();
+        assert!(limit.try_acquire(2).is_none());
+        // A reload that raises the limit applies to the next request.
+        let c = limit.try_acquire(3).unwrap();
+        assert_eq!(limit.current(), 3);
         drop(a);
-        assert!(limit.try_acquire().is_some());
+        drop(c);
+        assert!(limit.try_acquire(2).is_some());
     }
 
     #[test]
