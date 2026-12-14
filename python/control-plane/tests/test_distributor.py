@@ -46,9 +46,14 @@ def payments(database: str) -> str:
 def test_reported_revisions_parse_strictly() -> None:
     assert sessions.parse_epoch("12") == 12
     assert [sessions.parse_epoch(t) for t in ("", "0", "01", "-1", "9223372036854775808", "１")] == [None] * 6
-    good = pb.Revision(snapshot_id="s/2/3", epoch="2", generation=3, payload_sha256=b"x" * 32)
-    assert sessions.revision_of(good) == (2, 3, b"x" * 32)
-    assert sessions.revision_of(pb.Revision(snapshot_id="s", epoch="2", generation=3, payload_sha256=b"x")) == (None, None, None)
+    mine, other = UUID(int=1), UUID(int=2)
+    good = pb.Revision(snapshot_id=f"{mine}/2/3", epoch="2", generation=3, payload_sha256=b"x" * 32)
+    assert sessions.revision_of(good, mine) == (2, 3, b"x" * 32)
+    nothing = (None, None, None)
+    assert sessions.revision_of(pb.Revision(snapshot_id=f"{mine}/2/3", epoch="2", generation=3, payload_sha256=b"x"), mine) == nothing
+    # Only a revision of the node's own set counts (review MF1): another set's, or no set prefix.
+    for snapshot_id in (f"{other}/2/3", f"{mine}x/2/3", str(mine), "s/2/3", ""):
+        assert sessions.revision_of(pb.Revision(snapshot_id=snapshot_id, epoch="2", generation=3, payload_sha256=b"x" * 32), mine) == nothing
 
 
 # --- refusals (spec §5.2) ------------------------------------------------------------------------
@@ -379,7 +384,9 @@ def test_hello_ack_and_heartbeats_fill_the_status_row(
     monkeypatch.setattr(status, "SEEN_FLUSH_SECONDS", 0.2)
     publish_document(database, payments, doc(1))
     running = start_distributor()
-    reported = pb.Revision(source_id=f"control-plane:{payments}", epoch="3", generation=7, snapshot_id="x", payload_sha256=b"r" * 32)
+    reported = pb.Revision(
+        source_id=f"control-plane:{payments}", epoch="3", generation=7, snapshot_id=f"{payments}/3/7", payload_sha256=b"r" * 32
+    )
     node = connect_node(running, active=reported)
     snapshot = node.snapshot()
     assert rows(database, "SELECT reported_epoch, reported_generation, reported_sha256 FROM node_status") == [(3, 7, b"r" * 32)]
@@ -391,6 +398,29 @@ def test_hello_ack_and_heartbeats_fill_the_status_row(
     execute(database, "UPDATE node_status SET last_seen_at = '2000-01-01Z'")
     node.send(heartbeat(1))
     wait_until(lambda: rows(database, "SELECT last_seen_at > now() - interval '1 minute' FROM node_status") == [(True,)])
+
+
+def test_a_revision_of_another_set_is_never_recorded_for_this_one(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    """Review MF1 / N-1: a node moved from `orders` to `payments` reports `orders`' revision until it
+    restarts. It must not raise `payments`' fence nor show as `payments`' active revision."""
+    orders = insert_set(database, "orders")
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    old = pb.Revision(source_id=f"control-plane:{orders}", epoch="9", generation=4, snapshot_id=f"{orders}/9/4", payload_sha256=b"o" * 32)
+    node = connect_node(running, active=old)
+    snapshot = node.snapshot()
+    query = "SELECT reported_epoch, reported_generation, reported_sha256, active_epoch, active_generation, active_sha256 FROM node_status"
+    assert rows(database, query) == [(None,) * 6]
+    refused = pb.ApplyResult(
+        node_id="edge-1", attempted_snapshot_id=snapshot.revision.snapshot_id, status=pb.APPLY_STATUS_NACK,
+        errors=[pb.ApplyError(code="SOURCE_CHANGED", pointer="/revision/source_id", message="m")],
+    )
+    refused.active_revision.CopyFrom(old)
+    node.send(pb.NodeMessage(apply_result=refused))
+    wait_until(lambda: rows(database, "SELECT last_result FROM node_status") == [("nack",)])
+    assert rows(database, query) == [(None,) * 6]
 
 
 def test_a_snapshot_is_never_sent_twice_on_one_stream(

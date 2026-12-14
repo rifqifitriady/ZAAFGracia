@@ -35,7 +35,7 @@ class StatusWriter:
                     payload_formats=[storable_text(name[:128]) for name in list(hello.supported_payload_formats)[:16]],
                     cert_serial=session.peer.serial,
                     cert_not_after=session.peer.not_after,
-                    reported=revision_of(hello.active_revision if hello.HasField("active_revision") else None),
+                    reported=revision_of(hello.active_revision if hello.HasField("active_revision") else None, session.set_id),
                 )
         except psycopg.errors.ForeignKeyViolation:
             return False
@@ -50,7 +50,7 @@ class StatusWriter:
             await status_store.compatibility(conn, session.node_id, missing)
 
     async def result(self, session: Session, snapshot: SetSnapshot, result: pb.ApplyResult) -> None:
-        active = revision_of(result.active_revision if result.HasField("active_revision") else None)
+        active = revision_of(result.active_revision if result.HasField("active_revision") else None, session.set_id)
         ack = result.status == pb.APPLY_STATUS_ACK
         async with self.db.connection() as conn, conn.transaction():
             await status_store.result(
