@@ -42,7 +42,7 @@ from zaaf_console.apply_file import (
     sha256_hex,
     write_applied,
 )
-from zaaf_console.audit import MAX_TEXT, AuditLog
+from zaaf_console.audit import PROBLEMS_KEPT, AuditLog, audit_problems
 from zaaf_console.files import parse_json
 from zaaf_console.restart_check import restart_required
 
@@ -54,7 +54,7 @@ RETRY_DELAY = 2.0
 VERIFY_WINDOW = 10.0
 POLL_INTERVAL = 1.0
 RESULTS_KEPT = 64
-AUDIT_PROBLEMS_KEPT = 50
+AUDIT_PROBLEMS_KEPT = PROBLEMS_KEPT
 # admin.rs: 409 `reload_in_progress` (another reload, or a timed-out prepare still running) and
 # 503 `busy` (connection limit, answered without reading the request). Neither reloaded anything.
 RETRYABLE = frozenset({"reload_in_progress", "busy"})
@@ -94,6 +94,8 @@ class Operation:
     draft_version: int | None = None
     history_id: str | None = None  # rollback: the revision being restored
     acknowledge_restart: bool = False
+    # Rollback: the applied seq the user reviewed (If-Match), checked again under the lock.
+    expected_seq: int | None = None
 
 
 @dataclass
@@ -150,9 +152,11 @@ class Applier:
         retry_delay: float = RETRY_DELAY,
         verify_window: float = VERIFY_WINDOW,
         poll_interval: float = POLL_INTERVAL,
+        lock_fd: int | None = None,
     ) -> None:
-        # First: a second console on the same state dir must fail before it touches anything.
-        self._lock_fd = _exclusive_lock(state_dir / LOCK_FILE)
+        # First: a second console on the same state dir must fail before it touches anything. The app takes
+        # the lock itself (`acquire_state_lock`) before it creates History, which removes stale temp files.
+        self._lock_fd = lock_fd if lock_fd is not None else acquire_state_lock(state_dir)
         self._state_dir = state_dir
         self._live = live
         self._admin = admin
@@ -168,6 +172,7 @@ class Applier:
         self._results: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._adopted: dict[str, bytes] = {}  # adopt replays return the adopted bytes too
         self._running: str | None = None
+        self._started_at = 0.0  # time.monotonic() when the running operation took the lock (duration_ms)
         self._reconciled = False
 
     def close(self) -> None:
@@ -185,6 +190,24 @@ class Applier:
         """True while that operation runs (U3-api-contract §2: 409 `apply_in_progress`, not 404)."""
         return self._running == operation_id
 
+    def stored_outcome(self, operation_id: str) -> dict[str, Any] | None:
+        """The stored outcome from memory, else rebuilt from the audit log (after a restart or eviction).
+
+        Blocking (reads the audit log): call it from a worker thread. A result rebuilt from the audit log has
+        what the record holds: problems keep code and pointer (message \"\"), warnings are empty, and an
+        `inconsistent` result names no revision (`applied.json` does)."""
+        if (stored := self._results.get(operation_id)) is not None:
+            return stored
+        record = self._audit.find_outcome(operation_id)
+        return None if record is None else result_from_record(record)
+
+    async def reconcile(self) -> None:
+        """Startup reconcile (spec §3.3): close a `started` record a stopped console left, once."""
+        if self._reconciled:
+            return
+        async with self._lock:
+            await self._reconcile_once()
+
     def _store(self, operation_id: str, result: dict[str, Any]) -> None:
         self._results[operation_id] = result
         while len(self._results) > RESULTS_KEPT:
@@ -193,6 +216,9 @@ class Applier:
 
     def _now_ms(self) -> int:
         return int(self._clock() * 1000)
+
+    def _duration_ms(self) -> int:
+        return max(0, int((time.monotonic() - self._started_at) * 1000))
 
     # --- adopt ---------------------------------------------------------------------------------
 
@@ -205,7 +231,7 @@ class Applier:
         if self._lock.locked():
             raise ApplyRefused(409, "apply_in_progress", "Another apply or rollback is running.")
         async with self._lock:
-            self._running = operation_id
+            self._running, self._started_at = operation_id, time.monotonic()
             try:
                 result, data = await self._adopt_locked(operation_id, user, expected_seq)
             finally:
@@ -236,7 +262,8 @@ class Applier:
         warnings: list[dict[str, Any]] = []
         audit_id = self._audit_finish(
             {"kind": "adopt_base", "phase": "single", "operation_id": operation_id, "user": user,
-             "sha_before": applied.sha256 if applied is not None else None, "sha_after": sha},
+             "sha_before": applied.sha256 if applied is not None else None, "sha_after": sha,
+             "http_status": 200, "duration_ms": self._duration_ms()},
             warnings,
         )
         result = {"operation_id": operation_id, "kind": "adopt", "sha256": sha, "audit_id": audit_id, "warnings": warnings}
@@ -250,7 +277,7 @@ class Applier:
         if self._lock.locked():
             raise ApplyRefused(409, "apply_in_progress", "Another apply or rollback is running.")
         async with self._lock:
-            self._running = op.operation_id
+            self._running, self._started_at = op.operation_id, time.monotonic()
             try:
                 await self._reconcile_once()
                 result = await self._run_locked(op)
@@ -290,8 +317,10 @@ class Applier:
             applied = read_applied(self._state_dir)
         except ApplyFileError as error:
             raise _refused(error) from None
+        if op.expected_seq is not None and op.expected_seq != (applied.seq if applied is not None else 0):
+            raise ApplyRefused(412, "version_conflict", "Another apply or rollback happened since you looked.")
         if applied is not None and applied.status == "inconsistent":
-            revision = f"history/{applied.history_id}.json" if applied.history_id else "the last applied revision"
+            revision = f"revision {applied.history_id}" if applied.history_id else "the last applied revision"
             raise ApplyRefused(
                 409, "inconsistent", f"A previous revert failed. Restore {revision} to the live file, then adopt it.",
             )
@@ -493,10 +522,9 @@ class Applier:
         audit_id = self._audit_finish({
             **self._record(run, "finished"),
             "state": state, "code": code, "generation_after": generation_after, "file_reverted": reverted,
-            "durable": run.durable,
-            "problems": [{"code": p["code"][:MAX_TEXT], "pointer": p["pointer"][:MAX_TEXT]}
-                         for p in problems[:AUDIT_PROBLEMS_KEPT]],
-            "problem_count": len(problems),
+            "durable": run.durable, **audit_problems(problems),
+            # Once the file is written the answer is 200 whatever the state (spec §3.2).
+            "http_status": 200, "duration_ms": self._duration_ms(),
         }, run.warnings)
         return {
             "operation_id": run.op.operation_id, "kind": run.op.kind, "state": state, "code": code,
@@ -514,11 +542,11 @@ class Applier:
             return
         self._reconciled = True
         try:
-            latest = next(self._audit.records(), None)
-        except ValueError:
+            latest = _dangling_started(self._audit)
+        except (ValueError, KeyError, TypeError, AttributeError, OSError):
             _log.exception("The audit log could not be read; a dangling operation was not reconciled.")
             return
-        if latest is None or latest.get("phase") != "started":
+        if latest is None:
             return
         status = await self._status_or_none() or {}
         active, generation = status.get("config_sha256"), status.get("generation")
@@ -552,9 +580,42 @@ class Applier:
         }, [])
 
 
-def _exclusive_lock(path: Path) -> int:
+def _dangling_started(audit: AuditLog) -> dict[str, Any] | None:
+    """The newest apply/rollback `started` record that no `finished` record closed, else None.
+
+    Other records (`reauth_failed`, `apply_refused`, `adopt_base`) can follow a dangling `started`, so the
+    newest line is not enough. One operation runs at a time, so only the newest `started` can be open."""
+    finished: set[Any] = set()
+    for record in audit.records():
+        if record.get("phase") == "finished":
+            finished.add(record.get("operation_id"))
+        elif record.get("phase") == "started" and record.get("kind") in ("apply", "rollback"):
+            return None if record.get("operation_id") in finished else record
+    return None
+
+
+def result_from_record(record: dict[str, Any]) -> dict[str, Any]:
+    """An outcome rebuilt from its audit record, in the shape `run` / `adopt_live` returned."""
+    if record.get("kind") == "adopt_base":
+        return {"operation_id": record.get("operation_id"), "kind": "adopt", "sha256": record.get("sha_after"),
+                "audit_id": record.get("seq"), "warnings": []}
+    state = record.get("state")
+    problems = record.get("problems") if isinstance(record.get("problems"), list) else []
+    return {
+        "operation_id": record.get("operation_id"), "kind": record.get("kind"), "state": state,
+        "code": record.get("code"), "draft_version": record.get("draft_version"),
+        "sha256": record.get("sha_after"), "previous_sha256": record.get("sha_before"),
+        "generation": {"before": record.get("generation_before"), "after": record.get("generation_after")},
+        "changed": None, "warnings": [],
+        "problems": [{"code": p.get("code", ""), "pointer": p.get("pointer", ""), "message": ""} for p in problems],
+        "file_reverted": record.get("file_reverted") is True, "audit_id": record.get("seq"),
+        "restore_history_id": None,
+    }
+
+
+def acquire_state_lock(state_dir: Path) -> int:
     """`flock` on STATE_DIR/apply.lock for the process lifetime: one console per state dir."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = os.open(state_dir / LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:

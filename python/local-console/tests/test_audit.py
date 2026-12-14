@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from zaaf_console.audit import AuditLog
+from zaaf_console.audit import RECORD_FIELDS, AuditLog, audit_problems
 
 
 def test_audit_chain_rotation_and_tamper_detection(tmp_path: Path) -> None:
@@ -188,5 +188,25 @@ def test_append_accepts_every_record_field(tmp_path: Path) -> None:
         "history_id": "1765600000000-0123456789ab", "sha_before": "a" * 64, "sha_after": "b" * 64,
         "generation_before": 4, "generation_after": None, "file_reverted": True, "durable": False,
         "problems": [{"code": "TLS_UNAVAILABLE", "pointer": "/spec/listeners/0/tls"}], "problem_count": 1,
+        "http_status": 200, "duration_ms": 1234,
     }
+    assert set(record) == RECORD_FIELDS
     assert {k: v for k, v in log.append(record).items() if k in record} == record
+
+
+def test_audit_problems_caps_truncates_and_drops_messages() -> None:
+    problems = [{"code": 7, "pointer": "/p/" + "x" * 300, "message": "value 10.0.0.1"} for _ in range(120)]
+    stored = audit_problems([*problems, "not a dict"])
+    assert stored["problem_count"] == 120 and len(stored["problems"]) == 50
+    assert stored["problems"][0] == {"code": "7", "pointer": ("/p/" + "x" * 300)[:256]}
+    assert audit_problems(None) == {"problems": [], "problem_count": 0}
+
+
+def test_find_outcome_finds_an_adopt_but_never_a_refusal(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path)
+    log.append({"kind": "adopt_base", "phase": "single", "operation_id": "ad-1", "sha_after": "a" * 64})
+    log.append({"kind": "apply_refused", "phase": "single", "operation_id": "op-1", "code": "live_config_drift"})
+    log.append({"kind": "apply", "phase": "started", "operation_id": "op-2"})
+    assert log.find_outcome("ad-1")["kind"] == "adopt_base"
+    assert log.find_outcome("op-1") is None  # a refused request is evaluated again, never replayed
+    assert log.find_outcome("op-2") is None  # still running (or dangling until reconciled)

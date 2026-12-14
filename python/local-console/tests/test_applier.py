@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -690,3 +691,144 @@ def test_adopt_replays_its_stored_outcome(env) -> None:
 
     first, data, again, again_data, stored, seq = scenario(env, body)
     assert again is first and stored is first and again_data == data == serialise(BASE) and seq == 1
+
+
+# --- Task 5: rollback seq under the lock, outcomes after a restart, startup reconcile, shared lock ---
+
+
+def test_a_rollback_with_a_stale_applied_seq_is_refused_under_the_lock(env) -> None:
+    async def body(applier, gw, live_path, state):
+        await applier.run(op(2, doc("a")))
+        rollback = Operation("rb-1", "rollback", "admin", serialise(BASE), history_id=None, expected_seq=0)
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(rollback)
+        return error.value.code, error.value.status, live_path.read_bytes()
+
+    code, status, written = scenario(env, body)
+    assert (code, status) == ("version_conflict", 412) and written == serialise(doc("a"))
+
+
+def test_stored_outcomes_come_from_the_audit_log_after_a_restart(env) -> None:
+    sock, live_path, state = env
+
+    async def first_console(applier, gw, live_path, state):
+        applied = await applier.run(op(2, doc("a")))
+        live_path.write_bytes(serialise(doc("by hand")))
+        gw._load()
+        adopted, _ = await applier.adopt_live(operation_id="ad-1", user="admin", expected_seq=1)
+        return applied, adopted
+
+    applied, adopted = scenario(env, first_console)
+    second = make_applier(sock, live_path, state)
+    try:
+        replayed_apply, replayed_adopt = second.stored_outcome("op-2"), second.stored_outcome("ad-1")
+        missing = second.stored_outcome("op-9")
+    finally:
+        second.close()
+    assert missing is None
+    same = ("operation_id", "kind", "state", "code", "draft_version", "sha256", "previous_sha256", "generation",
+            "file_reverted", "audit_id")
+    assert {k: replayed_apply[k] for k in same} == {k: applied[k] for k in same}
+    assert replayed_apply["problems"] == [] and replayed_apply["warnings"] == []
+    assert {k: replayed_adopt[k] for k in ("operation_id", "kind", "sha256", "audit_id")} == {
+        k: adopted[k] for k in ("operation_id", "kind", "sha256", "audit_id")
+    }
+
+
+def test_replayed_problems_keep_code_and_pointer(env) -> None:
+    sock, live_path, state = env
+
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [problem(422, "CONFIG_INVALID", errors=[{"code": "E", "pointer": "/spec", "message": "m"}])]
+        return await applier.run(op(2, doc("a")))
+
+    scenario(env, body)
+    second = make_applier(sock, live_path, state)
+    try:
+        replayed = second.stored_outcome("op-2")
+    finally:
+        second.close()
+    assert replayed["state"] == "rejected" and replayed["problems"] == [{"code": "E", "pointer": "/spec", "message": ""}]
+
+
+def test_reconcile_can_run_before_any_operation(env) -> None:
+    sock, live_path, state = env
+    base_sha = sha256_hex(serialise(BASE))
+    AuditLog(state).append({"kind": "apply", "phase": "started", "operation_id": "op-crashed", "user": "admin",
+                            "draft_version": 1, "history_id": None, "sha_before": base_sha,
+                            "sha_after": "c" * 64, "generation_before": 1})
+
+    async def body(applier, gw, live_path, state):
+        await applier.reconcile()
+        await applier.reconcile()  # once only
+        return applier.stored_outcome("op-crashed")
+
+    outcome = scenario(env, body)
+    assert (outcome["state"], outcome["code"]) == ("rejected", "interrupted")
+    assert [r["phase"] for r in audit_lines(state) if r["operation_id"] == "op-crashed"] == ["started", "finished"]
+
+
+def test_an_applier_can_take_a_lock_acquired_first(env) -> None:
+    from zaaf_console.applier import acquire_state_lock
+
+    sock, live_path, state = env
+    fd = acquire_state_lock(state)
+    with pytest.raises(ApplyFileError) as error:
+        acquire_state_lock(state)
+    assert error.value.code == "state_dir_in_use"
+    applier = make_applier(sock, live_path, state, lock_fd=fd)
+    applier.close()
+    os.close(acquire_state_lock(state))  # close released it
+
+
+def test_reconcile_finds_a_dangling_started_record_behind_other_records(env) -> None:
+    """Task 4 review I4: a reauth_failed or apply_refused written after the crash must not hide it."""
+    sock, live_path, state = env
+    base_sha = sha256_hex(serialise(BASE))
+    audit = AuditLog(state)
+    audit.append({"kind": "apply", "phase": "started", "operation_id": "op-old", "user": "admin",
+                  "sha_before": base_sha, "sha_after": "d" * 64})
+    audit.append({"kind": "apply", "phase": "finished", "state": "rejected", "operation_id": "op-old"})
+    audit.append({"kind": "apply", "phase": "started", "operation_id": "op-crashed", "user": "admin",
+                  "draft_version": 1, "history_id": None, "sha_before": base_sha,
+                  "sha_after": "c" * 64, "generation_before": 1})
+    audit.append({"kind": "reauth_failed", "phase": "single", "user": "admin", "http_status": 403})
+    audit.append({"kind": "apply_refused", "phase": "single", "operation_id": "op-x", "code": "busy"})
+
+    async def body(applier, gw, live_path, state):
+        await applier.reconcile()
+        return applier.stored_outcome("op-crashed")
+
+    outcome = scenario(env, body, audit=audit)
+    assert (outcome["state"], outcome["code"]) == ("rejected", "interrupted")
+    phases = [(r["operation_id"], r["phase"]) for r in audit_lines(state) if r.get("operation_id") in ("op-old", "op-crashed")]
+    assert phases == [("op-old", "started"), ("op-old", "finished"), ("op-crashed", "started"), ("op-crashed", "finished")]
+
+
+def test_reconcile_leaves_a_closed_log_alone(env) -> None:
+    sock, live_path, state = env
+    audit = AuditLog(state)
+    audit.append({"kind": "apply", "phase": "started", "operation_id": "op-1", "user": "admin"})
+    audit.append({"kind": "apply", "phase": "finished", "state": "active", "operation_id": "op-1"})
+    audit.append({"kind": "reauth_failed", "phase": "single", "user": "admin"})
+
+    async def body(applier, gw, live_path, state):
+        await applier.reconcile()
+        return len(audit_lines(state))
+
+    assert scenario(env, body, audit=audit) == 3
+
+
+def test_outcome_records_carry_http_status_and_duration(env) -> None:
+    """Task 4 review M6 / spec §3.5: every outcome record says what HTTP answered and how long it took."""
+    async def body(applier, gw, live_path, state):
+        await applier.run(op(2, doc("a")))
+        live_path.write_bytes(serialise(doc("by hand")))
+        gw._load()
+        await applier.adopt_live(operation_id="ad-1", user="admin", expected_seq=1)
+        return audit_lines(state)
+
+    lines = scenario(env, body)
+    closing = [r for r in lines if r["phase"] in ("finished", "single")]
+    assert [(r["kind"], r["http_status"]) for r in closing] == [("apply", 200), ("adopt_base", 200)]
+    assert all(type(r["duration_ms"]) is int and r["duration_ms"] >= 0 for r in closing)
