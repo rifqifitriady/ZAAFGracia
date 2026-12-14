@@ -10,7 +10,7 @@ Tanggal: 12 Desember 2026. Konsep logo dibuat sesuai permintaan pengguna dengan 
 
 Pita menyimbolkan aliran request; Z menegaskan nama ZAAF, sedangkan ruang negatif gerbang menghubungkan bentuk dengan API Gateway. Ungu–biru–cyan adalah aksen logo; palet kontrol UI tetap mengikuti [design system](../ui/DESIGN_SYSTEM.md).
 
-Output PNG berlatar gelap, bukan file vektor atau aset transparan. Wordmark generatif mendekati sans modern; belum merupakan komposisi font DT Flow aktual. Versi produksi perlu wordmark dari font sebenarnya serta pengujian monochrome, ukuran kecil, favicon dan background terang/gelap. Tidak ada klaim pemeriksaan merek atau keunikan hukum.
+Output PNG berlatar gelap, bukan file vektor atau aset transparan. (Pembaruan 14 Desember 2026: `assets/brand/zaaf-gracia-logo.png` dan mark 128 px konsol kini berlatar transparan: alpha dihitung dari jarak warna ke latar hitam, tepi di-unpremultiply, dan bayangan gelap di dalam lipatan pita tetap opak; favicon konsol dibuat dari mark itu.) Wordmark generatif mendekati sans modern; belum merupakan komposisi font DT Flow aktual. Versi produksi perlu wordmark dari font sebenarnya serta pengujian monochrome, ukuran kecil, favicon dan background terang/gelap. Tidak ada klaim pemeriksaan merek atau keunikan hukum.
 
 Dibuat dengan image generation bawaan, bukan fallback CLI. Sumber gambar asli tetap disimpan; salinan konsep berada dalam project. Referensi pengguna: codex-clipboard-702c41d6-b2e7-4669-945b-d5a6a9981645.png, dipakai untuk arah gaya dan tidak disalin sebagai bentuk logo.
 

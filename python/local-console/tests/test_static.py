@@ -75,3 +75,16 @@ def test_symlinks_out_of_dist_are_not_followed(make_client, dist: Path, tmp_path
     (dist / "assets" / "leak.txt").symlink_to(tmp_path / "secret.txt")
     response = make_client(static_dir=dist).get("/assets/leak.txt")
     assert "outside" not in response.text
+
+
+def test_favicons_at_the_root_are_served_as_images(make_client, dist: Path) -> None:
+    # Vite copies public/ (favicon.ico, favicon-32.png, apple-touch-icon.png) to the root of dist/.
+    (dist / "favicon.ico").write_bytes(b"\x00\x00\x01\x00")
+    (dist / "favicon-32.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    client = make_client(static_dir=dist)
+    ico = client.get("/favicon.ico")
+    png = client.get("/favicon-32.png")
+    assert (ico.status_code, ico.content) == (200, b"\x00\x00\x01\x00")
+    assert (png.status_code, png.content) == (200, b"\x89PNG\r\n\x1a\n")
+    assert ico.headers["content-type"].startswith("image/")
+    assert png.headers["content-type"] == "image/png"
