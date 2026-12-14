@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
 from gateway_control.audit import audited, write
-from gateway_control.problems import Problem, parse_if_match, read_json
+from gateway_control.problems import Problem, if_match_of, parse_if_match, read_json
 from gateway_control.rbac import SetAccess, set_access
 from gateway_control.services import get_services
 from gateway_control.store import drafts as drafts_store
@@ -40,17 +40,14 @@ def _canonical(document: dict[str, Any]) -> bytes:
     try:
         data = canonical_bytes(document)
     except ValueError:
+        # The JSON parser already refused invalid Unicode and over-long integers; what json.dumps
+        # still refuses is a non-finite number (NaN, infinity, an exponent past float range) or an
+        # integer too long to write.
         raise Problem(422, "request_invalid", "The request body is not valid.",
-                      errors=[{"code": "number_invalid", "pointer": "/document", "message": "the document must not contain NaN, infinity, huge numbers or text that is not Unicode"}]) from None
+                      errors=[{"code": "number_invalid", "pointer": "/document", "message": "the document must not contain NaN, infinity or a number too large to write"}]) from None
     if len(data) > MAX_DOCUMENT_BYTES:
         raise Problem(413, "document_too_large", "The document is larger than 4 MiB.")
     return data
-
-
-def _if_match(request: Request) -> str | None:
-    """Repeated If-Match headers are one list (RFC 9110 §5.3), which parse_if_match refuses."""
-    values = request.headers.getlist("if-match")
-    return ", ".join(values) if values else None
 
 
 @router.get("/deployment-sets/{set_id}/draft")
@@ -81,7 +78,7 @@ async def put_draft(request: Request, access: SetAccess = Depends(set_access("ed
     set_id = access.deployment_set.id
     entry = access.audit_entry(request, "draft.update")
     async with audited(services.db, entry):
-        expected = parse_if_match(_if_match(request))
+        expected = parse_if_match(if_match_of(request))
         entry.details["draft_version"] = expected
         body = await read_json(request, DraftBody)
         data = _canonical(body.document)

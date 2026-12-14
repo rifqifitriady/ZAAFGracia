@@ -11,9 +11,10 @@ from uuid import UUID
 
 import pytest
 from conftest import create_set, example_document, execute, insert_set, put_draft, rows, run_app
+from fastapi import Request
 from fastapi.testclient import TestClient
 
-from gateway_control.problems import Problem, parse_if_match
+from gateway_control.problems import Problem, if_match_of, parse_if_match
 from gateway_control.store import validations as validations_store
 from gateway_control.store.drafts import canonical_bytes
 from gateway_control.store.pool import Database
@@ -294,3 +295,21 @@ def test_parse_if_match_unit() -> None:
     with pytest.raises(Problem) as missing:
         parse_if_match(None)
     assert (missing.value.status, missing.value.code) == (428, "precondition_required")
+
+
+@pytest.mark.parametrize("body", [b'{"document": {"x": NaN}}', b'{"document": {"x": -Infinity}}', b'{"document": {"x": 1e400}}'])
+def test_a_number_json_cannot_write_names_only_numeric_causes(setup: tuple[TestClient, str, dict[str, str]], body: bytes) -> None:
+    client, set_id, editor = setup
+    response = client.put(f"/api/v1/deployment-sets/{set_id}/draft", content=body, headers={**editor, **JSON, "If-Match": '"0"'})
+    assert response.json()["errors"] == [
+        {"code": "number_invalid", "pointer": "/document", "message": "the document must not contain NaN, infinity or a number too large to write"}
+    ]
+
+
+def test_if_match_of_joins_repeated_headers() -> None:
+    def request(*values: str) -> Request:
+        return Request({"type": "http", "headers": [(b"if-match", v.encode()) for v in values]})
+
+    assert if_match_of(request()) is None
+    assert if_match_of(request('"1"')) == '"1"'
+    assert if_match_of(request('"1"', '"2"')) == '"1", "2"'

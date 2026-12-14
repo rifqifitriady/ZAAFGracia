@@ -18,6 +18,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from gateway_control import validate as validate_module
+from gateway_control.store import audit as audit_store
 from gateway_control.store.drafts import canonical_bytes, sha256_hex
 from gateway_control.validate import GatewaydError, GatewaydRunner, Validator, ValidatorBusy
 
@@ -356,3 +357,173 @@ def test_at_most_four_checks_run_and_the_fifth_is_busy(
     busy = next(r for r in responses if r.status_code == 503)
     assert busy.json()["code"] == "validator_busy" and busy.headers["Retry-After"] == "2"
     assert max(int(p.read_text()) for p in probe.glob("max-*")) <= 4
+
+
+# --- review I1: gatewayd output that PostgreSQL cannot store ------------------------------------
+
+
+def test_gatewayd_output_with_a_nul_is_stored_with_the_character_replaced(
+    setup: tuple[TestClient, str, dict[str, str]], database: str, private_tmp: Path
+) -> None:
+    """The real gatewayd echoes an unknown key, NUL included, in `pointer` and `message`; jsonb
+    cannot hold U+0000, so the result is stored (and returned) with U+FFFD in its place."""
+    client, set_id, editor = setup
+    document = example_document()
+    document["bad\x00key"] = 1
+    assert put_draft(client, editor, set_id, document, 0).status_code == 200
+    response = validate(client, editor, set_id)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["valid"] is False
+    [error] = body["errors"]
+    assert (error["code"], error["pointer"]) == ("UNKNOWN_FIELD", "/bad�key")
+    assert "\x00" not in error["message"] and "bad�key" in error["message"]
+    sha = sha256_hex(canonical_bytes(document))
+    assert rows(database, "SELECT encode(content_sha256, 'hex'), valid, errors FROM validations") == [(sha, False, body["errors"])]
+    assert rows(database, "SELECT result, details FROM audit_log WHERE action = 'draft.validate'") == [
+        ("invalid", {"draft_version": 1, "content_sha256": sha, "valid": False, "error_count": 1, "error_codes": ["UNKNOWN_FIELD"]})
+    ]
+    assert client.get(f"/api/v1/deployment-sets/{set_id}/draft", headers=editor).json()["validation"]["errors"] == body["errors"]
+    assert list(private_tmp.iterdir()) == []
+
+
+def test_result_errors_are_made_storable_and_capped() -> None:
+    long = "x" * 600
+    result = validate_module.GatewaydResult(1, {"errors": [
+        {"code": "A\x00", "pointer": "/k\x00\ud800\x1f", "message": "m\x00" + long},
+        {"code": long, "pointer": "/" + long, "message": "plain"},
+    ]})
+    first, second = validate_module.result_errors(result)
+    assert first == {"code": "A�", "pointer": "/k���", "message": ("m�" + long)[:512]}
+    assert (len(second["code"]), len(second["pointer"]), second["message"]) == (512, 512, "plain")
+
+
+@pytest.mark.parametrize("printed", ["gatewayd 1\\000x", "gatewayd 1\\001x", "gatewayd \\177"])
+def test_a_version_with_control_characters_is_refused(tmp_path: Path, printed: str) -> None:
+    script = tmp_path / "gatewayd-odd-version"
+    script.write_text(f"#!/bin/sh\nprintf '{printed}\\n'\n")
+    script.chmod(0o700)
+    with pytest.raises(GatewaydError) as error:
+        run(GatewaydRunner(script).version())
+    assert error.value.kind == "failed"
+
+
+# --- review M1: slots, outdated drafts, one transaction -----------------------------------------
+
+BY_INPUT = """
+config = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--config="))
+mode = open(config).read()
+if mode == "hang":
+    time.sleep(30)
+if mode == "fail":
+    sys.exit(2)
+if mode == "slow":
+    time.sleep(0.8)
+print(json.dumps({"valid": True}))
+"""
+
+
+def test_validator_slots_are_released_after_failures_and_cancellations(fake_gatewayd: Callable[[str], Path]) -> None:
+    validator = Validator(GatewaydRunner(fake_gatewayd(BY_INPUT), timeout=2.0), slot_wait=0.4)
+
+    async def scenario() -> list[Any]:
+        timeouts = await asyncio.gather(*(validator.check(b"hang") for _ in range(4)), return_exceptions=True)
+        assert [getattr(r, "kind", r) for r in timeouts] == ["timeout"] * 4
+        failures = await asyncio.gather(*(validator.check(b"fail") for _ in range(4)), return_exceptions=True)
+        assert [getattr(r, "kind", r) for r in failures] == ["failed"] * 4
+        # Four running and two waiting for a slot, all cancelled.
+        tasks = [asyncio.ensure_future(validator.check(b"hang")) for _ in range(6)]
+        await asyncio.sleep(0.2)
+        for task in tasks:
+            task.cancel()
+        cancelled = await asyncio.gather(*tasks, return_exceptions=True)
+        assert all(isinstance(r, asyncio.CancelledError) for r in cancelled)
+        # Waiters cancelled just as slots free up.
+        for delay in (0.0, 0.01, 0.05, 0.1, 0.15):
+            running = [asyncio.ensure_future(validator.check(b"fail")) for _ in range(4)]
+            waiting = [asyncio.ensure_future(validator.check(b"fail")) for _ in range(2)]
+            await asyncio.wait(running)
+            await asyncio.sleep(delay)
+            for task in waiting:
+                task.cancel()
+            await asyncio.gather(*running, *waiting, return_exceptions=True)
+        return await asyncio.gather(*(validator.check(b"slow") for _ in range(5)), return_exceptions=True)
+
+    results = run(scenario())
+    assert sum(isinstance(r, ValidatorBusy) for r in results) == 1
+    assert sum(getattr(r, "exit_code", None) == 0 for r in results) == 4
+
+
+def test_a_validation_of_an_outdated_draft_is_recorded_against_its_own_sha(
+    make_app: Callable[..., FastAPI], fake_gatewayd: Callable[[str], Path], token_for: Callable[..., dict[str, str]],
+    database: str, tmp_path: Path,
+) -> None:
+    started, edited = tmp_path / "started", tmp_path / "edited"
+    runner = GatewaydRunner(fake_gatewayd(
+        f"open({str(started)!r}, 'w').close()\n"
+        f"deadline = time.time() + 4\nwhile not os.path.exists({str(edited)!r}) and time.time() < deadline:\n    time.sleep(0.02)\n"
+        "print(json.dumps({'valid': True}))"
+    ))
+    admin, editor = token_for("root", "gc-admins"), token_for("ed", "gc-editors")
+
+    async def scenario(http: httpx2.AsyncClient) -> tuple[httpx2.Response, httpx2.Response, httpx2.Response]:
+        set_id = (await http.post("/api/v1/deployment-sets", json={"name": "payments"}, headers=admin)).json()["id"]
+        draft_url = f"/api/v1/deployment-sets/{set_id}/draft"
+        assert (await http.put(draft_url, json={"document": {"n": 1}}, headers={**editor, "If-Match": '"0"'})).status_code == 200
+
+        async def edit_while_gatewayd_runs() -> httpx2.Response:
+            while not started.exists():
+                await asyncio.sleep(0.02)
+            response = await http.put(draft_url, json={"document": {"n": 2}}, headers={**editor, "If-Match": '"1"'})
+            edited.touch()
+            return response
+
+        validated, edit = await asyncio.gather(http.post(f"{draft_url}/validate", headers=editor), edit_while_gatewayd_runs())
+        return validated, edit, await http.get(draft_url, headers=editor)
+
+    validated, edit, draft = run(run_app(make_app(runner=runner), scenario))
+    old_sha = sha256_hex(canonical_bytes({"n": 1}))
+    assert edit.status_code == 200 and edit.json()["version"] == 2
+    assert validated.status_code == 200
+    assert {k: validated.json()[k] for k in ("draft_version", "content_sha256", "valid")} == {
+        "draft_version": 1, "content_sha256": old_sha, "valid": True,
+    }
+    assert draft.json()["version"] == 2 and draft.json()["validation"] is None
+    assert rows(database, "SELECT encode(content_sha256, 'hex'), valid FROM validations") == [(old_sha, True)]
+
+
+@pytest.mark.parametrize("document", [example_document(), broken_document()], ids=["valid", "invalid"])
+def test_the_validation_row_and_its_audit_row_commit_together(
+    make_client: Callable[..., TestClient], token_for: Callable[..., dict[str, str]], database: str,
+    monkeypatch: pytest.MonkeyPatch, document: dict[str, Any],
+) -> None:
+    client = make_client(raise_server_exceptions=False)
+    set_id = create_set(client, token_for("root", "gc-admins"))
+    editor = token_for("ed", "gc-editors")
+    assert put_draft(client, editor, set_id, document, 0).status_code == 200
+    real_insert = audit_store.insert
+
+    async def failing_result_row(conn: Any, **row: Any) -> None:
+        if row["action"] == "draft.validate" and row["result"] in ("ok", "invalid"):
+            raise RuntimeError("boom")
+        await real_insert(conn, **row)
+
+    monkeypatch.setattr(audit_store, "insert", failing_result_row)
+    response = validate(client, editor, set_id)
+    assert (response.status_code, response.json()["code"]) == (500, "internal")
+    assert rows(database, "SELECT count(*) FROM validations") == [(0,)]
+    # The error row does not claim a verdict that was never stored.
+    assert rows(database, "SELECT result, details FROM audit_log WHERE action = 'draft.validate'") == [
+        ("error", {"draft_version": 1, "content_sha256": sha256_hex(canonical_bytes(document)), "problem_code": "internal"})
+    ]
+
+
+# --- review M2: one If-Match reader ---------------------------------------------------------------
+
+
+def test_repeated_if_match_headers_on_validate_are_a_list(setup: tuple[TestClient, str, dict[str, str]]) -> None:
+    client, set_id, editor = setup
+    put_draft(client, editor, set_id, example_document(), 0)
+    headers = [*editor.items(), ("If-Match", '"1"'), ("If-Match", '"1"')]
+    response = client.post(f"/api/v1/deployment-sets/{set_id}/draft/validate", headers=headers)
+    assert (response.status_code, response.json()["code"]) == (400, "if_match_invalid")
