@@ -111,3 +111,33 @@ def test_gatewayd_must_be_executable(files: dict[str, Path]) -> None:
     files["binary"].chmod(0o644)
     with pytest.raises(ConfigError, match="gatewayd.binary: must be an executable regular file"):
         parse_settings(config(files))
+
+
+BAD_HTTPS_URLS = [
+    "https://[::1",
+    "https://idp.example:99999/x",
+    "https://idp.example:0/x",
+    "https://idp.example:http/x",
+    "https://éxample..com/",
+    "https://a..b/x",
+    "https:///x",
+    "https://",
+    "https://a b/x",
+    "https://idp.example/\n",
+    "http://idp.example/x",
+]
+
+
+@pytest.mark.parametrize("url", BAD_HTTPS_URLS)
+@pytest.mark.parametrize("key", ["issuer", "discovery_url"])
+def test_bad_oidc_urls_are_refused_at_load(files: dict[str, Path], key: str, url: str) -> None:
+    oidc = {"issuer": "https://idp.example", "audience": "a", "role_claim": ["g"], key: url}
+    with pytest.raises(ConfigError, match=f"oidc.{key}: must be an https:// URL") as error:
+        parse_settings(config(files, oidc=oidc))
+    assert url == "https://" or url not in str(error.value)  # the value is never echoed
+
+
+@pytest.mark.parametrize("url", ["https://idp.example/x", "https://idp.example:8443/x", "https://[::1]:8443/x", "https://127.0.0.1/x", "https://idp.example./x"])
+def test_good_oidc_urls_are_accepted(files: dict[str, Path], url: str) -> None:
+    oidc = {"issuer": "https://idp.example", "audience": "a", "role_claim": ["g"], "discovery_url": url}
+    assert parse_settings(config(files, oidc=oidc)).oidc.discovery_url == url

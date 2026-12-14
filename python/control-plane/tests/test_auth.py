@@ -12,8 +12,11 @@ import pytest
 from conftest import FakeClock, oidc_settings
 from oidc_issuer import DISCOVERY_PATH, JWKS_PATH, REDIRECT_PATH, FakeIssuer, SigningKey, b64url, sign_token
 
+from gateway_control import auth
 from gateway_control.auth import (
     AuthenticationRequired,
+    FetchFailed,
+    IdpClient,
     IdpUnavailable,
     KeyCache,
     Principal,
@@ -361,3 +364,127 @@ def test_a_jwks_with_only_unsafe_keys_leaves_no_usable_key(issuer: FakeIssuer, c
     with pytest.raises(TokenRejected) as rejected:
         verify(verifier, sign_token({"alg": "RS256", "typ": "JWT", "kid": "rsa-1"}, {}, rsa_key))
     assert rejected.value.reason == "unknown_kid"
+
+
+# --- every IdP failure is `idp_unavailable`, never a crash (I2) ----------------------------------
+
+BAD_URLS = [
+    "https://[::1",
+    "https://éxample..com/",
+    "https://127.0.0.1:99999/x",
+    "https://127.0.0.1:0/x",
+    "https://127.0.0.1:notaport/x",
+    "https://127.0.0.1:1/x",  # nothing listens: connection refused
+    "https:///x",
+    "https://a b/x",
+    "https://",
+]
+
+
+@pytest.mark.parametrize("url", BAD_URLS)
+def test_fetch_turns_every_bad_url_into_fetch_failed(issuer: FakeIssuer, url: str) -> None:
+    with pytest.raises(FetchFailed):
+        run(IdpClient(oidc_settings(issuer)).fetch(url, 1024))
+
+
+def test_fetch_refuses_http_without_connecting(issuer: FakeIssuer) -> None:
+    with pytest.raises(FetchFailed) as failed:
+        run(IdpClient(oidc_settings(issuer)).fetch(issuer.issuer.replace("https://", "http://") + DISCOVERY_PATH, 1024))
+    assert failed.value.reason == "not_https"
+    assert issuer.fetches[DISCOVERY_PATH] == 0
+
+
+@pytest.mark.parametrize("discovery_url", BAD_URLS)
+def test_a_bad_discovery_url_only_makes_the_idp_unavailable(issuer: FakeIssuer, clock: FakeClock, rsa_key: SigningKey, discovery_url: str) -> None:
+    verifier, keys = make_verifier(issuer, clock, discovery_url=discovery_url)
+    assert run(keys.refresh()) is False
+    assert run(keys.ensure_ready()) is False
+    with pytest.raises(IdpUnavailable):
+        verify(verifier, issuer.token(rsa_key))
+
+
+@pytest.mark.parametrize(
+    "jwks_uri",
+    ["https://[::1", "https://127.0.0.1:99999/jwks", "https://éxample..com/jwks", "https:///jwks", "https://", 7, None, ["https://x"]],
+)
+def test_a_bad_jwks_uri_in_discovery_is_rejected(
+    issuer: FakeIssuer, clock: FakeClock, rsa_key: SigningKey, capsys: pytest.CaptureFixture[str], jwks_uri: Any
+) -> None:
+    issuer.discovery = {"jwks_uri": jwks_uri}
+    verifier, keys = make_verifier(issuer, clock)
+    assert run(keys.refresh()) is False
+    assert issuer.jwks_fetches == 0
+    assert '"event":"oidc_discovery_invalid"' in capsys.readouterr().err
+    with pytest.raises(IdpUnavailable):
+        verify(verifier, issuer.token(rsa_key))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"not json", b"\xff\xfe", b"[1, 2]", b'"text"', b"null", b"", b"[" * 50_000, b'{"keys": '],
+)
+def test_json_errors_in_discovery_make_the_idp_unavailable(issuer: FakeIssuer, clock: FakeClock, body: bytes) -> None:
+    issuer.raw[DISCOVERY_PATH] = body
+    _, keys = make_verifier(issuer, clock)
+    assert run(keys.refresh()) is False
+    assert run(keys.ensure_ready()) is False
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"not json", b"{}", b'{"keys": {}}', b'{"keys": "x"}', b'{"keys": [1, null, [], {"kty": 5, "kid": []}]}', b"[" * 50_000],
+)
+def test_a_malformed_jwks_never_crashes_the_cache(issuer: FakeIssuer, clock: FakeClock, rsa_key: SigningKey, body: bytes) -> None:
+    issuer.raw[JWKS_PATH] = body
+    verifier, keys = make_verifier(issuer, clock)
+    try:
+        refreshed = run(keys.refresh())
+    except Exception as error:  # noqa: BLE001
+        pytest.fail(f"refresh() raised {error!r}")
+    if not refreshed:
+        with pytest.raises(IdpUnavailable):
+            verify(verifier, issuer.token(rsa_key))
+    else:  # a well-formed but empty key list: no key matches
+        assert reason(verifier, issuer.token(rsa_key)) == "unknown_kid"
+
+
+def test_a_jwks_over_256_kib_is_rejected(issuer: FakeIssuer, clock: FakeClock, capsys: pytest.CaptureFixture[str]) -> None:
+    padding = "x" * (256 * 1024)
+    issuer.raw[JWKS_PATH] = json.dumps({"keys": [], "padding": padding}).encode()
+    _, keys = make_verifier(issuer, clock)
+    assert run(keys.refresh()) is False
+    assert keys.usable() is False
+    assert '"event":"oidc_fetch_failed"' in capsys.readouterr().err
+    issuer.raw[JWKS_PATH] = json.dumps({"keys": [], "padding": padding[:200 * 1024]}).encode()  # under the cap
+    clock.advance(30)
+    assert run(keys.refresh()) is True
+
+
+def test_a_slow_idp_times_out(issuer: FakeIssuer, clock: FakeClock, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(auth, "FETCH_TIMEOUT_SECONDS", 0.3)
+    issuer.delay = 1.5
+    _, keys = make_verifier(issuer, clock)
+    started = time.monotonic()
+    assert run(keys.refresh()) is False
+    assert time.monotonic() - started < 1.2  # gave up at the timeout, not when the IdP answered
+    assert '"reason":"unreachable"' in capsys.readouterr().err
+
+
+def test_the_fetch_timeout_is_five_seconds() -> None:
+    assert auth.FETCH_TIMEOUT_SECONDS == 5.0
+
+
+def test_a_certificate_for_another_hostname_is_refused(issuer: FakeIssuer, clock: FakeClock) -> None:
+    # The test CA issued the server certificate for 127.0.0.1 only: "localhost" must not match it.
+    _, keys = make_verifier(issuer, clock, discovery_url=issuer.issuer.replace("127.0.0.1", "localhost") + DISCOVERY_PATH)
+    assert run(keys.refresh()) is False
+    assert sum(issuer.fetches.values()) == 0
+
+
+def test_an_idp_that_fails_at_start_is_not_ready_over_http(make_client: Any, issuer: FakeIssuer, token_for: Any) -> None:
+    issuer.discovery = {"jwks_uri": "https://[::1"}
+    client = make_client()
+    ready = client.get("/health/ready")
+    assert (ready.status_code, ready.json()) == (503, {"status": "not_ready", "reasons": ["idp_unavailable"]})
+    me = client.get("/api/v1/me", headers=token_for("alice", "gc-viewers"))
+    assert (me.status_code, me.json()["code"]) == (503, "idp_unavailable")
