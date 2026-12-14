@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import stat
+import threading
 from pathlib import Path
+
+import pytest
 
 from zaaf_console.audit import AuditLog
 
@@ -96,3 +99,94 @@ def test_query_limit_is_clamped_and_kind_filters(tmp_path: Path) -> None:
     assert len(log.query(limit=10_000)) == 200
     assert len(log.query(limit=0)) == 1
     assert {r["kind"] for r in log.query(kind="rollback", limit=200)} == {"rollback"}
+
+
+# --- Task 3 review I1: readers take the append lock ---------------------------------------------
+
+
+def test_readers_see_a_consistent_log_while_another_thread_appends_and_rotates(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path, max_bytes=700, keep=5)
+    stop = threading.Event()
+    failures: list[str] = []
+
+    def writer() -> None:
+        try:
+            for i in range(1500):
+                log.append({"kind": "apply", "phase": "finished", "state": "active", "operation_id": f"op-{i}"})
+        finally:
+            stop.set()
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        while not stop.is_set():
+            try:
+                seqs = [r["seq"] for r in log.records()]
+                if len(seqs) != len(set(seqs)) or seqs != sorted(seqs, reverse=True):
+                    failures.append("records: duplicated or out of order")
+                if seqs and seqs[-1] + len(seqs) - 1 != seqs[0]:
+                    failures.append("records: a gap")
+                if not log.verify():
+                    failures.append("verify: false on a healthy log")
+                log.query(limit=200)
+                log.find_outcome("op-none")
+            except Exception as error:  # noqa: BLE001 - any crash is a failure
+                failures.append(f"{type(error).__name__}")
+    finally:
+        thread.join()
+    assert not failures, failures[:5]
+
+
+# --- Task 3 review I2: two instances on one state dir do not fork the chain ---------------------
+
+
+def test_a_second_instance_on_the_same_dir_does_not_fork_the_chain(tmp_path: Path) -> None:
+    a, b = AuditLog(tmp_path), AuditLog(tmp_path)
+    a.append({"kind": "apply", "state": "active"})
+    b.append({"kind": "apply", "state": "active"})
+    a.append({"kind": "apply", "state": "active"})
+    assert [r["seq"] for r in a.records()] == [3, 2, 1]
+    assert a.verify() and b.verify()
+
+
+# --- Task 3 review I3: only the record fields, only short scalar values -------------------------
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"kind": "apply", "body": "{}"},  # not a record field
+        {"kind": "apply", "password": "x"},
+        {"kind": "apply", "session_id": "x"},
+        {"kind": "apply", "message": "listener 127.0.0.1:8080 is invalid"},
+        {"kind": "apply", "hash": "0" * 64},  # reserved: it would poison the chain
+        {"kind": "apply", "seq": 7},
+        {"kind": "apply", "code": "x" * 10_000},  # a long string carries values
+        {"kind": "apply", "code": {"nested": "document"}},
+        {"kind": "apply", "code": ["a"]},
+        {"kind": "apply", "generation_after": 1.5},
+        {"kind": "apply", "problems": [{"code": "X", "pointer": "/a", "message": "value 42"}]},
+        {"kind": "apply", "problems": [{"code": {"deep": 1}}]},
+        {"kind": "apply", "problems": "not a list"},
+        {"kind": "apply", "problems": [{"code": "X"}] * 101},
+    ],
+)
+def test_append_refuses_anything_outside_the_record_fields(tmp_path: Path, record: dict) -> None:
+    log = AuditLog(tmp_path)
+    with pytest.raises(ValueError):
+        log.append(record)
+    assert not (tmp_path / "audit.jsonl").exists()
+    log.append({"kind": "apply", "phase": "finished", "state": "active"})
+    assert next(log.records())["seq"] == 1 and log.verify()
+
+
+def test_append_accepts_every_record_field(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path)
+    record = {
+        "kind": "rollback", "phase": "finished", "state": "rejected", "code": "CONFIG_INVALID",
+        "operation_id": "0b8a1f0e-3c1d-4f5e-9a7b-2c3d4e5f6a7b", "user": "admin", "draft_version": 3,
+        "history_id": "1765600000000-0123456789ab", "sha_before": "a" * 64, "sha_after": "b" * 64,
+        "generation_before": 4, "generation_after": None, "file_reverted": True, "durable": False,
+        "problems": [{"code": "TLS_UNAVAILABLE", "pointer": "/spec/listeners/0/tls"}], "problem_count": 1,
+    }
+    assert {k: v for k, v in log.append(record).items() if k in record} == record
