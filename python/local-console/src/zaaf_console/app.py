@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse
 
 from zaaf_console.api_auth import router as auth_router
 from zaaf_console.api_console import router as console_router
+from zaaf_console.api_traffic import router as traffic_router
 from zaaf_console.auth_store import AuthStore
 from zaaf_console.drafts import DraftStore
 from zaaf_console.files import ensure_private_dir
@@ -21,6 +22,7 @@ from zaaf_console.problems import Problem, install_problem_handlers
 from zaaf_console.security import install_local_security
 from zaaf_console.sessions import SessionStore
 from zaaf_console.throttle import LoginThrottle
+from zaaf_console.traffic import TrafficCollector
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,13 @@ class Services:
     throttle: LoginThrottle
     drafts: DraftStore
     gatewayd: GatewaydRunner
+    traffic: TrafficCollector
+
+
+def _metrics_address(document: dict[str, Any]) -> str | None:
+    telemetry = document.get("spec", {}).get("telemetry")
+    address = telemetry.get("metrics_address") if isinstance(telemetry, dict) else None
+    return address if isinstance(address, str) else None
 
 
 def create_app(
@@ -49,6 +58,7 @@ def create_app(
     hasher: PasswordHasher | None = None,
     clock: Callable[[], float] | None = None,
     gatewayd: GatewaydRunner | None = None,
+    traffic_fetch: Callable[[str, int], Awaitable[str]] | None = None,
 ) -> FastAPI:
     ensure_private_dir(settings.state_dir)
     # One injected clock drives both stores in tests. By default sessions use the wall clock (they must keep
@@ -63,11 +73,13 @@ def create_app(
         throttle=throttle,
         drafts=DraftStore.open(settings.state_dir, settings.base),
         gatewayd=gatewayd or GatewaydRunner(settings.gatewayd),
+        traffic=TrafficCollector(lambda: _metrics_address(settings.base), **({"fetch": traffic_fetch} if traffic_fetch else {})),
     )
     install_problem_handlers(app)
     install_local_security(app, settings.port)
     app.include_router(auth_router)
     app.include_router(console_router)
+    app.include_router(traffic_router)
     _mount_console(app, settings.static_dir)
     return app
 

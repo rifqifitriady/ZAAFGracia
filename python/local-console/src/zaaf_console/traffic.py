@@ -1,0 +1,401 @@
+"""Live traffic from gatewayd's `/metrics` (V7): a 5 s poller, a 15-minute ring buffer and rate maths.
+
+Every number comes from two real scrapes. Counter resets (a gateway restart) count the new value as the
+increase, like Prometheus `rate()`. Nothing is interpolated between scrapes and nothing is smoothed: a
+stretch without scrapes is a gap (`None` points, not counted in the window totals).
+
+V7 metric names used here (checked against `crates/gateway-telemetry/src/metrics.rs`):
+  gatewayd_requests_total{route,status_class,error}            counter
+  gatewayd_request_duration_seconds_bucket{route,le}           histogram, 0.005 ... 30 s, +Inf
+  gatewayd_upstream_response_seconds_bucket{backend,le}        histogram, 0.005 ... 30 s, +Inf
+  gatewayd_upstream_responses_total{backend,status_class}      counter; 2xx|3xx|4xx|5xx|error
+
+Backend error ratios: `ratio_4xx = 4xx / all` and `ratio_5xx = (5xx + error) / all`, `all` being every
+class. V7's `error` class counts only upstream attempts that produced no response (connect, TLS, timeout
+or protocol failure, or the total deadline), so it is folded into the 5xx ratio: to a client it is a
+failure on the server side, like a 5xx. It is not hidden: a backend that never answers shows a 5xx ratio
+of 1 and no latency. A backend with no responses in the window has `null` ratios.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import math
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+
+from zaaf_console.metrics_text import MetricsFormatError, Samples, parse
+
+REQUESTS = "gatewayd_requests_total"
+ROUTE_DURATION = "gatewayd_request_duration_seconds_bucket"
+BACKEND_DURATION = "gatewayd_upstream_response_seconds_bucket"
+UPSTREAM_RESPONSES = "gatewayd_upstream_responses_total"
+_KEPT = frozenset({REQUESTS, ROUTE_DURATION, BACKEND_DURATION, UPSTREAM_RESPONSES})
+INTERVAL_SECONDS = 5.0
+RETENTION_SECONDS = 15 * 60
+IDLE_STOP_SECONDS = 120.0
+FETCH_TIMEOUT = 2.0
+FETCH_CAP = 4 * 1024 * 1024
+WINDOWS = {"1m": 60, "5m": 300, "15m": 900}
+# Two scrapes further apart than this have a missed scrape between them: a gap, not a rate.
+GAP_SECONDS = INTERVAL_SECONDS * 2.5
+
+
+class TrafficUnavailable(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class Scrape:
+    at: float  # monotonic seconds
+    wall_ms: int
+    samples: Samples
+
+
+def increase(previous: float, current: float) -> float:
+    """Counter increase between two scrapes; a drop means the counter restarted from zero."""
+    return current if current < previous else current - previous
+
+
+def loopback_target(address: str | None) -> tuple[str, int]:
+    """`telemetry.metrics_address` as (host, port), only for a loopback IP literal with a fixed port."""
+    if not address:
+        raise TrafficUnavailable("telemetry_disabled")
+    host, _, port_text = address.rpartition(":")
+    host = host.removeprefix("[").removesuffix("]")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        raise TrafficUnavailable("metrics_not_loopback") from None
+    if not ip.is_loopback:
+        raise TrafficUnavailable("metrics_not_loopback")
+    if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+        raise TrafficUnavailable("metrics_port_unknown")  # port 0 lets the OS choose; the console cannot know it
+    return str(ip), int(port_text)
+
+
+async def fetch_metrics(host: str, port: int) -> str:
+    """One bounded `GET /metrics` (2 s per step, 4 MiB at most) over a plain socket."""
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), FETCH_TIMEOUT)
+    except (OSError, TimeoutError):
+        raise TrafficUnavailable("metrics_unreachable") from None
+    try:
+        authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        chunks: list[bytes] = []
+        total = 0
+
+        async def exchange() -> None:
+            nonlocal total
+            writer.write(f"GET /metrics HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n".encode("ascii"))
+            await writer.drain()
+            while chunk := await reader.read(64 * 1024):
+                total += len(chunk)
+                if total > FETCH_CAP:
+                    raise TrafficUnavailable("metrics_too_large")
+                chunks.append(chunk)
+
+        try:
+            await asyncio.wait_for(exchange(), FETCH_TIMEOUT)
+        except (OSError, TimeoutError):
+            raise TrafficUnavailable("metrics_unreachable") from None
+    finally:
+        writer.close()
+    head, _, body = b"".join(chunks).partition(b"\r\n\r\n")
+    if not head.startswith((b"HTTP/1.1 200", b"HTTP/1.0 200")):
+        raise TrafficUnavailable("metrics_unreachable")
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise TrafficUnavailable("metrics_invalid") from None
+
+
+def quantile(q: float, buckets: list[tuple[float, float]]) -> tuple[float | None, bool]:
+    """histogram_quantile over cumulative bucket increases, sorted by bound. Returns (seconds, capped):
+    linear interpolation inside the bucket that holds the rank; `capped` means the quantile lies above the
+    largest finite bound, which is then reported instead of a guess."""
+    if not buckets or buckets[-1][1] <= 0:
+        return None, False
+    rank = q * buckets[-1][1]
+    previous_bound, previous_count = 0.0, 0.0
+    for bound, count in buckets:
+        if count >= rank:
+            if math.isinf(bound):
+                return previous_bound, True
+            if count == previous_count:
+                return bound, False
+            return previous_bound + (bound - previous_bound) * (rank - previous_count) / (count - previous_count), False
+        previous_bound, previous_count = bound, count
+    return previous_bound, True
+
+
+_Buckets = dict[float, float]
+
+
+@dataclass
+class _Reading:
+    """The four V7 families of one scrape, indexed for lookup."""
+
+    requests: dict[str, dict[tuple[str, str], float]]  # route -> (status_class, error) -> count
+    route_buckets: dict[str, _Buckets]  # route -> le -> cumulative count
+    upstream: dict[str, dict[str, float]]  # backend -> status_class -> count
+    backend_buckets: dict[str, _Buckets]  # backend -> le -> cumulative count
+
+
+def _bound(text: str) -> float | None:
+    try:
+        return math.inf if text == "+Inf" else float(text)
+    except ValueError:
+        return None
+
+
+def _read(samples: Samples) -> _Reading:
+    reading = _Reading({}, {}, {}, {})
+    for (name, labels), value in samples.items():
+        if name not in _KEPT or not math.isfinite(value):
+            continue
+        label = dict(labels)
+        if name == REQUESTS and "route" in label and "status_class" in label:
+            reading.requests.setdefault(label["route"], {})[(label["status_class"], label.get("error", ""))] = value
+        elif name == UPSTREAM_RESPONSES and "backend" in label and "status_class" in label:
+            reading.upstream.setdefault(label["backend"], {})[label["status_class"]] = value
+        elif name in (ROUTE_DURATION, BACKEND_DURATION) and "le" in label:
+            key, target = ("route", reading.route_buckets) if name == ROUTE_DURATION else ("backend", reading.backend_buckets)
+            bound = _bound(label["le"])
+            if key in label and bound is not None:
+                target.setdefault(label[key], {})[bound] = value
+    return reading
+
+
+def _bucket_increase(before: dict[str, _Buckets], after: dict[str, _Buckets], key: str) -> list[tuple[float, float]]:
+    new, old = after.get(key, {}), before.get(key, {})
+    return sorted((bound, increase(old.get(bound, 0.0), value)) for bound, value in new.items())
+
+
+def _sum_buckets(parts: list[list[tuple[float, float]]]) -> list[tuple[float, float]]:
+    merged: dict[float, float] = {}
+    for buckets in parts:
+        for bound, count in buckets:
+            merged[bound] = merged.get(bound, 0.0) + count
+    return sorted(merged.items())
+
+
+def _ratio(part: float, whole: float) -> float | None:
+    return None if whole <= 0 else part / whole
+
+
+def _ms(seconds: float | None) -> float | None:
+    return None if seconds is None else seconds * 1000
+
+
+def _series() -> dict[str, list[Any]]:
+    return {"t": [], "rps": [], "p95_ms": [], "ratio_4xx": [], "ratio_5xx": []}
+
+
+def _point(series: dict[str, list[Any]], t: int, rps: float | None, p95: float | None, r4: float | None, r5: float | None) -> None:
+    series["t"].append(t)
+    series["rps"].append(rps)
+    series["p95_ms"].append(_ms(p95))
+    series["ratio_4xx"].append(r4)
+    series["ratio_5xx"].append(r5)
+
+
+def _route_increase(before: _Reading, after: _Reading, route: str) -> dict[str, float]:
+    old = before.requests.get(route, {})
+    totals = {"all": 0.0, "4xx": 0.0, "5xx": 0.0}
+    for key, value in after.requests.get(route, {}).items():
+        step = increase(old.get(key, 0.0), value)
+        totals["all"] += step
+        if key[0] in ("4xx", "5xx"):
+            totals[key[0]] += step
+    return totals
+
+
+def _backend_increase(before: _Reading, after: _Reading, backend: str) -> dict[str, float]:
+    old = before.upstream.get(backend, {})
+    totals = {"all": 0.0, "4xx": 0.0, "5xx": 0.0}
+    for status_class, value in after.upstream.get(backend, {}).items():
+        step = increase(old.get(status_class, 0.0), value)
+        totals["all"] += step
+        if status_class in ("4xx", "5xx", "error"):
+            # `error` (no upstream response: connect, TLS, timeout, protocol or the deadline) counts as 5xx.
+            totals["4xx" if status_class == "4xx" else "5xx"] += step
+    return totals
+
+
+def summarise(scrapes: list[Scrape], window_s: int, max_gap: float = GAP_SECONDS) -> dict[str, Any]:
+    """Window totals and per-step series for routes and backends from consecutive scrapes."""
+    if len(scrapes) < 2:
+        return {"available": False, "reason": "warming_up"}
+    newest = scrapes[-1].at
+    kept = [s for s in scrapes if newest - s.at <= window_s + 0.5]
+    if len(kept) < 2:
+        kept = scrapes[-2:]
+    readings = [_read(s.samples) for s in kept]
+    steps = [(readings[i], readings[i + 1], kept[i + 1].at - kept[i].at, kept[i + 1].wall_ms) for i in range(len(kept) - 1)]
+    live = [step for step in steps if 0 < step[2] <= max_gap]  # a gap or a clock that did not move is not a rate
+    if not live:
+        return {"available": False, "reason": "warming_up"}
+    elapsed = sum(step[2] for step in live)
+
+    route_names = sorted({r for reading in readings[1:] for r in reading.requests})
+    backend_names = sorted({b for reading in readings[1:] for b in (*reading.upstream, *reading.backend_buckets)})
+    route_series = {name: _series() for name in route_names}
+    backend_series = {name: _series() for name in backend_names}
+    route_totals = {name: {"all": 0.0, "4xx": 0.0, "5xx": 0.0} for name in route_names}
+    backend_totals = {name: {"all": 0.0, "4xx": 0.0, "5xx": 0.0} for name in backend_names}
+    route_parts: dict[str, list[list[tuple[float, float]]]] = {name: [] for name in route_names}
+    backend_parts: dict[str, list[list[tuple[float, float]]]] = {name: [] for name in backend_names}
+
+    for before, after, dt, wall_ms in steps:
+        counted = 0 < dt <= max_gap
+        for name in route_names:
+            if not counted or name not in after.requests:
+                _point(route_series[name], wall_ms, None, None, None, None)
+                continue
+            inc = _route_increase(before, after, name)
+            buckets = _bucket_increase(before.route_buckets, after.route_buckets, name)
+            p95, _ = quantile(0.95, buckets)
+            _point(route_series[name], wall_ms, inc["all"] / dt, p95, _ratio(inc["4xx"], inc["all"]), _ratio(inc["5xx"], inc["all"]))
+            for key, value in inc.items():
+                route_totals[name][key] += value
+            route_parts[name].append(buckets)
+        for name in backend_names:
+            if not counted or (name not in after.upstream and name not in after.backend_buckets):
+                _point(backend_series[name], wall_ms, None, None, None, None)
+                continue
+            buckets = _bucket_increase(before.backend_buckets, after.backend_buckets, name)
+            p95, _ = quantile(0.95, buckets)
+            if name in after.upstream:
+                inc = _backend_increase(before, after, name)
+                _point(backend_series[name], wall_ms, inc["all"] / dt, p95, _ratio(inc["4xx"], inc["all"]), _ratio(inc["5xx"], inc["all"]))
+                for key, value in inc.items():
+                    backend_totals[name][key] += value
+            else:  # latency only: without outcome counters there is no honest rate or ratio
+                _point(backend_series[name], wall_ms, None, p95, None, None)
+            backend_parts[name].append(buckets)
+
+    route_rows = []
+    for name in route_names:
+        total = route_totals[name]
+        p95, capped = quantile(0.95, _sum_buckets(route_parts[name]))
+        route_rows.append({
+            "route_id": name, "rps": total["all"] / elapsed,
+            "ratio_4xx": _ratio(total["4xx"], total["all"]), "ratio_5xx": _ratio(total["5xx"], total["all"]),
+            "p95_ms": _ms(p95), "p95_capped": capped, "series": route_series[name],
+        })
+    backend_rows = []
+    for name in backend_names:
+        total = backend_totals[name]
+        p95, capped = quantile(0.95, _sum_buckets(backend_parts[name]))
+        has_outcomes = any(name in reading.upstream for reading in readings[1:])
+        backend_rows.append({
+            "backend_id": name, "rps": total["all"] / elapsed if has_outcomes else None,
+            "ratio_4xx": _ratio(total["4xx"], total["all"]), "ratio_5xx": _ratio(total["5xx"], total["all"]),
+            "p95_ms": _ms(p95), "p95_capped": capped, "series": backend_series[name],
+        })
+    return {
+        "available": True, "reason": None, "window_s": window_s, "step_s": INTERVAL_SECONDS,
+        "from_ms": kept[0].wall_ms, "to_ms": kept[-1].wall_ms, "routes": route_rows, "backends": backend_rows,
+    }
+
+
+def _parse_kept(text: str) -> Samples:
+    """Parses the answer and keeps only the families the maths reads (a 15-minute buffer of everything would
+    be needlessly large)."""
+    return {key: value for key, value in parse(text).items() if key[0] in _KEPT}
+
+
+class TrafficCollector:
+    """Scrapes while someone is looking (a request in the last 2 minutes), keeps 15 minutes of scrapes.
+
+    Parsing and the rate maths run in a worker thread, so a large answer never stalls the event loop."""
+
+    def __init__(
+        self,
+        address: Callable[[], str | None],
+        *,
+        fetch: Callable[[str, int], Awaitable[str]] = fetch_metrics,
+        interval: float = INTERVAL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
+    ) -> None:
+        self._address = address
+        self._fetch = fetch
+        self._interval = interval
+        self._clock = clock
+        self._wall = wall
+        self._scrapes: deque[Scrape] = deque(maxlen=int(RETENTION_SECONDS / INTERVAL_SECONDS) + 1)
+        self._target: tuple[str, int] | None = None
+        self._reason: str | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._demand_at = 0.0
+
+    def _retarget(self) -> tuple[str, int]:
+        target = loopback_target(self._address())
+        if target != self._target:
+            self._scrapes.clear()  # a different endpoint is a different counter set
+            self._target = target
+        return target
+
+    async def scrape_once(self) -> None:
+        try:
+            target = self._retarget()
+            text = await self._fetch(*target)
+            samples = await asyncio.to_thread(_parse_kept, text)
+        except TrafficUnavailable as error:
+            self._reason = error.reason
+            return
+        except OSError:
+            self._reason = "metrics_unreachable"
+            return
+        except MetricsFormatError:
+            self._reason = "metrics_invalid"
+            return
+        if self._target != target:  # the address changed while this answer was on its way
+            return
+        self._reason = None
+        self._scrapes.append(Scrape(self._clock(), int(self._wall() * 1000), samples))
+
+    def _ensure_running(self) -> bool:
+        """Notes that someone is looking and starts the poller; returns whether it was already running."""
+        self._demand_at = self._clock()
+        running = self._task is not None and not self._task.done()
+        if not running:
+            self._task = asyncio.get_running_loop().create_task(self._run())
+        return running
+
+    async def _run(self) -> None:
+        while True:
+            await asyncio.sleep(self._interval)
+            if self._clock() - self._demand_at >= IDLE_STOP_SECONDS:
+                return
+            await self.scrape_once()
+
+    async def summary(self, window: str) -> dict[str, Any]:
+        window_s = WINDOWS[window]
+        try:
+            self._retarget()
+        except TrafficUnavailable as error:
+            return {"available": False, "reason": error.reason}
+        was_running = self._ensure_running()
+        stale = not was_running and bool(self._scrapes) and self._clock() - self._scrapes[-1].at >= self._interval
+        if not self._scrapes or stale:
+            await self.scrape_once()  # first look, a new endpoint, or a look after idle: answer from a fresh scrape
+        if self._reason is not None:
+            return {"available": False, "reason": self._reason}
+        return await asyncio.to_thread(summarise, list(self._scrapes), window_s)
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
