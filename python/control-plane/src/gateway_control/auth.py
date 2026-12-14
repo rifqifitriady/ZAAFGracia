@@ -9,7 +9,9 @@ the last successful fetch, one refresh at a time (singleflight) and at most one 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import re
 import ssl
 import time
 from collections.abc import Callable
@@ -18,7 +20,6 @@ from typing import Any
 
 import httpx2
 import jwt
-from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Request
 
 from gateway_control.logs import log
@@ -109,14 +110,50 @@ class IdpClient:
                 return bytes(body)
 
 
+PRIVATE_MEMBERS = frozenset({"d", "p", "q", "dp", "dq", "qi", "oth"})
+MIN_RSA_BITS = 2048
+MAX_RSA_BITS = 8192
+MIN_RSA_EXPONENT = 65537
+MAX_RSA_EXPONENT = 2**64
+BASE64URL_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _base64url_int(value: Any) -> int | None:
+    if not isinstance(value, str) or not BASE64URL_RE.fullmatch(value):
+        return None
+    try:
+        return int.from_bytes(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)), "big")
+    except ValueError:
+        return None
+
+
+def _rsa_problem(entry: dict[str, Any]) -> str | None:
+    """Why this RSA JWK is refused (the same rule as V4 `gateway-policy`: odd e in [65537, 2^64),
+    odd n of 2048 to 8192 bits), or None."""
+    n, e = _base64url_int(entry.get("n")), _base64url_int(entry.get("e"))
+    if n is None or e is None:
+        return "invalid_key"
+    if e % 2 == 0 or not MIN_RSA_EXPONENT <= e < MAX_RSA_EXPONENT:
+        return "weak_exponent"
+    if n % 2 == 0:
+        return "invalid_modulus"
+    if not MIN_RSA_BITS <= n.bit_length() <= MAX_RSA_BITS:
+        return "modulus_size"
+    return None
+
+
 def parse_jwks(document: dict[str, Any]) -> dict[tuple[str, str], Any]:
-    """Usable public keys by (kid, alg): RSA >= 2048 bits for RS256, EC P-256 for ES256."""
+    """Usable public keys by (kid, alg): RSA for RS256, EC P-256 for ES256.
+
+    A key is skipped, with an `oidc_jwk_skipped` event that names a reason and no key material, when
+    it has any private member, a weak RSA exponent, an RSA modulus outside 2048-8192 bits or an EC
+    curve other than P-256. Entries for other uses or algorithms are skipped silently."""
     entries = document.get("keys")
     if not isinstance(entries, list):
         raise FetchFailed("jwks_invalid")
     keys: dict[tuple[str, str], Any] = {}
     for entry in entries:
-        if not isinstance(entry, dict) or "d" in entry:
+        if not isinstance(entry, dict):
             continue
         kid = entry.get("kid")
         if not isinstance(kid, str) or not kid or entry.get("use", "sig") != "sig":
@@ -124,13 +161,20 @@ def parse_jwks(document: dict[str, Any]) -> dict[tuple[str, str], Any]:
         for alg, kty in KEY_TYPES.items():
             if entry.get("kty") != kty or entry.get("alg", alg) != alg:
                 continue
-            if kty == "EC" and entry.get("crv") != "P-256":
+            problem: str | None = None
+            if PRIVATE_MEMBERS & entry.keys():
+                problem = "private_member"
+            elif kty == "EC" and entry.get("crv") != "P-256":
+                problem = "curve"
+            elif kty == "RSA":
+                problem = _rsa_problem(entry)
+            if problem is not None:
+                log("oidc_jwk_skipped", level="warn", reason=problem)
                 continue
             try:
                 key = jwt.PyJWK(entry, algorithm=alg).key
             except (jwt.PyJWTError, ValueError, TypeError, KeyError):
-                continue
-            if isinstance(key, rsa.RSAPublicKey) and key.key_size < 2048:
+                log("oidc_jwk_skipped", level="warn", reason="invalid_key")
                 continue
             keys[(kid, alg)] = key
     return keys
