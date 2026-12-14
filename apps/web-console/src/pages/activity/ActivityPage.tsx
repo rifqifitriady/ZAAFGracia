@@ -1,7 +1,9 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { ApiError } from '../../api/client';
 import type { ActivityRecord } from '../../api/types';
 import { strings } from '../../i18n/strings';
 import { useRuntime } from '../../local/Runtime';
+import { useLocalSession } from '../../local/session';
 import { Button } from '../../ui/Button';
 import card from '../../ui/Card.module.css';
 import view from '../../ui/DataView.module.css';
@@ -28,43 +30,71 @@ function event(record: ActivityRecord): string {
   return record.acknowledge_restart ? `${kind} (${t.writeOnly})` : kind;
 }
 
+/** Records in order with no seq twice (a page that overlaps the one before adds nothing twice). */
+function merge(older: ActivityRecord[], newer: ActivityRecord[]): ActivityRecord[] {
+  const seen = new Set(older.map((record) => record.seq));
+  return [...older, ...newer.filter((record) => !seen.has(record.seq))];
+}
+
 type Page = { records: ActivityRecord[]; more: boolean };
+
+const isNotConfigured = (error: unknown) => error instanceof ApiError && error.code === 'apply_not_configured';
 
 /** The local audit log of applies, rollbacks and adopts, read-only and newest first. */
 export function ActivityPage() {
   const runtime = useRuntime();
+  const session = useLocalSession();
   const [kind, setKind] = useState('');
   const [state, setState] = useState('');
   const [page, setPage] = useState<Page | null>(null);
   const [error, setError] = useState(false);
   const [loading, setLoading] = useState(false);
+  // The server said it runs without --admin-socket (409 apply_not_configured).
+  const [answeredNotConfigured, setAnsweredNotConfigured] = useState(false);
   // Bumped by Refresh so the first page loads again with the same filters.
   const [loads, setLoads] = useState(0);
+  // The filters and load a "Load older" answer belongs to; an answer for an older view is dropped.
+  const view_ = useRef('');
   const kindId = useId();
   const stateId = useId();
   const api = runtime?.api;
+  // Without --admin-socket there is no log: the runtime answer says so (runtime null), and before it
+  // arrives, what the console reported at start.
+  const configured = runtime?.response
+    ? runtime.response.runtime !== null
+    : session?.context.capabilities.apply.reason !== 'not_configured';
+  const key = `${kind}|${state}|${loads}`;
 
   useEffect(() => {
-    if (!api) return;
+    view_.current = key;
+  }, [key]);
+
+  useEffect(() => {
+    if (!api || !configured) return;
     let current = true;
     api.getActivity({ ...(kind ? { kind } : {}), ...(state ? { state } : {}) }).then(
       (answer) => {
         if (!current) return;
-        setPage({ records: answer.records, more: answer.records.length > 0 });
+        setPage({ records: merge([], answer.records), more: answer.records.length > 0 });
         setError(false);
       },
-      () => current && setError(true),
+      (failure: unknown) => {
+        if (!current) return;
+        if (isNotConfigured(failure)) setAnsweredNotConfigured(true);
+        else setError(true);
+      },
     );
     return () => {
       current = false;
     };
-  }, [api, kind, state, loads]);
+  }, [api, configured, kind, state, loads]);
 
-  if (!api) {
+  if (!api || !configured || answeredNotConfigured) {
     return (
       <>
         <PageHeader title={t.title} />
         <p className={view.quiet}>{strings.apply.reasons.not_configured}</p>
+        {api && <p className={view.quiet}>{strings.apply.errors.apply_not_configured}</p>}
       </>
     );
   }
@@ -73,13 +103,16 @@ export function ActivityPage() {
   const loadOlder = async () => {
     const last = page?.records.at(-1);
     if (!page || !last) return;
+    const mine = key;
     setLoading(true);
     try {
       const answer = await api.getActivity({ ...(kind ? { kind } : {}), ...(state ? { state } : {}), before: last.seq });
-      setPage({ records: [...page.records, ...answer.records], more: answer.records.length > 0 });
+      // The filters changed (or Refresh ran) while this page loaded: it belongs to another view.
+      if (view_.current !== mine) return;
+      setPage((shown) => (shown ? { records: merge(shown.records, answer.records), more: answer.records.length > 0 } : shown));
       setError(false);
     } catch {
-      setError(true);
+      if (view_.current === mine) setError(true);
     } finally {
       setLoading(false);
     }

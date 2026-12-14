@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Dialog, Heading, Modal, ModalOverlay } from 'react-aria-components';
-import { ApiError, endsSession } from '../../api/client';
+import { APPLY_REQUEST_TIMEOUT_MS, ApiError, endsSession, RUNTIME_REQUEST_TIMEOUT_MS, TimedOut } from '../../api/client';
 import type { ApplyOptions, ApplyResult, Problem } from '../../api/types';
 import { strings } from '../../i18n/strings';
 import { needsPassword } from '../../local/applyErrors';
@@ -50,6 +50,9 @@ export interface ApplyDialogProps {
  */
 type Phase = 'idle' | 'running' | 'checking' | 'unresolved' | 'done';
 
+/** Why the stored result is being looked up: the answer was lost, or our retry got a 409. */
+type Cause = { kind: 'no_answer'; trigger: unknown } | { kind: 'in_progress' };
+
 /**
  * Confirm, then run Apply or Rollback. Every attempt from one dialog reuses one operation id, so a
  * retry is never applied twice (§1). The password field appears when the server asks for re-auth
@@ -83,24 +86,67 @@ export function ApplyDialog({
   // Bumped each time the password is asked for again, so focus moves to the field.
   const [passwordAsks, setPasswordAsks] = useState(0);
   const [passwordInvalid, setPasswordInvalid] = useState(false);
+  // Bumped by a refusal that does not ask for the password, so focus moves to the alert line.
+  const [refusals, setRefusals] = useState(0);
   const lockout = useLockout();
   const passwordRef = useRef<HTMLInputElement>(null);
   const checkAgainRef = useRef<HTMLButtonElement>(null);
+  const alertRef = useRef<HTMLParagraphElement>(null);
   const alive = useRef(true);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // Each look-up loop holds a number; Close or a newer loop changes it, and the old loop stops.
+  const loop = useRef(0);
+  const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
   const id = useId();
+
+  const stopTimers = () => {
+    for (const timer of timers.current) clearTimeout(timer);
+    timers.current.clear();
+  };
 
   useEffect(() => {
     alive.current = true;
+    const pending = timers.current;
     return () => {
       alive.current = false;
-      clearTimeout(timer.current);
+      loop.current += 1;
+      for (const timer of pending) clearTimeout(timer);
+      pending.clear();
     };
   }, []);
+
+  /** Resolves after `ms`; the timer is cleared on Close and on unmount. */
+  const sleep = (ms: number) =>
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        timers.current.delete(timer);
+        resolve();
+      }, ms);
+      timers.current.add(timer);
+    });
+
+  /** The promise, or TimedOut after `ms`: a hung request never holds the dialog. */
+  const withDeadline = <T,>(promise: Promise<T>, ms: number) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timers.current.delete(timer!);
+        reject(new TimedOut());
+      }, ms);
+      timers.current.add(timer);
+    });
+    return Promise.race([promise, deadline]).finally(() => {
+      clearTimeout(timer);
+      timers.current.delete(timer!);
+    });
+  };
 
   useEffect(() => {
     if (passwordAsks > 0) passwordRef.current?.focus();
   }, [passwordAsks]);
+
+  useEffect(() => {
+    if (refusals > 0) alertRef.current?.focus();
+  }, [refusals]);
 
   useEffect(() => {
     if (phase === 'unresolved') checkAgainRef.current?.focus();
@@ -108,7 +154,10 @@ export function ApplyDialog({
 
   const pointers = [...new Set([...restartPointers, ...serverRestart])];
   const needsRestart = pointers.length > 0;
-  const busy = phase === 'running' || phase === 'checking' || phase === 'done';
+  // The POST may be writing: the dialog stays until it answers (or its deadline passes). Checking
+  // can be left at any time: Close stops the look-up and the page keeps the operation id.
+  const busy = phase === 'running' || phase === 'done';
+  const leaving = phase === 'checking' || phase === 'unresolved';
 
   const finish = (result: ApplyResult) => {
     if (!alive.current) return;
@@ -116,32 +165,42 @@ export function ApplyDialog({
     onDone(result);
   };
 
-  /** Polls the stored result: 2 s apart, for up to 60 s (§6). */
-  const check = async (cause: 'no_answer' | 'in_progress') => {
+  /**
+   * Polls the stored result 2 s apart for up to 60 s by the clock (§6). Each look-up gets the time
+   * that is left (at most 10 s), so a hung look-up cannot stretch the window.
+   */
+  const check = async (cause: Cause) => {
+    const mine = ++loop.current;
+    const live = () => alive.current && loop.current === mine;
     setPhase('checking');
     setMessage(null);
-    for (let waited = 0; ; waited += RESULT_POLL_MS) {
-      if (!alive.current) return;
+    const deadline = Date.now() + RESULT_POLL_LIMIT_MS;
+    for (;;) {
+      if (!live()) return;
+      const remaining = Math.max(1, deadline - Date.now());
       try {
-        finish(await recover(operationId));
+        const result = await withDeadline(recover(operationId), Math.min(remaining, RUNTIME_REQUEST_TIMEOUT_MS));
+        if (live()) finish(result);
         return;
       } catch (error) {
-        if (!alive.current || endsSession(error)) return;
+        if (!live() || endsSession(error)) return;
         if (error instanceof ApiError && error.status === 404) {
           // Not known: never received, or refused before anything was written. With a 409 on our
-          // retry, the running operation is someone else's.
+          // retry, the running operation is someone else's. A problem answer that started the
+          // look-up was such a refusal, so its own copy is shown.
           setPhase('idle');
-          setMessage(cause === 'in_progress' ? (t.errors.apply_in_progress ?? o.stillRunning) : o.noRecord);
+          if (cause.kind === 'in_progress') setMessage(t.errors.apply_in_progress ?? o.stillRunning);
+          else if (cause.trigger instanceof ApiError && cause.trigger.code !== 'http_error') setMessage(refusalMessage(cause.trigger, kind));
+          else setMessage(o.noRecord);
           return;
         }
-        // 409 apply_in_progress: still running (§2). No answer or a 5xx: the console is not back yet.
+        // 409 apply_in_progress: still running (§2). No answer, a timeout or a 5xx: not back yet.
       }
-      if (waited >= RESULT_POLL_LIMIT_MS) break;
-      await new Promise<void>((resolve) => {
-        timer.current = setTimeout(resolve, RESULT_POLL_MS);
-      });
+      const left = deadline - Date.now();
+      if (left <= 0) break;
+      await sleep(Math.min(RESULT_POLL_MS, left));
     }
-    if (alive.current) setPhase('unresolved');
+    if (live()) setPhase('unresolved');
   };
 
   const refused = (error: unknown) => {
@@ -159,6 +218,10 @@ export function ApplyDialog({
       lockout.start(lockSeconds(error));
       setPassword('');
       if (askPassword) setPasswordAsks((n) => n + 1);
+      else setRefusals((n) => n + 1);
+    } else {
+      // The pressed button went disabled while the request ran; focus must not fall to <body>.
+      setRefusals((n) => n + 1);
     }
     setPasswordInvalid(isCode(error, 'reauth_failed'));
   };
@@ -174,17 +237,18 @@ export function ApplyDialog({
     };
     let result: ApplyResult;
     try {
-      result = await run(operationId, options);
+      // The deadline is above the server's worst case; reaching it means the outcome is unknown (§6).
+      result = await withDeadline(run(operationId, options), APPLY_REQUEST_TIMEOUT_MS);
     } catch (error) {
       if (!alive.current || endsSession(error)) return;
       if (outcomeUnknown(error)) {
         setUncertain(true);
-        await check('no_answer');
+        await check({ kind: 'no_answer', trigger: error });
         return;
       }
       // After a lost answer our own first attempt may still be running (§2); look before saying "busy".
       if (uncertain && isCode(error, 'apply_in_progress')) {
-        await check('in_progress');
+        await check({ kind: 'in_progress' });
         return;
       }
       refused(error);
@@ -195,8 +259,15 @@ export function ApplyDialog({
 
   const close = () => {
     if (busy) return;
-    if (phase === 'unresolved' && onUnresolved) onUnresolved(operationId);
-    else onCancel();
+    if (leaving) {
+      // Stop looking; the page shows "Outcome unknown" with this operation id and Check again.
+      loop.current += 1;
+      stopTimers();
+      if (onUnresolved) onUnresolved(operationId);
+      else onCancel();
+      return;
+    }
+    onCancel();
   };
 
   const progress =
@@ -239,7 +310,7 @@ export function ApplyDialog({
                 <input
                   type="checkbox"
                   checked={writeOnly}
-                  disabled={busy}
+                  disabled={busy || phase === 'checking'}
                   onChange={(e) => setWriteOnly(e.target.checked)}
                 />
                 {t.writeOnly}
@@ -260,7 +331,7 @@ export function ApplyDialog({
                 autoComplete="current-password"
                 maxLength={1024}
                 value={password}
-                disabled={busy}
+                disabled={busy || phase === 'checking'}
                 aria-invalid={passwordInvalid || undefined}
                 aria-describedby={`${id}-password-hint`}
                 onChange={(e) => setPassword(e.target.value)}
@@ -274,7 +345,7 @@ export function ApplyDialog({
           <p role="status" aria-live="polite" className={view.progress}>
             {progress}
           </p>
-          <p role="alert" id={errorId} className={view.error}>
+          <p ref={alertRef} role="alert" id={errorId} tabIndex={-1} className={view.error}>
             {alert ?? ''}
           </p>
           {problems.length > 0 && (
@@ -289,20 +360,22 @@ export function ApplyDialog({
               </ul>
             </div>
           )}
-          {uncertain && !busy && <p className={`${f.help} ${view.dialogSection}`}>{o.retrySafe}</p>}
+          {uncertain && !busy && phase !== 'checking' && <p className={`${f.help} ${view.dialogSection}`}>{o.retrySafe}</p>}
           <div className={dialog.actions}>
             <Button variant="secondary" onPress={close} isDisabled={busy} autoFocus>
-              {phase === 'unresolved' ? o.close : t.cancel}
+              {leaving ? o.close : t.cancel}
             </Button>
             {phase === 'unresolved' && (
-              <Button ref={checkAgainRef} variant="secondary" onPress={() => void check('no_answer')}>
+              <Button ref={checkAgainRef} variant="secondary" onPress={() => void check({ kind: 'no_answer', trigger: null })}>
                 {o.checkAgain}
               </Button>
             )}
             <Button
               variant="primary"
               onPress={() => void confirm()}
-              isDisabled={busy || lockout.locked || (needsRestart && !writeOnly) || (askPassword && password === '')}
+              isDisabled={
+                busy || phase === 'checking' || lockout.locked || (needsRestart && !writeOnly) || (askPassword && password === '')
+              }
             >
               {confirmLabel}
             </Button>

@@ -119,12 +119,20 @@ describe('ApplyUnresolvedCard', () => {
   it('says the outcome is unknown, points at Activity and offers one more look-up', () => {
     const onCheckAgain = vi.fn();
     const router = createMemoryRouter(
-      [{ path: '/', element: <ApplyUnresolvedCard kind="apply" note={null} checking={false} onCheckAgain={onCheckAgain} /> }],
+      [{ path: '/', element: <ApplyUnresolvedCard
+            kind="apply"
+            operationId="00000000-0000-4000-8000-00000000000b"
+            note={null}
+            checking={false}
+            onCheckAgain={onCheckAgain}
+          /> }],
       { initialEntries: ['/'] },
     );
     render(<RouterProvider router={router} />);
     const card = screen.getByRole('region', { name: 'Apply result' });
     expect(card).toHaveTextContent('Outcome unknown — check Activity');
+    // The id to find the operation in Activity (Task 9 I1).
+    expect(card).toHaveTextContent('Operation id: 00000000-0000-4000-8000-00000000000b');
     expect(card).not.toHaveTextContent(/failed/i);
     expect(screen.getByRole('link', { name: 'Open Activity' })).toHaveAttribute('href', '/activity');
     fireEvent.click(screen.getByRole('button', { name: 'Check again' }));

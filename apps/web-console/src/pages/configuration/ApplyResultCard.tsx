@@ -157,12 +157,15 @@ export function ApplyResultCard({
  */
 export function ApplyUnresolvedCard({
   kind,
+  operationId,
   note,
   checking,
   onCheckAgain,
   ref,
 }: {
   kind: 'apply' | 'rollback';
+  /** What Check again looks up; also the id to find in Activity. */
+  operationId: string;
   note: string | null;
   checking: boolean;
   onCheckAgain: () => void;
@@ -179,6 +182,9 @@ export function ApplyUnresolvedCard({
       </div>
       <p className={view.lead}>{o.unresolved}</p>
       <p>{o.unresolvedDetail}</p>
+      <p>
+        {o.operationId}: <code className="mono">{operationId}</code>
+      </p>
       <p role="status" aria-live="polite" className={view.quiet}>
         {checking ? o.checking : (note ?? '')}
       </p>

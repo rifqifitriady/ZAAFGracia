@@ -1,5 +1,5 @@
 import { vi } from 'vitest';
-import type { ConsoleApi } from '../api/client';
+import { ApiError, type ConsoleApi } from '../api/client';
 import type { ApplyResult, ConsoleContext, DraftResponse, RuntimeResponse } from '../api/types';
 import { loadExampleConfig } from '../draft/example';
 
@@ -68,7 +68,15 @@ export function draftResponse(version = 1): DraftResponse {
   return { version, draft: loadExampleConfig(), base: loadExampleConfig() };
 }
 
-/** A ConsoleApi whose methods are vi.fn() mocks: signed in, password changed, draft = example. */
+/** What the real server answers on the apply routes when it runs without --admin-socket. */
+export const notConfigured = () =>
+  new ApiError(409, 'apply_not_configured', 'Start zaaf-console with --admin-socket to enable Apply.', {});
+
+/**
+ * A ConsoleApi whose methods are vi.fn() mocks: signed in, password changed, draft = example. Like
+ * the real server without --admin-socket: no runtime, and History and Activity answer 409
+ * apply_not_configured. Apply-mode tests override getRuntime, getHistory and getActivity.
+ */
 export function fakeApi(overrides: Partial<ConsoleApi> = {}) {
   let version = 1;
   const api = {
@@ -98,8 +106,8 @@ export function fakeApi(overrides: Partial<ConsoleApi> = {}) {
     apply: vi.fn<ConsoleApi['apply']>(async () => applyResult()),
     getApplyOperation: vi.fn<ConsoleApi['getApplyOperation']>(async () => applyResult()),
     rollback: vi.fn<ConsoleApi['rollback']>(async () => applyResult({ kind: 'rollback' })),
-    getHistory: vi.fn<ConsoleApi['getHistory']>(async () => ({ applied_seq: 2, entries: [] })),
-    getActivity: vi.fn<ConsoleApi['getActivity']>(async () => ({ records: [] })),
+    getHistory: vi.fn<ConsoleApi['getHistory']>(async () => Promise.reject(notConfigured())),
+    getActivity: vi.fn<ConsoleApi['getActivity']>(async () => Promise.reject(notConfigured())),
     adoptLive: vi.fn<ConsoleApi['adoptLive']>(async (_seq, operationId) => ({
       operation_id: operationId,
       kind: 'adopt' as const,
@@ -109,4 +117,14 @@ export function fakeApi(overrides: Partial<ConsoleApi> = {}) {
     })),
   };
   return Object.assign(api, overrides);
+}
+
+/** fakeApi in apply mode (--admin-socket): a ready runtime, an empty history and an empty activity log. */
+export function applyModeApi(overrides: Partial<ConsoleApi> = {}) {
+  return fakeApi({
+    getRuntime: vi.fn<ConsoleApi['getRuntime']>(async () => runtimeResponse()),
+    getHistory: vi.fn<ConsoleApi['getHistory']>(async () => ({ applied_seq: 2, entries: [] })),
+    getActivity: vi.fn<ConsoleApi['getActivity']>(async () => ({ records: [] })),
+    ...overrides,
+  });
 }

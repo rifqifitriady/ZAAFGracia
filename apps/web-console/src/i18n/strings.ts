@@ -523,6 +523,11 @@ export const strings = {
     rollbackProgress: 'Rollback in progress',
     refused: (code: string) => `The console refused the request (${code}). Nothing was written.`,
     rollbackConflict: 'The applied configuration changed since the history was loaded. Close this dialog and review the history again.',
+    // A rollback re-runs `gatewayd check` on the old revision (spec §3.4); the draft is not involved.
+    rollbackInvalid: 'This revision is no longer valid for the running gateway. Nothing was written.',
+    operationId: 'Operation id',
+    // The page-level "Check again" got no answer, or an error other than "running" or "no record".
+    stillNoAnswer: 'Still no answer. Try again in a moment, or open Activity.',
     rollbackTitle: 'Roll back the live gateway?',
     rollbackBody: (savedAt: string, sha: string) =>
       `The live file goes back to the revision saved ${savedAt} (sha256 ${sha}) and the gateway will reload.`,
@@ -583,7 +588,10 @@ export const strings = {
     validatedSha: (sha: string) => `Validated for sha256 ${sha.slice(0, 12)}`,
     historyEmpty: 'No applied revisions yet.',
     historyCaption: 'Applied revisions, newest first',
-    columns: { saved: 'Saved', sha: 'sha256', current: 'Current', action: 'Action' },
+    columns: { saved: 'Saved', sha: 'sha256', user: 'Applied by', result: 'Result', current: 'Current', action: 'Action' },
+    // History result for a revision the live file was adopted from.
+    adopted: 'Adopted',
+    retryDiff: 'Load the changes again',
     current: 'Current',
     rollBack: 'Roll back',
     diffLoading: 'Loading the changes…',
@@ -604,6 +612,9 @@ export const strings = {
     retained: 'Retained generations',
     draining: 'draining',
     lastReload: 'Last reload',
+    listeners: 'Listeners',
+    listener: (id: string, address: string) => `${id} ${address}`,
+    lastReloadProblems: 'Problems in the last reload',
     draft: 'Draft',
     desired: 'Desired (live file)',
     active: 'Active (runtime)',

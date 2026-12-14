@@ -1,5 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, BackendUnavailable, createHttpConsoleApi, endsSession, NoAnswer, REQUEST_TIMEOUT_MS, RUNTIME_REQUEST_TIMEOUT_MS } from './client';
+import {
+  APPLY_REQUEST_TIMEOUT_MS,
+  ApiError,
+  BackendUnavailable,
+  createHttpConsoleApi,
+  endsSession,
+  NoAnswer,
+  REQUEST_TIMEOUT_MS,
+  RUNTIME_REQUEST_TIMEOUT_MS,
+} from './client';
 
 const OP1 = '00000000-0000-4000-8000-000000000001';
 const OP2 = '00000000-0000-4000-8000-000000000002';
@@ -214,6 +223,21 @@ describe('console API client', () => {
       await vi.advanceTimersByTimeAsync(1);
       expect(await outcome).toBeInstanceOf(NoAnswer);
       expect(signals[0]!.aborted).toBe(true);
+    });
+
+    it('gives Apply and Rollback 60 s, then reports no answer (an unknown outcome, Task 9 I1)', async () => {
+      const { fetchMock, signals } = hanging();
+      const api = createHttpConsoleApi(fetchMock);
+      const apply = api.apply(1, OP1).catch((e: unknown) => e);
+      const rollback = api.rollback('1700000000001-aaaaaaaaaaaa', 3, OP2).catch((e: unknown) => e);
+      let settled = false;
+      void apply.then(() => (settled = true));
+      await vi.advanceTimersByTimeAsync(APPLY_REQUEST_TIMEOUT_MS - 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await apply).toBeInstanceOf(NoAnswer);
+      expect(await rollback).toBeInstanceOf(NoAnswer);
+      expect(signals.every((signal) => signal.aborted)).toBe(true);
     });
 
     it('gives every other call a deadline too', async () => {

@@ -75,6 +75,7 @@ export function refusalMessage(error: unknown, kind: 'apply' | 'rollback'): stri
   if (!(error instanceof ApiError)) return o.refused('unexpected');
   const { code } = error;
   if (code === 'login_locked') return strings.auth.locked(lockSeconds(error));
+  if (kind === 'rollback' && code === 'CONFIG_INVALID') return o.rollbackInvalid;
   // For Rollback a 412 means the applied seq moved, not the draft.
   if (kind === 'rollback' && (code === 'version_conflict' || error.status === 412)) return o.rollbackConflict;
   if (has(strings.apply.errors, code)) return strings.apply.errors[code]!;
