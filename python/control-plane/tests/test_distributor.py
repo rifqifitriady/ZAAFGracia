@@ -1005,3 +1005,100 @@ def test_the_stream_cap_counts_live_handlers_not_only_the_registry(
     connect_node(running, "edge-1").snapshot()  # supersedes the stalled stream
     assert by_node["edge-1"] is not older and len(running.distributor._streams) == 2
     assert connect_node(running, "edge-2").ended() == (grpc.StatusCode.RESOURCE_EXHAUSTED, "too_many_streams")
+
+
+# --- gRPC server limits (owner decisions OD2 and OD3, security review M2) ------------------------
+
+
+def test_the_server_gets_keepalive_handshake_connection_and_rpc_limits(
+    start_distributor: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gateway_control.distributor import server
+
+    seen: list[dict[str, Any]] = []
+    real = grpc.aio.server
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(server.grpc.aio, "server", recording)
+    start_distributor()
+    [kwargs] = seen
+    assert kwargs["maximum_concurrent_rpcs"] == 1100
+    assert dict(kwargs["options"]) == {
+        "grpc.max_receive_message_length": 256 * 1024,
+        "grpc.max_send_message_length": 8 * 1024 * 1024,
+        "grpc.so_reuseport": 0,
+        "grpc.keepalive_time_ms": 20_000,
+        "grpc.keepalive_timeout_ms": 10_000,
+        "grpc.http2.ping_timeout_ms": 10_000,
+        "grpc.http2.max_pings_without_data": 0,
+        "grpc.server_handshake_timeout_ms": 5_000,
+        "grpc.max_connection_idle_ms": 30_000,
+        "grpc.max_connection_age_ms": 3_600_000,
+        "grpc.max_connection_age_grace_ms": 300_000,
+    }
+
+
+def test_a_connection_that_never_starts_tls_is_closed_at_the_handshake_timeout(
+    start_distributor: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gateway_control.distributor import server
+
+    monkeypatch.setattr(server, "HANDSHAKE_TIMEOUT_MS", 300)
+    running = start_distributor()
+    with socket.create_connection(("127.0.0.1", running.port), timeout=5) as idle:
+        started = time.monotonic()
+        assert idle.recv(1) == b""  # closed by the server; gRPC's default would wait 120 s
+        assert time.monotonic() - started < 3
+
+
+def test_keepalive_cuts_a_paused_node_and_spares_a_live_one(
+    start_distributor: Start, node_process: Callable[..., NodeProcess], connect_node: Connect, database: str,
+    payments: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keepalive cuts a peer that stopped answering at the transport, also where the stream's own
+    timers do not (here: idle and heartbeat pushed out of the way). A live node answers the PINGs,
+    and neither side calls them too many."""
+    from gateway_control.distributor import server
+
+    monkeypatch.setattr(server, "KEEPALIVE_TIME_MS", 200)
+    monkeypatch.setattr(server, "KEEPALIVE_TIMEOUT_MS", 500)
+    monkeypatch.setattr(sessions, "IDLE_TIMEOUT_SECONDS", 120.0)
+    monkeypatch.setattr(sessions, "HEARTBEAT_SECONDS", 120.0)
+    register_node(database, "edge-2", payments)
+    running = start_distributor()
+    by_node = running.distributor.sessions.by_node
+    live = connect_node(running, "edge-2")
+    paused = node_process(running, "edge-1")
+    wait_until(lambda: {"edge-1", "edge-2"} <= set(by_node))
+    paused.pause()
+    wait_until(lambda: "edge-1" not in by_node, timeout=5)
+    time.sleep(1.0)  # about five more PINGs for the live node
+    assert live.call.is_active() and "edge-2" in by_node
+    publish_document(database, payments, doc(1))
+    assert live.snapshot().revision.generation == 1
+
+
+def test_the_rpc_cap_and_the_connection_age_apply(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gateway_control.distributor import server
+
+    monkeypatch.setattr(sessions, "MAX_STREAMS", 1)
+    monkeypatch.setattr(server, "RPC_HEADROOM", 0)
+    monkeypatch.setattr(server, "MAX_CONNECTION_AGE_MS", 1_000)
+    monkeypatch.setattr(server, "MAX_CONNECTION_AGE_GRACE_MS", 500)
+    register_node(database, "edge-2", payments)
+    running = start_distributor()
+    first = connect_node(running, "edge-1")
+    running.wait_open("edge-1")
+    # gRPC refuses the second RPC itself, before the handler and its own `too_many_streams`.
+    assert connect_node(running, "edge-2").ended() == (grpc.StatusCode.RESOURCE_EXHAUSTED, "Concurrent RPC limit exceeded!")
+    # The first stream's connection reaches its age (+-10 %) and grace: it ends, and the node reconnects.
+    started = time.monotonic()
+    first.ended(timeout=5)
+    assert time.monotonic() - started < 4
+    connect_node(running, "edge-1")
+    running.wait_open("edge-1")
