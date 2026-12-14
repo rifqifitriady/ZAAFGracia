@@ -122,6 +122,13 @@ async def read_json(request: Request, model: type[M]) -> M:
 ETAG_RE = re.compile(r'"(0|[1-9][0-9]{0,17})"')
 
 
+def if_match_of(request: Request) -> str | None:
+    """The `If-Match` field value, None when absent. Repeated headers are one comma-separated list
+    (RFC 9110 §5.3), which parse_if_match refuses; `request.headers.get` would see only the first."""
+    values = request.headers.getlist("if-match")
+    return ", ".join(values) if values else None
+
+
 def parse_if_match(value: str | None) -> int:
     """`If-Match: "<decimal>"`, one strong ETag: 428 when missing; 400 when weak, `*`, a list or
     not a number."""

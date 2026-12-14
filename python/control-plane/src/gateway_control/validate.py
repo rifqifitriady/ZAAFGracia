@@ -15,7 +15,7 @@ import json
 import os
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,7 +23,7 @@ from fastapi import APIRouter, Depends, Request
 
 from gateway_control.audit import audited, write
 from gateway_control.logs import log
-from gateway_control.problems import Problem, parse_if_match
+from gateway_control.problems import Problem, if_match_of, is_clean_text, parse_if_match, storable_text
 from gateway_control.publish import validation_json
 from gateway_control.rbac import SetAccess, set_access
 from gateway_control.services import get_services
@@ -37,6 +37,8 @@ MAX_CONCURRENT_CHECKS = 4
 SLOT_WAIT_SECONDS = 2.0
 MAX_ERRORS = 200
 MAX_MESSAGE_CHARS = 512
+MAX_CODE_CHARS = 512
+MAX_POINTER_CHARS = 512
 
 FailureKind = Literal["timeout", "output_too_large", "failed", "unavailable"]
 
@@ -72,7 +74,8 @@ class GatewaydRunner:
         """`gatewayd --version`, e.g. "gatewayd 0.1.0"."""
         stdout, exit_code = await self._execute([str(self._binary), "--version"])
         text = stdout.decode("utf-8", errors="replace").strip()
-        if exit_code != 0 or not text or len(text) > 200:
+        # Stored in validations.gatewayd_version (text): a NUL could not be stored at all.
+        if exit_code != 0 or not text or len(text) > 200 or not is_clean_text(text):
             raise GatewaydError("failed", "gatewayd --version failed", exit_code)
         return text
 
@@ -165,7 +168,10 @@ def _interpret(stdout: bytes, exit_code: int) -> GatewaydResult:
 
 
 def result_errors(result: GatewaydResult) -> list[dict[str, str]]:
-    """The `errors[]` of an exit-1 result: at most 200 `{code, pointer, message}`, messages cut at 512."""
+    """The `errors[]` of an exit-1 result: at most 200 `{code, pointer, message}`, each field cut at
+    512 characters. gatewayd echoes object keys of the draft in `pointer` and `message`, and a key may
+    hold any character; every one PostgreSQL cannot store in jsonb (NUL, the other C0 controls, DEL,
+    a lone surrogate) is replaced by U+FFFD, so an invalid draft always gets its stored result."""
     if result.exit_code == 0:
         return []
     raw = result.payload.get("errors")
@@ -175,7 +181,11 @@ def result_errors(result: GatewaydResult) -> list[dict[str, str]]:
     for item in raw[:MAX_ERRORS]:
         if not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in ("code", "pointer", "message")):
             raise GatewaydError("failed", "gatewayd errors were malformed", result.exit_code)
-        errors.append({"code": item["code"], "pointer": item["pointer"], "message": item["message"][:MAX_MESSAGE_CHARS]})
+        errors.append({
+            "code": storable_text(item["code"][:MAX_CODE_CHARS]),
+            "pointer": storable_text(item["pointer"][:MAX_POINTER_CHARS]),
+            "message": storable_text(item["message"][:MAX_MESSAGE_CHARS]),
+        })
     return errors
 
 
@@ -219,9 +229,9 @@ async def validate_draft(request: Request, access: SetAccess = Depends(set_acces
     set_id = access.deployment_set.id
     entry = access.audit_entry(request, "draft.validate")
     async with audited(services.db, entry):
-        # Optional here (unlike PUT and publish); repeated headers are one list, which parse_if_match refuses.
-        headers = request.headers.getlist("if-match")
-        expected = parse_if_match(", ".join(headers)) if headers else None
+        # Optional here (unlike PUT and publish).
+        if_match = if_match_of(request)
+        expected = parse_if_match(if_match) if if_match is not None else None
         async with services.db.connection() as conn, conn.transaction():
             draft = await drafts_store.get(conn, set_id)
         entry.details["draft_version"] = draft.version
@@ -241,8 +251,10 @@ async def validate_draft(request: Request, access: SetAccess = Depends(set_acces
             status, code, title = RUNNER_PROBLEMS[error.kind]
             raise Problem(status, code, title) from None
         valid = result.exit_code == 0
-        entry.details.update(valid=valid, error_count=len(errors), error_codes=[e["code"] for e in errors])
         async with services.db.connection() as conn, conn.transaction():
             validation = await validations_store.upsert(conn, set_id, bytes.fromhex(sha), services.gatewayd_version, valid, errors)
-            await write(conn, entry, "ok" if valid else "invalid")
+            # The verdict goes only on the row committed with the stored result; if that transaction
+            # fails, the `error` row written by `audited` does not claim a result that was not kept.
+            verdict = {"valid": valid, "error_count": len(errors), "error_codes": [e["code"] for e in errors]}
+            await write(conn, replace(entry, details={**entry.details, **verdict}), "ok" if valid else "invalid")
     return {"draft_version": draft.version, "content_sha256": sha, **validation_json(validation)}
