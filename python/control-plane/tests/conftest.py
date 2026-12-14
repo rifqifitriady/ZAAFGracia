@@ -10,12 +10,16 @@ import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import psycopg
 import pytest
+from oidc_issuer import AUDIENCE, FakeIssuer, SigningKey
+from pki import TestCa
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
+from gateway_control.settings import OidcSettings
 from gateway_control.store.migrate import load_migrations, migrate
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -155,3 +159,58 @@ def empty_database(pg: PgServer) -> Iterator[str]:
     name = _create_db(pg, "template0")
     yield pg.dsn(name)
     _drop_db(pg, name)
+
+
+# --- fake OIDC issuer ----------------------------------------------------------------------------
+
+class FakeClock:
+    """Monotonic clock for the key cache; starts at 1000 s."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+@pytest.fixture(scope="session")
+def test_ca(tmp_path_factory: pytest.TempPathFactory) -> TestCa:
+    return TestCa(tmp_path_factory.mktemp("pki"))
+
+
+@pytest.fixture(scope="session")
+def rsa_key() -> SigningKey:
+    return SigningKey("rsa-1", "RS256")
+
+
+@pytest.fixture(scope="session")
+def ec_key() -> SigningKey:
+    return SigningKey("ec-1", "ES256")
+
+
+@pytest.fixture
+def issuer(test_ca: TestCa, rsa_key: SigningKey, ec_key: SigningKey) -> Iterator[FakeIssuer]:
+    server = FakeIssuer(test_ca, [rsa_key, ec_key])
+    yield server
+    server.stop()
+
+
+def oidc_settings(issuer: FakeIssuer, **overrides: Any) -> OidcSettings:
+    values: dict[str, Any] = {
+        "issuer": issuer.issuer,
+        "audience": AUDIENCE,
+        "discovery_url": issuer.issuer + "/.well-known/openid-configuration",
+        "algorithms": ("RS256", "ES256"),
+        "role_claim": ("groups",),
+        "ca_file": issuer.ca_file,
+    }
+    values.update(overrides)
+    return OidcSettings(**values)
