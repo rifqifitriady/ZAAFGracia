@@ -77,7 +77,7 @@ The precise reason (`malformed`, `too_large`, `alg_not_allowed`, `unknown_kid`, 
 |---|---|
 | `deployment_sets` | `id uuid` PK (server-generated v4), `name text` unique, matching `^[a-z0-9][a-z0-9-]{0,62}$`, immutable, `created_at timestamptz`. Sets are never deleted in C1. |
 | `drafts` | `set_id` PK and FK, `version bigint ≥ 0` (the ETag), `document bytea NULL` (canonical bytes, NULL until the first write), `updated_by text NULL`, `updated_at timestamptz`. Exactly one row per set, created with the set at version 0. |
-| `validations` | PK `(set_id, content_sha256)`, `content_sha256 bytea` (32 bytes), `valid boolean`, `errors jsonb` (array, at most 200 items `{code, pointer, message}`, `message` cut at 512 characters), `checked_at timestamptz`. Re-validating the same content replaces the row. Not purged in C1. |
+| `validations` | PK `(set_id, content_sha256, gatewayd_version)`, `content_sha256 bytea` (32 bytes), `gatewayd_version text` (the `gatewayd --version` string of the binary that ran the check, read once at startup), `valid boolean`, `errors jsonb` (array, at most 200 items `{code, pointer, message}`, `message` cut at 512 characters), `checked_at timestamptz`. Re-validating the same content replaces the row. Not purged in C1. |
 | `revisions` | PK `(set_id, generation)`, `generation bigint > 0`, `content_sha256 bytea`, `document bytea NOT NULL`, `published_by text`, `published_at timestamptz`, `draft_version bigint`. A `BEFORE INSERT` trigger rejects any generation other than current max + 1 (or 1); a trigger rejects every `UPDATE` and `DELETE`. |
 | `audit_log` | `id bigint` identity PK, `ts timestamptz`, `actor text`, `role text NULL`, `action text`, `set_id uuid NULL`, `result text`, `request_id uuid`, `details jsonb`. `UPDATE` and `DELETE` rejected by trigger. Never a config body, token or secret (§9). |
 | `outbox` | `id bigint` identity PK, `set_id`, `generation`, `created_at timestamptz`, `delivered_at timestamptz NULL`. Unique `(set_id, generation)`, FK to `revisions`. Consumed by C2 (§10). |
@@ -114,7 +114,7 @@ Response 200 (also when invalid; invalidity is a result, not a request error): `
 1. `SELECT … FROM deployment_sets WHERE id = $1 FOR UPDATE`. Lock timeout gives 503 `set_busy` with `Retry-After: 1`.
 2. Current generation ≠ `If-Match` → 412 `generation_conflict`.
 3. Read the draft; `version` ≠ `draft_version` → 412 `version_conflict`; NULL document → 409 `draft_empty`.
-4. Compute `content_sha256` of the draft bytes; no `validations` row for `(set_id, sha)` with `valid = true` → 409 `not_validated`.
+4. Compute `content_sha256` of the draft bytes; no `validations` row for `(set_id, sha, current gatewayd_version)` with `valid = true` → 409 `not_validated` (a passing result from an older or newer `gatewayd` does not count: after a `gatewayd` upgrade the draft must be validated again; owner decision 2026-12-14).
 5. Same sha as the current revision → 409 `no_changes` (a re-publish of identical content is refused; C3 rollback publishes older content as a new generation).
 6. Insert the revision at generation + 1, the audit row (`revision.publish`, result `ok`), the outbox row, and `pg_notify('gateway_control_outbox', '<set_id>')`; commit.
 
