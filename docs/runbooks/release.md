@@ -17,7 +17,7 @@ Release v0.1.0 is cut from `main` by the owner. CI builds and tests everything; 
 
 1. Open a release PR that only updates `docs/releases/v<version>.md` (and the version, if needed). Merge it after review.
 2. Tag the merge commit, signed: `git tag -s v<version> -m "ZAAF Gracia v<version>"` and `git push origin v<version>`.
-3. The `Release` workflow runs `Package` on both architectures (fmt, clippy, tests, e2e, 10-minute soak, tarball, SBOM, VM install test, container test), then writes `SHA256SUMS`, attests build provenance and creates a **draft** GitHub release with the tarballs, SBOMs, checksums and soak reports.
+3. The `Release` workflow runs `Package` on both architectures (fmt, clippy, tests, e2e, 10-minute soak, tarball, SBOM, VM install test, container test), then writes `SHA256SUMS`, attests build provenance (only when the repository is public; on a private repository the step is skipped and the release has checksums and SBOMs only) and creates a **draft** GitHub release with the tarballs, SBOMs, checksums and soak reports.
 4. The owner downloads both tarballs on clean Ubuntu 24.04 VMs (amd64 and arm64) and follows `vm.md`; someone who did not write the install scripts repeats it. Record the result in the release PR.
 5. The owner publishes the draft. Until then it is invisible to users.
 
