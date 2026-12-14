@@ -276,6 +276,20 @@ def test_an_incompatible_node_gets_nothing_and_is_marked(
     ]
 
 
+def test_a_node_without_upstream_health_is_incompatible_with_a_backend_health_block(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    """E3 merge note 6: a node from before E3 is not sent a document whose backend has `health`."""
+    running = start_distributor()
+    pre_e3 = tuple(c for c in fake_gatewayd_capabilities() if c != "upstream_health")
+    node = connect_node(running, capabilities=pre_e3)
+    publish_document(database, payments, {**DOCUMENT, "spec": {"backends": [{"id": "b", "health": {"passive": {}}}]}})
+    node.no_snapshot(2.0)
+    assert rows(database, "SELECT compatibility, missing_capabilities FROM node_status WHERE node_id = 'edge-1'") == [
+        ("incompatible", ["upstream_health"])
+    ]
+
+
 def test_health_reports_live_and_ready(start_distributor: Start) -> None:
     running = start_distributor()
 

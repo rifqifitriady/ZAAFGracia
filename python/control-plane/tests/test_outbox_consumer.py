@@ -51,12 +51,20 @@ def test_required_capabilities_follow_the_document() -> None:
     full = {
         "spec": {
             "listeners": [{"protocol": "HTTPS"}],
-            "backends": [{"tls": {"enabled": True}}],
+            "backends": [{"tls": {"enabled": True}}, {"health": {"passive": {"consecutive_failures": 5}}}],
             "policies": [{"kind": "jwt"}, {"kind": "local_rate_limit"}],
             "plugins": [{"id": "p"}],
         }
     }
     assert capabilities.required_capabilities(full) == list(capabilities.NAMES)
+
+
+def test_a_backend_health_block_requires_upstream_health() -> None:
+    """E3 merge note 6: a node without `upstream_health` is shown incompatible, never sent the document."""
+    with_health = {"spec": {"backends": [{"id": "a"}, {"id": "b", "health": {"active": {"path": "/healthz"}}}]}}
+    assert capabilities.required_capabilities(with_health) == ["routing", "managed", "upstream_health"]
+    for backends in ([{"id": "a"}], [{"id": "a", "health": None}], [{"id": "a", "health": "on"}]):
+        assert capabilities.required_capabilities({"spec": {"backends": backends}}) == ["routing", "managed"], backends
 
 
 # --- the consumer --------------------------------------------------------------------------------
@@ -255,6 +263,7 @@ def test_required_capabilities_never_fail_on_odd_shapes() -> None:
         {"spec": []},
         {"spec": {"listeners": 5, "backends": "x", "policies": {"kind": "jwt"}, "plugins": "p"}},
         {"spec": {"listeners": ["HTTPS"], "backends": [{"tls": {"enabled": "true"}}, {"tls": True}], "policies": [3, {"kind": ["jwt"]}]}},
+        {"spec": {"backends": [{"health": []}, {"health": True}]}},
         {"spec": {"plugins": []}},
     ):
         assert capabilities.required_capabilities(document) == ["routing", "managed"], document
