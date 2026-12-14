@@ -243,3 +243,11 @@ def test_a_path_or_url_with_a_nul_byte_is_a_config_error(files: dict[str, Path],
     document.setdefault(section, {})[key] = "/tmp/a\x00b"
     with pytest.raises(ConfigError):
         parse_settings(document)
+
+
+@pytest.mark.parametrize("dsn", ["s3cret-dsn-garbage", "host=/tmp =x", "postgresql://u:s3cret@[bad/db"])
+def test_a_dsn_libpq_cannot_parse_is_a_config_error_that_does_not_echo_it(files: dict[str, Path], dsn: str) -> None:
+    files["dsn"].write_text(dsn)
+    with pytest.raises(ConfigError, match="database.dsn_file: is not a valid connection string") as error:
+        parse_settings(config(files))
+    assert "s3cret" not in str(error.value)

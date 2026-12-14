@@ -1,0 +1,119 @@
+"""`gateway-control migrate` and `serve` (spec §2): exit codes 0 to 3, and serve never migrating."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import FakeIssuer, execute, rows, write_config
+
+from gateway_control import cli
+
+
+@pytest.fixture
+def config_for(tmp_path: Path, issuer: FakeIssuer, gatewayd_bin: Path) -> Any:
+    def make(dsn: str, **overrides: Any) -> str:
+        return str(write_config(tmp_path, dsn=dsn, issuer=issuer, gatewayd=gatewayd_bin, **overrides))
+
+    return make
+
+
+def test_migrate_then_check(empty_database: str, config_for: Any, capsys: pytest.CaptureFixture[str]) -> None:
+    config = config_for(empty_database)
+    assert cli.main(["migrate", "--config", config, "--check"]) == 1
+    assert "pending migrations: 0001" in capsys.readouterr().out
+    assert cli.main(["migrate", "--config", config]) == 0
+    assert "applied migrations: 0001" in capsys.readouterr().out
+    assert cli.main(["migrate", "--config", config]) == 0
+    assert "schema is up to date" in capsys.readouterr().out
+    assert cli.main(["migrate", "--config", config, "--check"]) == 0
+
+
+def test_serve_refuses_a_schema_that_is_behind_and_never_migrates(
+    empty_database: str, config_for: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("uvicorn.run", lambda *a, **k: pytest.fail("serve must not start"))
+    assert cli.main(["serve", "--config", config_for(empty_database)]) == 3
+    assert "schema_outdated" in capsys.readouterr().err
+    assert rows(empty_database, "SELECT to_regclass('schema_migrations')") == [(None,)]
+
+
+def test_a_changed_migration_stops_migrate_and_serve(
+    database: str, config_for: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("uvicorn.run", lambda *a, **k: pytest.fail("serve must not start"))
+    execute(database, "UPDATE schema_migrations SET sha256 = repeat('0', 64)")
+    config = config_for(database)
+    assert cli.main(["migrate", "--config", config]) == 3
+    assert cli.main(["serve", "--config", config]) == 3
+    assert capsys.readouterr().err.count("migration_checksum_mismatch") == 2
+
+
+def test_an_unreachable_database_is_exit_3(tmp_path: Path, config_for: Any, capsys: pytest.CaptureFixture[str]) -> None:
+    dsn = f"host={tmp_path / 'no-server'} port=5432 dbname=x user=x password=dsn-secret-marker"
+    config = config_for(dsn)
+    assert cli.main(["migrate", "--config", config]) == 3
+    assert cli.main(["serve", "--config", config]) == 3
+    err = capsys.readouterr().err
+    assert "database_unavailable" in err and "dsn-secret-marker" not in err
+
+
+def test_config_errors_are_exit_2(tmp_path: Path, database: str, config_for: Any, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["serve", "--config", str(tmp_path / "missing.json")]) == 2
+    open_bind = config_for(database, listen={"address": "0.0.0.0:8470"})
+    assert cli.main(["serve", "--config", open_bind]) == 2
+    assert "non-loopback address needs listen.tls_cert_file" in capsys.readouterr().err
+    assert cli.main(["frobnicate"]) == 2
+    assert cli.main([]) == 2
+
+
+@pytest.mark.parametrize("command", [["serve"], ["migrate"], ["migrate", "--check"]])
+def test_every_command_exits_2_on_a_bad_config_value_and_names_the_key(
+    command: list[str], tmp_path: Path, database: str, config_for: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = {
+        "unknown key": ({"surprise": 1}, "unknown key 'surprise'"),
+        "bad listen": ({"listen": {"address": "127.0.0.1:99999"}}, "listen.address"),
+        "bad algorithm": ({"oidc": {"issuer": "https://idp.example", "audience": "a", "role_claim": ["g"], "algorithms": ["HS256"]}}, "oidc.algorithms"),
+    }
+    for overrides, expected in bad.values():
+        assert cli.main([*command, "--config", config_for(database, **overrides)]) == 2
+        assert expected in capsys.readouterr().err
+    notjson = tmp_path / "broken.json"
+    notjson.write_text("{not json")
+    assert cli.main([*command, "--config", str(notjson)]) == 2
+    assert "config file is not valid JSON" in capsys.readouterr().err
+    assert cli.main([*command]) == 2  # --config is required
+
+
+def test_a_malformed_dsn_is_a_config_error_not_a_crash(config_for: Any, capsys: pytest.CaptureFixture[str]) -> None:
+    config = config_for("this-is-not-a-dsn-secret-marker")
+    assert cli.main(["migrate", "--config", config]) == 2
+    assert cli.main(["serve", "--config", config]) == 2
+    err = capsys.readouterr().err
+    assert "database.dsn_file: is not a valid connection string" in err and "secret-marker" not in err
+
+
+def test_help_exits_0(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["--help"]) == 0
+    assert "{serve,migrate}" in capsys.readouterr().out
+
+
+def test_serve_starts_uvicorn_with_the_config(database: str, config_for: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **options: seen.update(app=app, **options))
+    assert cli.main(["serve", "--config", config_for(database, listen={"address": "127.0.0.1:9471"})]) == 0
+    assert (seen["host"], seen["port"], seen["access_log"], seen["ssl_certfile"]) == ("127.0.0.1", 9471, False, None)
+    assert seen["app"].title == "ZAAF Gracia control plane"
+
+
+def test_python_dash_m_runs_the_same_cli(tmp_path: Path) -> None:
+    done = subprocess.run(
+        [sys.executable, "-m", "gateway_control", "migrate", "--config", str(tmp_path / "missing.json")],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert done.returncode == 2
+    assert "config file cannot be read" in done.stderr
