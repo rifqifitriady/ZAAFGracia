@@ -13,6 +13,9 @@ just read from `revisions` whatever the cache held, and every pass reconciles ea
 `(epoch, newest generation, sha)` in the database: a fence, and a restore that removed revisions,
 both reach the cache and are fanned out. A new stream always gets a snapshot read from the database.
 So after a restore the restored history is what nodes are offered, and a fence makes it win.
+At the end of every pass, each set whose cached snapshot the pass replaced or dropped is reported
+through `retract`, so a stream's pending D3 retry of any other revision is cancelled: a retry
+never resends a revision a restore removed (review N1).
 
 Memory: `cache` holds one snapshot per deployment set, nothing else grows with the outbox.
 """
@@ -39,8 +42,10 @@ LISTEN_CONNECT_TIMEOUT_SECONDS = 10
 
 
 class OutboxConsumer:
-    """`publish(snapshot)` fans a new snapshot out to the set's streams. `on_registry(node_id)` hears
-    registry changes. `listen=False` (a test hook) drops the LISTEN connection, leaving the poll."""
+    """`publish(snapshot)` fans a new snapshot out to the set's streams. `retract(set_id, current)`
+    reports, once per pass, a set whose cached snapshot the pass replaced or dropped, with what the
+    cache now holds (None: dropped). `on_registry(node_id)` hears registry changes. `listen=False`
+    (a test hook) drops the LISTEN connection, leaving the poll."""
 
     def __init__(
         self,
@@ -48,12 +53,14 @@ class OutboxConsumer:
         dsn: str,
         publish: Callable[[SetSnapshot], None],
         *,
+        retract: Callable[[UUID, SetSnapshot | None], None] = lambda _set_id, _current: None,
         on_registry: Callable[[str], None] = lambda _node_id: None,
         listen: bool = True,
     ) -> None:
         self.db = db
         self.dsn = dsn
         self.publish = publish
+        self.retract = retract
         self.on_registry = on_registry
         self.listen = listen
         self.cache: dict[UUID, SetSnapshot] = {}
@@ -86,6 +93,36 @@ class OutboxConsumer:
         return snapshot
 
     async def run_pass(self) -> None:
+        # Sets whose cached snapshot this pass replaced or dropped. They are reported once, at the end,
+        # against what the cache then holds: a claim that read before a stream's own lookup can put an
+        # older snapshot in the cache, and the reconcile below puts the newer one back before then.
+        changed: set[UUID] = set()
+        try:
+            await self._claim_all(changed)
+            # A fence changes no outbox row, and a restore can remove revisions: reconcile every
+            # cached set against the database. The cache already holds this pass's snapshots, so a
+            # fence committed meanwhile keeps the newest generation.
+            await self._reconcile(changed)
+        finally:
+            self._retract(changed)
+
+    def _retract(self, changed: Iterable[UUID]) -> None:
+        for set_id in changed:
+            try:
+                self.retract(set_id, self.cache.get(set_id))
+            except Exception as error:  # noqa: BLE001 - one set must not stop the others
+                log("retract_failed", level="error", set_id=set_id, reason=type(error).__name__)
+
+    def _install(self, set_id: UUID, snapshot: SetSnapshot | None, changed: set[UUID]) -> None:
+        previous = self.cache.get(set_id)
+        if snapshot is None:
+            self.cache.pop(set_id, None)
+        else:
+            self.cache[set_id] = snapshot
+        if (previous.key if previous is not None else None) != (snapshot.key if snapshot is not None else None):
+            changed.add(set_id)
+
+    async def _claim_all(self, changed: set[UUID]) -> None:
         after = 0
         while True:
             # Every set built in this transaction is fanned out, even when a stream lookup already
@@ -107,25 +144,21 @@ class OutboxConsumer:
                     if snapshot is None:
                         continue
                     # The database wins, even over a cached higher generation (a restore).
-                    self.cache[set_id] = snapshot
+                    self._install(set_id, snapshot, changed)
                     count = await outbox_store.mark_delivered(conn, set_id, snapshot.generation)
                     log("outbox_processed", set_id=set_id, generation=snapshot.generation, count=count)
                     built.append(snapshot)
             # Committed: these rows are delivered, so fan out now, before a later transaction can fail.
             self._fan_out(built)
-        # A fence changes no outbox row, and a restore can remove revisions: reconcile every cached
-        # set against the database. The cache already holds this pass's snapshots, so a fence
-        # committed meanwhile keeps the newest generation.
-        await self._reconcile()
 
-    async def _reconcile(self) -> None:
+    async def _reconcile(self, changed: set[UUID]) -> None:
         """Replaces each cached snapshot whose (epoch, generation, sha) is no longer the database's,
         and fans the replacement out; drops a set with no revision left, or whose newest fails the
         digest check (nothing is sent for it)."""
         cached = list(self.cache)
         if not cached:
             return
-        changed: list[SetSnapshot] = []
+        replaced: list[SetSnapshot] = []
         async with self.db.connection() as conn, conn.transaction():
             keys = await snapshots.current_keys(conn, cached)
             for set_id in cached:
@@ -137,12 +170,10 @@ class OutboxConsumer:
                 except DigestMismatch as error:
                     log("revision_digest_mismatch", level="error", set_id=error.set_id, generation=error.generation)
                     snapshot = None
-                if snapshot is None:
-                    del self.cache[set_id]
-                    continue
-                self.cache[set_id] = snapshot
-                changed.append(snapshot)
-        self._fan_out(changed)
+                self._install(set_id, snapshot, changed)
+                if snapshot is not None:
+                    replaced.append(snapshot)
+        self._fan_out(replaced)
 
     async def _idle(self, stop: asyncio.Event) -> None:
         """Returns on a wake-up, on `stop`, or after `POLL_SECONDS`."""

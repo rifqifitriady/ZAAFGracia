@@ -124,6 +124,13 @@ class Session:
         """An ACK, a newer revision: no pending retry, and the next one waits the first delay again."""
         self.retry, self.retry_delay = None, None
 
+    def retract(self, current: SetSnapshot | None) -> None:
+        """A pass replaced or dropped the set's cached snapshot; `current` is the database's now. A
+        pending retry of any other revision is cancelled (review N1): after a restore, the lost
+        revision is never sent again. A newer `current` reaches the stream as an offer."""
+        if self.retry is not None and (current is None or self.retry.key != current.key):
+            self.reset_retry()
+
     def schedule_retry(self, snapshot: SetSnapshot, now: float) -> None:
         delay = self.retry_delay if self.retry_delay is not None else RETRY_FIRST_SECONDS
         self.retry, self.retry_at = snapshot, now + delay
@@ -173,6 +180,11 @@ class SessionRegistry:
         for session in list(self.by_node.values()):
             if session.set_id == snapshot.set_id:
                 session.offer(snapshot)
+
+    def retract(self, set_id: UUID, current: SetSnapshot | None) -> None:
+        for session in list(self.by_node.values()):
+            if session.set_id == set_id:
+                session.retract(current)
 
     def close_all(self, code: grpc.StatusCode, details: str) -> None:
         for session in list(self.by_node.values()):

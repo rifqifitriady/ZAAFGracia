@@ -389,6 +389,15 @@ def publish_document(dsn: str, set_id: str, document: dict[str, Any]) -> int:
     return generation
 
 
+def restore_losing(dsn: str, set_id: str, from_generation: int) -> None:
+    """A database restore that lost the set's revisions (and outbox rows) from `from_generation` on,
+    while the distributor keeps running. As superuser, with the append-only triggers off."""
+    with psycopg.connect(dsn, autocommit=True) as conn, conn.transaction():
+        conn.execute("SET LOCAL session_replication_role = replica")
+        conn.execute("DELETE FROM outbox WHERE set_id = %s AND generation >= %s", (set_id, from_generation))
+        conn.execute("DELETE FROM revisions WHERE set_id = %s AND generation >= %s", (set_id, from_generation))
+
+
 class RunningDistributor:
     """A real `Distributor` on its own event loop in a background thread."""
 
