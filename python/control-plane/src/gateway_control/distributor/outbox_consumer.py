@@ -79,11 +79,20 @@ class OutboxConsumer:
                 log("fanout_failed", level="error", set_id=snapshot.set_id, reason=type(error).__name__)
 
     async def snapshot_for(self, set_id: UUID) -> SetSnapshot | None:
-        """The set's newest snapshot for a new stream, always read from `revisions` (spec §7.3), so a
-        restore is seen at once. It fills the cache only for a set not cached yet: replacing an entry
-        is the pass's job, so a lookup that read before a pass can never put its older read back."""
+        """The set's newest snapshot for a new stream, as the database holds it now (spec §7.3), so
+        a restore is seen at once. It first reads only (epoch, generation, sha) and returns the
+        cached snapshot when that matches; only a miss reads, hashes and parses the document (review
+        N2: a reconnect storm must not do that once per Hello). It fills the cache only for a set not
+        cached yet: replacing an entry is the pass's job, so a lookup that read before a pass can
+        never put its older read back."""
+        cached = self.cache.get(set_id)
         try:
             async with self.db.connection() as conn, conn.transaction():
+                key = (await snapshots.current_keys(conn, [set_id])).get(set_id)
+                if key is None:
+                    return None
+                if cached is not None and cached.key == key:
+                    return cached
                 snapshot = await load_current(conn, set_id)
         except DigestMismatch as error:
             log("revision_digest_mismatch", level="error", set_id=error.set_id, generation=error.generation)
