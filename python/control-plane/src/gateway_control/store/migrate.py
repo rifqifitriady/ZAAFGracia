@@ -84,6 +84,10 @@ def pending(conn: psycopg.Connection, migrations: list[Migration]) -> list[Migra
 
 def migrate(conn: psycopg.Connection, migrations: list[Migration]) -> list[int]:
     """Applies every pending migration; returns the versions applied. `conn` must be autocommit."""
+    if not conn.autocommit:
+        # Otherwise the advisory lock would sit in an open transaction and be released (unlocked)
+        # before the caller commits, so two runners could interleave.
+        raise ValueError("migrate() needs an autocommit connection")
     conn.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
     try:
         conn.execute(SCHEMA_MIGRATIONS_DDL)
@@ -98,4 +102,15 @@ def migrate(conn: psycopg.Connection, migrations: list[Migration]) -> list[int]:
             applied.append(migration.version)
         return applied
     finally:
+        _unlock(conn)
+
+
+def _unlock(conn: psycopg.Connection) -> None:
+    """Releases the session lock. A lost connection already released it (the server drops session
+    locks with the session), and an error here must never replace the one being propagated."""
+    if conn.closed or conn.broken:
+        return
+    try:
         conn.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
+    except psycopg.Error:
+        pass
