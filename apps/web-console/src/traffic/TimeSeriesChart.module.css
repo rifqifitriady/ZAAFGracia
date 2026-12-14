@@ -1,0 +1,131 @@
+/* Live traffic charts and the traffic cards around them (U3c). Existing tokens only. */
+.figure {
+  margin: 0;
+  display: grid;
+  align-content: start;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.caption {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+/* y labels on the left, the plot, then the start and end times under the plot. */
+.plot {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: 140px auto;
+  column-gap: var(--space-2);
+  row-gap: var(--space-1);
+  padding-top: var(--space-2);
+}
+.yAxis {
+  position: relative;
+  min-width: 40px;
+  color: var(--color-muted);
+  font-size: 12px;
+  text-align: right;
+}
+.yAxis span {
+  position: absolute;
+  right: 0;
+  transform: translateY(-50%);
+  white-space: nowrap;
+  line-height: 1;
+}
+.yTop {
+  top: 0;
+}
+.yMiddle {
+  top: 50%;
+}
+.yBottom {
+  top: 100%;
+}
+.canvas {
+  position: relative;
+  min-width: 0;
+}
+.svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+/* A capped point: a hollow diamond (shape, not colour) centred on the point. */
+.cap {
+  position: absolute;
+  box-sizing: border-box;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--color-danger);
+  background: var(--color-surface);
+  transform: translate(-50%, -50%) rotate(45deg);
+  pointer-events: auto;
+}
+.xAxis {
+  grid-column: 2;
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  color: var(--color-muted);
+  font-size: 12px;
+}
+.grid,
+.axis,
+.line,
+.dot {
+  vector-effect: non-scaling-stroke;
+}
+.grid {
+  stroke: var(--color-border);
+  stroke-width: 1;
+}
+.axis {
+  stroke: var(--color-control-border);
+  stroke-width: 1;
+}
+.line {
+  fill: none;
+  stroke: var(--color-primary);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+/* A lone sample: a zero-length segment whose round cap is the dot. */
+.dot {
+  fill: none;
+  stroke: var(--color-primary);
+  stroke-width: 6;
+  stroke-linecap: round;
+}
+.toggle {
+  justify-self: start;
+}
+.tableWrap {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+/* Cards that hold the charts */
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.charts {
+  display: grid;
+  align-items: start;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: var(--space-5);
+}
+.section {
+  margin-top: var(--space-6);
+}
+/* Route and upstream IDs stay on one line; the table scrolls sideways instead. */
+.name {
+  white-space: nowrap;
+}

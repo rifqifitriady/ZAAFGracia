@@ -26,3 +26,5 @@ apps/web-console/.local-e2e-state/
 apps/web-console/.local-e2e-apply-state/
 apps/web-console/.local-e2e-apply-listener
 apps/web-console/.local-e2e-apply-stack.json
+apps/web-console/.local-e2e-traffic-state/
+apps/web-console/.local-e2e-traffic-listener

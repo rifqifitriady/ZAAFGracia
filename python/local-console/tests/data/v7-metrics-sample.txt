@@ -1,0 +1,123 @@
+# HELP gatewayd_build_info Build information.
+# TYPE gatewayd_build_info gauge
+gatewayd_build_info{version="0.1.0"} 1
+# HELP gatewayd_requests_total Requests by route, status class and gateway error code.
+# TYPE gatewayd_requests_total counter
+gatewayd_requests_total{route="_none",status_class="4xx",error="no_route"} 2
+gatewayd_requests_total{route="api",status_class="2xx",error="none"} 16
+gatewayd_requests_total{route="api",status_class="4xx",error="none"} 3
+gatewayd_requests_total{route="api",status_class="5xx",error="none"} 2
+gatewayd_requests_total{route="legacy",status_class="5xx",error="upstream_unavailable"} 2
+# HELP gatewayd_request_duration_seconds Request duration by route.
+# TYPE gatewayd_request_duration_seconds histogram
+gatewayd_request_duration_seconds_bucket{route="_none",le="0.005"} 2
+gatewayd_request_duration_seconds_bucket{route="_none",le="0.01"} 2
+gatewayd_request_duration_seconds_bucket{route="_none",le="0.025"} 2
+gatewayd_request_duration_seconds_bucket{route="_none",le="0.05"} 2
+gatewayd_request_duration_seconds_bucket{route="_none",le="0.1"} 2
+gatewayd_request_duration_seconds_bucket{route="_none",le="0.25"} 2
+gatewayd_request_duration_seconds_bucket{route="_none",le="0.5"} 2
+gatewayd_request_duration_seconds_bucket{route="_none",le="1"} 2
+gatewayd_request_duration_seconds_bucket{route="_none",le="2.5"} 2
+gatewayd_request_duration_seconds_bucket{route="_none",le="5"} 2
+gatewayd_request_duration_seconds_bucket{route="_none",le="10"} 2
+gatewayd_request_duration_seconds_bucket{route="_none",le="30"} 2
+gatewayd_request_duration_seconds_bucket{route="_none",le="+Inf"} 2
+gatewayd_request_duration_seconds_sum{route="_none"} 0.000050292
+gatewayd_request_duration_seconds_count{route="_none"} 2
+gatewayd_request_duration_seconds_bucket{route="api",le="0.005"} 17
+gatewayd_request_duration_seconds_bucket{route="api",le="0.01"} 17
+gatewayd_request_duration_seconds_bucket{route="api",le="0.025"} 17
+gatewayd_request_duration_seconds_bucket{route="api",le="0.05"} 17
+gatewayd_request_duration_seconds_bucket{route="api",le="0.1"} 21
+gatewayd_request_duration_seconds_bucket{route="api",le="0.25"} 21
+gatewayd_request_duration_seconds_bucket{route="api",le="0.5"} 21
+gatewayd_request_duration_seconds_bucket{route="api",le="1"} 21
+gatewayd_request_duration_seconds_bucket{route="api",le="2.5"} 21
+gatewayd_request_duration_seconds_bucket{route="api",le="5"} 21
+gatewayd_request_duration_seconds_bucket{route="api",le="10"} 21
+gatewayd_request_duration_seconds_bucket{route="api",le="30"} 21
+gatewayd_request_duration_seconds_bucket{route="api",le="+Inf"} 21
+gatewayd_request_duration_seconds_sum{route="api"} 0.30940775099999995
+gatewayd_request_duration_seconds_count{route="api"} 21
+gatewayd_request_duration_seconds_bucket{route="legacy",le="0.005"} 2
+gatewayd_request_duration_seconds_bucket{route="legacy",le="0.01"} 2
+gatewayd_request_duration_seconds_bucket{route="legacy",le="0.025"} 2
+gatewayd_request_duration_seconds_bucket{route="legacy",le="0.05"} 2
+gatewayd_request_duration_seconds_bucket{route="legacy",le="0.1"} 2
+gatewayd_request_duration_seconds_bucket{route="legacy",le="0.25"} 2
+gatewayd_request_duration_seconds_bucket{route="legacy",le="0.5"} 2
+gatewayd_request_duration_seconds_bucket{route="legacy",le="1"} 2
+gatewayd_request_duration_seconds_bucket{route="legacy",le="2.5"} 2
+gatewayd_request_duration_seconds_bucket{route="legacy",le="5"} 2
+gatewayd_request_duration_seconds_bucket{route="legacy",le="10"} 2
+gatewayd_request_duration_seconds_bucket{route="legacy",le="30"} 2
+gatewayd_request_duration_seconds_bucket{route="legacy",le="+Inf"} 2
+gatewayd_request_duration_seconds_sum{route="legacy"} 0.000238917
+gatewayd_request_duration_seconds_count{route="legacy"} 2
+# HELP gatewayd_stage_duration_seconds Gateway processing time before the upstream is chosen.
+# TYPE gatewayd_stage_duration_seconds histogram
+gatewayd_stage_duration_seconds_bucket{stage="pre_upstream",le="0.0001"} 22
+gatewayd_stage_duration_seconds_bucket{stage="pre_upstream",le="0.00025"} 22
+gatewayd_stage_duration_seconds_bucket{stage="pre_upstream",le="0.0005"} 22
+gatewayd_stage_duration_seconds_bucket{stage="pre_upstream",le="0.001"} 23
+gatewayd_stage_duration_seconds_bucket{stage="pre_upstream",le="0.0025"} 23
+gatewayd_stage_duration_seconds_bucket{stage="pre_upstream",le="0.005"} 23
+gatewayd_stage_duration_seconds_bucket{stage="pre_upstream",le="0.01"} 23
+gatewayd_stage_duration_seconds_bucket{stage="pre_upstream",le="0.025"} 23
+gatewayd_stage_duration_seconds_bucket{stage="pre_upstream",le="0.05"} 23
+gatewayd_stage_duration_seconds_bucket{stage="pre_upstream",le="0.1"} 23
+gatewayd_stage_duration_seconds_bucket{stage="pre_upstream",le="+Inf"} 23
+gatewayd_stage_duration_seconds_sum{stage="pre_upstream"} 0.0008844169999999998
+gatewayd_stage_duration_seconds_count{stage="pre_upstream"} 23
+# HELP gatewayd_upstream_response_seconds Time from choosing the upstream to its response head, by backend.
+# TYPE gatewayd_upstream_response_seconds histogram
+gatewayd_upstream_response_seconds_bucket{backend="echo",le="0.005"} 17
+gatewayd_upstream_response_seconds_bucket{backend="echo",le="0.01"} 17
+gatewayd_upstream_response_seconds_bucket{backend="echo",le="0.025"} 17
+gatewayd_upstream_response_seconds_bucket{backend="echo",le="0.05"} 17
+gatewayd_upstream_response_seconds_bucket{backend="echo",le="0.1"} 21
+gatewayd_upstream_response_seconds_bucket{backend="echo",le="0.25"} 21
+gatewayd_upstream_response_seconds_bucket{backend="echo",le="0.5"} 21
+gatewayd_upstream_response_seconds_bucket{backend="echo",le="1"} 21
+gatewayd_upstream_response_seconds_bucket{backend="echo",le="2.5"} 21
+gatewayd_upstream_response_seconds_bucket{backend="echo",le="5"} 21
+gatewayd_upstream_response_seconds_bucket{backend="echo",le="10"} 21
+gatewayd_upstream_response_seconds_bucket{backend="echo",le="30"} 21
+gatewayd_upstream_response_seconds_bucket{backend="echo",le="+Inf"} 21
+gatewayd_upstream_response_seconds_sum{backend="echo"} 0.306326834
+gatewayd_upstream_response_seconds_count{backend="echo"} 21
+# HELP gatewayd_upstream_responses_total Upstream outcomes by backend and status class (2xx, 3xx, 4xx, 5xx; error = no response because of a connect, TLS, timeout or protocol failure or the total deadline).
+# TYPE gatewayd_upstream_responses_total counter
+gatewayd_upstream_responses_total{backend="echo",status_class="2xx"} 16
+gatewayd_upstream_responses_total{backend="echo",status_class="4xx"} 3
+gatewayd_upstream_responses_total{backend="echo",status_class="5xx"} 2
+gatewayd_upstream_responses_total{backend="flaky",status_class="error"} 2
+# HELP gatewayd_overload_rejections_total Requests refused because max_in_flight was reached.
+# TYPE gatewayd_overload_rejections_total counter
+gatewayd_overload_rejections_total 0
+# HELP gatewayd_active_streams Open stream requests.
+# TYPE gatewayd_active_streams gauge
+gatewayd_active_streams 0
+# HELP gatewayd_reload_total Reloads by result.
+# TYPE gatewayd_reload_total counter
+# HELP gatewayd_auth_rejections_total Requests rejected by a JWT policy, by route and reason.
+# TYPE gatewayd_auth_rejections_total counter
+# HELP gatewayd_rate_limited_total Requests rejected by a local rate limit, by route.
+# TYPE gatewayd_rate_limited_total counter
+# HELP gatewayd_plugin_failures_total Lua plugin failures by route and code.
+# TYPE gatewayd_plugin_failures_total counter
+# HELP gatewayd_access_log_dropped_total Access log lines dropped because the queue was full.
+# TYPE gatewayd_access_log_dropped_total counter
+gatewayd_access_log_dropped_total 0
+# HELP gatewayd_generation Configuration generation serving new requests.
+# TYPE gatewayd_generation gauge
+gatewayd_generation 1
+# HELP gatewayd_plugin_queue_depth Lua invocations waiting for an executor thread.
+# TYPE gatewayd_plugin_queue_depth gauge
+gatewayd_plugin_queue_depth 0
+# HELP gatewayd_in_flight Requests being handled.
+# TYPE gatewayd_in_flight gauge
+gatewayd_in_flight 0
+# HELP gatewayd_jwks_age_seconds Seconds since each JWT policy's JWKS was last fetched.
+# TYPE gatewayd_jwks_age_seconds gauge
