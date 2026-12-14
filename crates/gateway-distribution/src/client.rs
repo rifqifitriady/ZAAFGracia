@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 
-use crate::backoff::Backoff;
+use crate::backoff::{self, Backoff};
 use crate::bootstrap::Bootstrap;
 use crate::connector::{HandshakeError, OpenSslConnector, ssl_connector};
 use crate::envelope::{
@@ -299,6 +299,8 @@ fn run_apply(apply: &dyn Apply, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
 pub(crate) struct Timing {
     pub(crate) heartbeat: Duration,
     pub(crate) idle: Duration,
+    /// A stream open this long (after Hello was answered) resets backoff.
+    pub(crate) stable: Duration,
 }
 
 impl Default for Timing {
@@ -306,6 +308,7 @@ impl Default for Timing {
         Self {
             heartbeat: HEARTBEAT_INTERVAL,
             idle: IDLE_TIMEOUT,
+            stable: backoff::STABLE_STREAM,
         }
     }
 }
@@ -499,7 +502,7 @@ impl Client {
             identity.not_after_ms,
             identity.loaded_at_ms,
         );
-        let mut backoff = Backoff::from_entropy();
+        let mut backoff = Backoff::from_entropy().with_stable(self.timing.stable);
         let mut first = true;
         loop {
             if !first {
@@ -507,20 +510,17 @@ impl Client {
                 self.reload_identity();
             }
             first = false;
-            let started = Instant::now();
-            let end = self.stream(commands).await;
-            let open_for = started.elapsed();
-            let (reason, level, opened) = match end {
+            let (end, open_for) = self.stream(commands).await;
+            let (reason, level) = match end {
                 End::Shutdown => return,
                 End::Reconnect => {
                     backoff.reset();
                     self.status.disconnected("reconnect requested", now_ms());
                     continue;
                 }
-                End::Failed(reason, level) => (reason, level, false),
-                End::Closed(reason, level) => (reason, level, true),
+                End::Failed(reason, level) | End::Closed(reason, level) => (reason, level),
             };
-            let delay = backoff.after_stream(if opened { open_for } else { Duration::ZERO });
+            let delay = backoff.after_stream(open_for);
             self.status
                 .disconnected(&reason, now_ms() + delay.as_millis() as u64);
             (self.events)(
@@ -602,9 +602,11 @@ impl Client {
         }
     }
 
-    /// One connection attempt and, once open, the stream until it ends.
-    /// Commands are honoured during the connect phase too.
-    async fn stream(&mut self, commands: &mut mpsc::UnboundedReceiver<Command>) -> End {
+    /// One connection attempt and, once open, the stream until it ends,
+    /// with how long it was open: from the answer to Hello on, so connect
+    /// and Hello time never count towards a stable stream (zero when it
+    /// never opened). Commands are honoured during the connect phase too.
+    async fn stream(&mut self, commands: &mut mpsc::UnboundedReceiver<Command>) -> (End, Duration) {
         self.load_trust();
         if !self.config.identity.valid_at(now_ms() as i64) {
             (self.events)(
@@ -615,12 +617,13 @@ impl Client {
         }
         let open = tokio::select! {
             open = self.open() => open,
-            command = commands.recv() => return command_end(command),
+            command = commands.recv() => return (command_end(command), Duration::ZERO),
         };
         let open = match open {
             Ok(open) => open,
-            Err(end) => return end,
+            Err(end) => return (end, Duration::ZERO),
         };
+        let opened = Instant::now();
         self.stream_id += 1;
         self.status.connected_at(now_ms());
         (self.events)(
@@ -630,7 +633,7 @@ impl Client {
         );
         match self.session(open, commands).await {
             Ok(never) => match never {},
-            Err(end) => end,
+            Err(end) => (end, opened.elapsed()),
         }
     }
 
@@ -1099,6 +1102,7 @@ mod tests {
         Timing {
             heartbeat: Duration::from_millis(100),
             idle: Duration::from_millis(700),
+            stable: backoff::STABLE_STREAM,
         }
     }
 
@@ -1195,12 +1199,18 @@ mod tests {
 
     /// A node with identity `edge-1` (serial 2) talking to `cp`.
     fn start(label: &str, cp: &FakeCp, ca: Ca) -> Node {
-        start_with(label, cp, ca, None)
+        start_with(label, cp, ca, None, fast())
     }
 
     /// `start`, with an `Events` sink that panics (on the client thread)
     /// right after recording the event named `panic_on`.
-    fn start_with(label: &str, cp: &FakeCp, ca: Ca, panic_on: Option<&'static str>) -> Node {
+    fn start_with(
+        label: &str,
+        cp: &FakeCp,
+        ca: Ca,
+        panic_on: Option<&'static str>,
+        timing: Timing,
+    ) -> Node {
         let dir = testpki::dir(label);
         write_identity(&dir, &ca, "edge-1", 2);
         std::fs::write(dir.join("ca.pem"), ca.cert.to_pem().unwrap()).unwrap();
@@ -1234,7 +1244,7 @@ mod tests {
             Arc::clone(&gate) as Arc<dyn Apply>,
             events,
             Arc::clone(&status),
-            fast(),
+            timing,
         )
         .unwrap();
         Node {
@@ -1473,7 +1483,7 @@ mod tests {
     async fn a_panic_on_the_client_thread_marks_the_node_disconnected() {
         let ca = testpki::ca_named("loop CA 6");
         let mut cp = FakeCp::start(&ca).await;
-        let node = start_with("client-panic", &cp, ca, Some("managed_connected"));
+        let node = start_with("client-panic", &cp, ca, Some("managed_connected"), fast());
         let (stream, _) = cp.opened().await;
         cp.hello(stream).await;
         // The stream was open (connected) when the client thread died.
@@ -1487,6 +1497,45 @@ mod tests {
         assert_eq!(json["control_plane"]["connected"], false);
         assert_eq!(json["control_plane"]["last_error"], CLIENT_FAILED);
         assert_eq!(json["control_plane"]["next_attempt_at_ms"], Value::Null);
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn only_time_after_hello_was_answered_counts_as_a_stable_stream() {
+        let ca = testpki::ca_named("loop CA 7");
+        let mut cp = FakeCp::start(&ca).await;
+        // Each answer to Hello takes 500 ms; the stream then ends at once.
+        cp.answer_after(Duration::from_millis(500));
+        let timing = Timing {
+            stable: Duration::from_millis(300),
+            ..fast()
+        };
+        let node = start_with("client-stable", &cp, ca, None, timing);
+        let mut delays = Vec::new();
+        for _ in 0..2 {
+            let (stream, _) = cp.opened().await;
+            cp.hello(stream).await;
+            cp.close(14, "shutting_down");
+            let before = delays.len();
+            loop {
+                let found: Vec<u64> = node
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, n, _)| n == "managed_disconnected")
+                    .map(|(_, _, f)| f["retry_in_ms"].as_u64().unwrap())
+                    .collect();
+                if found.len() > before {
+                    delays = found;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        // Not reset: the second failure in a row waits b = 2 s, jittered.
+        assert!(delays[0] <= 1000, "{delays:?}");
+        assert!(delays[1] >= 1000, "{delays:?}");
         assert!(node.handle.shutdown(Duration::from_secs(1)));
     }
 
@@ -1520,12 +1569,14 @@ mod tests {
 
         type Current = Arc<Mutex<Option<mpsc::UnboundedSender<Out>>>>;
         type Refusal = Arc<Mutex<Option<(i32, &'static str)>>>;
+        type Delay = Arc<Mutex<Duration>>;
 
         pub struct FakeCp {
             pub port: u16,
             pub wire: mpsc::UnboundedReceiver<Wire>,
             pub current: Current,
             pub refusal: Refusal,
+            pub delay: Delay,
         }
 
         fn serial_of(cert: &openssl::x509::X509Ref) -> String {
@@ -1560,12 +1611,22 @@ mod tests {
                 let (wire_tx, wire) = mpsc::unbounded_channel();
                 let current: Current = Arc::new(Mutex::new(None));
                 let refusal: Refusal = Arc::new(Mutex::new(None));
+                let delay: Delay = Arc::new(Mutex::new(Duration::ZERO));
                 let streams = Arc::new(AtomicU64::new(0));
-                let (c, r) = (Arc::clone(&current), Arc::clone(&refusal));
+                let (c, r, d) = (
+                    Arc::clone(&current),
+                    Arc::clone(&refusal),
+                    Arc::clone(&delay),
+                );
                 tokio::spawn(async move {
                     while let Ok((tcp, _)) = listener.accept().await {
                         let acceptor = Arc::clone(&acceptor);
-                        let (wire_tx, c, r) = (wire_tx.clone(), Arc::clone(&c), Arc::clone(&r));
+                        let (wire_tx, c, r, d) = (
+                            wire_tx.clone(),
+                            Arc::clone(&c),
+                            Arc::clone(&r),
+                            Arc::clone(&d),
+                        );
                         let streams = Arc::clone(&streams);
                         tokio::spawn(async move {
                             let ssl = Ssl::new(acceptor.context()).unwrap();
@@ -1591,6 +1652,7 @@ mod tests {
                                     wire_tx.clone(),
                                     Arc::clone(&c),
                                     Arc::clone(&r),
+                                    *d.lock().unwrap(),
                                 ));
                             }
                         });
@@ -1601,7 +1663,14 @@ mod tests {
                     wire,
                     current,
                     refusal,
+                    delay,
                 }
+            }
+
+            /// Every later stream's response headers (the answer to Hello)
+            /// are sent only after `delay`.
+            pub fn answer_after(&self, delay: Duration) {
+                *self.delay.lock().unwrap() = delay;
             }
 
             /// The next stream is refused with this gRPC status (trailers only).
@@ -1706,6 +1775,7 @@ mod tests {
             headers
         }
 
+        #[allow(clippy::too_many_arguments)]
         async fn rpc(
             n: u64,
             serial: String,
@@ -1714,6 +1784,7 @@ mod tests {
             wire: mpsc::UnboundedSender<Wire>,
             current: Current,
             refusal: Refusal,
+            delay: Duration,
         ) {
             let mut response = http::Response::builder()
                 .status(200)
@@ -1728,6 +1799,7 @@ mod tests {
             let (out_tx, mut out_rx) = mpsc::unbounded_channel();
             *current.lock().unwrap() = Some(out_tx);
             let _ = wire.send(Wire::Opened(n, serial));
+            tokio::time::sleep(delay).await;
             let Ok(mut send) = respond.send_response(response, false) else {
                 return;
             };
