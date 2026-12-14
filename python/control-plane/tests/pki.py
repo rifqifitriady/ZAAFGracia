@@ -109,6 +109,41 @@ class TestCa:
         issued.key_file.write_bytes(_key_pem(key))
         return issued
 
+    def issue_client(
+        self,
+        label: str,
+        uris: list[str],
+        *,
+        not_before: dt.datetime | None = None,
+        not_after: dt.datetime | None = None,
+    ) -> Issued:
+        """A client certificate whose SANs are `uris` (node identities use
+        `zaaf://node/<id>`), valid from `not_before` (default: 5 minutes ago)
+        to `not_after` (default: in one day). The key file has mode 0600."""
+        key = _key()
+        now = dt.datetime.now(dt.timezone.utc)
+        sans: list[x509.GeneralName] = [x509.UniformResourceIdentifier(uri) for uri in uris]
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(_name(label))
+            .issuer_name(self.cert.subject)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(not_before or now - dt.timedelta(minutes=5))
+            .not_valid_after(not_after or now + dt.timedelta(days=1))
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(self.key.public_key()), critical=False)
+        )
+        if sans:
+            builder = builder.add_extension(x509.SubjectAlternativeName(sans), critical=False)
+        cert = builder.sign(self.key, hashes.SHA256())
+        issued = Issued(self.directory / f"{label}.crt", self.directory / f"{label}.key")
+        issued.cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        issued.key_file.write_bytes(_key_pem(key))
+        issued.key_file.chmod(0o600)
+        return issued
+
     def other_key(self, label: str) -> Path:
         """A fresh private key that matches no certificate."""
         path = self.directory / f"{label}.key"
