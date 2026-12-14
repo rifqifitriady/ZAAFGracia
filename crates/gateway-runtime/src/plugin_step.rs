@@ -132,6 +132,11 @@ impl PluginSet {
         &self.bundles
     }
 
+    /// Lua invocations waiting for an executor thread.
+    pub fn queue_depth(&self) -> usize {
+        self.executor.queue_depth()
+    }
+
     /// Lets queued and running invocations finish, then stops the executor
     /// threads. Blocking; dropping the set does the same.
     pub fn shutdown(self) {
