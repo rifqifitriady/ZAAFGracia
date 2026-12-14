@@ -486,6 +486,12 @@ impl EndpointState {
             .unwrap_or_else(|e| e.into_inner())
             .take()
     }
+
+    /// Gives a claimed receiver back, when its task ended while this state
+    /// lives on, so a later registration starts a new task.
+    pub fn return_probe_cancel(&self, cancel: oneshot::Receiver<()>) {
+        *self.probe_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel);
+    }
 }
 
 #[cfg(test)]
@@ -970,6 +976,20 @@ mod tests {
         let mut cancel = e.take_probe_cancel().expect("first claim");
         assert!(e.take_probe_cancel().is_none(), "one probe task per state");
         assert!(cancel.try_recv().is_err());
+        drop(e);
+        assert!(matches!(
+            cancel.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[test]
+    fn a_returned_probe_cancel_receiver_can_be_claimed_again() {
+        let e = endpoint(health(Some(active(1, 1)), None, 100));
+        let cancel = e.take_probe_cancel().expect("first claim");
+        e.return_probe_cancel(cancel);
+        let mut cancel = e.take_probe_cancel().expect("claimed again");
+        assert!(e.take_probe_cancel().is_none());
         drop(e);
         assert!(matches!(
             cancel.try_recv(),
