@@ -182,7 +182,10 @@ pub fn spawn_janitor(
                 std::thread::sleep(JANITOR_TICK);
                 for generation in tracker.sweep() {
                     let number = generation.snapshot.generation();
-                    drop(generation);
+                    // Dropping joins the generation's Lua and JWKS threads. A
+                    // panic there must not end the janitor: nothing would be
+                    // swept again.
+                    guarded("generation_drop", || drop(generation));
                     emit(
                         Level::Info,
                         "generation_drained",
@@ -200,8 +203,9 @@ pub fn spawn_janitor(
         .map(|_| ())
 }
 
-/// Runs a telemetry hook; a panic in it is logged and must not end the janitor.
-fn guarded(hook: &'static str, call: impl FnOnce()) {
+/// Runs a hook or a drop; a panic in it is logged (event `telemetry_hook_panicked`
+/// with the hook's name) and does not unwind into the caller's thread.
+pub(crate) fn guarded(hook: &'static str, call: impl FnOnce()) {
     if catch_unwind(AssertUnwindSafe(call)).is_err() {
         emit(
             Level::Error,
