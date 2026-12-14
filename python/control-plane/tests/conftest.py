@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import shutil
 import stat
@@ -12,15 +14,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import psycopg
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from oidc_issuer import AUDIENCE, FakeIssuer, SigningKey
 from pki import TestCa
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from gateway_control.settings import OidcSettings
+from gateway_control.app import create_app
+from gateway_control.settings import OidcSettings, Settings, load_settings
 from gateway_control.store.migrate import load_migrations, migrate
+from gateway_control.validate import GatewaydRunner
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE_CONFIG = REPO_ROOT / "examples" / "standalone" / "gateway.json"
@@ -214,3 +221,129 @@ def oidc_settings(issuer: FakeIssuer, **overrides: Any) -> OidcSettings:
     }
     values.update(overrides)
     return OidcSettings(**values)
+
+
+# --- the app -------------------------------------------------------------------------------------
+
+BASE_URL = "http://127.0.0.1:8470"
+ROLE_MAPPING: dict[str, Any] = {
+    "global": {"gc-viewers": "viewer", "gc-editors": "editor", "gc-publishers": "publisher", "gc-admins": "admin"},
+    "sets": {
+        "payments": {"pay-viewers": "viewer", "pay-editors": "editor", "pay-publishers": "publisher", "pay-admins": "admin"}
+    },
+}
+
+
+def write_config(directory: Path, *, dsn: str, issuer: FakeIssuer, gatewayd: Path, **overrides: Any) -> Path:
+    dsn_file = directory / "dsn"
+    dsn_file.write_text(dsn)
+    dsn_file.chmod(0o600)
+    document: dict[str, Any] = {
+        "database": {"dsn_file": str(dsn_file)},
+        "gatewayd": {"binary": str(gatewayd)},
+        "oidc": {"issuer": issuer.issuer, "audience": AUDIENCE, "role_claim": ["groups"], "ca_file": str(issuer.ca_file)},
+        "role_mapping": ROLE_MAPPING,
+    }
+    document.update(overrides)
+    path = directory / "control-plane.json"
+    path.write_text(json.dumps(document))
+    return path
+
+
+@pytest.fixture
+def make_settings(tmp_path: Path, database: str, issuer: FakeIssuer, gatewayd_bin: Path) -> Callable[..., Settings]:
+    def make(*, dsn: str | None = None, gatewayd: Path | None = None, **overrides: Any) -> Settings:
+        directory = Path(tempfile.mkdtemp(dir=tmp_path))
+        path = write_config(directory, dsn=dsn or database, issuer=issuer, gatewayd=gatewayd or gatewayd_bin, **overrides)
+        return load_settings(path)
+
+    return make
+
+
+@pytest.fixture
+def make_app(make_settings: Callable[..., Settings], clock: FakeClock) -> Callable[..., FastAPI]:
+    def make(*, settings: Settings | None = None, runner: GatewaydRunner | None = None) -> FastAPI:
+        return create_app(settings or make_settings(), clock=clock, runner=runner)
+
+    return make
+
+
+@pytest.fixture
+def make_client(make_app: Callable[..., FastAPI]) -> Iterator[Callable[..., TestClient]]:
+    """Builds an app and enters its lifespan; every client is closed at the end of the test."""
+    with contextlib.ExitStack() as stack:
+
+        def make(*, raise_server_exceptions: bool = True, **app_options: Any) -> TestClient:
+            client = TestClient(make_app(**app_options), base_url=BASE_URL, raise_server_exceptions=raise_server_exceptions)
+            return stack.enter_context(client)
+
+        yield make
+
+
+@pytest.fixture
+def client(make_client: Callable[..., TestClient]) -> TestClient:
+    return make_client()
+
+
+@pytest.fixture
+def token_for(issuer: FakeIssuer, rsa_key: SigningKey) -> Callable[..., dict[str, str]]:
+    """token_for("alice", "gc-editors") -> Authorization header for a token with those groups."""
+
+    def make(subject: str, *groups: str) -> dict[str, str]:
+        return {"Authorization": f"Bearer {issuer.token(rsa_key, subject, groups=list(groups))}"}
+
+    return make
+
+
+async def run_app(app: FastAPI, scenario: Callable[[httpx2.AsyncClient], Any]) -> Any:
+    """Runs `scenario(client)` against `app` in one event loop, so requests can really overlap."""
+    async with app.router.lifespan_context(app):
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url=BASE_URL) as http:
+            return await scenario(http)
+
+
+def example_document() -> dict[str, Any]:
+    return json.loads(EXAMPLE_CONFIG.read_text())
+
+
+def rows(dsn: str, query: str, params: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        return conn.execute(query, params).fetchall()
+
+
+def execute(dsn: str, query: str, params: tuple[Any, ...] = ()) -> None:
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(query, params)
+
+
+def insert_set(dsn: str, name: str) -> str:
+    """Creates a set directly in the database (before the API to create one exists)."""
+    with psycopg.connect(dsn, autocommit=True) as conn, conn.transaction():
+        row = conn.execute("INSERT INTO deployment_sets (name) VALUES (%s) RETURNING id", (name,)).fetchone()
+        assert row is not None
+        conn.execute("INSERT INTO drafts (set_id) VALUES (%s)", (row[0],))
+    return str(row[0])
+
+
+def create_set(client: TestClient, headers: dict[str, str], name: str = "payments") -> str:
+    response = client.post("/api/v1/deployment-sets", json={"name": name}, headers=headers)
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+def put_draft(client: TestClient, headers: dict[str, str], set_id: str, document: dict[str, Any], version: int) -> httpx2.Response:
+    return client.put(
+        f"/api/v1/deployment-sets/{set_id}/draft", json={"document": document}, headers={**headers, "If-Match": f'"{version}"'}
+    )
+
+
+def validate(client: TestClient, headers: dict[str, str], set_id: str) -> httpx2.Response:
+    return client.post(f"/api/v1/deployment-sets/{set_id}/draft/validate", headers=headers)
+
+
+def publish(client: TestClient, headers: dict[str, str], set_id: str, generation: int, draft_version: int) -> httpx2.Response:
+    return client.post(
+        f"/api/v1/deployment-sets/{set_id}/publish",
+        json={"draft_version": draft_version},
+        headers={**headers, "If-Match": f'"{generation}"'},
+    )

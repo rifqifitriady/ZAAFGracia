@@ -19,8 +19,11 @@ from typing import Any
 import httpx2
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import Request
 
 from gateway_control.logs import log
+from gateway_control.problems import Problem
+from gateway_control.services import get_services
 from gateway_control.settings import OidcSettings
 
 MAX_TOKEN_BYTES = 8192
@@ -280,3 +283,21 @@ def _decode(token: str, key: Any, alg: str, oidc: OidcSettings) -> dict[str, Any
         raise TokenRejected("missing_claim") from error
     except jwt.PyJWTError as error:
         raise TokenRejected("malformed") from error
+
+
+async def require_principal(request: Request) -> Principal:
+    """FastAPI dependency: 401 `authentication_required` / `invalid_token`, 503 `idp_unavailable`."""
+    services = get_services(request)
+    try:
+        principal = await services.verifier.verify(request.headers.get("authorization"))
+    except AuthenticationRequired:
+        raise Problem(401, "authentication_required", "Authentication is required.",
+                      headers={"WWW-Authenticate": "Bearer"}) from None
+    except TokenRejected as rejected:
+        log("token_rejected", request_id=request.state.request_id, reason=rejected.reason)
+        raise Problem(401, "invalid_token", "The access token is not valid.",
+                      headers={"WWW-Authenticate": 'Bearer error="invalid_token"'}) from None
+    except IdpUnavailable:
+        raise Problem(503, "idp_unavailable", "The identity provider is unavailable.") from None
+    request.state.actor = principal.subject
+    return principal
