@@ -21,7 +21,7 @@ api-gateway-mvp/
 │   ├── gateway-lua/{Cargo.toml,src/lib.rs,README.md}
 │   └── gateway-telemetry/{Cargo.toml,src/lib.rs,README.md}
 ├── python/
-│   ├── control-plane/README.md
+│   ├── control-plane/{pyproject.toml,requirements.lock,src/gateway_control/,tests/,README.md}  # C1
 │   ├── controller/README.md
 │   └── plugin-server/README.md
 ├── experiments/pingora-spike/{Cargo.toml,src/,README.md}
@@ -73,13 +73,13 @@ Semua path berikut relatif terhadap root project. Path ini adalah peta target ke
 | Web console | `apps/web-console/{package.json,src/,tests/}` | U1–U4; browser UI, design tokens/DT Flow mapping, forms, diff dan capability-aware state; source belum dibuat |
 | Local console | `python/local-console/` | U2; adapter opsional tanpa PostgreSQL, subprocess Rust bounded dan draft versioned; source belum dibuat |
 | Ekstensi | Config/schema/IR + policy/runtime adapters dan CP/UI sesuai E1–E5 | CORS/transform/IP, identity, health, cache, OpenAPI; file dan field baru hanya setelah implementasi+test |
-| CP | `python/control-plane/pyproject.toml`, `python/control-plane/src/gateway_control/{app,settings,auth,rbac,models,repository,validation,publication,distribution,audit}.py` | Admin dan state managed; plugin tidak berjalan di proses ini |
+| CP | `python/control-plane/pyproject.toml`, `python/control-plane/src/gateway_control/{app,cli,settings,services,auth,rbac,validate,publish,audit,problems,logs}.py`, `python/control-plane/src/gateway_control/store/{pool,sets,drafts,validations,revisions,roles,audit,outbox,migrate}.py` | C1: admin API, OIDC/RBAC, draft/validasi/publish, audit dan outbox; distribusi (C2) belum dibuat; plugin tidak berjalan di proses ini |
 | Quota service opsional | `python/quota-service/`, quota RPC contract+Rust runtime adapter, migrations/tests | E8; proses admission terpisah dari CP, PostgreSQL authority hanya bila consumer-cluster quota diaktifkan; belum dibuat |
 | Operations/cloud/SDK | `deploy/` HA/HPA, `docs/runbooks/`, integration/exporter/SDK adapter paths | E9–E13; path rinci dipin pada task; bukan cloud provisioning atau SaaS yang tersedia |
 | Reverse proxy source/model | provider event/registry, file/Docker/Swarm adapters, native schema/IR/source types | R1/R2; target only, preserve pure compiler and one owner |
 | Ingress/migration | controller Ingress/IngressClass/EndpointSlice adapters, own policy CRD/ExtensionRef and importer | R3; target only, no vendor CRD ownership claim |
 | Edge transport/issuer | service graph/chain/ForwardAuth/transport adapters, cert resolver, optional L4/QUIC adapter paths | R4–R7; code not yet created; pin dependency/TLS boundary during feasibility |
-| CP schema | `python/control-plane/migrations/0001_initial.sql` | Revision, node, audit dan outbox; transaksi publish |
+| CP schema | `python/control-plane/src/gateway_control/migrations/0001_initial.sql` | C1: deployment set, draft, validasi, revision, audit, outbox dan role override; transaksi publish; tabel node ditambah C2 dengan migrasi sendiri |
 | Controller | `python/controller/pyproject.toml`, `python/controller/src/gateway_controller/{main,watch,queue,leader,reconcile,translate,permissions,status,distribution}.py` | Adapter Kubernetes, tanpa PostgreSQL wajib |
 | Plugin server | `python/plugin-server/pyproject.toml`, `python/plugin-server/src/gateway_plugin_server/{main,server,limits,loader}.py` | Runtime plugin terpisah, tanpa DB/admin credential |
 | Generated contracts | `contracts/generated/{rust,python}/` | Hasil protoc/codegen dari file proto; dihasilkan konsisten di CI |

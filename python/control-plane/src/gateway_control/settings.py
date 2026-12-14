@@ -1,0 +1,278 @@
+"""The control-plane config file (spec §2): JSON, read once at startup, unknown keys rejected.
+
+Every error is a `ConfigError` whose message names the key, never the value, so a DSN or a path
+that holds a secret is not echoed.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import ssl
+import stat
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import psycopg
+from psycopg.conninfo import conninfo_to_dict
+
+ROLES = ("viewer", "editor", "publisher", "admin")
+ALGORITHMS = ("RS256", "ES256")
+SET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+DEFAULT_LISTEN = "127.0.0.1:8470"
+
+
+class ConfigError(Exception):
+    """The config file cannot be used (exit 2)."""
+
+
+@dataclass(frozen=True)
+class OidcSettings:
+    issuer: str
+    audience: str
+    discovery_url: str
+    algorithms: tuple[str, ...]
+    role_claim: tuple[str, ...]
+    ca_file: Path | None
+
+
+@dataclass(frozen=True)
+class Settings:
+    host: str
+    port: int
+    tls_cert_file: Path | None
+    tls_key_file: Path | None
+    dsn: str = field(repr=False)
+    gatewayd: Path
+    oidc: OidcSettings
+    global_roles: dict[str, str]
+    set_roles: dict[str, dict[str, str]]
+
+
+def load_settings(path: Path) -> Settings:
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        raise ConfigError("config file cannot be read") from error
+    try:
+        document = json.loads(raw)
+    except (ValueError, RecursionError) as error:  # bad UTF-8, bad JSON, a huge number, nesting too deep
+        raise ConfigError("config file is not valid JSON") from error
+    return parse_settings(document)
+
+
+def parse_settings(document: Any) -> Settings:
+    try:
+        return _parse_settings(document)
+    except (TypeError, ValueError, OSError, RecursionError) as error:  # a check above missed a case: still exit 2
+        raise ConfigError("config contains a value of the wrong type or form") from error
+
+
+def _parse_settings(document: Any) -> Settings:
+    top = _object(document, "config", {"listen", "database", "gatewayd", "oidc", "role_mapping"}, {"database", "gatewayd", "oidc"})
+    listen = _object(top.get("listen", {}), "listen", {"address", "tls_cert_file", "tls_key_file"})
+    host, port = _listen_address(_string(listen.get("address", DEFAULT_LISTEN), "listen.address"))
+    cert = _optional_file(listen.get("tls_cert_file"), "listen.tls_cert_file")
+    key = _optional_file(listen.get("tls_key_file"), "listen.tls_key_file")
+    if (cert is None) != (key is None):
+        raise ConfigError("listen: tls_cert_file and tls_key_file must be set together")
+    if cert is not None and key is not None:
+        _check_tls_pair(cert, key)
+    if not _is_loopback(host) and cert is None:
+        raise ConfigError("listen.address: a non-loopback address needs listen.tls_cert_file and listen.tls_key_file")
+
+    database = _object(top["database"], "database", {"dsn_file"}, {"dsn_file"})
+    dsn = _read_dsn(Path(_string(database["dsn_file"], "database.dsn_file")))
+
+    gatewayd = _object(top["gatewayd"], "gatewayd", {"binary"}, {"binary"})
+    binary = Path(_string(gatewayd["binary"], "gatewayd.binary"))
+    if not binary.is_absolute():
+        raise ConfigError("gatewayd.binary: must be an absolute path")
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ConfigError("gatewayd.binary: must be an executable regular file")
+
+    oidc = _oidc(top["oidc"])
+    mapping = _object(top.get("role_mapping", {}), "role_mapping", {"global", "sets"})
+    global_roles = _role_map(mapping.get("global", {}), "role_mapping.global")
+    sets_raw = _object(mapping.get("sets", {}), "role_mapping.sets", None)
+    set_roles: dict[str, dict[str, str]] = {}
+    for name, value in sets_raw.items():
+        if not SET_NAME_RE.fullmatch(name):
+            raise ConfigError("role_mapping.sets: every key must be a deployment set name")
+        set_roles[name] = _role_map(value, f"role_mapping.sets.{name}")
+    return Settings(
+        host=host,
+        port=port,
+        tls_cert_file=cert,
+        tls_key_file=key,
+        dsn=dsn,
+        gatewayd=binary,
+        oidc=oidc,
+        global_roles=global_roles,
+        set_roles=set_roles,
+    )
+
+
+def _oidc(value: Any) -> OidcSettings:
+    oidc = _object(
+        value,
+        "oidc",
+        {"issuer", "audience", "discovery_url", "algorithms", "role_claim", "ca_file"},
+        {"issuer", "audience", "role_claim"},
+    )
+    issuer = _https_url(oidc["issuer"], "oidc.issuer")
+    audience = _string(oidc["audience"], "oidc.audience")
+    default_discovery = issuer.rstrip("/") + "/.well-known/openid-configuration"
+    discovery_url = _https_url(oidc.get("discovery_url", default_discovery), "oidc.discovery_url")
+    algorithms = oidc.get("algorithms", list(ALGORITHMS))
+    if (
+        not isinstance(algorithms, list)
+        or not algorithms
+        or not all(isinstance(alg, str) and alg in ALGORITHMS for alg in algorithms)
+        or len(set(algorithms)) != len(algorithms)
+    ):
+        raise ConfigError('oidc.algorithms: must be a non-empty subset of ["RS256", "ES256"]')
+    role_claim = oidc["role_claim"]
+    if not isinstance(role_claim, list) or not role_claim or not all(isinstance(k, str) and k for k in role_claim):
+        raise ConfigError("oidc.role_claim: must be a non-empty list of object keys")
+    ca_file = _optional_file(oidc.get("ca_file"), "oidc.ca_file")
+    if ca_file is not None:
+        _check_ca_file(ca_file)
+    return OidcSettings(issuer, audience, discovery_url, tuple(algorithms), tuple(role_claim), ca_file)
+
+
+def _object(value: Any, key: str, allowed: set[str] | None, required: set[str] | None = None) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{key}: must be an object")
+    if allowed is not None:
+        unknown = sorted(set(value) - allowed)
+        if unknown:
+            raise ConfigError(f"{key}: unknown key {unknown[0]!r}")
+    missing = sorted((required or set()) - set(value))
+    if missing:
+        raise ConfigError(f"{key}: missing key {missing[0]!r}")
+    return value
+
+
+def _string(value: Any, key: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"{key}: must be a non-empty string")
+    return value
+
+
+HOST_RE = re.compile(r"[a-z0-9_-]+(\.[a-z0-9_-]+)*\.?")
+
+
+def is_valid_https_url(text: str) -> bool:
+    """True for an `https://` URL with a usable host and, if given, a port from 1 to 65535.
+
+    Never raises: a malformed URL (bad IPv6 literal, non-numeric or out-of-range port, empty DNS
+    label, whitespace or control characters) is simply not valid."""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return False
+    try:
+        parts = urlsplit(text)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or not host:
+        return False
+    if port is not None and not 1 <= port <= 65535:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    try:
+        ascii_host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    return HOST_RE.fullmatch(ascii_host) is not None
+
+
+def _https_url(value: Any, key: str) -> str:
+    text = _string(value, key)
+    if not is_valid_https_url(text):
+        raise ConfigError(f"{key}: must be an https:// URL with a host and a port from 1 to 65535")
+    return text
+
+
+def _listen_address(address: str) -> tuple[str, int]:
+    host, sep, port_text = address.rpartition(":")
+    if not sep or not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+        raise ConfigError("listen.address: must be HOST:PORT with a port from 1 to 65535")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host:
+        raise ConfigError("listen.address: must be HOST:PORT with a port from 1 to 65535")
+    return host, int(port_text)
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _optional_file(value: Any, key: str) -> Path | None:
+    if value is None:
+        return None
+    path = Path(_string(value, key))
+    if not path.is_file() or not os.access(path, os.R_OK):
+        raise ConfigError(f"{key}: must be a readable file")
+    return path
+
+
+def _check_ca_file(path: Path) -> None:
+    try:
+        ssl.create_default_context(cafile=str(path))
+    except (ssl.SSLError, OSError, ValueError) as error:
+        raise ConfigError("oidc.ca_file: must be a PEM certificate bundle") from error
+
+
+def _check_tls_pair(cert: Path, key: Path) -> None:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        context.load_cert_chain(str(cert), str(key), password=lambda: b"")  # never prompt for a passphrase
+    except (ssl.SSLError, OSError, ValueError) as error:
+        raise ConfigError("listen.tls_cert_file and listen.tls_key_file: must be a PEM certificate and its private key") from error
+
+
+def _read_dsn(path: Path) -> str:
+    try:
+        info = path.stat()
+    except (OSError, ValueError) as error:
+        raise ConfigError("database.dsn_file: cannot be read") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise ConfigError("database.dsn_file: must be a regular file")
+    if stat.S_IMODE(info.st_mode) not in (0o600, 0o400):
+        raise ConfigError("database.dsn_file: mode must be 0600 or 0400")
+    try:
+        dsn = path.read_text("utf-8").strip()
+    except (OSError, UnicodeDecodeError) as error:
+        raise ConfigError("database.dsn_file: cannot be read") from error
+    if not dsn:
+        raise ConfigError("database.dsn_file: is empty")
+    try:
+        conninfo_to_dict(dsn)
+    except psycopg.ProgrammingError as error:  # libpq's message quotes the text, so it is not passed on
+        raise ConfigError("database.dsn_file: is not a valid connection string") from error
+    return dsn
+
+
+def _role_map(value: Any, key: str) -> dict[str, str]:
+    mapping = _object(value, key, None)
+    for claim_value, role in mapping.items():
+        if role not in ROLES:
+            raise ConfigError(f"{key}: roles must be one of viewer, editor, publisher, admin")
+        if not claim_value:
+            raise ConfigError(f"{key}: claim values must not be empty")
+    return dict(mapping)
