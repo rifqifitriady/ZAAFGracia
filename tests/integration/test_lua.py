@@ -234,3 +234,38 @@ def test_policies_run_before_plugins(start_gateway, echo, port, tmp_path, jwks, 
     r = get(gw, token, "/fail")
     assert r.status_code == 500
     assert r.json()["code"] == "plugin_failed"
+
+
+def lua_pool_resets(gw) -> list[dict]:
+    lines = [json.loads(line) for line in gw.log_path.read_text().splitlines() if line.startswith("{")]
+    return [e for e in lines if e.get("event") == "state_reset" and e.get("kind") == "lua_pool"]
+
+
+def test_a_reload_shares_the_lua_executor_until_a_bundle_changes(start_gateway, echo, port, tmp_path):
+    """V6b: an unchanged reload keeps the executor (no `lua_pool` reset); a
+    changed bundle script starts a new one that runs the new code, and the
+    reload reports one `lua_pool` reset."""
+    root = tmp_path / "bundles"
+    write_bundle(root, "tag", set_header("x-tag", "v1"))
+    up = echo()
+    config = with_plugin(make_config(port, [backend("echo", up.address)]), str(root), "tag")
+    gw = start_gateway(config)
+
+    def tag() -> list[str]:
+        r = httpx.get(f"{gw.url}/api/x", headers=HOST)
+        assert r.status_code == 200, r.text
+        return [v for k, v in upstream_headers(r) if k == "x-tag"]
+
+    assert tag() == ["v1"]
+
+    status, body = gw.admin("POST", "/v1/reload")
+    assert status == 200 and body["generation"] == 2, body
+    assert tag() == ["v1"]
+    assert lua_pool_resets(gw) == [], "an unchanged reload shares the executor"
+
+    write_bundle(root, "tag", set_header("x-tag", "v2"))
+    status, body = gw.admin("POST", "/v1/reload")
+    assert status == 200 and body["generation"] == 3, body
+    assert tag() == ["v2"], "the new generation runs the new bundle code"
+    resets = lua_pool_resets(gw)
+    assert [r["id"] for r in resets] == ["lua_executor"], resets
