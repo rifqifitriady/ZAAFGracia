@@ -34,11 +34,24 @@ GENESIS = "0" * 64
 RECORD_FIELDS = frozenset({
     "kind", "phase", "state", "code", "operation_id", "user", "draft_version", "history_id",
     "sha_before", "sha_after", "generation_before", "generation_after", "file_reverted", "durable",
-    "problems", "problem_count",
+    "problems", "problem_count", "http_status", "duration_ms",
 })
 PROBLEM_FIELDS = frozenset({"code", "pointer"})
 MAX_TEXT = 256  # identifiers, codes, shas and JSON pointers; anything longer is likely a value
 MAX_PROBLEMS = 100
+PROBLEMS_KEPT = 50  # what callers store of a long problem list, plus `problem_count`
+
+
+def audit_problems(problems: Any) -> dict[str, Any]:
+    """`problems` (first PROBLEMS_KEPT, code and pointer only, truncated) and `problem_count` for a record.
+
+    Messages are dropped: they can quote configuration values. Anything that is not a dict is skipped."""
+    items = [p for p in problems if isinstance(p, dict)] if isinstance(problems, list) else []
+    kept = [
+        {"code": str(p.get("code", ""))[:MAX_TEXT], "pointer": str(p.get("pointer", ""))[:MAX_TEXT]}
+        for p in items[:PROBLEMS_KEPT]
+    ]
+    return {"problems": kept, "problem_count": len(items)}
 
 
 def _scalar_ok(value: Any) -> bool:
@@ -192,7 +205,12 @@ class AuditLog:
         return found
 
     def find_outcome(self, operation_id: str) -> dict[str, Any] | None:
+        """The record that closed `operation_id`: an apply/rollback `finished` record or an adopt's `single`
+        record. `apply_refused` and `reauth_failed` are never outcomes (a refused request runs again)."""
         for record in self.records():
-            if record.get("operation_id") == operation_id and record.get("phase") == "finished":
+            if record.get("operation_id") != operation_id:
+                continue
+            phase = record.get("phase")
+            if phase == "finished" or (phase == "single" and record.get("kind") == "adopt_base"):
                 return record
         return None
