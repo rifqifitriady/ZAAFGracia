@@ -185,11 +185,30 @@ async def fence(request: Request, access: SetAccess = Depends(set_access("admin"
                 await sets_store.lock(conn, set_id)
             except psycopg.errors.LockNotAvailable:
                 raise Problem(503, "set_busy", "A publish or fence holds this deployment set.", headers={"Retry-After": "1"}) from None
-            previous, epoch = await epochs_store.fence(conn, set_id, access.caller.subject)
-            entry.details.update(epoch=epoch, previous_epoch=previous)
+            try:
+                fenced = await epochs_store.fence(conn, set_id, access.caller.subject)
+            except epochs_store.ReportedEpochOutOfRange as error:
+                entry.details["reported_epochs"] = _reporters_json(error.reporters)
+                raise Problem(
+                    409,
+                    "reported_epoch_out_of_range",
+                    f"Nodes of this set report an epoch more than {epochs_store.MAX_EPOCH_JUMP} above the current one. "
+                    "Delete their registration (which drops what they reported), then fence again.",
+                    node_ids=[r.node_id for r in error.reporters],
+                ) from None
+            except epochs_store.EpochExhausted:
+                raise Problem(409, "epoch_exhausted", "This deployment set's epoch cannot be raised any further.") from None
+            entry.details.update(epoch=fenced.epoch, previous_epoch=fenced.previous)
+            if fenced.reporters:
+                entry.details["reported_epochs"] = _reporters_json(fenced.reporters)
             await write(conn, entry, "ok")
             await conn.execute("SELECT pg_notify(%s, %s)", (outbox_store.CHANNEL, str(set_id)))
-    return {"set_id": str(set_id), "epoch": epoch, "previous_epoch": previous}
+    return {"set_id": str(set_id), "epoch": fenced.epoch, "previous_epoch": fenced.previous}
+
+
+def _reporters_json(reporters: list[epochs_store.Reporter]) -> list[dict[str, Any]]:
+    """For the fence audit row: the nodes whose reported epoch decided (or refused) the fence."""
+    return [{"node_id": r.node_id, "reported_epoch": r.reported_epoch} for r in reporters]
 
 
 def _revision_json(epoch: int | None, generation: int | None, sha: bytes | None) -> dict[str, Any] | None:

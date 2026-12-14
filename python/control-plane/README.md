@@ -357,6 +357,18 @@ re-used generations under the old epoch, and accept the restored history under t
 answers 200 `{set_id, epoch, previous_epoch}`, or 503 `set_busy` with `Retry-After: 1` while a
 publish holds the set.
 
+Only a revision of the node's own set counts: a node moved from another set reports that set's
+revision until it restarts, and it is ignored. A node can still report any epoch, so the fence is
+bounded:
+
+- 409 `reported_epoch_out_of_range` with `node_ids` when a node reports an epoch more than 1000
+  above the current one. Investigate those nodes (a compromised node key is the likely cause),
+  delete their registration, which drops what they reported, and fence again.
+- 409 `epoch_exhausted` when the epoch would pass 2^63-1. Nothing changes.
+
+The audit row's `reported_epochs` lists the nodes (at most 20) whose reported epoch was above the
+current one, with their epochs.
+
 ## The nodes view
 
 `GET /api/v1/deployment-sets/{id}/nodes?after=&limit=` (viewer) returns:
