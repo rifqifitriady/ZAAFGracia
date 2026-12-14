@@ -60,9 +60,12 @@ def parse_epoch(text: str) -> int | None:
     return value if value <= 2**63 - 1 else None
 
 
-def revision_of(revision: pb.Revision | None) -> tuple[int | None, int | None, bytes | None]:
-    """(epoch, generation, sha) of a node-reported revision; Nones when unset or malformed."""
-    if revision is None or not revision.snapshot_id:
+def revision_of(revision: pb.Revision | None, set_id: UUID) -> tuple[int | None, int | None, bytes | None]:
+    """(epoch, generation, sha) of a node-reported revision; Nones when unset, malformed, or not a
+    revision of `set_id` (its `snapshot_id` must start with `<set_id>/`). A node moved to another set
+    still reports the old set's revision until it restarts; that revision must neither raise this
+    set's fence (`reported_epoch`) nor show as its active one (review MF1)."""
+    if revision is None or not revision.snapshot_id.startswith(f"{set_id}/"):
         return (None, None, None)
     epoch = parse_epoch(revision.epoch)
     generation = revision.generation if 0 < revision.generation <= 2**63 - 1 else None
