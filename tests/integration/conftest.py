@@ -161,9 +161,13 @@ class Gateway:
         self.admin_socket = config["spec"]["admin"]["socket_path"]
         self.log_path = workdir / "gatewayd.stderr"
         self._log = open(self.log_path, "wb")
+        # stdout is kept too, only to explain a failed start (serve writes
+        # nothing there in text mode).
+        self._stdout_path = workdir / "gatewayd.stdout"
+        self._stdout = open(self._stdout_path, "wb")
         self.proc = subprocess.Popen(
             [str(gatewayd_bin()), "serve", "--config", str(config_path)],
-            stdout=subprocess.DEVNULL,
+            stdout=self._stdout,
             stderr=self._log,
             env={**os.environ, **(env or {})},
         )
@@ -173,13 +177,32 @@ class Gateway:
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
-                raise RuntimeError(f"gatewayd exited early:\n{self.log_path.read_text()}")
+                raise RuntimeError(self._startup_failure("gatewayd exited early"))
             if '"event":"ready"' in self.log_path.read_text():
                 starting = self.event("starting")
                 self.metrics_url = f"http://{starting['metrics_address']}/metrics"
                 return
             time.sleep(0.05)
-        raise RuntimeError(f"gatewayd was not ready within 40s:\n{self.log_path.read_text()}")
+        raise RuntimeError(self._startup_failure("gatewayd was not ready within 40s"))
+
+    def _startup_failure(self, what: str) -> str:
+        """`what`, the process state (still running, its exit code, or the
+        signal that ended it), then its stderr and any stdout."""
+        code = self.proc.poll()
+        if code is None:
+            state = "still running"
+        elif code < 0:
+            try:
+                state = f"killed by {signal.Signals(-code).name}"
+            except ValueError:
+                state = f"killed by signal {-code}"
+        else:
+            state = f"exit code {code}"
+        message = f"{what} (pid {self.proc.pid}, {state}):\n{self.log_path.read_text()}"
+        stdout = self._stdout_path.read_text()
+        if stdout:
+            message += f"\nstdout:\n{stdout}"
+        return message
 
     def write_config(self, config: dict) -> None:
         """Replaces the configuration file in place (for a reload). The admin
@@ -227,6 +250,7 @@ class Gateway:
         except subprocess.TimeoutExpired:
             self.proc.kill()
         self._log.close()
+        self._stdout.close()
 
 
 @pytest.fixture

@@ -2,12 +2,17 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use gateway_config::{CompiledBackend, CompiledConfig, CompiledRoute, Policy, Problem};
+use gateway_config::{
+    BackendProtocol, CompiledActiveHealth, CompiledBackend, CompiledConfig, CompiledEndpoint,
+    CompiledRoute, Policy, Problem,
+};
 use gateway_policy::{PolicySet, StateReset};
 
+use crate::health::{EndpointState, HealthReset, HealthTicket, ProbeTarget, UpstreamHealth};
 use crate::lifecycle::Drain;
 use crate::plugin_step::PluginSet;
 use crate::tls::{CaBundle, backend_cas};
@@ -35,12 +40,15 @@ pub struct Snapshot {
     /// State of every policy bound to a route (JWKS caches, rate-limit
     /// buckets). Owned by the snapshot, never process-global.
     policies: Arc<PolicySet>,
+    /// Upstream health of every backend with `health` (E3); endpoint states
+    /// are shared with other generations by key.
+    health: UpstreamHealth,
     /// Set by the generation tracker when this generation must drain.
     drain: Arc<Drain>,
 }
 
 /// The upstream chosen for one request.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub struct Upstream<'a> {
     pub backend: &'a CompiledBackend,
     pub address: SocketAddr,
@@ -51,6 +59,16 @@ pub struct Upstream<'a> {
     /// without this a connection verified against one backend's CA could be
     /// reused by another backend with the same address and SNI.
     pub pool_key: u64,
+    /// Passive-health bookkeeping of the chosen endpoint (E3); `None` when
+    /// the backend has no `passive` health.
+    pub ticket: Option<HealthTicket>,
+}
+
+/// No backend of the route has a usable endpoint (spec §4.2 step 4).
+#[derive(Debug)]
+pub struct NoHealthyUpstream<'a> {
+    /// The backend the route's weighted pick chose first (access log).
+    pub backend: &'a CompiledBackend,
 }
 
 impl Snapshot {
@@ -60,27 +78,32 @@ impl Snapshot {
     /// `TLS_UNAVAILABLE`, `TLS_INVALID` or `ENDPOINT_UNRESOLVED`.
     pub fn prepare(config: CompiledConfig, generation: u64) -> Result<Self, Problem> {
         let policies = PolicySet::new(&bound_policies(&config));
-        Self::build(config, generation, policies)
+        Self::build(config, generation, policies, None).map(|(snapshot, _)| snapshot)
     }
 
     /// Like `prepare`, carrying over the state of unchanged policies from
-    /// `previous` (rate-limit buckets, JWKS caches), V6b. Returns one
-    /// `StateReset` per policy whose settings changed.
+    /// `previous` (rate-limit buckets, JWKS caches, V6b) and of endpoints
+    /// whose health key is unchanged (E3). Returns one `StateReset` per
+    /// policy whose settings changed and one `HealthReset` per endpoint
+    /// state replaced.
     pub fn prepare_after(
         config: CompiledConfig,
         generation: u64,
         previous: &Snapshot,
-    ) -> Result<(Self, Vec<StateReset>), Problem> {
+    ) -> Result<(Self, Vec<StateReset>, Vec<HealthReset>), Problem> {
         let (policies, resets) =
             PolicySet::carry_over(&bound_policies(&config), Some(previous.policies()));
-        Ok((Self::build(config, generation, policies)?, resets))
+        let (snapshot, health_resets) =
+            Self::build(config, generation, policies, Some(previous.health()))?;
+        Ok((snapshot, resets, health_resets))
     }
 
     fn build(
         config: CompiledConfig,
         generation: u64,
         policies: PolicySet,
-    ) -> Result<Self, Problem> {
+        previous_health: Option<&UpstreamHealth>,
+    ) -> Result<(Self, Vec<HealthReset>), Problem> {
         let cas = backend_cas(&config.backends)?;
         let pool_keys = pool_keys(&config.backends, &cas);
         let policies = Arc::new(policies);
@@ -118,18 +141,24 @@ impl Snapshot {
             .iter()
             .map(|b| WeightedCursor::new(b.endpoints.iter().map(|e| e.weight)))
             .collect();
-        Ok(Self {
-            generation,
-            config,
-            route_cursors,
-            backend_cursors,
-            addresses,
-            cas,
-            pool_keys,
-            plugins: None,
-            policies,
-            drain: Arc::new(Drain::default()),
-        })
+        let (health, health_resets) =
+            UpstreamHealth::carry_over(&config, &addresses, &pool_keys, previous_health);
+        Ok((
+            Self {
+                generation,
+                config,
+                route_cursors,
+                backend_cursors,
+                addresses,
+                cas,
+                pool_keys,
+                plugins: None,
+                policies,
+                health,
+                drain: Arc::new(Drain::default()),
+            },
+            health_resets,
+        ))
     }
 
     /// Attaches the plugin set prepared for this configuration
@@ -155,22 +184,117 @@ impl Snapshot {
         &self.policies
     }
 
+    pub fn health(&self) -> &UpstreamHealth {
+        &self.health
+    }
+
+    /// The probe target of every endpoint with `active` health, its state
+    /// held weakly, for `HealthProbes::add` once this generation is
+    /// published (spec §3, §6). A carried-over state already has its task
+    /// and is ignored there.
+    pub fn probe_targets(&self) -> Vec<(Weak<EndpointState>, ProbeTarget)> {
+        let mut targets = Vec::new();
+        for (b, backend) in self.config.backends.iter().enumerate() {
+            let (Some(active), Some(selector)) = (
+                backend.health.as_ref().and_then(|h| h.active.as_ref()),
+                self.health.backend(b),
+            ) else {
+                continue;
+            };
+            for (j, state) in selector.states().iter().enumerate() {
+                targets.push((
+                    Arc::downgrade(state),
+                    ProbeTarget {
+                        backend: backend.id.clone(),
+                        address: self.addresses[b][j],
+                        server_name: backend.tls.as_ref().map(|t| t.server_name.clone()),
+                        ca: self.cas[b].clone(),
+                        http2: backend.protocol == BackendProtocol::Http2,
+                        path: active.path.clone(),
+                        host: probe_host(active, backend, &backend.endpoints[j]),
+                        status: (active.status_min, active.status_max),
+                        interval: Duration::from_millis(active.interval_ms),
+                        timeout: Duration::from_millis(active.timeout_ms),
+                    },
+                ));
+            }
+        }
+        targets
+    }
+
     pub fn drain(&self) -> &Arc<Drain> {
         &self.drain
     }
 
-    /// Picks a backend by the route's weights, then an endpoint by the
-    /// backend's weights. `route` must belong to this snapshot.
-    pub fn pick(&self, route: &CompiledRoute) -> Upstream<'_> {
-        let backend_ref = &route.backend_refs[self.route_cursors[&route.id].next_index()];
-        let index = backend_ref.backend_index;
-        let endpoint = self.backend_cursors[index].next_index();
-        Upstream {
+    /// Picks a backend by the route's weights, then an endpoint of it. A
+    /// backend whose `health` leaves no usable or admittable endpoint is
+    /// skipped (spec §4.2 step 4; selection before any upstream I/O, not a
+    /// retry). `Err` only when no backend of the route has one. `route` must
+    /// belong to this snapshot.
+    ///
+    /// When the route's first pick is skipped, the set of backends it may
+    /// fall back to is built once: every other backend without `health` or
+    /// with `HealthSelector::available`. One draw from that set, with the
+    /// weights renormalised over it on that set's own rotation
+    /// (`WeightedCursor::next_index_among`), chooses the backend. While
+    /// health is stable every fallback draws from the same set, so the
+    /// shares are exact. Only if the drawn backend lost its last endpoint
+    /// in between (a race) is it removed and the draw repeated. Each backend
+    /// is tried at most once (`backend_refs` never repeats a backend; the
+    /// set is keyed by backend anyway).
+    pub fn pick(&self, route: &CompiledRoute) -> Result<Upstream<'_>, NoHealthyUpstream<'_>> {
+        // The clock is read only for a backend with `health`.
+        let mut now = None;
+        let cursor = &self.route_cursors[&route.id];
+        let first = route.backend_refs[cursor.next_index()].backend_index;
+        if let Some(upstream) = self.pick_backend(first, &mut now) {
+            return Ok(upstream);
+        }
+        let at = *now.get_or_insert_with(Instant::now);
+        let mut allowed: Vec<bool> = route
+            .backend_refs
+            .iter()
+            .map(|r| {
+                r.backend_index != first
+                    && self
+                        .health
+                        .backend(r.backend_index)
+                        .is_none_or(|selector| selector.available(at))
+            })
+            .collect();
+        while let Some(i) = cursor.next_index_among(&allowed) {
+            let index = route.backend_refs[i].backend_index;
+            if let Some(upstream) = self.pick_backend(index, &mut now) {
+                return Ok(upstream);
+            }
+            for (flag, r) in allowed.iter_mut().zip(&route.backend_refs) {
+                if r.backend_index == index {
+                    *flag = false;
+                }
+            }
+        }
+        Err(NoHealthyUpstream {
+            backend: &self.config.backends[first],
+        })
+    }
+
+    /// An endpoint of backend `index`: by its weights without `health`, or
+    /// through its `HealthSelector` at `now` (read on first use).
+    fn pick_backend(&self, index: usize, now: &mut Option<Instant>) -> Option<Upstream<'_>> {
+        let (endpoint, ticket) = match self.health.backend(index) {
+            None => (self.backend_cursors[index].next_index(), None),
+            Some(selector) => {
+                let chosen = selector.pick(*now.get_or_insert_with(Instant::now))?;
+                (chosen.index, chosen.ticket)
+            }
+        };
+        Some(Upstream {
             backend: &self.config.backends[index],
             address: self.addresses[index][endpoint],
             ca: self.cas[index].as_ref(),
             pool_key: self.pool_keys[index],
-        }
+            ticket,
+        })
     }
 }
 
@@ -190,6 +314,20 @@ fn bound_policies(config: &CompiledConfig) -> Vec<Policy> {
         })
         .cloned()
         .collect()
+}
+
+/// `Host` of an HTTP probe (spec §4.4): `active.host`, else the TLS
+/// `server_name`, else the endpoint's `host:port` as written.
+fn probe_host(
+    active: &CompiledActiveHealth,
+    backend: &CompiledBackend,
+    endpoint: &CompiledEndpoint,
+) -> String {
+    active
+        .host
+        .clone()
+        .or_else(|| backend.tls.as_ref().map(|t| t.server_name.clone()))
+        .unwrap_or_else(|| endpoint.address.clone())
 }
 
 /// One connection-pool group per backend: a deterministic hash of the backend

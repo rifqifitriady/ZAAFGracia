@@ -34,6 +34,7 @@ fn every_example_is_servable() {
         "gateway-minimal.json",
         "gateway-jwt.json",
         "gateway-lua.json",
+        "gateway-health.json",
     ] {
         let unavailable = unavailable_capabilities(&compile(&example(name)));
         assert!(
@@ -145,10 +146,10 @@ fn snapshot_picks_endpoints_round_robin_by_weight() {
     let snapshot = Snapshot::prepare(compile(&doc), 1).unwrap();
     let route = &snapshot.config().routes[0];
     let ports: Vec<u16> = (0..4)
-        .map(|_| snapshot.pick(route).address.port())
+        .map(|_| snapshot.pick(route).unwrap().address.port())
         .collect();
     assert_eq!(ports, [9001, 9002, 9001, 9002]);
-    assert_eq!(snapshot.pick(route).backend.id, "echo");
+    assert_eq!(snapshot.pick(route).unwrap().backend.id, "echo");
 }
 
 #[test]
@@ -165,7 +166,7 @@ fn snapshot_splits_between_backends_by_route_weight() {
     let snapshot = Snapshot::prepare(compile(&doc), 1).unwrap();
     let route = &snapshot.config().routes[0];
     let ids: Vec<&str> = (0..4)
-        .map(|_| snapshot.pick(route).backend.id.as_str())
+        .map(|_| snapshot.pick(route).unwrap().backend.id.as_str())
         .collect();
     assert_eq!(ids, ["echo", "echo", "echo", "other"]);
 }

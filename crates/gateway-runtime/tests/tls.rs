@@ -215,7 +215,7 @@ fn backend_ca_bundle_is_loaded_into_the_snapshot() {
     );
     let snapshot = Snapshot::prepare(backend_ca_config(&ca), 1).unwrap();
     let route = &snapshot.config().routes[0];
-    assert_eq!(snapshot.pick(route).ca.map(|ca| ca.len()), Some(1));
+    assert_eq!(snapshot.pick(route).unwrap().ca.map(|ca| ca.len()), Some(1));
 }
 
 #[test]
