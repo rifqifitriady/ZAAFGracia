@@ -6,8 +6,9 @@ Usage, from the repository root (Python 3 standard library only, plus ffmpeg for
         -pix_fmt rgba /tmp/zaaf-logo-128.png
     python3 docs/assets/readme/make_svgs.py docs/assets/readme /tmp/zaaf-logo-128.png
 
-The architecture diagram names the status of work that is not on main yet (C2 distribution, E3 health
-checks): update those labels here and regenerate when they land.
+The architecture diagram names milestones (C1, C2, E3): update those labels here and regenerate when a
+milestone's status changes. A box drawn dashed with `plan=True` edges marks planned work; none is shown
+today.
 """
 import base64, sys, pathlib
 
@@ -163,8 +164,9 @@ def arch(t):
       'aria-label="ZAAF Gracia architecture: clients reach gatewayd, the Rust data plane on Pingora, which runs listener, route match, '
       'JWT and rate-limit policies, Lua plugins and weighted upstream selection before the backends. gatewayd exposes an admin socket, '
       'Prometheus metrics and a JSON access log. The web console and zaaf-console manage one gateway locally through gatewayd check, '
-      'explain and the admin socket. The control plane gateway-control (C1, on main) keeps drafts, validation, publishing, audit and an '
-      'outbox in PostgreSQL; distribution to nodes (C2) is in progress and upstream health checks (E3) are in review">')
+      'explain and the admin socket. Backends get active and passive upstream health checks (E3). The control plane gateway-control '
+      '(C1) keeps drafts, validation, publishing, audit and an outbox in PostgreSQL, and its distributor (C2) sends each published '
+      'revision to managed nodes (gatewayd serve --managed) over an mTLS gRPC stream, which answer ACK or NACK">')
     a('<style>'
       f'.hd{{font-family:{SANS};font-size:12px;font-weight:700;letter-spacing:3px;fill:{t["accent"]}}}'
       f'.bt{{font-family:{SANS};font-size:15px;font-weight:700;fill:{t["text"]}}}'
@@ -223,8 +225,8 @@ def arch(t):
     line('M211,150 L249,150', 'req')
     line('M971,150 L1009,150', 'req')
     # E3 note
-    a(f'<g class="box" style="animation-delay:.7s"><rect x="1000" y="222" width="170" height="30" rx="15" fill="none" stroke="{t["amber"]}" stroke-dasharray="4 4"/>'
-      f'<text x="1085" y="241" text-anchor="middle" class="lb" style="fill:{t["amber"]}">E3 health checks: PR #19</text></g>')
+    a(f'<g class="box" style="animation-delay:.7s"><rect x="1000" y="222" width="170" height="30" rx="15" fill="none" stroke="{t["green"]}"/>'
+      f'<text x="1085" y="241" text-anchor="middle" class="lb" style="fill:{t["green"]}">upstream health (E3)</text></g>')
 
     # Section 2: operations
     a(f'<text x="40" y="292" class="hd">OPERATE ONE NODE</text>')
@@ -240,20 +242,19 @@ def arch(t):
     a(f'<text x="40" y="446" class="hd">MANAGE</text>')
     box(40, 466, 190, 120, 'Web console', ['React · example mode', 'local console (U2)', 'apply + live traffic (U3)'], 1.1, stroke=t['pink'])
     box(270, 466, 230, 120, 'zaaf-console', ['FastAPI on 127.0.0.1', 'gatewayd check · explain', 'apply · rollback · audit', 'via the admin socket'], 1.18, stroke=t['pink'], lh=16)
-    box(540, 466, 300, 120, 'gateway-control (C1, on main)', ['FastAPI · PostgreSQL 17 · OIDC + RBAC', 'drafts · validate with gatewayd check', 'publish revisions · audit log', 'transactional outbox'], 1.26, stroke=t['pink'], lh=16)
-    box(880, 466, 280, 120, 'Distribution (C2, in progress)', ['mTLS gRPC stream to nodes', 'gatewayd serve --managed', 'ACK / NACK per revision'], 1.34, dashed=True, stroke=t['dim'])
+    box(540, 466, 300, 120, 'gateway-control (C1)', ['FastAPI · PostgreSQL 17 · OIDC + RBAC', 'drafts · validate with gatewayd check', 'publish revisions · audit log', 'transactional outbox'], 1.26, stroke=t['pink'], lh=16)
+    box(880, 466, 280, 120, 'Distribution (C2)', ['mTLS gRPC stream to nodes', 'gatewayd serve --managed', 'ACK / NACK per revision', 'epoch fencing'], 1.34, stroke=t['pink'], lh=16)
     line('M231,526 L268,526', 'mgmt')
     line('M385,465 C385,430 360,420 360,398', 'mgmt')  # zaaf-console -> admin socket
     line('M470,465 C490,430 560,432 560,398', 'mgmt')  # zaaf-console reads /metrics for live traffic (U3c)
-    line('M841,526 L878,526', 'dim', moving=False, plan=True)
-    line('M990,465 L990,262 Q990,244 974,241', 'dim', moving=False, plan=True)
+    line('M841,526 L878,526', 'mgmt')  # published revisions -> distributor
+    line('M990,465 L990,262 Q990,244 974,241', 'mgmt')  # snapshots -> gatewayd --managed
 
     # legend
     a(f'<g class="box" style="animation-delay:1.4s">'
       f'<line x1="40" y1="628" x2="70" y2="628" stroke="{t["primary"]}" stroke-width="1.8" class="mv"/><text x="78" y="632" class="ft">request path</text>'
       f'<line x1="190" y1="628" x2="220" y2="628" stroke="{t["cyan"]}" stroke-width="1.8" class="mv"/><text x="228" y="632" class="ft">node operations</text>'
-      f'<line x1="360" y1="628" x2="390" y2="628" stroke="{t["pink"]}" stroke-width="1.8" class="mv"/><text x="398" y="632" class="ft">management (on main)</text>'
-      f'<line x1="560" y1="628" x2="590" y2="628" stroke="{t["edge"]}" stroke-width="1.8" stroke-dasharray="3 6"/><text x="598" y="632" class="ft">planned or in progress, not on main</text>'
+      f'<line x1="360" y1="628" x2="390" y2="628" stroke="{t["pink"]}" stroke-width="1.8" class="mv"/><text x="398" y="632" class="ft">management</text>'
       '</g>')
     a('</svg>')
     return '\n'.join(s) + '\n'

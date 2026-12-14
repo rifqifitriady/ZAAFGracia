@@ -1,9 +1,9 @@
-# ZAAF Gracia control plane (C1)
+# ZAAF Gracia control plane
 
 `gateway-control` is the managed-mode admin service: authenticated, role-checked draft, validate
 and publish of native gateway configuration per **deployment set**, an immutable revision store with
-an audit log, and a transactional outbox that the distributor (C2) will consume. C1 sends nothing to
-any node and never changes a gateway.
+an audit log, and a transactional outbox (C1). Its distributor (C2) sends each published revision
+to the registered nodes of the set over mTLS gRPC; see [Distributor (C2)](#distributor-c2).
 
 - Storage: PostgreSQL 17. Validation: the real `gatewayd check`, run as a bounded subprocess.
 - Admin authentication: Bearer tokens from any standard OIDC identity provider (RS256 or ES256).
@@ -236,13 +236,13 @@ token or a DSN; the table rejects `UPDATE` and `DELETE`.
 
 Each publish also inserts one `outbox` row and sends `NOTIFY gateway_control_outbox` with the set
 id in the same transaction. `gateway_control.store.outbox` offers `claim` (`FOR UPDATE SKIP LOCKED`)
-and `mark_delivered` for the C2 distributor; delivery is at least once and the notification is only
-a wake-up. C1 never deletes an outbox row and sends nothing to a node.
+and `mark_delivered`, which the distributor (C2) uses; delivery is at least once and the
+notification is only a wake-up. No outbox row is ever deleted.
 
-## Out of scope for C1
+## Out of scope
 
-- Distribution to nodes (C2), rollout and rollback (C3), the Python plugin (C4), the managed console
-  UI, and packaging or deploying the control plane.
+- Rollout and rollback, secret bundles and a node disk cache (C3), distributor high availability
+  (E9), the Python plugin (C4), the managed console UI, and packaging or deploying the control plane.
 - Environment promotion, multi-tenancy (one organisation, many deployment sets).
 - Deleting deployment sets, an idempotency key for publish, purging `validations` or `outbox`, and a
   browser OIDC login flow: tokens come from your IdP, the control plane only verifies them.
@@ -265,6 +265,110 @@ a wake-up. C1 never deletes an outbox row and sends nothing to a node.
 6. Map the roles as in the configuration example above. For one deployment set only, map a
    realm role under `role_mapping.sets.<set name>`.
 
+## Distributor (C2)
+
+`gateway-control distributor --config FILE` runs beside `serve`, with the same config file and
+database (schema version 2: run `gateway-control migrate` first). Run exactly one distributor per
+installation. Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | Stopped by SIGTERM or SIGINT. |
+| 2 | An invalid config file, no `distributor` section, or a distributor file that is unusable (unreadable, a key file whose mode is not 0600 or 0400, a certificate and key that do not match, a CA file that is not PEM). |
+| 3 | The database is unreachable within 10 s or fails during startup, the schema is behind, or the listen or health address cannot be bound. |
+
+```json
+"distributor": {
+  "listen": {"address": "0.0.0.0:8471"},
+  "tls_cert_file": "/etc/gateway-control/distributor.crt",
+  "tls_key_file": "/etc/gateway-control/distributor.key",
+  "client_ca_file": "/etc/gateway-control/node-ca.pem",
+  "health_address": "127.0.0.1:8472"
+}
+```
+
+- `listen.address` (default `127.0.0.1:8471`) is always TLS with a required client certificate
+  from `client_ca_file`, the operator CA that issues node certificates. Only the distributor checks
+  the section's files: `serve` and `migrate` ignore them, so a bad distributor file never stops the
+  Admin API.
+- `health_address` (default `127.0.0.1:8472`) serves plain HTTP `GET /health/live` and
+  `GET /health/ready` (503 with `reasons[]` from `database_unavailable`, `listen_unavailable`).
+- A node's identity is its certificate's single URI SAN `zaaf://node/<node-id>`. Its deployment
+  set comes only from the node registry; the `deployment_set_id` a node sends is ignored.
+- Refusals end the stream with a gRPC status and a code: `UNAUTHENTICATED identity_invalid`,
+  `PERMISSION_DENIED node_not_registered`, `INVALID_ARGUMENT hello_required` or `hello_timeout`,
+  `PERMISSION_DENIED node_id_mismatch`, and `RESOURCE_EXHAUSTED too_many_streams` (over 1000
+  streams). A newer stream of the same node closes the older one with `ABORTED superseded`.
+- On connect, a node gets its set's newest snapshot. A publish reaches every connected,
+  compatible node within 2 s through `LISTEN`/`NOTIFY`, and within 7 s through the 5 s poll when
+  notifications are lost. One snapshot per stream is unacknowledged at a time; while a node
+  applies one, only the newest waiting revision is sent next. Nodes answer ACK or NACK within
+  120 s, or the stream is closed with `DEADLINE_EXCEEDED apply_timeout`.
+- A snapshot NACKed only with temporary codes (`RELOAD_BUSY`, `PREPARE_TIMEOUT`, `NOT_READY`) is
+  sent again on the same stream after 1 s, doubling to 60 s. The backoff starts over on an ACK, a
+  newer revision or a new stream. Every other NACK (`RESTART_REQUIRED`, `GENERATION_STALE`,
+  `GENERATION_CONFLICT`, `INTERNAL`, configuration errors, ...) is never resent; the node keeps its
+  active revision until the next publish or a restart.
+- Compatibility: a snapshot lists `required_capabilities` derived from the document:
+  - always `routing` and `managed`;
+  - `https_listeners`, `upstream_tls`, `jwt`, `local_rate_limit` and `lua_plugins` when the
+    document uses them;
+  - `upstream_health` when a backend has a `health` block.
+
+  A node whose Hello lacks one of them, or lacks the payload format, gets no snapshot and is shown
+  `incompatible` with `missing_capabilities` in the nodes view. The node's own check stays the
+  final authority.
+- Logs are JSON lines on stderr. The main events are `distributor_listening{port}`,
+  `stream_opened`, `stream_refused`, `stream_closed{code}`, `snapshot_sent`,
+  `apply_result{status, error_codes}`, `apply_result_unexpected`, `outbox_processed` and
+  `revision_digest_mismatch`. They never carry a payload, a certificate, a key, a DSN or a node's
+  error message.
+- Revocation: deleting a registration closes the node's stream within a second (within 60 s if
+  notifications are lost), but there is no CRL or OCSP. Issue node certificates valid for at most
+  30 days. A live stream is closed with `UNAUTHENTICATED certificate_expired` when its
+  certificate's `notAfter` passes.
+
+The node side (bootstrap, identity rotation, NACK codes, reconnects) is described in
+[Managed mode](../../docs/OPERATIONS.md#managed-mode-c2).
+
+## Node registration
+
+Admins of a deployment set register its nodes. Every change is audited (`node_identity.create`,
+`node_identity.update`, `node_identity.delete`); the description never reaches the audit log.
+
+| Method and path | Notes |
+|---|---|
+| `GET /api/v1/node-identities?set_id=&after=&limit=` | nodes of the sets where you are admin; `limit` ≤ 500 (default 100), `next_after` |
+| `POST /api/v1/node-identities` | `{node_id, set_id, description?}` → 201; 409 `node_identity_exists` |
+| `GET /api/v1/node-identities/{node_id}` | 404 `node_identity_not_found` |
+| `PUT /api/v1/node-identities/{node_id}` | `{set_id, description}`; another `set_id` is 409 `node_identity_set_immutable` |
+| `DELETE /api/v1/node-identities/{node_id}` | 204; the node's live stream is closed, and it keeps serving its active config |
+
+An invalid `node_id` is 422 `request_invalid`. To move a node to another set: `DELETE` it, `POST`
+it with the new set, then restart the node, which otherwise refuses the new set's snapshots as
+`SOURCE_CHANGED`.
+
+## Fencing
+
+`POST /api/v1/deployment-sets/{id}/fence` (admin, audited as `deployment_set.fence`) raises the
+set's epoch to `max(current, highest epoch any node of the set reported) + 1` and resends the
+newest snapshot with it. Use it after restoring a database backup that lost revisions: nodes refuse
+re-used generations under the old epoch, and accept the restored history under the new one. It
+answers 200 `{set_id, epoch, previous_epoch}`, or 503 `set_busy` with `Retry-After: 1` while a
+publish holds the set.
+
+## The nodes view
+
+`GET /api/v1/deployment-sets/{id}/nodes?after=&limit=` (viewer) returns:
+
+- `desired`: `set_id`, `epoch`, `generation` and `content_sha256` of the current revision;
+- `summary`: `registered`, `connected`, `converged` and `nacked`;
+- per node: `connected` (a heartbeat within 90 s), `runtime_version`, `capabilities`,
+  `compatibility` and `missing_capabilities`, `certificate{serial, not_after}`, `active`,
+  `converged` and `last_result{status, epoch, generation, at, errors[]}`.
+
+A `RESTART_REQUIRED` error means the node must be restarted to apply a listener change.
+
 ## Development and tests
 
 Tests need PostgreSQL 17 and a release `gatewayd`; none are skipped.
@@ -280,3 +384,13 @@ The test session starts a throwaway cluster with `initdb` and `pg_ctl` on a priv
 (no TCP port) and clones a migrated template database per test. To use an existing server instead,
 set `GATEWAY_CONTROL_TEST_DSN` (a superuser DSN; CI does this). `ZAAF_GATEWAYD` overrides the path
 of `target/release/gatewayd`.
+
+Generated gRPC code lives in `src/gateway_control/proto/` and is checked in; after a change to
+`contracts/proto`, run `scripts/gen_proto.sh` (CI fails when it drifts). The managed-mode
+end-to-end tests run a real `gatewayd --managed`, `gateway-control serve` and `distributor`:
+
+```sh
+.venv/bin/python -m pip install -r ../../tests/integration/requirements.txt
+cd ../.. && GATEWAYD_BIN=$PWD/target/release/gatewayd \
+  python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py
+```
