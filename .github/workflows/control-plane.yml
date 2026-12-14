@@ -14,6 +14,7 @@ on:
       - "rust-toolchain.toml"
       - "contracts/config/**"
       - "examples/standalone/**"
+      - "tests/integration/**"
       - ".github/workflows/control-plane.yml"
   pull_request:
     paths:
@@ -27,6 +28,7 @@ on:
       - "rust-toolchain.toml"
       - "contracts/config/**"
       - "examples/standalone/**"
+      - "tests/integration/**"
       - ".github/workflows/control-plane.yml"
   workflow_dispatch:
 
@@ -46,7 +48,7 @@ jobs:
   control-plane:
     name: Control plane (Linux amd64, PostgreSQL 17)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     services:
       postgres:
         # postgres:17 (17.12), image built 2026-11-24; digest of the multi-arch index, re-checked 2026-12-14.
@@ -112,3 +114,10 @@ jobs:
           GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres password=CI_DB_PASSWORD dbname=postgres"
           ZAAF_GATEWAYD: ${{ github.workspace }}/target/release/gatewayd
         run: .venv/bin/python -m pytest -q
+      - name: End-to-end distribution tests (real gatewayd --managed, Admin API, distributor)
+        env:
+          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres password=CI_DB_PASSWORD dbname=postgres"
+          GATEWAYD_BIN: ${{ github.workspace }}/target/release/gatewayd
+        run: |
+          python/control-plane/.venv/bin/python -m pip install --disable-pip-version-check -r tests/integration/requirements.txt
+          python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py
