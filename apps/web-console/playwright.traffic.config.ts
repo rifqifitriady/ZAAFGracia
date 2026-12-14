@@ -10,7 +10,15 @@ export default defineConfig({
   outputDir: './test-results/traffic',
   fullyParallel: false,
   workers: 1,
-  retries: 0,
+  // A test is signed in, waits for two real scrapes with traffic between them (5 s apart) plus the
+  // browser's next 5 s poll, then waits again for upstream `down`. Its own waits add up to 30 s + 15 s
+  // (test 1) on a fast machine and more on a slow runner, so the 30 s default test budget is too small.
+  // The budget is a ceiling: a passing test takes as long as before.
+  timeout: 120_000,
+  expect: { timeout: 15_000 },
+  // The traffic is time-dependent: one retry on CI only (the first test changes the password, so a retry
+  // of a later test still needs it, which `serial` mode handles by retrying the whole group).
+  retries: process.env.CI ? 1 : 0,
   forbidOnly: !!process.env.CI,
   reporter: process.env.CI ? [['list'], ['html', { open: 'never', outputFolder: 'playwright-report/traffic' }]] : 'list',
   use: {
@@ -23,5 +31,7 @@ export default defineConfig({
     url: 'http://127.0.0.1:8092/',
     reuseExistingServer: false,
     timeout: 180_000,
+    // Playwright stops the server with SIGTERM, which the script handles within about 5 s: it stops its processes and removes its temp dir.
+    gracefulShutdown: { signal: 'SIGTERM', timeout: 10_000 },
   },
 });
