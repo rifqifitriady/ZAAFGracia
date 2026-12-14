@@ -1,7 +1,10 @@
 import { lazy, Suspense } from 'react';
 import type { RouteObject } from 'react-router';
 import { ConsoleRoot } from './local/ConsoleRoot';
+import { ActivityPage } from './pages/activity/ActivityPage';
+import { ConfigurationPage } from './pages/configuration/ConfigurationPage';
 import { ExplainPage } from './pages/explain/ExplainPage';
+import { GatewaysPage } from './pages/gateways/GatewaysPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { PlannedPage } from './pages/PlannedPage';
@@ -42,6 +45,9 @@ export const appRoutes: RouteObject[] = [
       { path: 'policies/new/:kind', element: <PolicyEditorPage /> },
       { path: 'policies/:policyId/edit', element: <PolicyEditorPage /> },
       { path: 'explain', element: <ExplainPage /> },
+      { path: 'gateways', element: <GatewaysPage /> },
+      { path: 'configuration', element: <ConfigurationPage /> },
+      { path: 'activity', element: <ActivityPage /> },
       ...plannedItems().map((item) => ({ path: item.path.slice(1), element: <PlannedPage item={item} /> })),
       { path: '*', element: <NotFoundPage /> },
     ],

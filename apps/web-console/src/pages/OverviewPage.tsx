@@ -22,6 +22,7 @@ import { diffDraft, type DraftChange } from '../draft/diff';
 import { referencingRoutes } from '../draft/references';
 import { strings } from '../i18n/strings';
 import { useLocalSync, type LocalSync } from '../local/LocalSync';
+import { useRuntimePolling } from '../local/Runtime';
 import { useLocalSession } from '../local/session';
 import { newPolicyPath, policyEditPath, routePath, upstreamEditPath } from '../paths';
 import { downloadDraft } from '../shell/exportDraft';
@@ -274,6 +275,7 @@ function QuickActions({ local }: { local: LocalSync | null }) {
 export function OverviewPage() {
   const { spec } = useDraft().draft;
   const local = useLocalSync();
+  useRuntimePolling();
   const counts: Array<{ label: string; value: number; icon: LucideIcon; tone: Tone }> = [
     { label: t.listeners, value: spec.listeners.length, icon: RadioTower, tone: 'teal' },
     { label: t.routes, value: spec.routes.length, icon: RouteIcon, tone: 'purple' },
