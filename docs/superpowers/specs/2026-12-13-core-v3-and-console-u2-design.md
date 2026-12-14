@@ -39,7 +39,7 @@ V4–V8, U3/U4, M2+ and the remaining backlog are out of scope.
 
 - Backend `tls.enabled: true` → the peer uses TLS with SNI = `tls.server_name`, hostname verification against `server_name`, and trust roots from `tls.ca_file` when set, otherwise the system roots.
 - Verification cannot be disabled; there is no insecure option in the schema and none is added.
-- Handshake or verification failure → 502 `upstream_tls` (distinct from `upstream_unavailable`), retries stay off.
+- Handshake or verification failure → 502 `upstream_tls` (distinct from `upstream_unavailable`), retries stay off. (A TLS failure is never retried. The only retry, added before v0.1.0, is for a bodiless `GET`, `HEAD` or `OPTIONS` whose reused pooled connection was closed before any byte of a response; see README "Upstream retries" and ADR-019.)
 - ALPN to an upstream TLS backend follows `backend.protocol` (`HTTP1` → `http/1.1`, `HTTP2` → `h2`).
 
 ### 3.3 Streaming protocols

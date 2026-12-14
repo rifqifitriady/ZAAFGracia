@@ -77,7 +77,7 @@ Fields present in the config but not yet served are reported once at startup as 
 4. Request body: streamed, never fully buffered; `limits.max_body_bytes` enforced by counting bytes (413 before the response is committed). `max_header_bytes` is enforced by the gateway (431), because Pingora's own header limit is a fixed 1 MiB.
 5. `fail_to_proxy`: connect refused / reset / invalid upstream response → 502 `upstream_unavailable`/`upstream_invalid`; timeout → 504 `upstream_timeout`. Valid upstream statuses, including upstream 404/500, pass through unchanged. Gateway-generated error bodies carry `code` and `request_id` and never upstream details.
 6. `logging`: one JSON line per request to stderr: request_id, route_id, status, error code, durations. No query string, credentials, cookies or bodies.
-7. Retries are off. Client-supplied `X-Forwarded-For`/`Forwarded` are not trusted (no trusted-proxy config exists yet).
+7. Retries are off. (Amended before v0.1.0 with one exception: a `GET`, `HEAD` or `OPTIONS` that declares no body is retried once when the reused pooled connection it went out on was closed before any byte of a response arrived. Every other failure is still not retried. See README "Upstream retries" and ADR-019.) Client-supplied `X-Forwarded-For`/`Forwarded` are not trusted (no trusted-proxy config exists yet).
 
 ### 3.6 Protocols in V2
 
