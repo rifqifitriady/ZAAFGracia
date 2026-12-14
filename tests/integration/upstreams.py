@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import select
 import socket
 import ssl
 import struct
@@ -234,6 +235,130 @@ class ResetServer:
 
     def close(self) -> None:
         self.sock.close()
+
+
+class _ControlledHandler(_EchoHandler):
+    """Answers as its server's `controller` (a `ControlledServer`) says."""
+
+    def _handle(self) -> None:
+        controller = self.server.controller
+        mode, code, delay = controller.mode, controller.code, controller.delay
+        controller._count(self.command, urlsplit(self.path).path)
+        if mode == "ok":
+            time.sleep(delay)
+            super()._handle()
+            return
+        body = self._read_body()
+        if mode in ("reset", "down"):
+            # `down` here: a request on a connection opened before the switch.
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.close_connection = True
+            self.connection.close()
+            return
+        if mode == "hang":
+            controller._hang(self.connection)
+            self.close_connection = True
+            return
+        time.sleep(delay)
+        payload = json.dumps({"upstream": self.server.name, "status": code, "body_len": len(body)}).encode()
+        self.send_response(code)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(payload)
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _handle
+
+
+class ControlledServer:
+    """An `EchoServer` whose behaviour a test switches at runtime with `set`:
+
+    - `ok`: answers as `EchoServer` (every `/api/...` path it knows), after `delay` seconds;
+    - `status`: answers every request with status `code`, after `delay` seconds;
+    - `reset`: reads the whole request (head and body), then resets the connection (TCP RST);
+    - `hang`: reads the request and never answers, until the client closes the connection;
+    - `down`: the listening socket is closed, so new connections are refused (a request on a
+      connection opened earlier is reset).
+
+    `requests(method, path, prefix)` counts the requests read in any mode but `down`, by method and
+    path (without the query); `max_hangs` is the most connections held in `hang` at once."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.port = free_port()
+        self.mode = "ok"
+        self.code = 200
+        self.delay = 0.0
+        self.open_hangs = 0
+        self.max_hangs = 0
+        self._counts: dict[tuple[str, str], int] = {}
+        self._lock = threading.Lock()
+        self._closed = False
+        self.httpd: _QuietServer | None = None
+        self._start()
+
+    @property
+    def address(self) -> str:
+        return f"127.0.0.1:{self.port}"
+
+    def _start(self) -> None:
+        httpd = _QuietServer(("127.0.0.1", self.port), _ControlledHandler)
+        httpd.daemon_threads = True
+        httpd.name = self.name
+        httpd.controller = self
+        self.httpd = httpd
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    def _stop(self) -> None:
+        httpd, self.httpd = self.httpd, None
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def set(self, mode: str, code: int = 200, delay: float = 0.0) -> None:
+        assert mode in ("ok", "status", "reset", "hang", "down"), mode
+        self.code, self.delay = code, delay
+        self.mode = mode
+        if mode == "down":
+            self._stop()
+        elif self.httpd is None:
+            self._start()
+
+    def _count(self, method: str, path: str) -> None:
+        with self._lock:
+            self._counts[(method, path)] = self._counts.get((method, path), 0) + 1
+
+    def requests(self, method: str | None = None, path: str | None = None, prefix: str = "") -> int:
+        with self._lock:
+            return sum(
+                n
+                for (m, p), n in self._counts.items()
+                if (method is None or m == method) and (path is None or p == path) and p.startswith(prefix)
+            )
+
+    def _hang(self, conn: socket.socket) -> None:
+        with self._lock:
+            self.open_hangs += 1
+            self.max_hangs = max(self.max_hangs, self.open_hangs)
+        try:
+            while not self._closed:
+                readable, _, _ = select.select([conn], [], [], 0.05)
+                if not readable:
+                    continue
+                try:
+                    if not conn.recv(1, socket.MSG_PEEK):
+                        return  # the client closed the connection
+                except OSError:
+                    return
+                time.sleep(0.05)
+        finally:
+            with self._lock:
+                self.open_hangs -= 1
+
+    def close(self) -> None:
+        self._closed = True
+        self._stop()
 
 
 class StaleKeepAliveServer:
