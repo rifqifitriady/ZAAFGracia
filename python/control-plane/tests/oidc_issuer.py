@@ -71,12 +71,15 @@ class FakeIssuer:
     """Serves discovery at DISCOVERY_PATH and JWKS at JWKS_PATH on https://127.0.0.1:<port>.
 
     Binds port 0 itself. `keys` can be replaced while running; `discovery` overrides discovery
-    fields; `available = False` answers 503; `fetches` counts requests by path."""
+    fields; `raw[path]` serves exact bytes; `delay` slows every answer; `available = False` answers
+    503; `fetches` counts requests by path."""
 
     def __init__(self, ca: TestCa, keys: list[SigningKey]) -> None:
         self.keys = keys
         self.discovery: dict[str, Any] = {}
         self.available = True
+        self.raw: dict[str, bytes] = {}  # path -> body served verbatim (200), overrides discovery/JWKS
+        self.delay = 0.0  # seconds to wait before answering
         self.fetches: Counter[str] = Counter()
         issuer = self
 
@@ -86,8 +89,12 @@ class FakeIssuer:
 
             def do_GET(self) -> None:
                 issuer.fetches[self.path] += 1
+                if issuer.delay:
+                    time.sleep(issuer.delay)
                 if not issuer.available:
                     status, body = 503, b"{}"
+                elif self.path in issuer.raw:
+                    status, body = 200, issuer.raw[self.path]
                 elif self.path == DISCOVERY_PATH:
                     status, body = 200, json.dumps(
                         {"issuer": issuer.issuer, "jwks_uri": issuer.issuer + JWKS_PATH, **issuer.discovery}
