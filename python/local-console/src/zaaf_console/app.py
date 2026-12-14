@@ -24,11 +24,11 @@ from argon2 import PasswordHasher
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 
-from zaaf_console.admin_client import AdminClient
+from zaaf_console.admin_client import RELOAD_TIMEOUT, AdminClient
 from zaaf_console.api_apply import router as apply_router
 from zaaf_console.api_auth import router as auth_router
 from zaaf_console.api_console import router as console_router
-from zaaf_console.applier import Applier, ApplyRefused, CheckResult, acquire_state_lock
+from zaaf_console.applier import VERIFY_WINDOW, Applier, ApplyRefused, CheckResult, acquire_state_lock
 from zaaf_console.apply_file import Applied, ApplyFileError, History, LiveFile, read_applied, sha256_hex, write_applied
 from zaaf_console.audit import AuditLog
 from zaaf_console.auth_store import AuthStore
@@ -40,6 +40,9 @@ from zaaf_console.runtime import RuntimeView
 from zaaf_console.security import install_local_security
 from zaaf_console.sessions import SessionStore
 from zaaf_console.throttle import LoginThrottle
+
+# Shutdown waits this long for an operation whose client went away (reload timeout plus the verify window).
+SHUTDOWN_SETTLE_SECONDS = RELOAD_TIMEOUT + VERIFY_WINDOW + 5.0
 
 _log = logging.getLogger(__name__)
 
@@ -225,6 +228,9 @@ def create_app(
         if apply is not None:
             await apply.applier.reconcile()  # no-op when startup already reconciled
         yield
+        if apply is not None:
+            # An operation whose client went away still runs: let it settle before the loop is torn down.
+            await apply.applier.wait_idle(SHUTDOWN_SETTLE_SECONDS)
 
     app = FastAPI(title="ZAAF Gracia local console", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.services = services

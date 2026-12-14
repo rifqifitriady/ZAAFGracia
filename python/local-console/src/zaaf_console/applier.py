@@ -179,6 +179,7 @@ class Applier:
         # What applied.json should hold when saving it failed after a write (Task 4 review I1). It is the applied
         # state for this process, and every later operation tries to save it first.
         self._pending_applied: Applied | None = None
+        self._tasks: set[asyncio.Task[Any]] = set()  # critical sections that outlive a cancelled caller (I2)
 
     def close(self) -> None:
         if self._lock_fd >= 0:
@@ -257,8 +258,52 @@ class Applier:
         """Startup reconcile (spec §3.3): close a `started` record a stopped console left, once."""
         if self._reconciled:
             return
-        async with self._lock:
-            await self._reconcile_once()
+        await self._lock.acquire()  # waits for a running operation; reconcile is never refused
+        await self._shielded(None, self._reconcile_once)
+
+    async def wait_idle(self, timeout: float) -> None:
+        """Waits up to `timeout` seconds for running critical sections (app shutdown: let a reload settle)."""
+        if self._tasks:
+            await asyncio.wait(set(self._tasks), timeout=timeout)
+
+    async def _exclusive[T](self, operation_id: str, body: Callable[[], Awaitable[T]]) -> T:
+        """Runs `body` under the lock as its own task (Task 4 review I2). A cancelled caller only stops waiting:
+        the task finishes the pipeline, stores the outcome and releases the lock, so the audit pair always closes
+        and `GET /apply/{id}` answers 409, then the stored outcome."""
+        if self._lock.locked():
+            raise ApplyRefused(409, "apply_in_progress", "Another apply or rollback is running.")
+        await self._lock.acquire()  # free and nobody waiting (checked above): returns without suspending
+        return await self._shielded(operation_id, body)
+
+    async def _shielded[T](self, operation_id: str | None, body: Callable[[], Awaitable[T]]) -> T:
+        """The lock is held. Starts `body` as a task that releases it, and waits for it behind a shield."""
+        self._running, self._started_at = operation_id, time.monotonic()
+        try:
+            task = asyncio.get_running_loop().create_task(self._owning(body))
+        except BaseException:
+            self._running = None
+            self._lock.release()
+            raise
+        self._tasks.add(task)
+        task.add_done_callback(self._task_done)
+        return await asyncio.shield(task)
+
+    async def _owning[T](self, body: Callable[[], Awaitable[T]]) -> T:
+        try:
+            return await body()
+        except asyncio.CancelledError:
+            # The task itself was cancelled (the loop is shutting down). A `started` record may be left open:
+            # the next reconcile in this process (or at the next start) closes it from evidence.
+            self._reconciled = False
+            raise
+        finally:
+            self._running = None  # the outcome was stored first (no reader sees neither)
+            self._lock.release()
+
+    def _task_done(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled():
+            task.exception()  # retrieved: a caller that stopped waiting must not leave it "never retrieved"
 
     def _store(self, operation_id: str, result: dict[str, Any]) -> None:
         self._results[operation_id] = result
@@ -280,17 +325,14 @@ class Applier:
         A stored outcome for `operation_id` is replayed (with the bytes that were adopted)."""
         if (stored := self._results.get(operation_id)) is not None:
             return stored, self._adopted.get(operation_id, b"")
-        if self._lock.locked():
-            raise ApplyRefused(409, "apply_in_progress", "Another apply or rollback is running.")
-        async with self._lock:
-            self._running, self._started_at = operation_id, time.monotonic()
-            try:
-                result, data = await self._adopt_locked(operation_id, user, expected_seq)
-            finally:
-                self._running = None
+
+        async def body() -> tuple[dict[str, Any], bytes]:
+            result, data = await self._adopt_locked(operation_id, user, expected_seq)
             self._store(operation_id, result)
             self._adopted[operation_id] = data
             return result, data
+
+        return await self._exclusive(operation_id, body)
 
     async def _adopt_locked(self, operation_id: str, user: str, expected_seq: int) -> tuple[dict[str, Any], bytes]:
         await self._reconcile_once()
@@ -327,17 +369,14 @@ class Applier:
     async def run(self, op: Operation) -> dict[str, Any]:
         if (stored := self._results.get(op.operation_id)) is not None:
             return stored
-        if self._lock.locked():
-            raise ApplyRefused(409, "apply_in_progress", "Another apply or rollback is running.")
-        async with self._lock:
-            self._running, self._started_at = op.operation_id, time.monotonic()
-            try:
-                await self._reconcile_once()
-                result = await self._run_locked(op)
-            finally:
-                self._running = None
+
+        async def body() -> dict[str, Any]:
+            await self._reconcile_once()
+            result = await self._run_locked(op)
             self._store(op.operation_id, result)
             return result
+
+        return await self._exclusive(op.operation_id, body)
 
     async def _run_locked(self, op: Operation) -> dict[str, Any]:
         run, restart = await self._preconditions(op)

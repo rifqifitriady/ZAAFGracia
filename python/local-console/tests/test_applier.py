@@ -1055,3 +1055,68 @@ def test_a_write_time_refusal_is_never_replayed(env, code: str, status: int) -> 
 
     replayed, retried = scenario(env, after_restart)
     assert replayed is None and retried["state"] == "active"
+
+
+def test_a_cancelled_caller_does_not_stop_the_operation(env) -> None:
+    """Task 4 review I2 (probe `cancel`): the client went away or the request was cancelled mid-reload."""
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [Reply(200, {"generation": 2, "previous": 1, "changed": True, "warnings": []}, delay=0.3)]
+        caller = asyncio.create_task(applier.run(op(2, doc("a"))))
+        await asyncio.sleep(0.1)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        during = (applier.in_flight("op-2"), applier.result("op-2"), applier.busy())
+        await applier.wait_idle(5)
+        stored, idle = applier.result("op-2"), applier.busy()
+        after = await applier.run(op(3, doc("b")))  # never refused as live_config_drift
+        return during, stored, idle, after, read_applied(state)
+
+    during, stored, idle, after, applied = scenario(env, body)
+    assert during == (True, None, True) and not idle
+    assert stored["state"] == "active" and after["state"] == "active" and applied.seq == 2
+    phases = [r["phase"] for r in audit_lines(env[2]) if r["operation_id"] == "op-2"]
+    assert phases == ["started", "finished"]
+
+
+def test_a_cancelled_adopt_caller_still_stores_the_adopt(env) -> None:
+    async def body(applier, gw, live_path, state):
+        real_read = applier._live.read
+        gate = asyncio.Event()
+
+        async def slow_reconcile():
+            await gate.wait()  # holds the adopt inside its critical section
+
+        applier._reconcile_once = slow_reconcile
+        caller = asyncio.create_task(applier.adopt_live(operation_id="ad-1", user="admin", expected_seq=0))
+        await asyncio.sleep(0.05)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        gate.set()
+        await applier.wait_idle(5)
+        assert real_read() == serialise(BASE)
+        return applier.result("ad-1"), read_applied(state)
+
+    stored, applied = scenario(env, body)
+    assert stored["kind"] == "adopt" and applied.seq == 1
+
+
+def test_a_pipeline_cancelled_with_its_loop_is_reconciled_from_evidence(env) -> None:
+    """Shutdown cancels the operation task itself: the `started` record stays open and the next reconcile
+    in this process closes it from what the gateway and the live file show (never a guessed outcome)."""
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [Reply(200, {"generation": 2, "previous": 1, "changed": True, "warnings": []}, delay=0.3)]
+        caller = asyncio.create_task(applier.run(op(2, doc("a"))))
+        await asyncio.sleep(0.1)
+        for task in list(applier._tasks):
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        dangling = [r["phase"] for r in audit_lines(state) if r["operation_id"] == "op-2"]
+        await applier.reconcile()
+        return dangling, applier.stored_outcome("op-2"), read_applied(state), applier.busy()
+
+    dangling, outcome, applied, busy = scenario(env, body)
+    assert dangling == ["started"] and not busy
+    assert (outcome["state"], outcome["code"]) == ("active", "interrupted") and applied.seq == 1
