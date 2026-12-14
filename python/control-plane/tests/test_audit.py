@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import json
 from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 
 import psycopg
 import pytest
-from conftest import create_set, rows
+from conftest import create_set, example_document, publish, put_draft, rows, validate
 from fastapi.testclient import TestClient
+from psycopg.conninfo import make_conninfo
 
 from gateway_control.audit import AuditEntry, clean_details, record, result_for
 from gateway_control.store import audit as audit_store
@@ -139,3 +142,47 @@ def test_a_failure_that_is_not_about_the_row_is_not_retried(database: str, capsy
         audit_store.insert = real  # type: ignore[assignment]
     assert calls == 1 and stored(database) == []
     assert '"event":"audit_write_failed"' in capsys.readouterr().err
+
+
+# --- no body, token, secret or DSN anywhere it must not be ---------------------------------------
+
+
+def test_no_body_token_or_dsn_reaches_audit_outbox_problems_or_logs(
+    make_client: Callable[..., TestClient], make_settings: Callable[..., Any], database: str,
+    token_for: Callable[..., dict[str, str]], capsys: pytest.CaptureFixture[str],
+) -> None:
+    canary = "zcanary" + uuid4().hex  # a valid metadata.name, so the document still publishes
+    dsn_marker = "dsncanary" + uuid4().hex
+    settings = make_settings(dsn=make_conninfo(database, application_name=dsn_marker))
+    client = make_client(settings=settings)
+    admin, editor, publisher = token_for("root", "gc-admins"), token_for("ed", "gc-editors"), token_for("pub", "gc-publishers")
+    set_id = create_set(client, admin)
+    document = example_document()
+    document["metadata"]["name"] = canary
+    broken = copy.deepcopy(document)
+    broken["spec"]["routes"][0]["matches"][0]["path"]["value"] = f"/{canary}?x"
+    url = f"/api/v1/deployment-sets/{set_id}/draft"
+    responses = [
+        put_draft(client, editor, set_id, broken, 0),
+        validate(client, editor, set_id),  # invalid
+        publish(client, publisher, set_id, 0, 1),  # 409 not_validated
+        put_draft(client, editor, set_id, document, 1),
+        validate(client, editor, set_id),
+        publish(client, publisher, set_id, 0, 2),
+        client.put(url, json={"document": canary}, headers={**editor, "If-Match": '"2"'}),  # 422
+        put_draft(client, editor, set_id, document, 0),  # 412
+    ]
+    assert [r.status_code for r in responses] == [200, 200, 409, 200, 200, 201, 422, 412]
+    assert responses[1].json()["valid"] is False
+    assert canary in rows(database, "SELECT convert_from(document, 'UTF8') FROM revisions")[0][0]  # it did flow through
+    problems = [r.text for r in responses if r.headers["content-type"] == "application/problem+json"]
+    assert len(problems) == 3 and all(canary not in text for text in problems)
+    assert canary not in json.dumps(rows(database, "SELECT * FROM audit_log"), default=str)
+    assert canary not in json.dumps(rows(database, "SELECT * FROM outbox"), default=str)
+    log = capsys.readouterr().err
+    assert '"event":"request"' in log
+    assert canary not in log
+    for headers in (admin, editor, publisher):
+        token = headers["Authorization"].removeprefix("Bearer ")
+        assert token not in log and token.rsplit(".", 1)[1] not in log
+    assert dsn_marker not in log and settings.dsn not in log
