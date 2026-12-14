@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import psycopg
+from psycopg.conninfo import conninfo_to_dict
+
 ROLES = ("viewer", "editor", "publisher", "admin")
 ALGORITHMS = ("RS256", "ES256")
 SET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
@@ -258,6 +261,10 @@ def _read_dsn(path: Path) -> str:
         raise ConfigError("database.dsn_file: cannot be read") from error
     if not dsn:
         raise ConfigError("database.dsn_file: is empty")
+    try:
+        conninfo_to_dict(dsn)
+    except psycopg.ProgrammingError as error:  # libpq's message quotes the text, so it is not passed on
+        raise ConfigError("database.dsn_file: is not a valid connection string") from error
     return dsn
 
 
