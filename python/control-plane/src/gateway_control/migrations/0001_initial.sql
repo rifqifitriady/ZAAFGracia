@@ -34,7 +34,9 @@ CREATE TABLE revisions (
     published_by text NOT NULL,
     published_at timestamptz NOT NULL DEFAULT now(),
     draft_version bigint NOT NULL,
-    PRIMARY KEY (set_id, generation)
+    PRIMARY KEY (set_id, generation),
+    -- The hash a node and an auditor see is always the hash of the stored bytes.
+    CONSTRAINT revisions_sha_matches_document CHECK (content_sha256 = sha256(document))
 );
 
 CREATE TABLE audit_log (
@@ -104,3 +106,16 @@ CREATE TRIGGER audit_log_append_only BEFORE UPDATE OR DELETE ON audit_log
     FOR EACH ROW EXECUTE FUNCTION reject_change();
 CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON audit_log
     FOR EACH STATEMENT EXECUTE FUNCTION reject_change();
+
+-- A deployment set's id and name never change: role_mapping.sets is keyed by name, so a rename
+-- would silently move per-set claim grants to another set.
+CREATE FUNCTION reject_set_rename() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION USING ERRCODE = 'restrict_violation',
+        MESSAGE = 'deployment_sets.id and deployment_sets.name are immutable';
+END
+$$;
+
+CREATE TRIGGER deployment_sets_immutable BEFORE UPDATE OF id, name ON deployment_sets
+    FOR EACH ROW WHEN (OLD.id IS DISTINCT FROM NEW.id OR OLD.name IS DISTINCT FROM NEW.name)
+    EXECUTE FUNCTION reject_set_rename();
