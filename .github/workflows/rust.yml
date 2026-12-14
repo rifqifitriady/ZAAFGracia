@@ -70,11 +70,24 @@ jobs:
       - name: Lint
         run: cargo "+$RUST_TOOLCHAIN" clippy --workspace --all-targets --locked -- -D warnings
       - name: One TLS backend (OpenSSL)
-        run: scripts/check-tls-backend.sh
+        run: |
+          scripts/check-tls-backend.sh
+          # Self-test: a crate that is in the tree must make the guard fail.
+          if TLS_BACKEND_EXTRA_DENYLIST=openssl-sys scripts/check-tls-backend.sh >/dev/null 2>&1; then
+            echo "the TLS backend guard passed with a crate that is in the tree" >&2
+            exit 1
+          fi
       - name: Generated Rust proto code is current
         run: |
           cargo "+$RUST_TOOLCHAIN" run --locked -p proto-gen
           git diff --exit-code -- crates/gateway-distribution/src/proto
+          # New files are invisible to git diff.
+          untracked="$(git status --porcelain --untracked-files=all -- crates/gateway-distribution/src/proto)"
+          if [ -n "$untracked" ]; then
+            echo "proto-gen wrote files that are not checked in:" >&2
+            echo "$untracked" >&2
+            exit 1
+          fi
       - name: Test
         run: cargo "+$RUST_TOOLCHAIN" test --workspace --locked
       - name: Build release binary
