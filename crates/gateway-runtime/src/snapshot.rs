@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use gateway_config::{CompiledBackend, CompiledConfig, CompiledRoute, Policy, Problem};
-use gateway_policy::PolicySet;
+use gateway_policy::{PolicySet, StateReset};
 
+use crate::lifecycle::Drain;
 use crate::plugin_step::PluginSet;
 use crate::tls::{CaBundle, backend_cas};
 use crate::weighted::WeightedCursor;
@@ -34,6 +35,8 @@ pub struct Snapshot {
     /// State of every policy bound to a route (JWKS caches, rate-limit
     /// buckets). Owned by the snapshot, never process-global.
     policies: Arc<PolicySet>,
+    /// Set by the generation tracker when this generation must drain.
+    drain: Arc<Drain>,
 }
 
 /// The upstream chosen for one request.
@@ -56,9 +59,31 @@ impl Snapshot {
     /// lookups. Blocking: call at startup only. Errors carry
     /// `TLS_UNAVAILABLE`, `TLS_INVALID` or `ENDPOINT_UNRESOLVED`.
     pub fn prepare(config: CompiledConfig, generation: u64) -> Result<Self, Problem> {
+        let policies = PolicySet::new(&bound_policies(&config));
+        Self::build(config, generation, policies)
+    }
+
+    /// Like `prepare`, carrying over the state of unchanged policies from
+    /// `previous` (rate-limit buckets, JWKS caches), V6b. Returns one
+    /// `StateReset` per policy whose settings changed.
+    pub fn prepare_after(
+        config: CompiledConfig,
+        generation: u64,
+        previous: &Snapshot,
+    ) -> Result<(Self, Vec<StateReset>), Problem> {
+        let (policies, resets) =
+            PolicySet::carry_over(&bound_policies(&config), Some(previous.policies()));
+        Ok((Self::build(config, generation, policies)?, resets))
+    }
+
+    fn build(
+        config: CompiledConfig,
+        generation: u64,
+        policies: PolicySet,
+    ) -> Result<Self, Problem> {
         let cas = backend_cas(&config.backends)?;
         let pool_keys = pool_keys(&config.backends, &cas);
-        let policies = Arc::new(prepare_policies(&config));
+        let policies = Arc::new(policies);
         let mut addresses = Vec::new();
         for (i, backend) in config.backends.iter().enumerate() {
             let mut resolved = Vec::new();
@@ -103,6 +128,7 @@ impl Snapshot {
             pool_keys,
             plugins: None,
             policies,
+            drain: Arc::new(Drain::default()),
         })
     }
 
@@ -129,6 +155,10 @@ impl Snapshot {
         &self.policies
     }
 
+    pub fn drain(&self) -> &Arc<Drain> {
+        &self.drain
+    }
+
     /// Picks a backend by the route's weights, then an endpoint by the
     /// backend's weights. `route` must belong to this snapshot.
     pub fn pick(&self, route: &CompiledRoute) -> Upstream<'_> {
@@ -146,8 +176,8 @@ impl Snapshot {
 
 /// Builds state only for policies a route binds: an unbound JWT policy must
 /// not cause JWKS fetches.
-fn prepare_policies(config: &CompiledConfig) -> PolicySet {
-    let bound: Vec<Policy> = config
+fn bound_policies(config: &CompiledConfig) -> Vec<Policy> {
+    config
         .native
         .spec
         .policies
@@ -159,8 +189,7 @@ fn prepare_policies(config: &CompiledConfig) -> PolicySet {
                 .any(|r| r.policy_ids.iter().any(|id| id == p.id()))
         })
         .cloned()
-        .collect();
-    PolicySet::new(&bound)
+        .collect()
 }
 
 /// One connection-pool group per backend: a deterministic hash of the backend
@@ -197,8 +226,12 @@ pub struct StaleGeneration {
 
 impl SnapshotStore {
     pub fn new(initial: Snapshot) -> Self {
+        Self::new_shared(Arc::new(initial))
+    }
+
+    pub fn new_shared(initial: Arc<Snapshot>) -> Self {
         Self {
-            current: ArcSwap::from_pointee(initial),
+            current: ArcSwap::new(initial),
             publish: Mutex::new(()),
         }
     }
@@ -209,6 +242,11 @@ impl SnapshotStore {
 
     /// Activates `next` if its generation is newer than the active one.
     pub fn publish(&self, next: Snapshot) -> Result<(), StaleGeneration> {
+        self.publish_shared(Arc::new(next))
+    }
+
+    /// Like `publish`, for a snapshot the caller keeps a handle to.
+    pub fn publish_shared(&self, next: Arc<Snapshot>) -> Result<(), StaleGeneration> {
         let _guard = self.publish.lock().unwrap_or_else(|e| e.into_inner());
         let active = self.current.load().generation;
         if next.generation <= active {
@@ -217,7 +255,7 @@ impl SnapshotStore {
                 offered: next.generation,
             });
         }
-        self.current.store(Arc::new(next));
+        self.current.store(next);
         Ok(())
     }
 }

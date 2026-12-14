@@ -18,6 +18,10 @@ pub enum Command {
     Explain(ExplainArgs),
     /// Validate the configuration, then proxy traffic until SIGTERM or SIGINT.
     Serve(ServeArgs),
+    /// Reload the configuration of a running gateway through its admin socket.
+    Reload(AdminArgs),
+    /// Show the state of a running gateway through its admin socket.
+    Status(AdminArgs),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -66,6 +70,15 @@ pub struct ServeArgs {
     #[arg(long)]
     pub config: PathBuf,
     /// Format of startup errors.
+    #[arg(long, value_enum, default_value_t)]
+    pub output: Output,
+}
+
+#[derive(Args)]
+pub struct AdminArgs {
+    /// The gateway's admin socket (`spec.admin.socket_path`).
+    #[arg(long)]
+    pub socket: PathBuf,
     #[arg(long, value_enum, default_value_t)]
     pub output: Output,
 }
