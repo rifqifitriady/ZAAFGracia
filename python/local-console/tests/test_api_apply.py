@@ -914,3 +914,68 @@ def test_a_short_audit_write_is_refused_and_leaves_nothing_behind(env, monkeypat
     assert audit.read_bytes() == before_log and env.live.read_bytes() == before_live
     assert post_apply(client, version).json()["state"] == "active"
     assert client.app.state.services.apply.audit.verify()
+
+
+# --- U3a final review I2 (contract §7, §8): a deferred reconcile is running, never drift ---------------
+
+
+def _crash_mid_reload(env) -> str:
+    """A console that stopped after its live write, while the reload may still run."""
+    import time
+
+    env.client.app.state.services.apply.applier.close()
+    old = env.live.read_bytes()
+    changed = copy.deepcopy(EXAMPLE)
+    rename_first_route(changed)
+    new = serialise(changed)
+    crashed = op_id()
+    AuditLog(env.state).append({
+        "kind": "apply", "phase": "started", "operation_id": crashed, "user": "admin", "draft_version": 2,
+        "history_id": None, "sha_before": sha256_hex(old), "sha_after": sha256_hex(new), "generation_before": 1,
+    })
+    env.live.write_bytes(new)
+    env.gateway.last_reload = {"at_ms": int(time.time() * 1000) - 600_000, "trigger": "admin", "result": "ok",
+                               "problems": []}
+    return crashed
+
+
+def test_a_deferred_reconcile_is_reported_as_running_never_as_drift(env) -> None:
+    crashed = _crash_mid_reload(env)
+    client = env.restart()
+    runtime = client.get("/api/console/runtime").json()
+    flags = runtime["runtime"]["flags"]
+    assert flags["apply_in_progress"] is True
+    assert flags["drift"] is False and flags["file_ahead_of_runtime"] is False
+    assert runtime["apply"] == {"enabled": False, "reason": "apply_in_progress"}
+    context = client.get("/api/console/context").json()
+    assert context["capabilities"]["apply"] == {"enabled": False, "reason": "apply_in_progress"}
+    assert client.get(f"/api/console/apply/{crashed}").status_code == 409
+
+
+def test_a_runtime_poll_settles_a_deferred_reconcile_and_moves_the_base(env, monkeypatch) -> None:
+    import zaaf_console.applier as applier_module
+
+    crashed = _crash_mid_reload(env)
+    client = env.restart()
+    monkeypatch.setattr(applier_module, "RECONCILE_RETRY_SECONDS", 0.0)
+    assert client.get("/api/console/runtime").json()["runtime"]["flags"]["apply_in_progress"] is True
+    assert client.get("/api/console/draft").json()["base"]["spec"]["routes"][0]["id"] != "renamed-route"
+    env.gateway._load()  # the interrupted reload published
+    runtime = client.get("/api/console/runtime").json()  # the poll retries the reconcile
+    assert runtime["runtime"]["flags"]["apply_in_progress"] is False and runtime["runtime"]["flags"]["in_sync"] is True
+    assert runtime["apply"] == {"enabled": True, "reason": None}
+    assert runtime["runtime"]["applied"]["sha256"] == sha256_hex(env.live.read_bytes())
+    done = client.get(f"/api/console/apply/{crashed}").json()
+    assert (done["state"], done["code"]) == ("active", "interrupted")
+    assert client.get("/api/console/draft").json()["base"]["spec"]["routes"][0]["id"] == "renamed-route"
+
+
+def test_a_settled_reconcile_found_by_a_result_poll_moves_the_base(env) -> None:
+    """Probe P3: the outcome closed by `GET /apply/{id}` moves the diff base too."""
+    crashed = _crash_mid_reload(env)
+    client = env.restart()
+    env.gateway._load()
+    done = client.get(f"/api/console/apply/{crashed}")
+    assert done.status_code == 200 and done.json()["state"] == "active"
+    assert client.get("/api/console/draft").json()["base"]["spec"]["routes"][0]["id"] == "renamed-route"
+    assert client.get("/api/console/diff").json()["changes"] != []  # the draft is kept; the base moved

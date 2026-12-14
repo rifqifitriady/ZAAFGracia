@@ -54,6 +54,8 @@ RETRY_DELAY = 2.0
 VERIFY_WINDOW = 10.0
 POLL_INTERVAL = 1.0
 RESULTS_KEPT = 64
+# A deferred reconcile is retried by `/runtime` and `/context` polls at most this often (contract §8).
+RECONCILE_RETRY_SECONDS = 2.0
 # A reload whose console stopped still runs to its end in gatewayd (it never watches the client); after this
 # long since the `started` record it has either finished (and stamped `last_reload`) or never ran (Task 4 M3).
 RELOAD_BOUND_MS = int(RELOAD_TIMEOUT * 1000)
@@ -157,7 +159,11 @@ class Applier:
         verify_window: float = VERIFY_WINDOW,
         poll_interval: float = POLL_INTERVAL,
         lock_fd: int | None = None,
+        on_applied: Callable[[bytes], None] | None = None,
     ) -> None:
+        """`on_applied(data)` is called with the bytes that became the applied revision (an `active` or
+        `restart_pending` outcome, a reconcile that found the write live, an adopt), inside the operation, so the
+        diff base moves even when the HTTP caller went away (U3a final review I2, m2)."""
         # First: a second console on the same state dir must fail before it touches anything. The app takes
         # the lock itself (`acquire_state_lock`) before it creates History, which removes stale temp files.
         self._lock_fd = lock_fd if lock_fd is not None else acquire_state_lock(state_dir)
@@ -184,6 +190,9 @@ class Applier:
         self._pending_applied: Applied | None = None
         self._tasks: set[asyncio.Task[Any]] = set()  # critical sections that outlive a cancelled caller (I2)
         self._unsettled: str | None = None  # a dangling operation reconcile could not settle yet (M3)
+        self._unsettled_record: dict[str, Any] | None = None  # its `started` record (no log scan per retry)
+        self._last_retry = -RECONCILE_RETRY_SECONDS  # time.monotonic() of the last poll-driven retry
+        self._on_applied = on_applied
 
     def close(self) -> None:
         if self._lock_fd >= 0:
@@ -199,6 +208,11 @@ class Applier:
     def busy(self) -> bool:
         """True while an operation (or the reconcile) holds the lock: the live file may be ahead of applied.json."""
         return self._lock.locked()
+
+    def unsettled(self) -> bool:
+        """True while an interrupted operation waits for its reconcile: it is still in flight (contract §7, §8),
+        so the runtime view reports `apply_in_progress`, never drift."""
+        return self._unsettled is not None
 
     def applied_state(self) -> Applied | None:
         """The applied state: the one this process could not save yet, else applied.json (blocking read).
@@ -264,6 +278,18 @@ class Applier:
             return
         await self._lock.acquire()  # waits for a running operation; reconcile is never refused
         await self._shielded(None, self._reconcile_once)
+
+    async def retry_reconcile(self) -> bool:
+        """A poll's retry of a deferred reconcile (contract §8). Single flight: it never waits behind a running
+        operation or another retry, and runs at most once per RECONCILE_RETRY_SECONDS. True when it ran."""
+        if self._reconciled or self._lock.locked():
+            return False
+        now = time.monotonic()
+        if now - self._last_retry < RECONCILE_RETRY_SECONDS:
+            return False
+        self._last_retry = now
+        await self.reconcile()  # the lock is free and nobody waits: taken without suspending
+        return True
 
     async def wait_idle(self, timeout: float) -> None:
         """Waits up to `timeout` seconds for running critical sections (app shutdown: let a reload settle)."""
@@ -368,6 +394,7 @@ class Applier:
         except ApplyFileError as error:
             raise _refused(error) from None
         self._pending_applied = None  # the adopted state replaces anything this process could not save
+        self._notify_applied(data)
         warnings: list[dict[str, Any]] = []
         audit_id = self._audit_finish(
             {"kind": "adopt_base", "phase": "single", "operation_id": operation_id, "user": user,
@@ -617,6 +644,15 @@ class Applier:
             return self._finish(run, "inconsistent", code="revert_failed", problems=problems)
         return self._finish(run, "rejected", code=code, problems=problems, reverted=True)
 
+    def _notify_applied(self, data: bytes) -> None:
+        """Tells the app which bytes are the applied revision now. A failure there never changes the outcome."""
+        if self._on_applied is None:
+            return
+        try:
+            self._on_applied(data)
+        except Exception:  # noqa: BLE001 - the outcome already happened
+            _log.exception("The diff base could not be moved to the applied revision.")
+
     def _note_durability(self, run: _Run, durable: bool) -> None:
         if not durable and run.durable is not False:
             run.warnings.append(_warning(
@@ -671,6 +707,7 @@ class Applier:
                 applied.seq + 1, run.new_sha, run.new_history, generation_after if state == "active" else None,
                 self._now_ms(), "ok" if state == "active" else "restart_pending",
             ), run.warnings)
+            self._notify_applied(run.op.data)
         elif applied is not None and state == "inconsistent":
             self._save_applied(Applied(
                 applied.seq, applied.sha256, restore, applied.generation_seen, applied.applied_at_ms, "inconsistent",
@@ -708,18 +745,22 @@ class Applier:
         tries again. `force` (adopt) closes such a record as `unknown` instead."""
         if self._reconciled:
             return
-        try:
-            latest = _dangling_started(self._audit)
-        except (ValueError, KeyError, TypeError, AttributeError, OSError):
-            _log.exception("The audit log could not be read; a dangling operation was not reconciled.")
-            self._reconciled = True
-            return
+        latest = self._unsettled_record  # a deferred one: this process holds the flock, nobody else closes it
+        if latest is None:
+            try:
+                latest = _dangling_started(self._audit)
+            except (ValueError, KeyError, TypeError, AttributeError, OSError):
+                _log.exception("The audit log could not be read; a dangling operation was not reconciled.")
+                self._reconciled = True
+                return
         if latest is None:
             self._reconciled, self._unsettled = True, None
             return
         settled = await self._settle_interrupted(latest)
         if settled is None and not force:
-            self._unsettled = latest.get("operation_id") if isinstance(latest.get("operation_id"), str) else None
+            operation_id = latest.get("operation_id")
+            self._unsettled = operation_id if isinstance(operation_id, str) else ""
+            self._unsettled_record = latest
             return
         state, reverted, generation = settled or ("unknown", False, None)
         keys = ("kind", "operation_id", "user", "draft_version", "history_id", "sha_before", "sha_after", "generation_before")
@@ -728,7 +769,7 @@ class Applier:
             "generation_after": generation, "file_reverted": reverted, "durable": None, "problems": [],
             "problem_count": 0,
         }, [])
-        self._reconciled, self._unsettled = True, None
+        self._reconciled, self._unsettled, self._unsettled_record = True, None, None
 
     async def _settle_interrupted(self, started: dict[str, Any]) -> tuple[str, bool, int | None] | None:
         """(state, file_reverted, generation_after) for an interrupted operation, or None when it cannot be told yet."""
@@ -771,6 +812,7 @@ class Applier:
                 self._save_applied(Applied(seq, sha, self._history.save(live, now), generation, now, status), [])
         except ApplyFileError:
             _log.exception("The applied state could not be brought up to date after an interrupted apply.")
+        self._notify_applied(live)  # the write is live (or written, restart pending): the new diff base
 
     def _revert_interrupted(self, before: str, after: str) -> tuple[str, bool, int | None]:
         """The interrupted reload ran and failed, or can no longer run: put the old bytes back from history."""

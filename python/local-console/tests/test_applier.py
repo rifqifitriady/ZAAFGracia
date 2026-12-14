@@ -1450,3 +1450,94 @@ def test_replay_refuses_an_operation_id_of_another_kind(env) -> None:
 
     codes, generation = scenario(env, body)
     assert codes == [(409, "operation_conflict")] * 3 and generation == 2
+
+
+# --- U3a final review I2: a deferred reconcile is in flight, retried by polls, and moves the base ------
+
+
+def test_unsettled_is_true_while_a_reconcile_is_deferred(env) -> None:
+    async def body(applier, gw, live_path, state):
+        _crashed_after_the_write(state, live_path)
+        before = applier.unsettled()
+        await applier.reconcile()
+        deferred = applier.unsettled()
+        gw._load()
+        await applier.reconcile()
+        return before, deferred, applier.unsettled()
+
+    assert scenario(env, body) == (False, True, False)
+
+
+def test_a_poll_retry_is_single_flight_and_rate_limited(env, monkeypatch) -> None:
+    import zaaf_console.applier as applier_module
+
+    async def body(applier, gw, live_path, state):
+        _crashed_after_the_write(state, live_path)
+        await applier.reconcile()
+        status_calls = lambda: sum(1 for _, target, _ in gw.fake.requests if target == "/v1/status")  # noqa: E731
+        start = status_calls()
+        ran = await asyncio.gather(*(applier.retry_reconcile() for _ in range(5)))
+        after_burst = status_calls() - start
+        again = await applier.retry_reconcile()  # inside the retry interval: not run
+        monkeypatch.setattr(applier_module, "RECONCILE_RETRY_SECONDS", 0.0)
+        gw._load()
+        settled = await applier.retry_reconcile()
+        return ran, after_burst, again, settled, applier.unsettled(), applier.stored_outcome("op-crashed")
+
+    ran, after_burst, again, settled, unsettled, outcome = scenario(env, body)
+    assert ran.count(True) == 1 and after_burst == 1 and again is False
+    assert settled is True and unsettled is False and (outcome["state"], outcome["code"]) == ("active", "interrupted")
+
+
+def test_a_poll_retry_never_waits_behind_a_running_operation(env) -> None:
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [Reply(200, {"generation": 2, "previous": 1, "changed": True, "warnings": []}, delay=0.3)]
+        running = asyncio.ensure_future(applier.run(op(2, doc("a"))))
+        while not applier.busy():
+            await asyncio.sleep(0.01)
+        ran = await applier.retry_reconcile()
+        await running
+        return ran
+
+    assert scenario(env, body) is False
+
+
+def test_on_applied_gets_the_bytes_that_became_the_applied_revision(env) -> None:
+    seen: list[bytes] = []
+
+    async def body(applier, gw, live_path, state):
+        active = await applier.run(op(2, doc("a")))
+        gw.reload_replies = [Reply(422, {"code": "CONFIG_INVALID", "errors": []})]
+        rejected = await applier.run(op(3, doc("b")))
+        pending = await applier.run(op(4, doc("c", address="127.0.0.1:9090"), acknowledge_restart=True))
+        live_path.write_bytes(serialise(doc("by hand")))
+        await applier.adopt_live(operation_id="ad-1", user="admin", expected_seq=2)
+        return active["state"], rejected["state"], pending["state"]
+
+    states = scenario(env, body, on_applied=seen.append)
+    assert states == ("active", "rejected", "restart_pending")
+    assert seen == [serialise(doc("a")), serialise(doc("c", address="127.0.0.1:9090")), serialise(doc("by hand"))]
+
+
+def test_on_applied_gets_the_bytes_a_reconcile_found_live(env) -> None:
+    seen: list[bytes] = []
+
+    async def body(applier, gw, live_path, state):
+        _crashed_after_the_write(state, live_path)
+        gw._load()  # the interrupted reload published
+        await applier.reconcile()
+        return live_path.read_bytes()
+
+    live = scenario(env, body, on_applied=seen.append)
+    assert seen == [live] and live == serialise(doc("crashed"))
+
+
+def test_a_failing_on_applied_never_changes_the_outcome(env) -> None:
+    def broken(_: bytes) -> None:
+        raise RuntimeError("listener bug")
+
+    async def body(applier, gw, live_path, state):
+        return await applier.run(op(2, doc("a")))
+
+    result = scenario(env, body, on_applied=broken)
+    assert result["state"] == "active"

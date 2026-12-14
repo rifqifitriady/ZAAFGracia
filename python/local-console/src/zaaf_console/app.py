@@ -5,7 +5,8 @@ Apply mode (U3) is on when `Settings.admin_socket` is set. Startup then, in this
 2. creates the one History, AuditLog and Applier for the state dir;
 3. reconciles a `started` audit record that a stopped console left open (before any request is served);
 4. records the live file as revision 0 when there is no applied.json yet (later outside edits are drift);
-5. uses the applied revision as the diff base.
+5. uses the applied revision as the diff base; from then on the applier moves it (`on_applied`) whenever
+   Apply, Rollback, Adopt or a reconcile makes other bytes the applied revision.
 """
 
 from __future__ import annotations
@@ -158,8 +159,19 @@ def _applied_base(settings: Settings, live: LiveFile, history: History) -> dict[
     return settings.base
 
 
+def _base_mover(holder: BaseHolder) -> Callable[[bytes], None]:
+    """The applier's `on_applied`: the bytes that became the applied revision are the new diff base."""
+
+    def on_applied(data: bytes) -> None:
+        document = parse_json(data)
+        if isinstance(document, dict):
+            holder.set(document)
+
+    return on_applied
+
+
 def _apply_services(
-    settings: Settings, runner: GatewaydRunner, admin: AdminClient | None, lock_fd: int
+    settings: Settings, runner: GatewaydRunner, admin: AdminClient | None, lock_fd: int, holder: BaseHolder
 ) -> tuple[ApplyServices, dict[str, Any]]:
     """Takes ownership of `lock_fd`: it is closed here on failure, by the Applier afterwards."""
     assert settings.admin_socket is not None
@@ -169,7 +181,7 @@ def _apply_services(
         history = History(settings.state_dir)
         audit = AuditLog(settings.state_dir)  # the one AuditLog for this state dir (audit.py)
         applier = Applier(state_dir=settings.state_dir, live=live, admin=client, check=_checker(runner),
-                          audit=audit, history=history, lock_fd=lock_fd)
+                          audit=audit, history=history, lock_fd=lock_fd, on_applied=_base_mover(holder))
     except BaseException:
         os.close(lock_fd)
         raise
@@ -180,7 +192,9 @@ def _apply_services(
     except BaseException:
         applier.close()
         raise
-    runtime = RuntimeView(client, live, settings.state_dir, applied=applier.applied_state, busy=applier.busy)
+    # An interrupted operation waiting for its reconcile is in flight too (contract §7, §8): never drift.
+    runtime = RuntimeView(client, live, settings.state_dir, applied=applier.applied_state,
+                          busy=lambda: applier.busy() or applier.unsettled(), settle=applier.retry_reconcile)
     return ApplyServices(live, client, history, audit, applier, runtime), base
 
 
@@ -199,9 +213,11 @@ def create_app(
     try:
         runner = gatewayd or GatewaydRunner(settings.gatewayd)
         base = settings.base
+        holder = BaseHolder(base)  # Apply, Rollback, Adopt and reconcile move it through `on_applied`
         if lock_fd is not None:
             owned, lock_fd = lock_fd, None  # _apply_services owns it from here, then the applier
-            apply, base = _apply_services(settings, runner, admin, owned)
+            apply, base = _apply_services(settings, runner, admin, owned, holder)
+            holder.set(base)
         # One injected clock drives both stores in tests. By default sessions use the wall clock (they must keep
         # expiring while the machine sleeps) and the lockout uses the monotonic clock.
         sessions = SessionStore(clock) if clock else SessionStore()
@@ -213,7 +229,7 @@ def create_app(
             throttle=throttle,
             drafts=DraftStore.open(settings.state_dir, base),
             gatewayd=runner,
-            base=BaseHolder(base),
+            base=holder,
             apply=apply,
         )
     except BaseException:
