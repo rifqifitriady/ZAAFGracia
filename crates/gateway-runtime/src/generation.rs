@@ -215,9 +215,13 @@ pub fn spawn_janitor(
                 let any_dropped = !dropped.is_empty();
                 for generation in dropped {
                     let number = generation.snapshot.generation();
-                    // Dropping joins the generation's Lua and JWKS threads. A
-                    // panic there must not end the janitor: nothing would be
-                    // swept again.
+                    // Dropping releases the generation's hold on state it may
+                    // share with others (rate-limit buckets, JWKS caches, the
+                    // Lua executor). It joins a Lua executor's threads only
+                    // when this generation held its last reference; a JWKS
+                    // cache's refresh task ends on its own once the cache is
+                    // gone. A panic there must not end the janitor: nothing
+                    // would be swept again.
                     guarded("generation_drop", || drop(generation));
                     emit(
                         Level::Info,
