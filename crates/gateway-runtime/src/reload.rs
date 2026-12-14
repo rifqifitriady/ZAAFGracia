@@ -17,6 +17,7 @@ use serde_json::json;
 use crate::capability::{startup_warnings, unavailable_capabilities};
 use crate::events::{Level, Telemetry, emit};
 use crate::generation::{GenerationTracker, Prepared, Reset, guarded, wait_for_jwks};
+use crate::health::HealthProbes;
 use crate::jwks_refresh::JwksRefreshers;
 use crate::restart::restart_required;
 use crate::snapshot::{Snapshot, SnapshotStore};
@@ -133,6 +134,10 @@ pub struct ReloaderParts {
     /// The process-wide JWKS refresher; every prepared generation's caches
     /// are added to it (a carried-over cache already has its task).
     pub jwks: Arc<JwksRefreshers>,
+    /// The process-wide probe scheduler (E3). Every published generation's
+    /// endpoints with `active` health are registered with it; a
+    /// carried-over endpoint already has its task.
+    pub health: Arc<HealthProbes>,
 }
 
 struct State {
@@ -152,6 +157,7 @@ pub struct Reloader {
     ready: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
     jwks: Arc<JwksRefreshers>,
+    health: Arc<HealthProbes>,
     running: Mutex<()>,
     /// The thread of a prepare that outlived its deadline. While it runs,
     /// every reload is `busy`: at most one such thread exists, it never
@@ -193,6 +199,7 @@ impl Reloader {
             ready: parts.ready,
             shutting_down: parts.shutting_down,
             jwks: parts.jwks,
+            health: parts.health,
             running: Mutex::new(()),
             stuck_prepare: Mutex::new(None),
             state: Mutex::new(State {
@@ -335,6 +342,10 @@ impl Reloader {
         guarded("config_published", || {
             self.telemetry.config_published(snapshot.config())
         });
+        // Only now, once published: a candidate refused earlier never
+        // probes. After `config_published`, which tells the metrics registry
+        // the new backend ids, so a first probe sample is never dropped.
+        self.health.add(snapshot.probe_targets());
         // One `state_reset` event line per reset, through the level-filtered
         // event queue. The telemetry hook is told too; the gateway's own
         // implementation counts nothing (no metric), so the line is the only

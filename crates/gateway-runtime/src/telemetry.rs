@@ -36,9 +36,12 @@ impl Telemetry for GatewayTelemetry {
 
     /// Only what takes effect at publish. Series of removed routes and
     /// backends are pruned in `generations_dropped`, once the generations
-    /// that served them are gone.
+    /// that served them are gone; the registry learns the published backend
+    /// ids so it keeps recording their upstream-health samples.
     fn config_published(&self, config: &CompiledConfig) {
         set_level(config.native.spec.telemetry.log_level.into());
+        self.metrics
+            .backends_published(config.backends.iter().map(|b| b.id.clone()));
     }
 
     fn retained_generations(&self, count: u64) {

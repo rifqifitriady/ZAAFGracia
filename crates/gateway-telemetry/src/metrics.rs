@@ -3,7 +3,7 @@
 //! only to copy them: text is formatted, scrape-time sources are read and
 //! `/proc` is scanned after it is released, so requests are not held up.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -122,6 +122,33 @@ struct Inner {
     upstream_ejections: BTreeMap<(String, &'static str), u64>,
     upstream_probes: BTreeMap<(String, &'static str), u64>,
     probe_duration: BTreeMap<String, Histogram>,
+    health_backends: HealthBackends,
+}
+
+/// The backends whose upstream-health samples are recorded. A probe can end
+/// just as the janitor drops the last generation holding its backend; this
+/// keeps that late sample from recreating a series the prune removed.
+/// Updated under the registry lock, like the series it guards.
+#[derive(Default, Clone)]
+struct HealthBackends {
+    /// `None` until the first `backends_published`: everything is recorded.
+    /// Then every backend published since, minus those a prune dropped.
+    known: Option<HashSet<String>>,
+    /// The backends of the configuration published last. Added back after
+    /// every prune: the janitor reads the live ids before it prunes, so a
+    /// reload publishing in between must not lose its new backends. Only
+    /// two reloads inside that one window could still drop the first one's
+    /// new backend while its generation drains, losing its samples until
+    /// it is published again.
+    active: HashSet<String>,
+}
+
+impl HealthBackends {
+    fn records(&self, backend: &str) -> bool {
+        self.known
+            .as_ref()
+            .is_none_or(|known| known.contains(backend))
+    }
 }
 
 /// Family names `render` writes itself (without `PREFIX`).
@@ -379,11 +406,30 @@ impl Metrics {
         inner.series -= before - after;
     }
 
+    /// The backend ids of a configuration that was just published (at
+    /// startup and on every reload). Upstream-health samples are recorded
+    /// only for backends published since the last prune or kept by it, so
+    /// a probe ending after its backend's last generation was dropped
+    /// recreates no series (`retain_backends`).
+    pub fn backends_published(&self, ids: impl IntoIterator<Item = String>) {
+        let mut inner = self.lock();
+        let health = &mut inner.health_backends;
+        health.active = ids.into_iter().collect();
+        health
+            .known
+            .get_or_insert_with(HashSet::new)
+            .extend(health.active.iter().cloned());
+    }
+
     /// One endpoint of `backend` left traffic (E3); `reason` is `active` or
-    /// `passive`.
+    /// `passive`. Ignored for a backend outside the retained set (see
+    /// `backends_published`).
     pub fn upstream_ejection(&self, backend: &str, reason: &'static str) {
         let backend = backend.to_string();
         let mut inner = self.lock();
+        if !inner.health_backends.records(&backend) {
+            return;
+        }
         let Inner {
             series,
             upstream_ejections,
@@ -402,10 +448,14 @@ impl Metrics {
 
     /// One active probe of `backend` ended (E3): `result` is `success`,
     /// `failure` or `skipped`; `duration`, absent for `skipped`, feeds the
-    /// probe histogram.
+    /// probe histogram. Ignored for a backend outside the retained set (see
+    /// `backends_published`).
     pub fn upstream_probe(&self, backend: &str, result: &'static str, duration: Option<Duration>) {
         let backend = backend.to_string();
         let mut inner = self.lock();
+        if !inner.health_backends.records(&backend) {
+            return;
+        }
         let Inner {
             series,
             upstream_probes,
@@ -439,7 +489,8 @@ impl Metrics {
     /// `upstream_probes_total` and `upstream_probe_duration_seconds` series
     /// whose backend label `keep` rejects (`_other` is always kept), freeing room under
     /// `MAX_SERIES`. V6 calls it next to `retain_routes`, after the old
-    /// generation has drained.
+    /// generation has drained. Later upstream-health samples of a rejected
+    /// backend are ignored until it is published again.
     pub fn retain_backends(&self, keep: &dyn Fn(&str) -> bool) {
         let mut inner = self.lock();
         let count = |inner: &Inner| {
@@ -465,6 +516,11 @@ impl Metrics {
         inner.probe_duration.retain(|b, _| b == OTHER || keep(b));
         let after = count(&inner);
         inner.series -= before - after;
+        let health = &mut inner.health_backends;
+        if let Some(known) = health.known.as_mut() {
+            known.retain(|b| keep(b));
+            known.extend(health.active.iter().cloned());
+        }
     }
 
     /// Adds an unlabelled gauge read at scrape time. Returns `false`, and
@@ -1440,6 +1496,56 @@ mod tests {
         let text = m.render();
         assert!(text.contains("backend=\"keep\""));
         assert!(!text.contains("backend=\"gone\""));
+    }
+
+    fn ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    /// m4 of the Tasks 5–6 review: a probe that ends just as the janitor
+    /// drops the last generation holding its backend must not recreate the
+    /// series the prune just removed.
+    #[test]
+    fn health_samples_of_a_backend_outside_the_retained_set_are_ignored() {
+        let m = Metrics::new("t");
+        // Before any configuration is announced, everything is recorded.
+        m.upstream_probe("early", "success", None);
+        m.backends_published(ids(&["keep", "gone"]));
+        // A reload removes `gone`; a retained generation still probes it.
+        m.backends_published(ids(&["keep"]));
+        m.upstream_probe("gone", "failure", Some(Duration::from_millis(5)));
+        assert!(m.render().contains("backend=\"gone\""));
+        // Its last generation is dropped and its series pruned.
+        m.retain_backends(&|b| b == "keep");
+        assert_eq!(m.series(), 0);
+        // A late sample of the dropped backend recreates nothing.
+        m.upstream_probe("gone", "success", Some(Duration::from_millis(5)));
+        m.upstream_ejection("gone", "active");
+        m.upstream_probe("early", "success", None);
+        m.upstream_probe("keep", "success", Some(Duration::from_millis(5)));
+        m.upstream_ejection("keep", "passive");
+        assert_eq!(m.series(), 3);
+        let text = m.render();
+        assert!(text.contains("backend=\"keep\""));
+        assert!(!text.contains("backend=\"gone\""));
+        assert!(!text.contains("backend=\"early\""));
+        // Published again: recorded again.
+        m.backends_published(ids(&["keep", "gone"]));
+        m.upstream_probe("gone", "success", None);
+        assert!(m.render().contains("backend=\"gone\""));
+    }
+
+    /// The janitor reads the live ids before it prunes. A reload that
+    /// publishes a new backend in between must not lose that backend.
+    #[test]
+    fn a_prune_computed_before_a_publish_keeps_the_new_backends() {
+        let m = Metrics::new("t");
+        m.backends_published(ids(&["a"]));
+        // The janitor read {a}; then a reload published `b`.
+        m.backends_published(ids(&["a", "b"]));
+        m.retain_backends(&|x| x == "a");
+        m.upstream_probe("b", "success", None);
+        assert!(m.render().contains("backend=\"b\""));
     }
 
     #[test]

@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use gateway_config::{CompileContext, CompiledConfig, Problem, compile_config, parse_config};
 use gateway_runtime::{
-    Cause, Generation, GenerationTracker, JwksRefreshers, Loaded, NoTelemetry, PassiveOutcome,
-    Prepared, ReloadOutcome, Reloader, ReloaderParts, Snapshot, SnapshotStore, Telemetry, Trigger,
-    prepare_generation,
+    Cause, Generation, GenerationTracker, HealthProbes, JwksRefreshers, Loaded, NoTelemetry,
+    PassiveOutcome, Prepared, ReloadOutcome, Reloader, ReloaderParts, Snapshot, SnapshotStore,
+    Telemetry, Trigger, prepare_generation,
 };
 use serde_json::{Value, json};
 
@@ -34,6 +34,7 @@ struct Fixture {
     shutting_down: Arc<AtomicBool>,
     /// How many times the loader ran, i.e. how many reloads got past the gate.
     loads: Arc<AtomicUsize>,
+    health: Arc<HealthProbes>,
 }
 
 fn fixture_with(prepare: Box<gateway_runtime::PrepareFn>, timeout: Duration) -> Fixture {
@@ -56,6 +57,7 @@ fn fixture_full(
     let loads = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&loads);
     let telemetry = telemetry(&shutting_down);
+    let health = HealthProbes::start(Arc::new(NoTelemetry)).unwrap();
     let reloader = Arc::new(Reloader::new(ReloaderParts {
         path: PathBuf::from("/nonexistent/gateway.json"),
         loader: Box::new(move |_path: &Path| {
@@ -76,6 +78,7 @@ fn fixture_full(
         shutting_down: Arc::clone(&shutting_down),
         initial_sha256: "initial".into(),
         jwks: JwksRefreshers::start().unwrap(),
+        health: Arc::clone(&health),
     }));
     Fixture {
         reloader,
@@ -84,6 +87,7 @@ fn fixture_full(
         ready,
         shutting_down,
         loads,
+        health,
     }
 }
 
@@ -672,6 +676,7 @@ fn a_panic_outside_prepare_is_internal_and_the_next_reload_runs() {
         shutting_down: Arc::new(AtomicBool::new(false)),
         initial_sha256: "initial".into(),
         jwks: JwksRefreshers::start().unwrap(),
+        health: HealthProbes::start(Arc::new(NoTelemetry)).unwrap(),
     });
     assert_eq!(reloader.reload(Trigger::Signal, true).result(), "internal");
     assert_eq!(reloader.last().unwrap().result, "internal");
@@ -748,4 +753,64 @@ fn a_reload_keeps_endpoint_health_unless_the_health_block_changed() {
         *log.0.lock().unwrap(),
         [("upstream_health".to_string(), "echo".to_string())]
     );
+}
+
+fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// `doc()` with active TCP probes on its backend (nothing listens on
+/// 127.0.0.1:9000; a slow interval keeps the probes quiet).
+fn doc_with_active_health() -> Value {
+    let mut doc = doc();
+    doc["spec"]["backends"][0]["health"] =
+        json!({ "active": { "interval_ms": 300000, "timeout_ms": 100 } });
+    doc
+}
+
+#[test]
+fn probes_start_only_for_a_published_generation_and_end_with_the_last_holder() {
+    let f = fixture();
+    assert_eq!(f.health.live(), 0);
+    *f.next.lock().unwrap() = Ok(doc_with_active_health());
+    assert_eq!(f.reloader.reload(Trigger::Admin, false).result(), "ok");
+    assert!(wait_until(|| f.health.live() == 1));
+    // A reload that keeps the endpoint's key keeps its one task.
+    let mut moved = doc_with_active_health();
+    moved["spec"]["routes"][0]["matches"][0]["path"]["value"] = json!("/v2");
+    *f.next.lock().unwrap() = Ok(moved);
+    assert_eq!(f.reloader.reload(Trigger::Admin, false).result(), "ok");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(f.health.live(), 1);
+    // Without health: the task ends once no held generation has the state.
+    *f.next.lock().unwrap() = Ok(doc());
+    assert_eq!(f.reloader.reload(Trigger::Admin, false).result(), "ok");
+    assert_eq!(f.health.live(), 1, "retired generations still hold it");
+    drop(f.reloader.tracker().sweep());
+    assert!(wait_until(|| f.health.live() == 0));
+}
+
+#[test]
+fn a_candidate_refused_after_prepare_never_probes() {
+    let f = fixture_with(
+        Box::new(
+            |config: CompiledConfig, generation: u64, dir: &Path, previous: &Arc<Snapshot>| {
+                // Prepared (health state built), then refused: dropped unpublished.
+                drop(prepare_generation(config, generation, dir, previous)?);
+                Err(Problem::new("STAGED", "", "refused after prepare"))
+            },
+        ),
+        Duration::from_secs(30),
+    );
+    *f.next.lock().unwrap() = Ok(doc_with_active_health());
+    assert_eq!(f.reloader.reload(Trigger::Admin, false).result(), "invalid");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(f.health.live(), 0);
 }

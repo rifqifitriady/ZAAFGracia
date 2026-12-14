@@ -90,8 +90,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use gateway_runtime::{
-        Generation, GenerationTracker, JwksRefreshers, NoTelemetry, PREPARE_TIMEOUT, ReloaderParts,
-        Snapshot, SnapshotStore, prepare_generation,
+        Generation, GenerationTracker, HealthProbes, JwksRefreshers, NoTelemetry, PREPARE_TIMEOUT,
+        ReloaderParts, Snapshot, SnapshotStore, prepare_generation,
     };
 
     use super::*;
@@ -149,6 +149,7 @@ mod tests {
             shutting_down: Arc::new(AtomicBool::new(false)),
             initial_sha256: String::new(),
             jwks: JwksRefreshers::start().unwrap(),
+            health: HealthProbes::start(Arc::new(NoTelemetry)).unwrap(),
         }))
     }
 
