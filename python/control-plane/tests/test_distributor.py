@@ -651,3 +651,105 @@ def test_a_new_stream_resets_the_active_revision_to_what_the_hello_reports(
     connect_node(running, active=snapshot.revision)
     running.wait_open("edge-1")
     wait_until(lambda: rows(database, active) == [(1, 1, snapshot.revision.payload_sha256)])
+
+
+# --- owner decision D3: a temporary NACK is retried on the same stream ---------------------------
+
+
+def nack(node_id: str, snapshot: pb.Snapshot, *codes: str) -> pb.NodeMessage:
+    return apply_result(node_id, snapshot, ack=False, errors=tuple(pb.ApplyError(code=c, pointer="", message="m") for c in codes))
+
+
+def resent_after(node: FakeNode, snapshot_id: str, timeout: float = 5.0) -> float:
+    """Seconds until the same snapshot arrives again."""
+    started = time.monotonic()
+    again = node.snapshot(timeout)
+    assert again.revision.snapshot_id == snapshot_id
+    return time.monotonic() - started
+
+
+@pytest.fixture
+def short_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 0.25)
+    monkeypatch.setattr(sessions, "RETRY_MAX_SECONDS", 1.0)
+
+
+def test_a_temporary_nack_is_resent_with_a_doubling_backoff_until_an_ack(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, short_backoff: None
+) -> None:
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    node = connect_node(running)
+    snapshot = node.snapshot()
+    waits = []
+    for code in ("RELOAD_BUSY", "PREPARE_TIMEOUT", "RELOAD_BUSY", "PREPARE_TIMEOUT"):
+        node.send(nack("edge-1", snapshot, code))
+        waits.append(resent_after(node, snapshot.revision.snapshot_id))
+    # 0.25, 0.5, 1.0, then capped at 1.0 (each measured from the NACK, so a little more).
+    for wait, expected in zip(waits, (0.25, 0.5, 1.0, 1.0), strict=True):
+        assert expected - 0.05 <= wait < expected + 0.6, waits
+    node.send(apply_result("edge-1", snapshot))
+    node.no_snapshot(1.5)
+    assert node.call.is_active()
+
+
+@pytest.mark.parametrize(
+    "codes",
+    [
+        ("CONFIG_INVALID",),
+        ("RESTART_REQUIRED",),
+        ("GENERATION_STALE",),
+        ("GENERATION_CONFLICT",),
+        ("INTERNAL",),
+        ("SHUTTING_DOWN",),
+        ("INVALID_VALUE",),
+        ("RELOAD_BUSY", "RESTART_REQUIRED"),
+        (),
+    ],
+)
+def test_a_permanent_nack_is_never_resent(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, short_backoff: None, codes: tuple[str, ...]
+) -> None:
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    node = connect_node(running)
+    snapshot = node.snapshot()
+    node.send(nack("edge-1", snapshot, *codes))
+    node.no_snapshot(0.8)
+    assert node.call.is_active()
+
+
+def test_a_newer_revision_replaces_a_pending_retry_and_resets_the_backoff(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 0.25)
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    node = connect_node(running)
+    first = node.snapshot()
+    node.send(nack("edge-1", first, "RELOAD_BUSY"))
+    assert resent_after(node, first.revision.snapshot_id) < 0.85
+    node.send(nack("edge-1", first, "RELOAD_BUSY"))  # the next retry would come after 0.5 s
+    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 3.0)  # a reset would now wait 3 s
+    publish_document(database, payments, doc(2))
+    second = node.snapshot()
+    assert second.revision.generation == 2, "the newer revision, not the pending retry of generation 1"
+    node.send(nack("edge-1", second, "PREPARE_TIMEOUT"))
+    node.no_snapshot(1.5)  # the backoff restarted at 3 s for generation 2; generation 1 never comes back
+    assert resent_after(node, second.revision.snapshot_id, timeout=5.0) < 3.0
+
+
+def test_a_new_stream_starts_the_backoff_again(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, short_backoff: None
+) -> None:
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    older = connect_node(running)
+    snapshot = older.snapshot()
+    for _ in range(2):
+        older.send(nack("edge-1", snapshot, "RELOAD_BUSY"))
+        resent_after(older, snapshot.revision.snapshot_id)
+    newer = connect_node(running)
+    snapshot = newer.snapshot()
+    newer.send(nack("edge-1", snapshot, "RELOAD_BUSY"))
+    assert resent_after(newer, snapshot.revision.snapshot_id) < 0.85, "1 x the first delay, not 4 x"
