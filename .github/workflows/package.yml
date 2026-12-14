@@ -111,12 +111,25 @@ jobs:
           .venv-e2e/bin/pip install -r tests/integration/requirements.txt
           .venv-e2e/bin/python -m pytest tests/integration -q
       - name: Short soak
+        id: soak
         env:
           SOAK_SECONDS: ${{ inputs.soak-seconds || 120 }}
         run: |
           mkdir -p dist
           .venv-e2e/bin/python tests/performance/short_soak.py --binary target/release/gatewayd \
             --duration "$SOAK_SECONDS" --rate 200 --report "dist/soak-${{ matrix.arch }}.json"
+      # On success the report and the gateway log ship in the dist artifact
+      # below; a failed soak skips that upload, so keep its evidence here.
+      - name: Upload soak evidence
+        if: ${{ failure() && steps.soak.conclusion == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soak-failure-${{ matrix.arch }}
+          path: |
+            dist/soak-${{ matrix.arch }}.json
+            dist/soak-${{ matrix.arch }}-gateway.log
+          if-no-files-found: warn
+          retention-days: 14
       - name: Package tarball
         run: deploy/package.sh "$VERSION" "${{ matrix.arch }}" target/release/gatewayd dist
       - name: SBOM (CycloneDX)
