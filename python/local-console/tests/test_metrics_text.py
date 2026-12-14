@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,11 @@ def test_parser_reads_the_captured_v7_answer() -> None:
         'x{a="\\q"} 1',  # unknown escape
         "x",  # no value
         "x abc",
+        "x 1_0",  # float() would take it; Prometheus text does not
+        "x ١٢",  # Unicode digits are not Prometheus numbers
+        "x 1 1_0",  # nor in a timestamp
+        "x 0x10",
+        "x infinity",
     ],
 )
 def test_parser_refuses_malformed_lines(bad: str) -> None:
@@ -75,3 +81,46 @@ def test_error_messages_never_echo_the_scraped_text() -> None:
     with pytest.raises(MetricsFormatError) as error:
         parse('secret_route{a="1"b="2"} 1\n')
     assert "secret_route" not in str(error.value)
+
+
+def test_a_huge_label_line_is_parsed_in_linear_time() -> None:
+    """A repeated-label check that scans the labels so far is quadratic: 50 000 labels took over 20 s."""
+    labels = ",".join(f'l{i}="v"' for i in range(50_000))
+    started = time.monotonic()
+    ((name, parsed), value), = parse(f"x{{{labels}}} 1\n").items()
+    assert time.monotonic() - started < 5.0  # linear takes about 0.1 s; the generous bound avoids flakes
+    assert len(parsed) == 50_000 and value == 1
+
+
+def test_a_label_repeated_far_apart_on_a_huge_line_is_still_refused() -> None:
+    labels = ",".join(f'l{i}="v"' for i in range(20_000))
+    started = time.monotonic()
+    with pytest.raises(MetricsFormatError, match="repeated label"):
+        parse(f'x{{{labels},l0="again"}} 1\n')
+    assert time.monotonic() - started < 5.0
+
+
+def test_a_negative_value_is_refused_where_the_type_says_counter() -> None:
+    with pytest.raises(MetricsFormatError):
+        parse("# TYPE x_total counter\nx_total -1\n")
+    with pytest.raises(MetricsFormatError):
+        parse('# TYPE d histogram\nd_bucket{le="1"} -2\n')
+    with pytest.raises(MetricsFormatError):
+        parse("# TYPE d histogram\nd_count -1\n")
+    with pytest.raises(MetricsFormatError):
+        parse("# TYPE x_total counter\nx_total -Inf\n")
+    # gauges may be negative, and an untyped sample is not guessed at
+    assert parse("# TYPE g gauge\ng -3\nu -4\n") == {("g", frozenset()): -3.0, ("u", frozenset()): -4.0}
+
+
+def test_the_captured_answer_declares_counter_types_the_parser_checks() -> None:
+    assert "# TYPE gatewayd_requests_total counter" in SAMPLE  # the real answer is covered by the negative check
+
+
+def test_unicode_line_separators_inside_a_label_do_not_split_the_line() -> None:
+    samples = parse('x{route="a\u2028b\x85c"} 1\ny 2\n')
+    assert dict(next(iter(samples))[1])["route"] == "a\u2028b\x85c" and len(samples) == 2
+
+
+def test_windows_line_endings_are_accepted() -> None:
+    assert parse("x 1\r\ny 2\r\n") == {("x", frozenset()): 1.0, ("y", frozenset()): 2.0}
