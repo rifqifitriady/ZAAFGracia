@@ -290,6 +290,27 @@ def test_distributor_needs_its_section_and_a_current_schema(
     assert "schema_outdated" in capsys.readouterr().err
 
 
+def test_serve_and_migrate_ignore_the_distributor_files(
+    database: str, config_for: Any, distributor_section: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Spec §7.1: `serve` ignores the section. A key only the distributor uses, with a bad mode or
+    unreadable by the serve account, must not stop the Admin API; the distributor itself exits 2."""
+    Path(distributor_section["tls_key_file"]).chmod(0o640)
+    config = config_for(database, distributor={**distributor_section, "client_ca_file": "/nonexistent/ca.pem"})
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **options: seen.update(app=app, **options))
+    assert cli.main(["serve", "--config", config]) == 0
+    assert seen["app"].title == "ZAAF Gracia control plane"
+    assert cli.main(["migrate", "--check", "--config", config]) == 0
+    capsys.readouterr()
+    monkeypatch.setattr("gateway_control.distributor.server.serve", lambda settings: pytest.fail("must not start"))
+    assert cli.main(["distributor", "--config", config]) == 2
+    assert "distributor.client_ca_file: must be a readable file" in capsys.readouterr().err
+    assert cli.main(["distributor", "--config", config_for(database, distributor=distributor_section)]) == 2
+    assert "distributor.tls_key_file: mode must be 0600 or 0400" in capsys.readouterr().err
+
+
 def test_distributor_runs_until_sigterm(database: str, config_for: Any, distributor_section: dict[str, Any]) -> None:
     import signal
     import subprocess

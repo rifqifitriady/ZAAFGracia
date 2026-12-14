@@ -18,7 +18,7 @@ from pathlib import Path
 import psycopg
 
 from gateway_control.logs import library_logs_as_json
-from gateway_control.settings import ConfigError, Settings, load_settings
+from gateway_control.settings import ConfigError, Settings, check_distributor_files, load_settings
 from gateway_control.store.migrate import MigrationError, load_migrations, migrate, pending
 
 EXIT_OK, EXIT_PENDING, EXIT_USAGE, EXIT_UNAVAILABLE = 0, 1, 2, 3
@@ -125,7 +125,8 @@ def run_serve(settings: Settings) -> int:
 
 
 def run_distributor(settings: Settings) -> int:
-    """Exit 2 without a `distributor` section, 3 when the database is unreachable, the schema is
+    """Exit 2 without a `distributor` section or when its files are unusable (checked here only:
+    `serve` and `migrate` ignore the section's files), 3 when the database is unreachable, the schema is
     behind or the listen or health address cannot be bound; 0 after SIGTERM or SIGINT.
 
     stderr carries JSON lines only: library `logging` records go through `log()`, and gRPC's own
@@ -133,6 +134,11 @@ def run_distributor(settings: Settings) -> int:
     """
     if settings.distributor is None:
         _error("distributor: the config file has no distributor section")
+        return EXIT_USAGE
+    try:
+        check_distributor_files(settings.distributor)
+    except ConfigError as error:
+        _error(str(error))
         return EXIT_USAGE
     status = check_schema(settings)
     if status != EXIT_OK:

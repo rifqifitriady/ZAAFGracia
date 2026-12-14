@@ -45,7 +45,8 @@ class OidcSettings:
 @dataclass(frozen=True)
 class DistributorSettings:
     """The optional `distributor` section (C2): gRPC with a required client certificate, and a
-    plain-HTTP health endpoint. Port 0 picks a free port (tests)."""
+    plain-HTTP health endpoint. Port 0 picks a free port (tests). Parsing checks only the section's
+    shape; `check_distributor_files` checks the files, for the distributor command only."""
 
     host: str
     port: int
@@ -147,14 +148,24 @@ def _distributor(value: Any) -> DistributorSettings:
     listen = _object(section.get("listen", {}), "distributor.listen", {"address"})
     host, port = _bind_address(listen.get("address", DEFAULT_DISTRIBUTOR_LISTEN), "distributor.listen.address")
     health_host, health_port = _bind_address(section.get("health_address", DEFAULT_DISTRIBUTOR_HEALTH), "distributor.health_address")
-    cert = _optional_file(section["tls_cert_file"], "distributor.tls_cert_file")
-    ca = _optional_file(section["client_ca_file"], "distributor.client_ca_file")
-    assert cert is not None and ca is not None
+    cert = Path(_string(section["tls_cert_file"], "distributor.tls_cert_file"))
     key = Path(_string(section["tls_key_file"], "distributor.tls_key_file"))
-    _private_file(key, "distributor.tls_key_file")
-    _check_tls_pair(cert, key, "distributor.tls_cert_file and distributor.tls_key_file")
-    _check_ca_file(ca, "distributor.client_ca_file")
+    ca = Path(_string(section["client_ca_file"], "distributor.client_ca_file"))
     return DistributorSettings(host, port, cert, key, ca, health_host, health_port)
+
+
+def check_distributor_files(settings: DistributorSettings) -> None:
+    """The distributor's own file checks, run only by `gateway-control distributor` before it starts
+    (spec §7.1: `serve` ignores the section, so a file only the distributor uses, owned by another
+    account or with a bad mode, never stops the Admin API). Raises ConfigError (exit 2)."""
+    try:
+        _optional_file(str(settings.tls_cert_file), "distributor.tls_cert_file")
+        _optional_file(str(settings.client_ca_file), "distributor.client_ca_file")
+        _private_file(settings.tls_key_file, "distributor.tls_key_file")
+        _check_tls_pair(settings.tls_cert_file, settings.tls_key_file, "distributor.tls_cert_file and distributor.tls_key_file")
+        _check_ca_file(settings.client_ca_file, "distributor.client_ca_file")
+    except (TypeError, ValueError, OSError, RecursionError) as error:
+        raise ConfigError("distributor: a file has the wrong type or form") from error
 
 
 def _bind_address(value: Any, key: str) -> tuple[str, int]:
