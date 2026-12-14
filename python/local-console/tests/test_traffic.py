@@ -82,6 +82,7 @@ def test_summary_rates_ratios_and_p95_over_two_scrapes() -> None:
     assert api["series"]["t"] == [105_000]
     assert api["series"]["rps"] == [pytest.approx(21 / 5)]
     assert api["series"]["p95_ms"] == [pytest.approx(API_P95_MS)]
+    assert api["series"]["p95_capped"] == [False]
     legacy = by(summary["routes"], "route_id", "legacy")
     assert legacy["ratio_5xx"] == 1.0 and legacy["ratio_4xx"] == 0.0
     assert by(summary["routes"], "route_id", "_none")["ratio_4xx"] == 1.0  # unmatched requests keep their label
@@ -152,6 +153,7 @@ def test_a_missed_scrape_is_a_gap_not_an_average() -> None:
     assert api["series"]["t"] == [105_000, 160_000, 165_000]
     assert api["series"]["rps"] == [pytest.approx(21 / 5), None, pytest.approx(21 / 5)]
     assert api["series"]["p95_ms"][1] is None and api["series"]["ratio_5xx"][1] is None
+    assert api["series"]["p95_capped"] == [False, None, False]  # a gap is null, not "not capped"
     assert api["rps"] == pytest.approx(42 / 10)  # only time that was observed counts
     echo = by(summary["backends"], "backend_id", "echo")
     assert echo["series"]["ratio_4xx"][1] is None
@@ -172,6 +174,8 @@ def test_a_capped_p95_is_reported_for_routes_and_backends() -> None:
     route, backend = by(summary["routes"], "route_id", "slow"), by(summary["backends"], "backend_id", "b")
     for row in (route, backend):
         assert row["p95_ms"] == 30_000.0 and row["p95_capped"] is True
+    for row in (route, backend):
+        assert row["series"]["p95_capped"] == [True]
     # the sample's own routes are not capped
     assert by(summarise([scrape(100.0, 1), scrape(105.0, 2)], 300)["routes"], "route_id", "api")["p95_capped"] is False
 
@@ -733,3 +737,20 @@ def test_stop_survives_a_poller_that_failed() -> None:
         await collector.stop()
 
     asyncio.run(main())
+
+
+def test_a_capped_step_inside_an_uncapped_window_is_flagged_per_point() -> None:
+    """The window total can be under the bound while one step is over it: the flag is per point."""
+    def text(fast: int, slow: int) -> str:
+        counts = (("0.005", fast), ("30", fast), ("+Inf", fast + slow))
+        lines = [f'gatewayd_requests_total{{route="r",status_class="2xx",error="none"}} {fast + slow}']
+        lines += [f'gatewayd_request_duration_seconds_bucket{{route="r",le="{le}"}} {n}' for le, n in counts]
+        return "\n".join(lines) + "\n"
+
+    scrapes = [Scrape(100.0, 100_000, parse(text(0, 0))), Scrape(105.0, 105_000, parse(text(1000, 0))),
+               Scrape(110.0, 110_000, parse(text(1000, 10))), Scrape(115.0, 115_000, parse(text(2000, 10)))]
+    route = by(summarise(scrapes, 300)["routes"], "route_id", "r")
+    assert route["series"]["p95_capped"] == [False, True, False]
+    assert route["series"]["p95_ms"][1] == 30_000.0
+    assert route["p95_capped"] is False  # the window as a whole is dominated by fast requests
+    assert len(route["series"]["p95_capped"]) == len(route["series"]["t"])

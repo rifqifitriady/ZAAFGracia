@@ -87,8 +87,8 @@ def test_first_answer_is_warming_up_then_real_numbers(tmp_path, gatewayd_bin, cl
     flaky = next(b for b in body["backends"] if b["backend_id"] == "flaky")
     assert flaky["ratio_error"] == 1.0 and flaky["ratio_5xx"] == 0.0 and flaky["ratio_4xx"] == 0.0 and flaky["p95_ms"] is None
     assert "ratio_error" not in api
-    assert set(api["series"]) == {"t", "rps", "p95_ms", "ratio_4xx", "ratio_5xx"}
-    assert set(flaky["series"]) == {"t", "rps", "p95_ms", "ratio_4xx", "ratio_5xx", "ratio_error"}
+    assert set(api["series"]) == {"t", "rps", "p95_ms", "p95_capped", "ratio_4xx", "ratio_5xx"}
+    assert set(flaky["series"]) == {"t", "rps", "p95_ms", "p95_capped", "ratio_4xx", "ratio_5xx", "ratio_error"}
 
 
 def test_default_window_is_five_minutes(tmp_path, gatewayd_bin, clock) -> None:
@@ -118,6 +118,7 @@ def test_a_capped_p95_reaches_the_api(tmp_path, gatewayd_bin, clock) -> None:
     body = client.get("/api/runtime/traffic").json()
     slow = next(r for r in body["routes"] if r["route_id"] == "slow")
     assert slow["p95_ms"] == 30_000.0 and slow["p95_capped"] is True
+    assert slow["series"]["p95_capped"] == [True]
 
 
 def test_the_collector_is_stopped_when_the_app_shuts_down(tmp_path, gatewayd_bin, clock) -> None:
