@@ -1,0 +1,692 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+from fake_admin import FakeAdmin, FakeGateway, Reply, cleanup, problem, short_socket_dir
+
+from zaaf_console.admin_client import AdminClient, AdminError, AdminResponse
+from zaaf_console.applier import Applier, ApplyRefused, CheckResult, Operation
+from zaaf_console.apply_file import ApplyFileError, History, LiveFile, read_applied, serialise, sha256_hex
+from zaaf_console.audit import AuditLog
+
+BASE = {"spec": {"listeners": [{"id": "http", "address": "127.0.0.1:8080", "protocol": "HTTP"}], "routes": []}}
+
+
+def doc(marker: str, **listener_changes) -> dict:
+    d = json.loads(json.dumps(BASE))
+    d["spec"]["routes"] = [{"id": marker}]
+    d["spec"]["listeners"][0].update(listener_changes)
+    return d
+
+
+def valid(_: bytes) -> asyncio.Future:
+    async def ok():
+        return CheckResult(True, [])
+    return ok()
+
+
+async def no_sleep(_: float) -> None:
+    await asyncio.sleep(0)
+
+
+@pytest.fixture
+def env(tmp_path: Path):
+    sock = short_socket_dir()
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    live_path = managed / "gateway.json"
+    live_path.write_bytes(serialise(BASE))
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    yield sock, live_path, state
+    cleanup(sock)
+
+
+def make_applier(sock: Path, live_path: Path, state: Path, check=valid, **kw) -> Applier:
+    return Applier(
+        state_dir=state, live=kw.pop("live", None) or LiveFile(live_path),
+        admin=kw.pop("admin", None) or AdminClient(sock / "admin.sock", reload_timeout=0.5),
+        check=check, audit=kw.pop("audit", None) or AuditLog(state), history=kw.pop("history", None) or History(state),
+        sleep=no_sleep, retry_delay=0, verify_window=kw.pop("verify_window", 0.3), poll_interval=0.01, **kw,
+    )
+
+
+def op(n: int, document: dict, **kw) -> Operation:
+    return Operation(operation_id=f"op-{n}", kind="apply", user="admin", data=serialise(document), draft_version=n, **kw)
+
+
+def scenario(env, body, **kw):
+    sock, live_path, state = env
+
+    async def main():
+        async with FakeAdmin(sock / "admin.sock") as fake:
+            gateway = FakeGateway(fake, live_path)
+            applier = make_applier(sock, live_path, state, **kw)
+            try:
+                return await body(applier, gateway, live_path, state)
+            finally:
+                applier.close()
+
+    return asyncio.run(main())
+
+
+def test_apply_becomes_active_after_status_ack(env) -> None:
+    async def body(applier, gw, live_path, state):
+        result = await applier.run(op(2, doc("a")))
+        return result, gw, live_path.read_bytes(), read_applied(state)
+
+    result, gw, written, applied = scenario(env, body)
+    assert result["state"] == "active" and result["generation"] == {"before": 1, "after": 2}
+    assert written == serialise(doc("a")) and gw.active_sha == result["sha256"]
+    assert applied.seq == 1 and applied.status == "ok" and applied.sha256 == result["sha256"]
+
+
+def test_rejected_reload_restores_the_previous_file(env) -> None:
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [Reply(422, {"code": "CONFIG_INVALID", "errors": [{"code": "TLS_UNAVAILABLE", "pointer": "/spec/listeners/0/tls", "message": "m"}]})]
+        result = await applier.run(op(2, doc("a")))
+        return result, live_path.read_bytes(), gw.generation
+
+    result, written, generation = scenario(env, body)
+    assert result["state"] == "rejected" and result["code"] == "CONFIG_INVALID" and result["file_reverted"]
+    assert result["problems"][0]["pointer"] == "/spec/listeners/0/tls"
+    assert written == serialise(BASE) and generation == 1
+
+
+def test_busy_is_retried_then_succeeds(env) -> None:
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [Reply(409, {"code": "reload_in_progress"}), Reply(503, {"code": "busy"})]
+        return await applier.run(op(2, doc("a")))
+
+    assert scenario(env, body)["state"] == "active"
+
+
+def test_busy_four_times_is_rejected_as_busy(env) -> None:
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [Reply(409, {"code": "reload_in_progress"})] * 4
+        return await applier.run(op(2, doc("a"))), live_path.read_bytes()
+
+    result, written = scenario(env, body)
+    assert result["state"] == "rejected" and result["code"] == "busy" and written == serialise(BASE)
+
+
+def test_lost_answer_that_was_applied_is_active(env) -> None:
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [Reply(200, {}, close_without_answer=True)]
+        return await applier.run(op(2, doc("a")))
+
+    result = scenario(env, body)
+    assert result["state"] == "active" and not result["file_reverted"]
+
+
+def test_lost_answer_that_was_not_applied_is_reverted(env) -> None:
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [Reply(500, {}, close_without_answer=True)]  # gateway kept the old snapshot
+        return await applier.run(op(2, doc("a"))), live_path.read_bytes()
+
+    result, written = scenario(env, body)
+    assert result["state"] == "rejected" and result["code"] == "reload_not_applied" and written == serialise(BASE)
+
+
+def test_status_showing_another_sha_is_unverified_never_active(env) -> None:
+    async def body(applier, gw, live_path, state):
+        original = gw.reload
+
+        def interfering():
+            reply = original()
+            gw.active_sha = "f" * 64  # another actor reloaded something else
+            return reply
+
+        gw.fake.routes[("POST", "/v1/reload")] = interfering
+        return await applier.run(op(2, doc("a")))
+
+    assert scenario(env, body)["state"] == "unverified"
+
+
+def test_failed_revert_is_inconsistent_and_blocks_further_applies(env) -> None:
+    async def body(applier, gw, live_path, state):
+        def reject_and_edit():
+            live_path.write_bytes(b'{"someone":"else"}\n')  # makes the revert's drift check fail
+            return Reply(422, {"code": "CONFIG_INVALID", "errors": []})
+
+        gw.fake.routes[("POST", "/v1/reload")] = reject_and_edit
+        first = await applier.run(op(2, doc("a")))
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(3, doc("b")))
+        return first, error.value.code, read_applied(state).status
+
+    first, code, status = scenario(env, body)
+    assert first["state"] == "inconsistent" and first["code"] == "revert_failed"
+    assert code == "inconsistent" and status == "inconsistent"
+
+
+def test_outside_edit_is_refused_without_writing(env) -> None:
+    async def body(applier, gw, live_path, state):
+        await applier.run(op(2, doc("a")))
+        live_path.write_bytes(serialise(doc("edited by hand")))
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(3, doc("b")))
+        return error.value.code, live_path.read_bytes()
+
+    code, written = scenario(env, body)
+    assert code == "live_config_drift" and written == serialise(doc("edited by hand"))
+
+
+def test_restart_required_is_blocked_unless_acknowledged(env) -> None:
+    async def body(applier, gw, live_path, state):
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(2, doc("a", address="127.0.0.1:9090")))
+        blocked = (error.value.code, error.value.problems[0]["pointer"], live_path.read_bytes())
+        result = await applier.run(op(3, doc("a", address="127.0.0.1:9090"), acknowledge_restart=True))
+        with pytest.raises(ApplyRefused) as pending:
+            await applier.run(op(4, doc("b")))
+        return blocked, result, gw.generation, pending.value.code
+
+    blocked, result, generation, pending = scenario(env, body)
+    assert blocked[0] == "RESTART_REQUIRED" and blocked[1] == "/spec/listeners/0/address" and blocked[2] == serialise(BASE)
+    assert result["state"] == "restart_pending" and generation == 1  # no reload was sent
+    assert pending == "restart_pending"
+
+
+def test_same_operation_id_replays_and_never_applies_twice(env) -> None:
+    async def body(applier, gw, live_path, state):
+        first = await applier.run(op(2, doc("a")))
+        again = await applier.run(op(2, doc("a")))
+        return first, again, gw.generation
+
+    first, again, generation = scenario(env, body)
+    assert first is again and generation == 2
+
+
+def test_concurrent_apply_is_refused(env) -> None:
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [Reply(200, {"generation": 2, "previous": 1, "changed": True, "warnings": []}, delay=0.2)]
+        first = asyncio.create_task(applier.run(op(2, doc("a"))))
+        await asyncio.sleep(0.05)
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(3, doc("b")))
+        return error.value.code, (await first)["state"]
+
+    code, state = scenario(env, body)
+    assert code == "apply_in_progress" and state == "active"
+
+
+def test_unreachable_gateway_refuses_and_writes_nothing(env) -> None:
+    sock, live_path, state = env
+
+    async def main():
+        applier = make_applier(sock, live_path, state)
+        try:
+            with pytest.raises(ApplyRefused) as error:
+                await applier.run(op(2, doc("a")))
+            return error.value.code
+        finally:
+            applier.close()
+
+    assert asyncio.run(main()) == "gateway_unreachable"
+    assert live_path.read_bytes() == serialise(BASE)
+    assert not (state / "applied.json").exists()
+
+
+def test_invalid_draft_is_refused_before_any_socket_call(env) -> None:
+    sock, live_path, state = env
+
+    async def invalid(_: bytes):
+        return CheckResult(False, [{"code": "X", "pointer": "/spec/routes/0", "message": "m"}])
+
+    async def main():
+        applier = make_applier(sock, live_path, state, check=invalid)
+        try:
+            with pytest.raises(ApplyRefused) as error:
+                await applier.run(op(2, doc("a")))
+            return error.value
+        finally:
+            applier.close()
+
+    refused = asyncio.run(main())
+    assert refused.code == "CONFIG_INVALID" and refused.problems[0]["pointer"] == "/spec/routes/0"
+
+
+def test_second_console_on_the_same_state_dir_is_refused(env) -> None:
+    sock, live_path, state = env
+    first = make_applier(sock, live_path, state)
+    try:
+        with pytest.raises(ApplyFileError) as error:
+            make_applier(sock, live_path, state)
+        assert error.value.code == "state_dir_in_use"
+    finally:
+        first.close()
+
+
+def test_audit_records_never_hold_config_bodies(env) -> None:
+    async def body(applier, gw, live_path, state):
+        secret = doc("a")
+        secret["spec"]["routes"][0]["canary"] = "CANARY-SECRET-9f2c"
+        await applier.run(op(2, secret))
+        return (state / "audit.jsonl").read_text()
+
+    log = scenario(env, body)
+    assert "CANARY-SECRET-9f2c" not in log and '"phase":"finished"' in log
+
+
+# --- adaptations to the fixed Task 1-3 code and the real V6 admin server -------------------------
+
+
+def audit_lines(state: Path) -> list[dict]:
+    return [json.loads(line) for line in (state / "audit.jsonl").read_bytes().splitlines()]
+
+
+class NotDurableLiveFile(LiveFile):
+    """The rename happened but the directory fsync failed (apply_file returns False)."""
+
+    def replace(self, data: bytes, *, expected_sha256: str) -> bool:
+        super().replace(data, expected_sha256=expected_sha256)
+        return False
+
+
+def test_a_write_that_is_not_durable_is_still_applied_and_says_so(env) -> None:
+    sock, live_path, state = env
+
+    async def body(applier, gw, live_path, state):
+        return await applier.run(op(2, doc("a")))
+
+    result = scenario(env, body, live=NotDurableLiveFile(live_path))
+    assert result["state"] == "active" and live_path.read_bytes() == serialise(doc("a"))
+    assert [w["code"] for w in result["warnings"]] == ["live_write_not_durable"]
+    finished = audit_lines(state)[-1]
+    assert finished["phase"] == "finished" and finished["durable"] is False
+
+
+def test_a_durable_write_is_recorded_as_durable(env) -> None:
+    async def body(applier, gw, live_path, state):
+        return await applier.run(op(2, doc("a")))
+
+    result = scenario(env, body)
+    assert result["warnings"] == [] and audit_lines(env[2])[-1]["durable"] is True
+
+
+class FailingHistory(History):
+    def __init__(self, state_dir: Path, fail_on: bytes) -> None:
+        super().__init__(state_dir)
+        self.fail_on = fail_on
+
+    def save(self, data: bytes, now_ms: int) -> str:
+        if data == self.fail_on:
+            raise ApplyFileError("file_write_failed", "The history revision could not be written.")
+        return super().save(data, now_ms)
+
+
+def test_a_history_failure_writes_nothing_and_closes_the_audit_pair(env) -> None:
+    sock, live_path, state = env
+
+    async def body(applier, gw, live_path, state):
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(2, doc("a")))
+        return error.value, gw.generation
+
+    refused, generation = scenario(env, body, history=FailingHistory(state, serialise(doc("a"))))
+    assert (refused.status, refused.code) == (500, "file_write_failed")
+    assert live_path.read_bytes() == serialise(BASE) and generation == 1
+    started, finished = audit_lines(state)[-2:]
+    assert started["phase"] == "started" and finished["phase"] == "finished"
+    assert finished["state"] == "rejected" and finished["code"] == "file_write_failed"
+    assert finished["file_reverted"] is False and finished["durable"] is None
+
+
+def test_a_missing_managed_directory_is_refused_before_anything_is_written(env) -> None:
+    sock, live_path, state = env
+
+    async def body(applier, gw, live_path, state):
+        live_path.parent.rename(live_path.parent.with_name("gone"))
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(2, doc("a")))
+        return error.value
+
+    refused = scenario(env, body)
+    assert (refused.status, refused.code) == (503, "live_dir_unavailable")
+    assert not (state / "applied.json").exists() and not (state / "audit.jsonl").exists()
+
+
+def test_a_too_large_draft_is_refused_before_any_socket_call(env) -> None:
+    sock, live_path, state = env
+
+    async def main():
+        applier = make_applier(sock, live_path, state)
+        try:
+            with pytest.raises(ApplyRefused) as error:
+                await applier.run(Operation("op-big", "apply", "admin", b" " * (4 * 1024 * 1024 + 1)))
+            return error.value
+        finally:
+            applier.close()
+
+    refused = asyncio.run(main())
+    assert (refused.status, refused.code) == (413, "config_too_large")
+
+
+def test_restart_required_from_the_gateway_is_rejected_and_reverted(env) -> None:
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [problem(409, "RESTART_REQUIRED", "these changes need a restart",
+                                     [{"code": "RESTART_REQUIRED", "pointer": "/spec/listeners/0/http2", "message": "m"}])]
+        return await applier.run(op(2, doc("a"))), live_path.read_bytes()
+
+    result, written = scenario(env, body)
+    assert result["state"] == "rejected" and result["code"] == "RESTART_REQUIRED" and result["file_reverted"]
+    assert result["problems"][0]["pointer"] == "/spec/listeners/0/http2" and written == serialise(BASE)
+
+
+@pytest.mark.parametrize(("status", "code"), [(503, "not_ready"), (503, "shutting_down"), (504, "prepare_timeout")])
+def test_other_gateway_refusals_are_rejected_and_reverted(env, status: int, code: str) -> None:
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [problem(status, code)]
+        return await applier.run(op(2, doc("a"))), live_path.read_bytes()
+
+    result, written = scenario(env, body)
+    assert (result["state"], result["code"], result["file_reverted"]) == ("rejected", code, True)
+    assert written == serialise(BASE)
+
+
+def test_internal_error_that_published_nothing_is_rejected_and_reverted(env) -> None:
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [problem(500, "internal", "the reload failed unexpectedly")]
+        return await applier.run(op(2, doc("a"))), live_path.read_bytes()
+
+    result, written = scenario(env, body)
+    assert (result["state"], result["code"], result["file_reverted"]) == ("rejected", "internal", True)
+    assert written == serialise(BASE)
+
+
+def test_internal_error_after_the_runtime_published_is_never_reverted(env) -> None:
+    async def body(applier, gw, live_path, state):
+        def published_then_panicked():
+            gw._load()  # admin.rs: a panic after publish is still answered 500 `internal`
+            return problem(500, "internal", "the reload failed unexpectedly")
+
+        gw.fake.routes[("POST", "/v1/reload")] = published_then_panicked
+        return await applier.run(op(2, doc("a"))), live_path.read_bytes(), gw.active_sha
+
+    result, written, active = scenario(env, body)
+    assert result["state"] == "unverified" and result["code"] == "internal" and not result["file_reverted"]
+    assert written == serialise(doc("a")) and active == sha256_hex(written)
+
+
+def test_status_with_the_new_sha_but_another_generation_is_unverified(env) -> None:
+    async def body(applier, gw, live_path, state):
+        original = gw.reload
+
+        def reload_then_sighup():
+            reply = original()
+            gw._load()  # a SIGHUP reload of the same file right after ours
+            return reply
+
+        gw.fake.routes[("POST", "/v1/reload")] = reload_then_sighup
+        return await applier.run(op(2, doc("a")))
+
+    result = scenario(env, body)
+    assert result["state"] == "unverified" and result["generation"] == {"before": 1, "after": 3}
+
+
+def test_unverified_leaves_applied_state_alone(env) -> None:
+    async def body(applier, gw, live_path, state):
+        original = gw.reload
+
+        def interfering():
+            reply = original()
+            gw.active_sha = "f" * 64
+            return reply
+
+        gw.fake.routes[("POST", "/v1/reload")] = interfering
+        result = await applier.run(op(2, doc("a")))
+        return result, read_applied(state)
+
+    result, applied = scenario(env, body)
+    assert result["state"] == "unverified" and applied.seq == 0 and applied.sha256 == sha256_hex(serialise(BASE))
+
+
+def test_lost_answer_with_no_decision_in_the_window_is_unknown(env) -> None:
+    async def body(applier, gw, live_path, state):
+        def lost_and_moved_on():
+            gw.generation += 1  # the gateway moved on, but to neither sha
+            gw.active_sha = "e" * 64
+            return Reply(200, {}, close_without_answer=True)
+
+        gw.fake.routes[("POST", "/v1/reload")] = lost_and_moved_on
+        return await applier.run(op(2, doc("a"))), live_path.read_bytes()
+
+    result, written = scenario(env, body)
+    assert result["state"] == "unknown" and result["code"] == "socket_error"
+    assert not result["file_reverted"] and written == serialise(doc("a"))
+
+
+def test_inconsistent_names_the_history_revision_to_restore(env) -> None:
+    async def body(applier, gw, live_path, state):
+        def reject_and_edit():
+            live_path.write_bytes(b'{"someone":"else"}\n')
+            return problem(422, "CONFIG_INVALID")
+
+        gw.fake.routes[("POST", "/v1/reload")] = reject_and_edit
+        first = await applier.run(op(2, doc("a")))
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(3, doc("b")))
+        return first, error.value, History(state).load(first["restore_history_id"])
+
+    first, refused, restored = scenario(env, body)
+    assert first["state"] == "inconsistent" and restored == serialise(BASE)
+    assert first["restore_history_id"] in str(refused)
+
+
+def test_rollback_runs_the_same_pipeline_and_records_its_source(env) -> None:
+    async def body(applier, gw, live_path, state):
+        await applier.run(op(2, doc("a")))
+        source = History(state).list()[-1]  # the oldest: BASE
+        result = await applier.run(Operation("rb-1", "rollback", "admin", History(state).load(source.history_id),
+                                             history_id=source.history_id))
+        return result, source.history_id, live_path.read_bytes(), read_applied(state)
+
+    result, source, written, applied = scenario(env, body)
+    assert result["state"] == "active" and result["kind"] == "rollback" and written == serialise(BASE)
+    assert result["generation"] == {"before": 2, "after": 3} and applied.seq == 2
+    assert audit_lines(env[2])[-1]["history_id"] == source
+
+
+def test_restart_pending_clears_once_gatewayd_serves_the_file(env) -> None:
+    async def body(applier, gw, live_path, state):
+        await applier.run(op(2, doc("a", address="127.0.0.1:9090"), acknowledge_restart=True))
+        gw._load()  # the operator restarted gatewayd
+        result = await applier.run(op(3, doc("b", address="127.0.0.1:9090")))
+        return result, read_applied(state)
+
+    result, applied = scenario(env, body)
+    assert result["state"] == "active" and applied.status == "ok"
+
+
+def test_an_unusable_status_answer_is_refused(env) -> None:
+    async def body(applier, gw, live_path, state):
+        gw.fake.routes[("GET", "/v1/status")] = Reply(200, {**gw.status(), "generation": "two"})
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(2, doc("a")))
+        return error.value.code, live_path.read_bytes()
+
+    code, written = scenario(env, body)
+    assert code == "gateway_unreachable" and written == serialise(BASE)
+
+
+def test_a_gateway_that_is_not_ready_is_refused(env) -> None:
+    async def body(applier, gw, live_path, state):
+        gw.ready = False
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(2, doc("a")))
+        return error.value
+
+    refused = scenario(env, body)
+    assert (refused.status, refused.code) == (503, "gateway_not_ready")
+
+
+def test_a_dangling_started_record_is_closed_as_interrupted(env) -> None:
+    sock, live_path, state = env
+    base_sha = sha256_hex(serialise(BASE))
+    AuditLog(state).append({"kind": "apply", "phase": "started", "operation_id": "op-crashed", "user": "admin",
+                            "draft_version": 1, "history_id": None, "sha_before": base_sha,
+                            "sha_after": "c" * 64, "generation_before": 1})
+
+    async def body(applier, gw, live_path, state):
+        return await applier.run(op(2, doc("a")))
+
+    result = scenario(env, body)
+    assert result["state"] == "active"
+    closing = [r for r in audit_lines(state) if r["operation_id"] == "op-crashed"]
+    assert [r["phase"] for r in closing] == ["started", "finished"]
+    assert (closing[1]["state"], closing[1]["code"]) == ("rejected", "interrupted")
+
+
+def test_a_dangling_started_record_that_went_live_is_adopted(env) -> None:
+    sock, live_path, state = env
+    base_sha = sha256_hex(serialise(BASE))
+    new = serialise(doc("crashed"))
+
+    async def main():
+        async with FakeAdmin(sock / "admin.sock") as fake:
+            gw = FakeGateway(fake, live_path)
+            audit = AuditLog(state)
+            audit.append({"kind": "apply", "phase": "started", "operation_id": "op-crashed", "user": "admin",
+                          "draft_version": 1, "history_id": None, "sha_before": base_sha,
+                          "sha_after": sha256_hex(new), "generation_before": 1})
+            live_path.write_bytes(new)
+            gw._load()
+            applier = make_applier(sock, live_path, state, audit=audit)
+            try:
+                result = await applier.run(op(2, doc("a")))
+                return result, [r for r in audit_lines(state) if r["operation_id"] == "op-crashed"]
+            finally:
+                applier.close()
+
+    result, closing = asyncio.run(main())
+    assert result["state"] == "active" and result["generation"]["before"] == 2
+    assert (closing[1]["state"], closing[1]["code"]) == ("active", "interrupted")
+
+
+def test_adopt_live_makes_an_outside_edit_the_applied_base(env) -> None:
+    async def body(applier, gw, live_path, state):
+        await applier.run(op(2, doc("a")))
+        live_path.write_bytes(serialise(doc("edited by hand")))
+        gw._load()  # the operator reloaded gatewayd by hand
+        with pytest.raises(ApplyRefused) as stale:
+            await applier.adopt_live(operation_id="ad-0", user="admin", expected_seq=0)
+        adopted, data = await applier.adopt_live(operation_id="ad-1", user="admin", expected_seq=1)
+        after = await applier.run(op(3, doc("b")))
+        return stale.value.code, adopted, data, after, read_applied(state)
+
+    stale, adopted, data, after, applied = scenario(env, body)
+    assert stale == "version_conflict"
+    assert data == serialise(doc("edited by hand")) and adopted["sha256"] == sha256_hex(data)
+    assert after["state"] == "active" and after["previous_sha256"] == sha256_hex(data) and applied.seq == 3
+    assert audit_lines(env[2])[2]["kind"] == "adopt_base"
+
+
+def test_adopt_live_resolves_an_inconsistent_state(env) -> None:
+    async def body(applier, gw, live_path, state):
+        def reject_and_edit():
+            live_path.write_bytes(serialise(doc("someone else")))
+            return problem(422, "CONFIG_INVALID")
+
+        gw.fake.routes[("POST", "/v1/reload")] = reject_and_edit
+        await applier.run(op(2, doc("a")))
+        await applier.adopt_live(operation_id="ad-1", user="admin", expected_seq=0)
+        return read_applied(state)
+
+    applied = scenario(env, body)
+    assert applied.status == "ok" and applied.sha256 == sha256_hex(serialise(doc("someone else")))
+
+
+def test_adopt_live_refuses_a_live_file_that_is_not_json(env) -> None:
+    async def body(applier, gw, live_path, state):
+        live_path.write_bytes(b"not json")
+        with pytest.raises(ApplyRefused) as error:
+            await applier.adopt_live(operation_id="ad-1", user="admin", expected_seq=0)
+        return error.value.code
+
+    assert scenario(env, body) == "live_file_invalid"
+
+
+def test_audit_problems_keep_only_code_and_pointer(env) -> None:
+    async def body(applier, gw, live_path, state):
+        errors = [{"code": "E", "pointer": f"/spec/routes/{i}", "message": "value 10.0.0.1 is wrong"} for i in range(80)]
+        gw.reload_replies = [problem(422, "CONFIG_INVALID", errors=errors)]
+        result = await applier.run(op(2, doc("a")))
+        return result, (state / "audit.jsonl").read_text()
+
+    result, log = scenario(env, body)
+    assert len(result["problems"]) == 80 and "10.0.0.1" not in log
+    finished = json.loads(log.splitlines()[-1])
+    assert len(finished["problems"]) == 50 and finished["problem_count"] == 80
+
+
+# --- U3-api-contract §1, §2, §5 -------------------------------------------------------------------
+
+
+class ReloadNeverSent(AdminClient):
+    async def reload(self) -> AdminResponse:
+        raise AdminError("unreachable", "The gateway admin socket is not answering.", sent=False)
+
+
+def test_a_reload_that_never_left_is_rejected_as_socket_error(env) -> None:
+    sock, live_path, state = env
+
+    async def body(applier, gw, live_path, state):
+        return await applier.run(op(2, doc("a"))), live_path.read_bytes(), gw.generation
+
+    result, written, generation = scenario(env, body, admin=ReloadNeverSent(sock / "admin.sock"))
+    assert (result["state"], result["code"], result["file_reverted"]) == ("rejected", "socket_error", True)
+    assert written == serialise(BASE) and generation == 1
+
+
+def test_a_reload_endpoint_the_gateway_does_not_have_is_reload_not_applied(env) -> None:
+    async def body(applier, gw, live_path, state):
+        del gw.fake.routes[("POST", "/v1/reload")]  # the fake answers 404 not_found like admin.rs
+        return await applier.run(op(2, doc("a"))), live_path.read_bytes()
+
+    result, written = scenario(env, body)
+    assert (result["state"], result["code"], result["file_reverted"]) == ("rejected", "reload_not_applied", True)
+    assert written == serialise(BASE)
+
+
+def test_result_tells_running_from_unknown(env) -> None:
+    async def body(applier, gw, live_path, state):
+        gw.reload_replies = [Reply(200, {"generation": 2, "previous": 1, "changed": True, "warnings": []}, delay=0.2)]
+        task = asyncio.create_task(applier.run(op(2, doc("a"))))
+        await asyncio.sleep(0.05)
+        during = (applier.in_flight("op-2"), applier.result("op-2"), applier.in_flight("op-9"))
+        with pytest.raises(ApplyRefused) as same_id:
+            await applier.run(op(2, doc("a")))
+        result = await task
+        return during, same_id.value.code, applier.in_flight("op-2"), applier.result("op-2") is result
+
+    during, same_id, after_running, stored = scenario(env, body)
+    assert during == (True, None, False) and same_id == "apply_in_progress"
+    assert not after_running and stored
+
+
+def test_a_refused_operation_is_not_stored_and_can_be_retried(env) -> None:
+    async def body(applier, gw, live_path, state):
+        gw.ready = False
+        with pytest.raises(ApplyRefused):
+            await applier.run(op(2, doc("a")))
+        stored = applier.result("op-2")
+        gw.ready = True
+        return stored, await applier.run(op(2, doc("a")))
+
+    stored, retried = scenario(env, body)
+    assert stored is None and retried["state"] == "active"
+
+
+def test_adopt_replays_its_stored_outcome(env) -> None:
+    async def body(applier, gw, live_path, state):
+        first, data = await applier.adopt_live(operation_id="ad-1", user="admin", expected_seq=0)
+        live_path.write_bytes(serialise(doc("later")))
+        again, again_data = await applier.adopt_live(operation_id="ad-1", user="admin", expected_seq=0)
+        return first, data, again, again_data, applier.result("ad-1"), read_applied(state).seq
+
+    first, data, again, again_data, stored, seq = scenario(env, body)
+    assert again is first and stored is first and again_data == data == serialise(BASE) and seq == 1
