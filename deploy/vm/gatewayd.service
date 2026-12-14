@@ -1,0 +1,59 @@
+# ZAAF Gracia gateway: systemd unit for a VM install (deploy/vm/install.sh).
+# Paths are fixed by the installer; change them only together with it.
+[Unit]
+Description=ZAAF Gracia API gateway
+Documentation=https://github.com/rifqifitriady/ZAAFGracia/blob/main/docs/runbooks/vm.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=gateway
+Group=gateway
+ExecStartPre=/opt/zaaf-gracia/current/gatewayd check --config /etc/gateway/gateway.json
+ExecStart=/opt/zaaf-gracia/current/gatewayd serve --config /etc/gateway/gateway.json
+# `systemctl reload` runs as User=gateway and talks to the admin socket (mode 0660,
+# group gateway). It waits for the answer (at most 45 s),
+# exits non-zero with the problems on a rejected config, and the running
+# configuration stays in place. SIGHUP does the same without the report.
+ExecReload=/opt/zaaf-gracia/current/gatewayd reload --socket /run/gateway/admin.sock
+KillSignal=SIGTERM
+# READY=1 is sent right after the {"event":"ready"} line, once every listener
+# and the metrics endpoint accept connections (at most 35 s, after DNS and
+# TLS loading; the admin socket is already serving by then). A failed notify is only a warning, so systemd
+# would then time the start out here.
+TimeoutStartSec=60
+# SIGTERM: Pingora always waits its 55 s grace period, then up to 5 s to stop
+# (55 s even when idle, 60 s at most); 15 s margin before SIGKILL.
+TimeoutStopSec=75
+Restart=on-failure
+RestartSec=2
+# Exit 1 (invalid config) and 2 (usage) of the main process will not fix
+# themselves on restart. A failing ExecStartPre check is not covered by this:
+# it is retried until the start limit (5 starts in 10 s) is hit.
+RestartPreventExitStatus=1 2
+# /run/gateway, owned by gateway:gateway, holds the admin socket
+# (/run/gateway/admin.sock). The directory must not be writable by every user.
+RuntimeDirectory=gateway
+RuntimeDirectoryMode=0750
+StateDirectory=gateway
+StateDirectoryMode=0750
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Listener ports >= 1024 need no capability. For 80/443 see docs/runbooks/vm.md.
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

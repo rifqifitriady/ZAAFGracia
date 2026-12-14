@@ -16,7 +16,7 @@ use gateway_telemetry::{Metrics, MetricsServer};
 use serde_json::json;
 
 use crate::cli::ServeArgs;
-use crate::{admin, config_file, exit, output, sighup};
+use crate::{admin, config_file, exit, output, sd_notify, sighup};
 
 pub const LISTENER_UNAVAILABLE: &str = "LISTENER_UNAVAILABLE";
 pub const METRICS_UNAVAILABLE: &str = "METRICS_UNAVAILABLE";
@@ -190,6 +190,14 @@ fn spawn_readiness(addresses: Vec<SocketAddr>, listeners: usize, ready: Arc<Atom
                 // in prepare, and that must not exit the process.
                 FATAL.store(false, Ordering::SeqCst);
                 ready.store(true, Ordering::SeqCst);
+                // Under systemd `Type=notify`, start completes only now. Failing to
+                // notify never stops the gateway: systemd then times the start out.
+                if let Err(error) = sd_notify::notify_ready(std::env::var_os("NOTIFY_SOCKET").as_deref()) {
+                    eprintln!(
+                        "{}",
+                        json!({ "level": "warn", "event": "sd_notify_failed", "message": error.kind().to_string() })
+                    );
+                }
             } else {
                 eprintln!(
                     "{}",

@@ -1,0 +1,48 @@
+# ZAAF Gracia gateway container. The build context is a directory that holds
+# the release `gatewayd` binary for the target architecture (CI stages it);
+# nothing is compiled here. Run read-only:
+#   docker run --read-only --tmpfs /run/gateway:mode=0750,uid=10001,gid=10001 \
+#     -v ./gateway.json:/etc/gateway/gateway.json:ro -p 8080:8080 \
+#     --stop-timeout 75 zaaf-gracia:0.1.0
+# - Config: the listener must bind 0.0.0.0:8080 (the shipped examples use
+#   127.0.0.1, which `-p` cannot reach; see deploy/tests/container-gateway.json),
+#   and the mounted file must be readable by uid 10001. Without the tmpfs the
+#   start fails with ADMIN_UNAVAILABLE (there is no /run/gateway in the image).
+# - HEALTHCHECK is a liveness check: /v1/status answers while the listeners are
+#   still starting and during the 55 s shutdown. Use /health/ready on the admin
+#   socket when you need readiness.
+# - Stop: SIGTERM drains for 55 s (60 s at most, even when idle); --stop-timeout 75
+#   keeps Docker from sending SIGKILL first (its default is 10 s).
+# - Admin socket: spec.admin.socket_path must be /run/gateway/admin.sock, on the
+#   tmpfs above (the root filesystem is read-only). HEALTHCHECK and
+#   `docker exec <name> gatewayd status --socket /run/gateway/admin.sock` use it;
+#   reload with `docker exec <name> gatewayd reload --socket /run/gateway/admin.sock`
+#   or `docker kill -s HUP <name>`.
+# - Metrics: spec.telemetry.metrics_address is 127.0.0.1:9090 in the examples,
+#   which is not reachable through `-p`. To scrape from outside, set it to 0.0.0.0:9090 (the
+#   gateway warns METRICS_EXPOSED: the endpoint has no authentication, so publish
+#   it only to a trusted network) and add `-p 127.0.0.1:9090:9090`. Logs go to
+#   stderr (`docker logs`).
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+
+# The base image is pinned by digest; libssl3t64 is left unpinned on purpose so
+# each release build picks up Ubuntu's security fixes for OpenSSL.
+# hadolint ignore=DL3008
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates libssl3t64 \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system --gid 10001 gateway \
+ && useradd --system --uid 10001 --gid gateway --no-create-home \
+      --home-dir /nonexistent --shell /usr/sbin/nologin gateway \
+ && install -d -m 0750 -o root -g gateway /etc/gateway
+
+COPY --chmod=0755 gatewayd /usr/local/bin/gatewayd
+
+# 8080 is the example listener; metrics (9090) stay on loopback unless configured.
+EXPOSE 8080
+USER 10001:10001
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=10s --timeout=3s --start-period=45s --retries=3 \
+  CMD ["/usr/local/bin/gatewayd", "status", "--socket", "/run/gateway/admin.sock"]
+ENTRYPOINT ["/usr/local/bin/gatewayd"]
+CMD ["serve", "--config", "/etc/gateway/gateway.json"]
