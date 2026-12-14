@@ -1,0 +1,182 @@
+"""Drafts and publish (spec §7).
+
+`PUT .../draft` is a compare-and-set on the draft version. `POST .../publish` runs in one
+transaction: lock the set row, check the generation (`If-Match`), the draft version, that the exact
+content passed `gatewayd check` with the running gatewayd version, that it differs from the current
+revision, then insert the revision, its audit row and its outbox row (with NOTIFY) and commit.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from typing import Any
+from uuid import UUID
+
+import psycopg
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from gateway_control.audit import audited, write
+from gateway_control.problems import Problem, if_match_of, parse_if_match, read_json
+from gateway_control.rbac import SetAccess, set_access
+from gateway_control.services import get_services
+from gateway_control.store import drafts as drafts_store
+from gateway_control.store import outbox as outbox_store
+from gateway_control.store import revisions as revisions_store
+from gateway_control.store import sets as sets_store
+from gateway_control.store import validations as validations_store
+from gateway_control.store.drafts import MAX_DOCUMENT_BYTES, canonical_bytes, sha256_hex
+from gateway_control.store.pool import Connection, utc_iso
+
+router = APIRouter(prefix="/api/v1")
+
+
+class DraftBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    document: dict[str, Any]
+
+
+def validation_json(validation: validations_store.Validation) -> dict[str, Any]:
+    return {
+        "valid": validation.valid,
+        "validation_scope": "static",
+        "errors": validation.errors,
+        "checked_at": utc_iso(validation.checked_at),
+    }
+
+
+def _canonical(document: dict[str, Any]) -> bytes:
+    try:
+        data = canonical_bytes(document)
+    except ValueError:
+        # The JSON parser already refused invalid Unicode and over-long integers; what json.dumps
+        # still refuses is a non-finite number (NaN, infinity, an exponent past float range) or an
+        # integer too long to write.
+        raise Problem(422, "request_invalid", "The request body is not valid.",
+                      errors=[{"code": "number_invalid", "pointer": "/document", "message": "the document must not contain NaN, infinity or a number too large to write"}]) from None
+    if len(data) > MAX_DOCUMENT_BYTES:
+        raise Problem(413, "document_too_large", "The document is larger than 4 MiB.")
+    return data
+
+
+@router.get("/deployment-sets/{set_id}/draft")
+async def get_draft(request: Request, access: SetAccess = Depends(set_access("editor"))) -> JSONResponse:
+    services = get_services(request)
+    set_id = access.deployment_set.id
+    validation = None
+    async with services.db.connection() as conn, conn.transaction():
+        draft = await drafts_store.get(conn, set_id)
+        sha = sha256_hex(draft.document) if draft.document is not None else None
+        if sha is not None:
+            validation = await validations_store.get(conn, set_id, bytes.fromhex(sha), services.gatewayd_version)
+    body = {
+        "set_id": str(set_id),
+        "version": draft.version,
+        "document": json.loads(draft.document) if draft.document is not None else None,
+        "content_sha256": sha,
+        "updated_by": draft.updated_by,
+        "updated_at": utc_iso(draft.updated_at),
+        "validation": validation_json(validation) if validation else None,
+    }
+    return JSONResponse(body, headers={"ETag": f'"{draft.version}"'})
+
+
+@router.put("/deployment-sets/{set_id}/draft")
+async def put_draft(request: Request, access: SetAccess = Depends(set_access("editor", "draft.update"))) -> JSONResponse:
+    services = get_services(request)
+    set_id = access.deployment_set.id
+    entry = access.audit_entry(request, "draft.update")
+    async with audited(services.db, entry):
+        expected = parse_if_match(if_match_of(request))
+        entry.details["draft_version"] = expected
+        body = await read_json(request, DraftBody)
+        data = _canonical(body.document)
+        sha = sha256_hex(data)
+        entry.details["content_sha256"] = sha
+        async with services.db.connection() as conn, conn.transaction():
+            draft = await drafts_store.update(conn, set_id, expected, data, access.caller.subject)
+            if draft is None:
+                current = await drafts_store.get(conn, set_id)
+                raise Problem(412, "version_conflict", "The draft changed.", headers={"ETag": f'"{current.version}"'})
+            entry.details["draft_version"] = draft.version
+            await write(conn, entry, "ok")
+    body_out = {"version": draft.version, "content_sha256": sha, "updated_by": draft.updated_by, "updated_at": utc_iso(draft.updated_at)}
+    return JSONResponse(body_out, headers={"ETag": f'"{draft.version}"'})
+
+
+class PublishBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Strict: the version the publisher reviewed is a JSON integer, not "1", 1.0 or true.
+    draft_version: int = Field(ge=0, strict=True)
+
+
+async def before_commit(conn: Connection, set_id: UUID, generation: int) -> None:
+    """Runs after the publish inserts, before COMMIT. A no-op; tests replace it to inject a crash."""
+
+
+@router.post("/deployment-sets/{set_id}/publish")
+async def publish(request: Request, access: SetAccess = Depends(set_access("publisher", "revision.publish"))) -> JSONResponse:
+    services = get_services(request)
+    set_id = access.deployment_set.id
+    entry = access.audit_entry(request, "revision.publish")
+    async with audited(services.db, entry):
+        expected_generation = parse_if_match(if_match_of(request))
+        body = await read_json(request, PublishBody)
+        entry.details["draft_version"] = body.draft_version
+        async with services.db.connection() as conn, conn.transaction():
+            # Explicit, so a server default of REPEATABLE READ or SERIALIZABLE cannot make the reads
+            # below use a snapshot from before the set lock was granted.
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            await conn.execute("SET LOCAL lock_timeout = '5s'")
+            await conn.execute("SET LOCAL statement_timeout = '10s'")
+            try:
+                await sets_store.lock(conn, set_id)
+            except psycopg.errors.LockNotAvailable:
+                raise Problem(503, "set_busy", "Another publish holds this deployment set.", headers={"Retry-After": "1"}) from None
+            generation = await revisions_store.current_generation(conn, set_id)
+            etag = {"ETag": f'"{generation}"'}
+            if generation != expected_generation:
+                raise Problem(412, "generation_conflict", "The deployment set was published meanwhile.", headers=etag)
+            draft = await drafts_store.get(conn, set_id)
+            if draft.version != body.draft_version:
+                raise Problem(412, "version_conflict", "The draft changed after you reviewed it.", headers=etag)
+            if draft.document is None:
+                raise Problem(409, "draft_empty", "The draft has no document yet.")
+            sha = sha256_hex(draft.document)
+            entry.details["content_sha256"] = sha
+            validation = await validations_store.get(conn, set_id, bytes.fromhex(sha), services.gatewayd_version)
+            if validation is None or not validation.valid:
+                raise Problem(409, "not_validated", "This exact draft has not passed validation with the running gatewayd.")
+            latest = await revisions_store.latest(conn, set_id)
+            if latest is not None and latest.content_sha256.hex() == sha:
+                raise Problem(409, "no_changes", "The draft equals the current revision.")
+            revision = await revisions_store.insert(
+                conn, set_id, generation + 1, bytes.fromhex(sha), draft.document, access.caller.subject, draft.version
+            )
+            # The generation goes only on the row committed with the revision; if the commit fails,
+            # the `error` row written by `audited` does not name a generation that does not exist.
+            await write(conn, replace(entry, details={**entry.details, "generation": revision.generation}), "ok")
+            await outbox_store.insert(conn, set_id, revision.generation)
+            await before_commit(conn, set_id, revision.generation)
+    location = f"/api/v1/deployment-sets/{set_id}/revisions/{revision.generation}"
+    return JSONResponse(
+        revision_json(revision),
+        status_code=201,
+        headers={"Location": location, "ETag": f'"{revision.generation}"'},
+    )
+
+
+def revision_json(revision: revisions_store.Revision) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "set_id": str(revision.set_id),
+        "generation": revision.generation,
+        "content_sha256": revision.content_sha256.hex(),
+        "draft_version": revision.draft_version,
+        "published_by": revision.published_by,
+        "published_at": utc_iso(revision.published_at),
+    }
+    if revision.document is not None:
+        body["document"] = json.loads(revision.document)
+    return body
