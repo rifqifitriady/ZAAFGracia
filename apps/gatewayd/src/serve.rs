@@ -388,6 +388,10 @@ pub(crate) struct GenerationRun {
     pub on_reloader: Box<dyn FnOnce(Arc<Reloader>)>,
     /// Called on the readiness thread once every listener accepts.
     pub on_ready: Box<dyn FnOnce() + Send>,
+    /// Managed: the stop flag of `gatewayd`'s own SIGTERM/SIGINT handler,
+    /// so a stop at the hand-over is not lost (`NoUpgradeShutdown`).
+    /// Standalone: `None`.
+    pub early_stop: Option<Arc<AtomicBool>>,
 }
 
 /// Starts serving the first generation and runs Pingora until shutdown.
@@ -530,7 +534,10 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
         Arc::clone(&admin_state.ready),
         run.on_ready,
     );
-    server.run(run_args(Arc::clone(&admin_state.shutting_down)));
+    server.run(run_args(
+        Arc::clone(&admin_state.shutting_down),
+        run.early_stop,
+    ));
     // `_admin` drops at the end of `run` and unlinks the socket.
     exit::OK
 }
@@ -650,6 +657,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
             admin_socket: Some(admin_socket),
             on_reloader: Box::new(move |reloader| sighup.attach(reloader)),
             on_ready: Box::new(notify_systemd),
+            early_stop: None,
         },
     )
 }
