@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -8,9 +10,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,12 +24,14 @@ import psycopg
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from fake_node import FakeNode, hello
 from oidc_issuer import AUDIENCE, FakeIssuer, SigningKey
 from pki import TestCa
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from gateway_control.app import create_app
+from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.settings import OidcSettings, Settings, load_settings
 from gateway_control.store.migrate import load_migrations, migrate
 from gateway_control.validate import GatewaydRunner
@@ -348,3 +355,157 @@ def publish(client: TestClient, headers: dict[str, str], set_id: str, generation
         json={"draft_version": draft_version},
         headers={**headers, "If-Match": f'"{generation}"'},
     )
+
+
+# --- C2: node identities, publishing without the API, the distributor --------------------------
+
+
+def register_node(dsn: str, node_id: str, set_id: str, description: str | None = None) -> None:
+    execute(
+        dsn,
+        "INSERT INTO node_identities (node_id, set_id, description, created_by, updated_by) VALUES (%s, %s, %s, 'test', 'test')",
+        (node_id, set_id, description),
+    )
+
+
+def publish_document(dsn: str, set_id: str, document: dict[str, Any]) -> int:
+    """What C1's publish commits for `document` (revision, outbox row, NOTIFY), without the API and
+    without `gatewayd check`, so distributor tests can publish anything. Returns the generation."""
+    from gateway_control.store.drafts import canonical_bytes
+
+    data = canonical_bytes(document)
+    with psycopg.connect(dsn, autocommit=True) as conn, conn.transaction():
+        conn.execute("SELECT id FROM deployment_sets WHERE id = %s FOR UPDATE", (set_id,))
+        row = conn.execute("SELECT coalesce(max(generation), 0) + 1 FROM revisions WHERE set_id = %s", (set_id,)).fetchone()
+        assert row is not None
+        generation = int(row[0])
+        conn.execute(
+            """INSERT INTO revisions (set_id, generation, content_sha256, document, published_by, draft_version)
+               VALUES (%s, %s, %s, %s, 'test', 0)""",
+            (set_id, generation, hashlib.sha256(data).digest(), data),
+        )
+        conn.execute("INSERT INTO outbox (set_id, generation) VALUES (%s, %s)", (set_id, generation))
+        conn.execute("SELECT pg_notify('gateway_control_outbox', %s)", (set_id,))
+    return generation
+
+
+class RunningDistributor:
+    """A real `Distributor` on its own event loop in a background thread."""
+
+    def __init__(self, settings: Settings, *, listen: bool = True) -> None:
+        from gateway_control.distributor.server import Distributor
+
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+
+        async def make() -> Distributor:
+            distributor = Distributor(settings, listen=listen)
+            await distributor.start()
+            return distributor
+
+        self.distributor = self.call(make())
+        assert self.distributor.port
+
+    @property
+    def port(self) -> int:
+        return int(self.distributor.port or 0)
+
+    def call(self, coroutine: Any, timeout: float = 30) -> Any:
+        return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result(timeout)
+
+    def wait_open(self, node_id: str, timeout: float = 10) -> None:
+        """Waits until the distributor has accepted a stream for `node_id`."""
+        deadline = time.monotonic() + timeout
+        while node_id not in self.distributor.sessions.by_node:
+            assert time.monotonic() < deadline, f"no stream for {node_id}"
+            time.sleep(0.02)
+
+    def tasks(self) -> int:
+        """How many tasks the loop has (besides the one counting)."""
+
+        async def count() -> int:
+            return len(asyncio.all_tasks()) - 1
+
+        return int(self.call(count()))
+
+    def stop(self) -> None:
+        """Stops the distributor, then ends what is left on the loop as `asyncio.run` does (gRPC's
+        own per-call tasks), so no coroutine is destroyed while pending."""
+        if self.loop.is_closed():
+            return
+
+        async def drain() -> None:
+            left = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+            for task in left:
+                task.cancel()
+            await asyncio.gather(*left, return_exceptions=True)
+            await asyncio.get_running_loop().shutdown_asyncgens()
+
+        try:
+            self.call(self.distributor.stop())
+        finally:
+            self.call(drain())
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join(10)
+            self.loop.close()
+
+
+@pytest.fixture
+def distributor_section(test_ca: TestCa) -> dict[str, Any]:
+    """A `distributor` config section: server certificate for 127.0.0.1 from the test CA, which
+    also issues node certificates; free ports."""
+    server = test_ca.issue(f"distributor-{uuid.uuid4().hex[:8]}", ["127.0.0.1"])
+    server.key_file.chmod(0o600)
+    return {
+        "listen": {"address": "127.0.0.1:0"},
+        "health_address": "127.0.0.1:0",
+        "tls_cert_file": str(server.cert_file),
+        "tls_key_file": str(server.key_file),
+        "client_ca_file": str(test_ca.ca_file),
+    }
+
+
+@pytest.fixture
+def start_distributor(make_settings: Callable[..., Settings], distributor_section: dict[str, Any]) -> Iterator[Callable[..., RunningDistributor]]:
+    started: list[RunningDistributor] = []
+
+    def start(*, listen: bool = True, settings: Settings | None = None) -> RunningDistributor:
+        running = RunningDistributor(settings or make_settings(distributor=distributor_section), listen=listen)
+        started.append(running)
+        return running
+
+    yield start
+    for running in reversed(started):
+        running.stop()
+
+
+@pytest.fixture
+def connect_node(test_ca: TestCa) -> Iterator[Callable[..., FakeNode]]:
+    """connect_node(distributor, "edge-1") opens a stream with a certificate for zaaf://node/edge-1
+    and sends Hello. `uris`, `ca`, `not_before`/`not_after` and `first` change that."""
+    nodes: list[FakeNode] = []
+
+    def connect(
+        running: RunningDistributor,
+        node_id: str = "edge-1",
+        *,
+        uris: list[str] | None = None,
+        ca: TestCa | None = None,
+        not_before: datetime | None = None,
+        not_after: datetime | None = None,
+        first: pb.NodeMessage | None | str = "hello",
+        **hello_fields: Any,
+    ) -> FakeNode:
+        label = f"{node_id}-{uuid.uuid4().hex[:8]}"
+        cert = (ca or test_ca).issue_client(
+            label, uris if uris is not None else [f"zaaf://node/{node_id}"], not_before=not_before, not_after=not_after
+        )
+        message = hello(node_id, **hello_fields) if first == "hello" else first
+        node = FakeNode(running.port, test_ca.ca_file, cert.cert_file, cert.key_file, message)  # type: ignore[arg-type]
+        nodes.append(node)
+        return node
+
+    yield connect
+    for node in nodes:
+        node.close()

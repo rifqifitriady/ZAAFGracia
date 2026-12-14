@@ -1,0 +1,755 @@
+"""The distributor (C2 spec §5, §7) with an in-process server, real PostgreSQL 17 and fake nodes."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import socket
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import grpc
+import psycopg
+import pytest
+from conftest import RunningDistributor, execute, insert_set, publish_document, register_node, rows
+from fake_node import FakeNode, apply_result, heartbeat, hello
+from pki import TestCa
+
+from gateway_control.distributor import outbox_consumer, sessions
+from gateway_control.problems import Problem
+from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_control.store.drafts import canonical_bytes
+
+Start = Callable[..., RunningDistributor]
+Connect = Callable[..., FakeNode]
+DOCUMENT: dict[str, Any] = {"apiVersion": "gateway.example.org/v1alpha1", "kind": "GatewayConfig", "spec": {"routes": []}}
+
+
+def doc(n: int) -> dict[str, Any]:
+    return {**DOCUMENT, "metadata": {"name": f"gen-{n}"}}
+
+
+@pytest.fixture
+def payments(database: str) -> str:
+    set_id = insert_set(database, "payments")
+    register_node(database, "edge-1", set_id)
+    return set_id
+
+
+# --- units ---------------------------------------------------------------------------------------
+
+
+def test_reported_revisions_parse_strictly() -> None:
+    assert sessions.parse_epoch("12") == 12
+    assert [sessions.parse_epoch(t) for t in ("", "0", "01", "-1", "9223372036854775808", "１")] == [None] * 6
+    good = pb.Revision(snapshot_id="s/2/3", epoch="2", generation=3, payload_sha256=b"x" * 32)
+    assert sessions.revision_of(good) == (2, 3, b"x" * 32)
+    assert sessions.revision_of(pb.Revision(snapshot_id="s", epoch="2", generation=3, payload_sha256=b"x")) == (None, None, None)
+
+
+# --- refusals (spec §5.2) ------------------------------------------------------------------------
+
+
+def test_certificates_outside_the_ca_or_validity_fail_the_handshake(
+    start_distributor: Start, connect_node: Connect, payments: str, tmp_path: Path
+) -> None:
+    running = start_distributor()
+    now = dt.datetime.now(dt.UTC)
+    stranger = TestCa(tmp_path, name="untrusted CA")
+    for node in (
+        connect_node(running, ca=stranger),
+        connect_node(running, not_before=now - dt.timedelta(days=2), not_after=now - dt.timedelta(days=1)),
+        connect_node(running, not_before=now + dt.timedelta(days=1), not_after=now + dt.timedelta(days=2)),
+    ):
+        assert node.ended()[0] == grpc.StatusCode.UNAVAILABLE
+    assert rows(running.distributor.settings.dsn, "SELECT count(*) FROM node_status") == [(0,)]
+
+
+@pytest.mark.parametrize(
+    ("setup", "expected"),
+    [
+        ({"uris": []}, (grpc.StatusCode.UNAUTHENTICATED, "identity_invalid")),
+        ({"uris": ["zaaf://node/edge-1", "zaaf://node/edge-2"]}, (grpc.StatusCode.UNAUTHENTICATED, "identity_invalid")),
+        ({"node_id": "edge-9"}, (grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")),
+        ({"first": heartbeat(1)}, (grpc.StatusCode.INVALID_ARGUMENT, "hello_required")),
+        ({"first": hello("edge-2")}, (grpc.StatusCode.PERMISSION_DENIED, "node_id_mismatch")),
+    ],
+)
+def test_refusals_end_the_rpc_with_the_spec_status(
+    start_distributor: Start, connect_node: Connect, payments: str, setup: dict[str, Any], expected: tuple[grpc.StatusCode, str]
+) -> None:
+    running = start_distributor()
+    assert connect_node(running, **setup).ended() == expected
+
+
+def test_a_missing_hello_times_out(start_distributor: Start, connect_node: Connect, payments: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sessions, "HELLO_TIMEOUT_SECONDS", 0.5)
+    running = start_distributor()
+    assert connect_node(running, first=None).ended() == (grpc.StatusCode.INVALID_ARGUMENT, "hello_timeout")
+
+
+def test_a_second_hello_and_too_many_streams_are_refused(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    register_node(database, "edge-2", payments)
+    monkeypatch.setattr(sessions, "MAX_STREAMS", 1)
+    running = start_distributor()
+    first = connect_node(running, "edge-1")
+    running.wait_open("edge-1")
+    assert connect_node(running, "edge-2").ended() == (grpc.StatusCode.RESOURCE_EXHAUSTED, "too_many_streams")
+    first.send(hello("edge-1"))
+    assert first.ended() == (grpc.StatusCode.INVALID_ARGUMENT, "unexpected_hello")
+
+
+def test_a_newer_stream_supersedes_the_older_one(start_distributor: Start, connect_node: Connect, payments: str) -> None:
+    running = start_distributor()
+    publish_document(running.distributor.settings.dsn, payments, doc(1))
+    older = connect_node(running)
+    older.snapshot()
+    newer = connect_node(running)
+    assert newer.snapshot().revision.generation == 1
+    assert older.ended() == (grpc.StatusCode.ABORTED, "superseded")
+
+
+# --- snapshots and results -----------------------------------------------------------------------
+
+
+def test_a_new_stream_gets_the_newest_snapshot_and_the_status_follows(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, test_ca: TestCa
+) -> None:
+    publish_document(database, payments, doc(1))
+    publish_document(database, payments, doc(2))
+    running = start_distributor()
+    other = insert_set(database, "orders")
+    node = connect_node(running, deployment_set_id=other)  # Hello's set id is never read
+    snapshot = node.snapshot()
+    data = canonical_bytes(doc(2))
+    assert snapshot.deployment_set_id == payments
+    assert (snapshot.revision.source_id, snapshot.revision.epoch, snapshot.revision.generation) == (f"control-plane:{payments}", "1", 2)
+    assert snapshot.revision.snapshot_id == f"{payments}/1/2"
+    assert snapshot.revision.payload_sha256 == hashlib.sha256(data).digest()
+    assert snapshot.runtime_config_json == data
+    assert snapshot.payload_format == "gateway.example.org/v1alpha1+json"
+    assert list(snapshot.required_capabilities) == ["routing", "managed"]
+    assert (list(snapshot.secrets), snapshot.max_stale_seconds, snapshot.minimum_runtime_version) == ([], 0, "")
+    [(connected, version, sent, compat)] = rows(
+        database, "SELECT connected, runtime_version, last_sent_generation, compatibility FROM node_status WHERE node_id = 'edge-1'"
+    )
+    assert (connected, version, sent, compat) == (True, "0.2.0", 2, "compatible")
+    node.send(apply_result("edge-1", snapshot, ack=False, errors=(pb.ApplyError(code="RESTART_REQUIRED", pointer="/spec/listeners/0/address", message="restart"),)))
+    deadline = time.monotonic() + 5
+    while rows(database, "SELECT last_result FROM node_status WHERE node_id = 'edge-1'") != [("nack",)]:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    [(errors, active)] = rows(database, "SELECT last_errors, active_generation FROM node_status WHERE node_id = 'edge-1'")
+    assert (errors, active) == ([{"code": "RESTART_REQUIRED", "pointer": "/spec/listeners/0/address", "message": "restart"}], None)
+
+
+def test_a_set_without_a_revision_gets_heartbeats_only(
+    start_distributor: Start, connect_node: Connect, payments: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sessions, "HEARTBEAT_SECONDS", 0.2)
+    running = start_distributor()
+    node = connect_node(running)
+    message = node.recv()
+    assert message is not None and message.heartbeat.sequence == 1
+    node.no_snapshot(1.0)
+
+
+def test_one_snapshot_in_flight_and_only_the_newest_waiting_one_is_sent(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    node = connect_node(running)
+    first = node.snapshot()
+    for n in range(2, 7):
+        publish_document(database, payments, doc(n))
+    node.no_snapshot(1.5)
+    node.send(apply_result("edge-1", first))
+    assert node.snapshot().revision.generation == 6
+    node.no_snapshot(1.0)
+
+
+def test_a_result_for_another_snapshot_is_ignored_and_no_result_times_out(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sessions, "APPLY_TIMEOUT_SECONDS", 1.5)
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    node = connect_node(running)
+    snapshot = node.snapshot()
+    other = pb.Snapshot()
+    other.CopyFrom(snapshot)
+    other.revision.snapshot_id = f"{payments}/1/99"
+    node.send(apply_result("edge-1", other))
+    assert node.ended() == (grpc.StatusCode.DEADLINE_EXCEEDED, "apply_timeout")
+
+
+def test_silence_ends_the_stream_and_heartbeats_keep_it(
+    start_distributor: Start, connect_node: Connect, payments: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sessions, "IDLE_TIMEOUT_SECONDS", 1.0)
+    running = start_distributor()
+    node = connect_node(running)
+    for sequence in range(1, 6):  # 2 s of heartbeats every 0.4 s keep a 1 s idle timer from firing
+        node.send(heartbeat(sequence))
+        time.sleep(0.4)
+    assert node.call.is_active()
+    assert node.ended(timeout=5) == (grpc.StatusCode.UNAVAILABLE, "heartbeat_timeout")
+
+
+def test_deleting_the_registration_closes_the_stream_within_two_seconds(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    running = start_distributor()
+    node = connect_node(running)
+    running.wait_open("edge-1")
+    started = time.monotonic()
+    execute(database, "DELETE FROM node_identities WHERE node_id = 'edge-1'")
+    assert node.ended(timeout=5) == (grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")
+    assert time.monotonic() - started <= 2.0
+
+
+def test_the_stream_closes_when_the_certificate_expires(start_distributor: Start, connect_node: Connect, payments: str) -> None:
+    running = start_distributor()
+    node = connect_node(running, not_after=dt.datetime.now(dt.UTC) + dt.timedelta(seconds=3))
+    assert node.ended(timeout=15) == (grpc.StatusCode.UNAUTHENTICATED, "certificate_expired")
+
+
+def test_shutdown_closes_streams_as_unavailable(start_distributor: Start, connect_node: Connect, payments: str) -> None:
+    running = start_distributor()
+    node = connect_node(running)
+    running.wait_open("edge-1")
+    running.stop()
+    assert node.ended() == (grpc.StatusCode.UNAVAILABLE, "shutting_down")
+
+
+# --- fan-out (spec §7.3, §7.4) ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("listen", "bound"), [(True, 2.0), (False, 7.0)])
+def test_publish_reaches_every_idle_node_within_the_bound(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, listen: bool, bound: float
+) -> None:
+    for node_id in ("edge-2", "edge-3"):
+        register_node(database, node_id, payments)
+    running = start_distributor(listen=listen)
+    nodes = [connect_node(running, node_id) for node_id in ("edge-1", "edge-2", "edge-3")]
+    for node in nodes:
+        node.no_snapshot(0.5)
+    committed = time.monotonic()
+    publish_document(database, payments, doc(1))
+    for node in nodes:
+        assert node.snapshot(timeout=bound + 1).revision.generation == 1
+        assert time.monotonic() - committed <= bound
+
+
+def test_a_fence_resends_the_same_generation_with_the_new_epoch(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    node = connect_node(running)
+    node.send(apply_result("edge-1", node.snapshot()))
+    execute(database, "UPDATE set_epochs SET epoch = 2 WHERE set_id = %s", (payments,))
+    execute(database, "SELECT pg_notify('gateway_control_outbox', %s)", (payments,))
+    fenced = node.snapshot()
+    assert (fenced.revision.epoch, fenced.revision.generation) == ("2", 1)
+    assert fenced.revision.snapshot_id == f"{payments}/2/1"
+
+
+def test_an_incompatible_node_gets_nothing_and_is_marked(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    running = start_distributor()
+    node = connect_node(running, capabilities=("routing", "managed", "reload"))
+    node.no_snapshot(0.5)
+    publish_document(database, payments, {**DOCUMENT, "spec": {"plugins": [{"id": "p"}]}})
+    node.no_snapshot(2.0)
+    assert rows(database, "SELECT compatibility, missing_capabilities FROM node_status WHERE node_id = 'edge-1'") == [
+        ("incompatible", ["lua_plugins"])
+    ]
+
+
+def test_health_reports_live_and_ready(start_distributor: Start) -> None:
+    running = start_distributor()
+
+    def get(path: str) -> tuple[int, dict[str, Any]]:
+        with socket.create_connection(("127.0.0.1", running.distributor.health_port), timeout=5) as sock:
+            sock.sendall(f"GET {path} HTTP/1.1\r\nhost: x\r\n\r\n".encode())
+            data = b""
+            while chunk := sock.recv(4096):
+                data += chunk
+        head, _, body = data.partition(b"\r\n\r\n")
+        return int(head.split()[1]), json.loads(body)
+
+    assert get("/health/live") == (200, {"status": "live"})
+    assert get("/health/ready") == (200, {"status": "ready"})
+    assert get("/nope")[0] == 404
+
+
+def test_logs_never_carry_the_payload_or_a_key(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    canary = "c2-canary-7f3a9e"
+    publish_document(database, payments, {**DOCUMENT, "metadata": {"name": canary}})
+    running = start_distributor()
+    node = connect_node(running)
+    snapshot = node.snapshot()
+    node.send(apply_result("edge-1", snapshot, ack=False, errors=(pb.ApplyError(code="X", pointer="/p", message=f"msg-{canary}"),)))
+    err = ""
+
+    def logged() -> bool:
+        nonlocal err
+        err += capsys.readouterr().err
+        return '"event":"apply_result"' in err
+
+    wait_until(logged)
+    assert '"event":"snapshot_sent"' in err
+    assert canary not in err and "PRIVATE KEY" not in err and running.distributor.settings.dsn not in err
+    assert outbox_consumer.POLL_SECONDS == 5.0 and sessions.APPLY_TIMEOUT_SECONDS == 120.0
+
+
+# --- beyond the brief: concurrency, cleanup, status rows, robustness -----------------------------
+
+
+def wait_until(check: Callable[[], bool], timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline, "condition not reached"
+        time.sleep(0.02)
+
+
+def test_a_superseded_stream_never_marks_the_newer_one_disconnected(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    running = start_distributor()
+    older = connect_node(running)
+    running.wait_open("edge-1")
+    for _ in range(5):
+        newer = connect_node(running)
+        assert older.ended() == (grpc.StatusCode.ABORTED, "superseded")
+        wait_until(lambda: not running.distributor._streams or len(running.distributor._streams) == 1)
+        time.sleep(0.2)
+        assert rows(database, "SELECT connected FROM node_status WHERE node_id = 'edge-1'") == [(True,)]
+        assert newer.call.is_active() and set(running.distributor.sessions.by_node) == {"edge-1"}
+        older = newer
+
+
+def test_a_closed_stream_leaves_no_task_session_or_connected_row(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    time.sleep(0.3)
+    baseline = running.tasks()
+    node = connect_node(running)
+    node.snapshot()
+    node.close()
+    wait_until(lambda: not running.distributor.sessions.by_node and not running.distributor._streams)
+    wait_until(lambda: running.tasks() <= baseline)
+    [(connected, disconnected)] = rows(database, "SELECT connected, disconnected_at FROM node_status WHERE node_id = 'edge-1'")
+    assert connected is False and disconnected is not None
+
+
+def test_hello_ack_and_heartbeats_fill_the_status_row(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gateway_control.distributor import status
+
+    monkeypatch.setattr(status, "SEEN_FLUSH_SECONDS", 0.2)
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    reported = pb.Revision(source_id=f"control-plane:{payments}", epoch="3", generation=7, snapshot_id="x", payload_sha256=b"r" * 32)
+    node = connect_node(running, active=reported)
+    snapshot = node.snapshot()
+    assert rows(database, "SELECT reported_epoch, reported_generation, reported_sha256 FROM node_status") == [(3, 7, b"r" * 32)]
+    node.send(apply_result("edge-1", snapshot))
+    sha = hashlib.sha256(canonical_bytes(doc(1))).digest()
+    query = """SELECT last_result, last_result_epoch, last_result_generation, last_errors, active_epoch, active_generation,
+                      active_sha256, last_sent_epoch, last_sent_generation, compatibility FROM node_status"""
+    wait_until(lambda: rows(database, query) == [("ack", 1, 1, [], 1, 1, sha, 1, 1, "compatible")])
+    execute(database, "UPDATE node_status SET last_seen_at = '2000-01-01Z'")
+    node.send(heartbeat(1))
+    wait_until(lambda: rows(database, "SELECT last_seen_at > now() - interval '1 minute' FROM node_status") == [(True,)])
+
+
+def test_a_snapshot_is_never_sent_twice_on_one_stream(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    from uuid import UUID
+
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    node = connect_node(running)
+    node.send(apply_result("edge-1", node.snapshot()))
+
+    async def offer_again() -> None:
+        running.distributor.sessions.offer(running.distributor.consumer.cache[UUID(payments)])
+
+    running.call(offer_again())
+    node.no_snapshot(1.0)
+    publish_document(database, payments, doc(2))
+    assert node.snapshot().revision.generation == 2
+
+
+def test_an_incompatible_newest_generation_drops_the_waiting_one(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    node = connect_node(running, capabilities=tuple(c for c in fake_gatewayd_capabilities() if c != "lua_plugins"))
+    first = node.snapshot()
+    publish_document(database, payments, doc(2))
+    wait_until(lambda: running.distributor.sessions.by_node["edge-1"].waiting is not None)
+    publish_document(database, payments, {**DOCUMENT, "spec": {"plugins": [{"id": "p"}]}})
+    wait_until(lambda: rows(database, "SELECT compatibility FROM node_status") == [("incompatible",)])
+    node.send(apply_result("edge-1", first))
+    node.no_snapshot(1.0)
+
+
+def fake_gatewayd_capabilities() -> tuple[str, ...]:
+    from fake_node import GATEWAYD_CAPABILITIES
+
+    return GATEWAYD_CAPABILITIES
+
+
+def test_the_periodic_recheck_closes_a_stream_without_notifications(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gateway_control.distributor import server
+
+    monkeypatch.setattr(server, "REGISTRY_RECHECK_SECONDS", 0.5)
+    running = start_distributor(listen=False)
+    node = connect_node(running)
+    running.wait_open("edge-1")
+    execute(database, "DELETE FROM node_identities WHERE node_id = 'edge-1'")
+    assert node.ended(timeout=5) == (grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")
+
+
+def test_a_node_moved_to_another_set_is_closed(start_distributor: Start, connect_node: Connect, database: str, payments: str) -> None:
+    running = start_distributor()
+    node = connect_node(running)
+    running.wait_open("edge-1")
+    other = insert_set(database, "orders")
+    with psycopg.connect(database, autocommit=True) as conn, conn.transaction():
+        conn.execute("DELETE FROM node_identities WHERE node_id = 'edge-1'")
+        conn.execute(
+            "INSERT INTO node_identities (node_id, set_id, created_by, updated_by) VALUES ('edge-1', %s, 't', 't')", (other,)
+        )
+    assert node.ended(timeout=5) == (grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")
+
+
+def test_text_postgresql_cannot_store_is_replaced_not_fatal(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    first = hello("edge-1")
+    first.hello.runtime_version = "0.2\x00x"
+    node = connect_node(running, first=first)
+    snapshot = node.snapshot()
+    node.send(apply_result("edge-1", snapshot, ack=False, errors=(pb.ApplyError(code="A\x00B", pointer="/p", message="m\x00"),)))
+    wait_until(lambda: rows(database, "SELECT last_result FROM node_status") == [("nack",)])
+    assert rows(database, "SELECT runtime_version, last_errors FROM node_status") == [
+        ("0.2�x", [{"code": "A�B", "pointer": "/p", "message": "m�"}])
+    ]
+    assert node.call.is_active()
+
+
+def test_shutdown_does_not_wait_for_a_stream_without_hello(start_distributor: Start, connect_node: Connect, payments: str) -> None:
+    running = start_distributor()
+    node = connect_node(running, first=None)
+    time.sleep(0.3)
+    started = time.monotonic()
+    running.stop()
+    assert time.monotonic() - started < 5
+    assert node.ended()[0] != grpc.StatusCode.OK
+
+
+def test_health_reports_the_database_and_refuses_other_methods(start_distributor: Start) -> None:
+    running = start_distributor()
+
+    async def down() -> bool:
+        return False
+
+    running.distributor.db.ping = down  # type: ignore[method-assign]
+
+    def request(method: str, path: str) -> tuple[int, dict[str, Any]]:
+        with socket.create_connection(("127.0.0.1", running.distributor.health_port), timeout=5) as sock:
+            sock.sendall(f"{method} {path} HTTP/1.1\r\nhost: x\r\n\r\n".encode())
+            data = b""
+            while chunk := sock.recv(4096):
+                data += chunk
+        head, _, body = data.partition(b"\r\n\r\n")
+        return int(head.split()[1]), json.loads(body)
+
+    assert request("GET", "/health/ready") == (503, {"status": "not_ready", "reasons": ["database_unavailable"]})
+    assert request("POST", "/health/live")[0] == 405
+    assert request("GET", "/health/live") == (200, {"status": "live"})
+
+
+def test_a_second_distributor_cannot_share_the_port(start_distributor: Start, make_settings: Callable[..., Any], distributor_section: dict[str, Any]) -> None:
+    from gateway_control.distributor.server import Distributor, ListenUnavailable
+
+    running = start_distributor()
+    section = {**distributor_section, "listen": {"address": f"127.0.0.1:{running.port}"}}
+    second = Distributor(make_settings(distributor=section))
+
+    async def start() -> None:
+        await second.start()
+
+    try:
+        with pytest.raises(ListenUnavailable):
+            running.call(start())
+    finally:
+        running.call(second.stop())
+
+
+# --- addresses -----------------------------------------------------------------------------------
+
+
+def test_an_ipv6_listen_address_binds_and_serves(
+    start_distributor: Start, make_settings: Callable[..., Any], test_ca: TestCa, payments: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`[::1]:0` for both listeners: the gRPC target keeps its brackets, and the bound ports are the
+    ones reported."""
+    server = test_ca.issue("distributor-v6", ["::1"])
+    server.key_file.chmod(0o600)
+    section = {
+        "listen": {"address": "[::1]:0"},
+        "health_address": "[::1]:0",
+        "tls_cert_file": str(server.cert_file),
+        "tls_key_file": str(server.key_file),
+        "client_ca_file": str(test_ca.ca_file),
+    }
+    running = start_distributor(settings=make_settings(distributor=section))
+    listening = [json.loads(line) for line in capsys.readouterr().err.splitlines() if '"event":"distributor_listening"' in line]
+    assert [event["port"] for event in listening] == [running.port] and running.port > 0
+    publish_document(running.distributor.settings.dsn, payments, doc(1))
+    cert = test_ca.issue_client("edge-1-v6", ["zaaf://node/edge-1"])
+    node = FakeNode(running.port, test_ca.ca_file, cert.cert_file, cert.key_file, hello("edge-1"), host="[::1]")
+    try:
+        assert node.snapshot().revision.generation == 1
+    finally:
+        node.close()
+    health_port = running.distributor.health_port
+    assert health_port
+    with socket.create_connection(("::1", health_port), timeout=5) as conn:
+        conn.sendall(b"GET /health/live HTTP/1.1\r\nhost: x\r\n\r\n")
+        assert conn.recv(4096).startswith(b"HTTP/1.1 200 ")
+
+
+# --- one event per refusal -----------------------------------------------------------------------
+
+
+def events_for(err: str, node_id: str) -> list[tuple[str, str | None]]:
+    found = [json.loads(line) for line in err.splitlines() if line.startswith("{")]
+    return [(e["event"], e.get("code")) for e in found if e.get("node_id") == node_id and e["event"].startswith("stream_")]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        (False, (grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")),
+        (Problem(503, "database_unavailable", "The database is unavailable."), (grpc.StatusCode.UNAVAILABLE, "database_unavailable")),
+    ],
+)
+def test_a_stream_refused_at_accept_is_logged_once(
+    start_distributor: Start, connect_node: Connect, payments: str, capsys: pytest.CaptureFixture[str],
+    outcome: bool | Problem, expected: tuple[grpc.StatusCode, str],
+) -> None:
+    """The registration deleted (or the database failing) between the lookup and the accept write:
+    one `stream_refused`, never also a `stream_closed` for a stream that was never opened."""
+    running = start_distributor()
+
+    async def accepted(_session: Any) -> bool:
+        if isinstance(outcome, Problem):
+            raise outcome
+        return outcome
+
+    running.distributor.status.accepted = accepted  # type: ignore[method-assign]
+    capsys.readouterr()
+    assert connect_node(running).ended() == expected
+    wait_until(lambda: not running.distributor._streams)
+    assert events_for(capsys.readouterr().err, "edge-1") == [("stream_refused", expected[1])]
+
+
+# --- status writes -------------------------------------------------------------------------------
+
+
+def test_a_failed_seen_flush_keeps_the_marks_for_the_next_one() -> None:
+    """Clearing the marks before a failing write lost them: two failed flushes then showed live
+    nodes as disconnected (90 s window) until their next message."""
+    import asyncio
+    import contextlib
+    from types import SimpleNamespace
+
+    from gateway_control.distributor.status import StatusWriter
+
+    class DownDatabase:
+        @contextlib.asynccontextmanager
+        async def connection(self) -> Any:
+            raise Problem(503, "database_unavailable", "The database is unavailable.")
+            yield
+
+    open_streams = [SimpleNamespace(node_id="edge-1", seen=True), SimpleNamespace(node_id="edge-2", seen=False)]
+    with pytest.raises(Problem):
+        asyncio.run(StatusWriter(DownDatabase()).flush_seen(open_streams))  # type: ignore[arg-type]
+    assert [s.seen for s in open_streams] == [True, False]
+
+
+def test_the_compatibility_is_written_only_when_it_changes(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    """Every offer wrote `node_status` before the snapshot, even when nothing changed: a publish to
+    many streams queued one extra write per stream ahead of the sends (spec §7.3 latency path)."""
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    writes: list[list[str]] = []
+    real = running.distributor.status.compatibility
+
+    async def counted(session: Any, missing: list[str]) -> None:
+        writes.append(missing)
+        await real(session, missing)
+
+    running.distributor.status.compatibility = counted  # type: ignore[method-assign]
+    node = connect_node(running)
+    for generation in (1, 2, 3):
+        snapshot = node.snapshot()
+        assert snapshot.revision.generation == generation
+        node.send(apply_result("edge-1", snapshot))
+        if generation < 3:
+            publish_document(database, payments, doc(generation + 1))
+    assert writes == [[]]
+    assert rows(database, "SELECT compatibility FROM node_status WHERE node_id = 'edge-1'") == [("compatible",)]
+
+
+def test_a_new_stream_resets_the_active_revision_to_what_the_hello_reports(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    """A restarted node (no disk cache in C2) says in Hello that nothing is active: `/nodes` must
+    not keep showing the revision it ran before the restart as active and converged."""
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    active = "SELECT active_epoch, active_generation, active_sha256 FROM node_status WHERE node_id = 'edge-1'"
+    node = connect_node(running)
+    snapshot = node.snapshot()
+    node.send(apply_result("edge-1", snapshot))
+    wait_until(lambda: rows(database, active) == [(1, 1, snapshot.revision.payload_sha256)])
+    node.close()
+    wait_until(lambda: not running.distributor.sessions.by_node)
+    restarted = connect_node(running)
+    running.wait_open("edge-1")
+    wait_until(lambda: rows(database, active) == [(None, None, None)])
+    restarted.close()
+    wait_until(lambda: not running.distributor.sessions.by_node)
+    connect_node(running, active=snapshot.revision)
+    running.wait_open("edge-1")
+    wait_until(lambda: rows(database, active) == [(1, 1, snapshot.revision.payload_sha256)])
+
+
+# --- owner decision D3: a temporary NACK is retried on the same stream ---------------------------
+
+
+def nack(node_id: str, snapshot: pb.Snapshot, *codes: str) -> pb.NodeMessage:
+    return apply_result(node_id, snapshot, ack=False, errors=tuple(pb.ApplyError(code=c, pointer="", message="m") for c in codes))
+
+
+def resent_after(node: FakeNode, snapshot_id: str, timeout: float = 5.0) -> float:
+    """Seconds until the same snapshot arrives again."""
+    started = time.monotonic()
+    again = node.snapshot(timeout)
+    assert again.revision.snapshot_id == snapshot_id
+    return time.monotonic() - started
+
+
+@pytest.fixture
+def short_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 0.25)
+    monkeypatch.setattr(sessions, "RETRY_MAX_SECONDS", 1.0)
+
+
+def test_a_temporary_nack_is_resent_with_a_doubling_backoff_until_an_ack(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, short_backoff: None
+) -> None:
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    node = connect_node(running)
+    snapshot = node.snapshot()
+    waits = []
+    for code in ("RELOAD_BUSY", "PREPARE_TIMEOUT", "RELOAD_BUSY", "PREPARE_TIMEOUT"):
+        node.send(nack("edge-1", snapshot, code))
+        waits.append(resent_after(node, snapshot.revision.snapshot_id))
+    # 0.25, 0.5, 1.0, then capped at 1.0 (each measured from the NACK, so a little more).
+    for wait, expected in zip(waits, (0.25, 0.5, 1.0, 1.0), strict=True):
+        assert expected - 0.05 <= wait < expected + 0.6, waits
+    node.send(apply_result("edge-1", snapshot))
+    node.no_snapshot(1.5)
+    assert node.call.is_active()
+
+
+@pytest.mark.parametrize(
+    "codes",
+    [
+        ("CONFIG_INVALID",),
+        ("RESTART_REQUIRED",),
+        ("GENERATION_STALE",),
+        ("GENERATION_CONFLICT",),
+        ("INTERNAL",),
+        ("SHUTTING_DOWN",),
+        ("INVALID_VALUE",),
+        ("RELOAD_BUSY", "RESTART_REQUIRED"),
+        (),
+    ],
+)
+def test_a_permanent_nack_is_never_resent(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, short_backoff: None, codes: tuple[str, ...]
+) -> None:
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    node = connect_node(running)
+    snapshot = node.snapshot()
+    node.send(nack("edge-1", snapshot, *codes))
+    node.no_snapshot(0.8)
+    assert node.call.is_active()
+
+
+def test_a_newer_revision_replaces_a_pending_retry_and_resets_the_backoff(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 0.25)
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    node = connect_node(running)
+    first = node.snapshot()
+    node.send(nack("edge-1", first, "RELOAD_BUSY"))
+    assert resent_after(node, first.revision.snapshot_id) < 0.85
+    node.send(nack("edge-1", first, "RELOAD_BUSY"))  # the next retry would come after 0.5 s
+    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 3.0)  # a reset would now wait 3 s
+    publish_document(database, payments, doc(2))
+    second = node.snapshot()
+    assert second.revision.generation == 2, "the newer revision, not the pending retry of generation 1"
+    node.send(nack("edge-1", second, "PREPARE_TIMEOUT"))
+    node.no_snapshot(1.5)  # the backoff restarted at 3 s for generation 2; generation 1 never comes back
+    assert resent_after(node, second.revision.snapshot_id, timeout=5.0) < 3.0
+
+
+def test_a_new_stream_starts_the_backoff_again(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, short_backoff: None
+) -> None:
+    publish_document(database, payments, doc(1))
+    running = start_distributor()
+    older = connect_node(running)
+    snapshot = older.snapshot()
+    for _ in range(2):
+        older.send(nack("edge-1", snapshot, "RELOAD_BUSY"))
+        resent_after(older, snapshot.revision.snapshot_id)
+    newer = connect_node(running)
+    snapshot = newer.snapshot()
+    newer.send(nack("edge-1", snapshot, "RELOAD_BUSY"))
+    assert resent_after(newer, snapshot.revision.snapshot_id) < 0.85, "1 x the first delay, not 4 x"

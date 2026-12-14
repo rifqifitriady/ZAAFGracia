@@ -31,11 +31,13 @@ async def insert(conn: Connection, set_id: UUID, generation: int) -> None:
     await conn.execute("SELECT pg_notify(%s, %s)", (CHANNEL, str(set_id)))
 
 
-async def claim(conn: Connection, limit: int) -> list[OutboxItem]:
+async def claim(conn: Connection, limit: int, *, after: int = 0) -> list[OutboxItem]:
+    """Undelivered rows with `id > after`, oldest first (`after` lets one pass step past rows it
+    could not deliver, C2)."""
     cursor = await conn.execute(
-        """SELECT id, set_id, generation, created_at FROM outbox WHERE delivered_at IS NULL
+        """SELECT id, set_id, generation, created_at FROM outbox WHERE delivered_at IS NULL AND id > %s
            ORDER BY id LIMIT %s FOR UPDATE SKIP LOCKED""",
-        (limit,),
+        (after, limit),
     )
     return [OutboxItem(**row) for row in await cursor.fetchall()]
 

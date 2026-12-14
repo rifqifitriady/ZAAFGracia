@@ -1,21 +1,24 @@
-"""`gateway-control serve --config FILE` and `gateway-control migrate --config FILE [--check]`.
+"""`gateway-control serve --config FILE`, `gateway-control migrate --config FILE [--check]` and
+`gateway-control distributor --config FILE` (C2).
 
 Exit codes mirror gatewayd: 0 ok, 1 `--check` found pending migrations, 2 invalid config or
 arguments, 3 database unreachable within 10 s, any other database error, a changed or unknown
-migration, or (serve) a schema that is not at the latest migration. `serve` never migrates by
-itself.
+migration, a schema that is not at the latest migration (serve, distributor) or an address that
+cannot be bound (distributor). `serve` and `distributor` never migrate by themselves.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import os
 import sys
 from pathlib import Path
 
 import psycopg
 
 from gateway_control.logs import library_logs_as_json
-from gateway_control.settings import ConfigError, Settings, load_settings
+from gateway_control.settings import ConfigError, Settings, check_distributor_files, load_settings
 from gateway_control.store.migrate import MigrationError, load_migrations, migrate, pending
 
 EXIT_OK, EXIT_PENDING, EXIT_USAGE, EXIT_UNAVAILABLE = 0, 1, 2, 3
@@ -41,6 +44,8 @@ def _parser() -> argparse.ArgumentParser:
     migrate_cmd = commands.add_parser("migrate", help="apply pending database migrations")
     migrate_cmd.add_argument("--config", required=True, type=Path)
     migrate_cmd.add_argument("--check", action="store_true", help="exit 1 if migrations are pending; change nothing")
+    distributor = commands.add_parser("distributor", help="distribute snapshots to managed nodes over mTLS gRPC")
+    distributor.add_argument("--config", required=True, type=Path)
     return parser
 
 
@@ -119,6 +124,45 @@ def run_serve(settings: Settings) -> int:
     return EXIT_OK
 
 
+def run_distributor(settings: Settings) -> int:
+    """Exit 2 without a `distributor` section or when its files are unusable (checked here only:
+    `serve` and `migrate` ignore the section's files), 3 when the database is unreachable, the schema is
+    behind or the listen or health address cannot be bound; 0 after SIGTERM or SIGINT.
+
+    stderr carries JSON lines only: library `logging` records go through `log()`, and gRPC's own
+    C-core log (plain text, e.g. every failed client handshake) is off unless GRPC_VERBOSITY is set.
+    """
+    if settings.distributor is None:
+        _error("distributor: the config file has no distributor section")
+        return EXIT_USAGE
+    try:
+        check_distributor_files(settings.distributor)
+    except ConfigError as error:
+        _error(str(error))
+        return EXIT_USAGE
+    status = check_schema(settings)
+    if status != EXIT_OK:
+        return status
+    os.environ.setdefault("GRPC_VERBOSITY", "NONE")  # read when grpc is first imported, just below
+    from gateway_control.distributor.server import ListenUnavailable, serve
+    from gateway_control.problems import Problem
+    from gateway_control.store.pool import DatabaseUnavailable
+
+    try:
+        with library_logs_as_json():
+            asyncio.run(serve(settings))
+    except DatabaseUnavailable:
+        _error("database_unavailable: cannot connect to the database")
+        return EXIT_UNAVAILABLE
+    except Problem as problem:  # database_unavailable or database_timeout after connecting
+        _error(f"{problem.code}: the database failed during startup")
+        return EXIT_UNAVAILABLE
+    except ListenUnavailable as error:
+        _error(f"listen_unavailable: cannot bind {error}")
+        return EXIT_UNAVAILABLE
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = _parser().parse_args(argv)
@@ -131,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
     if args.command == "migrate":
         return run_migrate(settings, check=args.check)
+    if args.command == "distributor":
+        return run_distributor(settings)
     return run_serve(settings)
 
 
