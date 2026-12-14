@@ -15,6 +15,7 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | `gatewayd serve`: HTTP/1.1 and h2c downstream, HTTP/1.1 and h2c upstream, weighted round-robin, connection reuse | Implemented (V2) |
 | Gateway errors 400 `bad_request`, 404 `no_route`, 413, 431, 502 (`upstream_unavailable`, `upstream_invalid`, `upstream_tls`), 503 `overloaded`, 504; JSON access log on stderr (including `jwt_policy`: the id of the JWT policy that validated the request's token, otherwise null; null when the JWT policy or a rate limit refused the request (401, 429, 503 `jwks_unavailable`), even when the token was valid, and set on plugin failures (500 `plugin_failed`, 503 `plugin_overloaded`) after an accepted token; never the subject) | Implemented (V2, `upstream_tls` V3) |
 | Request hygiene: dot-segment paths (`.`, `..`, `%2e` forms, also before a `;` or `%3b` parameter such as `..;`) rejected with 400; client `X-Forwarded-For`/`Forwarded` stripped and `X-Forwarded-For` set to the peer IP | Implemented (V2, `;` forms V3) |
+| Upstream retries: off, with one exception: an idempotent request without a body is sent once more, on a new try, when the reused pooled upstream connection it went out on was closed before any response. See [Upstream retries](#upstream-retries) | Implemented (v0.1.0) |
 | HTTPS listeners: certificate chain and key loaded and checked at startup (`TLS_UNAVAILABLE` exit 3, `TLS_INVALID` exit 1, before binding); ALPN `h2` + `http/1.1` when `http2` is true | Implemented (V3) |
 | Upstream TLS: SNI = `server_name`, chain and hostname always verified, `ca_file` or the system trust store, ALPN from `backend.protocol`; failures are 502 `upstream_tls` | Implemented (V3) |
 | gRPC (unary, client, server and bidi streaming; status, trailers, `grpc-timeout` and cancellation forwarded), WebSocket, SSE; `timeouts.stream_idle_ms` (default 300000) for streams. gRPC needs an `http2: true` listener (h2c, or h2 via ALPN on HTTPS) and an `HTTP2` backend. WebSocket is HTTP/1.1 `Upgrade: websocket` only: Pingora 0.9.1 forwards no other upgrade (no RFC 8441 WebSocket over HTTP/2) | Implemented (V3) |
@@ -80,8 +81,9 @@ The endpoint runs on its own thread and handles one connection at a time. Only `
 | `gatewayd_requests_total` | counter | `route`, `status_class`, `error` | Finished requests. `status_class` is `1xx` to `5xx` or `none` (no response written); `error` is the gateway error code (`no_route`, `overloaded`, `deadline_exceeded`, ...) or `none`. |
 | `gatewayd_request_duration_seconds` | histogram | `route` | Time from the start of the request to its end. Buckets 5 ms to 30 s. |
 | `gatewayd_stage_duration_seconds` | histogram | `stage` (only `pre_upstream`) | The gateway's own processing time before the upstream is chosen (NFR-02). Buckets 0.1 ms to 100 ms. |
-| `gatewayd_upstream_response_seconds` | histogram | `backend` | Time from choosing the upstream to its response head. |
-| `gatewayd_upstream_responses_total` | counter | `backend`, `status_class` | What each backend answered: `2xx` (including a 101 upgrade), `3xx`, `4xx`, `5xx`, or `error` when it gave no response because of an upstream failure (error codes `upstream_unavailable`, `upstream_timeout`, `upstream_tls`, `upstream_invalid`) or because the total deadline ended the request (`deadline_exceeded`). A request that ended for another reason without an upstream response (a client that disconnected, `body_too_large`, `bad_request`) adds no sample. |
+| `gatewayd_upstream_response_seconds` | histogram | `backend` | Time from choosing the upstream to its response head (for a retried request, from the first try). |
+| `gatewayd_upstream_responses_total` | counter | `backend`, `status_class` | What each backend answered: `2xx` (including a 101 upgrade), `3xx`, `4xx`, `5xx`, or `error` when it gave no response because of an upstream failure (error codes `upstream_unavailable`, `upstream_timeout`, `upstream_tls`, `upstream_invalid`) or because the total deadline ended the request (`deadline_exceeded`). A request that ended for another reason without an upstream response (a client that disconnected, `body_too_large`, `bad_request`) adds no sample. Each request adds at most one sample, for its final outcome: a [retried](#upstream-retries) request does not count its failed first try. |
+| `gatewayd_upstream_retries_total` | counter | `backend` | Requests sent a second time because the reused pooled connection of the first try was closed by the upstream before any response (see [Upstream retries](#upstream-retries)). A steadily rising count means the backend closes idle connections sooner than `timeouts.idle_ms`. |
 | `gatewayd_overload_rejections_total` | counter | none | Requests refused with 503 `overloaded` because `limits.max_in_flight` was reached. |
 | `gatewayd_in_flight` | gauge | none | Requests being handled. |
 | `gatewayd_active_streams` | gauge | none | Open WebSocket, SSE and gRPC requests. |
@@ -125,6 +127,7 @@ Every request that reaches the gateway's request handling writes one JSON line o
 | `plugin` | Outcome of the route's plugins: `applied`, `failed` or `overloaded`; null without plugins. |
 | `deadline_exceeded` | True when the total deadline ended the request. |
 | `path_truncated` | Present, and true, only when `path` was cut. |
+| `retried` | Present, and true, only when the request was [retried](#upstream-retries) once on a new try. The other fields describe the final try; `upstream_ms` counts from the first. Optional like `path_truncated`, so the schema stays 1. |
 | `stream` | Present at `debug` only: whether the request was a stream request. |
 
 - `client_ip` is personal data (PRD NFR-08). The gateway does not rotate, anonymise or expire logs: retention and access control for the log are the operator's job.
@@ -139,6 +142,20 @@ Every request that reaches the gateway's request handling writes one JSON line o
 - **Overload.** `limits.max_in_flight` is a process-wide cap. A request over the cap is answered 503 `overloaded` and counted in `gatewayd_overload_rejections_total` and `requests_total{error="overloaded"}`. Header and body caps (431, 413) are unchanged and are counted through `requests_total{error}`.
 - **Bounded queues.** The access-log queue (4096 lines, drops counted) and the Lua executor queue (503 `plugin_overloaded`) are bounded; a log or metrics failure never changes readiness.
 - **Out of file descriptors.** When accept fails with `EMFILE`/`ENFILE`, the gateway stays up and does not crash: Pingora backs off for about 1 s and the listeners serve again once descriptors are freed (the metrics endpoint backs off for 100 ms). An end-to-end test runs the gateway with a low `ulimit -n` and checks that it recovers.
+
+### Upstream retries
+
+Retries are off, with one exception. A request is sent once more, at most once, when all of these hold:
+
+- the try used a **reused** pooled connection, not a new one;
+- the upstream closed or reset that connection before a response head arrived: reading the head hit end-of-stream or a socket error, which Pingora 0.9.1 marks `ReusedOnly` (TLS errors and timeouts are not);
+- the method is idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) and Pingora's request-body retry buffer is not truncated (Pingora's own default rules);
+- no request body byte had been read from the client, so none had been sent upstream (in practice: a request without a body);
+- no response had started, the request is not a WebSocket, gRPC or SSE request and was not upgraded, and the total deadline has not ended.
+
+This is the race of an upstream whose keep-alive timeout is shorter than the gateway's pool idle time (`timeouts.idle_ms`, default 60 s; Node.js closes idle connections after 5 s, nginx after `keepalive_timeout`): the upstream closes an idle connection just as the gateway reuses it, so the request never got an answer. The retry goes to the same backend endpoint, on another pooled connection or a new one, without a new load-balancing pick. Policies and Lua plugins are not run again: they ran once, before the first try. Its connect and read timeouts are cut to what is left of the total deadline.
+
+Everything else is answered at once and never retried: a refused connection, a connect, TLS or read timeout, a TLS failure, any failure of a new connection, a write error, a failure after the response started, a request with a body that was already being sent, `POST` and `PATCH`, and streams. The access log marks a retried request with `retried: true` on its single line, `gatewayd_upstream_retries_total{backend}` counts retries, and `gatewayd_upstream_responses_total` counts only the final outcome. Setting `timeouts.idle_ms` below the upstream's keep-alive timeout avoids the race altogether.
 
 ### Reload and admin socket
 
@@ -180,6 +197,7 @@ Every request that reaches the gateway's request handling writes one JSON line o
 ### Known limitations
 
 - `timeouts.total_ms` (and route `total_timeout_ms`, which takes precedence) is best effort on Pingora 0.9.1: it shortens the connect, upstream read and downstream write timeouts and is checked before the response head (504 `deadline_exceeded`) and before every body chunk (connection closed, logged with `deadline_exceeded: true`). The upstream read timeout is fixed before the request is sent, so a stall after the first response chunk can overshoot the deadline by up to `upstream_header_ms`. WebSocket, SSE and gRPC requests are exempt and keep `stream_idle_ms`.
+- The only upstream retry is the stale-connection retry described in [Upstream retries](#upstream-retries). Its signal is "a reused connection closed before a response head arrived", which cannot prove the upstream never read the request: an upstream that reads an idempotent request without a body and then closes the connection without answering receives it twice (RFC 9110 §9.2.2 allows this for idempotent methods). An upstream that sends part of a response head and then closes is treated the same way (Pingora 0.9.1 marks that `ReusedOnly` too). A request whose body was already being sent is never retried, so a `PUT` or `DELETE` with a body still gets 502 `upstream_unavailable` in that race: keep `timeouts.idle_ms` below the upstream's keep-alive timeout.
 - A request that Pingora 0.9.1 refuses while parsing the head (a malformed header, an absolute-form URI with user info, a head over Pingora's own size limit) gets an error response from Pingora but no access-log line and no metric, because the gateway's `logging` hook is never called for it. There is no hook to change this.
 - The access log records `client_ip`, which is personal data (NFR-08): set retention and access for gateway logs accordingly. Paths are logged as sent (so path-embedded secrets are logged), without the query and cut at 512 bytes; headers and bodies are never logged.
 - `/metrics` has no authentication; keep `metrics_address` on loopback or behind a network boundary. Process metrics (`process_resident_memory_bytes`, `process_open_fds`) exist on Linux only.
