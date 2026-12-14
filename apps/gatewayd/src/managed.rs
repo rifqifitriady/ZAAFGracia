@@ -220,9 +220,11 @@ fn outcome(reload: ReloadOutcome) -> ApplyOutcome {
         ),
         ReloadOutcome::Busy => single("RELOAD_BUSY", "an earlier prepare has not finished"),
         ReloadOutcome::ShuttingDown => single("SHUTTING_DOWN", "the gateway is shutting down"),
-        ReloadOutcome::NotReady | ReloadOutcome::Internal => {
-            single("INTERNAL", "the apply failed unexpectedly")
-        }
+        // Temporary like RELOAD_BUSY: the distributor retries it (D3).
+        // Not reached today: the first apply's ACK waits for readiness, and
+        // the apply thread takes one snapshot at a time.
+        ReloadOutcome::NotReady => single("NOT_READY", "the gateway is not ready yet"),
+        ReloadOutcome::Internal => single("INTERNAL", "the apply failed unexpectedly"),
     }
 }
 
@@ -603,7 +605,14 @@ mod tests {
         assert_eq!(code(ReloadOutcome::Busy), "RELOAD_BUSY");
         assert_eq!(code(ReloadOutcome::ShuttingDown), "SHUTTING_DOWN");
         assert_eq!(code(ReloadOutcome::Internal), "INTERNAL");
-        assert_eq!(code(ReloadOutcome::NotReady), "INTERNAL");
+        assert_eq!(code(ReloadOutcome::NotReady), "NOT_READY");
+        let ApplyOutcome::Rejected(errors) = outcome(ReloadOutcome::NotReady) else {
+            panic!()
+        };
+        assert_eq!(
+            (errors[0].pointer.as_str(), errors[0].message.as_str()),
+            ("", "the gateway is not ready yet")
+        );
     }
 
     #[test]
