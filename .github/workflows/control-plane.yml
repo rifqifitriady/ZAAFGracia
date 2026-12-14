@@ -68,6 +68,20 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustc "+$RUST_TOOLCHAIN" -Vv
+      # Restores the crate registry and the release build of gatewayd, so a warm run rebuilds only
+      # what changed instead of a cold Pingora build. Caches written by a pull request stay scoped
+      # to that pull request; main's cache is written only by runs on main.
+      - name: Cache cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: control-plane-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            control-plane-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
       - name: Build gatewayd
         run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
       - name: Install the control plane (hash-checked)
