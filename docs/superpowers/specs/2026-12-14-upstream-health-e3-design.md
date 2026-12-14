@@ -124,7 +124,7 @@ One outcome per request, for its **final** try, recorded only for requests that 
 | `upstream_tls` | failure | `tls` |
 | `upstream_timeout` (connect, TLS handshake, `upstream_header_ms`) | failure | `timeout` |
 | `deadline_exceeded` (the request's total deadline, not the endpoint) | neutral | — |
-| Any failure (including a 504 `upstream_timeout`) while the client's request body was not yet fully received by the gateway | neutral: the client, not the endpoint, stalled the exchange; prevents a slow uploader from ejecting healthy endpoints (controller decision 2026-12-14, E3 final review) | — |
+| A failure **after the upstream connection was established** (including a 504 `upstream_timeout`) while the client's request body was not yet fully received by the gateway | neutral: the client, not the endpoint, stalled the exchange; prevents a slow uploader from ejecting healthy endpoints. Connect, TLS-handshake and connect-timeout failures still count, whatever the body state, since no client can cause them (controller decision 2026-12-14, E3 final review) | — |
 | An HTTP/2 stream reset by the upstream before the final head (mapped to `upstream_invalid` in the access log) | failure for passive health only; the access-log `error` is unchanged (controller decision 2026-12-14) | `connect` |
 | Other `upstream_invalid`, client gone before the head, errors after the head was received | neutral | — |
 | A try ending with the ADR-019 stale signal (reused connection, `ReusedOnly`, no head byte) | neutral; if it is retried, only the retry's outcome counts | — |
