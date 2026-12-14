@@ -10,7 +10,16 @@ from fake_admin import FakeAdmin, FakeGateway, Reply, cleanup, problem, short_so
 
 from zaaf_console.admin_client import AdminClient, AdminError, AdminResponse
 from zaaf_console.applier import Applier, ApplyRefused, CheckResult, Operation
-from zaaf_console.apply_file import ApplyFileError, History, LiveFile, read_applied, serialise, sha256_hex
+from zaaf_console.apply_file import (
+    Applied,
+    ApplyFileError,
+    History,
+    LiveFile,
+    read_applied,
+    serialise,
+    sha256_hex,
+    write_applied,
+)
 from zaaf_console.audit import AuditLog
 
 BASE = {"spec": {"listeners": [{"id": "http", "address": "127.0.0.1:8080", "protocol": "HTTP"}], "routes": []}}
@@ -1086,7 +1095,7 @@ def test_a_cancelled_adopt_caller_still_stores_the_adopt(env) -> None:
         real_read = applier._live.read
         gate = asyncio.Event()
 
-        async def slow_reconcile():
+        async def slow_reconcile(**_):
             await gate.wait()  # holds the adopt inside its critical section
 
         applier._reconcile_once = slow_reconcile
@@ -1293,3 +1302,151 @@ def test_internal_error_with_a_third_sha_is_unknown(env) -> None:
 
     result = scenario(env, body)
     assert (result["state"], result["code"], result["file_reverted"]) == ("unknown", "internal", False)
+
+
+# --- Task 4 review M3: reconcile closes recoverable cases from evidence, and defers when it cannot tell ---
+
+
+def _crashed_after_the_write(state: Path, live_path: Path, *, age_s: float = 0.0, acknowledge: bool = False) -> bytes:
+    """A console that wrote the live file and stopped before the outcome: history holds the old bytes."""
+    import time
+
+    old, new = live_path.read_bytes(), serialise(doc("crashed"))
+    now = int(time.time() * 1000) - 1000
+    # What the pipeline stored before its live write: the old revision and the applied state.
+    write_applied(state, Applied(0, sha256_hex(old), History(state).save(old, now), 1, now, "ok"))
+    AuditLog(state, clock=lambda: time.time() - age_s).append({
+        "kind": "apply", "phase": "started", "operation_id": "op-crashed", "user": "admin", "draft_version": 1,
+        "history_id": None, "sha_before": sha256_hex(old), "sha_after": sha256_hex(new), "generation_before": 1,
+        "acknowledge_restart": acknowledge,
+    })
+    live_path.write_bytes(new)
+    return old
+
+
+def _closing(state: Path) -> list[dict]:
+    return [r for r in audit_lines(state) if r.get("operation_id") == "op-crashed" and r["phase"] == "finished"]
+
+
+def test_reconcile_closes_an_acknowledged_restart_as_restart_pending(env) -> None:
+    async def body(applier, gw, live_path, state):
+        _crashed_after_the_write(state, live_path, acknowledge=True)
+        await applier.reconcile()
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(2, doc("a")))
+        return error.value.code, read_applied(state), live_path.read_bytes()
+
+    code, applied, written = scenario(env, body)
+    closing = _closing(env[2])
+    assert [(r["state"], r["code"]) for r in closing] == [("restart_pending", "interrupted")]
+    assert applied.status == "restart_pending" and applied.sha256 == sha256_hex(written) and applied.seq == 1
+    assert code == "restart_pending"
+
+
+def test_reconcile_reverts_a_write_whose_reload_ran_and_failed(env) -> None:
+    async def body(applier, gw, live_path, state):
+        old = _crashed_after_the_write(state, live_path)
+        gw._record("invalid")  # the interrupted reload ran after `started` and failed
+        await applier.reconcile()
+        return old, live_path.read_bytes(), applier.stored_outcome("op-crashed")
+
+    old, written, outcome = scenario(env, body)
+    assert written == old
+    assert (outcome["state"], outcome["code"], outcome["file_reverted"]) == ("rejected", "interrupted", True)
+
+
+def test_reconcile_reverts_a_write_whose_reload_can_no_longer_run(env) -> None:
+    async def body(applier, gw, live_path, state):
+        old = _crashed_after_the_write(state, live_path, age_s=120)  # older than any reload can take
+        await applier.reconcile()
+        return old, live_path.read_bytes(), applier.stored_outcome("op-crashed")
+
+    old, written, outcome = scenario(env, body)
+    assert written == old and (outcome["state"], outcome["file_reverted"]) == ("rejected", True)
+
+
+def test_reconcile_defers_while_the_interrupted_reload_may_still_land(env) -> None:
+    async def body(applier, gw, live_path, state):
+        _crashed_after_the_write(state, live_path)
+        await applier.reconcile()
+        deferred = (_closing(state), applier.in_flight("op-crashed"), applier.stored_outcome("op-crashed"))
+        with pytest.raises(ApplyRefused) as refused:
+            await applier.run(op(2, doc("a")))
+        gw._load()  # the interrupted reload published after all
+        await applier.reconcile()
+        return deferred, refused.value.code, applier.stored_outcome("op-crashed"), applier.in_flight("op-crashed")
+
+    deferred, code, outcome, still = scenario(env, body)
+    assert deferred == ([], True, None) and code == "apply_in_progress"
+    assert (outcome["state"], outcome["code"]) == ("active", "interrupted") and not still
+
+
+def test_reconcile_defers_while_the_gateway_is_unreachable(env) -> None:
+    sock, live_path, state = env
+    base_sha = sha256_hex(serialise(BASE))
+    AuditLog(state).append({"kind": "apply", "phase": "started", "operation_id": "op-crashed", "user": "admin",
+                            "draft_version": 1, "history_id": None, "sha_before": base_sha,
+                            "sha_after": "c" * 64, "generation_before": 1})
+
+    async def unreachable():
+        applier = make_applier(sock, live_path, state)
+        try:
+            await applier.reconcile()
+            return _closing(state), applier.in_flight("op-crashed")
+        finally:
+            applier.close()
+
+    assert asyncio.run(unreachable()) == ([], True)
+
+    async def body(applier, gw, live_path, state):
+        await applier.reconcile()
+        return applier.stored_outcome("op-crashed")
+
+    assert (scenario(env, body)["state"]) == "rejected"
+
+
+def test_adopt_closes_an_unsettled_operation_as_unknown(env) -> None:
+    async def body(applier, gw, live_path, state):
+        _crashed_after_the_write(state, live_path)
+        await applier.reconcile()
+        adopted, data = await applier.adopt_live(operation_id="ad-1", user="admin", expected_seq=0)
+        return applier.stored_outcome("op-crashed"), data, live_path.read_bytes(), applier.in_flight("op-crashed")
+
+    outcome, data, written, still = scenario(env, body)
+    assert (outcome["state"], outcome["code"]) == ("unknown", "interrupted") and data == written and not still
+
+
+def test_reconcile_with_a_live_file_holding_neither_sha_is_unknown(env) -> None:
+    """Task 4 review M7: the reconcile `unknown` branch."""
+    async def body(applier, gw, live_path, state):
+        _crashed_after_the_write(state, live_path)
+        live_path.write_bytes(serialise(doc("someone else")))
+        await applier.reconcile()
+        return applier.stored_outcome("op-crashed"), live_path.read_bytes()
+
+    outcome, written = scenario(env, body)
+    assert (outcome["state"], outcome["file_reverted"]) == ("unknown", False)
+    assert written == serialise(doc("someone else"))
+
+
+# --- Task 4 review M4: replay checks the operation kind ---------------------------------------------------
+
+
+def test_replay_refuses_an_operation_id_of_another_kind(env) -> None:
+    """Probe `cross-kind`: an adopt with an apply's id must not return the apply with empty bytes."""
+    async def body(applier, gw, live_path, state):
+        await applier.run(op(2, doc("a")))
+        await applier.adopt_live(operation_id="ad-1", user="admin", expected_seq=1)
+        codes = []
+        for call in (
+            lambda: applier.adopt_live(operation_id="op-2", user="admin", expected_seq=1),
+            lambda: applier.run(Operation("ad-1", "apply", "admin", serialise(doc("b")), draft_version=3)),
+            lambda: applier.run(Operation("op-2", "rollback", "admin", serialise(BASE))),
+        ):
+            with pytest.raises(ApplyRefused) as error:
+                await call()
+            codes.append((error.value.status, error.value.code))
+        return codes, gw.generation
+
+    codes, generation = scenario(env, body)
+    assert codes == [(409, "operation_conflict")] * 3 and generation == 2
