@@ -513,3 +513,145 @@ def test_the_event_loop_is_not_blocked_by_parsing() -> None:
 
     asyncio.run(main())
     assert names and names[0] != threading.main_thread().name
+
+
+def test_concurrent_first_looks_share_one_scrape() -> None:
+    ticker = Ticker()
+    fetches = 0
+
+    async def fetch(host: str, port: int) -> str:
+        nonlocal fetches
+        fetches += 1
+        await asyncio.sleep(0.05)  # long enough for the second caller to arrive while this one is in flight
+        return scaled(fetches)
+
+    async def main():
+        collector = TrafficCollector(lambda: "127.0.0.1:9090", fetch=fetch, clock=ticker, wall=lambda: ticker.now)
+        results = await asyncio.gather(*(collector.summary("5m") for _ in range(5)))
+        stored = len(collector._scrapes)  # noqa: SLF001
+        await collector.stop()
+        return results, stored
+
+    results, stored = asyncio.run(main())
+    assert fetches == 1 and stored == 1  # one pair of scrapes 20 ms apart would have been a meaningless rate
+    assert results == [{"available": False, "reason": "warming_up"}] * 5
+
+
+def test_a_caller_that_gives_up_does_not_cancel_the_shared_scrape() -> None:
+    ticker = Ticker()
+    gate: asyncio.Event
+
+    async def fetch(host: str, port: int) -> str:
+        await gate.wait()
+        return scaled(1)
+
+    async def main():
+        nonlocal gate
+        gate = asyncio.Event()
+        collector = TrafficCollector(lambda: "127.0.0.1:9090", fetch=fetch, clock=ticker, wall=lambda: ticker.now)
+        first = asyncio.ensure_future(collector.scrape_once())
+        await asyncio.sleep(0.01)
+        second = asyncio.ensure_future(collector.scrape_once())
+        await asyncio.sleep(0.01)
+        first.cancel()  # the request that started it went away
+        await asyncio.sleep(0.01)
+        gate.set()
+        await second  # still gets the shared answer
+        stored = len(collector._scrapes)  # noqa: SLF001
+        await collector.stop()
+        return stored
+
+    assert asyncio.run(main()) == 1
+
+
+def test_an_out_of_order_or_duplicate_scrape_is_dropped_not_read_as_a_restart() -> None:
+    collector = TrafficCollector(lambda: "127.0.0.1:9090", clock=Ticker(), wall=lambda: 0.0)
+    newer, older = scrape(105.0, 2), scrape(100.0, 1)  # the older one finished parsing last
+    collector._store(newer)  # noqa: SLF001
+    collector._store(older)  # noqa: SLF001
+    collector._store(scrape(105.0, 3))  # same instant: a duplicate  # noqa: SLF001
+    assert [s.at for s in collector._scrapes] == [105.0]  # noqa: SLF001
+    collector._store(scrape(110.0, 3))  # noqa: SLF001
+    summary = summarise(list(collector._scrapes), 300)  # noqa: SLF001
+    api = by(summary["routes"], "route_id", "api")
+    assert api["rps"] == pytest.approx(21 / 5)  # 2 -> 3 is an increase of one sample, not a reset spike
+
+
+def test_the_scrape_is_stamped_when_the_answer_arrives_not_after_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    ticker = Ticker()
+
+    async def fetch(host: str, port: int) -> str:
+        return SAMPLE
+
+    original = traffic.parse
+
+    def slow_parse(text):
+        ticker.now += 3.0  # parsing (or a busy worker pool) takes time
+        return original(text)
+
+    monkeypatch.setattr(traffic, "parse", slow_parse)
+
+    async def main():
+        collector = TrafficCollector(lambda: "127.0.0.1:9090", fetch=fetch, clock=ticker, wall=lambda: ticker.now)
+        await collector.scrape_once()
+        stamped = collector._scrapes[-1].at  # noqa: SLF001
+        await collector.stop()
+        return stamped
+
+    assert asyncio.run(main()) == 1000.0  # the clock before parse; the parse delay is not part of the scrape step
+
+
+def test_an_unreachable_endpoint_is_not_redialled_by_every_poll() -> None:
+    ticker = Ticker()
+    fetches = 0
+
+    async def fetch(host: str, port: int) -> str:
+        nonlocal fetches
+        fetches += 1
+        raise TrafficUnavailable("metrics_unreachable")
+
+    async def main():
+        collector = TrafficCollector(lambda: "127.0.0.1:9090", fetch=fetch, clock=ticker, wall=lambda: ticker.now)
+        answers = [await collector.summary("1m")]
+        ticker.now += 1
+        answers.append(await collector.summary("1m"))  # another tab, a second later: reuse the answer
+        after_second = fetches
+        ticker.now += 5
+        answers.append(await collector.summary("1m"))
+        await collector.stop()
+        return answers, after_second
+
+    answers, after_second = asyncio.run(main())
+    assert after_second == 1 and fetches == 2
+    assert answers == [{"available": False, "reason": "metrics_unreachable"}] * 3
+
+
+def test_there_is_exactly_one_poller() -> None:
+    async def fetch(host: str, port: int) -> str:
+        return SAMPLE
+
+    async def main():
+        collector = TrafficCollector(lambda: "127.0.0.1:9090", fetch=fetch, interval=0.01, clock=Ticker(), wall=lambda: 0.0)
+        await asyncio.gather(*(collector.summary("1m") for _ in range(4)))
+        first = collector._task  # noqa: SLF001
+        await collector.summary("5m")
+        same = collector._task is first  # noqa: SLF001
+        pollers = [t for t in asyncio.all_tasks() if t.get_coro().__qualname__.endswith("TrafficCollector._run")]
+        await collector.stop()
+        return same, len(pollers)
+
+    assert asyncio.run(main()) == (True, 1)
+
+
+def test_stop_survives_a_poller_that_failed() -> None:
+    async def main():
+        collector = TrafficCollector(lambda: "127.0.0.1:9090", clock=Ticker(), wall=lambda: 0.0)
+
+        async def boom() -> None:
+            raise RuntimeError("boom")
+
+        collector._task = asyncio.get_running_loop().create_task(boom())  # noqa: SLF001
+        await asyncio.sleep(0)
+        await collector.stop()
+
+    asyncio.run(main())

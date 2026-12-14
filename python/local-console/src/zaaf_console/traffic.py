@@ -343,19 +343,36 @@ class TrafficCollector:
         self._target: tuple[str, int] | None = None
         self._reason: str | None = None
         self._task: asyncio.Task[None] | None = None
+        self._inflight: asyncio.Task[None] | None = None
+        self._attempt_at: float | None = None  # when the last scrape, good or bad, finished
         self._demand_at = 0.0
 
     def _retarget(self) -> tuple[str, int]:
         target = loopback_target(self._address())
         if target != self._target:
             self._scrapes.clear()  # a different endpoint is a different counter set
+            self._attempt_at = None
             self._target = target
         return target
 
     async def scrape_once(self) -> None:
+        """One scrape. Callers that arrive while one is in flight share it, so scrapes never overlap: no
+        two answers a few milliseconds apart (a meaningless step) and no append in the wrong order."""
+        if self._inflight is None or self._inflight.done():
+            self._inflight = asyncio.get_running_loop().create_task(self._scrape())
+        await asyncio.shield(self._inflight)  # a caller that goes away does not cancel the shared scrape
+
+    async def _scrape(self) -> None:
+        try:
+            await self._scrape_unguarded()
+        finally:
+            self._attempt_at = self._clock()
+
+    async def _scrape_unguarded(self) -> None:
         try:
             target = self._retarget()
             text = await self._fetch(*target)
+            at, wall_ms = self._clock(), int(self._wall() * 1000)  # when the answer arrived, before parsing
             samples = await asyncio.to_thread(_parse_kept, text)
         except TrafficUnavailable as error:
             self._reason = error.reason
@@ -369,7 +386,14 @@ class TrafficCollector:
         if self._target != target:  # the address changed while this answer was on its way
             return
         self._reason = None
-        self._scrapes.append(Scrape(self._clock(), int(self._wall() * 1000), samples))
+        self._store(Scrape(at, wall_ms, samples))
+
+    def _store(self, scrape: Scrape) -> None:
+        """Appends in scrape-time order. An older or duplicate scrape is dropped: kept, it would make
+        counters look as if they had dropped, which `increase` reads as a restart (a spike)."""
+        if self._scrapes and scrape.at <= self._scrapes[-1].at:
+            return
+        self._scrapes.append(scrape)
 
     def _ensure_running(self) -> bool:
         """Notes that someone is looking and starts the poller; returns whether it was already running."""
@@ -393,17 +417,24 @@ class TrafficCollector:
         except TrafficUnavailable as error:
             return {"available": False, "reason": error.reason}
         was_running = self._ensure_running()
-        stale = not was_running and bool(self._scrapes) and self._clock() - self._scrapes[-1].at >= self._interval
-        if not self._scrapes or stale:
-            await self.scrape_once()  # first look, a new endpoint, or a look after idle: answer from a fresh scrape
+        now = self._clock()
+        stale = not was_running and bool(self._scrapes) and now - self._scrapes[-1].at >= self._interval
+        recent = self._attempt_at is not None and now - self._attempt_at < self._interval / 2
+        if (not self._scrapes or stale) and not recent:
+            # First look, a new endpoint, or a look after idle: answer from a fresh scrape. Not when an attempt
+            # (good or bad) has just finished: an unreachable endpoint is not redialled by every browser poll.
+            await self.scrape_once()
         if self._reason is not None:
             return {"available": False, "reason": self._reason}
         return await asyncio.to_thread(summarise, list(self._scrapes), window_s)
 
     async def stop(self) -> None:
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._task, self._inflight):
+            if task is not None:
+                task.cancel()
+        for task in (self._task, self._inflight):
+            if task is not None:
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001 - shutting down: nothing to report
+                    pass

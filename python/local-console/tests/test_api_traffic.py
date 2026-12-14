@@ -103,3 +103,21 @@ def test_unknown_window_is_400(tmp_path, gatewayd_bin, clock) -> None:
     client, _ = make(tmp_path, gatewayd_bin, clock, None, [])
     response = client.get("/api/runtime/traffic?window=2h")
     assert response.status_code == 400 and response.json()["code"] == "invalid_window"
+
+
+def test_the_collector_is_stopped_when_the_app_shuts_down(tmp_path, gatewayd_bin, clock) -> None:
+    client, _ = make(tmp_path, gatewayd_bin, clock, {"metrics_address": "127.0.0.1:19090", "log_level": "info"},
+                     [SAMPLE] * 3)
+    stopped = []
+    traffic = client.app.state.services.traffic
+    real_stop = traffic.stop
+
+    async def spy() -> None:
+        stopped.append(True)
+        await real_stop()
+
+    traffic.stop = spy
+    with client:
+        assert not stopped
+        client.get("/api/runtime/traffic")
+    assert stopped == [True]
