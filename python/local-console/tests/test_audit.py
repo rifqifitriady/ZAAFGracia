@@ -210,3 +210,15 @@ def test_find_outcome_finds_an_adopt_but_never_a_refusal(tmp_path: Path) -> None
     assert log.find_outcome("ad-1")["kind"] == "adopt_base"
     assert log.find_outcome("op-1") is None  # a refused request is evaluated again, never replayed
     assert log.find_outcome("op-2") is None  # still running (or dangling until reconciled)
+
+
+def test_find_outcome_skips_a_write_time_refusal_but_finds_the_retry(tmp_path: Path) -> None:
+    """Task 5 review I1 / Task 4 M5: a `finished` record with state `refused` closes the pair, never an outcome."""
+    log = AuditLog(tmp_path)
+    log.append({"kind": "apply", "phase": "started", "operation_id": "op-1"})
+    log.append({"kind": "apply", "phase": "finished", "state": "refused", "code": "file_write_failed",
+                "operation_id": "op-1", "http_status": 500})
+    assert log.find_outcome("op-1") is None
+    log.append({"kind": "apply", "phase": "started", "operation_id": "op-1"})
+    log.append({"kind": "apply", "phase": "finished", "state": "active", "operation_id": "op-1", "http_status": 200})
+    assert log.find_outcome("op-1")["state"] == "active"

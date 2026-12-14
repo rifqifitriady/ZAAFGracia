@@ -28,11 +28,23 @@ _UNREADABLE = object()  # applied.json exists but cannot be trusted
 
 class RuntimeView:
     def __init__(
-        self, admin: AdminClient, live: LiveFile, state_dir: Path, *, clock: Callable[[], float] = time.monotonic
+        self,
+        admin: AdminClient,
+        live: LiveFile,
+        state_dir: Path,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        applied: Callable[[], Applied | None] | None = None,
+        busy: Callable[[], bool] = lambda: False,
     ) -> None:
+        """`applied` reads the applied state (default: applied.json; the app passes `Applier.applied_state`, which
+        includes a state the applier could not save yet). `busy` is true while an operation runs: the live file
+        is then ahead of the applied state by design, so drift is not reported (Task 5 review I2)."""
         self._admin = admin
         self._live = live
         self._state_dir = state_dir
+        self._applied = applied or (lambda: read_applied(state_dir))
+        self._busy = busy
         self._clock = clock
         self._lock = asyncio.Lock()
         self._cached: dict[str, Any] | None = None
@@ -56,12 +68,13 @@ class RuntimeView:
         except ApplyFileError:
             live_sha = None
         try:
-            applied: Any = read_applied(self._state_dir)
+            applied: Any = self._applied()
         except ApplyFileError:
             applied = _UNREADABLE
         return live_sha, applied
 
     async def _fetch(self) -> dict[str, Any]:
+        busy = self._busy()
         live_sha, applied = await run_in_threadpool(self._read_files)
         base: dict[str, Any] = {
             "live_sha256": live_sha,
@@ -76,7 +89,7 @@ class RuntimeView:
         except AdminError as error:
             reason = "socket_permission_denied" if error.kind == "permission_denied" else "gateway_unreachable"
             return {**base, "reachable": False, "reason": reason, "ready": False, "reasons": [], "status": None,
-                    "flags": _flags(applied, live_sha, None), "restarted": False}
+                    "flags": _flags(applied, live_sha, None, busy or self._busy()), "restarted": False}
         body = {k: status.body.get(k) for k in STATUS_FIELDS} if status.status == 200 else dict.fromkeys(STATUS_FIELDS)
         reasons = ready.body.get("reasons")
         active_sha = body["config_sha256"] if isinstance(body["config_sha256"], str) else None
@@ -84,7 +97,8 @@ class RuntimeView:
             **base, "reachable": True, "reason": None,
             "ready": ready.status == 200 and body["ready"] is True,
             "reasons": [r for r in reasons if isinstance(r, str)] if isinstance(reasons, list) else [],
-            "status": body, "flags": _flags(applied, live_sha, active_sha), "restarted": self._restarted(body),
+            "status": body, "flags": _flags(applied, live_sha, active_sha, busy or self._busy()),
+            "restarted": self._restarted(body),
         }
 
     def _restarted(self, body: dict[str, Any]) -> bool:
@@ -99,7 +113,16 @@ class RuntimeView:
         return generation < previous[0] or (generation == previous[0] and activated != previous[1])
 
 
-def _flags(applied: Any, live_sha: str | None, active_sha: str | None) -> dict[str, bool]:
+def _flags(applied: Any, live_sha: str | None, active_sha: str | None, busy: bool = False) -> dict[str, bool]:
+    flags = _file_flags(applied, live_sha, active_sha)
+    if busy:
+        # Between the live write and the outcome the file is ahead of applied.json and of the runtime by design:
+        # that is the console's own write, not an outside change. The outcome re-evaluates it.
+        flags.update(drift=False, file_ahead_of_runtime=False, in_sync=False)
+    return {**flags, "apply_in_progress": busy}
+
+
+def _file_flags(applied: Any, live_sha: str | None, active_sha: str | None) -> dict[str, bool]:
     if applied is _UNREADABLE:
         # What the console applied is not known, so the live file cannot be called the applied one.
         return {"drift": True, "file_ahead_of_runtime": active_sha is not None and live_sha is not None
@@ -124,6 +147,8 @@ def apply_capability(snapshot: dict[str, Any] | None) -> dict[str, Any]:
         return {"enabled": False, "reason": snapshot["reason"]}
     if not snapshot["ready"]:
         return {"enabled": False, "reason": "gateway_not_ready"}
+    if flags.get("apply_in_progress"):
+        return {"enabled": False, "reason": "apply_in_progress"}
     for flag in ("inconsistent", "restart_pending", "drift"):
         if flags[flag]:
             return {"enabled": False, "reason": "live_config_drift" if flag == "drift" else flag}

@@ -42,7 +42,7 @@ from zaaf_console.apply_file import (
     sha256_hex,
     write_applied,
 )
-from zaaf_console.audit import PROBLEMS_KEPT, AuditLog, audit_problems
+from zaaf_console.audit import PROBLEMS_KEPT, REFUSED, AuditLog, audit_problems
 from zaaf_console.files import parse_json
 from zaaf_console.restart_check import restart_required
 
@@ -112,6 +112,7 @@ class _Run:
     new_history: str | None = None
     durable: bool | None = None  # None: nothing written yet; False once any write missed its directory fsync
     warnings: list[dict[str, Any]] = field(default_factory=list)
+    finished: bool = False  # `_finish` ran (its writes are not repeated by the safety net)
 
 
 def _is_int(value: object) -> bool:
@@ -175,6 +176,9 @@ class Applier:
         self._claimed: set[str] = set()  # accepted by the API, not yet finished or refused (see `claim`)
         self._started_at = 0.0  # time.monotonic() when the running operation took the lock (duration_ms)
         self._reconciled = False
+        # What applied.json should hold when saving it failed after a write (Task 4 review I1). It is the applied
+        # state for this process, and every later operation tries to save it first.
+        self._pending_applied: Applied | None = None
 
     def close(self) -> None:
         if self._lock_fd >= 0:
@@ -186,6 +190,41 @@ class Applier:
 
         Refused operations are never stored. Use `in_flight` to tell "still running" from "unknown"."""
         return self._results.get(operation_id)
+
+    def busy(self) -> bool:
+        """True while an operation (or the reconcile) holds the lock: the live file may be ahead of applied.json."""
+        return self._lock.locked()
+
+    def applied_state(self) -> Applied | None:
+        """The applied state: the one this process could not save yet, else applied.json (blocking read).
+
+        Raises ApplyFileError (`applied_state_invalid`) when applied.json cannot be trusted."""
+        pending = self._pending_applied
+        return pending if pending is not None else read_applied(self._state_dir)
+
+    def _current_applied(self) -> Applied | None:
+        """`applied_state`, under the lock: a pending state is saved first when the state dir accepts it again."""
+        pending = self._pending_applied
+        if pending is None:
+            return read_applied(self._state_dir)
+        try:
+            write_applied(self._state_dir, pending)
+        except ApplyFileError:
+            _log.warning("STATE_DIR/applied.json still cannot be saved; the applied state is kept in memory.")
+            return pending
+        self._pending_applied = None
+        return pending
+
+    def _save_applied(self, applied: Applied, warnings: list[dict[str, Any]]) -> None:
+        """Saves the applied state after the live file was written. A failure keeps it in memory and warns."""
+        try:
+            write_applied(self._state_dir, applied)
+        except Exception:  # noqa: BLE001 - the outcome already happened; never a raw exception from here
+            _log.exception("STATE_DIR/applied.json could not be updated; the applied state is kept in memory.")
+            self._pending_applied = applied
+            warnings.append(_warning("applied_state_not_saved", "The applied state could not be saved."))
+            return
+        self._pending_applied = None
 
     def in_flight(self, operation_id: str) -> bool:
         """True while that operation is claimed or runs (U3-api-contract §2: 409 `apply_in_progress`, not 404)."""
@@ -256,7 +295,7 @@ class Applier:
     async def _adopt_locked(self, operation_id: str, user: str, expected_seq: int) -> tuple[dict[str, Any], bytes]:
         await self._reconcile_once()
         try:
-            applied = read_applied(self._state_dir)
+            applied = self._current_applied()
             seq = applied.seq if applied is not None else 0
             if expected_seq != seq:
                 raise ApplyRefused(412, "version_conflict", "Another apply or rollback happened since you looked.")
@@ -272,6 +311,7 @@ class Applier:
             write_applied(self._state_dir, Applied(seq + 1, sha, history_id, None, now, "ok"))
         except ApplyFileError as error:
             raise _refused(error) from None
+        self._pending_applied = None  # the adopted state replaces anything this process could not save
         warnings: list[dict[str, Any]] = []
         audit_id = self._audit_finish(
             {"kind": "adopt_base", "phase": "single", "operation_id": operation_id, "user": user,
@@ -320,18 +360,27 @@ class Applier:
             )
             self._note_durability(run, self._live.replace(op.data, expected_sha256=run.old_sha))
         except ApplyFileError as error:
-            # The live file still holds the old bytes: close the audit pair, then refuse like a precondition.
-            self._finish(run, "rejected", code=error.code)
-            raise _refused(error) from None
-        if restart:
-            return self._finish(run, "restart_pending", problems=restart)
-        return await self._reload(run)
+            # The live file still holds the old bytes: close the audit pair as a refusal (never a stored or
+            # replayed outcome, contract §1), then refuse like a precondition.
+            refused = _refused(error)
+            self._close_refused(run, refused)
+            raise refused from None
+        # The live file holds the new bytes: from here every path ends in a result, never an exception.
+        try:
+            if restart:
+                return self._finish(run, "restart_pending", problems=restart)
+            return await self._reload(run)
+        except Exception:  # noqa: BLE001 - a bug or an unexpected error must not hide a written file
+            _log.exception("The operation failed unexpectedly after the live file was written.")
+            if run.finished:
+                return self._result(run, "unknown", code="internal")
+            return self._finish(run, "unknown", code="internal")
 
     async def _preconditions(self, op: Operation) -> tuple[_Run, list[dict[str, str]]]:
         if len(op.data) > MAX_CONFIG_BYTES:
             raise ApplyRefused(413, "config_too_large", f"The configuration is larger than {MAX_CONFIG_BYTES} bytes.")
         try:
-            applied = read_applied(self._state_dir)
+            applied = self._current_applied()
         except ApplyFileError as error:
             raise _refused(error) from None
         if op.expected_seq is not None and op.expected_seq != (applied.seq if applied is not None else 0):
@@ -507,11 +556,23 @@ class Applier:
             "sha_before": run.old_sha, "sha_after": run.new_sha, "generation_before": run.generation_before,
         }
 
+    def _close_refused(self, run: _Run, refused: ApplyRefused) -> None:
+        """Closes the audit pair of an operation refused after `started` (nothing written): state `refused`,
+        the real HTTP status. `find_outcome` skips it, so a retry runs again (Task 5 review I1, Task 4 M5)."""
+        try:
+            self._audit.append({
+                **self._record(run, "finished"), "state": REFUSED, "code": refused.code, "generation_after": None,
+                "file_reverted": False, "durable": run.durable, **audit_problems(refused.problems),
+                "http_status": refused.status, "duration_ms": self._duration_ms(),
+            })
+        except Exception:  # noqa: BLE001 - the refusal is answered anyway
+            _log.exception("The audit log could not be written.")
+
     def _audit_finish(self, record: dict[str, Any], warnings: list[dict[str, Any]]) -> int | None:
         """Appends a closing record. The outcome already happened, so a failure is a warning, not an error."""
         try:
             return self._audit.append(record)["seq"]
-        except (OSError, ValueError):
+        except Exception:  # noqa: BLE001 - OSError, ValueError or anything else: never a raw exception
             _log.exception("The audit log could not be written.")
             warnings.append(_warning("audit_write_failed", "The outcome could not be written to the audit log."))
             return None
@@ -520,22 +581,20 @@ class Applier:
         self, run: _Run, state: str, *, code: str | None = None, problems: list[dict[str, str]] | None = None,
         generation_after: int | None = None, reverted: bool = False, changed: bool | None = None,
     ) -> dict[str, Any]:
+        run.finished = True
         problems = problems or []
         restore = run.previous_history if state == "inconsistent" else None
         applied = run.applied
-        try:
-            if applied is not None and state in ("active", "restart_pending"):
-                write_applied(self._state_dir, Applied(
-                    applied.seq + 1, run.new_sha, run.new_history, generation_after if state == "active" else None,
-                    self._now_ms(), "ok" if state == "active" else "restart_pending",
-                ))
-            elif applied is not None and state == "inconsistent":
-                write_applied(self._state_dir, Applied(
-                    applied.seq, applied.sha256, restore, applied.generation_seen, applied.applied_at_ms, "inconsistent",
-                ))
-        except ApplyFileError:
-            _log.exception("STATE_DIR/applied.json could not be updated.")
-            run.warnings.append(_warning("applied_state_not_saved", "The applied state could not be saved."))
+        # applied.json is written before the outcome is reported; a failure keeps it in memory (I1).
+        if applied is not None and state in ("active", "restart_pending"):
+            self._save_applied(Applied(
+                applied.seq + 1, run.new_sha, run.new_history, generation_after if state == "active" else None,
+                self._now_ms(), "ok" if state == "active" else "restart_pending",
+            ), run.warnings)
+        elif applied is not None and state == "inconsistent":
+            self._save_applied(Applied(
+                applied.seq, applied.sha256, restore, applied.generation_seen, applied.applied_at_ms, "inconsistent",
+            ), run.warnings)
         audit_id = self._audit_finish({
             **self._record(run, "finished"),
             "state": state, "code": code, "generation_after": generation_after, "file_reverted": reverted,
@@ -543,11 +602,20 @@ class Applier:
             # Once the file is written the answer is 200 whatever the state (spec §3.2).
             "http_status": 200, "duration_ms": self._duration_ms(),
         }, run.warnings)
+        return self._result(run, state, code=code, problems=problems, generation_after=generation_after,
+                            reverted=reverted, changed=changed, audit_id=audit_id, restore=restore)
+
+    @staticmethod
+    def _result(
+        run: _Run, state: str, *, code: str | None = None, problems: list[dict[str, str]] | None = None,
+        generation_after: int | None = None, reverted: bool = False, changed: bool | None = None,
+        audit_id: int | None = None, restore: str | None = None,
+    ) -> dict[str, Any]:
         return {
             "operation_id": run.op.operation_id, "kind": run.op.kind, "state": state, "code": code,
             "draft_version": run.op.draft_version, "sha256": run.new_sha, "previous_sha256": run.old_sha,
             "generation": {"before": run.generation_before, "after": generation_after},
-            "changed": changed, "warnings": run.warnings, "problems": problems,
+            "changed": changed, "warnings": run.warnings, "problems": problems or [],
             "file_reverted": reverted, "audit_id": audit_id, "restore_history_id": restore,
         }
 
@@ -576,7 +644,7 @@ class Applier:
         if live is not None and live_sha == after and active == after:
             state = "active"
             try:
-                applied = read_applied(self._state_dir)
+                applied = self._current_applied()
                 if applied is not None and applied.sha256 != after:
                     now = self._now_ms()
                     write_applied(self._state_dir, Applied(

@@ -25,7 +25,7 @@ from starlette.concurrency import run_in_threadpool
 from zaaf_console.api_auth import active_session, services
 from zaaf_console.api_console import read_bounded
 from zaaf_console.applier import ApplyRefused, Operation
-from zaaf_console.apply_file import ApplyFileError, read_applied, serialise
+from zaaf_console.apply_file import ApplyFileError, serialise
 from zaaf_console.audit import MAX_TEXT, audit_problems
 from zaaf_console.files import parse_json
 from zaaf_console.problems import Problem
@@ -259,7 +259,7 @@ async def _rollback_claimed(
 
 async def _applied_seq(svc: Any) -> int:
     try:
-        applied = await run_in_threadpool(read_applied, svc.settings.state_dir)
+        applied = await run_in_threadpool(svc.apply.applier.applied_state)
     except ApplyFileError as error:
         raise Problem(500, error.code, str(error), errors=[]) from None
     return applied.seq if applied is not None else 0
@@ -269,7 +269,7 @@ async def _applied_seq(svc: Any) -> int:
 def history(request: Request) -> dict[str, Any]:
     svc = _apply_services(request)
     try:
-        applied = read_applied(svc.settings.state_dir)
+        applied = svc.apply.applier.applied_state()  # includes a state the applier could not save yet
     except ApplyFileError as error:
         raise Problem(500, error.code, str(error)) from None
     entries = [

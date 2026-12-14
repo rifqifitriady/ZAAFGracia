@@ -29,6 +29,8 @@ AUDIT_FILE = "audit.jsonl"
 MAX_FILE_BYTES = 10 * 1024 * 1024
 KEEP_FILES = 5  # audit.jsonl plus audit.jsonl.1 .. .4
 GENESIS = "0" * 64
+# The state of a `finished` record that closes a refusal: nothing was written and the outcome is not stored.
+REFUSED = "refused"
 
 # The only keys a caller may write; `seq`, `ts_ms`, `prev_hash` and `hash` are added by `append`.
 RECORD_FIELDS = frozenset({
@@ -206,11 +208,14 @@ class AuditLog:
 
     def find_outcome(self, operation_id: str) -> dict[str, Any] | None:
         """The record that closed `operation_id`: an apply/rollback `finished` record or an adopt's `single`
-        record. `apply_refused` and `reauth_failed` are never outcomes (a refused request runs again)."""
+        record. Refusals are never outcomes (a refused request runs again, U3-api-contract §1): `apply_refused`,
+        `reauth_failed`, and a `finished` record with state `refused` (refused at write time, nothing written)."""
         for record in self.records():
             if record.get("operation_id") != operation_id:
                 continue
             phase = record.get("phase")
-            if phase == "finished" or (phase == "single" and record.get("kind") == "adopt_base"):
+            if phase == "finished" and record.get("state") != REFUSED:
+                return record
+            if phase == "single" and record.get("kind") == "adopt_base":
                 return record
         return None

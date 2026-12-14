@@ -333,7 +333,9 @@ def test_a_history_failure_writes_nothing_and_closes_the_audit_pair(env) -> None
     assert live_path.read_bytes() == serialise(BASE) and generation == 1
     started, finished = audit_lines(state)[-2:]
     assert started["phase"] == "started" and finished["phase"] == "finished"
-    assert finished["state"] == "rejected" and finished["code"] == "file_write_failed"
+    # A refusal (nothing written) is closed as `refused` with its real status, never a 200 outcome (M5).
+    assert finished["state"] == "refused" and finished["code"] == "file_write_failed"
+    assert finished["http_status"] == 500
     assert finished["file_reverted"] is False and finished["durable"] is None
 
 
@@ -893,3 +895,163 @@ def test_the_applied_revision_survives_an_apply_that_is_rejected(env) -> None:
     oldest, result, applied = scenario(env, body)
     assert result["state"] == "rejected" and applied.history_id == oldest
     assert History(env[2]).load(oldest) == serialise(doc("r1"))
+
+
+def _enospc(*_args, **_kwargs):
+    raise OSError(28, "No space left on device")
+
+
+def test_an_applied_state_that_cannot_be_saved_after_the_write_is_a_warning(env, monkeypatch) -> None:
+    """Task 4 review I1 (probe `oserror`): ENOSPC in the state dir after a successful reload."""
+    import zaaf_console.apply_file as apply_file
+
+    async def body(applier, gw, live_path, state):
+        await applier.run(op(1, doc("one")))
+        monkeypatch.setattr(apply_file, "write_json_private", _enospc)
+        result = await applier.run(op(2, doc("two")))
+        on_disk, kept = read_applied(state), applier.applied_state()
+        stored = applier.result("op-2")
+        monkeypatch.undo()
+        after = await applier.run(op(3, doc("three")))  # not refused as live_config_drift: the console wrote it
+        return result, stored, on_disk, kept, after, read_applied(state), gw.active_sha
+
+    result, stored, on_disk, kept, after, applied, active = scenario(env, body)
+    assert result["state"] == "active" and stored is result
+    assert [w["code"] for w in result["warnings"]] == ["applied_state_not_saved"]
+    assert on_disk.seq == 1 and kept.seq == 2 and kept.sha256 == result["sha256"]
+    assert after["state"] == "active" and applied.seq == 3 and applied.sha256 == active
+    phases = [(r["operation_id"], r["phase"]) for r in audit_lines(env[2]) if r["operation_id"] == "op-2"]
+    assert phases == [("op-2", "started"), ("op-2", "finished")]
+
+
+def test_a_pending_applied_state_is_saved_by_the_next_operation(env, monkeypatch) -> None:
+    import zaaf_console.apply_file as apply_file
+
+    async def body(applier, gw, live_path, state):
+        await applier.run(op(1, doc("one")))
+        monkeypatch.setattr(apply_file, "write_json_private", _enospc)
+        await applier.run(op(2, doc("two")))
+        monkeypatch.undo()
+        gw.ready = False  # the next operation is refused, but it saves the pending state first
+        with pytest.raises(ApplyRefused):
+            await applier.run(op(3, doc("three")))
+        return read_applied(state), applier.applied_state()
+
+    on_disk, kept = scenario(env, body)
+    assert on_disk == kept and on_disk.seq == 2
+
+
+def test_an_inconsistent_state_that_cannot_be_saved_still_blocks_applies(env, monkeypatch) -> None:
+    import zaaf_console.apply_file as apply_file
+
+    async def body(applier, gw, live_path, state):
+        def reject_and_edit():
+            live_path.write_bytes(b'{"someone":"else"}\n')
+            monkeypatch.setattr(apply_file, "write_json_private", _enospc)
+            return problem(422, "CONFIG_INVALID")
+
+        gw.fake.routes[("POST", "/v1/reload")] = reject_and_edit
+        first = await applier.run(op(2, doc("a")))
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(3, doc("b")))
+        return first, error.value.code, read_applied(state).status
+
+    first, code, on_disk = scenario(env, body)
+    assert first["state"] == "inconsistent" and "applied_state_not_saved" in [w["code"] for w in first["warnings"]]
+    assert on_disk == "ok" and code == "inconsistent"
+
+
+class FailingFinishAudit(AuditLog):
+    def append(self, record):
+        if record.get("phase") == "finished":
+            raise OSError(28, "No space left on device")
+        return super().append(record)
+
+
+def test_an_audit_failure_after_the_write_is_a_warning(env) -> None:
+    sock, live_path, state = env
+
+    async def body(applier, gw, live_path, state):
+        return await applier.run(op(2, doc("a"))), read_applied(state)
+
+    result, applied = scenario(env, body, audit=FailingFinishAudit(state))
+    assert result["state"] == "active" and result["audit_id"] is None and applied.seq == 1
+    assert [w["code"] for w in result["warnings"]] == ["audit_write_failed"]
+
+
+class StatusBreaksAfterReload(AdminClient):
+    """An unexpected (non-AdminError) failure once the file is written."""
+
+    reloaded = False
+
+    async def reload(self):
+        self.reloaded = True
+        return await super().reload()
+
+    async def status(self):
+        if self.reloaded:
+            raise RuntimeError("unexpected")
+        return await super().status()
+
+
+def test_an_unexpected_failure_after_the_write_is_an_unknown_outcome(env) -> None:
+    sock, live_path, state = env
+
+    async def body(applier, gw, live_path, state):
+        result = await applier.run(op(2, doc("a")))
+        return result, applier.result("op-2"), audit_lines(state)[-1]
+
+    result, stored, finished = scenario(env, body, admin=StatusBreaksAfterReload(sock / "admin.sock", reload_timeout=0.5))
+    assert (result["state"], result["code"]) == ("unknown", "internal") and stored is result
+    assert finished["phase"] == "finished" and finished["state"] == "unknown"
+
+
+def test_a_failure_before_the_first_applied_state_closes_as_refused(env, monkeypatch) -> None:
+    """No applied.json yet: the init write fails after `started`; the pair closes as `refused`."""
+    import zaaf_console.apply_file as apply_file
+
+    async def body(applier, gw, live_path, state):
+        monkeypatch.setattr(apply_file, "write_json_private", _enospc)
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(2, doc("a")))
+        return error.value, live_path.read_bytes()
+
+    refused, written = scenario(env, body)
+    assert (refused.status, refused.code) == (500, "file_write_failed") and written == serialise(BASE)
+    assert (audit_lines(env[2])[-1]["state"], audit_lines(env[2])[-1]["http_status"]) == ("refused", 500)
+
+
+class FailingOnceLiveFile(LiveFile):
+    def __init__(self, path: Path, code: str) -> None:
+        super().__init__(path)
+        self.code = code
+
+    def replace(self, data: bytes, *, expected_sha256: str) -> bool:
+        if self.code:
+            code, self.code = self.code, ""
+            raise ApplyFileError(code, "The live configuration could not be written.")
+        return super().replace(data, expected_sha256=expected_sha256)
+
+
+@pytest.mark.parametrize(("code", "status"), [("file_write_failed", 500), ("live_file_bind_mounted", 409),
+                                              ("live_dir_unavailable", 503)])
+def test_a_write_time_refusal_is_never_replayed(env, code: str, status: int) -> None:
+    """Task 5 review I1 / contract §1: nothing was written, so a retry with the same id runs again."""
+    sock, live_path, state = env
+
+    async def body(applier, gw, live_path, state):
+        with pytest.raises(ApplyRefused) as error:
+            await applier.run(op(2, doc("a")))
+        between = (applier.result("op-2"), applier.stored_outcome("op-2"))
+        return error.value, between
+
+    refused, between = scenario(env, body, live=FailingOnceLiveFile(live_path, code))
+    assert (refused.status, refused.code) == (status, code) and between == (None, None)
+    finished = audit_lines(state)[-1]
+    assert (finished["state"], finished["code"], finished["http_status"]) == ("refused", code, status)
+
+    async def after_restart(applier, gw, live_path, state):
+        return applier.stored_outcome("op-2"), await applier.run(op(2, doc("a")))
+
+    replayed, retried = scenario(env, after_restart)
+    assert replayed is None and retried["state"] == "active"

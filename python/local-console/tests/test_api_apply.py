@@ -535,6 +535,7 @@ def test_runtime_snapshot_shape(apply_env) -> None:
     assert runtime["applied"]["seq"] == 0 and runtime["applied"]["status"] == "ok"
     assert runtime["flags"] == {
         "drift": False, "file_ahead_of_runtime": False, "restart_pending": False, "inconsistent": False, "in_sync": True,
+        "apply_in_progress": False,  # Task 5 review I2
     }
 
 
@@ -754,3 +755,57 @@ def test_a_refused_request_releases_its_claim(apply_env) -> None:
         assert refused.status_code in (404, 412, 428)
         assert client.get(f"/api/console/apply/{uid}").json()["code"] == "operation_unknown"
     assert client.app.state.services.apply.applier.in_flight(uid) is False
+
+
+# --- U3a fix wave: Task 5 review I1 and I2 ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(("code", "status"), [("file_write_failed", 500), ("live_file_bind_mounted", 409)])
+def test_a_write_time_refusal_is_not_replayed(env, monkeypatch, code: str, status: int) -> None:
+    """Task 5 review I1 / contract §1: a refusal (nothing written) is not stored; a retry runs again."""
+    from zaaf_console.apply_file import ApplyFileError, LiveFile
+
+    real_replace = LiveFile.replace
+    failures = [code]
+
+    def replace_once(self, data, *, expected_sha256):
+        if failures:
+            raise ApplyFileError(failures.pop(), "The live configuration could not be written.")
+        return real_replace(self, data, expected_sha256=expected_sha256)
+
+    monkeypatch.setattr(LiveFile, "replace", replace_once)
+    client = env.client
+    version = edit_draft(client, rename_first_route)
+    uid = op_id()
+    first = post_apply(client, version, operation_id=uid)
+    assert first.status_code == status and first.json()["code"] == code
+    assert client.get(f"/api/console/apply/{uid}").status_code == 404
+    client = env.restart()
+    assert client.get(f"/api/console/apply/{uid}").status_code == 404
+    retry = post_apply(client, version, operation_id=uid)
+    assert retry.status_code == 200 and retry.json()["state"] == "active"
+    records = client.get(f"/api/console/activity?kind=apply").json()["records"]
+    assert [(r["state"], r["http_status"]) for r in records] == [("active", 200), ("refused", status)]
+
+
+def test_runtime_shows_no_drift_while_an_apply_runs(env) -> None:
+    """Task 5 review I2: no false "changed outside the console" while the reload is running."""
+    client, gateway = env.client, env.gateway
+    gateway.reload_replies = [Reply(200, {"generation": 2, "previous": 1, "changed": True, "warnings": []}, delay=1.5)]
+    version = edit_draft(client, rename_first_route)
+    answers: list = []
+    worker = threading.Thread(target=lambda: answers.append(post_apply(client, version)))
+    worker.start()
+    try:
+        for _ in range(200):
+            if any(target == "/v1/reload" for _, target, _ in gateway.fake.requests):
+                break
+            threading.Event().wait(0.01)
+        during = client.get("/api/console/runtime").json()
+    finally:
+        worker.join(20)
+    assert during["runtime"]["flags"]["drift"] is False and during["runtime"]["flags"]["apply_in_progress"] is True
+    assert during["apply"] == {"enabled": False, "reason": "apply_in_progress"}
+    assert answers[0].json()["state"] == "active"
+    after = client.get("/api/console/runtime").json()
+    assert after["runtime"]["flags"]["drift"] is False and after["apply"] == {"enabled": True, "reason": None}
