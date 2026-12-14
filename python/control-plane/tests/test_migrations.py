@@ -289,3 +289,16 @@ def test_the_outbox_follows_revisions(database: str) -> None:
             conn.execute(insert, (set_id, 1))
         with pytest.raises(psycopg.errors.ForeignKeyViolation):
             conn.execute(insert, (uuid.uuid4(), 1))
+
+
+def test_outbox_rows_are_never_deleted(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        _revision(conn, set_id, 1)
+        conn.execute("INSERT INTO outbox (set_id, generation) VALUES (%s, 1)", (set_id,))
+        with pytest.raises(psycopg.errors.RestrictViolation, match="outbox rows are never deleted"):
+            conn.execute("DELETE FROM outbox")
+        with pytest.raises(psycopg.errors.RestrictViolation, match="outbox rows are never deleted"):
+            conn.execute("TRUNCATE outbox")
+        conn.execute("UPDATE outbox SET delivered_at = now()")  # marking delivered is still allowed
+        assert conn.execute("SELECT count(*) FROM outbox WHERE delivered_at IS NOT NULL").fetchone() == (1,)
