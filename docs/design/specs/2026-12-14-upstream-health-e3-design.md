@@ -117,13 +117,15 @@ One outcome per request, for its **final** try, recorded only for requests that 
 
 | Result of the final try | Passive outcome | `cause` |
 |---|---|---|
-| Response head with status 100–499 (101 upgrade included) | success, recorded in `upstream_response_filter` | — |
+| Final response head with status 101 or 200–499 | success, recorded in `upstream_response_filter` | — |
+| Interim head (100–199 except 101, e.g. `100 Continue`, `103 Early Hints`) | ignored: the ticket stays with the request until the final head or an error (controller decision 2026-12-14) | — |
 | Response head with status 500–599 | failure | `status_5xx` |
 | `upstream_unavailable` (refused, no route, connect error, reset or close before the head) | failure | `connect` |
 | `upstream_tls` | failure | `tls` |
 | `upstream_timeout` (connect, TLS handshake, `upstream_header_ms`) | failure | `timeout` |
 | `deadline_exceeded` (the request's total deadline, not the endpoint) | neutral | — |
-| `upstream_invalid`, client gone before the head, errors after the head was received | neutral | — |
+| An HTTP/2 stream reset by the upstream before the final head (mapped to `upstream_invalid` in the access log) | failure for passive health only; the access-log `error` is unchanged (controller decision 2026-12-14) | `connect` |
+| Other `upstream_invalid`, client gone before the head, errors after the head was received | neutral | — |
 | A try ending with the ADR-019 stale signal (reused connection, `ReusedOnly`, no head byte) | neutral; if it is retried, only the retry's outcome counts | — |
 
 So a stale-connection close that is retried and succeeds records one success and no failure; one that is retried and fails records one failure, not two; one that is not eligible for the retry (a `POST`, say) is answered 502 `upstream_unavailable` as today and records nothing. The outcome is fixed at the response head, so a slow client or a long stream never holds a half-open unit past the head. The retry keeps using the same peer (`retry_peer`) even if the endpoint was ejected in between: ADR-019 is not changed. E3 adds no retry, no new `set_retry(true)` path and no change to `ServerConf.max_retries`.
