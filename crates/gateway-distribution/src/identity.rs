@@ -257,11 +257,16 @@ pub(crate) mod testpki {
     }
 
     pub fn ca() -> Ca {
+        ca_named("unit CA")
+    }
+
+    /// A self-signed CA with its own subject, so two CAs never share a name.
+    pub fn ca_named(cn: &str) -> Ca {
         let key = key();
         let mut builder = X509::builder().unwrap();
         builder.set_version(2).unwrap();
-        builder.set_subject_name(&name("unit CA")).unwrap();
-        builder.set_issuer_name(&name("unit CA")).unwrap();
+        builder.set_subject_name(&name(cn)).unwrap();
+        builder.set_issuer_name(&name(cn)).unwrap();
         builder.set_pubkey(&key).unwrap();
         builder
             .set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
@@ -309,6 +314,39 @@ pub(crate) mod testpki {
         for uri in uris {
             san.uri(uri);
         }
+        let ctx = builder.x509v3_context(Some(&ca.cert), None);
+        let ext = san.build(&ctx).unwrap();
+        builder.append_extension(ext).unwrap();
+        builder.sign(&ca.key, MessageDigest::sha256()).unwrap();
+        builder.build()
+    }
+
+    /// A server leaf for DNS name `dns` and IP `ip`, valid from
+    /// `not_before` to `not_after` (Unix seconds).
+    pub fn server_leaf(
+        ca: &Ca,
+        dns: &str,
+        ip: &str,
+        validity: (i64, i64),
+        key: &PKey<Private>,
+    ) -> X509 {
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name(dns)).unwrap();
+        builder.set_issuer_name(ca.cert.subject_name()).unwrap();
+        builder.set_pubkey(key).unwrap();
+        builder
+            .set_serial_number(&BigNum::from_u32(9).unwrap().to_asn1_integer().unwrap())
+            .unwrap();
+        builder
+            .set_not_before(&Asn1Time::from_unix(validity.0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::from_unix(validity.1).unwrap())
+            .unwrap();
+        let mut san = SubjectAlternativeName::new();
+        san.dns(dns);
+        san.ip(ip);
         let ctx = builder.x509v3_context(Some(&ca.cert), None);
         let ext = san.build(&ctx).unwrap();
         builder.append_extension(ext).unwrap();
