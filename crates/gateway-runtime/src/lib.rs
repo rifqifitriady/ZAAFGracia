@@ -6,6 +6,7 @@ mod capability;
 mod deadline;
 mod events;
 mod generation;
+mod health;
 mod jwks_refresh;
 mod lifecycle;
 mod limits;
@@ -33,6 +34,10 @@ pub use events::{
 pub use generation::{
     DRAIN_GRACE, Generation, GenerationTracker, JANITOR_TICK, Prepared, RETAINED_LIMIT, Reset,
     RetainedInfo, prepare_generation, spawn_janitor, wait_for_jwks,
+};
+pub use health::{
+    Admission, Cause, EndpointState, EndpointStatus, EndpointView, Jitter, PassiveOutcome, Reason,
+    SplitMix, Transition,
 };
 pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefreshers};
 pub use lifecycle::{Drain, GENERATION_DRAINED, Lifecycle};
