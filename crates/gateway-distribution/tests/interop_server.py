@@ -1,10 +1,14 @@
 """grpc.aio mTLS server for `tests/interop.rs` (C2 spec §4 proof).
 
-Usage: interop_server.py DIRECTORY. Writes a CA, a server certificate for 127.0.0.1, a node
+Usage: interop_server.py DIRECTORY [keepalive]. Writes a CA, a server certificate for 127.0.0.1, a node
 certificate with URI SAN zaaf://node/interop-1 and a node certificate from an untrusted CA into
 DIRECTORY, starts `ConfigurationService.Connect` on 127.0.0.1:0 and prints one JSON line with the
 port. Messages are raw protobuf bytes, so no generated code is needed: every received message is
 reported on stdout as hex and answered with ControlMessage{heartbeat{sequence: n}}.
+
+`keepalive` adds the distributor's keepalive options (`gateway_control/distributor/server.py`) with
+a 200 ms PING interval and a 1 s timeout, so a node that does not answer PINGs is cut within about
+a second, and a server that took the node's PINGs as abuse would send GOAWAY `too_many_pings`.
 """
 
 from __future__ import annotations
@@ -110,9 +114,17 @@ async def connect(requests, context: grpc.aio.ServicerContext):
         yield heartbeat(sequence)
 
 
-async def main(directory: Path) -> None:
+KEEPALIVE_OPTIONS = [
+    ("grpc.keepalive_time_ms", 200),
+    ("grpc.keepalive_timeout_ms", 1000),
+    ("grpc.http2.ping_timeout_ms", 1000),
+    ("grpc.http2.max_pings_without_data", 0),
+]
+
+
+async def main(directory: Path, mode: str) -> None:
     write_pki(directory)
-    server = grpc.aio.server()
+    server = grpc.aio.server(options=KEEPALIVE_OPTIONS if mode == "keepalive" else None)
     handler = grpc.method_handlers_generic_handler(
         "gateway.control.v1.ConfigurationService", {"Connect": grpc.stream_stream_rpc_method_handler(connect)}
     )
@@ -129,4 +141,4 @@ async def main(directory: Path) -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main(Path(sys.argv[1])))
+    asyncio.run(main(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else ""))
