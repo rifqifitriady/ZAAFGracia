@@ -66,6 +66,12 @@ describe('Activity page', () => {
     await waitFor(() => expect(api.getActivity).toHaveBeenLastCalledWith({ state: 'refused' }));
   });
 
+  it('in example mode says Apply is not available, not a blank page (Task 8 M8)', async () => {
+    renderApp('/activity');
+    expect(await screen.findByRole('heading', { level: 1, name: 'Activity' })).toBeInTheDocument();
+    expect(screen.getAllByText('Requires runtime apply (U3)').length).toBeGreaterThan(0);
+  });
+
   it('says so when the log cannot be loaded', async () => {
     renderApp('/activity', fakeApi({ getActivity: vi.fn(async () => Promise.reject(new Error('boom'))) }));
     const message = await screen.findByText('The activity log could not be loaded.');

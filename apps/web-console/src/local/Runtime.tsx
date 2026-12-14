@@ -8,10 +8,16 @@ export const RUNTIME_POLL_MS = 5_000;
 /** A runtime answer older than this is shown as stale. */
 export const RUNTIME_STALE_MS = 15_000;
 
+export interface RefreshOptions {
+  /**
+   * Wait for a request already in flight, then ask again. Use it after a write (Adopt, Apply,
+   * Rollback): a request that started before the write may answer with the state from before it.
+   */
+  fresh?: boolean;
+}
+
 export interface Runtime {
   response: RuntimeResponse | null;
-  /** Wall-clock ms of the last successful answer. */
-  fetchedAt: number | null;
   error: string | null;
   /** True when the last successful answer is older than 15 s (or there is none yet). */
   stale: boolean;
@@ -20,7 +26,7 @@ export interface Runtime {
    * snapshot only, which a 5 s poll (or another tab) can miss or show for a moment.
    */
   restarted: boolean;
-  refresh: () => Promise<void>;
+  refresh: (options?: RefreshOptions) => Promise<void>;
   /** Pages that show runtime state register while mounted; polling runs only while one is registered. */
   subscribe: () => () => void;
   /** Loads the server's diff base again after Apply, Rollback or Adopt and makes it the draft's base. */
@@ -41,40 +47,61 @@ export function useRuntimePolling(): void {
   useEffect(() => subscribe?.(), [subscribe]);
 }
 
+type Answer = { response: RuntimeResponse | null; error: string | null };
+
 export function RuntimeProvider({ api, children }: { api: ConsoleApi; children: ReactNode }) {
   const { dispatch } = useDraft();
-  const [state, setState] = useState<{ response: RuntimeResponse | null; fetchedAt: number | null; error: string | null }>({
-    response: null,
-    fetchedAt: null,
-    error: null,
-  });
+  const [answer, setAnswer] = useState<Answer>({ response: null, error: null });
+  // Wall-clock ms of the last successful answer. Kept out of the context value, so a poll that brings
+  // the same answer re-renders nobody (only `stale` flipping does).
+  const [fetchedAt, setFetchedAt] = useState<number | null>(null);
+  const [stale, setStale] = useState(true);
   const [subscribers, setSubscribers] = useState(0);
-  const [now, setNow] = useState(() => Date.now());
   // One request at a time: a slow answer is never overtaken or doubled by the next tick.
   const inflight = useRef<Promise<void> | null>(null);
   const fetchedAtRef = useRef<number | null>(null);
   const [restartedAt, setRestartedAt] = useState<number | null>(null);
 
-  const refresh = useCallback((): Promise<void> => {
-    if (inflight.current) return inflight.current;
-    const run = (async () => {
-      try {
-        const response = await api.getRuntime();
-        const at = Date.now();
-        fetchedAtRef.current = at;
-        if (response.runtime?.restarted) setRestartedAt(at);
-        setState({ response, fetchedAt: at, error: null });
-        setNow(at);
-      } catch (error) {
-        if (endsSession(error)) return; // the console returns to sign-in; keep the last known state
-        setState((s) => ({ ...s, error: error instanceof Error ? error.message : String(error) }));
-      } finally {
-        inflight.current = null;
-      }
-    })();
-    inflight.current = run;
-    return run;
+  const fetchOnce = useCallback(async () => {
+    try {
+      const response = await api.getRuntime();
+      const at = Date.now();
+      fetchedAtRef.current = at;
+      if (response.runtime?.restarted) setRestartedAt(at);
+      // The same answer as before keeps its identity: consumers and live regions see no change.
+      setAnswer((previous) =>
+        previous.error === null && previous.response !== null && JSON.stringify(previous.response) === JSON.stringify(response)
+          ? previous
+          : { response, error: null },
+      );
+      setFetchedAt(at);
+      setStale(false);
+    } catch (error) {
+      if (endsSession(error)) return; // the console returns to sign-in; keep the last known state
+      const message = error instanceof Error ? error.message : String(error);
+      setAnswer((previous) => (previous.error === message ? previous : { ...previous, error: message }));
+    }
   }, [api]);
+
+  const refresh = useCallback(
+    async (options: RefreshOptions = {}): Promise<void> => {
+      if (options.fresh && inflight.current) {
+        // A request that may have started before the write; its answer is not trusted to be current.
+        await inflight.current;
+      }
+      if (inflight.current) return inflight.current;
+      // Started on the next microtask and stored first, so even a call that throws synchronously
+      // cannot leave a settled promise behind as "in flight".
+      const run: Promise<void> = Promise.resolve()
+        .then(fetchOnce)
+        .finally(() => {
+          if (inflight.current === run) inflight.current = null;
+        });
+      inflight.current = run;
+      return run;
+    },
+    [fetchOnce],
+  );
 
   const subscribe = useCallback(() => {
     setSubscribers((n) => n + 1);
@@ -95,11 +122,12 @@ export function RuntimeProvider({ api, children }: { api: ConsoleApi; children: 
     void refresh();
   }, [refresh]);
 
-  // The clock behind `stale`; it only re-renders this provider, not a request.
+  // An answer turns stale exactly 15 s after it arrived: one timer per answer, no clock ticking.
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), RUNTIME_POLL_MS);
-    return () => clearInterval(timer);
-  }, []);
+    if (fetchedAt === null) return;
+    const timer = setTimeout(() => setStale(true), Math.max(0, fetchedAt + RUNTIME_STALE_MS - Date.now()) + 1);
+    return () => clearTimeout(timer);
+  }, [fetchedAt]);
 
   // The restart notice ends 15 s after it was seen.
   useEffect(() => {
@@ -128,11 +156,10 @@ export function RuntimeProvider({ api, children }: { api: ConsoleApi; children: 
     };
   }, [subscribers, refresh]);
 
-  const stale = state.fetchedAt === null || now - state.fetchedAt > RUNTIME_STALE_MS;
   const restarted = restartedAt !== null;
   const value = useMemo<Runtime>(
-    () => ({ ...state, stale, restarted, refresh, subscribe, rebaseFromServer, api }),
-    [state, stale, restarted, refresh, subscribe, rebaseFromServer, api],
+    () => ({ ...answer, stale, restarted, refresh, subscribe, rebaseFromServer, api }),
+    [answer, stale, restarted, refresh, subscribe, rebaseFromServer, api],
   );
   return <RuntimeContext.Provider value={value}>{children}</RuntimeContext.Provider>;
 }

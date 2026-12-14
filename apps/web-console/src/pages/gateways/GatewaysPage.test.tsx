@@ -51,6 +51,11 @@ describe('Gateways page', () => {
     expect(within(runtimeCard).getByText('Version').nextSibling).toHaveTextContent('—');
   });
 
+  it('in example mode says how to see the running gateway, not a blank page (Task 8 M8)', async () => {
+    renderApp('/gateways');
+    expect(await screen.findByText('Start zaaf-console with --admin-socket to see the running gateway.')).toBeInTheDocument();
+  });
+
   it('without --admin-socket says how to enable it', async () => {
     renderApp('/gateways', fakeApi());
     expect(await screen.findByText('Start zaaf-console with --admin-socket to see the running gateway.')).toBeInTheDocument();

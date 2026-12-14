@@ -1,7 +1,8 @@
 import { act, screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api/client';
-import type { RuntimeFlags } from '../api/types';
+import type { RuntimeFlags, RuntimeResponse } from '../api/types';
+import { RUNTIME_STALE_MS } from './Runtime';
 import { fakeApi, LOCAL_CONTEXT, runtimeResponse } from '../test/fakeApi';
 import { renderApp } from '../test/renderApp';
 
@@ -71,6 +72,18 @@ describe('runtime state in the console', () => {
     );
   });
 
+  it.each([
+    ['brand_new_reason', 'Apply is not available right now.'],
+    ['live_dir_unavailable', 'The live configuration directory is not available.'],
+    ['live_file_bind_mounted', 'The live file is a bind mount and cannot be replaced.'],
+  ])('describes a disabled Apply for the reason %s neutrally, never as "Apply failed." (Task 8 I2)', async (reason, copy) => {
+    const api = applyApi();
+    api.getRuntime.mockResolvedValue(runtimeResponse({}, { enabled: false, reason }));
+    renderApp('/', api);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Apply' })).toHaveAccessibleDescription(copy));
+    expect(screen.queryByText('Apply failed.')).toBeNull();
+  });
+
   it('shows the restart notice in a polite live region, and not the file-ahead notice beside it', async () => {
     renderApp('/', applyApi({ restart_pending: true, file_ahead_of_runtime: true }));
     const notice = await screen.findByText('A written configuration waits for a gateway restart.');
@@ -111,6 +124,79 @@ describe('runtime state in the console', () => {
     await user.click(within(alert).getByRole('button', { name: 'Adopt live file' }));
     expect(await within(alert).findByText('Another apply or rollback is running.')).toBeInTheDocument();
     await waitFor(() => expect(within(alert).getByRole('button', { name: 'Adopt live file' })).toHaveFocus());
+  });
+});
+
+describe('runtime state when answers are missing or old (Task 8 M3, M6, M7)', () => {
+  it('a 401 on the runtime request returns to sign-in through the session guard', async () => {
+    const api = applyApi();
+    api.getRuntime.mockRejectedValue(new ApiError(401, 'unauthenticated', 'Sign in to use the console.', {}));
+    renderApp('/gateways', api);
+    expect(await screen.findByText('Your session ended. Sign in again.')).toBeInTheDocument();
+  });
+
+  it('says it is checking before the first answer, using the context for Apply meanwhile', async () => {
+    const api = applyApi();
+    api.getRuntime.mockReturnValue(new Promise(() => undefined));
+    renderApp('/', api);
+    expect(await screen.findByText('Checking gateway…')).toBeInTheDocument();
+    expect(screen.queryByText('Gateway not running')).toBeNull();
+    // The context said Apply is configured; the draft-side reason applies.
+    expect(screen.getByRole('button', { name: 'Apply' })).toHaveAccessibleDescription(
+      'Nothing to apply: the draft matches the applied configuration.',
+    );
+  });
+
+  it('says the state is unknown when the first request failed, not "not running"', async () => {
+    const api = applyApi();
+    api.getRuntime.mockRejectedValue(new Error('offline'));
+    renderApp('/', api);
+    expect(await screen.findByText('Gateway status unknown')).toBeInTheDocument();
+    expect(screen.queryByText('Gateway not running')).toBeNull();
+  });
+
+  it('keeps "Gateway not running" without --admin-socket (U2 unchanged)', async () => {
+    renderApp('/', fakeApi());
+    expect(await screen.findByText('Gateway not running')).toBeInTheDocument();
+  });
+
+  it('greys a stale badge and says the status is unavailable when polling fails', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const api = applyApi();
+      renderApp('/gateways', api);
+      const header = await screen.findByRole('banner');
+      const ready = await within(header).findByText('Gateway ready');
+      expect(ready.className).toMatch(/success/);
+      api.getRuntime.mockRejectedValue(new Error('offline'));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(RUNTIME_STALE_MS + 1)));
+      expect(within(header).getByText('Status unavailable')).toBeInTheDocument();
+      expect(within(header).getByText('Gateway ready').className).toMatch(/neutral/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('announces a state present in the first answer: the live region exists before it', async () => {
+    const api = applyApi({ restart_pending: true });
+    let answer: (value: RuntimeResponse) => void = () => undefined;
+    const first = api.getRuntime.getMockImplementation();
+    api.getRuntime.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+    renderApp('/routes', api);
+    await screen.findByText('Checking gateway…');
+    const region = document.querySelector('[role="status"][aria-live="polite"]:empty');
+    expect(region).not.toBeNull();
+    await act(async () => answer(await first!()));
+    expect(region).toHaveTextContent('A written configuration waits for a gateway restart.');
+  });
+
+  it('keeps the banner node when a poll brings the same answer', async () => {
+    const api = applyApi({ restart_pending: true });
+    const { user } = renderApp('/gateways', api);
+    const notice = await screen.findByText('A written configuration waits for a gateway restart.');
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(api.getRuntime.mock.calls.length).toBeGreaterThanOrEqual(2));
+    expect(screen.getByText('A written configuration waits for a gateway restart.')).toBe(notice);
   });
 });
 

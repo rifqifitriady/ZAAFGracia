@@ -52,6 +52,22 @@ export class NoAnswer extends Error {
   }
 }
 
+/**
+ * No answer within the call's deadline. A kind of NoAnswer: for Apply and Rollback the outcome is
+ * unknown, never failed (contract §6).
+ */
+export class TimedOut extends NoAnswer {
+  constructor() {
+    super();
+    this.name = 'TimedOut';
+  }
+}
+
+/** Every call gets a deadline: a black-holed connection would otherwise wait for minutes. */
+export const REQUEST_TIMEOUT_MS = 30_000;
+/** The runtime poll and the outcome look-up are small and frequent; one hung answer must not block the next. */
+export const RUNTIME_REQUEST_TIMEOUT_MS = 10_000;
+
 /** Retry-After in delay-seconds form; an HTTP date or garbage gives null. */
 function retryAfterSeconds(header: string | null): number | null {
   if (header === null || !/^\s*\d+\s*$/.test(header)) return null;
@@ -101,7 +117,33 @@ const JSON_TYPE = /^application\/(problem\+)?json\b/i;
 type Fetch = typeof fetch;
 
 export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...args)): ConsoleApi {
-  async function call<T>(method: string, path: string, body?: string, headers: Record<string, string> = {}) {
+  /**
+   * One request with a deadline over the whole exchange (headers and body). On the deadline the fetch
+   * is aborted and TimedOut is thrown, even when the fetch implementation ignores the signal.
+   */
+  async function call<T>(
+    method: string,
+    path: string,
+    body?: string,
+    headers: Record<string, string> = {},
+    timeoutMs = REQUEST_TIMEOUT_MS,
+  ): Promise<T> {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new TimedOut());
+      }, timeoutMs);
+    });
+    try {
+      return await Promise.race([exchange<T>(method, path, body, headers, controller.signal), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function exchange<T>(method: string, path: string, body: string | undefined, headers: Record<string, string>, signal: AbortSignal) {
     let response: Response;
     try {
       response = await fetchImpl(path, {
@@ -113,6 +155,7 @@ export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...ar
           ...headers,
         },
         body,
+        signal,
       });
     } catch {
       throw new NoAnswer();
@@ -125,7 +168,13 @@ export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...ar
       }
       throw new BackendUnavailable();
     }
-    const data = (await response.json()) as Record<string, unknown>;
+    let data: Record<string, unknown>;
+    try {
+      data = (await response.json()) as Record<string, unknown>;
+    } catch {
+      // The body broke off (or was aborted) after the headers: nothing usable came back.
+      throw new NoAnswer();
+    }
     if (!response.ok) {
       const message = String(data.detail ?? data.title ?? strings.api.httpError(response.status));
       throw new ApiError(response.status, String(data.code ?? 'http_error'), message, data, retryAfter);
@@ -151,13 +200,13 @@ export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...ar
     validate: () => call<ValidationResult>('POST', '/api/console/validate'),
     explain: (request) => call<ExplainResponse>('POST', '/api/console/explain', JSON.stringify(request)),
     getDiff: () => call<DiffResponse>('GET', '/api/console/diff'),
-    getRuntime: () => call<RuntimeResponse>('GET', '/api/console/runtime'),
+    getRuntime: () => call<RuntimeResponse>('GET', '/api/console/runtime', undefined, {}, RUNTIME_REQUEST_TIMEOUT_MS),
     apply: (draftVersion, operationId, options = {}) =>
       call<ApplyResult>('POST', '/api/console/apply', applyBody(operationId, options, { draft_version: draftVersion }), {
         'If-Match': `"${draftVersion}"`,
       }),
     getApplyOperation: (operationId) =>
-      call<ApplyResult>('GET', `/api/console/apply/${encodeURIComponent(operationId)}`),
+      call<ApplyResult>('GET', `/api/console/apply/${encodeURIComponent(operationId)}`, undefined, {}, RUNTIME_REQUEST_TIMEOUT_MS),
     rollback: (historyId, appliedSeq, operationId, options = {}) =>
       call<ApplyResult>('POST', '/api/console/rollback', applyBody(operationId, options, { history_id: historyId }), {
         'If-Match': `"${appliedSeq}"`,

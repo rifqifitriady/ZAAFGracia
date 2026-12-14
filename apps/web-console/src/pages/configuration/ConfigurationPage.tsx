@@ -5,7 +5,7 @@ import { ApiError } from '../../api/client';
 import type { ApplyResult, DiffChange, DiffResponse, HistoryEntry, HistoryResponse } from '../../api/types';
 import { useDraft } from '../../draft/DraftProvider';
 import { strings } from '../../i18n/strings';
-import { applyBlockedReason } from '../../local/applyReadiness';
+import { applyBlockedReason, applyReasonText as reasonText } from '../../local/applyReadiness';
 import { useLocalSync, type LocalSync } from '../../local/LocalSync';
 import { useRuntime, useRuntimePolling, type Runtime } from '../../local/Runtime';
 import { useLocalSession } from '../../local/session';
@@ -33,8 +33,6 @@ function show(value: unknown): string {
   const text = JSON.stringify(value);
   return text.length > 200 ? `${text.slice(0, 199)}…` : text;
 }
-
-const reasonText = (reason: string) => (Object.hasOwn(a.reasons, reason) ? a.reasons[reason]! : reason);
 
 type Loaded<T> = { state: 'loading' } | { state: 'ready'; value: T } | { state: 'failed' };
 
@@ -127,7 +125,8 @@ function Configuration({ local, runtime }: { local: LocalSync; runtime: Runtime 
       // The diff below still loads; the base catches up with the next successful load.
     }
     setLoads((n) => n + 1);
-    await runtime.refresh();
+    // A poll that started before the write may still be running; wait for it and ask again.
+    await runtime.refresh({ fresh: true });
   };
 
   const checkAgain = async (current: Extract<Outcome, { type: 'unresolved' }>) => {
