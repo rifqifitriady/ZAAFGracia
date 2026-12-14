@@ -3,6 +3,7 @@ reader every mutating endpoint uses (content type, 4 MiB cap, `extra="forbid"` m
 
 from __future__ import annotations
 
+import re
 from typing import Any, TypeVar
 
 from fastapi import FastAPI, Request
@@ -116,3 +117,17 @@ async def read_json(request: Request, model: type[M]) -> M:
     except ValidationError as error:
         errors = [{"code": str(e["type"]), "pointer": pointer(tuple(e["loc"])), "message": e["msg"]} for e in error.errors()]
         raise Problem(422, "request_invalid", "The request body is not valid.", errors=errors) from None
+
+
+ETAG_RE = re.compile(r'"(0|[1-9][0-9]{0,17})"')
+
+
+def parse_if_match(value: str | None) -> int:
+    """`If-Match: "<decimal>"`, one strong ETag: 428 when missing; 400 when weak, `*`, a list or
+    not a number."""
+    if value is None:
+        raise Problem(428, "precondition_required", 'This request needs an If-Match header such as "3".')
+    match = ETAG_RE.fullmatch(value.strip())
+    if match is None:
+        raise Problem(400, "if_match_invalid", 'If-Match must be one strong ETag such as "3".')
+    return int(match.group(1))
