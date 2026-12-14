@@ -123,6 +123,14 @@ test('a route detail shows its charts and their data tables', async ({ page }) =
     await expect(page.getByRole('img', { name: /Requests per second: latest/ })).toBeVisible({ timeout: 30_000 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await page.screenshot({ path: 'test-results/traffic/overview-390.png', fullPage: true });
+
+    // WCAG 1.4.10 reflow: 320 px wide, still no sideways page scroll (the data tables scroll in their own region).
+    await page.setViewportSize({ width: 320, height: 640 });
+    await expect(page.getByRole('img', { name: /Requests per second: latest/ })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await page.goto('/routes/echo-route');
+    await expect(section.getByRole('img', { name: /^Requests per second: latest/ })).toBeVisible({ timeout: 30_000 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   } finally {
     await traffic.stop();
   }

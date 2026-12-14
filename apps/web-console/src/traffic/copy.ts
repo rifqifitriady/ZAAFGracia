@@ -9,7 +9,7 @@ export const liveTraffic = {
   window: 'Window',
   windows: { '1m': '1 min', '5m': '5 min', '15m': '15 min' },
   unavailable: {
-    telemetry_disabled: 'Traffic needs telemetry.metrics_address in the configuration.',
+    telemetry_disabled: 'Traffic needs telemetry.metrics_address in the applied configuration.',
     metrics_not_loopback: 'The metrics address is not a loopback address, so the console does not read it.',
     metrics_port_unknown: 'The metrics port is chosen at startup (port 0), so the console cannot find it.',
     metrics_unreachable: 'The gateway metrics endpoint is not answering.',
@@ -30,6 +30,8 @@ export const liveTraffic = {
   route: 'Route',
   upstream: 'Upstream',
   routeNames: { _none: 'No route matched', _other: 'Other routes' } as Record<string, string>,
+  routes5xxNote:
+    'A route’s 5xx share is what clients received. It includes the 502 and 504 the gateway answered itself when an upstream failed.',
   upstreamFailuresNote:
     'Upstream failures are requests that got no answer from the upstream: connection refused or reset, a TLS error, a timeout or the request deadline. They are not counted in the 5xx share, which only counts 5xx answers the upstream sent.',
   showTable: 'Show data table',
@@ -44,8 +46,8 @@ export const liveTraffic = {
   notMeasured: 'not measured',
   noResponses: 'no responses',
   noRequests: 'no requests',
-  summary: (title: string, latest: string, max: string, gaps: boolean, cappedSteps = 0) =>
-    `${title}: latest ${latest}, maximum ${max}${gaps ? ', with gaps where nothing was measured' : ''}.${cappedSteps > 0 ? ` ${t_cappedSteps(cappedSteps)}` : ''}`,
+  summary: (title: string, latest: string, max: string, gaps: boolean, cappedSteps = 0, measuredAt?: string) =>
+    `${title}: latest ${latest}${measuredAt ? ` (measured at ${measuredAt}; the newest step has no measurement)` : ''}, maximum ${max}${gaps ? ', with gaps where nothing was measured' : ''}.${cappedSteps > 0 ? ` ${t_cappedSteps(cappedSteps)}` : ''}`,
   summaryEmpty: (title: string) => `${title}: nothing was measured in this window.`,
   section: (routeId: string) => `Traffic: ${routeId}`,
   routeIntro: 'The last 15 minutes, measured by the running gateway.',

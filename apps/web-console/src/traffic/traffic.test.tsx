@@ -48,6 +48,8 @@ describe('TimeSeriesChart', () => {
     render(<TimeSeriesChart title="Requests per second" points={[{ t: 6_000, v: 20 }, { t: 11_000, v: null }]} format={(v) => `${v}/s`} />);
     const chart = screen.getByRole('img', { name: /latest 20\/s/ });
     expect(chart).toHaveAccessibleName(expect.stringContaining('gaps where nothing was measured'));
+    // The newest step has no measurement, so "latest" is not current: it says when it was measured.
+    expect(chart).toHaveAccessibleName(expect.stringMatching(/latest 20\/s \(measured at [\d:\sAPM.apm]+; the newest step has no measurement\)/));
     const toggle = screen.getByRole('button', { name: 'Show data table' });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByRole('table')).toBeNull();
@@ -79,6 +81,11 @@ describe('TimeSeriesChart', () => {
     expect(within(table).getByText('≥ 30000 ms')).toBeInTheDocument();
     expect(within(table).getByText('4 ms')).toBeInTheDocument();
     expect(within(table).getByText('12 ms')).toBeInTheDocument();
+  });
+
+  it('does not call a value the latest without saying so only when the newest step is measured', () => {
+    render(<TimeSeriesChart title="Requests per second" points={[{ t: 6_000, v: null }, { t: 11_000, v: 20 }]} format={(v) => `${v}/s`} />);
+    expect(screen.getByRole('img')).not.toHaveAccessibleName(expect.stringContaining('newest step'));
   });
 
   it('draws no capped marker and adds no capped words when nothing is capped', () => {
@@ -198,6 +205,22 @@ describe('useTraffic', () => {
     expect(seen).toEqual({ available: false, reason: 'warming_up' });
   });
 
+  it('asks again at once when the tab becomes visible, without waiting for the next tick', async () => {
+    const { api } = setup(fakeApi({ getTraffic: vi.fn(async () => liveTraffic()) }));
+    await wait(0);
+    expect(api.getTraffic).toHaveBeenCalledTimes(1);
+    await wait(TRAFFIC_POLL_MS * 0.4);
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await wait(0);
+    expect(api.getTraffic).toHaveBeenCalledTimes(1); // hidden: nothing is asked
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await wait(0);
+    expect(api.getTraffic).toHaveBeenCalledTimes(2);
+    Reflect.deleteProperty(document, 'hidden');
+  });
+
   it('never starts a second request while one is still out', async () => {
     const api = fakeApi({ getTraffic: vi.fn(() => new Promise<TrafficResponse>(() => undefined)) });
     setup(api);
@@ -215,7 +238,7 @@ describe('useTraffic', () => {
 describe('traffic on the overview and the route detail', () => {
   it('shows why traffic is unavailable instead of empty charts', async () => {
     renderApp('/', fakeApi({ getRuntime: vi.fn(async () => runtimeResponse()) }));
-    expect(await screen.findByText('Traffic needs telemetry.metrics_address in the configuration.')).toBeInTheDocument();
+    expect(await screen.findByText('Traffic needs telemetry.metrics_address in the applied configuration.')).toBeInTheDocument();
     expect(screen.queryByRole('img', { name: /Requests per second/ })).not.toBeInTheDocument();
     expect(screen.queryByText('No gateway is connected. Configuration changes are not live.')).toBeNull();
   });
@@ -246,6 +269,8 @@ describe('traffic on the overview and the route detail', () => {
     const timingOnly = within(upstreams).getByRole('rowheader', { name: 'timing-only' }).closest('tr')!;
     expect(within(timingOnly).getAllByText('not measured')).toHaveLength(4);
     expect(screen.getByText(/Upstream failures are requests that got no answer from the upstream/)).toBeInTheDocument();
+    // The route 5xx share is what clients got, so it also holds the gateway's own 502 and 504.
+    expect(screen.getByText(/includes the 502 and 504 the gateway answered itself when an upstream failed/)).toBeInTheDocument();
   });
 
   it('asks for another window when one is chosen', async () => {
