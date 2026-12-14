@@ -680,12 +680,20 @@ mod tests {
             reloader: OnceLock::new(),
             first: Mutex::new(Some(tx)),
         };
-        let ApplyOutcome::Rejected(errors) = apply.apply(&verified(b"{}")) else {
-            panic!("a panicking first prepare must be a NACK")
+        let outcome = apply.apply(&verified(b"{}"));
+        let ApplyOutcome::Rejected(errors) = &outcome else {
+            child_fail!("a panicking first prepare must be a NACK, got {outcome:?}")
         };
-        assert_eq!(errors[0].code, "INTERNAL");
-        assert!(rx.try_recv().is_err());
-        assert!(apply.first.lock().unwrap().is_some(), "still waiting");
+        child_check!(
+            errors[0].code == "INTERNAL",
+            "the NACK code is {}",
+            errors[0].code
+        );
+        child_check!(rx.try_recv().is_err(), "a failed prepare was handed over");
+        child_check!(
+            apply.first.lock().unwrap().is_some(),
+            "no longer waiting for a first snapshot"
+        );
         println!("NACKED");
         // Containment ends with the prepare: this thread is fatal again.
         panic!("secret-payload-must-not-be-logged");
@@ -696,16 +704,17 @@ mod tests {
         let out = run_child("managed::tests::first_prepare_panic_child");
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stdout.contains("NACKED"), "{stdout}\n{stderr}");
-        assert_eq!(out.status.code(), Some(3), "{stderr}");
+        let both = format!("stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(stdout.contains("NACKED"), "{both}");
+        assert_eq!(out.status.code(), Some(3), "{both}");
         let panics: Vec<&str> = stderr
             .lines()
             .filter(|l| l.contains("\"event\":\"runtime_panic\""))
             .collect();
-        assert_eq!(panics.len(), 2, "{stderr}");
-        assert!(panics[0].contains("\"fatal\":false"), "{stderr}");
-        assert!(panics[1].contains("\"fatal\":true"), "{stderr}");
-        assert!(!stderr.contains("secret-payload"), "{stderr}");
+        assert_eq!(panics.len(), 2, "{both}");
+        assert!(panics[0].contains("\"fatal\":false"), "{both}");
+        assert!(panics[1].contains("\"fatal\":true"), "{both}");
+        assert!(!stderr.contains("secret-payload"), "{both}");
     }
 
     /// The minimal example with its listener on a free port.
@@ -768,7 +777,7 @@ mod tests {
 
     /// Re-exec helper (`prepare_first` installs the process-wide hook).
     #[test]
-    #[ignore = "re-exec helper for the_first_snapshot_is_handed_over_and_acked_only_once_serving"]
+    #[ignore = "re-exec helper for the_first_snapshot_is_handed_over_and_its_ack_waits_for_the_signal"]
     fn hand_over_child() {
         if std::env::var_os(CHILD_ENV).is_none() {
             return;
@@ -776,18 +785,34 @@ mod tests {
         let never = AtomicBool::new(false);
 
         // Prepared on the apply thread, handed to the main thread, and the
-        // ACK waits for the readiness thread's `acked`.
+        // ACK waits until `acked` fires (fired by hand here).
         let (apply, _tx, rx) = first_apply();
         let bytes = minimal(|_| {});
         let sha256 = load_snapshot(&bootstrap(), &bytes).unwrap().sha256;
         let applier = apply_on_thread(&apply, bytes);
-        let handed = wait_for_first(&rx, &never).expect("a first snapshot");
-        assert_eq!(handed.sha256, sha256);
+        let Some(handed) = wait_for_first(&rx, &never) else {
+            child_fail!("no first snapshot was handed over")
+        };
+        child_check!(
+            handed.sha256 == sha256,
+            "handed over {} instead of {sha256}",
+            handed.sha256
+        );
         std::thread::sleep(Duration::from_millis(200));
-        assert!(!applier.is_finished(), "ACKed before the listeners accept");
-        handed.acked.send(()).unwrap();
-        assert_eq!(applier.join().unwrap(), ApplyOutcome::Applied);
-        assert!(apply.first.lock().unwrap().is_none(), "handed over once");
+        child_check!(!applier.is_finished(), "ACKed before `acked` fired");
+        child_check!(
+            handed.acked.send(()).is_ok(),
+            "the apply stopped waiting for `acked`"
+        );
+        let outcome = applier.join();
+        child_check!(
+            matches!(outcome, Ok(ApplyOutcome::Applied)),
+            "the first apply gave {outcome:?}"
+        );
+        child_check!(
+            apply.first.lock().unwrap().is_none(),
+            "the first snapshot can be handed over again"
+        );
         drop(handed);
         println!("HANDED");
 
@@ -795,26 +820,42 @@ mod tests {
         // stop is up when the main thread looks; it is NACKed SHUTTING_DOWN.
         let (apply, tx, rx) = first_apply();
         let applier = apply_on_thread(&apply, minimal(|_| {}));
-        let handed = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        tx.send(handed).unwrap();
-        let stop = AtomicBool::new(true);
-        assert!(wait_for_first(&rx, &stop).is_none());
-        let ApplyOutcome::Rejected(errors) = applier.join().unwrap() else {
-            panic!("a stop at the hand-over must be a NACK")
+        let Ok(handed) = rx.recv_timeout(Duration::from_secs(10)) else {
+            child_fail!("the second first snapshot was not handed over")
         };
-        assert_eq!(errors[0].code, "SHUTTING_DOWN");
+        child_check!(tx.send(handed).is_ok(), "cannot queue the snapshot again");
+        let stop = AtomicBool::new(true);
+        child_check!(
+            wait_for_first(&rx, &stop).is_none(),
+            "a stop at the hand-over did not win"
+        );
+        let outcome = applier.join();
+        let Ok(ApplyOutcome::Rejected(errors)) = &outcome else {
+            child_fail!("a stop at the hand-over must be a NACK, got {outcome:?}")
+        };
+        child_check!(
+            errors[0].code == "SHUTTING_DOWN",
+            "the NACK code is {}",
+            errors[0].code
+        );
         println!("STOPPED");
     }
 
+    /// The apply side of the hand-over: the digest is handed over, the ACK
+    /// waits for the `acked` signal (fired by hand here), and a stop that
+    /// races the hand-over is a NACK. The readiness thread firing `acked`
+    /// and `early_stop` reaching `run_args` need a real control plane and
+    /// are covered by the Task 12 end-to-end tests.
     #[test]
-    fn the_first_snapshot_is_handed_over_and_acked_only_once_serving() {
+    fn the_first_snapshot_is_handed_over_and_its_ack_waits_for_the_signal() {
         let out = run_child("managed::tests::hand_over_child");
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+        let both = format!("stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(out.status.code(), Some(0), "{both}");
         assert!(
             stdout.contains("HANDED") && stdout.contains("STOPPED"),
-            "{stdout}"
+            "{both}"
         );
     }
 }
