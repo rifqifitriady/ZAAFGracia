@@ -10,6 +10,7 @@
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -34,6 +35,8 @@ pub(crate) struct Pool<J> {
     /// mutex only so that the pool is `Sync`; just `drop` reads it.)
     exited: Mutex<Receiver<usize>>,
     join_timeout: Duration,
+    /// Jobs accepted by `submit` and not yet taken by a worker.
+    depth: Arc<AtomicUsize>,
 }
 
 impl<J: Send + 'static> Pool<J> {
@@ -50,7 +53,9 @@ impl<J: Send + 'static> Pool<J> {
         let (sender, receiver) = sync_channel::<Queued<J>>(capacity.max(1));
         let receiver = Arc::new(Mutex::new(receiver));
         let (exit_sender, exited) = channel();
+        let depth = Arc::new(AtomicUsize::new(0));
         let mut pool = Self {
+            depth: Arc::clone(&depth),
             sender: Some(sender),
             threads: Vec::with_capacity(workers.len()),
             exited: Mutex::new(exited),
@@ -59,9 +64,10 @@ impl<J: Send + 'static> Pool<J> {
         for (i, worker) in workers.into_iter().enumerate() {
             let receiver = Arc::clone(&receiver);
             let exit = exit_sender.clone();
+            let depth = Arc::clone(&depth);
             let handle = std::thread::Builder::new()
                 .name(format!("{name}-{i}"))
-                .spawn(move || work(worker, &receiver, queue_timeout, i, &exit))?;
+                .spawn(move || work(worker, &receiver, queue_timeout, i, &exit, &depth))?;
             pool.threads.push(handle);
         }
         Ok(pool)
@@ -76,10 +82,21 @@ impl<J: Send + 'static> Pool<J> {
             job,
             enqueued: Instant::now(),
         };
+        // Counted before the send, so a worker that takes the job at once
+        // cannot decrement first and wrap the counter.
+        self.depth.fetch_add(1, Ordering::SeqCst);
         match sender.try_send(queued) {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full(q) | TrySendError::Disconnected(q)) => Err(q.job),
+            Err(TrySendError::Full(q) | TrySendError::Disconnected(q)) => {
+                self.depth.fetch_sub(1, Ordering::SeqCst);
+                Err(q.job)
+            }
         }
+    }
+
+    /// Jobs waiting for a worker (not those running).
+    pub(crate) fn depth(&self) -> usize {
+        self.depth.load(Ordering::SeqCst)
     }
 }
 
@@ -121,6 +138,7 @@ fn work<J, W: Worker<J>>(
     timeout: Duration,
     index: usize,
     exit: &Sender<usize>,
+    depth: &AtomicUsize,
 ) {
     loop {
         // Only the thread holding the lock waits in `recv`; the others wait
@@ -130,6 +148,7 @@ fn work<J, W: Worker<J>>(
             let _ = exit.send(index);
             return; // queue closed and drained
         };
+        depth.fetch_sub(1, Ordering::SeqCst);
         if queued.enqueued.elapsed() > timeout {
             worker.expire(queued.job);
             continue;
@@ -220,6 +239,42 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(results.recv().unwrap(), "ran");
         assert_eq!(results.recv().unwrap(), "ran");
+    }
+
+    #[test]
+    fn depth_counts_queued_jobs_not_running_ones() {
+        let pool = Pool::start("t", vec![TestWorker], 4, Duration::from_secs(60), JOIN).unwrap();
+        let (done, results) = channel();
+        assert_eq!(pool.depth(), 0);
+        let (running, started, release) = blocking(&done);
+        assert!(pool.submit(running).is_ok());
+        started.recv().unwrap(); // taken by the only worker: not queued
+        assert_eq!(pool.depth(), 0);
+        for queued in 1..=3 {
+            assert!(pool.submit(quick(&done)).is_ok());
+            assert_eq!(pool.depth(), queued);
+        }
+        release.send(()).unwrap();
+        for _ in 0..4 {
+            assert_eq!(results.recv_timeout(ANSWER), Ok("ran"));
+        }
+        assert_eq!(pool.depth(), 0);
+    }
+
+    #[test]
+    fn a_refused_job_is_not_counted() {
+        let pool = Pool::start("t", vec![TestWorker], 1, Duration::from_secs(60), JOIN).unwrap();
+        let (done, results) = channel();
+        let (running, started, release) = blocking(&done);
+        assert!(pool.submit(running).is_ok());
+        started.recv().unwrap();
+        assert!(pool.submit(quick(&done)).is_ok());
+        assert!(pool.submit(quick(&done)).is_err());
+        assert_eq!(pool.depth(), 1);
+        release.send(()).unwrap();
+        for _ in 0..2 {
+            results.recv_timeout(ANSWER).unwrap();
+        }
     }
 
     #[test]

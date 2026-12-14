@@ -22,8 +22,9 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | Local rate limit: per-node token bucket per `client_ip` or `jwt_subject` (`rate_per_second`, `burst`); 429 `rate_limited` with `Retry-After` | Implemented (V4) |
 | Lua header plugins (SDK `gateway.lua/v1`): bundles under `plugin_root` loaded and compiled at startup (`PLUGIN_UNAVAILABLE` exit 3, `PLUGIN_INVALID` exit 1, before binding); `before_upstream` set/append/remove of non-protected request headers on a bounded executor (`lua_executor`); 503 `plugin_overloaded`, 500 `plugin_failed` | Implemented (V5) |
 | Reload and admin socket | Not yet (V6); `admin.socket_path` is reported as a `NOT_ENFORCED` warning at startup |
-| Total request deadline (`timeouts.total_ms`) | Not yet; reported as `NOT_ENFORCED` when greater than 0 |
-| Metrics endpoint, log levels | Not yet (V7); `telemetry.metrics_address` and `log_level` are reported as `NOT_ENFORCED` |
+| Metrics: Prometheus text 0.0.4 on `telemetry.metrics_address` (`GET /metrics`, no auth; a non-loopback address logs `METRICS_EXPOSED`; bind failure exits 3 `METRICS_UNAVAILABLE`); requests, durations, internal `pre_upstream` stage, upstream time and responses, in-flight, overload, streams, generation, access-log drops, JWT/rate-limit/Lua outcomes, JWKS age, Lua queue depth; at most 1024 labelled series (`_other` beyond). See [Metrics](#metrics) | Implemented (V7) |
+| Access log schema 1 (one JSON line per request on stderr, queue 4096, drops counted) filtered by `telemetry.log_level`. See [Access log](#access-log) | Implemented (V7) |
+| Total request deadline (`timeouts.total_ms`, route `total_timeout_ms`): best effort, non-stream requests only. See [Total deadline](#total-deadline-and-resource-protection) | Implemented (V7) |
 | Web console (`apps/web-console`) | U1 example mode when opened alone (`pnpm dev`): one in-memory draft of the example config with a structure-only schema check. See [apps/web-console/README.md](apps/web-console/README.md). |
 | Local console U2 (`python/local-console`) | Implemented: `zaaf-console` serves the console on 127.0.0.1 with an `admin` sign-in (default `admin123`, must be changed at first sign-in), keeps one versioned draft of a `--config` file, and validates and explains it with the real `gatewayd check`/`explain` (static only). Apply is not available (U3). See [python/local-console/README.md](python/local-console/README.md). |
 
@@ -54,20 +55,99 @@ target/release/gatewayd explain --config examples/standalone/gateway.json \
 target/release/gatewayd serve --config examples/standalone/gateway-minimal.json
 ```
 
-`serve` proxies `api.localhost/api` on 127.0.0.1:8080 to 127.0.0.1:9000. `gateway.json` binds a rate-limit policy, which `serve` enforces; `gateway-jwt.json` binds a JWT policy too: a request with a Bearer token gets 503 `jwks_unavailable` because its `jwks_url` (`issuer.example.test`) cannot be fetched, and a request without one gets 401 first; `gateway-lua.json` binds a rate-limit policy and a Lua plugin, and `serve` runs both: the plugin adds `x-gateway` to requests the policy lets through. Exit codes: 0 success, 1 invalid configuration or unavailable capability, 2 invalid arguments, 3 I/O or runtime failure. SIGTERM is graceful: Pingora always waits the full 55 s grace period, then up to 5 s to stop, so shutdown takes about 60 s even when idle (a Kubernetes default `terminationGracePeriodSeconds` of 30 s would send SIGKILL first). SIGINT stops immediately. SIGQUIT is treated like SIGTERM; listening sockets are never handed to an upgrade socket.
+`serve` proxies `api.localhost/api` on 127.0.0.1:8080 to 127.0.0.1:9000. `gateway.json` binds a rate-limit policy, which `serve` enforces; `gateway-jwt.json` binds a JWT policy too: a request with a Bearer token gets 503 `jwks_unavailable` because its `jwks_url` (`issuer.example.test`) cannot be fetched, and a request without one gets 401 first; `gateway-lua.json` binds a rate-limit policy and a Lua plugin, and `serve` runs both: the plugin adds `x-gateway` to requests the policy lets through. Exit codes: 0 success, 1 invalid configuration or unavailable capability, 2 invalid arguments, 3 I/O or runtime failure. SIGTERM is graceful: Pingora always waits the full 55 s grace period, then up to 5 s to stop, so shutdown takes 55 s even when idle (at most 60 s) (a Kubernetes default `terminationGracePeriodSeconds` of 30 s would send SIGKILL first). SIGINT stops immediately. SIGQUIT is treated like SIGTERM; listening sockets are never handed to an upgrade socket.
 
 ### Startup, readiness and failure behaviour
 
 - Listener certificates and keys and upstream `ca_file` bundles are read once at startup. A missing or unreadable file fails with `TLS_UNAVAILABLE` (exit 3); a file that is not PEM, a key that does not match its certificate, or an expired listener certificate fails with `TLS_INVALID` (exit 1). Expiry is checked for listener certificates only: certificates in a `ca_file` are not checked at startup, so an expired CA fails later at handshake time as 502 `upstream_tls`. Use absolute paths for `certificate_file`, `private_key_file` and `ca_file`: relative paths are resolved against gatewayd's working directory (not the config file's directory), and under systemd that is `/`, so a relative path fails with `TLS_UNAVAILABLE`. Listener files are loaded before any socket is bound. Private keys must be unencrypted PEM: a passphrase-protected key is not supported and fails with `TLS_INVALID`. `check` validates their shape only and never reads them. Replacing a certificate requires a restart (hot reload is planned for V6).
 - Plugins bound by a route are loaded once at startup, before any socket is bound: `plugin_root` (relative paths resolve against the configuration file's directory) must be a directory; each bundle is `plugin_root/<bundle>/manifest.json` plus `plugin.lua`, with no symbolic links inside the root. A missing or unreadable file fails with `PLUGIN_UNAVAILABLE` (exit 3); an invalid manifest, a script that does not compile (bytecode is refused), or a plugin `config` that does not match the bundle's `config_schema` fails with `PLUGIN_INVALID` (exit 1, pointer into `/spec/plugins/N`). Unbound plugins are not loaded and are reported as `NOT_ENFORCED`. Replacing a bundle requires a restart (hot reload is planned for V6).
 - Listener ports are probed and held until just before Pingora binds. A busy or overlapping listener address (for example `0.0.0.0:P` together with `127.0.0.1:P`) fails with `LISTENER_UNAVAILABLE` and exit 3.
+- The metrics endpoint is bound at startup, after the configuration is prepared and before the listeners are released; a busy address fails with `METRICS_UNAVAILABLE` (exit 3), an unparsable one with `INVALID_ADDRESS` (exit 1; `check` does not parse `metrics_address`, it only checks its length). Port 0 picks a free port; the `starting` event reports the bound `metrics_address`, and the readiness probe waits for it together with the listeners. The endpoint serves one scrape at a time with a 2 s timeout.
+- `starting` and `ready` are always written, and some other lines ignore `telemetry.log_level` too: the `warn` lines for problems found at startup (the level is applied only afterwards), the fatal lines (`LISTENER_UNAVAILABLE`, `runtime_panic`), and the plain-text warning `gateway-lua` prints at shutdown when a worker thread does not stop in time (not JSON). Every other event line and access-log line follows `telemetry.log_level` (`error`: gateway-generated 5xx; `warn`: also every non-2xx/3xx response; `info`: every request; `debug`: adds the `stream` field and Pingora's own warnings/errors as `{"event":"pingora"}` lines without their message text).
 - Once every listener accepts TCP connections, the gateway logs one `{"event":"ready"}` line. If that does not happen within 35 s it fails with `LISTENER_UNAVAILABLE` and exit 3.
 - A panic is fatal (exit 3, one safe log line) only before readiness and on the access-log thread. After readiness a panic drops only its own connection.
-- JWT policies bound to a route fetch their `jwks_url` in the background from startup (one `jwks-refresh` thread; a JWT policy bound to no route is not loaded and fetches nothing): HTTPS with certificate and hostname verification against the system trust store (OpenSSL's `SSL_CERT_FILE`/`SSL_CERT_DIR` apply), 256 KiB body limit, connect 3 s, read and write 5 s, 10 s per fetch. `jwks_url` must be an `https://` URL with a DNS host name: IP literals, numeric hosts (a last label that is all digits or `0x` hex), user info, fragments and non-ASCII characters are rejected at compile time (`INVALID_VALUE`). Until the first fetch succeeds those routes answer 503 `jwks_unavailable` to requests that carry a Bearer token (requests without one get 401 first). Each fetch logs `jwks_refreshed` or `jwks_refresh_failed` with the policy id and a short reason, never the URL or keys.
+- JWT policies bound to a route fetch their `jwks_url` in the background from startup (one `jwks-refresh` thread; a JWT policy bound to no route is not loaded and fetches nothing): HTTPS with certificate and hostname verification against the system trust store (OpenSSL's `SSL_CERT_FILE`/`SSL_CERT_DIR` apply), 256 KiB body limit, connect 3 s, read and write 5 s, 10 s per fetch. `jwks_url` must be an `https://` URL with a DNS host name: IP literals, numeric hosts (a last label that is all digits or `0x` hex), user info, fragments and non-ASCII characters are rejected at compile time (`INVALID_VALUE`). Until the first fetch succeeds those routes answer 503 `jwks_unavailable` to requests that carry a Bearer token (requests without one get 401 first). Each fetch logs `jwks_refreshed` (`info`) or `jwks_refresh_failed` (`warn`) with the policy id and a short reason, never the URL or keys; `telemetry.log_level` filters them like every other line.
+
+### Metrics
+
+`telemetry.metrics_address` (for example `127.0.0.1:9090`) serves `GET /metrics` in the Prometheus text format 0.0.4. It is plain HTTP with no authentication, so keep it on loopback or behind a network boundary: a non-loopback address logs a `METRICS_EXPOSED` warning at startup. If the address cannot be bound, the gateway exits 3 with `METRICS_UNAVAILABLE`; port 0 is allowed (the `starting` event reports the port chosen).
+
+The endpoint runs on its own thread and handles one connection at a time. Only `GET /metrics` answers 200 (other paths 404, other methods 405 with `Allow: GET`). A request head may be at most 8 KiB (larger: 431). Each connection has one 2 s deadline that covers reading the head and writing the reply together, followed by a separate bounded drain (at most 64 KiB and 2 s) so the client can read the reply before the connection closes. A slow or stuck scraper therefore cannot hold the endpoint for more than a few seconds, and it never touches the request path: a scrape copies the counters under a short lock and formats them after releasing it.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `gatewayd_build_info` | gauge | `version` | Always 1. |
+| `gatewayd_requests_total` | counter | `route`, `status_class`, `error` | Finished requests. `status_class` is `1xx` to `5xx` or `none` (no response written); `error` is the gateway error code (`no_route`, `overloaded`, `deadline_exceeded`, ...) or `none`. |
+| `gatewayd_request_duration_seconds` | histogram | `route` | Time from the start of the request to its end. Buckets 5 ms to 30 s. |
+| `gatewayd_stage_duration_seconds` | histogram | `stage` (only `pre_upstream`) | The gateway's own processing time before the upstream is chosen (NFR-02). Buckets 0.1 ms to 100 ms. |
+| `gatewayd_upstream_response_seconds` | histogram | `backend` | Time from choosing the upstream to its response head. |
+| `gatewayd_upstream_responses_total` | counter | `backend`, `status_class` | What each backend answered: `2xx` (including a 101 upgrade), `3xx`, `4xx`, `5xx`, or `error` when it gave no response because of an upstream failure (error codes `upstream_unavailable`, `upstream_timeout`, `upstream_tls`, `upstream_invalid`) or because the total deadline ended the request (`deadline_exceeded`). A request that ended for another reason without an upstream response (a client that disconnected, `body_too_large`, `bad_request`) adds no sample. |
+| `gatewayd_overload_rejections_total` | counter | none | Requests refused with 503 `overloaded` because `limits.max_in_flight` was reached. |
+| `gatewayd_in_flight` | gauge | none | Requests being handled. |
+| `gatewayd_active_streams` | gauge | none | Open WebSocket, SSE and gRPC requests. |
+| `gatewayd_generation` | gauge | none | Configuration generation serving new requests. |
+| `gatewayd_access_log_dropped_total` | counter | none | Access-log and event lines dropped because the queue was full. |
+| `gatewayd_auth_rejections_total` | counter | `route`, `reason` | Requests refused by a JWT policy with 401; `reason` is `missing` or `invalid`. A 503 `jwks_unavailable` is not counted here. |
+| `gatewayd_rate_limited_total` | counter | `route` | Requests refused by a local rate limit (429). |
+| `gatewayd_plugin_failures_total` | counter | `route`, `code` | Lua plugin failures; `code` is `plugin_failed` (500) or `plugin_overloaded` (503). |
+| `gatewayd_jwks_age_seconds` | gauge | `policy` | Seconds since each bound JWT policy's JWKS was last fetched successfully; absent for a policy until its first fetch. |
+| `gatewayd_plugin_queue_depth` | gauge | none | Lua invocations waiting for an executor thread (0 without plugins). |
+| `gatewayd_reload_total`, `gatewayd_last_reload_timestamp_seconds`, `gatewayd_retained_generations` | counter, gauge, gauge | `result` on the first | Defined for the reload work (V6). Nothing feeds them yet, so they carry no samples. `retained_generations` will count retired generations still held (draining), not the current one. |
+| `process_resident_memory_bytes`, `process_open_fds` | gauge | none | Read from `/proc` at scrape time; present on Linux only. |
+
+Cardinality is bounded by design:
+
+- Labels are configuration ids (route, backend, JWT policy) or closed enums (status class, error code, reason, plugin code). A path, query, IP address, token or subject is never a label.
+- A request that matched no route is reported under the route `_none`. So is a request refused before routing: 503 `overloaded`, 431 `header_too_large` and a 400 `bad_request` that happens before a route is chosen.
+- At most 1024 labelled series are kept across all families (`MAX_SERIES`). The first 960 label sets are kept as they come; the last 64 are reserved for `_other`. Once the 960 are used, a new route or backend is counted under `_other`, and so is a new status class or error code of a route that already has series, so `requests_total` and `request_duration_seconds` for such a route can disagree. Observations that would need a 1025th series are left out of that metric; the access log still has the request. A route that is removed from the configuration frees its series when the reload work prunes them (V6).
+- Secrets never appear in `/metrics`; an end-to-end canary test checks `authorization`, `x-api-key`, `cookie`, query and body.
+
+### Access log
+
+Every request that reaches the gateway's request handling writes one JSON line on stderr (schema 1); requests Pingora refuses while parsing the head write none (see Known limitations), through a bounded queue of 4096 lines and a single writer thread, so a slow log reader never slows traffic: when the queue is full the line is dropped and counted in `gatewayd_access_log_dropped_total`. Event lines (JWKS refresh and other background events) go through the same queue and share its drop counter; only `starting`, `ready` and fatal lines are written to stderr directly. A log failure never changes readiness.
+
+| Field | Meaning |
+|---|---|
+| `schema` | Always 1. |
+| `ts_ms` | Unix time in milliseconds when the line was written. |
+| `request_id` | The id also sent as `x-request-id`. |
+| `generation` | Configuration generation that served the request. |
+| `listener_id`, `protocol`, `tls` | Listener id, `http/1.0`, `http/1.1` or `h2`, and whether the connection used TLS. |
+| `client_ip` | Peer address. Personal data: see below. |
+| `method`, `path` | Request method and path. |
+| `route_id`, `backend_id`, `upstream` | Matched route and chosen backend ids (null when none) and the upstream address. |
+| `status`, `upstream_status` | Status sent to the client (null if no response head was written) and status the upstream answered with. |
+| `error` | Gateway error code, or null when the upstream answered normally. |
+| `duration_ms`, `upstream_ms`, `stage_ms.pre_upstream` | Total time, time to the upstream response head, and the gateway's own time before the upstream was chosen. |
+| `bytes_in`, `bytes_out` | Request and response body bytes. |
+| `jwt_policy` | Id of the JWT policy that validated the token (see the status table); never the subject. |
+| `policy` | Outcome of the route's policies: `allowed`, `auth_rejected`, `rate_limited` or `unavailable`; null without policies. |
+| `plugin` | Outcome of the route's plugins: `applied`, `failed` or `overloaded`; null without plugins. |
+| `deadline_exceeded` | True when the total deadline ended the request. |
+| `path_truncated` | Present, and true, only when `path` was cut. |
+| `stream` | Present at `debug` only: whether the request was a stream request. |
+
+- `client_ip` is personal data (PRD NFR-08). The gateway does not rotate, anonymise or expire logs: retention and access control for the log are the operator's job.
+- `path` is the request path without the query, logged as sent, and is cut at 512 bytes (on a character boundary; `path_truncated` is then true). The query, headers and bodies are never logged. Because the path is logged as sent, a secret embedded in a path segment or matrix parameter (`/reset/<token>`, `;jsessionid=`) lands in the log: do not put credentials in paths, or treat the access log as sensitive.
+- `telemetry.log_level` decides which lines are written: `error` keeps gateway-generated 5xx only; `warn` also keeps every response outside 2xx/3xx and requests without a response; `info` (the default) keeps every request; `debug` keeps every request, adds the `stream` field and writes Pingora's own warnings and errors as `{"level","event":"pingora","target"}` lines without message text (Pingora's messages contain request paths and peer addresses). Event lines, including the JWKS lines `jwks_refreshed` (`info`) and `jwks_refresh_failed` (`warn`), follow the same level. `starting` and `ready` are never filtered, and neither are the startup `warn` problems, the fatal lines (`LISTENER_UNAVAILABLE`, `runtime_panic`) and `gateway-lua`'s plain-text shutdown warning. A WebSocket `101` counts as a response outside 2xx/3xx, so it is logged at `warn`.
+- A line that does not fit the queue is dropped, not the request: the counter is the only trace of it.
+
+### Total deadline and resource protection
+
+- **Total deadline.** The effective deadline is the route's `total_timeout_ms`, which takes precedence, else `timeouts.total_ms`; 0 means off. It is best effort on Pingora 0.9.1 (no patch): connect, upstream read and downstream write timeouts are shortened to the time left, and the deadline is checked before the request body is forwarded, before the response head, and before every response body chunk. Before the response head is sent, an expired deadline answers 504 `deadline_exceeded`; after it, the connection is closed and the access-log line has `deadline_exceeded: true`. The deadline can overshoot by up to `upstream_header_ms`: see Known limitations. WebSocket, SSE and gRPC requests are exempt and keep `stream_idle_ms`.
+- **Slow client.** Every downstream write has a timeout: `idle_ms`, shortened to the time left in the total deadline, or `stream_idle_ms` for stream requests. A client that stops reading is cut instead of holding its in-flight slot.
+- **Overload.** `limits.max_in_flight` is a process-wide cap. A request over the cap is answered 503 `overloaded` and counted in `gatewayd_overload_rejections_total` and `requests_total{error="overloaded"}`. Header and body caps (431, 413) are unchanged and are counted through `requests_total{error}`.
+- **Bounded queues.** The access-log queue (4096 lines, drops counted) and the Lua executor queue (503 `plugin_overloaded`) are bounded; a log or metrics failure never changes readiness.
+- **Out of file descriptors.** When accept fails with `EMFILE`/`ENFILE`, the gateway stays up and does not crash: Pingora backs off for about 1 s and the listeners serve again once descriptors are freed (the metrics endpoint backs off for 100 ms). An end-to-end test runs the gateway with a low `ulimit -n` and checks that it recovers.
 
 ### Known limitations
 
-- `timeouts.total_ms` is `NOT_ENFORCED`: Pingora 0.9.1 has no per-request deadline.
+- `timeouts.total_ms` (and route `total_timeout_ms`, which takes precedence) is best effort on Pingora 0.9.1: it shortens the connect, upstream read and downstream write timeouts and is checked before the response head (504 `deadline_exceeded`) and before every body chunk (connection closed, logged with `deadline_exceeded: true`). The upstream read timeout is fixed before the request is sent, so a stall after the first response chunk can overshoot the deadline by up to `upstream_header_ms`. WebSocket, SSE and gRPC requests are exempt and keep `stream_idle_ms`.
+- A request that Pingora 0.9.1 refuses while parsing the head (a malformed header, an absolute-form URI with user info, a head over Pingora's own size limit) gets an error response from Pingora but no access-log line and no metric, because the gateway's `logging` hook is never called for it. There is no hook to change this.
+- The access log records `client_ip`, which is personal data (NFR-08): set retention and access for gateway logs accordingly. Paths are logged as sent (so path-embedded secrets are logged), without the query and cut at 512 bytes; headers and bodies are never logged.
+- `/metrics` has no authentication; keep `metrics_address` on loopback or behind a network boundary. Process metrics (`process_resident_memory_bytes`, `process_open_fds`) exist on Linux only.
+- A client that stops reading is cut after `idle_ms` per stalled write (`stream_idle_ms` for streams); Pingora's `min_send_rate` is not used.
+- When the access-log reader is slow, lines are dropped and counted in `gatewayd_access_log_dropped_total`; traffic is not slowed and readiness does not change.
 - Stream timeouts are chosen from the request, because Pingora 0.9.1 fixes the upstream read timeout before the request is sent. A request with `Upgrade: websocket`, `content-type: application/grpc*` or `Accept: text/event-stream` uses `timeouts.stream_idle_ms` (default 300000) as the upstream read timeout for the wait for the response head and for every upstream read, and as the HTTP/1 downstream read timeout. Idle is enforced per direction. Every other request uses `upstream_header_ms` for the head and between upstream body chunks, so a streaming response to a request without those signals is cut after `upstream_header_ms` of silence.
 - Any client can opt into the long timeout by sending any of the three signals (`Upgrade: websocket`, `content-type: application/grpc*`, `Accept: text/event-stream`), on any route. Such a request (or each such HTTP/2 stream) can therefore hold an in-flight permit for up to `stream_idle_ms` against a hung upstream. An upgraded WebSocket connection holds one `max_in_flight` permit for its whole lifetime.
 - WebSocket bytes after a 101 are not counted against `max_body_bytes`. A gRPC request stream is a request body and still is: the limit is `limits.max_body_bytes` (at most 1 GiB, 1073741824, per call), and a route's `max_body_bytes` can only lower it, never raise it. Raise `limits.max_body_bytes` for long client or bidi streams. A stream that exceeds the limit fails with 413 `body_too_large`, so no gRPC call can carry more than 1 GiB of request bytes in total.
@@ -105,6 +185,14 @@ python3 -m venv .venv-e2e
 .venv-e2e/bin/python -m pytest tests/integration -q
 ```
 
+`tests/performance/baseline.py` runs the NFR-02/03 profile: a constant request rate (default 1000 requests/s for 900 s over 100 routes) against one local echo upstream through `gatewayd serve`. It needs the release binary, the packages in `tests/integration/requirements.txt` and the load generator [`oha`](https://github.com/hatoo/oha) on `PATH` (or `--oha PATH`):
+
+```sh
+python3 tests/performance/baseline.py --output baseline.json [--rate 1000] [--duration 900] [--routes 100]
+```
+
+It samples `/metrics` every 10 s and writes one JSON file with the raw `oha` output, tool versions, the RSS and open-descriptor trend and the internal `pre_upstream` p99. It is not part of CI. Results are published as measured, pass or fail, and compared against NFR-02/03; nothing is hidden.
+
 CI runs the same steps on Linux amd64 and arm64. Upstream h2c is verified there and on macOS arm64.
 
 Web console: see [apps/web-console/README.md](apps/web-console/README.md) (`pnpm test`, `pnpm test:e2e`). Local console: see [python/local-console/README.md](python/local-console/README.md) (`pytest`, `pnpm test:e2e:local`).
@@ -120,7 +208,9 @@ Web console: see [apps/web-console/README.md](apps/web-console/README.md) (`pnpm
 | `crates/gateway-config/` | Native config parser, compiler and route matcher (no I/O) |
 | `crates/gateway-lua/` | Lua plugin bundles, sandbox and bounded executor (no Pingora) |
 | `crates/gateway-policy/` | JWT (RS256) validation, JWKS parsing and freshness, per-node token buckets (no Pingora, no I/O) |
-| `crates/gateway-runtime/` | Snapshots, capability gate, Pingora request path |
+| `crates/gateway-runtime/` | Snapshots, capability gate, Pingora request path, deadline |
+| `crates/gateway-telemetry/` | Metrics registry and `/metrics` endpoint, access-log line and redaction (no Pingora) |
+| `tests/performance/` | NFR-02/03 baseline load script (not in CI) |
 | `tests/integration/` | End-to-end tests against the release binary |
 | `docs/` | PRD, technical design, ADRs, implementation plan, acceptance matrix, UI and brand specs |
 | `contracts/` | Native config JSON Schema, Lua plugin manifest schema, control/plugin proto |
