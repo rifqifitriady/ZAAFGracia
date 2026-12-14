@@ -1,0 +1,156 @@
+from __future__ import annotations
+
+import hashlib
+import threading
+import uuid
+from pathlib import Path
+
+import psycopg
+import pytest
+
+from gateway_control.store.migrate import Migration, MigrationError, load_migrations, migrate, pending
+
+TABLES = {"deployment_sets", "drafts", "validations", "revisions", "audit_log", "outbox", "role_assignments", "schema_migrations"}
+
+
+def connect(dsn: str) -> psycopg.Connection:
+    return psycopg.connect(dsn, autocommit=True)
+
+
+def test_the_package_ships_0001_initial() -> None:
+    migrations = load_migrations()
+    assert [(m.version, m.name) for m in migrations] == [(1, "initial")]
+    assert len(migrations[0].sha256) == 64
+
+
+def test_fresh_apply_then_rerun_is_a_no_op(empty_database: str) -> None:
+    with connect(empty_database) as conn:
+        assert [m.version for m in pending(conn, load_migrations())] == [1]
+        assert migrate(conn, load_migrations()) == [1]
+        assert migrate(conn, load_migrations()) == []
+        assert pending(conn, load_migrations()) == []
+        tables = {r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")}
+        recorded = conn.execute("SELECT version, name, sha256 FROM schema_migrations").fetchall()
+    assert tables == TABLES
+    assert recorded == [(1, "initial", load_migrations()[0].sha256)]
+
+
+def test_a_changed_migration_is_refused(empty_database: str) -> None:
+    original = load_migrations()
+    tampered = [Migration(1, "initial", original[0].sql + "\n-- edited\n", hashlib.sha256(b"edited").hexdigest())]
+    with connect(empty_database) as conn:
+        migrate(conn, original)
+        with pytest.raises(MigrationError) as error:
+            migrate(conn, tampered)
+        assert error.value.code == "migration_checksum_mismatch"
+        with pytest.raises(MigrationError):
+            pending(conn, tampered)
+
+
+def test_a_failing_migration_rolls_back_alone(empty_database: str) -> None:
+    broken = [*load_migrations(), Migration(2, "broken", "CREATE TABLE later (id int); SELECT 1/0;", "0" * 64)]
+    with connect(empty_database) as conn:
+        with pytest.raises(psycopg.errors.DivisionByZero):
+            migrate(conn, broken)
+        assert [r[0] for r in conn.execute("SELECT version FROM schema_migrations")] == [1]
+        assert conn.execute("SELECT to_regclass('later')").fetchone() == (None,)
+
+
+def test_concurrent_runners_serialise(empty_database: str) -> None:
+    results: list[list[int]] = []
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def runner() -> None:
+        try:
+            with connect(empty_database) as conn:
+                barrier.wait()
+                results.append(migrate(conn, load_migrations()))
+        except BaseException as error:  # noqa: BLE001 - reported below
+            errors.append(error)
+
+    threads = [threading.Thread(target=runner) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert errors == []
+    assert sorted(results) == [[], [1]]
+
+
+def test_load_migrations_reads_a_directory(tmp_path: Path) -> None:
+    (tmp_path / "0002_second.sql").write_text("SELECT 2;")
+    (tmp_path / "0001_first.sql").write_text("SELECT 1;")
+    (tmp_path / "notes.txt").write_text("ignored")
+    assert [m.name for m in load_migrations(tmp_path)] == ["first", "second"]
+
+
+# --- triggers ------------------------------------------------------------------------------------
+
+
+def _set(conn: psycopg.Connection) -> uuid.UUID:
+    row = conn.execute("INSERT INTO deployment_sets (name) VALUES (%s) RETURNING id", (f"s-{uuid.uuid4().hex[:8]}",)).fetchone()
+    assert row is not None
+    conn.execute("INSERT INTO drafts (set_id) VALUES (%s)", (row[0],))
+    return row[0]
+
+
+def _revision(conn: psycopg.Connection, set_id: uuid.UUID, generation: int) -> None:
+    conn.execute(
+        """INSERT INTO revisions (set_id, generation, content_sha256, document, published_by, draft_version)
+           VALUES (%s, %s, %s, %s, 'test', 1)""",
+        (set_id, generation, hashlib.sha256(str(generation).encode()).digest(), b"{}"),
+    )
+
+
+def test_generations_must_be_gapless(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        for wrong in (0, 2):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                _revision(conn, set_id, wrong)
+        _revision(conn, set_id, 1)
+        with pytest.raises(psycopg.errors.CheckViolation):
+            _revision(conn, set_id, 3)
+        with pytest.raises(psycopg.errors.CheckViolation):
+            _revision(conn, set_id, 1)
+        _revision(conn, set_id, 2)
+        other = _set(conn)
+        _revision(conn, other, 1)  # generations are per set
+        assert conn.execute("SELECT generation FROM revisions WHERE set_id = %s ORDER BY 1", (set_id,)).fetchall() == [(1,), (2,)]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE revisions SET published_by = 'mallory'",
+        "DELETE FROM revisions",
+        "TRUNCATE revisions CASCADE",
+        "UPDATE audit_log SET actor = 'mallory'",
+        "DELETE FROM audit_log",
+        "TRUNCATE audit_log",
+    ],
+)
+def test_revisions_and_audit_are_append_only(database: str, statement: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        _revision(conn, set_id, 1)
+        conn.execute(
+            "INSERT INTO audit_log (actor, action, result, request_id) VALUES ('a', 'draft.update', 'ok', %s)",
+            (uuid.uuid4(),),
+        )
+        with pytest.raises(psycopg.errors.RestrictViolation):
+            conn.execute(statement)
+        assert conn.execute("SELECT count(*) FROM revisions").fetchone() == (1,)
+        assert conn.execute("SELECT count(*) FROM audit_log").fetchone() == (1,)
+
+
+def test_one_global_and_one_set_override_per_subject(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        insert = "INSERT INTO role_assignments (subject, set_id, role, granted_by) VALUES ('bob', %s, 'editor', 'root')"
+        conn.execute(insert, (None,))
+        conn.execute(insert, (set_id,))
+        for scope in (None, set_id):
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                conn.execute(insert, (scope,))
