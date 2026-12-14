@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import signal
+import socket
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -111,6 +117,7 @@ def test_serve_starts_uvicorn_with_the_config(database: str, config_for: Any, mo
     monkeypatch.setattr("uvicorn.run", lambda app, **options: seen.update(app=app, **options))
     assert cli.main(["serve", "--config", config_for(database, listen={"address": "127.0.0.1:9471"})]) == 0
     assert (seen["host"], seen["port"], seen["access_log"], seen["ssl_certfile"]) == ("127.0.0.1", 9471, False, None)
+    assert seen["log_config"] is None  # no plain-text uvicorn handlers: library_logs_as_json() owns them
     assert seen["app"].title == "ZAAF Gracia control plane"
 
 
@@ -164,3 +171,105 @@ def test_a_role_without_privileges_is_exit_3_not_1(
     parts = conninfo_to_dict(unprivileged_dsn)
     _assert_database_error(captured.err, "InsufficientPrivilege", str(parts["user"]), str(parts["password"]))
     assert "pending" not in captured.out
+
+
+# --- the real `serve` in a subprocess: every output line is JSON, no DSN part ever appears ------
+
+
+@pytest.fixture
+def serve_role(pg: Any, database: str) -> Iterator[tuple[str, str]]:
+    """(role, DSN) for a login role with DML rights on the migrated `database`."""
+    role, password = "gc_serve_" + uuid.uuid4().hex[:12], "role-secret-" + uuid.uuid4().hex[:8]
+    with pg.admin() as conn:
+        conn.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(sql.Identifier(role), sql.Literal(password)))
+    try:
+        execute(database, sql.SQL("GRANT ALL ON ALL TABLES IN SCHEMA public TO {0}; GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO {0}")
+                .format(sql.Identifier(role)).as_string())
+        yield role, make_conninfo(database, user=role, password=password)
+    finally:
+        with pg.admin() as conn:
+            conn.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s", (role,))
+        execute(database, sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)).as_string())
+        with pg.admin() as conn:
+            conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never an environment proxy
+
+
+def _get(url: str, headers: dict[str, str] | None = None) -> int:
+    try:
+        with _DIRECT.open(urllib.request.Request(url, headers=headers or {}), timeout=15) as response:
+            return int(response.status)
+    except urllib.error.HTTPError as error:
+        error.close()
+        return int(error.code)
+
+
+def _wait_for(condition: Any, seconds: float, what: str) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        time.sleep(0.1)
+    pytest.fail(f"timed out waiting for {what}")
+
+
+def test_real_serve_writes_only_json_lines_and_no_dsn_part(
+    pg: Any, serve_role: tuple[str, str], tmp_path: Path, config_for: Any, token_for: Any
+) -> None:
+    role, dsn = serve_role
+    parts = conninfo_to_dict(dsn)
+    port = _free_port()
+    config = config_for(dsn, listen={"address": f"127.0.0.1:{port}"})
+    out_path, err_path = tmp_path / "serve.out", tmp_path / "serve.err"
+    token = token_for("alice", "gc-admins")
+    base = f"http://127.0.0.1:{port}"
+    with out_path.open("wb") as out, err_path.open("wb") as err:
+        server = subprocess.Popen(
+            [sys.executable, "-m", "gateway_control", "serve", "--config", config], stdout=out, stderr=err, stdin=subprocess.DEVNULL
+        )
+    try:
+
+        def live() -> bool:
+            assert server.poll() is None, err_path.read_text()
+            try:
+                return _get(base + "/health/live") == 200
+            except OSError:
+                return False
+
+        _wait_for(live, 30, "/health/live")
+        assert _get(base + "/health/ready") == 200
+        assert _get(base + "/api/v1/me", token) == 200
+        # Take the database away from the running server: the pool reconnects and fails.
+        with pg.admin() as conn:
+            conn.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
+            conn.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s", (role,))
+        assert _get(base + "/health/ready") == 503
+        assert _get(base + "/api/v1/me", token) == 503
+        _wait_for(lambda: '"event":"database_connect_failed"' in err_path.read_text(), 30, "database_connect_failed")
+        server.send_signal(signal.SIGTERM)
+        # uvicorn shuts down gracefully, then re-raises the signal it captured (`server_stopped` below).
+        assert server.wait(timeout=30) in (0, -signal.SIGTERM)
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait(timeout=10)
+    stdout, stderr = out_path.read_text(), err_path.read_text()
+    records = [json.loads(line) for line in (stdout + stderr).splitlines()]  # every line is JSON
+    assert all(isinstance(r, dict) and {"ts", "level", "event"} <= r.keys() for r in records)
+    events = [r["event"] for r in records]
+    for expected in ("server_started", "listening", "request", "database_connect_failed", "shutting_down", "server_stopped"):
+        assert expected in events, (expected, events)
+    statuses = sorted(r["status"] for r in records if r["event"] == "request")
+    assert statuses == [200, 200, 200, 503, 503]
+    forbidden = [str(parts["host"]), str(parts["user"]), str(parts["password"]), str(parts["dbname"]), f"port {parts['port']}",
+                 ".s.PGSQL", token["Authorization"].split()[1], "Uvicorn", "Traceback", f"127.0.0.1:{port}"]
+    for secret in forbidden:
+        assert secret not in stdout + stderr, secret

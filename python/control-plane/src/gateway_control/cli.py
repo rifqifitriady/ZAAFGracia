@@ -14,6 +14,7 @@ from pathlib import Path
 
 import psycopg
 
+from gateway_control.logs import library_logs_as_json
 from gateway_control.settings import ConfigError, Settings, load_settings
 from gateway_control.store.migrate import MigrationError, load_migrations, migrate, pending
 
@@ -99,17 +100,22 @@ def run_serve(settings: Settings) -> int:
     status = check_schema(settings)
     if status != EXIT_OK:
         return status
-    uvicorn.run(
-        create_app(settings),
-        host=settings.host,
-        port=settings.port,
-        ssl_certfile=str(settings.tls_cert_file) if settings.tls_cert_file else None,
-        ssl_keyfile=str(settings.tls_key_file) if settings.tls_key_file else None,
-        access_log=False,
-        server_header=False,
-        proxy_headers=False,
-        lifespan="on",
-    )
+    # log_config=None: uvicorn installs no plain-text handlers, so its records go through
+    # library_logs_as_json() like every library's. access_log=False: the app's `request` event is
+    # the only request log (spec §9).
+    with library_logs_as_json():
+        uvicorn.run(
+            create_app(settings),
+            host=settings.host,
+            port=settings.port,
+            ssl_certfile=str(settings.tls_cert_file) if settings.tls_cert_file else None,
+            ssl_keyfile=str(settings.tls_key_file) if settings.tls_key_file else None,
+            log_config=None,
+            access_log=False,
+            server_header=False,
+            proxy_headers=False,
+            lifespan="on",
+        )
     return EXIT_OK
 
 
