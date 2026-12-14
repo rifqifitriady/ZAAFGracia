@@ -1,7 +1,7 @@
 //! Configuration generations: what one published configuration owns, how a
 //! new one is prepared, and how retired ones are kept until no request pins
 //! them. The tracker is always the last owner of a retired generation, so the
-//! final drop (which joins Lua executor and JWKS refresh threads) runs on the
+//! final drop (which joins Lua executor threads) runs on the
 //! janitor thread, never on a Pingora worker.
 
 use std::collections::HashSet;
@@ -14,7 +14,6 @@ use gateway_config::{CompiledConfig, Problem};
 use serde_json::json;
 
 use crate::events::{Level, Telemetry, emit};
-use crate::jwks_refresh::JwksRefresher;
 use crate::plugin_step::PluginSet;
 use crate::snapshot::Snapshot;
 
@@ -25,21 +24,17 @@ pub const DRAIN_GRACE: Duration = Duration::from_secs(60);
 /// How often the janitor drops unpinned retired generations.
 pub const JANITOR_TICK: Duration = Duration::from_secs(1);
 
-/// One published configuration and the background work it owns.
+/// One published configuration. JWKS refreshing is not owned here: the
+/// process-wide `JwksRefreshers` serves every live cache.
 pub struct Generation {
     pub snapshot: Arc<Snapshot>,
-    /// Keeps this generation's JWKS caches refreshed (V4). Replaced by the
-    /// process-wide registry in V6b.
-    pub jwks: Option<JwksRefresher>,
 }
 
 impl Generation {
-    /// Wraps a prepared snapshot and starts refreshing its JWKS sources.
+    /// Wraps a prepared snapshot.
     pub fn new(snapshot: Snapshot) -> Self {
-        let jwks = JwksRefresher::start(snapshot.policies().jwks_sources());
         Self {
             snapshot: Arc::new(snapshot),
-            jwks,
         }
     }
 }
@@ -59,19 +54,37 @@ pub struct Prepared {
 }
 
 /// Prepares `config` as generation `generation`. Blocking (file reads, DNS,
-/// Lua compilation): call on a reload thread. V6a rebuilds every per-config
-/// state; V6b carries unchanged state over from `previous`.
+/// Lua compilation): call on a reload thread. Policy state (rate-limit
+/// buckets, JWKS caches) of unchanged policies is carried over from `previous`
+/// (V6b). The Lua executor is shared when the bundle list and the executor
+/// configuration are unchanged; otherwise a new one starts and a `lua_pool`
+/// reset is reported.
 pub fn prepare_generation(
     config: CompiledConfig,
     generation: u64,
     config_dir: &Path,
-    _previous: &Arc<Snapshot>,
+    previous: &Arc<Snapshot>,
 ) -> Result<Prepared, Problem> {
-    let plugins = PluginSet::prepare(&config, config_dir)?.map(Arc::new);
-    let snapshot = Snapshot::prepare(config, generation)?.with_plugins(plugins);
+    let (plugins, lua_replaced) =
+        PluginSet::prepare_after(&config, config_dir, previous.plugins())?;
+    let (snapshot, policy_resets) = Snapshot::prepare_after(config, generation, previous)?;
+    let snapshot = snapshot.with_plugins(plugins.map(Arc::new));
+    let mut resets: Vec<Reset> = policy_resets
+        .into_iter()
+        .map(|r| Reset {
+            kind: r.kind,
+            id: r.policy_id,
+        })
+        .collect();
+    if lua_replaced {
+        resets.push(Reset {
+            kind: "lua_pool",
+            id: "lua_executor".into(),
+        });
+    }
     Ok(Prepared {
         generation: Generation::new(snapshot),
-        resets: Vec::new(),
+        resets,
     })
 }
 
@@ -202,9 +215,13 @@ pub fn spawn_janitor(
                 let any_dropped = !dropped.is_empty();
                 for generation in dropped {
                     let number = generation.snapshot.generation();
-                    // Dropping joins the generation's Lua and JWKS threads. A
-                    // panic there must not end the janitor: nothing would be
-                    // swept again.
+                    // Dropping releases the generation's hold on state it may
+                    // share with others (rate-limit buckets, JWKS caches, the
+                    // Lua executor). It joins a Lua executor's threads only
+                    // when this generation held its last reference; a JWKS
+                    // cache's refresh task ends on its own once the cache is
+                    // gone. A panic there must not end the janitor: nothing
+                    // would be swept again.
                     guarded("generation_drop", || drop(generation));
                     emit(
                         Level::Info,

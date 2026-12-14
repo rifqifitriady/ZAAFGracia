@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use gateway_config::{CompileContext, CompiledConfig, Problem, compile_config, parse_config};
 use gateway_runtime::{
-    Generation, GenerationTracker, Loaded, NoTelemetry, Prepared, ReloadOutcome, Reloader,
-    ReloaderParts, Snapshot, SnapshotStore, Telemetry, Trigger, prepare_generation,
+    Generation, GenerationTracker, JwksRefreshers, Loaded, NoTelemetry, Prepared, ReloadOutcome,
+    Reloader, ReloaderParts, Snapshot, SnapshotStore, Telemetry, Trigger, prepare_generation,
 };
 use serde_json::{Value, json};
 
@@ -74,6 +74,7 @@ fn fixture_full(
         ready: Arc::clone(&ready),
         shutting_down: Arc::clone(&shutting_down),
         initial_sha256: "initial".into(),
+        jwks: JwksRefreshers::start().unwrap(),
     }));
     Fixture {
         reloader,
@@ -405,12 +406,210 @@ fn an_identical_file_publishes_a_new_generation_marked_unchanged() {
     ));
 }
 
+/// `doc()` with a client-IP rate limit `ip` (burst `burst`) bound to the route.
+fn doc_with_limit(burst: u64) -> Value {
+    let mut doc = doc();
+    doc["spec"]["policies"] = json!([{
+        "id": "ip", "kind": "local_rate_limit", "rate_per_second": 1,
+        "burst": burst, "key": "client_ip"
+    }]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["ip"]);
+    doc
+}
+
+/// Records every `state_reset` the reloader reports.
+#[derive(Default)]
+struct ResetLog(Mutex<Vec<(String, String)>>);
+
+impl Telemetry for ResetLog {
+    fn state_reset(&self, kind: &'static str, id: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((kind.to_string(), id.to_string()));
+    }
+}
+
+/// Spends one request of policy `ip` on the active snapshot.
+fn spend(snapshot: &Snapshot) -> bool {
+    use gateway_policy::{Now, RequestFacts};
+    snapshot
+        .policies()
+        .evaluate(
+            &["ip".to_string()],
+            RequestFacts {
+                authorization: &[],
+                client_ip: Some("10.0.0.9".parse().unwrap()),
+            },
+            Now::current(),
+        )
+        .is_ok()
+}
+
+#[test]
+fn a_reload_keeps_the_rate_limit_bucket_of_an_unchanged_policy_and_resets_a_changed_one() {
+    let log = Arc::new(ResetLog::default());
+    let sink = Arc::clone(&log);
+    let f = fixture_full(
+        Box::new(prepare_generation),
+        Duration::from_secs(30),
+        move |_| sink,
+    );
+    // Generation 1 is built from `doc()`; move to a config that has the limit.
+    *f.next.lock().unwrap() = Ok(doc_with_limit(1));
+    assert_eq!(f.reloader.reload(Trigger::Admin, false).result(), "ok");
+    let before = f.store.load();
+    assert!(spend(&before), "burst of 1: the first request passes");
+    assert!(!spend(&before), "and the bucket is now empty");
+    let fingerprint = before.policies().fingerprint("ip");
+    assert!(fingerprint.is_some());
+
+    // Unchanged policy: applied, same fingerprint, same (empty) bucket.
+    match f.reloader.reload(Trigger::Admin, false) {
+        ReloadOutcome::Applied { generation, .. } => assert_eq!(generation, 3),
+        other => panic!("unexpected {other:?}"),
+    }
+    let kept = f.store.load();
+    assert_eq!(kept.policies().fingerprint("ip"), fingerprint);
+    assert!(!spend(&kept), "the bucket survived the reload");
+    assert!(log.0.lock().unwrap().is_empty(), "no state was reset");
+
+    // Changed burst: applied, new fingerprint, fresh bucket, one reset.
+    *f.next.lock().unwrap() = Ok(doc_with_limit(2));
+    match f.reloader.reload(Trigger::Admin, false) {
+        ReloadOutcome::Applied { generation, .. } => assert_eq!(generation, 4),
+        other => panic!("unexpected {other:?}"),
+    }
+    let fresh = f.store.load();
+    assert_ne!(fresh.policies().fingerprint("ip"), fingerprint);
+    assert!(spend(&fresh), "a changed policy starts with a full bucket");
+    assert_eq!(
+        *log.0.lock().unwrap(),
+        [("rate_limit".to_string(), "ip".to_string())]
+    );
+}
+
+/// `doc()` with one Lua plugin bound to the route; `threads` sizes the
+/// executor and `root` holds bundle `tagger`.
+fn doc_with_plugin(root: &Path, threads: u64) -> Value {
+    let mut doc = doc();
+    doc["spec"]["plugin_root"] = json!(root);
+    doc["spec"]["lua_executor"] =
+        json!({"threads": threads, "queue_capacity": 16, "queue_timeout_ms": 1000});
+    doc["spec"]["plugins"] = json!([{"id": "p", "bundle": "tagger", "config": {}}]);
+    doc["spec"]["routes"][0]["plugin_ids"] = json!(["p"]);
+    doc
+}
+
+/// A private temp directory per test: pid, test name and a process-wide
+/// counter, so two tests (or two runs) never share a plugin root.
+fn unique_root(test: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    std::env::temp_dir().join(format!(
+        "gw-reload-{test}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn write_tagger(root: &Path, tag: &str) {
+    let dir = root.join("tagger");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("manifest.json"),
+        json!({
+            "id": "tagger", "version": "0.1.0", "sdk_version": "gateway.lua/v1",
+            "entrypoint": "plugin.lua", "hooks": ["before_upstream"],
+            "capabilities": ["request.headers.write"],
+            "limits": {"max_instructions": 100000, "max_memory_bytes": 8388608,
+                       "max_execution_ms": 10},
+            "config_schema": {"type": "object"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("plugin.lua"),
+        format!(
+            "return {{ before_upstream = function() return {{ request_header_mutations = \
+             {{ {{ op = 'set', name = 'x-tag', values = {{ '{tag}' }} }} }} }} end }}"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_reload_shares_the_lua_executor_until_its_bundles_or_sizing_change() {
+    let root = unique_root("shares-executor");
+    write_tagger(&root, "v1");
+    let log = Arc::new(ResetLog::default());
+    let sink = Arc::clone(&log);
+    let f = fixture_full(
+        Box::new(prepare_generation),
+        Duration::from_secs(30),
+        move |_| sink,
+    );
+    let applied = |f: &Fixture| match f.reloader.reload(Trigger::Admin, false) {
+        ReloadOutcome::Applied { .. } => f.store.load(),
+        other => panic!("unexpected {other:?}"),
+    };
+    // Generation 1 binds no plugin: the first plugin set replaces nothing.
+    *f.next.lock().unwrap() = Ok(doc_with_plugin(&root, 2));
+    let first = applied(&f);
+    assert!(
+        log.0.lock().unwrap().is_empty(),
+        "a first executor is no reset"
+    );
+
+    // Same bundles and sizing: the very same executor, no reset.
+    let same = applied(&f);
+    assert!(
+        same.plugins()
+            .unwrap()
+            .shares_executor_with(first.plugins().unwrap())
+    );
+    assert!(log.0.lock().unwrap().is_empty(), "nothing was reset");
+
+    // Same sizing, changed script: a new executor and one reset.
+    write_tagger(&root, "v2");
+    let rewritten = applied(&f);
+    assert!(
+        !rewritten
+            .plugins()
+            .unwrap()
+            .shares_executor_with(same.plugins().unwrap())
+    );
+    // Changed sizing: another new executor and a second reset.
+    *f.next.lock().unwrap() = Ok(doc_with_plugin(&root, 3));
+    let resized = applied(&f);
+    assert!(
+        !resized
+            .plugins()
+            .unwrap()
+            .shares_executor_with(rewritten.plugins().unwrap())
+    );
+    // Dropping the plugin binding retires the executor: a third reset.
+    *f.next.lock().unwrap() = Ok(doc());
+    let unbound = applied(&f);
+    assert!(unbound.plugins().is_none());
+
+    let expected = ("lua_pool".to_string(), "lua_executor".to_string());
+    assert_eq!(
+        *log.0.lock().unwrap(),
+        [expected.clone(), expected.clone(), expected]
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A telemetry whose post-publish hooks and result hook all panic.
 struct PanickingTelemetry;
 
 impl Telemetry for PanickingTelemetry {
     fn reload_result(&self, _result: &'static str) {
         panic!("reload_result exploded")
+    }
+    fn state_reset(&self, _kind: &'static str, _id: &str) {
+        panic!("state_reset exploded")
     }
     fn config_published(&self, _config: &CompiledConfig) {
         panic!("config_published exploded")
@@ -434,6 +633,15 @@ fn panicking_telemetry_hooks_do_not_stop_a_reload_or_the_next_one() {
     // The reload lock is free and the next reload runs.
     assert_eq!(f.reloader.reload(Trigger::Signal, true).result(), "ok");
     assert_eq!(f.store.load().generation(), 3);
+    // A reload that resets state (a changed rate limit) calls the panicking
+    // `state_reset` hook: still applied, and the next reload still runs.
+    *f.next.lock().unwrap() = Ok(doc_with_limit(1));
+    assert_eq!(f.reloader.reload(Trigger::Signal, true).result(), "ok");
+    *f.next.lock().unwrap() = Ok(doc_with_limit(2));
+    assert_eq!(f.reloader.reload(Trigger::Signal, true).result(), "ok");
+    assert_eq!(f.store.load().generation(), 5);
+    assert_eq!(f.reloader.reload(Trigger::Signal, true).result(), "ok");
+    assert_eq!(f.store.load().generation(), 6);
 }
 
 #[test]
@@ -462,6 +670,7 @@ fn a_panic_outside_prepare_is_internal_and_the_next_reload_runs() {
         ready: Arc::new(AtomicBool::new(true)),
         shutting_down: Arc::new(AtomicBool::new(false)),
         initial_sha256: "initial".into(),
+        jwks: JwksRefreshers::start().unwrap(),
     });
     assert_eq!(reloader.reload(Trigger::Signal, true).result(), "internal");
     assert_eq!(reloader.last().unwrap().result, "internal");
