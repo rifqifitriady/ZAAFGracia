@@ -1,0 +1,185 @@
+/*
+ * Read-only data inside a card (Configuration, Gateways, Activity): plain tables, fact lists, tabs.
+ * Existing tokens only; rows are separated like the Overview change list.
+ */
+.stack {
+  display: grid;
+  gap: var(--space-5);
+  min-width: 0;
+}
+.pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-5);
+  align-items: start;
+}
+.quiet {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.lead {
+  margin: 0;
+  font-weight: 500;
+}
+.stack p {
+  margin: 0;
+}
+.actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+/* Tables scroll sideways on a narrow screen instead of hiding columns. */
+.tableWrap {
+  overflow-x: auto;
+  min-width: 0;
+}
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.table caption {
+  text-align: left;
+  font-weight: 600;
+  font-size: 15px;
+  padding-bottom: var(--space-2);
+}
+.table th,
+.table td {
+  text-align: left;
+  vertical-align: top;
+  padding: var(--space-3) var(--space-4) var(--space-3) 0;
+  border-top: 1px solid var(--color-border);
+  overflow-wrap: anywhere;
+}
+.table thead th {
+  border-top: 0;
+  padding-top: 0;
+  color: var(--color-muted);
+  font-weight: 500;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.table tbody th {
+  font-weight: 500;
+}
+.value {
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+/* Label / value facts, in a responsive grid. */
+.facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: var(--space-3) var(--space-6);
+  margin: 0;
+}
+.facts div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.facts dt {
+  color: var(--color-muted);
+  font-size: 13px;
+}
+.facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Pointer + message lists (problems, restart-required changes). */
+.list {
+  margin: 0;
+  padding-left: var(--space-5);
+  display: grid;
+  gap: var(--space-1);
+  font-size: 14px;
+}
+.list code {
+  overflow-wrap: anywhere;
+}
+.subheading {
+  font-size: 15px;
+  margin-bottom: var(--space-2);
+}
+
+/* Tabs: the segmented pill look (Segmented), driven by React Aria's selection state. */
+.tabList {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-bottom: var(--space-5);
+  padding: var(--space-1);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+}
+.tab {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-pill);
+  color: var(--color-muted);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+.tab[data-hovered] {
+  color: var(--color-ink);
+  background: var(--color-surface-subtle);
+}
+.tab[data-selected] {
+  background: var(--color-primary);
+  color: var(--color-on-dark);
+}
+.tab[data-focus-visible] {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+}
+.tabPanel {
+  outline: none;
+}
+.tabPanel[data-focus-visible] {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+  border-radius: var(--radius-card);
+}
+
+/* Dialog extras: the restart choice, the password field and the live progress line. */
+.dialogSection {
+  display: grid;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+.progress {
+  margin: 0 0 var(--space-4);
+  font-weight: 500;
+}
+.progress:empty {
+  margin: 0;
+}
+.error {
+  margin: 0 0 var(--space-4);
+  color: var(--color-danger);
+  font-weight: 500;
+}
+.error:empty {
+  margin: 0;
+}
+
+@media (max-width: 767px) {
+  .pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
