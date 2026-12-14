@@ -81,6 +81,23 @@ function Today() {
  * It never claims a state it does not have: before the first answer it says it is checking (or, when
  * that request failed, that the state is unknown), and a stale answer loses its colour.
  */
+/**
+ * True when zaaf-console runs with --admin-socket: the runtime answer has a snapshot, or before that
+ * answer, the console did not say "not configured" at start.
+ */
+function useApplyMode(): boolean {
+  const runtime = useRuntime();
+  const session = useLocalSession();
+  if (!runtime || !session) return false;
+  if (runtime.response) return runtime.response.runtime !== null;
+  return session.context.capabilities.apply.reason !== 'not_configured';
+}
+
+/** Without --admin-socket, the U2 line (VERBATIM); in apply mode the gateway may well be running. */
+function LocalWorkspaceContext() {
+  return <>{useApplyMode() ? strings.local.workspaceContextApply : strings.local.workspaceContext}</>;
+}
+
 function RuntimeBadge() {
   const runtime = useRuntime();
   const session = useLocalSession();
@@ -133,7 +150,7 @@ export function Header({ onOpenMenu }: { onOpenMenu: () => void }) {
           <span className="visually-hidden">{strings.nav.openMenu}</span>
         </button>
         <div className={styles.context}>
-          <p className={styles.workspace}>{local ? strings.local.workspaceContext : strings.workspaceContext}</p>
+          <p className={styles.workspace}>{local ? <LocalWorkspaceContext /> : strings.workspaceContext}</p>
           <div className={styles.badges}>
             <Today />
             <Badge tone="primary">{local ? strings.local.localDraft : strings.status.example}</Badge>

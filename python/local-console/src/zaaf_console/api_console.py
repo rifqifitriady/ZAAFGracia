@@ -1,4 +1,8 @@
-"""Console API: context, draft (ETag / If-Match), validate, explain and diff."""
+"""Console API: context, draft (ETag / If-Match), validate, explain and diff.
+
+The diff base is `services.base`: the --config file, or in apply mode the applied revision (Apply, Rollback
+and Adopt move it). Apply mode also adds `restart_required` to the diff and the Apply capability to /context.
+"""
 
 from __future__ import annotations
 
@@ -16,6 +20,8 @@ from zaaf_console.drafts import MAX_DOCUMENT_BYTES, VersionConflict
 from zaaf_console.files import parse_json
 from zaaf_console.gatewayd import ExplainInput, GatewaydError, GatewaydResult
 from zaaf_console.problems import Problem
+from zaaf_console.restart_check import restart_required
+from zaaf_console.runtime import apply_capability
 from zaaf_console.sessions import Session
 
 router = APIRouter(prefix="/api/console", dependencies=[Depends(active_session)])
@@ -64,7 +70,7 @@ def etag(version: int) -> str:
     return f'"{version}"'
 
 
-async def _read_bounded(request: Request, limit: int, too_large: Callable[[], Problem]) -> bytes:
+async def read_bounded(request: Request, limit: int, too_large: Callable[[], Problem]) -> bytes:
     declared = request.headers.get("content-length")
     if declared is not None and declared.isdigit() and int(declared) > limit:
         raise too_large()
@@ -102,12 +108,14 @@ def _validation(version: int, result: GatewaydResult) -> dict[str, Any]:
 
 
 @router.get("/context")
-def context(session: Annotated[Session, Depends(active_session)]) -> dict[str, Any]:
+async def context(request: Request, session: Annotated[Session, Depends(active_session)]) -> dict[str, Any]:
+    svc = services(request)
+    snapshot = await svc.apply.runtime.snapshot() if svc.apply is not None else None
     return {
         "mode": "local",
         "source": "file",
-        "runtime_connected": False,
-        "capabilities": {"validate": True, "explain": True, "apply": False},
+        "runtime_connected": bool(snapshot and snapshot["reachable"] and snapshot["ready"]),
+        "capabilities": {"validate": True, "explain": True, "apply": apply_capability(snapshot)},
         "user": session.username,
     }
 
@@ -117,7 +125,7 @@ async def get_draft(request: Request, response: Response) -> dict[str, Any]:
     svc = services(request)
     draft = svc.drafts.get()
     response.headers["ETag"] = etag(draft.version)
-    return {"version": draft.version, "draft": draft.document, "base": svc.settings.base}
+    return {"version": draft.version, "draft": draft.document, "base": svc.base.get()}
 
 
 @router.put("/draft")
@@ -125,7 +133,7 @@ async def put_draft(request: Request, response: Response) -> dict[str, Any]:
     if_match = request.headers.get("if-match")
     if if_match is None:
         raise Problem(428, "precondition_required", "Send If-Match with the draft version you edited.")
-    body = await _read_bounded(request, MAX_DOCUMENT_BYTES, _draft_too_large)
+    body = await read_bounded(request, MAX_DOCUMENT_BYTES, _draft_too_large)
     try:
         document = parse_json(body)  # refuses NaN and Infinity; ValueError covers bad UTF-8 and bad JSON
     except (ValueError, RecursionError):
@@ -169,7 +177,7 @@ async def validate(request: Request) -> dict[str, Any]:
 @router.post("/explain")
 async def explain(request: Request) -> dict[str, Any]:
     # The body is read here, not declared as a parameter: FastAPI would parse it before the session gate runs.
-    raw = await _read_bounded(request, MAX_EXPLAIN_BYTES, _explain_too_large)
+    raw = await read_bounded(request, MAX_EXPLAIN_BYTES, _explain_too_large)
     try:
         body = ExplainBody.model_validate_json(raw)
     except ValidationError as error:
@@ -204,8 +212,12 @@ async def explain(request: Request) -> dict[str, Any]:
 async def get_diff(request: Request) -> dict[str, Any]:
     svc = services(request)
     draft = svc.drafts.get()
+    base = svc.base.get()
     try:
-        changes = diff(svc.settings.base, draft.document)
+        changes = diff(base, draft.document)
     except RecursionError:
         raise Problem(500, "diff_failed", "The changes could not be compared.") from None
-    return {"version": draft.version, "changes": changes}
+    body: dict[str, Any] = {"version": draft.version, "changes": changes}
+    if svc.apply is not None:
+        body["restart_required"] = restart_required(base, draft.document)
+    return body

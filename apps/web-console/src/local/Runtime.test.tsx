@@ -3,16 +3,20 @@ import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api/client';
 import type { RuntimeResponse } from '../api/types';
-import { DraftProvider } from '../draft/DraftProvider';
+import { DraftProvider, useDraft } from '../draft/DraftProvider';
+import { loadExampleConfig } from '../draft/example';
 import { fakeApi, runtimeResponse } from '../test/fakeApi';
 import { RUNTIME_POLL_MS, RuntimeProvider, RUNTIME_STALE_MS, useRuntime, useRuntimePolling } from './Runtime';
 
 let current: ReturnType<typeof useRuntime> = null;
+let draftState: ReturnType<typeof useDraft> | null = null;
 
 function Probe() {
   const runtime = useRuntime();
+  const draft = useDraft();
   useEffect(() => {
     current = runtime;
+    draftState = draft;
   });
   return null;
 }
@@ -214,6 +218,55 @@ describe('runtime provider', () => {
     expect(current?.restarted).toBe(true);
     await wait(RUNTIME_STALE_MS);
     expect(current?.restarted).toBe(false);
+  });
+
+  describe('when the applied revision moves outside this tab (final review I3)', () => {
+    const applied = (seq: number, sha = String(seq).repeat(64).slice(0, 64)) =>
+      runtimeResponse({ applied: { seq, sha256: sha, status: 'ok', applied_at_ms: 1, history_id: null } });
+
+    it('rebases the draft on the server base, once per change, and keeps the draft itself', async () => {
+      const api = fakeApi();
+      api.getRuntime.mockResolvedValue(applied(2));
+      const { wait } = setup(api, 1);
+      await wait(0);
+      expect(api.getDraft).not.toHaveBeenCalled(); // the first answer: the base came from the server already
+      const before = draftState!.draft;
+      // Another tab applied a configuration that differs from this tab's draft.
+      const moved = loadExampleConfig();
+      moved.spec.routes = moved.spec.routes.slice(1);
+      api.getDraft.mockResolvedValue({ version: 7, draft: moved, base: moved });
+      api.getRuntime.mockResolvedValue(applied(3));
+      await wait(RUNTIME_POLL_MS);
+      expect(api.getDraft).toHaveBeenCalledTimes(1);
+      expect(draftState!.base).toEqual(moved);
+      expect(draftState!.draft).toEqual(before);
+      expect(draftState!.dirty).toBe(true);
+      await wait(RUNTIME_POLL_MS * 2);
+      expect(api.getDraft).toHaveBeenCalledTimes(1);
+    });
+
+    it('also follows a new sha256 under the same seq, and retries on the next poll after a failure', async () => {
+      const api = fakeApi();
+      api.getRuntime.mockResolvedValue(applied(2, 'a'.repeat(64)));
+      const { wait } = setup(api, 1);
+      await wait(0);
+      api.getDraft.mockRejectedValueOnce(new Error('offline'));
+      api.getRuntime.mockResolvedValue(applied(2, 'b'.repeat(64)));
+      await wait(RUNTIME_POLL_MS);
+      expect(api.getDraft).toHaveBeenCalledTimes(1);
+      await wait(RUNTIME_POLL_MS);
+      expect(api.getDraft).toHaveBeenCalledTimes(2);
+      await wait(RUNTIME_POLL_MS);
+      expect(api.getDraft).toHaveBeenCalledTimes(2);
+    });
+
+    it('does nothing without --admin-socket', async () => {
+      const api = fakeApi();
+      api.getRuntime.mockResolvedValue({ apply: { enabled: false, reason: 'not_configured' }, runtime: null });
+      const { wait } = setup(api, 1);
+      await wait(RUNTIME_POLL_MS * 3);
+      expect(api.getDraft).not.toHaveBeenCalled();
+    });
   });
 
   it('rebases the draft on the server base', async () => {

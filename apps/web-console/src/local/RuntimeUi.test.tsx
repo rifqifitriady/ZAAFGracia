@@ -5,6 +5,9 @@ import type { RuntimeFlags, RuntimeResponse } from '../api/types';
 import { RUNTIME_STALE_MS } from './Runtime';
 import { fakeApi, LOCAL_CONTEXT, runtimeResponse } from '../test/fakeApi';
 import { renderApp } from '../test/renderApp';
+import { strings } from '../i18n/strings';
+
+const FILE_AHEAD = strings.banners.fileAhead;
 
 const APPLY_CONTEXT = { ...LOCAL_CONTEXT, capabilities: { ...LOCAL_CONTEXT.capabilities, apply: { enabled: true, reason: null } } };
 
@@ -31,6 +34,26 @@ describe('runtime state in the console', () => {
     renderApp('/', applyApi());
     expect(await screen.findByText('Gateway ready')).toBeInTheDocument();
     expect(screen.queryByText('Gateway not running')).toBeNull();
+  });
+
+  it('never says "gateway not running" in apply mode, before or after the first runtime answer (final review I4)', async () => {
+    const api = applyApi();
+    let answer: (response: RuntimeResponse) => void = () => {};
+    api.getRuntime.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+    renderApp('/', api);
+    expect(await screen.findByText('Local console · source: file · apply through the admin socket')).toBeInTheDocument();
+    expect(screen.queryByText('Local console · source: file · gateway not running')).toBeNull();
+    await act(async () => answer(runtimeResponse()));
+    expect(await screen.findByText('Gateway ready')).toBeInTheDocument();
+    expect(screen.getByText('Local console · source: file · apply through the admin socket')).toBeInTheDocument();
+    expect(screen.queryByText(/gateway not running/i)).toBeNull();
+  });
+
+  it('keeps the U2 line exactly when the runtime answer says Apply is not configured', async () => {
+    const api = applyApi();
+    api.getRuntime.mockResolvedValue({ apply: { enabled: false, reason: 'not_configured' }, runtime: null });
+    renderApp('/', api);
+    expect(await screen.findByText('Local console · source: file · gateway not running')).toBeInTheDocument();
   });
 
   it.each([
@@ -88,12 +111,33 @@ describe('runtime state in the console', () => {
     renderApp('/', applyApi({ restart_pending: true, file_ahead_of_runtime: true }));
     const notice = await screen.findByText('A written configuration waits for a gateway restart.');
     expect(notice.closest('[role="status"]')).toHaveAttribute('aria-live', 'polite');
-    expect(screen.queryByText('The live file is ahead of what the gateway runs.')).toBeNull();
+    expect(screen.queryByText(FILE_AHEAD)).toBeNull();
   });
 
   it('shows the file-ahead notice when nothing else is pending', async () => {
     renderApp('/', applyApi({ file_ahead_of_runtime: true }));
-    expect(await screen.findByText('The live file is ahead of what the gateway runs.')).toBeInTheDocument();
+    expect(await screen.findByText(FILE_AHEAD)).toBeInTheDocument();
+  });
+
+  it('gives live_file_mismatch its recovery steps: reload or restart gatewayd, adopting alone does not help (contract §8)', async () => {
+    const api = applyApi({ file_ahead_of_runtime: true });
+    api.getRuntime.mockResolvedValue(
+      runtimeResponse({ flags: { ...runtimeResponse().runtime!.flags, file_ahead_of_runtime: true, in_sync: false } }, {
+        enabled: false,
+        reason: 'live_file_mismatch',
+      }),
+    );
+    renderApp('/', api);
+    const banner = await screen.findByText(FILE_AHEAD);
+    expect(banner.textContent).toMatch(/Reload or restart gatewayd/);
+    expect(banner.textContent).toMatch(/Adopting alone does not fix this/);
+    // No Adopt button: adopting cannot fix this state.
+    expect(screen.queryByRole('button', { name: 'Adopt live file' })).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Apply' })).toHaveAccessibleDescription(
+        'The gateway is not running the live file. Reload or restart gatewayd; adopting alone does not fix this.',
+      ),
+    );
   });
 
   it('announces an inconsistent state as an alert', async () => {
@@ -261,7 +305,7 @@ describe('runtime answers of the U3a server (Task 5 B, D)', () => {
       expect(screen.getByRole('button', { name: 'Apply' })).toHaveAccessibleDescription('An apply, rollback or adopt is running.'),
     );
     expect(screen.queryByText('The live file was changed outside the console.')).toBeNull();
-    expect(screen.queryByText('The live file is ahead of what the gateway runs.')).toBeNull();
+    expect(screen.queryByText(FILE_AHEAD)).toBeNull();
   });
 
   it('keeps "Gateway restarted" after the one snapshot that reported it (D4)', async () => {

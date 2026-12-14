@@ -683,8 +683,11 @@ dependencies = [
  "gateway-config",
  "gateway-runtime",
  "gateway-telemetry",
+ "httparse",
+ "openssl",
  "pingora",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

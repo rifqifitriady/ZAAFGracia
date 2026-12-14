@@ -25,12 +25,13 @@ pub struct JwksSource {
 }
 
 /// One policy's runtime state and the fingerprint of the settings it was
-/// built from. A later reload (V6) can keep the state of a policy whose id and
-/// fingerprint are unchanged and rebuild the others.
+/// built from. A reload keeps (shares) the state of a policy whose id and
+/// fingerprint are unchanged and rebuilds the others; see
+/// `PolicySet::carry_over`.
 #[derive(Debug)]
 struct Prepared {
     fingerprint: u64,
-    state: PolicyState,
+    state: Arc<PolicyState>,
 }
 
 #[derive(Debug)]
@@ -91,50 +92,96 @@ pub fn policy_fingerprint(policy: &Policy) -> u64 {
     hasher.finish()
 }
 
+/// A policy whose runtime state a reload rebuilt because its settings
+/// changed. `kind` is `rate_limit` or `jwks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateReset {
+    pub kind: &'static str,
+    pub policy_id: String,
+}
+
+/// Fresh runtime state for one policy; `None` when its `jwks_url` does not
+/// parse (`compile_config` rejects those, so this is defensive).
+fn build_state(policy: &Policy) -> Option<PolicyState> {
+    Some(match policy {
+        Policy::Jwt(jwt) => PolicyState::Jwt {
+            rules: JwtRules {
+                issuer: jwt.issuer.clone(),
+                audience: jwt.audience.clone(),
+                clock_skew: Duration::from_secs(jwt.clock_skew_seconds),
+            },
+            source: JwksSource {
+                policy_id: jwt.id.clone(),
+                url: parse_jwks_url(&jwt.jwks_url)?,
+                refresh: Duration::from_secs(jwt.refresh_seconds),
+                cache: Arc::new(JwksCache::new(jwt.refresh_seconds, jwt.max_stale_seconds)),
+            },
+        },
+        Policy::LocalRateLimit(limit) => PolicyState::RateLimit {
+            key: limit.key,
+            limiter: RateLimiter::new(limit.rate_per_second, limit.burst),
+        },
+    })
+}
+
 impl PolicySet {
     /// Builds state for every policy of a compiled configuration (whose
     /// `jwks_url`s and route bindings `compile_config` already validated).
     pub fn new(policies: &[Policy]) -> Self {
-        let by_id = policies
-            .iter()
-            .filter_map(|policy| {
-                let state = match policy {
-                    Policy::Jwt(jwt) => PolicyState::Jwt {
-                        rules: JwtRules {
-                            issuer: jwt.issuer.clone(),
-                            audience: jwt.audience.clone(),
-                            clock_skew: Duration::from_secs(jwt.clock_skew_seconds),
+        Self::carry_over(policies, None).0
+    }
+
+    /// Builds state for `policies`, sharing the state of every policy whose
+    /// id and settings fingerprint are unchanged in `previous` (buckets and
+    /// JWKS caches survive the reload, and old and new generations use the
+    /// same ones). A changed policy gets fresh state and one `StateReset`.
+    /// New policies start fresh without a reset; removed ones are dropped.
+    pub fn carry_over(
+        policies: &[Policy],
+        previous: Option<&PolicySet>,
+    ) -> (Self, Vec<StateReset>) {
+        let mut resets = Vec::new();
+        let mut by_id = HashMap::new();
+        for policy in policies {
+            let id = policy.id().to_string();
+            let fingerprint = policy_fingerprint(policy);
+            if let Some(prev) = previous.and_then(|p| p.by_id.get(&id)) {
+                if prev.fingerprint == fingerprint {
+                    by_id.insert(
+                        id,
+                        Prepared {
+                            fingerprint,
+                            state: Arc::clone(&prev.state),
                         },
-                        source: JwksSource {
-                            policy_id: jwt.id.clone(),
-                            url: parse_jwks_url(&jwt.jwks_url)?,
-                            refresh: Duration::from_secs(jwt.refresh_seconds),
-                            cache: Arc::new(JwksCache::new(
-                                jwt.refresh_seconds,
-                                jwt.max_stale_seconds,
-                            )),
-                        },
+                    );
+                    continue;
+                }
+                resets.push(StateReset {
+                    kind: match policy {
+                        Policy::Jwt(_) => "jwks",
+                        Policy::LocalRateLimit(_) => "rate_limit",
                     },
-                    Policy::LocalRateLimit(limit) => PolicyState::RateLimit {
-                        key: limit.key,
-                        limiter: RateLimiter::new(limit.rate_per_second, limit.burst),
+                    policy_id: id.clone(),
+                });
+            }
+            if let Some(state) = build_state(policy) {
+                by_id.insert(
+                    id,
+                    Prepared {
+                        fingerprint,
+                        state: Arc::new(state),
                     },
-                };
-                let prepared = Prepared {
-                    fingerprint: policy_fingerprint(policy),
-                    state,
-                };
-                Some((policy.id().to_string(), prepared))
-            })
-            .collect();
-        Self { by_id }
+                );
+            }
+        }
+        (Self { by_id }, resets)
     }
 
     /// Every JWT policy's JWKS source.
     pub fn jwks_sources(&self) -> Vec<JwksSource> {
         self.by_id
             .values()
-            .filter_map(|prepared| match &prepared.state {
+            .filter_map(|prepared| match prepared.state.as_ref() {
                 PolicyState::Jwt { source, .. } => Some(source.clone()),
                 PolicyState::RateLimit { .. } => None,
             })
@@ -160,13 +207,13 @@ impl PolicySet {
         let mut identity = None;
         for id in policy_ids {
             let prepared = self.by_id.get(id).ok_or(Rejection::InvalidToken)?;
-            if let PolicyState::Jwt { rules, source } = &prepared.state {
+            if let PolicyState::Jwt { rules, source } = prepared.state.as_ref() {
                 identity = Some(check_jwt(id, rules, source, request, now)?);
             }
         }
         for id in policy_ids {
             if let Some(PolicyState::RateLimit { key, limiter }) =
-                self.by_id.get(id).map(|p| &p.state)
+                self.by_id.get(id).map(|p| p.state.as_ref())
             {
                 let key = match key {
                     RateLimitKey::ClientIp => request

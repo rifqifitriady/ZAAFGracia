@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 ABSOLUTE_LIFETIME_SECONDS = 8 * 60 * 60
 IDLE_TIMEOUT_SECONDS = 30 * 60
+REAUTH_WINDOW_SECONDS = 10 * 60
 
 
 @dataclass
@@ -18,6 +19,8 @@ class Session:
     username: str
     created_at: float
     last_seen: float
+    # Last password check after sign-in (Apply / Rollback re-auth); sign-in itself counts as one.
+    reauth_at: float | None = None
 
 
 class SessionStore:
@@ -56,6 +59,18 @@ class SessionStore:
                 return None
             session.last_seen = now
             return session
+
+    def reauth_due(self, session: Session) -> bool:
+        """True when Apply or Rollback must ask for the password again (10 min since the last check)."""
+        with self._lock:
+            last = max(session.created_at, session.reauth_at or 0.0)
+        return self._clock() - last >= REAUTH_WINDOW_SECONDS
+
+    def mark_reauth(self, session_id: str) -> None:
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is not None:
+                session.reauth_at = self._clock()
 
     def delete(self, session_id: str) -> None:
         with self._lock:
