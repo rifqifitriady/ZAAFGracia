@@ -57,13 +57,29 @@ async function expectNoAxeViolations(page: Page) {
   expect(results.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(' ')).join(', ')}`)).toEqual([]);
 }
 
-test('live traffic appears on the overview (V7)', async ({ page }) => {
+/**
+ * The first sign-in, safe to run again. Playwright retries a failed serial group from its first test on the
+ * same server state, where the default password was already changed; so when `admin123` is refused, an
+ * earlier attempt changed it and the new password is used.
+ */
+async function signInFirstTime(page: Page) {
   await signIn(page, 'admin123');
-  await page.getByLabel('Current password', { exact: true }).fill('admin123');
-  await page.getByLabel('New password', { exact: true }).fill(NEW_PASSWORD);
-  await page.getByLabel('Repeat the new password', { exact: true }).fill(NEW_PASSWORD);
-  await page.getByRole('button', { name: 'Change password' }).click();
+  const mustChange = page.getByLabel('Current password', { exact: true });
+  const refused = page.getByRole('alert').filter({ hasText: 'Incorrect username or password.' });
+  await expect(mustChange.or(refused)).toBeVisible();
+  if (await refused.isVisible()) {
+    await signIn(page, NEW_PASSWORD);
+  } else {
+    await mustChange.fill('admin123');
+    await page.getByLabel('New password', { exact: true }).fill(NEW_PASSWORD);
+    await page.getByLabel('Repeat the new password', { exact: true }).fill(NEW_PASSWORD);
+    await page.getByRole('button', { name: 'Change password' }).click();
+  }
   await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
+}
+
+test('live traffic appears on the overview (V7)', async ({ page }) => {
+  await signInFirstTime(page);
 
   const traffic = generateTraffic();
   try {
@@ -77,11 +93,11 @@ test('live traffic appears on the overview (V7)', async ({ page }) => {
     await expect(down.getByRole('cell').nth(3)).toHaveText('0.0%');
     await expectNoAxeViolations(page);
     await page.screenshot({ path: 'test-results/traffic/overview.png', fullPage: true });
+    // On a retry the charts already have data and appear at once, so wait until this run has sent both kinds.
+    await expect.poll(() => traffic.statuses.includes(200) && traffic.statuses.includes(502), { timeout: 15_000 }).toBe(true);
   } finally {
     await traffic.stop();
   }
-  expect(traffic.statuses).toContain(200);
-  expect(traffic.statuses).toContain(502);
 });
 
 test('the traffic map draws the measured numbers on its edges', async ({ page }) => {

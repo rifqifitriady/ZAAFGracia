@@ -16,12 +16,15 @@ export default defineConfig({
   // The budget is a ceiling: a passing test takes as long as before.
   timeout: 120_000,
   expect: { timeout: 15_000 },
-  // The traffic is time-dependent: one retry on CI only (the first test changes the password, so a retry
-  // of a later test still needs it, which `serial` mode handles by retrying the whole group).
+  // The traffic is time-dependent: one retry on CI only. In `serial` mode a retry reruns the whole group from
+  // its first test on the same server state, where the default password is already changed. The first test
+  // therefore signs in with the new password when `admin123` is refused (signInFirstTime), so a retry can pass.
   retries: process.env.CI ? 1 : 0,
   forbidOnly: !!process.env.CI,
   reporter: process.env.CI ? [['list'], ['html', { open: 'never', outputFolder: 'playwright-report/traffic' }]] : 'list',
   use: {
+    // A missing element fails in 15 s, not after the whole 120 s test budget.
+    actionTimeout: 15_000,
     baseURL: 'http://127.0.0.1:8092',
     trace: 'retain-on-failure',
   },
