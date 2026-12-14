@@ -6,6 +6,7 @@ that no request is ever replayed (README "Upstream health")."""
 from __future__ import annotations
 
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -13,8 +14,9 @@ import httpx
 import pytest
 
 from conftest import backend, make_config
+from pki import TestCa
 from test_telemetry import sample, scrape_until
-from upstreams import ControlledServer
+from upstreams import ControlledServer, HangServer
 
 HOST = {"host": "api.localhost"}
 
@@ -311,3 +313,181 @@ def test_post_and_patch_are_never_replayed(start_gateway, controlled, port):
     assert [r.status_code for r in refused] == [503] * 4
     assert {r.json()["code"] for r in refused} == {"no_healthy_upstream"}
     assert (broken.requests(), healthy.requests()) == before
+
+
+def test_a_hanging_endpoint_is_marked_unhealthy_without_delaying_other_probes(start_gateway, controlled, port):
+    slow, steady = controlled("slow"), controlled("steady")
+    slow.set("hang")
+    steady.set("down")
+    probe = {"interval_ms": 1000, "timeout_ms": 1000, "unhealthy_threshold": 1, "healthy_threshold": 1, "path": "/healthz"}
+    gw = start_gateway(
+        make_config(
+            port,
+            [with_health(backend("slow", slow.address), active=probe), with_health(backend("steady", steady.address), active=probe)],
+        )
+    )
+    scrape_until(gw, lambda t: gauge(t, "slow", slow.address) == 0.0 and gauge(t, "steady", steady.address) == 0.0)
+    ejected = wait_for(lambda: events(gw, "endpoint_ejected", endpoint=slow.address))
+    assert ejected[0]["cause"] == "timeout"
+    steady.set("ok")
+    started = time.monotonic()
+    scrape_until(gw, lambda t: gauge(t, "steady", steady.address) == 1.0)
+    # About 1 s (the interval, jittered) if the hanging probes delay nothing; the hanging endpoint
+    # holds its probes for 1 s each. The bound is loose for a loaded runner.
+    assert time.monotonic() - started <= 10.0, "the hanging probes did not delay the other backend's schedule"
+    count_series = 'gatewayd_upstream_probe_duration_seconds_count{backend="slow"}'
+    text = scrape_until(gw, lambda t: (sample(t, count_series) or 0) >= 2)
+    count = sample(text, count_series)
+    total = sample(text, 'gatewayd_upstream_probe_duration_seconds_sum{backend="slow"}')
+    assert total / count == pytest.approx(1.0, abs=0.01), "a timed-out probe is observed at its timeout"
+    assert sample(text, 'gatewayd_upstream_probes_total{backend="slow",result="failure"}') >= 2
+    assert slow.max_hangs <= 1, "probes of one endpoint never overlap"
+
+
+def test_at_most_64_probes_run_at_once(start_gateway, echo, port):
+    hang = HangServer()
+    try:
+        probe = {"interval_ms": 5000, "timeout_ms": 5000, "unhealthy_threshold": 1, "path": "/healthz"}
+        many = [with_health(backend(f"b{i}", hang.address), active=probe) for i in range(100)]
+        gw = start_gateway(make_config(port, [backend("good", echo().address), *many]))
+        # The first probes start within 5 s and each holds its slot for 5 s, so the bound is
+        # reached in the first round; a second round follows.
+        assert wait_for(lambda: hang.max_open >= 64, timeout=30)
+        time.sleep(6)
+        assert hang.max_open == 64, hang.max_open
+        # The gateway keeps serving while every probe slot is taken.
+        with httpx.Client(timeout=10) as client:
+            assert get(client, gw, "/api/x").status_code == 200
+    finally:
+        hang.close()
+
+
+def p99(samples: list[float]) -> float:
+    ordered = sorted(samples)
+    return ordered[max(0, int(len(ordered) * 0.99) - 1)]
+
+
+def route_latencies(gw, n: int = 300) -> list[float]:
+    latencies = []
+    with httpx.Client(timeout=10) as client:
+        get(client, gw, "/api/warm")
+        for i in range(n):
+            started = time.perf_counter()
+            response = get(client, gw, f"/api/{i}")
+            latencies.append(time.perf_counter() - started)
+            assert response.status_code == 200, response.text
+    return latencies
+
+
+def test_a_fully_ejected_backend_with_hanging_probes_does_not_starve_a_healthy_route(start_gateway, echo, port):
+    up = echo()
+    hang = HangServer()
+    try:
+        gw = start_gateway(make_config(port, [backend("good", up.address)]))
+        baseline = p99(route_latencies(gw))
+        # Route B on a backend of 64 endpoints that all hang: their probes hold every probe slot.
+        probe = {"interval_ms": 5000, "timeout_ms": 5000, "unhealthy_threshold": 1, "path": "/healthz"}
+        config = make_config(port, [backend("good", up.address), with_health(backend("bad", *([hang.address] * 64)), active=probe)])
+        route_b = json.loads(json.dumps(config["spec"]["routes"][0]))
+        route_b["id"] = "b"
+        route_b["matches"][0]["path"]["value"] = "/b"
+        route_b["action"]["backend_refs"] = [{"backend_id": "bad", "weight": 1}]
+        config["spec"]["routes"].append(route_b)
+        gw.write_config(config)
+        assert gw.admin("POST", "/v1/reload")[0] == 200
+        expected = [{"backend": "bad", "endpoints": 64, "healthy": 0, "half_open": 0, "ejected": 64, "excluded": 64}]
+        assert wait_for(lambda: gw.admin("GET", "/v1/status")[1]["upstream_health"] == expected, timeout=60)
+        # Equal addresses share one gauge row: the number of usable endpoints among them.
+        assert gauge(gw.metrics(), "bad", hang.address) == 0.0
+        stop = threading.Event()
+        refused: list[int] = []
+
+        def hammer() -> None:
+            with httpx.Client(timeout=10) as client:
+                while not stop.is_set():
+                    refused.append(client.get(f"{gw.url}/b/x", headers=HOST).status_code)
+
+        thread = threading.Thread(target=hammer, daemon=True)
+        thread.start()
+        try:
+            after = p99(route_latencies(gw))
+        finally:
+            stop.set()
+            thread.join(timeout=10)
+        assert refused and set(refused) == {503}
+        # 2x the baseline, plus 5 ms for scheduler noise on CI.
+        assert after <= 2 * baseline + 0.005, f"p99 {after * 1000:.1f} ms, baseline {baseline * 1000:.1f} ms"
+        assert hang.max_open <= 64
+    finally:
+        hang.close()
+
+
+@pytest.mark.parametrize("case", ["untrusted_ca", "wrong_name", "trusted"])
+def test_probes_verify_the_upstream_certificate_and_name(start_gateway, echo, ca, tmp_path, port, case):
+    cert = ca.issue("upstream", ["echo.upstream.test"])
+    up = echo(tls=(cert.cert_file, cert.key_file))
+    trust = TestCa(tmp_path, name="Other CA").ca_file if case == "untrusted_ca" else ca.ca_file
+    name = "other.upstream.test" if case == "wrong_name" else "echo.upstream.test"
+    tls = {"enabled": True, "server_name": name, "ca_file": str(trust)}
+    # A TCP+TLS probe for the failing cases, an HTTP probe over TLS for the trusted one.
+    probe = {"interval_ms": 1000, "timeout_ms": 1000, "unhealthy_threshold": 1, **({"path": "/healthz"} if case == "trusted" else {})}
+    gw = start_gateway(make_config(port, [with_health(backend("secure", up.address, tls=tls), active=probe)]))
+    # No request traffic at all: only the probes see the certificate.
+    if case == "trusted":
+        text = scrape_until(gw, lambda t: (sample(t, 'gatewayd_upstream_probes_total{backend="secure",result="success"}') or 0) >= 2)
+        assert gauge(text, "secure", up.address) == 1.0
+        assert not events(gw, "endpoint_ejected")
+    else:
+        text = scrape_until(gw, lambda t: gauge(t, "secure", up.address) == 0.0)
+        assert gauge(text, "secure", up.address) == 0.0
+        ejected = wait_for(lambda: events(gw, "endpoint_ejected", endpoint=up.address))
+        assert (ejected[0]["reason"], ejected[0]["cause"]) == ("active", "tls")
+    assert gw.access_log(until=lambda e: False, timeout=0.5) == []
+
+
+def test_an_http2_backend_is_probed_over_h2c(start_gateway, h2c_server, port):
+    pool = with_health(backend("h2", h2c_server.address, protocol="HTTP2"), active=FAST_PROBE)
+    gw = start_gateway(make_config(port, [pool]))
+    text = scrape_until(gw, lambda t: (sample(t, 'gatewayd_upstream_probes_total{backend="h2",result="success"}') or 0) >= 2)
+    assert gauge(text, "h2", h2c_server.address) == 1.0
+
+
+def test_reload_keeps_ejection_state_unless_the_health_block_changes(start_gateway, controlled, port):
+    a, b = controlled("a"), controlled("b")
+    config = make_config(port, [with_health(backend("pool", a.address, b.address), passive={"consecutive_failures": 1, "ejection_ms": 60000})])
+    gw = start_gateway(config)
+    with httpx.Client(timeout=10) as client:
+        eject_passively(gw, client, b)
+        # Only a weight and a route change: the ejection survives, with no state_reset.
+        changed = json.loads(json.dumps(config))
+        changed["spec"]["backends"][0]["endpoints"][0]["weight"] = 3
+        changed["spec"]["routes"][0]["matches"][0]["methods"].append("DELETE")
+        gw.write_config(changed)
+        assert gw.admin("POST", "/v1/reload")[0] == 200
+        assert {get(client, gw, f"/api/k{i}").json()["upstream"] for i in range(8)} == {"a"}
+        assert not events(gw, "state_reset", kind="upstream_health")
+        assert gw.admin("GET", "/v1/status")[1]["upstream_health"][0]["ejected"] == 1
+        # A changed passive block resets both endpoints of the backend; b takes traffic again.
+        reset = json.loads(json.dumps(changed))
+        reset["spec"]["backends"][0]["health"]["passive"]["ejection_ms"] = 59000
+        gw.write_config(reset)
+        assert gw.admin("POST", "/v1/reload")[0] == 200
+        assert wait_for(lambda: len(events(gw, "state_reset", kind="upstream_health")) >= 2)
+        lines = events(gw, "state_reset", kind="upstream_health")
+        assert sorted(line["endpoint"] for line in lines) == sorted([a.address, b.address])
+        assert {line["id"] for line in lines} == {"pool"} and {line["level"] for line in lines} == {"info"}
+        assert "b" in {get(client, gw, f"/api/r{i}").json()["upstream"] for i in range(8)}
+
+
+def test_removing_a_backend_stops_its_probes_once_the_old_generation_drained(start_gateway, echo, controlled, port):
+    up, watched = echo(), controlled("watched")
+    gw = start_gateway(make_config(port, [backend("good", up.address), with_health(backend("watched", watched.address), active=FAST_PROBE)]))
+    assert wait_for(lambda: watched.requests("GET", "/healthz") >= 2)
+    gw.write_config(make_config(port, [backend("good", up.address)]))
+    assert gw.admin("POST", "/v1/reload")[0] == 200
+    # Generation 1 is pinned by nothing, so the janitor drops it within a tick.
+    assert wait_for(lambda: events(gw, "generation_drained", generation=1))
+    time.sleep(1.0)
+    count = watched.requests("GET", "/healthz")
+    time.sleep(3.0)
+    assert watched.requests("GET", "/healthz") == count, "probes stopped within 1 s of the drain"

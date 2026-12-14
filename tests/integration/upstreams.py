@@ -361,6 +361,62 @@ class ControlledServer:
         self._stop()
 
 
+class HangServer:
+    """Accepts connections and never answers, all on one thread: it reads and discards what arrives
+    and closes a connection only when its client does. `max_open` is the most connections open at
+    once. Each pass handles closed connections before accepting new ones, so a client that closes
+    one connection and then opens another is never counted twice (a thread per connection would
+    notice the close up to one poll late)."""
+
+    def __init__(self):
+        self.port = free_port()
+        self.max_open = 0
+        self._conns: list[socket.socket] = []
+        self._closed = False
+        self._sock = socket.socket()
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", self.port))
+        self._sock.listen(256)
+        self._sock.setblocking(False)
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @property
+    def address(self) -> str:
+        return f"127.0.0.1:{self.port}"
+
+    def _run(self) -> None:
+        while not self._closed:
+            try:
+                readable, _, _ = select.select([self._sock, *self._conns], [], [], 0.05)
+            except (OSError, ValueError):
+                return
+            for conn in [c for c in readable if c is not self._sock]:
+                try:
+                    data = conn.recv(65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    data = b""
+                if not data:
+                    self._conns.remove(conn)
+                    conn.close()
+            if self._sock in readable:
+                while True:
+                    try:
+                        conn, _ = self._sock.accept()
+                    except OSError:
+                        break
+                    conn.setblocking(False)
+                    self._conns.append(conn)
+            self.max_open = max(self.max_open, len(self._conns))
+
+    def close(self) -> None:
+        self._closed = True
+        self._sock.close()
+        for conn in self._conns:
+            conn.close()
+
+
 class StaleKeepAliveServer:
     """HTTP/1.1 upstream whose kept-alive connections go stale.
 
