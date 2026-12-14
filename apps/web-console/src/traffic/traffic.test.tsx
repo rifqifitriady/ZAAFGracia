@@ -9,7 +9,7 @@ import { RuntimeProvider } from '../local/Runtime';
 import { fakeApi, liveTraffic, runtimeResponse } from '../test/fakeApi';
 import { renderApp } from '../test/renderApp';
 import { niceMax, segments, TimeSeriesChart } from './TimeSeriesChart';
-import { seriesPoints, totalRps } from './TrafficCard';
+import { formatMs, formatRate, formatShare, seriesPoints, totalRps } from './TrafficCard';
 import { toTrafficMetrics } from './trafficMetrics';
 import { TRAFFIC_POLL_MS, useTraffic, type TrafficView } from './useTraffic';
 
@@ -58,6 +58,35 @@ describe('TimeSeriesChart', () => {
     expect(within(table).getByText('not measured')).toBeInTheDocument();
   });
 
+  it('marks a capped point with its own shape, a lower-bound label, and says so in the table', async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <TimeSeriesChart
+        title="p95 latency"
+        points={[{ t: 1_000, v: 4 }, { t: 6_000, v: 30_000, capped: true }, { t: 11_000, v: 12 }]}
+        format={(v) => `${v} ms`}
+      />,
+    );
+    const marks = container.querySelectorAll('[data-capped]');
+    expect(marks).toHaveLength(1);
+    expect(marks[0]).toHaveAttribute('title', '≥ 30000 ms');
+    expect(marks[0]).toHaveAttribute('aria-hidden', 'true');
+    // The accessible name does not hide it: the maximum is a lower bound, and the count is said.
+    const chart = screen.getByRole('img', { name: /maximum ≥ 30000 ms/ });
+    expect(chart).toHaveAccessibleName(expect.stringContaining('1 step is above the largest latency bucket'));
+    await user.click(screen.getByRole('button', { name: 'Show data table' }));
+    const table = screen.getByRole('table', { name: 'p95 latency' });
+    expect(within(table).getByText('≥ 30000 ms')).toBeInTheDocument();
+    expect(within(table).getByText('4 ms')).toBeInTheDocument();
+    expect(within(table).getByText('12 ms')).toBeInTheDocument();
+  });
+
+  it('draws no capped marker and adds no capped words when nothing is capped', () => {
+    const { container } = render(<TimeSeriesChart title="p95 latency" points={[{ t: 1, v: 4 }, { t: 2, v: 12, capped: false }]} format={(v) => `${v} ms`} />);
+    expect(container.querySelector('[data-capped]')).toBeNull();
+    expect(screen.getByRole('img')).not.toHaveAccessibleName(expect.stringContaining('≥'));
+  });
+
   it('says so when a window has no points or nothing measured', () => {
     const { rerender } = render(<TimeSeriesChart title="p95 latency" points={[]} format={String} />);
     expect(screen.getByText('No requests in this window.')).toBeInTheDocument();
@@ -67,12 +96,28 @@ describe('TimeSeriesChart', () => {
   });
 });
 
+describe('number formats', () => {
+  it('never prints a small non-zero share or rate as zero, and keeps exact zero as zero', () => {
+    expect([0, 0.0003, 0.000999, 0.001, 0.0456, 1].map(formatShare)).toEqual(['0.0%', '< 0.1%', '< 0.1%', '0.1%', '4.6%', '100.0%']);
+    expect([0, 0.0011, 0.00999, 0.01, 4.567, 45.67, 456.7].map(formatRate)).toEqual(['0.00/s', '< 0.01/s', '< 0.01/s', '0.01/s', '4.57/s', '45.7/s', '457/s']);
+    expect([0, 0.04, 0.4, 19.4, 812.3].map(formatMs)).toEqual(['0 ms', '< 0.1 ms', '0.4 ms', '19 ms', '812 ms']);
+  });
+});
+
 describe('traffic data', () => {
   it('sums req/s only where a route was measured and keeps an unmeasured step as a gap', () => {
     expect(totalRps(liveTraffic())).toEqual([{ t: 6_000, v: 25 }, { t: 11_000, v: 5 }]);
     const gap = liveTraffic();
     gap.routes[1]!.series.rps = [5, null];
     expect(totalRps(gap)).toEqual([{ t: 6_000, v: 25 }, { t: 11_000, v: null }]);
+  });
+
+  it('carries the per-point capped flag onto the p95 points and nothing else', () => {
+    const other = liveTraffic().routes[1]!;
+    expect(seriesPoints(other.series, 'p95_ms')).toEqual([{ t: 6_000, v: 4, capped: false }, { t: 11_000, v: 30_000, capped: true }]);
+    expect(seriesPoints(other.series, 'rps')).toEqual([{ t: 6_000, v: 5 }, { t: 11_000, v: 5 }]);
+    // A gap is a gap, whatever the flag says.
+    expect(seriesPoints(liveTraffic().routes[0]!.series, 'p95_ms')).toEqual([{ t: 6_000, v: 19.4, capped: false }, { t: 11_000, v: null }]);
   });
 
   it('reads one series by key, upstream failures included', () => {
@@ -192,7 +237,7 @@ describe('traffic on the overview and the route detail', () => {
     const echoRow = within(routes).getByRole('rowheader', { name: 'echo-route' }).closest('tr')!;
     expect(within(echoRow).getAllByRole('cell').map((c) => c.textContent)).toEqual(['20.0/s', '19 ms', '6.0%', '4.0%']);
     const otherRow = within(routes).getByRole('rowheader', { name: 'other' }).closest('tr')!;
-    expect(within(otherRow).getByText('over 30000 ms')).toBeInTheDocument();
+    expect(within(otherRow).getByText('≥ 30000 ms')).toBeInTheDocument();
 
     const upstreams = screen.getByRole('table', { name: 'Upstreams' });
     expect(within(upstreams).getByRole('columnheader', { name: 'Upstream failures' })).toBeInTheDocument();
@@ -237,6 +282,43 @@ describe('traffic on the overview and the route detail', () => {
     for (const name of ['Requests per second', 'p95 latency', '4xx share', '5xx share']) {
       expect(within(section).getByRole('img', { name: new RegExp(`^${name}:`) })).toBeInTheDocument();
     }
+  });
+
+  it('notes a capped step in the route p95 chart even when the window total is not capped', async () => {
+    const traffic = liveTraffic();
+    const echo = traffic.routes[0]!;
+    echo.series.p95_ms = [19.4, 30_000];
+    echo.series.p95_capped = [false, true];
+    expect(echo.p95_capped).toBe(false);
+    renderApp('/routes/echo-route', fakeApi({ getTraffic: vi.fn(async () => traffic) }));
+    const section = await screen.findByRole('region', { name: 'Traffic: echo-route' });
+    const chart = await within(section).findByRole('img', { name: /^p95 latency:/ });
+    expect(chart).toHaveAccessibleName(expect.stringContaining('maximum ≥ 30000 ms'));
+    expect(within(section).getByText(/above the largest latency bucket the gateway measures/)).toBeInTheDocument();
+  });
+
+  it('has no capped note on a route with no capped step', async () => {
+    renderApp('/routes/echo-route', fakeApi({ getTraffic: vi.fn(async () => liveTraffic()) }));
+    const section = await screen.findByRole('region', { name: 'Traffic: echo-route' });
+    await within(section).findByRole('img', { name: /^p95 latency:/ });
+    expect(within(section).queryByText(/above the largest latency bucket/)).toBeNull();
+  });
+
+  it('reads an unmeasured number as a dash with an accessible label, and says why a ratio is empty', async () => {
+    const traffic = liveTraffic();
+    Object.assign(traffic.routes[0]!, { rps: 0, ratio_4xx: null, ratio_5xx: null });
+    renderApp('/', fakeApi({ getTraffic: vi.fn(async () => traffic) }));
+    const upstreams = await screen.findByRole('table', { name: 'Upstreams' });
+    const row = within(upstreams).getByRole('rowheader', { name: 'timing-only' }).closest('tr')!;
+    const cells = within(row).getAllByRole('cell');
+    // No outcome counters at all: nothing was measured, and p95 was.
+    expect(cells.map((c) => c.textContent)).toEqual(['—not measured', '3.0 ms', '—not measured', '—not measured', '—not measured']);
+    expect(within(cells[0]!).getByText('—')).toHaveAttribute('aria-hidden', 'true');
+    expect(within(cells[0]!).getByText('not measured')).toHaveClass('visually-hidden');
+    // A measured route with no requests: the ratio has nothing to divide, which is not the same thing.
+    const routes = screen.getByRole('table', { name: 'Routes' });
+    const idle = within(routes).getByRole('rowheader', { name: 'echo-route' }).closest('tr')!;
+    expect(within(idle).getAllByRole('cell').map((c) => c.textContent)).toEqual(['0.00/s', '19 ms', '—no requests', '—no requests']);
   });
 
   it('says a route without measured traffic has none', async () => {

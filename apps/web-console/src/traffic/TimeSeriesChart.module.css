@@ -43,11 +43,26 @@
 .yBottom {
   top: 100%;
 }
+.canvas {
+  position: relative;
+  min-width: 0;
+}
 .svg {
   display: block;
   width: 100%;
   height: 100%;
   overflow: visible;
+}
+/* A capped point: a hollow diamond (shape, not colour) centred on the point. */
+.cap {
+  position: absolute;
+  box-sizing: border-box;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--color-danger);
+  background: var(--color-surface);
+  transform: translate(-50%, -50%) rotate(45deg);
+  pointer-events: auto;
 }
 .xAxis {
   grid-column: 2;

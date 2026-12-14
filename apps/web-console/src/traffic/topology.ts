@@ -221,11 +221,14 @@ export function formatMetrics(metrics: TrafficMetrics | undefined): string | nul
   if (metrics.errorRate !== undefined) parts.push(`${formatNumber(metrics.errorRate * 100)}% errors`);
   if (metrics.clientErrorRate !== undefined) parts.push(`${formatNumber(metrics.clientErrorRate * 100)}% 4xx`);
   if (metrics.upstreamFailureRate !== undefined) parts.push(`${formatNumber(metrics.upstreamFailureRate * 100)}% upstream failures`);
-  if (metrics.p95LatencyMs !== undefined) parts.push(`p95 ${metrics.p95Capped ? '> ' : ''}${formatNumber(metrics.p95LatencyMs)} ms`);
+  // A capped p95 is the largest finite latency bucket bound: the real value is at least that.
+  if (metrics.p95LatencyMs !== undefined) parts.push(`p95 ${metrics.p95Capped ? '≥ ' : ''}${formatNumber(metrics.p95LatencyMs)} ms`);
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
+/** One decimal below 100; a small non-zero value is "< 0.1", never "0". Exact zero stays "0". */
 function formatNumber(value: number): string {
+  if (value > 0 && value < 0.1) return '< 0.1';
   if (value >= 100) return String(Math.round(value));
   return String(Math.round(value * 10) / 10);
 }

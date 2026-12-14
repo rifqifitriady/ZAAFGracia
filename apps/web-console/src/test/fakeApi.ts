@@ -61,7 +61,7 @@ export function liveTraffic(): Extract<TrafficResponse, { available: true }> {
         ratio_5xx: 0.04,
         p95_ms: 19.4,
         p95_capped: false,
-        series: { t: [6_000, 11_000], rps: [20, null], p95_ms: [19.4, null], ratio_4xx: [0.06, null], ratio_5xx: [0.04, null] },
+        series: { t: [6_000, 11_000], rps: [20, null], p95_ms: [19.4, null], p95_capped: [false, null], ratio_4xx: [0.06, null], ratio_5xx: [0.04, null] },
       },
       {
         route_id: 'other',
@@ -70,7 +70,7 @@ export function liveTraffic(): Extract<TrafficResponse, { available: true }> {
         ratio_5xx: 0,
         p95_ms: 30_000,
         p95_capped: true,
-        series: { t: [6_000, 11_000], rps: [5, 5], p95_ms: [4, 30_000], ratio_4xx: [0, 0], ratio_5xx: [0, 0] },
+        series: { t: [6_000, 11_000], rps: [5, 5], p95_ms: [4, 30_000], p95_capped: [false, true], ratio_4xx: [0, 0], ratio_5xx: [0, 0] },
       },
     ],
     backends: [
@@ -86,6 +86,7 @@ export function liveTraffic(): Extract<TrafficResponse, { available: true }> {
           t: [6_000, 11_000],
           rps: [19.2, null],
           p95_ms: [9.7, null],
+          p95_capped: [false, null],
           ratio_4xx: [0.05, null],
           ratio_5xx: [0.02, null],
           ratio_error: [0.1, null],
@@ -99,7 +100,7 @@ export function liveTraffic(): Extract<TrafficResponse, { available: true }> {
         ratio_error: null,
         p95_ms: 3,
         p95_capped: false,
-        series: { t: [6_000, 11_000], rps: [null, null], p95_ms: [3, null], ratio_4xx: [null, null], ratio_5xx: [null, null], ratio_error: [null, null] },
+        series: { t: [6_000, 11_000], rps: [null, null], p95_ms: [3, null], p95_capped: [false, null], ratio_4xx: [null, null], ratio_5xx: [null, null], ratio_error: [null, null] },
       },
     ],
   };

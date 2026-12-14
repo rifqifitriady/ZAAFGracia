@@ -2,6 +2,9 @@
  * Live traffic copy (U3c). Kept out of the eager `strings.ts` on purpose: it is only used by the lazy
  * traffic chunk (the Overview and route cards, the charts and the traffic map).
  */
+const t_cappedSteps = (n: number) =>
+  `${n} ${n === 1 ? 'step is' : 'steps are'} above the largest latency bucket the gateway measures, so ${n === 1 ? 'its value is' : 'their values are'} a lower bound.`;
+
 export const liveTraffic = {
   window: 'Window',
   windows: { '1m': '1 min', '5m': '5 min', '15m': '15 min' },
@@ -34,11 +37,15 @@ export const liveTraffic = {
   tableRegion: (title: string) => `${title}: data`,
   time: 'Time',
   noData: 'No requests in this window.',
-  capped: (ms: string) => `over ${ms}`,
-  cappedNote: 'p95 is above the largest latency bucket the gateway measures (30 s) in this window; the chart shows that bound.',
+  // A capped p95 is a lower bound: the real value is at least this.
+  capped: (ms: string) => `≥ ${ms}`,
+  cappedNote:
+    'Some p95 values are above the largest latency bucket the gateway measures (30 s). They are marked on the chart and shown as a lower bound (≥), not as a measurement.',
   notMeasured: 'not measured',
-  summary: (title: string, latest: string, max: string, gaps: boolean) =>
-    `${title}: latest ${latest}, maximum ${max}${gaps ? ', with gaps where nothing was measured' : ''}.`,
+  noResponses: 'no responses',
+  noRequests: 'no requests',
+  summary: (title: string, latest: string, max: string, gaps: boolean, cappedSteps = 0) =>
+    `${title}: latest ${latest}, maximum ${max}${gaps ? ', with gaps where nothing was measured' : ''}.${cappedSteps > 0 ? ` ${t_cappedSteps(cappedSteps)}` : ''}`,
   summaryEmpty: (title: string) => `${title}: nothing was measured in this window.`,
   section: (routeId: string) => `Traffic: ${routeId}`,
   routeIntro: 'The last 15 minutes, measured by the running gateway.',

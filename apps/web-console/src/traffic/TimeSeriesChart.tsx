@@ -12,6 +12,8 @@ const SIZE = 100;
 export interface Point {
   t: number;
   v: number | null;
+  /** True when `v` is only a lower bound (a p95 above the largest latency bucket). Never set for a gap. */
+  capped?: boolean;
 }
 
 /** Splits at nulls: a gap means "nothing measured", never a line drawn across it. */
@@ -67,10 +69,18 @@ export function TimeSeriesChart({ title, points, format }: { title: string; poin
   const t1 = points[points.length - 1]!.t;
   const x = (time: number) => coordinate(t1 === t0 ? SIZE / 2 : ((time - t0) / (t1 - t0)) * SIZE);
   const y = (value: number) => coordinate(SIZE - (Math.max(0, value) / yMax) * SIZE);
+  // A capped value is a lower bound: it is written "≥ 30000 ms" everywhere it is read, never as exact.
+  const show = (p: Point & { v: number }) => (p.capped ? t.capped(format(p.v)) : format(p.v));
+  const measuredPoints = points.filter((p): p is Point & { v: number } => p.v !== null);
+  const cappedPoints = measuredPoints.filter((p) => p.capped);
+  const peak = measuredPoints.reduce<(Point & { v: number }) | null>(
+    (best, p) => (best === null || p.v > best.v || (p.v === best.v && p.capped) ? p : best),
+    null,
+  );
   const summary =
-    values.length === 0
+    peak === null
       ? t.summaryEmpty(title)
-      : t.summary(title, format(values[values.length - 1]!), format(Math.max(...values)), values.length < points.length);
+      : t.summary(title, show(measuredPoints[measuredPoints.length - 1]!), show(peak), measuredPoints.length < points.length, cappedPoints.length);
 
   return (
     <figure className={styles.figure}>
@@ -81,17 +91,30 @@ export function TimeSeriesChart({ title, points, format }: { title: string; poin
           <span className={styles.yMiddle}>{format(yMax / 2)}</span>
           <span className={styles.yBottom}>{format(0)}</span>
         </div>
-        <svg viewBox={`0 0 ${SIZE} ${SIZE}`} preserveAspectRatio="none" role="img" aria-label={summary} className={styles.svg}>
-          <line x1={0} y1={0} x2={SIZE} y2={0} className={styles.grid} />
-          <line x1={0} y1={SIZE / 2} x2={SIZE} y2={SIZE / 2} className={styles.grid} />
-          <line x1={0} y1={SIZE} x2={SIZE} y2={SIZE} className={styles.axis} />
-          {segments(points).map((run) => {
-            // A lone sample is a zero-length segment: its round cap draws a dot, joined to nothing.
-            const [first, ...rest] = run.length === 1 ? [run[0]!, run[0]!] : run;
-            const d = [`M ${x(first!.t)} ${y(first!.v!)}`, ...rest.map((p) => `L ${x(p.t)} ${y(p.v!)}`)].join(' ');
-            return <path key={first!.t} data-run="" d={d} className={run.length === 1 ? styles.dot : styles.line} />;
-          })}
-        </svg>
+        <div className={styles.canvas}>
+          <svg viewBox={`0 0 ${SIZE} ${SIZE}`} preserveAspectRatio="none" role="img" aria-label={summary} className={styles.svg}>
+            <line x1={0} y1={0} x2={SIZE} y2={0} className={styles.grid} />
+            <line x1={0} y1={SIZE / 2} x2={SIZE} y2={SIZE / 2} className={styles.grid} />
+            <line x1={0} y1={SIZE} x2={SIZE} y2={SIZE} className={styles.axis} />
+            {segments(points).map((run) => {
+              // A lone sample is a zero-length segment: its round cap draws a dot, joined to nothing.
+              const [first, ...rest] = run.length === 1 ? [run[0]!, run[0]!] : run;
+              const d = [`M ${x(first!.t)} ${y(first!.v!)}`, ...rest.map((p) => `L ${x(p.t)} ${y(p.v!)}`)].join(' ');
+              return <path key={first!.t} data-run="" d={d} className={run.length === 1 ? styles.dot : styles.line} />;
+            })}
+          </svg>
+          {/* A capped point is drawn as a hollow diamond over the line, so it is not told apart by colour alone. */}
+          {cappedPoints.map((p) => (
+            <span
+              key={p.t}
+              data-capped=""
+              aria-hidden="true"
+              title={show(p)}
+              className={styles.cap}
+              style={{ left: `${x(p.t)}%`, top: `${y(p.v)}%` }}
+            />
+          ))}
+        </div>
         <div className={styles.xAxis} aria-hidden="true">
           <span>{clock(t0)}</span>
           <span>{clock(t1)}</span>
@@ -115,7 +138,7 @@ export function TimeSeriesChart({ title, points, format }: { title: string; poin
                 {points.map((p, i) => (
                   <tr key={`${p.t}-${i}`}>
                     <th scope="row">{clock(p.t)}</th>
-                    <td>{p.v === null ? t.notMeasured : format(p.v)}</td>
+                    <td>{p.v === null ? t.notMeasured : show(p as Point & { v: number })}</td>
                   </tr>
                 ))}
               </tbody>
