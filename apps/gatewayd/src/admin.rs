@@ -405,6 +405,7 @@ fn status(state: &AdminState) -> Value {
         "retained_generations": [],
         "last_reload": null,
         "capabilities": state.capabilities,
+        "upstream_health": [],
         "managed": state.managed.as_ref().map(|m| m.to_json()),
     });
     if let Some(reloader) = state.reloader.get() {
@@ -423,12 +424,31 @@ fn status(state: &AdminState) -> Value {
                 "problems": r.problems,
             })
         });
+        // Active generation only; counts, never addresses (E3 §7).
+        let upstream_health: Vec<Value> = reloader
+            .tracker()
+            .active_snapshot()
+            .health()
+            .status(Instant::now())
+            .into_iter()
+            .map(|(backend, s)| {
+                json!({
+                    "backend": backend,
+                    "endpoints": s.endpoints,
+                    "healthy": s.healthy,
+                    "half_open": s.half_open,
+                    "ejected": s.ejected,
+                    "excluded": s.excluded,
+                })
+            })
+            .collect();
         body["generation"] = json!(active.generation);
         body["config_sha256"] = json!(active.config_sha256);
         body["activated_at_ms"] = json!(active.activated_at_ms);
         body["ready"] = json!(state.ready.load(Ordering::SeqCst) && !shutting_down);
         body["retained_generations"] = json!(retained);
         body["last_reload"] = json!(last);
+        body["upstream_health"] = json!(upstream_health);
     }
     body
 }
@@ -655,8 +675,8 @@ mod tests {
     // ---- end-to-end tests over a real socket and a real Reloader ----
 
     use gateway_runtime::{
-        Generation, GenerationTracker, JwksRefreshers, Loaded, NoTelemetry, ReloaderParts,
-        Snapshot, SnapshotStore, prepare_generation,
+        Generation, GenerationTracker, HealthProbes, JwksRefreshers, Loaded, NoTelemetry,
+        ReloaderParts, Snapshot, SnapshotStore, prepare_generation,
     };
 
     const MINIMAL: &str = include_str!("../../../examples/standalone/gateway-minimal.json");
@@ -705,6 +725,7 @@ mod tests {
             shutting_down: Arc::clone(&shutting_down),
             initial_sha256: "abc".into(),
             jwks: JwksRefreshers::start().unwrap(),
+            health: HealthProbes::start(Arc::new(NoTelemetry)).unwrap(),
         }));
         let state = Arc::new(AdminState {
             reloader: OnceLock::from(reloader),
@@ -803,6 +824,7 @@ mod tests {
         assert_eq!(status.body["listeners"][0]["id"], "http");
         assert_eq!(status.body["capabilities"], json!(["jwt"]));
         assert_eq!(status.body["retained_generations"], json!([]));
+        assert_eq!(status.body["upstream_health"], json!([]));
         assert_eq!(status.body["last_reload"], Value::Null);
         assert_eq!(status.body["managed"], Value::Null);
     }
@@ -831,6 +853,7 @@ mod tests {
         assert_eq!(status["generation"], 0);
         assert_eq!(status["config_sha256"], Value::Null);
         assert_eq!(status["listeners"], json!([]));
+        assert_eq!(status["upstream_health"], json!([]));
         assert_eq!(status["managed"]["state"], "waiting_for_snapshot");
         assert_eq!(status["managed"]["node_id"], "edge-1");
         let reload = post(&socket, "/v1/reload");
@@ -861,6 +884,28 @@ mod tests {
         assert_eq!(get(&socket, "/health/ready").status, 200);
         assert_eq!(get(&socket, "/v1/status").body["generation"], 1);
         assert_eq!(post(&socket, "/v1/reload").status, 409);
+    }
+
+    #[test]
+    fn status_reports_upstream_health_per_backend_without_addresses() {
+        let rig = rig();
+        let mut doc: Value = serde_json::from_str(MINIMAL).unwrap();
+        doc["spec"]["backends"][0]["health"] = json!({ "passive": {} });
+        std::fs::write(&rig.config, doc.to_string()).unwrap();
+        assert_eq!(post(&rig.socket, "/v1/reload").status, 200);
+        let status = get(&rig.socket, "/v1/status");
+        assert_eq!(
+            status.body["upstream_health"],
+            json!([{
+                "backend": "echo", "endpoints": 1, "healthy": 1,
+                "half_open": 0, "ejected": 0, "excluded": 0
+            }])
+        );
+        assert!(
+            !status.body["upstream_health"]
+                .to_string()
+                .contains("127.0.0.1")
+        );
     }
 
     #[test]

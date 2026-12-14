@@ -56,6 +56,19 @@ describe('checkSchema', () => {
       { code: 'schema.minimum', pointer: '/spec/policies/0/burst', message: 'Value must be >= 1.' },
     ]);
   });
+
+  it('accepts a backend health block and reports its pattern errors', () => {
+    const config = loadExampleConfig();
+    config.spec.backends[0]!.health = {
+      active: { path: '/healthz', host: 'api.internal:8080', expected_status: { min: 200, max: 299 } },
+      passive: {},
+      max_ejected_percent: 50,
+    };
+    expect(checkSchema(config)).toEqual([]);
+    config.spec.backends[0]!.health = { active: { path: '/a#b' } };
+    const pointers = checkSchema(config).map((issue) => `${issue.code} ${issue.pointer}`);
+    expect(pointers).toContain('schema.pattern /spec/backends/0/health/active/path');
+  });
 });
 
 describe('issuesUnder', () => {

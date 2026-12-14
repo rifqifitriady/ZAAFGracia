@@ -269,6 +269,30 @@ def test_an_unchanged_rate_limit_keeps_its_bucket_and_a_changed_one_starts_full(
     assert sum(get(gw).status_code == 200 for _ in range(110)) >= 100
     resets = stderr_events(gw, "state_reset")
     assert [(e["kind"], e["id"]) for e in resets] == [("rate_limit", "ip")], resets
+    assert "endpoint" not in resets[0], "only an upstream_health reset names an endpoint"
+
+
+def test_a_changed_health_block_writes_one_state_reset_per_endpoint(start_gateway, echo, port):
+    """E3: an endpoint whose health key changed is reset, and its line names
+    the endpoint as written in `address`."""
+    upstream = echo().address
+
+    def config(ejection_ms: int) -> dict:
+        doc = make_config(port, [backend("echo", upstream)])
+        doc["spec"]["backends"][0]["health"] = {
+            "passive": {"consecutive_failures": 5, "ejection_ms": ejection_ms},
+        }
+        return doc
+
+    gw = start_gateway(config(30000))
+    gw.write_config(config(31000))
+    reload_ok(gw, 2)
+    wait_for(lambda: stderr_events(gw, "state_reset"))
+    resets = stderr_events(gw, "state_reset")
+    assert resets == [{
+        "level": "info", "event": "state_reset",
+        "kind": "upstream_health", "id": "echo", "endpoint": upstream,
+    }], resets
 
 
 def test_an_unchanged_jwks_cache_is_not_refetched(start_gateway, echo, port, jwks, trust, signing_key):

@@ -3,7 +3,7 @@
 //! only to copy them: text is formatted, scrape-time sources are read and
 //! `/proc` is scanned after it is released, so requests are not held up.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -76,6 +76,7 @@ impl Histogram {
 
 type Gauge = Arc<dyn Fn() -> f64 + Send + Sync>;
 type LabelledGauge = Arc<dyn Fn() -> Vec<(String, f64)> + Send + Sync>;
+type PairGauge = Arc<dyn Fn() -> Vec<((String, String), f64)> + Send + Sync>;
 
 #[derive(Clone)]
 struct Source {
@@ -95,6 +96,14 @@ struct LabelledSource {
     read: LabelledGauge,
 }
 
+#[derive(Clone)]
+struct PairSource {
+    name: &'static str,
+    help: &'static str,
+    labels: (&'static str, &'static str),
+    read: PairGauge,
+}
+
 /// The counters. `Clone` is the scrape's snapshot.
 #[derive(Default, Clone)]
 struct Inner {
@@ -112,10 +121,40 @@ struct Inner {
     auth_rejections: BTreeMap<(String, &'static str), u64>,
     rate_limited: BTreeMap<String, u64>,
     plugin_failures: BTreeMap<(String, &'static str), u64>,
+    upstream_ejections: BTreeMap<(String, &'static str), u64>,
+    upstream_probes: BTreeMap<(String, &'static str), u64>,
+    probe_duration: BTreeMap<String, Histogram>,
+    health_backends: HealthBackends,
+}
+
+/// The backends whose upstream-health samples are recorded. A probe can end
+/// just as the janitor drops the last generation holding its backend; this
+/// keeps that late sample from recreating a series the prune removed.
+/// Updated under the registry lock, like the series it guards.
+#[derive(Default, Clone)]
+struct HealthBackends {
+    /// `None` until the first `backends_published`: everything is recorded.
+    /// Then every backend published since, minus those a prune dropped.
+    known: Option<HashSet<String>>,
+    /// The backends of the configuration published last. Added back after
+    /// every prune: the janitor reads the live ids before it prunes, so a
+    /// reload publishing in between must not lose its new backends. Only
+    /// two reloads inside that one window could still drop the first one's
+    /// new backend while its generation drains, losing its samples until
+    /// it is published again.
+    active: HashSet<String>,
+}
+
+impl HealthBackends {
+    fn records(&self, backend: &str) -> bool {
+        self.known
+            .as_ref()
+            .is_none_or(|known| known.contains(backend))
+    }
 }
 
 /// Family names `render` writes itself (without `PREFIX`).
-const BUILT_IN: [&str; 15] = [
+const BUILT_IN: [&str; 18] = [
     "build_info",
     "requests_total",
     "request_duration_seconds",
@@ -123,6 +162,9 @@ const BUILT_IN: [&str; 15] = [
     "upstream_response_seconds",
     "upstream_responses_total",
     "upstream_retries_total",
+    "upstream_ejections_total",
+    "upstream_probes_total",
+    "upstream_probe_duration_seconds",
     "overload_rejections_total",
     "active_streams",
     "reload_total",
@@ -139,6 +181,7 @@ const BUILT_IN: [&str; 15] = [
 struct Sources {
     plain: Vec<Source>,
     labelled: Vec<LabelledSource>,
+    pairs: Vec<PairSource>,
 }
 
 impl Sources {
@@ -146,6 +189,7 @@ impl Sources {
         BUILT_IN.contains(&name)
             || self.plain.iter().any(|s| s.name == name)
             || self.labelled.iter().any(|s| s.name == name)
+            || self.pairs.iter().any(|s| s.name == name)
     }
 }
 
@@ -364,25 +408,121 @@ impl Metrics {
         inner.series -= before - after;
     }
 
-    /// Drops every `upstream_response_seconds`, `upstream_responses_total`
-    /// and `upstream_retries_total` series whose backend label
-    /// `keep` rejects (`_other` is always kept), freeing room under
+    /// The backend ids of a configuration that was just published (at
+    /// startup and on every reload). Upstream-health samples are recorded
+    /// only for backends published since the last prune or kept by it, so
+    /// a probe ending after its backend's last generation was dropped
+    /// recreates no series (`retain_backends`).
+    pub fn backends_published(&self, ids: impl IntoIterator<Item = String>) {
+        let mut inner = self.lock();
+        let health = &mut inner.health_backends;
+        health.active = ids.into_iter().collect();
+        health
+            .known
+            .get_or_insert_with(HashSet::new)
+            .extend(health.active.iter().cloned());
+    }
+
+    /// One endpoint of `backend` left traffic (E3); `reason` is `active` or
+    /// `passive`. Ignored for a backend outside the retained set (see
+    /// `backends_published`).
+    pub fn upstream_ejection(&self, backend: &str, reason: &'static str) {
+        let backend = backend.to_string();
+        let mut inner = self.lock();
+        if !inner.health_backends.records(&backend) {
+            return;
+        }
+        let Inner {
+            series,
+            upstream_ejections,
+            ..
+        } = &mut *inner;
+        if let Some(count) = slot(
+            upstream_ejections,
+            (backend, reason),
+            || (OTHER.to_string(), reason),
+            series,
+            || 0,
+        ) {
+            *count += 1;
+        }
+    }
+
+    /// One active probe of `backend` ended (E3): `result` is `success`,
+    /// `failure` or `skipped`; `duration`, absent for `skipped`, feeds the
+    /// probe histogram. Ignored for a backend outside the retained set (see
+    /// `backends_published`).
+    pub fn upstream_probe(&self, backend: &str, result: &'static str, duration: Option<Duration>) {
+        let backend = backend.to_string();
+        let mut inner = self.lock();
+        if !inner.health_backends.records(&backend) {
+            return;
+        }
+        let Inner {
+            series,
+            upstream_probes,
+            probe_duration,
+            ..
+        } = &mut *inner;
+        if let Some(count) = slot(
+            upstream_probes,
+            (backend.clone(), result),
+            || (OTHER.to_string(), result),
+            series,
+            || 0,
+        ) {
+            *count += 1;
+        }
+        if let Some(duration) = duration
+            && let Some(h) = slot(
+                probe_duration,
+                backend,
+                || OTHER.to_string(),
+                series,
+                || Histogram::new(&DURATION_BUCKETS),
+            )
+        {
+            h.observe(duration);
+        }
+    }
+
+    /// Drops every `upstream_response_seconds`, `upstream_responses_total`,
+    /// `upstream_retries_total`, `upstream_ejections_total`,
+    /// `upstream_probes_total` and `upstream_probe_duration_seconds` series
+    /// whose backend label `keep` rejects (`_other` is always kept), freeing room under
     /// `MAX_SERIES`. V6 calls it next to `retain_routes`, after the old
-    /// generation has drained.
+    /// generation has drained. Later upstream-health samples of a rejected
+    /// backend are ignored until it is published again.
     pub fn retain_backends(&self, keep: &dyn Fn(&str) -> bool) {
         let mut inner = self.lock();
-        let before = inner.upstream_time.len()
-            + inner.upstream_responses.len()
-            + inner.upstream_retries.len();
+        let count = |inner: &Inner| {
+            inner.upstream_time.len()
+                + inner.upstream_responses.len()
+                + inner.upstream_retries.len()
+                + inner.upstream_ejections.len()
+                + inner.upstream_probes.len()
+                + inner.probe_duration.len()
+        };
+        let before = count(&inner);
         inner.upstream_time.retain(|b, _| b == OTHER || keep(b));
         inner
             .upstream_responses
             .retain(|(b, _), _| b == OTHER || keep(b));
         inner.upstream_retries.retain(|b, _| b == OTHER || keep(b));
-        let after = inner.upstream_time.len()
-            + inner.upstream_responses.len()
-            + inner.upstream_retries.len();
+        inner
+            .upstream_ejections
+            .retain(|(b, _), _| b == OTHER || keep(b));
+        inner
+            .upstream_probes
+            .retain(|(b, _), _| b == OTHER || keep(b));
+        inner.probe_duration.retain(|b, _| b == OTHER || keep(b));
+        let after = count(&inner);
         inner.series -= before - after;
+        let health = &mut inner.health_backends;
+        if let Some(known) = health.known.as_mut() {
+            known.retain(|b| keep(b));
+            known.extend(health.active.iter().cloned());
+        }
     }
 
     /// Adds an unlabelled gauge read at scrape time. Returns `false`, and
@@ -478,6 +618,34 @@ impl Metrics {
         true
     }
 
+    /// Adds a gauge with two labels read at scrape time (E3's
+    /// `upstream_endpoint_healthy`). It is rendered after every other
+    /// labelled family. A label pair the reader returns more than once is
+    /// rendered once, holding the sum of its values. Once the scrape would
+    /// pass `MAX_SERIES`, the remaining rows fold into one `{_other,_other}`
+    /// series holding their sum, so the whole scrape stays within the cap.
+    /// Returns `false`, and adds nothing, when `name` is already taken (see
+    /// `register`).
+    pub fn register_pair_gauge(
+        &self,
+        name: &'static str,
+        help: &'static str,
+        labels: (&'static str, &'static str),
+        read: impl Fn() -> Vec<((String, String), f64)> + Send + Sync + 'static,
+    ) -> bool {
+        let mut sources = self.sources();
+        if sources.taken(name) {
+            return false;
+        }
+        sources.pairs.push(PairSource {
+            name,
+            help,
+            labels,
+            read: Arc::new(read),
+        });
+        true
+    }
+
     /// The Prometheus text exposition (format 0.0.4).
     pub fn render(&self) -> String {
         // Copy under the locks, then release them before any formatting,
@@ -554,6 +722,43 @@ impl Metrics {
                 .iter()
                 .map(|(b, v)| (format!("backend=\"{}\"", label_value(b)), *v))
                 .collect::<Vec<_>>(),
+        );
+        labelled_counters(
+            &mut out,
+            "upstream_ejections_total",
+            "Endpoints taken out of traffic by upstream health, by backend and reason (active probes or passive outlier detection; a re-ejection from half-open counts).",
+            &inner
+                .upstream_ejections
+                .iter()
+                .map(|((b, reason), v)| {
+                    (
+                        format!("backend=\"{}\",reason=\"{reason}\"", label_value(b)),
+                        *v,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        labelled_counters(
+            &mut out,
+            "upstream_probes_total",
+            "Active health probes by backend and result (success, failure, or skipped when no probe slot was free within the interval).",
+            &inner
+                .upstream_probes
+                .iter()
+                .map(|((b, result), v)| {
+                    (
+                        format!("backend=\"{}\",result=\"{result}\"", label_value(b)),
+                        *v,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        histograms(
+            &mut out,
+            "upstream_probe_duration_seconds",
+            "Duration of each active health probe that ran, by backend; a timed-out probe is observed at its timeout.",
+            "backend",
+            &inner.probe_duration,
         );
         header(
             &mut out,
@@ -633,9 +838,13 @@ impl Metrics {
             header(&mut out, source.name, source.help, source.kind);
             let _ = writeln!(out, "{PREFIX}{} {}", source.name, Number((source.read)()));
         }
+        // Labelled series written so far: the stored label sets plus the
+        // rows of the one-label scrape-time gauges.
+        let mut rendered = inner.series;
         for source in &sources.labelled {
             header(&mut out, source.name, source.help, source.kind);
             for (label, value) in (source.read)() {
+                rendered += 1;
                 let _ = writeln!(
                     out,
                     "{PREFIX}{}{{{}=\"{}\"}} {}",
@@ -645,6 +854,37 @@ impl Metrics {
                     Number(value)
                 );
             }
+        }
+        for source in &sources.pairs {
+            header(&mut out, source.name, source.help, "gauge");
+            let rows = distinct_pairs((source.read)());
+            // At most MAX_SERIES - rendered - 1 rows keep their labels; the
+            // rest fold into one `_other` series (spec E3 section 7).
+            let keep = rows.len().min(MAX_SERIES.saturating_sub(rendered + 1));
+            let (kept, folded) = rows.split_at(keep);
+            let mut kept = kept.to_vec();
+            if !folded.is_empty() {
+                let sum: f64 = folded.iter().map(|(_, v)| *v).sum();
+                let other = (OTHER.to_string(), OTHER.to_string());
+                // A real row named like the fold takes the sum, so the
+                // label pair is still written once.
+                match kept.iter_mut().find(|(pair, _)| *pair == other) {
+                    Some((_, value)) => *value += sum,
+                    None => kept.push((other, sum)),
+                }
+            }
+            let (first, second) = source.labels;
+            for ((a, b), value) in &kept {
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}{}{{{first}=\"{}\",{second}=\"{}\"}} {}",
+                    source.name,
+                    label_value(a),
+                    label_value(b),
+                    Number(*value)
+                );
+            }
+            rendered += kept.len();
         }
         for (name, help, value) in process_metrics() {
             let _ = writeln!(
@@ -693,6 +933,26 @@ fn upstream_status_class(status: Option<u16>, error: Option<&str>) -> Option<&'s
             _ => None,
         },
     }
+}
+
+/// `rows` with each label pair once, in first-seen order, holding the sum of
+/// its values: two endpoints of a backend may share an address, and a scrape
+/// that repeats a label set is rejected by Prometheus. For a 0/1 gauge the
+/// sum is the number of usable endpoints among them, the rule of plan
+/// decision 15, `HealthSelector::gauge` and the `_other` fold.
+fn distinct_pairs(rows: Vec<((String, String), f64)>) -> Vec<((String, String), f64)> {
+    let mut index: HashMap<(String, String), usize> = HashMap::with_capacity(rows.len());
+    let mut out: Vec<((String, String), f64)> = Vec::with_capacity(rows.len());
+    for (pair, value) in rows {
+        match index.get(&pair) {
+            Some(&at) => out[at].1 += value,
+            None => {
+                index.insert(pair.clone(), out.len());
+                out.push((pair, value));
+            }
+        }
+    }
+    out
 }
 
 /// A sample value in the exposition's spelling: `+Inf`, `-Inf` and `NaN`
@@ -1233,6 +1493,247 @@ mod tests {
                 .filter(|f| declared.contains(f))
                 .unwrap_or(name);
             assert!(declared.contains(&family), "undeclared: {line}");
+        }
+    }
+
+    #[test]
+    fn upstream_health_families_count_by_backend_and_reason_or_result() {
+        let m = Metrics::new("t");
+        m.upstream_ejection("api", "active");
+        m.upstream_ejection("api", "passive");
+        m.upstream_ejection("api", "passive");
+        m.upstream_probe("api", "success", Some(Duration::from_millis(20)));
+        m.upstream_probe("api", "failure", Some(Duration::from_secs(1)));
+        m.upstream_probe("api", "skipped", None);
+        let text = m.render();
+        for line in [
+            "# TYPE gatewayd_upstream_ejections_total counter",
+            "gatewayd_upstream_ejections_total{backend=\"api\",reason=\"active\"} 1",
+            "gatewayd_upstream_ejections_total{backend=\"api\",reason=\"passive\"} 2",
+            "# TYPE gatewayd_upstream_probes_total counter",
+            "gatewayd_upstream_probes_total{backend=\"api\",result=\"success\"} 1",
+            "gatewayd_upstream_probes_total{backend=\"api\",result=\"failure\"} 1",
+            "gatewayd_upstream_probes_total{backend=\"api\",result=\"skipped\"} 1",
+            "# TYPE gatewayd_upstream_probe_duration_seconds histogram",
+            "gatewayd_upstream_probe_duration_seconds_bucket{backend=\"api\",le=\"0.025\"} 1",
+            "gatewayd_upstream_probe_duration_seconds_bucket{backend=\"api\",le=\"1\"} 2",
+            "gatewayd_upstream_probe_duration_seconds_count{backend=\"api\"} 2",
+        ] {
+            assert!(
+                text.contains(&format!("{line}\n")),
+                "missing {line}\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn health_series_are_pruned_with_their_backend() {
+        let m = Metrics::new("t");
+        for backend in ["keep", "gone"] {
+            m.upstream_ejection(backend, "active");
+            m.upstream_probe(backend, "success", Some(Duration::from_millis(5)));
+        }
+        assert_eq!(m.series(), 6);
+        m.retain_backends(&|b| b == "keep");
+        assert_eq!(m.series(), 3);
+        let text = m.render();
+        assert!(text.contains("backend=\"keep\""));
+        assert!(!text.contains("backend=\"gone\""));
+    }
+
+    fn ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    /// m4 of the Tasks 5–6 review: a probe that ends just as the janitor
+    /// drops the last generation holding its backend must not recreate the
+    /// series the prune just removed.
+    #[test]
+    fn health_samples_of_a_backend_outside_the_retained_set_are_ignored() {
+        let m = Metrics::new("t");
+        // Before any configuration is announced, everything is recorded.
+        m.upstream_probe("early", "success", None);
+        m.backends_published(ids(&["keep", "gone"]));
+        // A reload removes `gone`; a retained generation still probes it.
+        m.backends_published(ids(&["keep"]));
+        m.upstream_probe("gone", "failure", Some(Duration::from_millis(5)));
+        assert!(m.render().contains("backend=\"gone\""));
+        // Its last generation is dropped and its series pruned.
+        m.retain_backends(&|b| b == "keep");
+        assert_eq!(m.series(), 0);
+        // A late sample of the dropped backend recreates nothing.
+        m.upstream_probe("gone", "success", Some(Duration::from_millis(5)));
+        m.upstream_ejection("gone", "active");
+        m.upstream_probe("early", "success", None);
+        m.upstream_probe("keep", "success", Some(Duration::from_millis(5)));
+        m.upstream_ejection("keep", "passive");
+        assert_eq!(m.series(), 3);
+        let text = m.render();
+        assert!(text.contains("backend=\"keep\""));
+        assert!(!text.contains("backend=\"gone\""));
+        assert!(!text.contains("backend=\"early\""));
+        // Published again: recorded again.
+        m.backends_published(ids(&["keep", "gone"]));
+        m.upstream_probe("gone", "success", None);
+        assert!(m.render().contains("backend=\"gone\""));
+    }
+
+    /// The janitor reads the live ids before it prunes. A reload that
+    /// publishes a new backend in between must not lose that backend.
+    #[test]
+    fn a_prune_computed_before_a_publish_keeps_the_new_backends() {
+        let m = Metrics::new("t");
+        m.backends_published(ids(&["a"]));
+        // The janitor read {a}; then a reload published `b`.
+        m.backends_published(ids(&["a", "b"]));
+        m.retain_backends(&|x| x == "a");
+        m.upstream_probe("b", "success", None);
+        assert!(m.render().contains("backend=\"b\""));
+    }
+
+    #[test]
+    fn health_series_share_the_cap_and_overflow_to_other() {
+        let m = Metrics::new("t");
+        for i in 0..2 * MAX_SERIES {
+            m.upstream_probe(
+                leak(format!("b{i}")),
+                "failure",
+                Some(Duration::from_millis(1)),
+            );
+        }
+        assert!(m.series() <= MAX_SERIES, "{}", m.series());
+        assert!(
+            m.render()
+                .contains("gatewayd_upstream_probes_total{backend=\"_other\",result=\"failure\"}")
+        );
+    }
+
+    #[test]
+    fn the_endpoint_gauge_has_two_labels_and_folds_past_the_series_cap() {
+        let m = Metrics::new("t");
+        for i in 0..5 {
+            m.observe(&obs(Some(leak(format!("r{i}"))), 200));
+        }
+        assert_eq!(m.series(), 10);
+        assert!(m.register_pair_gauge(
+            "upstream_endpoint_healthy",
+            "Test.",
+            ("backend", "endpoint"),
+            || {
+                (0..2000)
+                    .map(|i| {
+                        (
+                            (format!("b{:04}", i / 2), format!("10.0.0.{}:{i}", i % 2)),
+                            1.0,
+                        )
+                    })
+                    .collect()
+            },
+        ));
+        let text = m.render();
+        let rows: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("gatewayd_upstream_endpoint_healthy{"))
+            .collect();
+        // 1024 - 10 stored series - 1 = 1013 rows keep their labels; the
+        // other 987 fold into one series holding their sum.
+        assert_eq!(rows.len(), MAX_SERIES - 10);
+        assert_eq!(
+            rows[0],
+            "gatewayd_upstream_endpoint_healthy{backend=\"b0000\",endpoint=\"10.0.0.0:0\"} 1"
+        );
+        assert_eq!(
+            *rows.last().unwrap(),
+            "gatewayd_upstream_endpoint_healthy{backend=\"_other\",endpoint=\"_other\"} 987"
+        );
+    }
+
+    #[test]
+    fn a_few_endpoints_are_not_folded() {
+        let m = Metrics::new("t");
+        m.register_pair_gauge(
+            "upstream_endpoint_healthy",
+            "Test.",
+            ("backend", "endpoint"),
+            || {
+                vec![
+                    (("api".into(), "10.0.0.1:80".into()), 1.0),
+                    (("api".into(), "10.0.0.2:80".into()), 0.0),
+                ]
+            },
+        );
+        let text = m.render();
+        assert!(text.contains("# TYPE gatewayd_upstream_endpoint_healthy gauge\n"));
+        assert!(text.contains(
+            "gatewayd_upstream_endpoint_healthy{backend=\"api\",endpoint=\"10.0.0.1:80\"} 1\n"
+        ));
+        assert!(text.contains(
+            "gatewayd_upstream_endpoint_healthy{backend=\"api\",endpoint=\"10.0.0.2:80\"} 0\n"
+        ));
+        assert!(!text.contains("_other"));
+    }
+
+    #[test]
+    fn pair_gauges_share_the_name_space() {
+        let m = Metrics::new("t");
+        assert!(m.register_gauge("in_flight", "x", || 1.0));
+        assert!(!m.register_pair_gauge("in_flight", "x", ("a", "b"), Vec::new));
+        assert!(!m.register_pair_gauge("upstream_probes_total", "x", ("a", "b"), Vec::new));
+        assert!(m.register_pair_gauge("upstream_endpoint_healthy", "x", ("a", "b"), Vec::new));
+        assert!(!m.register_gauge("upstream_endpoint_healthy", "x", || 1.0));
+    }
+
+    /// Two endpoints of one backend may share an address, and a scrape with
+    /// the same label set twice is rejected by Prometheus: a repeated pair is
+    /// rendered once, holding the sum of its rows (the number of usable
+    /// endpoints among them, plan decision 15), like the `_other` fold.
+    #[test]
+    fn a_repeated_label_pair_is_rendered_once_with_the_sum_of_its_rows() {
+        let m = Metrics::new("t");
+        m.register_pair_gauge("endpoint_up", "Test.", ("backend", "endpoint"), || {
+            vec![
+                (("api".into(), "10.0.0.1:80".into()), 0.0),
+                (("api".into(), "10.0.0.2:80".into()), 1.0),
+                (("api".into(), "10.0.0.1:80".into()), 1.0),
+                (("api".into(), "10.0.0.1:80".into()), 0.0),
+                (("api".into(), "10.0.0.1:80".into()), 1.0),
+            ]
+        });
+        let text = m.render();
+        let rows: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("gatewayd_endpoint_up{"))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "gatewayd_endpoint_up{backend=\"api\",endpoint=\"10.0.0.1:80\"} 2",
+                "gatewayd_endpoint_up{backend=\"api\",endpoint=\"10.0.0.2:80\"} 1",
+            ]
+        );
+    }
+
+    /// A row that is literally `{_other,_other}` must not collide with the
+    /// fold's own series.
+    #[test]
+    fn the_fold_never_repeats_a_label_pair() {
+        for rows_before in [0, MAX_SERIES] {
+            let m = Metrics::new("t");
+            for i in 0..rows_before {
+                m.upstream_probe(leak(format!("b{i}")), "failure", None);
+            }
+            m.register_pair_gauge("endpoint_up", "Test.", ("backend", "endpoint"), || {
+                let mut rows: Vec<((String, String), f64)> =
+                    vec![(("_other".into(), "_other".into()), 1.0)];
+                rows.extend((0..2000).map(|i| ((format!("b{i}"), "e".to_string()), 1.0)));
+                rows
+            });
+            let text = m.render();
+            let mut seen = std::collections::HashSet::new();
+            for line in text.lines().filter(|l| !l.starts_with('#')) {
+                let series = line.rsplit_once(' ').unwrap().0;
+                assert!(seen.insert(series.to_string()), "repeated: {line}");
+            }
         }
     }
 }

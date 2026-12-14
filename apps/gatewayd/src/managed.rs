@@ -513,8 +513,12 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
         return exit::OK;
     };
 
-    // 6. Serve it; the ACK goes out from the readiness thread.
+    // 6. Serve it; the ACK goes out from the readiness thread. The metrics
+    // registry predates the snapshot, so its backends are published now (E3).
     set_level(handed.level);
+    telemetry
+        .metrics()
+        .backends_published(handed.first.backend_ids());
     let acked = handed.acked;
     let reload_bootstrap = bootstrap.clone();
     let apply_slot = Arc::clone(&apply);

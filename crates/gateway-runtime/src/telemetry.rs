@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gateway_config::CompiledConfig;
 use gateway_telemetry::{Metrics, Observation, StreamGuard};
@@ -36,9 +36,12 @@ impl Telemetry for GatewayTelemetry {
 
     /// Only what takes effect at publish. Series of removed routes and
     /// backends are pruned in `generations_dropped`, once the generations
-    /// that served them are gone.
+    /// that served them are gone; the registry learns the published backend
+    /// ids so it keeps recording their upstream-health samples.
     fn config_published(&self, config: &CompiledConfig) {
         set_level(config.native.spec.telemetry.log_level.into());
+        self.metrics
+            .backends_published(config.backends.iter().map(|b| b.id.clone()));
     }
 
     fn retained_generations(&self, count: u64) {
@@ -57,5 +60,13 @@ impl Telemetry for GatewayTelemetry {
 
     fn stream_started(&self) -> Option<StreamGuard> {
         Some(self.metrics.stream_started())
+    }
+
+    fn upstream_ejection(&self, backend: &str, reason: &'static str) {
+        self.metrics.upstream_ejection(backend, reason);
+    }
+
+    fn upstream_probe(&self, backend: &str, result: &'static str, duration: Option<Duration>) {
+        self.metrics.upstream_probe(backend, result, duration);
     }
 }

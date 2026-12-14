@@ -355,9 +355,11 @@ Semua task berikut **planned**, terpisah dari scope M1. Capability flags membuat
 
 **Target:** M1.1. **Depends:** V2/V3/V6/V7. **Files target:** runtime health/outlier/breaker, scheduler, metrics dan fault fixtures.
 
-- [ ] Bounded probe scheduler, healthy/unhealthy thresholds, half-open budget, recovery jitter, state fingerprint/reload dan all-unavailable 503.
-- [ ] Uji flapping, slow probes, partial/all failure, slow client, half-open storm, resource eviction dan no-starvation pada route sehat.
-- [ ] Retry tetap off; pengujian membuktikan tidak ada implicit replay POST/PATCH. Perubahan retry kelak memerlukan ADR dan gate idempotency/replay tersendiri.
+- [x] Bounded probe scheduler, healthy/unhealthy thresholds, half-open budget, recovery jitter, state fingerprint/reload dan all-unavailable 503.
+- [x] Uji flapping, slow probes, partial/all failure, slow client, half-open storm, resource eviction dan no-starvation pada route sehat.
+- [x] Retry tetap off; pengujian membuktikan tidak ada implicit replay POST/PATCH. Perubahan retry kelak memerlukan ADR dan gate idempotency/replay tersendiri.
+
+Bukti (E3, Desember 2026): spec `docs/superpowers/specs/2026-12-14-upstream-health-e3-design.md`, plan `docs/superpowers/plans/2026-12-14-upstream-health-e3.md`. Unit test `crates/gateway-runtime/src/health/{state,select,registry,probe}.rs` (state machine dengan clock dan jitter injeksi, cap, half-open, scheduler 64 probe) dan `crates/gateway-runtime/tests/health.rs` (failover backend, carry-over). E2E `tests/integration/test_upstream_health.py`. `tests/integration/test_upstream_retry.py` lulus tanpa perubahan.
 
 ### E4 — response cache lokal opt-in
 

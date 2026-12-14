@@ -10,7 +10,7 @@ use gateway_config::{BackendProtocol, RequestMeta, select_route};
 use gateway_policy::{Identity, Rejection};
 use gateway_telemetry::{Observation, PluginOutcome, PolicyOutcome, StreamGuard, access_line};
 use pingora::http::{RequestHeader, ResponseHeader};
-use pingora::protocols::ALPN;
+use pingora::protocols::{ALPN, Digest};
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorSource, ErrorType, Result, RetryType};
@@ -19,6 +19,7 @@ use serde_json::json;
 use crate::access_log::AccessLog;
 use crate::deadline::{DEADLINE_EXCEEDED, Deadline};
 use crate::events::{self, Telemetry};
+use crate::health::{self, Cause, HealthTicket, NO_HEALTHY_UPSTREAM, PassiveOutcome};
 use crate::lifecycle::Lifecycle;
 use crate::limits::{InFlight, InFlightPermit, request_head_bytes};
 use crate::plugin_step;
@@ -54,6 +55,12 @@ impl GatewayProxy {
 }
 
 pub struct RequestCtx {
+    /// Passive-health bookkeeping of the chosen endpoint (E3). Taken when
+    /// the final outcome is recorded; dropped otherwise, which returns a
+    /// half-open unit. Kept across the stale-connection retry, which reuses
+    /// the same endpoint. Declared before `snapshot` so it drops first: a
+    /// returned unit lands while the request's generation is still pinned.
+    health: Option<HealthTicket>,
     snapshot: Arc<Snapshot>,
     request_id: String,
     started: Instant,
@@ -90,6 +97,13 @@ pub struct RequestCtx {
     /// The peer of the try that failed, reused by `upstream_peer` for the
     /// retry so it goes to the same backend endpoint without a new pick.
     retry_peer: Option<Box<HttpPeer>>,
+    /// The current try ended with the ADR-019 stale-connection signal
+    /// (`stale_signal`): neutral for passive health.
+    stale_try: bool,
+    /// The current try's upstream connection is open (TLS handshake
+    /// included): set by `connected_to_upstream`, reset by `upstream_peer`.
+    /// Only after that can a client's unfinished body be what failed it.
+    upstream_connected: bool,
     _stream_guard: Option<StreamGuard>,
     _permit: Option<InFlightPermit>,
 }
@@ -100,6 +114,7 @@ impl RequestCtx {
         let lifecycle = Lifecycle::pinned(Arc::clone(snapshot.drain()));
         let body_limit = snapshot.config().native.spec.limits.max_body_bytes;
         RequestCtx {
+            health: None,
             snapshot,
             request_id: next_request_id(),
             started: Instant::now(),
@@ -122,6 +137,8 @@ impl RequestCtx {
             upstream_status: None,
             retried: false,
             retry_peer: None,
+            stale_try: false,
+            upstream_connected: false,
             _stream_guard: None,
             _permit: None,
         }
@@ -269,9 +286,15 @@ impl ProxyHttp for GatewayProxy {
     ) -> Result<Box<HttpPeer>> {
         let snapshot = Arc::clone(&ctx.snapshot);
         let timeouts = snapshot.config().native.spec.timeouts;
+        // A new try; `error_while_proxy` says whether it ends with the
+        // stale-connection signal, `connected_to_upstream` whether its
+        // connection opened.
+        ctx.stale_try = false;
+        ctx.upstream_connected = false;
         // The stale-connection retry: same endpoint, no new pick, timeouts
         // capped again to what is left of the total deadline. The timings
         // keep the first try's start, so `upstream_ms` covers both tries.
+        // `ctx.health` stays: the retry's outcome is the one recorded.
         if let Some(mut peer) = ctx.retry_peer.take() {
             set_peer_timeouts(&mut peer, &ctx.deadline, ctx.stream, &timeouts);
             return Ok(peer);
@@ -279,7 +302,21 @@ impl ProxyHttp for GatewayProxy {
         let index = ctx.route_index.ok_or_else(|| {
             Error::explain(ErrorType::InternalError, "upstream_peer without a route")
         })?;
-        let upstream = snapshot.pick(&snapshot.config().routes[index]);
+        let upstream = match snapshot.pick(&snapshot.config().routes[index]) {
+            Ok(upstream) => upstream,
+            Err(none) => {
+                // No backend of the route has a usable endpoint: refused
+                // before any upstream I/O, never retried (spec §4.3).
+                ctx.backend_id = Some(none.backend.id.clone());
+                ctx.pre_upstream = Some(ctx.started.elapsed());
+                let mut e = Error::explain(
+                    ErrorType::Custom(NO_HEALTHY_UPSTREAM),
+                    "no backend of the route has a usable endpoint",
+                );
+                e.set_retry(false);
+                return Err(e);
+            }
+        };
 
         let tls = upstream.backend.tls.as_ref();
         let sni = tls.map(|t| t.server_name.clone()).unwrap_or_default();
@@ -303,7 +340,22 @@ impl ProxyHttp for GatewayProxy {
         ctx.upstream = Some(upstream.address);
         ctx.pre_upstream = Some(ctx.started.elapsed());
         ctx.upstream_started = Some(Instant::now());
+        ctx.health = upstream.ticket;
         Ok(Box::new(peer))
+    }
+
+    async fn connected_to_upstream(
+        &self,
+        _session: &mut Session,
+        _reused: bool,
+        _peer: &HttpPeer,
+        #[cfg(unix)] _fd: std::os::unix::io::RawFd,
+        #[cfg(windows)] _sock: std::os::windows::io::RawSocket,
+        _digest: Option<&Digest>,
+        ctx: &mut RequestCtx,
+    ) -> Result<()> {
+        ctx.upstream_connected = true;
+        Ok(())
     }
 
     async fn upstream_request_filter(
@@ -329,6 +381,16 @@ impl ProxyHttp for GatewayProxy {
     ) -> Result<()> {
         ctx.upstream_status = Some(upstream_response.status.as_u16());
         ctx.upstream_time = ctx.upstream_started.map(|t| t.elapsed());
+        // The outcome is fixed at the final head (spec §5): a slow client or
+        // a long stream never holds a half-open unit past it. Pingora calls
+        // this for every interim head too (`100 Continue`, `103 Early
+        // Hints`); those leave the ticket for the final head or an error.
+        if let Some(outcome) = head_outcome(upstream_response.status.as_u16())
+            && let Some(ticket) = ctx.health.take()
+            && let Some((state, transition)) = ticket.record(outcome, Instant::now())
+        {
+            health::report(&*self.telemetry, &state, &transition);
+        }
         Ok(())
     }
 
@@ -377,7 +439,7 @@ impl ProxyHttp for GatewayProxy {
         client_reused: bool,
     ) -> Box<Error> {
         let body_empty = session.as_mut().is_body_empty();
-        let retry = stale_reuse_retry(&RetryFacts {
+        let facts = RetryFacts {
             reused_only: e.retry == RetryType::ReusedOnly,
             client_reused,
             replayable: replayable_request(session.req_header(), body_empty),
@@ -388,7 +450,11 @@ impl ProxyHttp for GatewayProxy {
             stream: ctx.stream || session.was_upgraded(),
             already_retried: ctx.retried,
             deadline_expired: ctx.deadline.expired(),
-        });
+        };
+        let retry = stale_reuse_retry(&facts);
+        // Retried or not, a try that ended with the stale signal is neutral
+        // for passive health (spec §5).
+        ctx.stale_try = stale_signal(&facts);
         let mut e = e.more_context(format!("peer: {peer}"));
         e.set_retry(retry);
         if retry {
@@ -410,6 +476,22 @@ impl ProxyHttp for GatewayProxy {
             code = DEADLINE_EXCEEDED;
         }
         ctx.error = Some(code);
+        // The final try's failure (spec §5). Neutral codes drop the ticket,
+        // which returns a half-open unit. So does a failure on an open
+        // connection while the client had not sent its whole request body:
+        // a client that stalls its upload past `upstream_header_ms` must not
+        // eject the endpoint.
+        if let Some(ticket) = ctx.health.take()
+            && let Some(outcome) = passive_failure(
+                e,
+                code,
+                ctx.stale_try,
+                upload_unfinished(ctx.upstream_connected, session.as_mut().is_body_done()),
+            )
+            && let Some((state, transition)) = ticket.record(outcome, Instant::now())
+        {
+            health::report(&*self.telemetry, &state, &transition);
+        }
         if status != 0 && session.response_written().is_none() {
             let _ = respond(session, ctx, status, code).await;
         }
@@ -534,6 +616,98 @@ fn stale_reuse_retry(f: &RetryFacts) -> bool {
         && !f.deadline_expired
 }
 
+/// The ADR-019 stale-connection signal: a reused pooled connection that
+/// Pingora marked `ReusedOnly` and that closed before any byte of the
+/// response head. It says nothing about the endpoint, whether or not the
+/// request is retried, so passive health ignores the try (spec §5).
+fn stale_signal(f: &RetryFacts) -> bool {
+    f.reused_only && f.client_reused && f.no_head_bytes
+}
+
+/// Passive outcome of an upstream response head: 5xx is a failure, any
+/// other final head a success. `None` for an interim head (1xx other than
+/// `101`): the ticket stays with the request (spec §5).
+fn head_outcome(status: u16) -> Option<PassiveOutcome> {
+    match status {
+        100..=199 if status != 101 => None,
+        500..=599 => Some(PassiveOutcome::Failure(Cause::Status5xx)),
+        _ => Some(PassiveOutcome::Success),
+    }
+}
+
+/// Passive outcome of a final try that failed with error `e`, which the
+/// access log reports as `code` (`classify`, after the deadline
+/// substitution).
+///
+/// A failure while `upload_unfinished` (see there) is neutral (spec §5,
+/// controller decision 2026-12-14). Otherwise an HTTP/2 stream the upstream
+/// reset before the final head is logged `upstream_invalid` but counts as a
+/// `connect` failure (spec §5, controller decision 2026-12-14), and
+/// `failure_outcome` decides the rest.
+fn passive_failure(
+    e: &Error,
+    code: &str,
+    stale_try: bool,
+    upload_unfinished: bool,
+) -> Option<PassiveOutcome> {
+    if upload_unfinished {
+        return None;
+    }
+    if !stale_try && h2_stream_reset_by_upstream(e) {
+        return Some(PassiveOutcome::Failure(Cause::Connect));
+    }
+    failure_outcome(code, stale_try)
+}
+
+/// The try failed on an open upstream connection (`connected`) while the
+/// gateway had not yet read the client's whole request body (`body_done`
+/// is Pingora's `is_body_done()`: true for a bodiless request and for one
+/// read to its end). The upstream read timeout runs while the body is
+/// still being forwarded, so a client that pauses its upload would
+/// otherwise turn its own stall into a `timeout` against a healthy
+/// endpoint, and enough such clients could eject every endpoint.
+///
+/// A connect, TLS-handshake or connect-timeout failure happens before the
+/// connection is open, so it counts whatever the body state: no client can
+/// cause one, and Pingora has not started reading the body then anyway.
+/// Upgrades and streams follow the same rule; a `101` has already taken
+/// the ticket at its head.
+fn upload_unfinished(connected: bool, body_done: bool) -> bool {
+    connected && !body_done
+}
+
+/// What h2 0.4 prints for a `RST_STREAM` the peer sent (`h2::Error`'s
+/// `Display` for `Kind::Reset(_, _, Initiator::Remote)`). `h2` is not a
+/// direct dependency, so the cause is recognised by this text; the E2E test
+/// `test_passive_outcomes.py` fails if an h2 upgrade rewords it.
+const H2_REMOTE_RESET: &str = "stream error received: ";
+
+/// An upstream `H2Error` whose root cause is a stream reset the upstream
+/// sent (Pingora 0.9.1 `v2/client.rs` `handle_read_header_error`, any
+/// reason, `REFUSED_STREAM` included). A `GOAWAY`, a reset h2 sent itself
+/// and other h2 errors stay neutral. Only called while the ticket is still
+/// held, that is before the final head.
+fn h2_stream_reset_by_upstream(e: &Error) -> bool {
+    matches!(e.etype(), ErrorType::H2Error)
+        && matches!(e.esource(), ErrorSource::Upstream)
+        && e.root_cause().to_string().starts_with(H2_REMOTE_RESET)
+}
+
+/// Passive outcome of a final try that failed with gateway code `code`;
+/// `None` is neutral: the total deadline, `upstream_invalid`, a client gone,
+/// or a try that ended with the stale signal.
+fn failure_outcome(code: &str, stale_try: bool) -> Option<PassiveOutcome> {
+    if stale_try {
+        return None;
+    }
+    match code {
+        "upstream_unavailable" => Some(PassiveOutcome::Failure(Cause::Connect)),
+        "upstream_tls" => Some(PassiveOutcome::Failure(Cause::Tls)),
+        "upstream_timeout" => Some(PassiveOutcome::Failure(Cause::Timeout)),
+        _ => None,
+    }
+}
+
 /// A request the stale-connection retry may send again: `GET`, `HEAD` or
 /// `OPTIONS` that declares no body in any way. A `Content-Length` (even 0),
 /// a `Transfer-Encoding` or an `Expect` header (`100-continue`) rules it
@@ -628,6 +802,7 @@ pub fn classify(e: &Error) -> (u16, &'static str) {
     let upstream = matches!(e.esource(), ErrorSource::Upstream);
     match e.etype() {
         Custom(crate::lifecycle::GENERATION_DRAINED) => (503, "generation_drained"),
+        Custom(code) if *code == NO_HEALTHY_UPSTREAM => (503, NO_HEALTHY_UPSTREAM),
         HTTPStatus(413) => (413, "body_too_large"),
         Custom(code) if *code == DEADLINE_EXCEEDED => (504, DEADLINE_EXCEEDED),
         HTTPStatus(code) => (*code, "gateway_error"),
@@ -820,10 +995,12 @@ fn next_request_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        H1_HEAD_READ_CONTEXT, RequestCtx, RetryFacts, admit, classify, has_dot_segment,
-        is_stream_request, no_response_head_bytes, replayable_request, sanitize_forwarding_headers,
-        stale_reuse_retry, tls_sni_is_valid,
+        H1_HEAD_READ_CONTEXT, RequestCtx, RetryFacts, admit, classify, failure_outcome,
+        has_dot_segment, head_outcome, is_stream_request, no_response_head_bytes, passive_failure,
+        replayable_request, sanitize_forwarding_headers, stale_reuse_retry, stale_signal,
+        tls_sni_is_valid, upload_unfinished,
     };
+    use crate::health::{Cause, PassiveOutcome};
     use crate::limits::InFlight;
     use crate::snapshot::Snapshot;
     use gateway_config::{CompileContext, compile_config, parse_config};
@@ -1241,5 +1418,309 @@ mod tests {
         request.append_header("x-forwarded-for", "6.6.6.6").unwrap();
         sanitize_forwarding_headers(&mut request, None).unwrap();
         assert!(request.headers.get("x-forwarded-for").is_none());
+    }
+
+    #[test]
+    fn no_healthy_upstream_is_503() {
+        let e = Error::explain(
+            ErrorType::Custom(crate::health::NO_HEALTHY_UPSTREAM),
+            "none",
+        );
+        assert_eq!(classify(&e), (503, "no_healthy_upstream"));
+    }
+
+    #[test]
+    fn a_final_response_head_is_a_passive_success_below_500() {
+        for status in [101, 200, 304, 404, 499] {
+            assert_eq!(
+                head_outcome(status),
+                Some(PassiveOutcome::Success),
+                "{status}"
+            );
+        }
+        for status in [500, 503, 599] {
+            assert_eq!(
+                head_outcome(status),
+                Some(PassiveOutcome::Failure(Cause::Status5xx)),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_interim_head_is_no_outcome_and_leaves_the_ticket() {
+        // `100 Continue`, `102 Processing`, `103 Early Hints`: the final head
+        // (or an error) decides (spec §5). `101` is final: the upgrade.
+        for status in [100, 102, 103, 150, 199] {
+            assert_eq!(head_outcome(status), None, "{status}");
+        }
+    }
+
+    #[test]
+    fn final_failures_map_to_passive_outcomes() {
+        assert_eq!(
+            failure_outcome("upstream_unavailable", false),
+            Some(PassiveOutcome::Failure(Cause::Connect))
+        );
+        assert_eq!(
+            failure_outcome("upstream_tls", false),
+            Some(PassiveOutcome::Failure(Cause::Tls))
+        );
+        assert_eq!(
+            failure_outcome("upstream_timeout", false),
+            Some(PassiveOutcome::Failure(Cause::Timeout))
+        );
+        for neutral in [
+            "deadline_exceeded",
+            "upstream_invalid",
+            "client_closed",
+            "generation_drained",
+            "body_too_large",
+            "internal_error",
+            "no_healthy_upstream",
+        ] {
+            assert_eq!(failure_outcome(neutral, false), None, "{neutral}");
+        }
+        for code in ["upstream_unavailable", "upstream_tls", "upstream_timeout"] {
+            assert_eq!(
+                failure_outcome(code, true),
+                None,
+                "a stale try is neutral: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_stale_signal_does_not_depend_on_whether_the_request_is_retried() {
+        assert!(stale_signal(&stale_get()));
+        // A POST on a stale pooled connection is not retried (ADR-019) and
+        // answered 502, but it says nothing about the endpoint either.
+        assert!(stale_signal(&RetryFacts {
+            replayable: false,
+            body_bytes_read: 12,
+            ..stale_get()
+        }));
+        assert!(!stale_signal(&RetryFacts {
+            client_reused: false,
+            ..stale_get()
+        }));
+        assert!(!stale_signal(&RetryFacts {
+            reused_only: false,
+            ..stale_get()
+        }));
+        assert!(!stale_signal(&RetryFacts {
+            no_head_bytes: false,
+            ..stale_get()
+        }));
+    }
+
+    /// Stands in for the `h2::Error` Pingora wraps (the crate is not a
+    /// direct dependency); `Display` is what h2 0.4 prints for each kind.
+    #[derive(Debug)]
+    struct H2Cause(&'static str);
+
+    impl std::fmt::Display for H2Cause {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for H2Cause {}
+
+    fn upstream_error(etype: ErrorType) -> Box<Error> {
+        Error::new(etype).into_up()
+    }
+
+    fn h2_error(cause: &'static str) -> Box<Error> {
+        Error::because(
+            ErrorType::H2Error,
+            "while reading h2 header",
+            H2Cause(cause),
+        )
+        .into_up()
+    }
+
+    #[test]
+    fn classify_feeds_the_passive_failure_of_a_final_try() {
+        // The codes `classify` gives are the ones `failure_outcome` matches:
+        // renaming one in either place breaks this test.
+        let connect = Some(PassiveOutcome::Failure(Cause::Connect));
+        for (etype, expected) in [
+            (ErrorType::ConnectRefused, connect),
+            (ErrorType::ConnectNoRoute, connect),
+            (ErrorType::ConnectionClosed, connect),
+            (ErrorType::ReadError, connect),
+            (
+                ErrorType::TLSHandshakeFailure,
+                Some(PassiveOutcome::Failure(Cause::Tls)),
+            ),
+            (
+                ErrorType::InvalidCert,
+                Some(PassiveOutcome::Failure(Cause::Tls)),
+            ),
+            (
+                ErrorType::ConnectTimedout,
+                Some(PassiveOutcome::Failure(Cause::Timeout)),
+            ),
+            (
+                ErrorType::ReadTimedout,
+                Some(PassiveOutcome::Failure(Cause::Timeout)),
+            ),
+            (ErrorType::InvalidHTTPHeader, None),
+            (ErrorType::H1Error, None),
+        ] {
+            let e = upstream_error(etype.clone());
+            assert_eq!(
+                passive_failure(&e, classify(&e).1, false, false),
+                expected,
+                "{etype:?}"
+            );
+        }
+        // A client gone is never the endpoint's fault.
+        let client = Error::new(ErrorType::ConnectionClosed);
+        assert_eq!(
+            passive_failure(&client, classify(&client).1, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn an_h2_stream_reset_by_the_upstream_is_a_connect_failure_for_passive_health_only() {
+        let reset = h2_error("stream error received: unexpected internal error encountered");
+        // The access log keeps `upstream_invalid` (spec §5).
+        assert_eq!(classify(&reset), (502, "upstream_invalid"));
+        assert_eq!(
+            passive_failure(&reset, classify(&reset).1, false, false),
+            Some(PassiveOutcome::Failure(Cause::Connect))
+        );
+        let refused = h2_error(
+            "stream error received: refused stream before processing any application logic",
+        );
+        assert_eq!(
+            passive_failure(&refused, classify(&refused).1, false, false),
+            Some(PassiveOutcome::Failure(Cause::Connect))
+        );
+        // Kept off: a stale try, and h2 errors that are not a stream reset
+        // by the upstream (a GOAWAY, a reset h2 itself sent, a protocol error).
+        assert_eq!(
+            passive_failure(&reset, classify(&reset).1, true, false),
+            None
+        );
+        for other in [
+            "connection error received: unexpected internal error encountered",
+            "stream error detected: unspecific protocol error detected",
+            "stream error sent by user: stream no longer needed",
+            "protocol error: unspecific protocol error detected",
+        ] {
+            let e = h2_error(other);
+            assert_eq!(
+                passive_failure(&e, classify(&e).1, false, false),
+                None,
+                "{other}"
+            );
+        }
+        // The same cause on the client's side is not the upstream's.
+        let downstream = Error::because(
+            ErrorType::H2Error,
+            "while reading h2 header",
+            H2Cause("stream error received: x"),
+        );
+        assert_eq!(
+            passive_failure(&downstream, classify(&downstream).1, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_failure_on_an_open_connection_before_the_client_finished_its_body_is_neutral() {
+        // Only an open connection with an unfinished body is the client's
+        // possible doing.
+        assert!(upload_unfinished(true, false));
+        assert!(!upload_unfinished(true, true), "body complete");
+        assert!(!upload_unfinished(false, false), "connect phase");
+        assert!(!upload_unfinished(false, true));
+        // Failures on an open connection, the 504 of a client that paused
+        // its upload past `upstream_header_ms` first: neutral while the body
+        // is unfinished, failures once it is complete.
+        let timeout = upstream_error(ErrorType::ReadTimedout);
+        assert_eq!(classify(&timeout), (504, "upstream_timeout"));
+        for e in [
+            timeout,
+            upstream_error(ErrorType::WriteTimedout),
+            upstream_error(ErrorType::WriteError),
+            upstream_error(ErrorType::ConnectionClosed),
+            upstream_error(ErrorType::ReadError),
+            h2_error("stream error received: unexpected internal error encountered"),
+        ] {
+            let code = classify(&e).1;
+            assert_eq!(
+                passive_failure(&e, code, false, upload_unfinished(true, false)),
+                None,
+                "{e}: neutral while the body is unfinished"
+            );
+            assert!(
+                passive_failure(&e, code, false, upload_unfinished(true, true)).is_some(),
+                "{e}: a failure once the body is complete"
+            );
+        }
+        // Connect-phase failures count whatever the body state: Pingora has
+        // not opened the connection, let alone read the body.
+        for (etype, cause) in [
+            (ErrorType::ConnectRefused, Cause::Connect),
+            (ErrorType::ConnectNoRoute, Cause::Connect),
+            (ErrorType::ConnectTimedout, Cause::Timeout),
+            (ErrorType::TLSHandshakeFailure, Cause::Tls),
+            (ErrorType::InvalidCert, Cause::Tls),
+        ] {
+            let e = upstream_error(etype.clone());
+            assert_eq!(
+                passive_failure(&e, classify(&e).1, false, upload_unfinished(false, false)),
+                Some(PassiveOutcome::Failure(cause)),
+                "{etype:?}"
+            );
+        }
+        // Neutral stays neutral either way.
+        let invalid = upstream_error(ErrorType::InvalidHTTPHeader);
+        assert_eq!(
+            passive_failure(&invalid, classify(&invalid).1, false, false),
+            None
+        );
+    }
+
+    /// A snapshot of the minimal example whose backend has passive health
+    /// with one failure to eject and a one-unit half-open period.
+    fn passive_snapshot() -> Arc<Snapshot> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        doc["spec"]["backends"][0]["health"] = json!({
+            "passive": { "consecutive_failures": 1, "ejection_ms": 1000, "half_open_requests": 1 }
+        });
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let config = compile_config(native, &CompileContext::standalone()).unwrap();
+        Arc::new(Snapshot::prepare(config, 1).unwrap())
+    }
+
+    #[test]
+    fn dropping_a_request_context_returns_its_half_open_unit() {
+        let snapshot = passive_snapshot();
+        let state = Arc::clone(&snapshot.health().backend(0).unwrap().states()[0]);
+        // Ejected long enough ago that the period is over: half-open now.
+        let past = Instant::now() - Duration::from_secs(5);
+        assert!(
+            state
+                .record_passive(PassiveOutcome::Failure(Cause::Connect), None, past)
+                .is_some()
+        );
+        let route = &snapshot.config().routes[0];
+        let mut ctx = RequestCtx::new(Arc::clone(&snapshot));
+        let ticket = snapshot.pick(route).expect("half-open").ticket;
+        assert!(ticket.as_ref().is_some_and(|t| t.is_half_open()));
+        ctx.health = ticket;
+        assert!(snapshot.pick(route).is_err(), "the only unit is taken");
+        drop(ctx);
+        assert!(snapshot.pick(route).is_ok(), "the unit came back");
     }
 }
