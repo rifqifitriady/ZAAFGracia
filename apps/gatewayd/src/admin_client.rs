@@ -152,21 +152,41 @@ fn print_text(path: &str, status: u16, body: &Value) {
             );
         }
     } else {
-        println!(
-            "generation {}, ready {}, shutting down {}, config sha256 {}",
-            body["generation"],
-            body["ready"],
-            body["shutting_down"],
-            body["config_sha256"].as_str().unwrap_or("")
-        );
-        if let Some(last) = body["last_reload"].as_object() {
-            println!(
-                "last reload: {} ({})",
-                last["result"].as_str().unwrap_or(""),
-                last["trigger"].as_str().unwrap_or("")
-            );
+        for line in status_lines(body) {
+            println!("{line}");
         }
     }
+}
+
+/// The text form of `GET /v1/status`: a summary line, the last reload, and
+/// one line per backend with upstream health.
+fn status_lines(body: &Value) -> Vec<String> {
+    let mut lines = vec![format!(
+        "generation {}, ready {}, shutting down {}, config sha256 {}",
+        body["generation"],
+        body["ready"],
+        body["shutting_down"],
+        body["config_sha256"].as_str().unwrap_or("")
+    )];
+    if let Some(last) = body["last_reload"].as_object() {
+        lines.push(format!(
+            "last reload: {} ({})",
+            last["result"].as_str().unwrap_or(""),
+            last["trigger"].as_str().unwrap_or("")
+        ));
+    }
+    for b in body["upstream_health"].as_array().into_iter().flatten() {
+        lines.push(format!(
+            "upstream {}: {} of {} endpoints healthy, {} half-open, {} ejected, {} excluded",
+            b["backend"].as_str().unwrap_or(""),
+            b["healthy"],
+            b["endpoints"],
+            b["half_open"],
+            b["ejected"],
+            b["excluded"]
+        ));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -235,5 +255,24 @@ mod tests {
         for kind in [ErrorKind::ConnectionReset, ErrorKind::BrokenPipe] {
             assert!(matches!(io_failure(Error::from(kind)), Failure::Io(_)));
         }
+    }
+
+    #[test]
+    fn status_text_has_one_line_per_backend_with_health() {
+        let body = serde_json::json!({
+            "generation": 3, "ready": true, "shutting_down": false, "config_sha256": "ab",
+            "last_reload": { "result": "ok", "trigger": "admin" },
+            "upstream_health": [
+                { "backend": "pool", "endpoints": 4, "healthy": 1, "half_open": 0, "ejected": 3, "excluded": 2 }
+            ]
+        });
+        assert_eq!(
+            status_lines(&body),
+            [
+                "generation 3, ready true, shutting down false, config sha256 ab",
+                "last reload: ok (admin)",
+                "upstream pool: 1 of 4 endpoints healthy, 0 half-open, 3 ejected, 2 excluded",
+            ]
+        );
     }
 }

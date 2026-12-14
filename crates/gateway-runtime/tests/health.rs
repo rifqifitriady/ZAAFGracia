@@ -3,7 +3,7 @@
 //! carried across reloads by key.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
 use gateway_runtime::{
@@ -506,4 +506,58 @@ fn new_ca_file_contents_at_the_same_path_are_a_reset() {
     let (second, resets) = next(&first, &first_doc);
     assert_reset(&first, &second, &resets);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn probe_targets_follow_the_host_rule_and_use_resolved_addresses() {
+    let plain = backend(
+        "plain",
+        &[9000],
+        Some(json!({ "active": { "path": "/healthz" } })),
+    );
+    let named = backend(
+        "named",
+        &[9001],
+        Some(json!({ "active": { "path": "/healthz", "host": "API.Internal:8080" } })),
+    );
+    let mut tls = backend("tls", &[9002], Some(json!({ "active": {} })));
+    tls["tls"] = json!({ "enabled": true, "server_name": "secure.internal" });
+    let passive_only = backend("quiet", &[9003], Some(passive()));
+    let s = Snapshot::prepare(
+        compile(&doc(vec![plain, named, tls, passive_only], &[("plain", 1)])),
+        1,
+    )
+    .unwrap();
+    let targets = s.probe_targets();
+    let summary: Vec<(String, String, Option<String>)> = targets
+        .iter()
+        .map(|(_, t)| (t.backend.clone(), t.host.clone(), t.path.clone()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (
+                "plain".to_string(),
+                "127.0.0.1:9000".to_string(),
+                Some("/healthz".to_string())
+            ),
+            (
+                "named".to_string(),
+                "api.internal:8080".to_string(),
+                Some("/healthz".to_string())
+            ),
+            ("tls".to_string(), "secure.internal".to_string(), None),
+        ],
+        "only backends with active health; Host is active.host, else server_name, else the address"
+    );
+    let plain = &targets[0].1;
+    assert_eq!(plain.address.port(), 9000);
+    assert_eq!(
+        (plain.interval, plain.timeout),
+        (Duration::from_secs(5), Duration::from_secs(1))
+    );
+    assert_eq!(plain.status, (200, 399));
+    assert!(!plain.http2 && plain.server_name.is_none());
+    assert_eq!(targets[2].1.server_name.as_deref(), Some("secure.internal"));
+    assert!(targets.iter().all(|(state, _)| state.upgrade().is_some()));
 }

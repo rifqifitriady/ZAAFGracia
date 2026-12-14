@@ -2,14 +2,17 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use gateway_config::{CompiledBackend, CompiledConfig, CompiledRoute, Policy, Problem};
+use gateway_config::{
+    BackendProtocol, CompiledActiveHealth, CompiledBackend, CompiledConfig, CompiledEndpoint,
+    CompiledRoute, Policy, Problem,
+};
 use gateway_policy::{PolicySet, StateReset};
 
-use crate::health::{HealthReset, HealthTicket, UpstreamHealth};
+use crate::health::{EndpointState, HealthReset, HealthTicket, ProbeTarget, UpstreamHealth};
 use crate::lifecycle::Drain;
 use crate::plugin_step::PluginSet;
 use crate::tls::{CaBundle, backend_cas};
@@ -185,6 +188,40 @@ impl Snapshot {
         &self.health
     }
 
+    /// The probe target of every endpoint with `active` health, its state
+    /// held weakly, for `HealthProbes::add` once this generation is
+    /// published (spec §3, §6). A carried-over state already has its task
+    /// and is ignored there.
+    pub fn probe_targets(&self) -> Vec<(Weak<EndpointState>, ProbeTarget)> {
+        let mut targets = Vec::new();
+        for (b, backend) in self.config.backends.iter().enumerate() {
+            let (Some(active), Some(selector)) = (
+                backend.health.as_ref().and_then(|h| h.active.as_ref()),
+                self.health.backend(b),
+            ) else {
+                continue;
+            };
+            for (j, state) in selector.states().iter().enumerate() {
+                targets.push((
+                    Arc::downgrade(state),
+                    ProbeTarget {
+                        backend: backend.id.clone(),
+                        address: self.addresses[b][j],
+                        server_name: backend.tls.as_ref().map(|t| t.server_name.clone()),
+                        ca: self.cas[b].clone(),
+                        http2: backend.protocol == BackendProtocol::Http2,
+                        path: active.path.clone(),
+                        host: probe_host(active, backend, &backend.endpoints[j]),
+                        status: (active.status_min, active.status_max),
+                        interval: Duration::from_millis(active.interval_ms),
+                        timeout: Duration::from_millis(active.timeout_ms),
+                    },
+                ));
+            }
+        }
+        targets
+    }
+
     pub fn drain(&self) -> &Arc<Drain> {
         &self.drain
     }
@@ -277,6 +314,20 @@ fn bound_policies(config: &CompiledConfig) -> Vec<Policy> {
         })
         .cloned()
         .collect()
+}
+
+/// `Host` of an HTTP probe (spec §4.4): `active.host`, else the TLS
+/// `server_name`, else the endpoint's `host:port` as written.
+fn probe_host(
+    active: &CompiledActiveHealth,
+    backend: &CompiledBackend,
+    endpoint: &CompiledEndpoint,
+) -> String {
+    active
+        .host
+        .clone()
+        .or_else(|| backend.tls.as_ref().map(|t| t.server_name.clone()))
+        .unwrap_or_else(|| endpoint.address.clone())
 }
 
 /// One connection-pool group per backend: a deterministic hash of the backend
