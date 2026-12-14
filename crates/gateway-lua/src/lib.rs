@@ -28,3 +28,4 @@ pub use output::{
     HeaderMutation, MAX_MUTATION_BYTES, MAX_MUTATIONS, MAX_NAME_BYTES, MAX_VALUE_BYTES,
     MAX_VALUES_PER_MUTATION, MutationOp, OutputError, RawMutation, is_protected, validate,
 };
+pub use pool::{DetachReporter, set_detach_reporter};
