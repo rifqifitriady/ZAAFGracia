@@ -259,6 +259,20 @@ impl std::fmt::Debug for UpstreamHealth {
 /// `endpoint_ejected` at `warn` (`ejection_ms` and `ejections` for passive),
 /// `endpoint_recovered` at `info`. Never the configuration's other values.
 pub fn report(telemetry: &dyn Telemetry, state: &EndpointState, transition: &Transition) {
+    let (level, event, fields) = transition_event(state, transition);
+    emit(level, event, fields);
+    if let Transition::Ejected { reason, .. } = transition {
+        guarded("upstream_ejection", || {
+            telemetry.upstream_ejection(state.backend(), reason.as_str())
+        });
+    }
+}
+
+/// The event line of a transition: level, name and fields.
+fn transition_event(
+    state: &EndpointState,
+    transition: &Transition,
+) -> (Level, &'static str, serde_json::Value) {
     match transition {
         Transition::Ejected {
             reason,
@@ -276,12 +290,9 @@ pub fn report(telemetry: &dyn Telemetry, state: &EndpointState, transition: &Tra
                 fields["ejection_ms"] = json!(ms);
                 fields["ejections"] = json!(n);
             }
-            emit(Level::Warn, "endpoint_ejected", fields);
-            guarded("upstream_ejection", || {
-                telemetry.upstream_ejection(state.backend(), reason.as_str())
-            });
+            (Level::Warn, "endpoint_ejected", fields)
         }
-        Transition::Recovered { reason } => emit(
+        Transition::Recovered { reason } => (
             Level::Info,
             "endpoint_recovered",
             json!({
@@ -384,6 +395,57 @@ mod tests {
         fn upstream_ejection(&self, backend: &str, reason: &'static str) {
             self.0.lock().unwrap().push((backend.to_string(), reason));
         }
+    }
+
+    #[test]
+    fn transition_events_carry_exactly_their_fields() {
+        let state = EndpointState::new(
+            "api",
+            "10.0.0.1:80",
+            health(None, Some(passive(1, 1_000, 8_000, 1)), 100),
+            Fixed::mid(),
+        );
+        let passive = Transition::Ejected {
+            reason: Reason::Passive,
+            cause: Cause::Status5xx,
+            ejection_ms: Some(1_042),
+            ejections: Some(2),
+        };
+        assert_eq!(
+            transition_event(&state, &passive),
+            (
+                Level::Warn,
+                "endpoint_ejected",
+                json!({"backend": "api", "endpoint": "10.0.0.1:80", "reason": "passive",
+                       "cause": "status_5xx", "ejection_ms": 1_042, "ejections": 2})
+            )
+        );
+        let active = Transition::Ejected {
+            reason: Reason::Active,
+            cause: Cause::Tls,
+            ejection_ms: None,
+            ejections: None,
+        };
+        assert_eq!(
+            transition_event(&state, &active),
+            (
+                Level::Warn,
+                "endpoint_ejected",
+                json!({"backend": "api", "endpoint": "10.0.0.1:80", "reason": "active",
+                       "cause": "tls"})
+            )
+        );
+        let recovered = Transition::Recovered {
+            reason: Reason::Active,
+        };
+        assert_eq!(
+            transition_event(&state, &recovered),
+            (
+                Level::Info,
+                "endpoint_recovered",
+                json!({"backend": "api", "endpoint": "10.0.0.1:80", "reason": "active"})
+            )
+        );
     }
 
     #[test]
