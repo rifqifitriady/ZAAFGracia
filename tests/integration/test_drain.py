@@ -177,3 +177,95 @@ def test_sigterm_turns_readiness_to_503(start_gateway, echo, port):
     assert body == {"ready": False, "reasons": ["shutting_down"]}
     assert gw.admin("POST", "/v1/reload")[1]["code"] == "shutting_down"
     gw.proc.kill()  # skip the 55 s grace period
+
+
+def config_with_old_route(port: int, api_address: str, old_address: str) -> dict:
+    """Route `api` (`/api`) to backend `echo`, and route `old` (`/old`) to
+    backend `old`; the reload in the test below removes `old` and its backend."""
+    config = make_config(port, [backend("echo", api_address), backend("old", old_address)])
+    route = config["spec"]["routes"][0]
+    old = {**route, "id": "old"}
+    old["matches"] = [{**route["matches"][0], "path": {"type": "PathPrefix", "value": "/old"}}]
+    old["action"] = {"type": "forward", "backend_refs": [{"backend_id": "old", "weight": 1}]}
+    config["spec"]["routes"].append(old)
+    return config
+
+
+def test_removed_route_series_are_pruned_after_the_drain_not_at_publish(start_gateway, echo, port):
+    """V6 × V7 wiring: a reload that removes a route keeps its series while a
+    request still pins the old generation, prunes them once the janitor drops
+    that generation, and `gatewayd_retained_generations` follows the tracker."""
+    from test_telemetry import sample, scrape_until
+
+    api, old = echo("echo-a"), echo("echo-b")
+    gw = start_gateway(config_with_old_route(port, api.address, old.address))
+    old_route = 'gatewayd_request_duration_seconds_count{route="old"}'
+    old_backend = 'gatewayd_upstream_response_seconds_count{backend="old"}'
+    api_route = 'gatewayd_request_duration_seconds_count{route="api"}'
+    with httpx.Client(headers=HOST, timeout=10) as client:
+        assert client.get(f"{gw.url}/api/a").status_code == 200
+        assert client.get(f"{gw.url}/old/a").status_code == 200
+        text = scrape_until(gw, lambda t: sample(t, old_route) == 1 and sample(t, api_route) == 1)
+        assert sample(text, old_backend) == 1, text
+
+        # An SSE stream on generation 1 pins it across the reload.
+        with client.stream("GET", f"{gw.url}/api/events?gap_ms=1500", headers={"accept": "text/event-stream"}) as r:
+            lines = r.iter_lines()  # keep a reference: dropping it closes the stream
+            next(lines)
+            new = make_config(port, [backend("echo", api.address)])
+            gw.write_config(new)
+            status, body = gw.admin("POST", "/v1/reload")
+            assert status == 200 and body["generation"] == 2, body
+            text = scrape_until(gw, lambda t: sample(t, "gatewayd_retained_generations") == 1)
+            assert sample(text, "gatewayd_retained_generations") == 1, text
+            # Two janitor ticks: nothing is dropped while generation 1 is
+            # pinned, so the removed route's series must still be there.
+            time.sleep(2.5)
+            status, body = gw.admin("GET", "/v1/status")
+            assert [g["generation"] for g in body["retained_generations"]] == [1], body
+            text = gw.metrics()
+            assert sample(text, old_route) == 1, "pruned at publish, before the drain"
+            assert sample(text, old_backend) == 1, "pruned at publish, before the drain"
+            assert sample(text, "gatewayd_retained_generations") == 1, text
+
+        # The stream is closed: the janitor drops generation 1 and prunes.
+        text = scrape_until(
+            gw,
+            lambda t: sample(t, "gatewayd_retained_generations") == 0 and sample(t, old_route) is None,
+        )
+        assert sample(text, "gatewayd_retained_generations") == 0, text
+        assert 'route="old"' not in text, text
+        assert 'backend="old"' not in text, text
+        # Series of the route and backend that survive the reload stay.
+        assert sample(text, api_route) == 2, text
+        assert sample(text, 'gatewayd_upstream_response_seconds_count{backend="echo"}') == 2, text
+
+    wait_for(lambda: '"event":"generation_drained"' in gw.log_path.read_text())
+    drained = [line for line in gw.lines() if line.get("event") == "generation_drained"]
+    assert [line["generation"] for line in drained] == [1], drained
+
+
+def test_a_reload_applies_log_level_and_reload_events_follow_it(start_gateway, echo, port):
+    """`config_published` applies the reloaded `log_level` to access-log and
+    event lines alike."""
+    up = echo()
+    config = make_config(port, [backend("echo", up.address)])
+    gw = start_gateway(config)
+    warn = make_config(port, [backend("echo", up.address)], telemetry={"log_level": "warn"})
+    gw.write_config(warn)
+    status, body = gw.admin("POST", "/v1/reload")
+    assert status == 200 and body["generation"] == 2, body
+    with httpx.Client(headers=HOST, timeout=10) as client:
+        assert client.get(f"{gw.url}/api/quiet").status_code == 200
+        assert client.get(f"{gw.url}/nope").status_code == 404
+    entries = gw.access_log(until=lambda e: any(x["path"] == "/nope" for x in e))
+    assert [e["path"] for e in entries] == ["/nope"], entries
+
+    gw.write_config(make_config(port, [backend("echo", up.address)]))
+    status, body = gw.admin("POST", "/v1/reload")
+    assert status == 200 and body["generation"] == 3, body
+    # Generation 2's own `reload` line (info) was filtered by the warn level
+    # it applied; generation 3's, at info again, is written.
+    wait_for(lambda: any(line.get("generation") == 3 for line in gw.lines() if line.get("event") == "reload"))
+    reloads = [line["generation"] for line in gw.lines() if line.get("event") == "reload"]
+    assert reloads == [3], reloads

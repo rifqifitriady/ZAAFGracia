@@ -2,6 +2,7 @@
 //! the hook the reload work (V6) reports through without depending on the
 //! telemetry work (V7).
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -75,9 +76,22 @@ pub fn level() -> Level {
 static SINK: OnceLock<AccessLog> = OnceLock::new();
 
 /// Routes `emit` through `log`. The first call wins; later calls do nothing.
-/// Before it, `emit` writes straight to stderr.
+/// Before it, `emit` writes straight to stderr. The Lua executor's warning
+/// about a worker it detached goes the same way: a retired generation's
+/// executor is dropped on the janitor or reload thread, which must not block
+/// on stderr.
 pub fn install_sink(log: AccessLog) {
     let _ = SINK.set(log);
+    gateway_lua::set_detach_reporter(Box::new(|thread, join_timeout| {
+        emit(
+            Level::Warn,
+            "lua_worker_detached",
+            serde_json::json!({
+                "thread": thread,
+                "join_timeout_ms": join_timeout.as_millis() as u64,
+            }),
+        );
+    }));
 }
 
 /// Writes `{"level": .., "event": .., ..fields}` as one line on stderr when
@@ -132,6 +146,11 @@ pub trait Telemetry: Send + Sync {
     fn config_published(&self, _config: &gateway_config::CompiledConfig) {}
     /// Number of retired configuration generations still held.
     fn retained_generations(&self, _count: u64) {}
+    /// The janitor dropped one or more drained generations. `routes` and
+    /// `backends` are the ids of every generation still held (the active one
+    /// and the retired ones): per-route and per-backend state outside them
+    /// can go, since no request can report them any more.
+    fn generations_dropped(&self, _routes: &HashSet<String>, _backends: &HashSet<String>) {}
     /// One request finished.
     fn observe(&self, _obs: &Observation<'_>) {}
     /// A stream request started; it counts as active until the guard drops.

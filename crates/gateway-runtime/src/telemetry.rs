@@ -1,14 +1,17 @@
 //! The `Telemetry` used by `gatewayd serve`: it feeds the metrics registry.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gateway_config::CompiledConfig;
 use gateway_telemetry::{Metrics, Observation, StreamGuard};
 
-use crate::events::Telemetry;
+use crate::events::{Telemetry, set_level};
 
-/// Feeds the metrics registry. The reload work (V6) writes the `state_reset`
-/// and `generation_drained` event lines itself, so those hooks stay no-ops.
+/// Feeds the metrics registry and applies a reloaded `log_level`. The reload
+/// work (V6) writes the `state_reset` and `generation_drained` event lines
+/// itself, so those hooks stay no-ops: one line per event.
 pub struct GatewayTelemetry {
     metrics: Arc<Metrics>,
 }
@@ -31,8 +34,21 @@ impl Telemetry for GatewayTelemetry {
         self.metrics.reload_result(result, now);
     }
 
+    /// Only what takes effect at publish. Series of removed routes and
+    /// backends are pruned in `generations_dropped`, once the generations
+    /// that served them are gone.
+    fn config_published(&self, config: &CompiledConfig) {
+        set_level(config.native.spec.telemetry.log_level.into());
+    }
+
     fn retained_generations(&self, count: u64) {
         self.metrics.set_retained_generations(count);
+    }
+
+    fn generations_dropped(&self, routes: &HashSet<String>, backends: &HashSet<String>) {
+        self.metrics.retain_routes(&|route| routes.contains(route));
+        self.metrics
+            .retain_backends(&|backend| backends.contains(backend));
     }
 
     fn observe(&self, obs: &Observation<'_>) {
