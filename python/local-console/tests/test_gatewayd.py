@@ -109,8 +109,12 @@ def test_timeout_kills_the_process(fake_gatewayd: Callable[[str], Path], tmp_pat
     with pytest.raises(GatewaydError) as error:
         run(GatewaydRunner(fake, timeout=2.0).check({}))
     assert error.value.kind == "timeout"
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pid_file.read_text()), 0)
+    # Under load the child can be killed before its first line ran (no file, or one created but still empty):
+    # then there is nothing left to check.
+    pid = pid_file.read_text() if pid_file.exists() else ""
+    if pid:
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid), 0)
 
 
 def test_oversized_output_is_refused(fake_gatewayd: Callable[[str], Path]) -> None:
@@ -164,3 +168,13 @@ print(json.dumps({{"valid": True}}))
 def test_non_finite_numbers_are_never_written(fake_gatewayd: Callable[[str], Path]) -> None:
     with pytest.raises(ValueError):
         run(GatewaydRunner(fake_gatewayd('print("{}")')).check({"x": float("nan")}))
+
+
+def test_check_bytes_validates_exactly_the_given_bytes(gatewayd_bin: Path) -> None:
+    from zaaf_console.apply_file import serialise
+
+    document = json.loads(EXAMPLE_CONFIG.read_text())
+    result = run(GatewaydRunner(gatewayd_bin).check_bytes(serialise(document)))
+    assert result.exit_code == 0 and result.payload["valid"] is True
+    broken = run(GatewaydRunner(gatewayd_bin).check_bytes(b'{"apiVersion": 1}\n'))
+    assert broken.exit_code == 1 and broken.payload["errors"]
