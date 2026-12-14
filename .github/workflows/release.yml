@@ -12,7 +12,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Fails fast, before the long package run, when the notes are still a draft
+  # or the tag, the notes and Cargo.toml disagree on the version.
+  notes:
+    name: Check release notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Release notes are final and match the tag and Cargo.toml
+        env:
+          TAG: ${{ github.ref_name }}
+        run: deploy/check-release-notes.sh "$TAG"
+
   package:
+    needs: notes
     uses: ./.github/workflows/package.yml
     with:
       release-tag: ${{ github.ref_name }}
@@ -20,7 +36,7 @@ jobs:
 
   publish:
     name: Draft GitHub release
-    needs: package
+    needs: [notes, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -59,8 +75,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          # Checked again on the exact checkout whose notes are published.
+          deploy/check-release-notes.sh "$TAG"
           notes="docs/releases/$TAG.md"
-          test -f "$notes" || { echo "missing $notes" >&2; exit 1; }
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
             --title "ZAAF Gracia $TAG" --notes-file "$notes" \
             dist/*.tar.gz dist/*.cdx.json dist/SHA256SUMS dist/soak-*.json
