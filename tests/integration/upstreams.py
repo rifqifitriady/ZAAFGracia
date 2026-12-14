@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import select
 import socket
 import ssl
 import struct
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,10 +28,66 @@ def _text(value: str | bytes) -> str:
     return value.decode() if isinstance(value, bytes) else value
 
 
-def free_port() -> int:
+# Ports handed out by `free_port` come from [_PORT_FLOOR, ceiling), below the
+# kernel's ephemeral range. A port found by binding port 0 and closing the
+# socket is an ephemeral port: until the gateway or an upstream binds it, the
+# kernel may give it to any socket that binds port 0 or connects out (another
+# `free_port` call in this process, a server, a client), and the later bind
+# then fails with "address in use". The kernel never picks a port below the
+# ephemeral range by itself, so only an explicit bind can take one of these.
+_PORT_FLOOR = 20000
+_PORT_CEILING = 32768  # Linux's default ephemeral floor; macOS's is 49152
+_issued: set[int] = set()
+_issued_lock = threading.Lock()
+
+
+def _ephemeral_floor() -> int:
+    """The lowest port the kernel picks for port 0 or an outgoing connection."""
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+            return int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        out = subprocess.run(
+            ["sysctl", "-n", "net.inet.ip.portrange.first"], capture_output=True, text=True, timeout=5
+        )
+        return int(out.stdout.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return _PORT_CEILING
+
+
+_CEILING = min(_PORT_CEILING, _ephemeral_floor())
+
+
+def _bindable(port: int) -> bool:
+    # No SO_REUSEADDR: stricter than the gateway's and the upstreams' own
+    # binds (both set it), so a port that passes here also binds there.
     with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def free_port() -> int:
+    """A port on 127.0.0.1 that nothing is bound to, outside the ephemeral
+    range, and not handed out before by this process (so two picks made
+    before either is bound never collide). If the ephemeral range leaves no
+    room below it, falls back to a kernel-chosen port."""
+    if _CEILING - _PORT_FLOOR < 1000:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+    rng = random.SystemRandom()
+    with _issued_lock:
+        for _ in range(200):
+            port = rng.randrange(_PORT_FLOOR, _CEILING)
+            if port not in _issued and _bindable(port):
+                _issued.add(port)
+                return port
+    raise RuntimeError(f"no free port in [{_PORT_FLOOR}, {_CEILING}) after 200 tries")
 
 
 class _EchoHandler(BaseHTTPRequestHandler):
