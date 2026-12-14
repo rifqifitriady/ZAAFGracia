@@ -9,6 +9,9 @@ on:
       - "rust-toolchain.toml"
       - "apps/gatewayd/**"
       - "crates/**"
+      - "tools/**"
+      - "scripts/check-tls-backend.sh"
+      - "contracts/proto/**"
       - "contracts/config/**"
       - "examples/standalone/**"
       - "tests/integration/**"
@@ -20,6 +23,9 @@ on:
       - "rust-toolchain.toml"
       - "apps/gatewayd/**"
       - "crates/**"
+      - "tools/**"
+      - "scripts/check-tls-backend.sh"
+      - "contracts/proto/**"
       - "contracts/config/**"
       - "examples/standalone/**"
       - "tests/integration/**"
@@ -38,6 +44,7 @@ jobs:
   verify:
     name: Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -62,6 +69,12 @@ jobs:
         run: cargo "+$RUST_TOOLCHAIN" fmt --all -- --check
       - name: Lint
         run: cargo "+$RUST_TOOLCHAIN" clippy --workspace --all-targets --locked -- -D warnings
+      - name: One TLS backend (OpenSSL)
+        run: scripts/check-tls-backend.sh
+      - name: Generated Rust proto code is current
+        run: |
+          cargo "+$RUST_TOOLCHAIN" run --locked -p proto-gen
+          git diff --exit-code -- crates/gateway-distribution/src/proto
       - name: Test
         run: cargo "+$RUST_TOOLCHAIN" test --workspace --locked
       - name: Build release binary
@@ -70,4 +83,5 @@ jobs:
         run: |
           python3 -m venv .venv-e2e
           .venv-e2e/bin/pip install -r tests/integration/requirements.txt
+          ZAAF_INTEROP_PYTHON="$PWD/.venv-e2e/bin/python" cargo "+$RUST_TOOLCHAIN" test --locked -p gateway-distribution --test interop -- --ignored
           .venv-e2e/bin/python -m pytest tests/integration -q
