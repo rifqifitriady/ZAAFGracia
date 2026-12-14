@@ -10,10 +10,11 @@ publish.workspace = true
 [dependencies]
 clap.workspace = true
 gateway-config.workspace = true
+gateway-distribution.workspace = true
 gateway-runtime.workspace = true
 gateway-telemetry.workspace = true
 pingora.workspace = true
 serde_json.workspace = true
 httparse = "=1.10.1"
 openssl.workspace = true
-tokio = { workspace = true, features = ["rt", "signal"] }
+tokio = { workspace = true, features = ["macros", "rt", "signal"] }

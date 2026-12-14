@@ -89,6 +89,8 @@ struct Source {
 struct LabelledSource {
     name: &'static str,
     help: &'static str,
+    /// `gauge` or `counter`.
+    kind: &'static str,
     label: &'static str,
     read: LabelledGauge,
 }
@@ -438,6 +440,30 @@ impl Metrics {
         label: &'static str,
         read: impl Fn() -> Vec<(String, f64)> + Send + Sync + 'static,
     ) -> bool {
+        self.register_labelled(name, help, "gauge", label, read)
+    }
+
+    /// Adds a counter with one label read at scrape time (managed mode's
+    /// `managed_apply_total{result}`). Returns `false`, and adds nothing,
+    /// when `name` is already taken (see `register`).
+    pub fn register_labelled_counter(
+        &self,
+        name: &'static str,
+        help: &'static str,
+        label: &'static str,
+        read: impl Fn() -> Vec<(String, f64)> + Send + Sync + 'static,
+    ) -> bool {
+        self.register_labelled(name, help, "counter", label, read)
+    }
+
+    fn register_labelled(
+        &self,
+        name: &'static str,
+        help: &'static str,
+        kind: &'static str,
+        label: &'static str,
+        read: impl Fn() -> Vec<(String, f64)> + Send + Sync + 'static,
+    ) -> bool {
         let mut sources = self.sources();
         if sources.taken(name) {
             return false;
@@ -445,6 +471,7 @@ impl Metrics {
         sources.labelled.push(LabelledSource {
             name,
             help,
+            kind,
             label,
             read: Arc::new(read),
         });
@@ -607,7 +634,7 @@ impl Metrics {
             let _ = writeln!(out, "{PREFIX}{} {}", source.name, Number((source.read)()));
         }
         for source in &sources.labelled {
-            header(&mut out, source.name, source.help, "gauge");
+            header(&mut out, source.name, source.help, source.kind);
             for (label, value) in (source.read)() {
                 let _ = writeln!(
                     out,
@@ -1141,6 +1168,22 @@ mod tests {
                  max={max:?}; 4x50k observes took {wall:?}"
             );
         }
+    }
+
+    #[test]
+    fn labelled_counters_render_with_the_counter_type() {
+        let m = Metrics::new("t");
+        assert!(m.register_labelled_counter(
+            "managed_apply_total",
+            "Snapshots answered.",
+            "result",
+            || { vec![("ack".into(), 2.0), ("nack".into(), 1.0)] }
+        ));
+        let text = m.render();
+        assert!(text.contains("# TYPE gatewayd_managed_apply_total counter\n"));
+        assert!(text.contains("gatewayd_managed_apply_total{result=\"ack\"} 2\n"));
+        assert!(text.contains("gatewayd_managed_apply_total{result=\"nack\"} 1\n"));
+        assert!(!m.register_labelled_counter("managed_apply_total", "Again.", "result", Vec::new));
     }
 
     #[test]
