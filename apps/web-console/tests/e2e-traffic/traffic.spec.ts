@@ -94,6 +94,17 @@ test('the traffic map draws the measured numbers on its edges', async ({ page })
     const list = page.getByRole('region', { name: 'Topology as a list' });
     await expect(list.getByText(/^Live: [\d.]+ req\/s · [\d.]+% errors · [\d.]+% 4xx · p95 /).first()).toBeVisible();
     await expect(list.getByText(/% upstream failures/).first()).toBeVisible();
+    // WCAG 2.2.2: the dashes on live edges move for at most 5 s (4 x 1.2 s), never forever.
+    const motion = await page.evaluate(() => {
+      const edge = document.querySelector('svg path[class*="live"]');
+      if (!edge) return null;
+      const style = getComputedStyle(edge);
+      const seconds = (style.animationDuration.split(',')[0] ?? '0s').trim();
+      return { count: style.animationIterationCount, duration: Number.parseFloat(seconds) * (seconds.endsWith('ms') ? 0.001 : 1) };
+    });
+    expect(motion).not.toBeNull();
+    expect(motion?.count).not.toBe('infinite');
+    expect(Number(motion?.count) * (motion?.duration ?? 0)).toBeLessThanOrEqual(5);
     await expectNoAxeViolations(page);
   } finally {
     await traffic.stop();
