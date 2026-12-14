@@ -349,8 +349,13 @@ class TrafficCollector:
         interval: float = INTERVAL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
+        refresh: Callable[[], Awaitable[Any]] | None = None,
     ) -> None:
+        """`address` gives the metrics address to read, or raises `TrafficUnavailable` when it is not known.
+        `refresh`, when given, runs before each look so that `address` is current (apply mode passes the
+        runtime snapshot, which notes the configuration gatewayd runs); its errors are not the look's."""
         self._address = address
+        self._refresh = refresh
         self._fetch = fetch
         self._interval = interval
         self._clock = clock
@@ -380,13 +385,18 @@ class TrafficCollector:
 
     async def _scrape(self) -> None:
         try:
-            await self._scrape_unguarded()
+            target = self._retarget()
+        except TrafficUnavailable:
+            # No address to read is not an attempt. `summary` says why from the address itself, so this
+            # reason is not stored: it would outlive the address coming back (U3c I4).
+            return
+        try:
+            await self._scrape_unguarded(target)
         finally:
             self._attempt_at = self._clock()
 
-    async def _scrape_unguarded(self) -> None:
+    async def _scrape_unguarded(self, target: tuple[str, int]) -> None:
         try:
-            target = self._retarget()
             text = await self._fetch(*target)
             at, wall_ms = self._clock(), int(self._wall() * 1000)  # when the answer arrived, before parsing
             samples = await asyncio.to_thread(_parse_kept, text)
@@ -428,6 +438,11 @@ class TrafficCollector:
 
     async def summary(self, window: str) -> dict[str, Any]:
         window_s = WINDOWS[window]
+        if self._refresh is not None:
+            try:
+                await self._refresh()
+            except Exception:  # noqa: BLE001 - `address` then answers from what it last knew, or says why not
+                pass
         try:
             self._retarget()
         except TrafficUnavailable as error:

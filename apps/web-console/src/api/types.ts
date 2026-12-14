@@ -307,7 +307,8 @@ export interface BackendTrafficRow extends TrafficRowBase {
 
 /**
  * GET /api/runtime/traffic. `reason` when unavailable: telemetry_disabled, metrics_not_loopback,
- * metrics_port_unknown, metrics_unreachable, metrics_invalid, metrics_too_large or warming_up.
+ * metrics_port_unknown, metrics_unreachable, metrics_invalid, metrics_too_large or warming_up, and in apply
+ * mode gateway_unreachable or running_config_unknown (the configuration gatewayd runs is not known).
  */
 export type TrafficResponse =
   | { available: false; reason: string }

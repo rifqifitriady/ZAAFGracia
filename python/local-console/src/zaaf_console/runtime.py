@@ -37,18 +37,22 @@ class RuntimeView:
         applied: Callable[[], Applied | None] | None = None,
         busy: Callable[[], bool] = lambda: False,
         settle: Callable[[], Awaitable[bool]] | None = None,
+        on_status: Callable[[str | None, str | None], Awaitable[None]] | None = None,
     ) -> None:
         """`applied` reads the applied state (default: applied.json; the app passes `Applier.applied_state`, which
         includes a state the applier could not save yet). `busy` is true while an operation runs or an
         interrupted one waits for its reconcile: the live file is then ahead of the applied state by design, so
         drift is not reported (Task 5 review I2, U3a final review I2). `settle` retries a deferred reconcile
-        before each snapshot (the app passes `Applier.retry_reconcile`; True when it ran, contract §8)."""
+        before each snapshot (the app passes `Applier.retry_reconcile`; True when it ran, contract §8).
+        `on_status(sha, reason)` hears each fresh answer: the `config_sha256` gatewayd reported (None when it
+        did not report one), or the reason it could not be asked (the app's running-config holder, U3c I4)."""
         self._admin = admin
         self._live = live
         self._state_dir = state_dir
         self._applied = applied or (lambda: read_applied(state_dir))
         self._busy = busy
         self._settle = settle
+        self._on_status = on_status
         self._clock = clock
         self._lock = asyncio.Lock()
         self._cached: dict[str, Any] | None = None
@@ -94,11 +98,15 @@ class RuntimeView:
             status = await self._admin.status()
         except AdminError as error:
             reason = "socket_permission_denied" if error.kind == "permission_denied" else "gateway_unreachable"
+            if self._on_status is not None:
+                await self._on_status(None, reason)
             return {**base, "reachable": False, "reason": reason, "ready": False, "reasons": [], "status": None,
                     "flags": _flags(applied, live_sha, None, busy or self._busy()), "restarted": False}
         body = {k: status.body.get(k) for k in STATUS_FIELDS} if status.status == 200 else dict.fromkeys(STATUS_FIELDS)
         reasons = ready.body.get("reasons")
         active_sha = body["config_sha256"] if isinstance(body["config_sha256"], str) else None
+        if self._on_status is not None:
+            await self._on_status(active_sha, None)
         return {
             **base, "reachable": True, "reason": None,
             "ready": ready.status == 200 and body["ready"] is True,

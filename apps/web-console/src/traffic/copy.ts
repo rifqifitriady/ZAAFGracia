@@ -9,13 +9,18 @@ export const liveTraffic = {
   window: 'Window',
   windows: { '1m': '1 min', '5m': '5 min', '15m': '15 min' },
   unavailable: {
-    telemetry_disabled: 'Traffic needs telemetry.metrics_address in the applied configuration.',
+    telemetry_disabled: 'Traffic needs telemetry.metrics_address in the configuration the gateway runs.',
     metrics_not_loopback: 'The metrics address is not a loopback address, so the console does not read it.',
     metrics_port_unknown: 'The metrics port is chosen at startup (port 0), so the console cannot find it.',
     metrics_unreachable: 'The gateway metrics endpoint is not answering.',
     metrics_invalid: 'The gateway metrics could not be read.',
     metrics_too_large: 'The gateway metrics answer is too large.',
     warming_up: 'Collecting the first samples…',
+    // Apply mode: the metrics address is read from the configuration gatewayd reports it runs.
+    gateway_unreachable:
+      'The gateway’s admin socket is not answering, so the console cannot tell which configuration, and which metrics address, it runs.',
+    running_config_unknown:
+      'The gateway runs a configuration the console does not have (neither the live file nor a kept revision), so the console cannot tell which metrics address to read.',
     // Browser-side: the console itself did not answer the traffic request.
     request_failed: 'The console did not answer the traffic request. Trying again every 5 seconds.',
   } as Record<string, string>,
