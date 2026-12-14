@@ -1050,7 +1050,11 @@ def test_a_connection_that_never_starts_tls_is_closed_at_the_handshake_timeout(
     running = start_distributor()
     with socket.create_connection(("127.0.0.1", running.port), timeout=5) as idle:
         started = time.monotonic()
-        assert idle.recv(1) == b""  # closed by the server; gRPC's default would wait 120 s
+        try:
+            received = idle.recv(1)
+        except ConnectionResetError:
+            received = b""
+        assert received == b""  # closed by the server; gRPC's default would wait 120 s
         assert time.monotonic() - started < 3
 
 
