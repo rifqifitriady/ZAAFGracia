@@ -85,9 +85,10 @@ def test_first_answer_is_warming_up_then_real_numbers(tmp_path, gatewayd_bin, cl
     api = next(r for r in body["routes"] if r["route_id"] == "api")
     assert api["ratio_4xx"] == 3 / 21 and api["ratio_5xx"] == 2 / 21 and api["p95_ms"] > 0
     flaky = next(b for b in body["backends"] if b["backend_id"] == "flaky")
-    assert flaky["ratio_5xx"] == 1.0 and flaky["ratio_4xx"] == 0.0 and flaky["p95_ms"] is None
+    assert flaky["ratio_error"] == 1.0 and flaky["ratio_5xx"] == 0.0 and flaky["ratio_4xx"] == 0.0 and flaky["p95_ms"] is None
+    assert "ratio_error" not in api
     assert set(api["series"]) == {"t", "rps", "p95_ms", "ratio_4xx", "ratio_5xx"}
-    assert set(flaky["series"]) == {"t", "rps", "p95_ms", "ratio_4xx", "ratio_5xx"}
+    assert set(flaky["series"]) == {"t", "rps", "p95_ms", "ratio_4xx", "ratio_5xx", "ratio_error"}
 
 
 def test_default_window_is_five_minutes(tmp_path, gatewayd_bin, clock) -> None:

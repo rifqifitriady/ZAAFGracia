@@ -10,11 +10,14 @@ V7 metric names used here (checked against `crates/gateway-telemetry/src/metrics
   gatewayd_upstream_response_seconds_bucket{backend,le}        histogram, 0.005 ... 30 s, +Inf
   gatewayd_upstream_responses_total{backend,status_class}      counter; 2xx|3xx|4xx|5xx|error
 
-Backend error ratios: `ratio_4xx = 4xx / all` and `ratio_5xx = (5xx + error) / all`, `all` being every
-class. V7's `error` class counts only upstream attempts that produced no response (connect, TLS, timeout
-or protocol failure, or the total deadline), so it is folded into the 5xx ratio: to a client it is a
-failure on the server side, like a 5xx. It is not hidden: a backend that never answers shows a 5xx ratio
-of 1 and no latency. A backend with no responses in the window has `null` ratios.
+Backend ratios, from `gatewayd_upstream_responses_total`, `all` being every class in the window:
+  ratio_4xx   = 4xx / all
+  ratio_5xx   = 5xx / all     an HTTP 5xx the upstream sent; `error` is NOT folded in
+  ratio_error = error / all   upstream failures: V7's `error` class counts attempts that produced no response
+                              (connect, TLS, timeout or protocol failure, or the total deadline)
+Each is `null` only when the backend had no responses in the window, and all three are in the backend's
+`series`. Routes have `ratio_4xx` and `ratio_5xx` only (their failures are already a 5xx to the client). A
+backend that never answers shows `ratio_error` 1, `ratio_5xx` 0 and no latency.
 """
 
 from __future__ import annotations
@@ -194,16 +197,20 @@ def _ms(seconds: float | None) -> float | None:
     return None if seconds is None else seconds * 1000
 
 
-def _series() -> dict[str, list[Any]]:
-    return {"t": [], "rps": [], "p95_ms": [], "ratio_4xx": [], "ratio_5xx": []}
+def _series(*, backend: bool = False) -> dict[str, list[Any]]:
+    keys = ["t", "rps", "p95_ms", "ratio_4xx", "ratio_5xx"] + (["ratio_error"] if backend else [])
+    return {key: [] for key in keys}
 
 
-def _point(series: dict[str, list[Any]], t: int, rps: float | None, p95: float | None, r4: float | None, r5: float | None) -> None:
+def _point(series: dict[str, list[Any]], t: int, rps: float | None, p95: float | None, r4: float | None, r5: float | None,
+           r_error: float | None = None) -> None:
     series["t"].append(t)
     series["rps"].append(rps)
     series["p95_ms"].append(_ms(p95))
     series["ratio_4xx"].append(r4)
     series["ratio_5xx"].append(r5)
+    if "ratio_error" in series:
+        series["ratio_error"].append(r_error)
 
 
 def _route_increase(before: _Reading, after: _Reading, route: str) -> dict[str, float]:
@@ -219,13 +226,12 @@ def _route_increase(before: _Reading, after: _Reading, route: str) -> dict[str, 
 
 def _backend_increase(before: _Reading, after: _Reading, backend: str) -> dict[str, float]:
     old = before.upstream.get(backend, {})
-    totals = {"all": 0.0, "4xx": 0.0, "5xx": 0.0}
+    totals = {"all": 0.0, "4xx": 0.0, "5xx": 0.0, "error": 0.0}
     for status_class, value in after.upstream.get(backend, {}).items():
         step = increase(old.get(status_class, 0.0), value)
         totals["all"] += step
-        if status_class in ("4xx", "5xx", "error"):
-            # `error` (no upstream response: connect, TLS, timeout, protocol or the deadline) counts as 5xx.
-            totals["4xx" if status_class == "4xx" else "5xx"] += step
+        if status_class in ("4xx", "5xx", "error"):  # `error` is an upstream failure, kept apart from a real 5xx
+            totals[status_class] += step
     return totals
 
 
@@ -247,9 +253,9 @@ def summarise(scrapes: list[Scrape], window_s: int, max_gap: float = GAP_SECONDS
     route_names = sorted({r for reading in readings[1:] for r in reading.requests})
     backend_names = sorted({b for reading in readings[1:] for b in (*reading.upstream, *reading.backend_buckets)})
     route_series = {name: _series() for name in route_names}
-    backend_series = {name: _series() for name in backend_names}
+    backend_series = {name: _series(backend=True) for name in backend_names}
     route_totals = {name: {"all": 0.0, "4xx": 0.0, "5xx": 0.0} for name in route_names}
-    backend_totals = {name: {"all": 0.0, "4xx": 0.0, "5xx": 0.0} for name in backend_names}
+    backend_totals = {name: {"all": 0.0, "4xx": 0.0, "5xx": 0.0, "error": 0.0} for name in backend_names}
     route_parts: dict[str, list[list[tuple[float, float]]]] = {name: [] for name in route_names}
     backend_parts: dict[str, list[list[tuple[float, float]]]] = {name: [] for name in backend_names}
 
@@ -274,7 +280,8 @@ def summarise(scrapes: list[Scrape], window_s: int, max_gap: float = GAP_SECONDS
             p95, _ = quantile(0.95, buckets)
             if name in after.upstream:
                 inc = _backend_increase(before, after, name)
-                _point(backend_series[name], wall_ms, inc["all"] / dt, p95, _ratio(inc["4xx"], inc["all"]), _ratio(inc["5xx"], inc["all"]))
+                _point(backend_series[name], wall_ms, inc["all"] / dt, p95, _ratio(inc["4xx"], inc["all"]),
+                       _ratio(inc["5xx"], inc["all"]), _ratio(inc["error"], inc["all"]))
                 for key, value in inc.items():
                     backend_totals[name][key] += value
             else:  # latency only: without outcome counters there is no honest rate or ratio
@@ -298,6 +305,7 @@ def summarise(scrapes: list[Scrape], window_s: int, max_gap: float = GAP_SECONDS
         backend_rows.append({
             "backend_id": name, "rps": total["all"] / elapsed if has_outcomes else None,
             "ratio_4xx": _ratio(total["4xx"], total["all"]), "ratio_5xx": _ratio(total["5xx"], total["all"]),
+            "ratio_error": _ratio(total["error"], total["all"]),
             "p95_ms": _ms(p95), "p95_capped": capped, "series": backend_series[name],
         })
     return {
