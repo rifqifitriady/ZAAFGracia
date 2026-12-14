@@ -6,6 +6,9 @@
 //! Needs a Python with `grpcio` and `cryptography`: `$ZAAF_INTEROP_PYTHON`
 //! (rust.yml points it at the end-to-end venv). Ignored by a plain
 //! `cargo test`; rust.yml runs it with `--ignored`.
+//!
+//! `:scheme https` itself is not visible to a grpc.aio handler; the later
+//! fake control-plane tests check it.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -131,7 +134,11 @@ fn a_bidirectional_stream_works_over_mutual_tls() {
             }
             tx.send(beat(next)).await.unwrap();
         }
-        let last = inbound.message().await.unwrap().unwrap();
+        let last = tokio::time::timeout(Duration::from_secs(10), inbound.message())
+            .await
+            .expect("the last heartbeat arrives within 10 s")
+            .unwrap()
+            .unwrap();
         if let Some(control_message::Payload::Heartbeat(h)) = last.payload {
             sequences.push(h.sequence);
         }
@@ -147,9 +154,12 @@ fn a_bidirectional_stream_works_over_mutual_tls() {
     assert_eq!(first["hex"], "0a0b0a09696e7465726f702d31");
 }
 
+/// The distributor side: grpc.aio refuses a node certificate from a CA it
+/// does not trust. The node side (our connector refusing a server
+/// certificate) is covered without Python in `connector.rs`.
 #[test]
 #[ignore = "needs Python with grpcio; rust.yml runs it with --ignored"]
-fn a_certificate_from_another_ca_is_refused_in_the_handshake() {
+fn the_server_refuses_a_client_certificate_from_another_ca() {
     let (server, port) = Server::start("stranger");
     let connector = connector(&server, "stranger");
     let result = runtime().block_on(async move {
@@ -184,11 +194,23 @@ fn a_server_name_that_does_not_match_is_refused() {
         ssl_connector(&chain, &key, &trust).unwrap(),
         "control.example",
     );
-    let result = runtime().block_on(async move {
-        Endpoint::from_shared(format!("https://127.0.0.1:{port}"))
-            .unwrap()
-            .connect_with_connector(wrong)
-            .await
-    });
-    assert!(result.is_err());
+    let error = runtime()
+        .block_on(async move {
+            Endpoint::from_shared(format!("https://127.0.0.1:{port}"))
+                .unwrap()
+                .connect_with_connector(wrong)
+                .await
+        })
+        .expect_err("refused");
+    // The refusal is the certificate check, not any other failure.
+    let mut chain = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(next) = source {
+        chain.push_str(&format!(": {next}"));
+        source = next.source();
+    }
+    assert!(
+        chain.contains("certificate was refused: hostname mismatch"),
+        "{chain}"
+    );
 }
