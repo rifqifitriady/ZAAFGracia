@@ -102,7 +102,10 @@ the database is unreachable within 10 s. Exit codes, the same for both commands:
 
 `serve` also reads `gatewayd --version` and opens the database pool at startup; if either fails,
 the process stops during startup instead of serving. Logs are JSON lines on stderr; the access log is
-off, and no body, token, DSN or `gatewayd` output is logged.
+off, and no body, token, DSN or `gatewayd` output is logged. Library log records (uvicorn,
+psycopg's pool, asyncio, Python warnings) become JSON events too, with the library's message
+dropped: for example `listening`, `database_connect_failed` while the pool cannot reconnect, or
+`library_log` with the logger name in `reason`.
 
 Health, without authentication: `GET /health/live` (200) and `GET /health/ready` (200, or 503 with
 `reasons` from `database_unavailable` and `idp_unavailable`).
