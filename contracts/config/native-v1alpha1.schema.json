@@ -358,6 +358,120 @@
               }
             }
           ]
+        },
+        "health": {
+          "type": "object",
+          "properties": {
+            "active": {
+              "type": "object",
+              "properties": {
+                "interval_ms": {
+                  "type": "integer",
+                  "minimum": 1000,
+                  "maximum": 300000,
+                  "default": 5000
+                },
+                "timeout_ms": {
+                  "type": "integer",
+                  "minimum": 100,
+                  "maximum": 60000,
+                  "default": 1000
+                },
+                "healthy_threshold": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10,
+                  "default": 2
+                },
+                "unhealthy_threshold": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10,
+                  "default": 3
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^/[!-\"$-~]{0,255}$"
+                },
+                "expected_status": {
+                  "type": "object",
+                  "properties": {
+                    "min": {
+                      "type": "integer",
+                      "minimum": 100,
+                      "maximum": 599,
+                      "default": 200
+                    },
+                    "max": {
+                      "type": "integer",
+                      "minimum": 100,
+                      "maximum": 599,
+                      "default": 399
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255,
+                  "pattern": "^[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$"
+                }
+              },
+              "additionalProperties": false
+            },
+            "passive": {
+              "type": "object",
+              "properties": {
+                "consecutive_failures": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 100,
+                  "default": 5
+                },
+                "ejection_ms": {
+                  "type": "integer",
+                  "minimum": 1000,
+                  "maximum": 3600000,
+                  "default": 30000
+                },
+                "max_ejection_ms": {
+                  "type": "integer",
+                  "minimum": 1000,
+                  "maximum": 3600000,
+                  "default": 300000
+                },
+                "half_open_requests": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 100,
+                  "default": 1
+                }
+              },
+              "additionalProperties": false
+            },
+            "max_ejected_percent": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 100
+            }
+          },
+          "anyOf": [
+            {
+              "required": [
+                "active"
+              ]
+            },
+            {
+              "required": [
+                "passive"
+              ]
+            }
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

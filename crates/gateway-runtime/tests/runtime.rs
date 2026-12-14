@@ -34,6 +34,7 @@ fn every_example_is_servable() {
         "gateway-minimal.json",
         "gateway-jwt.json",
         "gateway-lua.json",
+        "gateway-health.json",
     ] {
         let unavailable = unavailable_capabilities(&compile(&example(name)));
         assert!(

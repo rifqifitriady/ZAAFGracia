@@ -501,3 +501,128 @@ fn jwks_url_parts() {
         Some("1.0x2.idp.test".into())
     );
 }
+
+fn with_health(health: Value) -> Value {
+    let mut doc = common::minimal();
+    doc["spec"]["backends"][0]["health"] = health;
+    doc
+}
+
+#[test]
+fn health_defaults_are_resolved_and_the_probe_host_lowercased() {
+    let compiled = compile(&with_health(json!({
+        "active": { "path": "/healthz", "host": "API.Internal:8443" },
+        "passive": {}
+    })))
+    .unwrap();
+    let health = compiled.backends[0].health.as_ref().unwrap();
+    let active = health.active.as_ref().unwrap();
+    assert_eq!(
+        (
+            active.interval_ms,
+            active.timeout_ms,
+            active.healthy_threshold,
+            active.unhealthy_threshold
+        ),
+        (5_000, 1_000, 2, 3)
+    );
+    assert_eq!((active.status_min, active.status_max), (200, 399));
+    assert_eq!(active.path.as_deref(), Some("/healthz"));
+    assert_eq!(active.host.as_deref(), Some("api.internal:8443"));
+    let passive = health.passive.as_ref().unwrap();
+    assert_eq!(
+        (
+            passive.consecutive_failures,
+            passive.ejection_ms,
+            passive.max_ejection_ms,
+            passive.half_open_requests
+        ),
+        (5, 30_000, 300_000, 1)
+    );
+    assert_eq!(health.max_ejected_percent, 100);
+
+    let passive_only = compile(&with_health(json!({ "passive": {} }))).unwrap();
+    assert_eq!(
+        passive_only.backends[0].health.as_ref().unwrap().active,
+        None
+    );
+    assert!(
+        compile(&common::minimal()).unwrap().backends[0]
+            .health
+            .is_none()
+    );
+}
+
+#[test]
+fn endpoints_keep_their_address_as_written() {
+    let mut doc = common::minimal();
+    doc["spec"]["backends"][0]["endpoints"][0]["address"] = json!("Echo.Internal:9000");
+    let compiled = compile(&doc).unwrap();
+    let endpoint = &compiled.backends[0].endpoints[0];
+    assert_eq!(endpoint.address, "Echo.Internal:9000");
+    assert_eq!(endpoint.host, "echo.internal");
+}
+
+#[test]
+fn health_cross_field_errors() {
+    let cases = [
+        (
+            json!({ "active": { "timeout_ms": 6000 } }),
+            "/spec/backends/0/health/active/timeout_ms",
+            "timeout_ms must not exceed interval_ms",
+        ),
+        (
+            json!({ "active": { "interval_ms": 1000, "timeout_ms": 1001 } }),
+            "/spec/backends/0/health/active/timeout_ms",
+            "timeout_ms must not exceed interval_ms",
+        ),
+        (
+            json!({ "active": { "expected_status": { "max": 199 } } }),
+            "/spec/backends/0/health/active/expected_status/min",
+            "min must not exceed max",
+        ),
+        (
+            json!({ "passive": { "ejection_ms": 300001 } }),
+            "/spec/backends/0/health/passive/ejection_ms",
+            "ejection_ms must not exceed max_ejection_ms",
+        ),
+        (
+            json!({ "passive": { "ejection_ms": 2000, "max_ejection_ms": 1000 } }),
+            "/spec/backends/0/health/passive/ejection_ms",
+            "ejection_ms must not exceed max_ejection_ms",
+        ),
+        (
+            json!({ "active": { "host": "api.internal:0" } }),
+            "/spec/backends/0/health/active/host",
+            "port must be between 1 and 65535",
+        ),
+        (
+            json!({ "active": { "host": "api.internal:65536" } }),
+            "/spec/backends/0/health/active/host",
+            "port must be between 1 and 65535",
+        ),
+    ];
+    for (health, pointer, message) in cases {
+        let err = compile(&with_health(health.clone())).unwrap_err();
+        assert_eq!(err.problems.len(), 1, "{health}: {err}");
+        let problem = &err.problems[0];
+        assert_eq!(
+            (
+                problem.code,
+                problem.pointer.as_str(),
+                problem.message.as_str()
+            ),
+            (codes::INVALID_VALUE, pointer, message),
+            "{health}"
+        );
+    }
+    // Equal values are allowed.
+    compile(&with_health(json!({
+        "active": {
+            "interval_ms": 1000, "timeout_ms": 1000,
+            "expected_status": { "min": 204, "max": 204 }, "host": "10.0.0.1:65535"
+        },
+        "passive": { "ejection_ms": 1000, "max_ejection_ms": 1000 }
+    })))
+    .unwrap();
+}

@@ -75,10 +75,35 @@ export interface Backend {
   load_balancing: 'round_robin';
   endpoints: Endpoint[];
   tls: BackendTls;
+  health?: BackendHealth;
 }
 export interface Endpoint {
   address: string;
   weight: number;
+}
+export interface BackendHealth {
+  active?: ActiveHealth;
+  passive?: PassiveHealth;
+  max_ejected_percent?: number;
+}
+export interface ActiveHealth {
+  interval_ms?: number;
+  timeout_ms?: number;
+  healthy_threshold?: number;
+  unhealthy_threshold?: number;
+  path?: string;
+  expected_status?: ExpectedStatus;
+  host?: string;
+}
+export interface ExpectedStatus {
+  min?: number;
+  max?: number;
+}
+export interface PassiveHealth {
+  consecutive_failures?: number;
+  ejection_ms?: number;
+  max_ejection_ms?: number;
+  half_open_requests?: number;
 }
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
