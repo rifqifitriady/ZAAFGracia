@@ -78,53 +78,63 @@ def loopback_target(address: str | None) -> tuple[str, int]:
         raise TrafficUnavailable("metrics_not_loopback") from None
     if not ip.is_loopback:
         raise TrafficUnavailable("metrics_not_loopback")
-    if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+    # ASCII digits only: str.isdigit() is true for "²" and "٣", and int() would then raise or misread them.
+    if not (port_text.isascii() and port_text.isdigit() and len(port_text) <= 5) or not 1 <= int(port_text) <= 65535:
         raise TrafficUnavailable("metrics_port_unknown")  # port 0 lets the OS choose; the console cannot know it
     return str(ip), int(port_text)
 
 
 async def fetch_metrics(host: str, port: int) -> str:
-    """One bounded `GET /metrics` (2 s per step, 4 MiB at most) over a plain socket."""
+    """One bounded `GET /metrics`: 2 s for connect and answer together, 4 MiB at most, over a plain socket."""
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), FETCH_TIMEOUT)
+        async with asyncio.timeout(FETCH_TIMEOUT):
+            return await _fetch(host, port)
     except (OSError, TimeoutError):
         raise TrafficUnavailable("metrics_unreachable") from None
+
+
+async def _fetch(host: str, port: int) -> str:
+    reader, writer = await asyncio.open_connection(host, port)
     try:
         authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        writer.write(f"GET /metrics HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n".encode("ascii"))
+        await writer.drain()
         chunks: list[bytes] = []
         total = 0
-
-        async def exchange() -> None:
-            nonlocal total
-            writer.write(f"GET /metrics HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n".encode("ascii"))
-            await writer.drain()
-            while chunk := await reader.read(64 * 1024):
-                total += len(chunk)
-                if total > FETCH_CAP:
-                    raise TrafficUnavailable("metrics_too_large")
-                chunks.append(chunk)
-
-        try:
-            await asyncio.wait_for(exchange(), FETCH_TIMEOUT)
-        except (OSError, TimeoutError):
-            raise TrafficUnavailable("metrics_unreachable") from None
+        while chunk := await reader.read(64 * 1024):
+            total += len(chunk)
+            if total > FETCH_CAP:
+                raise TrafficUnavailable("metrics_too_large")
+            chunks.append(chunk)
     finally:
         writer.close()
     head, _, body = b"".join(chunks).partition(b"\r\n\r\n")
     if not head.startswith((b"HTTP/1.1 200", b"HTTP/1.0 200")):
         raise TrafficUnavailable("metrics_unreachable")
+    _check_length(head, body)
     try:
         return body.decode("utf-8")
     except UnicodeDecodeError:
         raise TrafficUnavailable("metrics_invalid") from None
 
 
+def _check_length(head: bytes, body: bytes) -> None:
+    """A body shorter than its `Content-Length` was cut off; a cut inside the last number would parse as a
+    smaller counter and read as a restart. No header (HTTP/1.0 style) means nothing to compare."""
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length":
+            text = value.strip()
+            if not (text.isascii() and text.isdigit() and len(text) <= 10) or int(text) != len(body):
+                raise TrafficUnavailable("metrics_invalid")
+
+
 def quantile(q: float, buckets: list[tuple[float, float]]) -> tuple[float | None, bool]:
     """histogram_quantile over cumulative bucket increases, sorted by bound. Returns (seconds, capped):
     linear interpolation inside the bucket that holds the rank; `capped` means the quantile lies above the
     largest finite bound, which is then reported instead of a guess."""
-    if not buckets or buckets[-1][1] <= 0:
-        return None, False
+    if not buckets or buckets[-1][1] <= 0 or not any(math.isfinite(bound) for bound, _ in buckets):
+        return None, False  # nothing observed, or no finite bound to report
     rank = q * buckets[-1][1]
     previous_bound, previous_count = 0.0, 0.0
     for bound, count in buckets:
