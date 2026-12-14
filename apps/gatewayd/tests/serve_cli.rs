@@ -343,6 +343,9 @@ fn serving_doc(admin_socket: &str) -> Value {
         .unwrap();
     doc["spec"]["listeners"][0]["address"] = json!(free.to_string());
     doc["spec"]["admin"]["socket_path"] = json!(admin_socket);
+    // Port 0: gateways started in parallel must not share the example's
+    // fixed metrics port.
+    doc["spec"]["telemetry"]["metrics_address"] = json!("127.0.0.1:0");
     doc
 }
 
@@ -422,14 +425,17 @@ impl Gateway {
         unreachable!()
     }
 
-    /// True once the log has a `generation_drained` event for `generation`.
-    fn drained(&self, generation: u64) -> bool {
+    /// How many `generation_drained` lines the log has for `generation`.
+    /// Exactly one is correct: the janitor writes it, and the telemetry hook
+    /// must not write a second one.
+    fn drained_lines(&self, generation: u64) -> usize {
         self.log()
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .any(|event| {
+            .filter(|event| {
                 event["event"] == "generation_drained" && event["generation"] == generation
             })
+            .count()
     }
 
     fn log(&self) -> String {
@@ -539,7 +545,7 @@ fn sighup_reloads_the_file_and_reports_its_raw_digest() {
     // tracker hold different snapshots, or if the janitor is not running.
     assert!(
         gateway.wait_until(
-            |g| g.status()["retained_generations"] == json!([]) && g.drained(1),
+            |g| g.status()["retained_generations"] == json!([]) && g.drained_lines(1) >= 1,
             40
         ),
         "{}",
@@ -554,6 +560,15 @@ fn sighup_reloads_the_file_and_reports_its_raw_digest() {
         gateway.log()
     );
     assert_eq!(gateway.status()["config_sha256"], sha256_hex(&edited));
+    // Generation 2 drains a janitor tick or more after generation 1 did, so
+    // a duplicate line for generation 1 would be in the log by then.
+    assert!(
+        gateway.wait_until(|g| g.drained_lines(2) >= 1, 40),
+        "{}",
+        gateway.log()
+    );
+    assert_eq!(gateway.drained_lines(1), 1, "{}", gateway.log());
+    assert_eq!(gateway.drained_lines(2), 1, "{}", gateway.log());
     let log = gateway.log();
     assert!(log.contains("\"event\":\"reload\""), "{log}");
     assert!(log.contains("\"trigger\":\"sighup\""), "{log}");
