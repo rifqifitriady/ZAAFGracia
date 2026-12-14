@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -36,15 +36,19 @@ class RuntimeView:
         clock: Callable[[], float] = time.monotonic,
         applied: Callable[[], Applied | None] | None = None,
         busy: Callable[[], bool] = lambda: False,
+        settle: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         """`applied` reads the applied state (default: applied.json; the app passes `Applier.applied_state`, which
-        includes a state the applier could not save yet). `busy` is true while an operation runs: the live file
-        is then ahead of the applied state by design, so drift is not reported (Task 5 review I2)."""
+        includes a state the applier could not save yet). `busy` is true while an operation runs or an
+        interrupted one waits for its reconcile: the live file is then ahead of the applied state by design, so
+        drift is not reported (Task 5 review I2, U3a final review I2). `settle` retries a deferred reconcile
+        before each snapshot (the app passes `Applier.retry_reconcile`; True when it ran, contract §8)."""
         self._admin = admin
         self._live = live
         self._state_dir = state_dir
         self._applied = applied or (lambda: read_applied(state_dir))
         self._busy = busy
+        self._settle = settle
         self._clock = clock
         self._lock = asyncio.Lock()
         self._cached: dict[str, Any] | None = None
@@ -55,6 +59,8 @@ class RuntimeView:
         self._cached = None
 
     async def snapshot(self) -> dict[str, Any]:
+        if self._settle is not None and await self._settle():
+            self.invalidate()  # the reconcile may have closed the operation and moved applied.json
         async with self._lock:
             if self._cached is not None and self._clock() - self._cached_at < CACHE_SECONDS:
                 return self._cached

@@ -27,7 +27,6 @@ from zaaf_console.api_console import read_bounded
 from zaaf_console.applier import ApplyRefused, Operation
 from zaaf_console.apply_file import ApplyFileError, serialise
 from zaaf_console.audit import MAX_TEXT, audit_problems
-from zaaf_console.files import parse_json
 from zaaf_console.problems import Problem
 from zaaf_console.runtime import apply_capability
 from zaaf_console.sessions import Session
@@ -159,19 +158,15 @@ async def _refused(svc: Any, session: Session, operation_id: str, refused: Apply
 
 
 async def _run(svc: Any, session: Session, op: Operation, started: float) -> dict[str, Any]:
-    applier = svc.apply.applier
-    replayed = applier.result(op.operation_id) is not None  # finished meanwhile: answer it, change nothing
+    """The applier moves the diff base itself (`on_applied`), inside the operation."""
     try:
-        result = await applier.run(op)
+        return await svc.apply.applier.run(op)
     except ApplyRefused as refused:
         raise await _refused(svc, session, op.operation_id, refused, started) from None
     except ApplyFileError as error:
         raise Problem(500, error.code, str(error), errors=[]) from None
     finally:
         svc.apply.runtime.invalidate()
-    if not replayed and result["state"] in ("active", "restart_pending"):
-        svc.base.set(parse_json(op.data))  # what the live file now holds is the new diff base
-    return result
 
 
 @router.get("/runtime")
@@ -317,17 +312,14 @@ async def adopt_live(request: Request, session: Annotated[Session, Depends(activ
 
 async def _adopt_claimed(request: Request, svc: Any, session: Session, body: AdoptBody, started: float) -> dict[str, Any]:
     if_match = _if_match(request)
-    applier = svc.apply.applier
-    replayed = applier.result(body.operation_id) is not None
     try:
-        result, data = await applier.adopt_live(operation_id=body.operation_id, user=session.username,
-                                                expected_seq=if_match)
+        # The adopted live file becomes the diff base inside the applier (`on_applied`); the draft is kept.
+        result, _ = await svc.apply.applier.adopt_live(operation_id=body.operation_id, user=session.username,
+                                                       expected_seq=if_match)
     except ApplyRefused as refused:
         raise await _refused(svc, session, body.operation_id, refused, started) from None
     except ApplyFileError as error:
         raise Problem(500, error.code, str(error), errors=[]) from None
     finally:
         svc.apply.runtime.invalidate()
-    if not replayed:
-        svc.base.set(parse_json(data))  # the live file is the diff base now; the draft is kept
     return result
