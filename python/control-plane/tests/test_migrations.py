@@ -13,29 +13,32 @@ from conftest import PgServer
 
 from gateway_control.store.migrate import Migration, MigrationError, load_migrations, migrate, pending
 
-TABLES = {"deployment_sets", "drafts", "validations", "revisions", "audit_log", "outbox", "role_assignments", "schema_migrations"}
+TABLES = {"deployment_sets", "drafts", "validations", "revisions", "audit_log", "outbox", "role_assignments", "schema_migrations",
+          "set_epochs", "node_identities", "node_status"}
+SHIPPED = [m.version for m in load_migrations()]  # [1, 2] since C2
+NEXT = SHIPPED[-1] + 1  # a version after every shipped migration, for test-only migrations
 
 
 def connect(dsn: str) -> psycopg.Connection:
     return psycopg.connect(dsn, autocommit=True)
 
 
-def test_the_package_ships_0001_initial() -> None:
+def test_the_package_ships_0001_initial_and_0002_distribution() -> None:
     migrations = load_migrations()
-    assert [(m.version, m.name) for m in migrations] == [(1, "initial")]
-    assert len(migrations[0].sha256) == 64
+    assert [(m.version, m.name) for m in migrations] == [(1, "initial"), (2, "distribution")]
+    assert all(len(m.sha256) == 64 for m in migrations)
 
 
 def test_fresh_apply_then_rerun_is_a_no_op(empty_database: str) -> None:
     with connect(empty_database) as conn:
-        assert [m.version for m in pending(conn, load_migrations())] == [1]
-        assert migrate(conn, load_migrations()) == [1]
+        assert [m.version for m in pending(conn, load_migrations())] == SHIPPED
+        assert migrate(conn, load_migrations()) == SHIPPED
         assert migrate(conn, load_migrations()) == []
         assert pending(conn, load_migrations()) == []
         tables = {r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")}
         recorded = conn.execute("SELECT version, name, sha256 FROM schema_migrations").fetchall()
     assert tables == TABLES
-    assert recorded == [(1, "initial", load_migrations()[0].sha256)]
+    assert recorded == [(m.version, m.name, m.sha256) for m in load_migrations()]
 
 
 def test_a_changed_migration_is_refused(empty_database: str) -> None:
@@ -51,11 +54,11 @@ def test_a_changed_migration_is_refused(empty_database: str) -> None:
 
 
 def test_a_failing_migration_rolls_back_alone(empty_database: str) -> None:
-    broken = [*load_migrations(), Migration(2, "broken", "CREATE TABLE later (id int); SELECT 1/0;", "0" * 64)]
+    broken = [*load_migrations(), Migration(NEXT, "broken", "CREATE TABLE later (id int); SELECT 1/0;", "0" * 64)]
     with connect(empty_database) as conn:
         with pytest.raises(psycopg.errors.DivisionByZero):
             migrate(conn, broken)
-        assert [r[0] for r in conn.execute("SELECT version FROM schema_migrations")] == [1]
+        assert [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version")] == SHIPPED
         assert conn.execute("SELECT to_regclass('later')").fetchone() == (None,)
 
 
@@ -78,7 +81,7 @@ def test_concurrent_runners_serialise(empty_database: str) -> None:
     for thread in threads:
         thread.join(60)
     assert errors == []
-    assert sorted(results) == [[], [1]]
+    assert sorted(results) == [[], SHIPPED]
 
 
 def test_migrate_needs_an_autocommit_connection(empty_database: str) -> None:
@@ -105,7 +108,7 @@ class _UnlockFails:
 
 
 def test_a_failed_unlock_never_hides_the_original_error(empty_database: str) -> None:
-    broken = [*load_migrations(), Migration(2, "broken", "SELECT 1/0;", "0" * 64)]
+    broken = [*load_migrations(), Migration(NEXT, "broken", "SELECT 1/0;", "0" * 64)]
     with connect(empty_database) as conn:
         with pytest.raises(psycopg.errors.DivisionByZero):
             migrate(_UnlockFails(conn), broken)  # type: ignore[arg-type]
@@ -113,18 +116,18 @@ def test_a_failed_unlock_never_hides_the_original_error(empty_database: str) -> 
 
 def test_a_failed_unlock_after_success_is_not_an_error(empty_database: str) -> None:
     with connect(empty_database) as conn:
-        assert migrate(_UnlockFails(conn), load_migrations()) == [1]  # type: ignore[arg-type]
+        assert migrate(_UnlockFails(conn), load_migrations()) == SHIPPED  # type: ignore[arg-type]
 
 
 def test_a_dropped_connection_raises_the_connection_error(empty_database: str) -> None:
-    drop = Migration(2, "drop", "SELECT pg_terminate_backend(pg_backend_pid());", "0" * 64)
+    drop = Migration(NEXT, "drop", "SELECT pg_terminate_backend(pg_backend_pid());", "0" * 64)
     with connect(empty_database) as conn:
         with pytest.raises(psycopg.OperationalError):
             migrate(conn, [*load_migrations(), drop])
 
 
 def test_the_lock_is_released_after_a_failure(empty_database: str) -> None:
-    broken = [*load_migrations(), Migration(2, "broken", "SELECT 1/0;", "0" * 64)]
+    broken = [*load_migrations(), Migration(NEXT, "broken", "SELECT 1/0;", "0" * 64)]
     with connect(empty_database) as first, connect(empty_database) as second:
         with pytest.raises(psycopg.errors.DivisionByZero):
             migrate(first, broken)
@@ -302,3 +305,85 @@ def test_outbox_rows_are_never_deleted(database: str) -> None:
             conn.execute("TRUNCATE outbox")
         conn.execute("UPDATE outbox SET delivered_at = now()")  # marking delivered is still allowed
         assert conn.execute("SELECT count(*) FROM outbox WHERE delivered_at IS NOT NULL").fetchone() == (1,)
+
+
+# --- C2: 0002_distribution -----------------------------------------------------------------------
+
+
+def test_0002_backfills_an_epoch_for_every_existing_set(empty_database: str) -> None:
+    initial, distribution = load_migrations()
+    with connect(empty_database) as conn:
+        migrate(conn, [initial])
+        conn.execute("INSERT INTO deployment_sets (name) VALUES ('payments')")
+        assert migrate(conn, [initial, distribution]) == [2]
+        assert conn.execute("SELECT s.name, e.epoch FROM set_epochs e JOIN deployment_sets s ON s.id = e.set_id").fetchall() == [("payments", 1)]
+
+
+def test_a_new_set_gets_epoch_1_and_epochs_only_increase(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        assert conn.execute("SELECT epoch FROM set_epochs WHERE set_id = %s", (set_id,)).fetchone() == (1,)
+        conn.execute("UPDATE set_epochs SET epoch = 3 WHERE set_id = %s", (set_id,))
+        for statement in ("UPDATE set_epochs SET epoch = 3 WHERE set_id = %s", "UPDATE set_epochs SET epoch = 2 WHERE set_id = %s"):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute(statement, (set_id,))
+        with pytest.raises(psycopg.errors.RestrictViolation):
+            conn.execute("DELETE FROM set_epochs WHERE set_id = %s", (set_id,))
+        with pytest.raises(psycopg.errors.RestrictViolation):
+            conn.execute("TRUNCATE set_epochs")
+        assert conn.execute("SELECT epoch FROM set_epochs WHERE set_id = %s", (set_id,)).fetchone() == (3,)
+
+
+def test_node_identities_keep_their_set_and_notify_the_registry(database: str) -> None:
+    with connect(database) as conn, connect(database) as listener:
+        listener.execute("LISTEN gateway_control_registry")
+        set_id, other = _set(conn), _set(conn)
+        conn.execute("INSERT INTO node_identities (node_id, set_id, created_by, updated_by) VALUES ('edge-1', %s, 'a', 'a')", (set_id,))
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute("UPDATE node_identities SET set_id = %s WHERE node_id = 'edge-1'", (other,))
+        for bad in ("Edge-1", "-x", "x" * 64, "edge-1\n", "", "a_b", "ünï"):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute("INSERT INTO node_identities (node_id, set_id, created_by, updated_by) VALUES (%s, %s, 'a', 'a')", (bad, set_id))
+        conn.execute("INSERT INTO node_status (node_id, connected) VALUES ('edge-1', true)")
+        conn.execute("DELETE FROM node_identities WHERE node_id = 'edge-1'")
+        assert conn.execute("SELECT count(*) FROM node_status").fetchone() == (0,)
+        payloads = [n.payload for n in listener.notifies(timeout=2, stop_after=2)]
+    assert payloads == ["edge-1", "edge-1"]
+
+
+def test_node_identity_ids_at_the_pattern_edges_and_a_node_id_never_changes(database: str) -> None:
+    insert = "INSERT INTO node_identities (node_id, set_id, description, created_by, updated_by) VALUES (%s, %s, %s, 'a', 'a')"
+    with connect(database) as conn:
+        set_id = _set(conn)
+        for good in ("0", "a", "9-a", "x" * 63):
+            conn.execute(insert, (good, set_id, None))
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            conn.execute(insert, ("a", set_id, None))
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute("UPDATE node_identities SET node_id = 'b' WHERE node_id = 'a'")  # re-keying is as forbidden as moving
+        conn.execute(insert, ("with-text", set_id, "d" * 256))
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(insert, ("too-long", set_id, "d" * 257))
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            conn.execute(insert, ("orphan", uuid.uuid4(), None))
+        conn.execute("UPDATE node_identities SET description = 'renamed', updated_by = 'b' WHERE node_id = 'a'")  # other columns stay editable
+
+
+def test_node_status_defaults_and_constraints(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        conn.execute("INSERT INTO node_identities (node_id, set_id, created_by, updated_by) VALUES ('edge-1', %s, 'a', 'a')", (set_id,))
+        conn.execute("INSERT INTO node_status (node_id) VALUES ('edge-1')")
+        assert conn.execute(
+            "SELECT connected, capabilities, payload_formats, last_errors, compatibility, missing_capabilities FROM node_status"
+        ).fetchone() == (False, [], [], [], "unknown", [])
+        for statement in (
+            "UPDATE node_status SET last_result = 'maybe'",
+            "UPDATE node_status SET compatibility = 'partial'",
+            "UPDATE node_status SET last_errors = '{}'::jsonb",
+            "UPDATE node_status SET last_errors = (SELECT jsonb_agg(i) FROM generate_series(1, 201) i)",
+            "INSERT INTO node_status (node_id) VALUES ('missing')",
+        ):
+            with pytest.raises((psycopg.errors.CheckViolation, psycopg.errors.ForeignKeyViolation)):
+                conn.execute(statement)
+        conn.execute("UPDATE node_status SET last_result = 'nack', compatibility = 'incompatible', last_errors = (SELECT jsonb_agg(i) FROM generate_series(1, 200) i)")

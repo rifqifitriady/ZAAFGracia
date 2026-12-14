@@ -1,0 +1,257 @@
+"""Node registry, fencing and the nodes view (C2 spec §9).
+
+`/node-identities` maps a node id (the certificate's `zaaf://node/<id>` SAN) to a deployment set;
+only admins of that set manage it, and every change is audited. `POST .../fence` raises a set's
+epoch so restored history wins over what nodes run. `GET .../nodes` shows per-node convergence.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from uuid import UUID
+
+import psycopg
+from fastapi import APIRouter, Depends, Path, Query, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+from gateway_control.audit import AuditEntry, audited, write
+from gateway_control.problems import Problem, read_json
+from gateway_control.rbac import Caller, SetAccess, current_caller, forbidden, load_set, set_access
+from gateway_control.services import get_services
+from gateway_control.store import epochs as epochs_store
+from gateway_control.store import node_identities as identities_store
+from gateway_control.store import node_status as status_store
+from gateway_control.store import outbox as outbox_store
+from gateway_control.store import revisions as revisions_store
+from gateway_control.store import sets as sets_store
+from gateway_control.store.pool import utc_iso
+
+NODE_ID_PATTERN = r"^[a-z0-9][a-z0-9-]{0,62}$"
+# Free text: no control characters.
+DESCRIPTION_PATTERN = r"^[^\x00-\x1f\x7f]*$"
+PAGE_DEFAULT = 100
+PAGE_MAX = 500
+
+router = APIRouter(prefix="/api/v1")
+
+
+class CreateIdentityBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    node_id: str = Field(pattern=NODE_ID_PATTERN)
+    set_id: UUID
+    description: str | None = Field(None, max_length=256, pattern=DESCRIPTION_PATTERN)
+
+
+class UpdateIdentityBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    set_id: UUID
+    description: str | None = Field(max_length=256, pattern=DESCRIPTION_PATTERN)
+
+
+def identity_json(identity: identities_store.NodeIdentity) -> dict[str, Any]:
+    return {
+        "node_id": identity.node_id,
+        "set_id": str(identity.set_id),
+        "description": identity.description,
+        "created_by": identity.created_by,
+        "created_at": utc_iso(identity.created_at),
+        "updated_by": identity.updated_by,
+        "updated_at": utc_iso(identity.updated_at),
+    }
+
+
+def not_found() -> Problem:
+    return Problem(404, "node_identity_not_found", "Node identity not found.")
+
+
+async def _identity_and_role(request: Request, caller: Caller, node_id: str) -> tuple[identities_store.NodeIdentity, str | None]:
+    """The registration (404 when unknown) and the caller's role on its set."""
+    async with get_services(request).db.connection() as conn, conn.transaction():
+        identity = await identities_store.get(conn, node_id)
+        if identity is None:
+            raise not_found()
+        deployment_set = await sets_store.get(conn, identity.set_id)
+    assert deployment_set is not None
+    request.state.set_id = str(identity.set_id)
+    return identity, caller.role_on(deployment_set)
+
+
+@router.get("/node-identities")
+async def list_identities(
+    request: Request,
+    caller: Caller = Depends(current_caller),
+    set_id: UUID | None = None,
+    after: str | None = Query(None, pattern=NODE_ID_PATTERN),
+    limit: int = Query(PAGE_DEFAULT, ge=1, le=PAGE_MAX),
+) -> dict[str, Any]:
+    async with get_services(request).db.connection() as conn, conn.transaction():
+        every_set = await sets_store.all_sets(conn)
+        if set_id is not None:
+            target = next((s for s in every_set if s.id == set_id), None)
+            if target is None:
+                raise Problem(404, "deployment_set_not_found", "Deployment set not found.")
+            if caller.role_on(target) != "admin":
+                raise forbidden("admin")
+            visible = [set_id]
+        else:
+            visible = [s.id for s in every_set if caller.role_on(s) == "admin"]
+            if not visible:
+                raise forbidden("admin")
+        rows = await identities_store.page(conn, visible, after, limit)
+    return {"items": [identity_json(r) for r in rows], "next_after": rows[-1].node_id if len(rows) == limit else None}
+
+
+@router.post("/node-identities", status_code=201)
+async def create_identity(request: Request, caller: Caller = Depends(current_caller)) -> JSONResponse:
+    services = get_services(request)
+    body = await read_json(request, CreateIdentityBody)
+    deployment_set = await load_set(request, body.set_id)
+    role = caller.role_on(deployment_set)
+    entry = AuditEntry(caller.subject, role, "node_identity.create", deployment_set.id, request.state.request_id, {"node_id": body.node_id})
+    async with audited(services.db, entry):
+        if role != "admin":
+            raise forbidden("admin")
+        try:
+            async with services.db.connection() as conn, conn.transaction():
+                created = await identities_store.create(conn, body.node_id, body.set_id, body.description, caller.subject)
+                await write(conn, entry, "ok")
+        except psycopg.errors.UniqueViolation:
+            raise Problem(409, "node_identity_exists", "This node id is already registered.") from None
+    location = f"/api/v1/node-identities/{created.node_id}"
+    return JSONResponse(identity_json(created), status_code=201, headers={"Location": location})
+
+
+@router.get("/node-identities/{node_id}")
+async def get_identity(
+    request: Request, node_id: str = Path(pattern=NODE_ID_PATTERN), caller: Caller = Depends(current_caller)
+) -> dict[str, Any]:
+    identity, role = await _identity_and_role(request, caller, node_id)
+    if role != "admin":
+        raise forbidden("admin")
+    return identity_json(identity)
+
+
+@router.put("/node-identities/{node_id}")
+async def update_identity(
+    request: Request, node_id: str = Path(pattern=NODE_ID_PATTERN), caller: Caller = Depends(current_caller)
+) -> dict[str, Any]:
+    services = get_services(request)
+    body = await read_json(request, UpdateIdentityBody)
+    identity, role = await _identity_and_role(request, caller, node_id)
+    entry = AuditEntry(caller.subject, role, "node_identity.update", identity.set_id, request.state.request_id, {"node_id": node_id})
+    async with audited(services.db, entry):
+        if role != "admin":
+            raise forbidden("admin")
+        if body.set_id != identity.set_id:
+            raise Problem(409, "node_identity_set_immutable", "A node's set cannot change; delete and register it again.")
+        async with services.db.connection() as conn, conn.transaction():
+            updated = await identities_store.update(conn, node_id, body.description, caller.subject, set_id=identity.set_id)
+            if updated is None:
+                raise not_found()
+            await write(conn, entry, "ok")
+    return identity_json(updated)
+
+
+@router.delete("/node-identities/{node_id}", status_code=204)
+async def delete_identity(
+    request: Request, node_id: str = Path(pattern=NODE_ID_PATTERN), caller: Caller = Depends(current_caller)
+) -> Response:
+    services = get_services(request)
+    identity, role = await _identity_and_role(request, caller, node_id)
+    entry = AuditEntry(caller.subject, role, "node_identity.delete", identity.set_id, request.state.request_id, {"node_id": node_id})
+    async with audited(services.db, entry):
+        if role != "admin":
+            raise forbidden("admin")
+        async with services.db.connection() as conn, conn.transaction():
+            if not await identities_store.delete(conn, node_id, set_id=identity.set_id):
+                raise not_found()
+            await write(conn, entry, "ok")
+    return Response(status_code=204)
+
+
+@router.post("/deployment-sets/{set_id}/fence")
+async def fence(request: Request, access: SetAccess = Depends(set_access("admin", "deployment_set.fence"))) -> dict[str, Any]:
+    services = get_services(request)
+    set_id = access.deployment_set.id
+    entry = access.audit_entry(request, "deployment_set.fence")
+    async with audited(services.db, entry):
+        async with services.db.connection() as conn, conn.transaction():
+            # Explicit, as in publish: the epoch is read after the set lock was granted.
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            await conn.execute("SET LOCAL lock_timeout = '5s'")
+            await conn.execute("SET LOCAL statement_timeout = '10s'")
+            try:
+                await sets_store.lock(conn, set_id)
+            except psycopg.errors.LockNotAvailable:
+                raise Problem(503, "set_busy", "A publish or fence holds this deployment set.", headers={"Retry-After": "1"}) from None
+            previous, epoch = await epochs_store.fence(conn, set_id, access.caller.subject)
+            entry.details.update(epoch=epoch, previous_epoch=previous)
+            await write(conn, entry, "ok")
+            await conn.execute("SELECT pg_notify(%s, %s)", (outbox_store.CHANNEL, str(set_id)))
+    return {"set_id": str(set_id), "epoch": epoch, "previous_epoch": previous}
+
+
+def _revision_json(epoch: int | None, generation: int | None, sha: bytes | None) -> dict[str, Any] | None:
+    if epoch is None or generation is None or sha is None:
+        return None
+    return {"epoch": epoch, "generation": generation, "content_sha256": sha.hex()}
+
+
+def node_json(row: status_store.NodeRow, desired: dict[str, Any]) -> dict[str, Any]:
+    active = _revision_json(row.active_epoch, row.active_generation, row.active_sha256)
+    converged = active is not None and active == {k: desired[k] for k in ("epoch", "generation", "content_sha256")}
+    last_result = None
+    if row.last_result is not None:
+        last_result = {
+            "status": row.last_result,
+            "epoch": row.last_result_epoch,
+            "generation": row.last_result_generation,
+            "at": utc_iso(row.last_result_at) if row.last_result_at else None,
+            "errors": row.last_errors,
+        }
+    return {
+        "node_id": row.node_id,
+        "description": row.description,
+        "connected": row.connected,
+        "connected_at": utc_iso(row.connected_at) if row.connected_at else None,
+        "last_seen_at": utc_iso(row.last_seen_at) if row.last_seen_at else None,
+        "runtime_version": row.runtime_version,
+        "capabilities": row.capabilities,
+        "compatibility": row.compatibility,
+        "missing_capabilities": row.missing_capabilities,
+        "certificate": {"serial": row.cert_serial, "not_after": utc_iso(row.cert_not_after) if row.cert_not_after else None},
+        "active": active,
+        "converged": converged,
+        "last_result": last_result,
+    }
+
+
+@router.get("/deployment-sets/{set_id}/nodes")
+async def list_nodes(
+    request: Request,
+    access: SetAccess = Depends(set_access("viewer")),
+    after: str | None = Query(None, pattern=NODE_ID_PATTERN),
+    limit: int = Query(PAGE_DEFAULT, ge=1, le=PAGE_MAX),
+) -> dict[str, Any]:
+    set_id = access.deployment_set.id
+    async with get_services(request).db.connection() as conn, conn.transaction():
+        # One snapshot for desired, summary and items, so they agree while a publish or fence commits.
+        await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        epoch = await epochs_store.get(conn, set_id)
+        latest = await revisions_store.latest(conn, set_id)
+        sha = latest.content_sha256 if latest else None
+        desired = {
+            "set_id": str(set_id),
+            "epoch": epoch,
+            "generation": latest.generation if latest else 0,
+            "content_sha256": sha.hex() if sha else None,
+        }
+        summary = await status_store.summary(conn, set_id, (epoch, desired["generation"], sha))
+        rows = await status_store.page(conn, set_id, after, limit)
+    return {
+        "desired": desired,
+        "summary": summary,
+        "items": [node_json(row, desired) for row in rows],
+        "next_after": rows[-1].node_id if len(rows) == limit else None,
+    }
