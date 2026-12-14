@@ -580,8 +580,8 @@ mod tests {
     // ---- end-to-end tests over a real socket and a real Reloader ----
 
     use gateway_runtime::{
-        Generation, GenerationTracker, Loaded, NoTelemetry, ReloaderParts, Snapshot, SnapshotStore,
-        prepare_generation,
+        Generation, GenerationTracker, JwksRefreshers, Loaded, NoTelemetry, ReloaderParts,
+        Snapshot, SnapshotStore, prepare_generation,
     };
 
     const MINIMAL: &str = include_str!("../../../examples/standalone/gateway-minimal.json");
@@ -628,6 +628,7 @@ mod tests {
             ready: Arc::clone(&ready),
             shutting_down: Arc::clone(&shutting_down),
             initial_sha256: "abc".into(),
+            jwks: JwksRefreshers::start().unwrap(),
         }));
         let state = Arc::new(AdminState {
             reloader,

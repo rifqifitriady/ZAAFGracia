@@ -1,7 +1,7 @@
 //! Configuration generations: what one published configuration owns, how a
 //! new one is prepared, and how retired ones are kept until no request pins
 //! them. The tracker is always the last owner of a retired generation, so the
-//! final drop (which joins Lua executor and JWKS refresh threads) runs on the
+//! final drop (which joins Lua executor threads) runs on the
 //! janitor thread, never on a Pingora worker.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -13,7 +13,6 @@ use gateway_config::{CompiledConfig, Problem};
 use serde_json::json;
 
 use crate::events::{Level, Telemetry, emit};
-use crate::jwks_refresh::JwksRefresher;
 use crate::plugin_step::PluginSet;
 use crate::snapshot::Snapshot;
 
@@ -24,21 +23,17 @@ pub const DRAIN_GRACE: Duration = Duration::from_secs(60);
 /// How often the janitor drops unpinned retired generations.
 pub const JANITOR_TICK: Duration = Duration::from_secs(1);
 
-/// One published configuration and the background work it owns.
+/// One published configuration. JWKS refreshing is not owned here: the
+/// process-wide `JwksRefreshers` serves every live cache.
 pub struct Generation {
     pub snapshot: Arc<Snapshot>,
-    /// Keeps this generation's JWKS caches refreshed (V4). Replaced by the
-    /// process-wide registry in V6b.
-    pub jwks: Option<JwksRefresher>,
 }
 
 impl Generation {
-    /// Wraps a prepared snapshot and starts refreshing its JWKS sources.
+    /// Wraps a prepared snapshot.
     pub fn new(snapshot: Snapshot) -> Self {
-        let jwks = JwksRefresher::start(snapshot.policies().jwks_sources());
         Self {
             snapshot: Arc::new(snapshot),
-            jwks,
         }
     }
 }

@@ -30,7 +30,7 @@ pub use generation::{
     DRAIN_GRACE, Generation, GenerationTracker, JANITOR_TICK, Prepared, RETAINED_LIMIT, Reset,
     RetainedInfo, prepare_generation, spawn_janitor, wait_for_jwks,
 };
-pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefresher};
+pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefreshers};
 pub use lifecycle::{Drain, GENERATION_DRAINED, Lifecycle};
 pub use limits::{InFlight, InFlightPermit, request_head_bytes};
 pub use plugin_step::{PLUGIN_INVALID, PLUGIN_UNAVAILABLE, PluginSet};
