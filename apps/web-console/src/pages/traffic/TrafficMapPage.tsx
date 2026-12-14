@@ -2,6 +2,7 @@ import { Activity, ChevronRight } from 'lucide-react';
 import { useMemo } from 'react';
 import { useDraft } from '../../draft/DraftProvider';
 import { strings } from '../../i18n/strings';
+import { liveTraffic } from '../../traffic/copy';
 import { layoutTopology } from '../../traffic/layout';
 import { buildTopology, type TrafficFeed } from '../../traffic/topology';
 import { toTrafficMetrics } from '../../traffic/trafficMetrics';
@@ -17,7 +18,7 @@ const t = strings.traffic;
 /** Why live numbers are missing in local mode; null in example mode, or while the first answer is out. */
 function liveReason(traffic: ReturnType<typeof useTraffic>): string | null {
   if (!traffic || traffic.available) return null;
-  const copy = strings.liveTraffic;
+  const copy = liveTraffic;
   return Object.hasOwn(copy.unavailable, traffic.reason) ? copy.unavailable[traffic.reason]! : copy.unknownReason(traffic.reason);
 }
 

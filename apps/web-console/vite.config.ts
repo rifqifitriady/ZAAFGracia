@@ -8,7 +8,9 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 export default defineConfig({
   plugins: [react()],
   server: { port: 5173, strictPort: true, fs: { allow: [repoRoot] } },
-  // Ajv and React Aria make one ~600 kB chunk; acceptable for an admin console prototype.
+  // Ajv, React Aria and the shared console code make one main chunk of about 800 kB (U3c: 799 kB after the
+  // live traffic copy moved into its lazy chunk). Acceptable for an admin console; splitting it by route is
+  // the real fix, so raise this limit only with a measured reason.
   build: { chunkSizeWarningLimit: 800 },
   test: {
     environment: 'jsdom',

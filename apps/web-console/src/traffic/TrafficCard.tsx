@@ -1,6 +1,7 @@
 import { useId, useState, type ReactNode } from 'react';
 import type { BackendTrafficSeries, TrafficResponse, TrafficSeries, TrafficWindow } from '../api/types';
 import { strings } from '../i18n/strings';
+import { liveTraffic } from './copy';
 import card from '../ui/Card.module.css';
 import view from '../ui/DataView.module.css';
 import { Segmented } from '../ui/Segmented';
@@ -8,7 +9,7 @@ import { TimeSeriesChart, type Point } from './TimeSeriesChart';
 import styles from './TimeSeriesChart.module.css';
 import { useTraffic, type TrafficView } from './useTraffic';
 
-const t = strings.liveTraffic;
+const t = liveTraffic;
 type Live = Extract<TrafficResponse, { available: true }>;
 
 export const formatRate = (v: number) => `${v.toFixed(v < 10 ? 2 : v < 100 ? 1 : 0)}/s`;
@@ -40,7 +41,7 @@ export function seriesPoints(series: TrafficSeries | BackendTrafficSeries, key: 
 
 /** Why there are no numbers, in words; an unknown reason is named, not hidden. */
 function statusText(traffic: TrafficView): string {
-  if (!traffic) return t.loading;
+  if (!traffic) return strings.liveTraffic.loading;
   if (traffic.available) return '';
   return Object.hasOwn(t.unavailable, traffic.reason) ? t.unavailable[traffic.reason]! : t.unknownReason(traffic.reason);
 }
