@@ -1,7 +1,7 @@
 import { Activity, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useConsoleApi } from '../api/ApiContext';
 import { ApiError, BackendUnavailable, endsSession, type ConsoleApi } from '../api/client';
-import type { ConsoleContext, DraftResponse, ExplainRequest, SessionInfo } from '../api/types';
+import type { ApplyOptions, ConsoleContext, DraftResponse, ExplainRequest, SessionInfo } from '../api/types';
 import { DraftProvider } from '../draft/DraftProvider';
 import { strings } from '../i18n/strings';
 import { AppShell } from '../shell/AppShell';
@@ -102,6 +102,17 @@ function guardSession(api: ConsoleApi, onLost: (kind: Lost) => void): ConsoleApi
     putDraft: guard((json: string, version: number) => api.putDraft(json, version)),
     validate: guard(() => api.validate()),
     explain: guard((request: ExplainRequest) => api.explain(request)),
+    getDiff: guard(() => api.getDiff()),
+    getRuntime: guard(() => api.getRuntime()),
+    // A 403 reauth_required / reauth_failed is not a lost session (endsSession ignores it).
+    apply: guard((version: number, id: string, options?: ApplyOptions) => api.apply(version, id, options)),
+    getApplyOperation: guard((id: string) => api.getApplyOperation(id)),
+    rollback: guard((historyId: string, seq: number, id: string, options?: ApplyOptions) =>
+      api.rollback(historyId, seq, id, options),
+    ),
+    getHistory: guard(() => api.getHistory()),
+    getActivity: guard((query?: { kind?: string; state?: string; before?: number }) => api.getActivity(query)),
+    adoptLive: guard((seq: number, id: string) => api.adoptLive(seq, id)),
   };
 }
 
