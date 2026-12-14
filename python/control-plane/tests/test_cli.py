@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from conftest import FakeIssuer, execute, rows, write_config
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from gateway_control import cli
 
@@ -117,3 +121,46 @@ def test_python_dash_m_runs_the_same_cli(tmp_path: Path) -> None:
     )
     assert done.returncode == 2
     assert "config file cannot be read" in done.stderr
+
+
+# --- database errors that are not connection failures: exit 3, never 1, never a traceback --------
+
+
+@pytest.fixture
+def unprivileged_dsn(pg: Any, database: str) -> Iterator[str]:
+    """A login role with no grant on any table of the migrated `database`."""
+    role, password = "gc_noperm_" + uuid.uuid4().hex[:12], "role-secret-" + uuid.uuid4().hex[:8]
+    with pg.admin() as conn:
+        conn.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(sql.Identifier(role), sql.Literal(password)))
+    try:
+        yield make_conninfo(database, user=role, password=password)
+    finally:
+        with pg.admin() as conn:
+            conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+def _assert_database_error(err: str, error_class: str, *secrets: str) -> None:
+    assert f"gateway-control: error: database_error: {error_class}" in err
+    assert "Traceback" not in err
+    for secret in secrets:
+        assert secret not in err
+
+
+def test_a_sql_error_during_migrate_is_exit_3_not_1(empty_database: str, config_for: Any, capsys: pytest.CaptureFixture[str]) -> None:
+    execute(empty_database, "CREATE TABLE deployment_sets (id int)")
+    config = config_for(empty_database)
+    assert cli.main(["migrate", "--config", config]) == 3
+    _assert_database_error(capsys.readouterr().err, "DuplicateTable", empty_database)
+    assert rows(empty_database, "SELECT count(*) FROM schema_migrations") == [(0,)]
+
+
+@pytest.mark.parametrize("command", [["migrate"], ["migrate", "--check"], ["serve"]])
+def test_a_role_without_privileges_is_exit_3_not_1(
+    command: list[str], unprivileged_dsn: str, config_for: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("uvicorn.run", lambda *a, **k: pytest.fail("serve must not start"))
+    assert cli.main([*command, "--config", config_for(unprivileged_dsn)]) == 3
+    captured = capsys.readouterr()
+    parts = conninfo_to_dict(unprivileged_dsn)
+    _assert_database_error(captured.err, "InsufficientPrivilege", str(parts["user"]), str(parts["password"]))
+    assert "pending" not in captured.out

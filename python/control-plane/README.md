@@ -98,7 +98,7 @@ the database is unreachable within 10 s. Exit codes, the same for both commands:
 | 0 | Success (`--help` too). |
 | 1 | `migrate --check` found pending migrations; nothing was changed. |
 | 2 | Invalid arguments, or a config file that cannot be read, is not JSON, has an unknown key or a bad value, or whose `database.dsn_file` is not a connection string libpq can parse. The message names the key, never the value. |
-| 3 | The database is unreachable within 10 s, a migration file changed after it was applied (`migration_checksum_mismatch`), or `serve` found the schema not current (`schema_outdated`). |
+| 3 | The database is unreachable within 10 s (`database_unavailable`), any other database error such as a failed statement or a missing privilege (`database_error`, with the error class and SQLSTATE but never the server's message), a migration file changed after it was applied (`migration_checksum_mismatch`), the database has a migration this release does not ship (`migration_unknown`), or `serve` found the schema not current (`schema_outdated`). |
 
 `serve` also reads `gatewayd --version` and opens the database pool at startup; if either fails,
 the process stops during startup instead of serving. Logs are JSON lines on stderr; the access log is
@@ -269,7 +269,7 @@ Tests need PostgreSQL 17 and a release `gatewayd`; none are skipped.
 ```sh
 cargo build --release --locked -p gatewayd            # from the repository root
 brew install postgresql@17                             # macOS; Linux: the distribution's postgresql-17
-export PG_BIN="$(brew --prefix postgresql@17)/bin"
+export PG_BIN="$(brew --prefix postgresql@17)/bin"     # Debian/Ubuntu: PG_BIN=/usr/lib/postgresql/17/bin
 cd python/control-plane && .venv/bin/python -m pytest -q
 ```
 
