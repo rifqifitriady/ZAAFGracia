@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 
 from pki import TestCa
@@ -22,6 +26,31 @@ REPO = Path(__file__).resolve().parents[2]
 # survive on a stream, and a stream silent for longer than stream_idle_ms
 # must end.
 STREAM_TIMEOUTS = {"upstream_header_ms": 500, "stream_idle_ms": 2500}
+
+
+_PRIVATE_DIRS: list[str] = []
+
+
+@atexit.register
+def _remove_private_dirs() -> None:
+    for path in _PRIVATE_DIRS:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def admin_socket_path() -> str:
+    """A fresh admin socket path in a private (0700) directory under /tmp.
+    Short on purpose: Unix socket paths are limited to about 104 bytes, and
+    pytest's tmp_path is often longer. The admin socket refuses a
+    world-writable parent directory, so /tmp itself cannot be used."""
+    directory = tempfile.mkdtemp(prefix="zaaf-", dir="/tmp")
+    _PRIVATE_DIRS.append(directory)
+    return f"{directory}/admin.sock"
+
+
+# Port 0: the gateway picks a free port itself and reports the bound address,
+# so no test reserves a port by binding and closing it (another process could
+# take it in between).
+METRICS_ADDRESS = "127.0.0.1:0"
 
 
 def gatewayd_bin() -> Path:
@@ -38,6 +67,8 @@ def make_config(
     http2: bool = False,
     limits: dict | None = None,
     timeouts: dict | None = None,
+    telemetry: dict | None = None,
+    route_total_timeout_ms: int | None = None,
     route_backends: list[tuple[str, int]] | None = None,
     tls: dict | None = None,
     path_prefix: str = "/api",
@@ -54,8 +85,8 @@ def make_config(
         "metadata": {"name": "e2e"},
         "spec": {
             "listeners": [listener],
-            "admin": {"socket_path": "/tmp/zaaf-e2e-admin.sock"},
-            "telemetry": {"metrics_address": "127.0.0.1:9090", "log_level": "info"},
+            "admin": {"socket_path": admin_socket_path()},
+            "telemetry": {"metrics_address": METRICS_ADDRESS, "log_level": "info", **(telemetry or {})},
             "limits": {"max_in_flight": 64, "max_header_bytes": 32768, "max_body_bytes": 1048576, **(limits or {})},
             "timeouts": {"connect_ms": 500, "upstream_header_ms": 3000, "idle_ms": 60000, "total_ms": 0, **(timeouts or {})},
             "backends": backends,
@@ -74,6 +105,7 @@ def make_config(
                     },
                     "policy_ids": [],
                     "plugin_ids": [],
+                    **({"total_timeout_ms": route_total_timeout_ms} if route_total_timeout_ms is not None else {}),
                 }
             ],
             "policies": [],
@@ -117,9 +149,21 @@ class Gateway:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"gatewayd exited early:\n{self.log_path.read_text()}")
             if '"event":"ready"' in self.log_path.read_text():
+                starting = self.event("starting")
+                self.metrics_url = f"http://{starting['metrics_address']}/metrics"
                 return
             time.sleep(0.05)
         raise RuntimeError(f"gatewayd was not ready within 40s:\n{self.log_path.read_text()}")
+
+    def lines(self) -> list[dict]:
+        return [json.loads(line) for line in self.log_path.read_text().splitlines() if line.startswith("{")]
+
+    def event(self, name: str) -> dict:
+        return next(line for line in self.lines() if line.get("event") == name)
+
+    def metrics(self) -> str:
+        """One scrape of the gateway's /metrics endpoint."""
+        return httpx.get(self.metrics_url, timeout=10).text
 
     def _access_lines(self) -> list[dict]:
         lines = [json.loads(line) for line in self.log_path.read_text().splitlines() if line.startswith("{")]
