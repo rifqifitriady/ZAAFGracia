@@ -348,3 +348,14 @@ def publish(client: TestClient, headers: dict[str, str], set_id: str, generation
         json={"draft_version": draft_version},
         headers={**headers, "If-Match": f'"{generation}"'},
     )
+
+
+# --- C2: node identities, publishing without the API, the distributor --------------------------
+
+
+def register_node(dsn: str, node_id: str, set_id: str, description: str | None = None) -> None:
+    execute(
+        dsn,
+        "INSERT INTO node_identities (node_id, set_id, description, created_by, updated_by) VALUES (%s, %s, %s, 'test', 'test')",
+        (node_id, set_id, description),
+    )
