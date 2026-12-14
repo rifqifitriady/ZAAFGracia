@@ -1,0 +1,103 @@
+"""RFC 9457 problem responses with a stable `code` and the request id (spec §8), and the JSON body
+reader every mutating endpoint uses (content type, 4 MiB cap, `extra="forbid"` models, pointers)."""
+
+from __future__ import annotations
+
+from typing import Any, TypeVar
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+PROBLEM_MEDIA_TYPE = "application/problem+json"
+MAX_BODY_BYTES = 4_194_304
+
+M = TypeVar("M", bound=BaseModel)
+
+
+class Problem(Exception):
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        title: str,
+        *,
+        headers: dict[str, str] | None = None,
+        errors: list[dict[str, str]] | None = None,
+        **extra: Any,
+    ) -> None:
+        super().__init__(code)
+        self.status = status
+        self.code = code
+        self.title = title
+        self.headers = headers or {}
+        self.errors = errors
+        self.extra = extra
+
+
+def request_id_of(scope_state: dict[str, Any]) -> str:
+    return str(scope_state.get("request_id", ""))
+
+
+def problem_response(state: dict[str, Any], problem: Problem) -> JSONResponse:
+    """`state` is the ASGI scope's "state" dict: the request id is read from it and the code stored
+    in it for the request log."""
+    state["problem_code"] = problem.code
+    body: dict[str, Any] = {
+        "type": "about:blank",
+        "title": problem.title,
+        "status": problem.status,
+        "code": problem.code,
+        "request_id": request_id_of(state),
+    }
+    if problem.errors is not None:
+        body["errors"] = problem.errors
+    body.update(problem.extra)
+    return JSONResponse(body, status_code=problem.status, headers=problem.headers, media_type=PROBLEM_MEDIA_TYPE)
+
+
+def pointer(location: tuple[Any, ...]) -> str:
+    """RFC 6901 pointer for a pydantic error location: ("document",) -> "/document"."""
+    return "".join("/" + str(part).replace("~", "~0").replace("/", "~1") for part in location)
+
+
+def install_problem_handlers(app: FastAPI) -> None:
+    @app.exception_handler(Problem)
+    async def on_problem(request: Request, problem: Problem) -> JSONResponse:
+        return problem_response(request.scope.setdefault("state", {}), problem)
+
+    @app.exception_handler(RequestValidationError)
+    async def on_invalid(request: Request, error: RequestValidationError) -> JSONResponse:
+        # Query and path parameters: messages come from the field rules, never from the values.
+        errors = [
+            {"code": str(e["type"]), "pointer": "", "message": f"{e['loc'][-1]}: {e['msg']}"} for e in error.errors()
+        ]
+        problem = Problem(422, "request_invalid", "The request is not valid.", errors=errors)
+        return problem_response(request.scope.setdefault("state", {}), problem)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def on_http_error(request: Request, error: StarletteHTTPException) -> JSONResponse:
+        code = {404: "not_found", 405: "method_not_allowed"}.get(error.status_code, "http_error")
+        title = {404: "Not found.", 405: "Method not allowed."}.get(error.status_code, "HTTP error.")
+        headers = dict(error.headers) if error.headers else None
+        return problem_response(request.scope.setdefault("state", {}), Problem(error.status_code, code, title, headers=headers))
+
+
+async def read_json(request: Request, model: type[M]) -> M:
+    """Reads and validates a JSON body: 415 without application/json, 413 past 4 MiB (the stream is
+    cut at the cap), 422 with pointers for invalid JSON, unknown or mistyped fields."""
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type != "application/json":
+        raise Problem(415, "unsupported_media_type", "The request body must be application/json.")
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_BODY_BYTES:
+            raise Problem(413, "payload_too_large", "The request body is larger than 4 MiB.")
+    try:
+        return model.model_validate_json(bytes(body))
+    except ValidationError as error:
+        errors = [{"code": str(e["type"]), "pointer": pointer(tuple(e["loc"])), "message": e["msg"]} for e in error.errors()]
+        raise Problem(422, "request_invalid", "The request body is not valid.", errors=errors) from None
