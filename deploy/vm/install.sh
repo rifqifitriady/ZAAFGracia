@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Installs or upgrades ZAAF Gracia from an extracted release tarball.
 # Usage: sudo ./deploy/vm/install.sh [--no-start]
-# Idempotent: re-running with the same release changes nothing; a new release
-# is added next to the old ones and `current` is switched to it.
+# Idempotent: re-running with the same release leaves files and `current` as
+# they are, but without --no-start it restarts the service (a graceful drain,
+# up to about 55 s). A new release is added next to the old ones and `current`
+# is switched to it only after `gatewayd check` passes for the new binary.
 set -euo pipefail
 
 PREFIX=/opt/zaaf-gracia
@@ -61,8 +63,6 @@ if [[ -d "$root/plugins" ]]; then
   cp -R "$root/plugins" "$release/plugins"
   chmod -R u=rwX,go=rX "$release/plugins"
 fi
-ln -sfn "$release" "$PREFIX/current.new"
-mv -T "$PREFIX/current.new" "$PREFIX/current"
 
 install -d -m 0750 -o root -g "$SERVICE_USER" "$CONF_DIR"
 if [[ ! -e "$CONF_FILE" ]]; then
@@ -71,7 +71,16 @@ if [[ ! -e "$CONF_FILE" ]]; then
 fi
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_DIR"
 
-"$PREFIX/current/gatewayd" check --config "$CONF_FILE"
+# Validate the NEW binary against the config, as the service user (the same
+# way ExecStartPre does), BEFORE switching `current`. A failed check leaves
+# `current` and the running service untouched (set -e stops the script here).
+if ! runuser -u "$SERVICE_USER" -- "$release/gatewayd" check --config "$CONF_FILE"; then
+  echo "config check failed for zaaf-gracia $version; 'current' and the running service were not changed" >&2
+  exit 1
+fi
+
+ln -sfn "$release" "$PREFIX/current.new"
+mv -T "$PREFIX/current.new" "$PREFIX/current"
 
 install -m 0644 "$root/deploy/vm/gatewayd.service" "$UNIT"
 systemctl daemon-reload

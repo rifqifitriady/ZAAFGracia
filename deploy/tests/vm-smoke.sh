@@ -3,13 +3,15 @@
 # with systemd as PID 1 and passwordless sudo (GitHub ubuntu-24.04 runners).
 # Usage: deploy/tests/vm-smoke.sh path/to/zaaf-gracia-X.Y.Z-linux-ARCH.tar.gz
 # It installs, upgrades, rolls back and uninstalls; never run it on a host you care about.
-set -euo pipefail
+set -eEuo pipefail
 
 tarball="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 fail() { echo "FAIL: $*" >&2; sudo journalctl -u gatewayd --no-pager -n 50 >&2 || true; exit 1; }
 step() { echo "== $*"; }
+# A failure outside an explicit `|| fail` (for example install.sh itself) dumps the journal too.
+trap 'fail "unexpected failure at line $LINENO"' ERR
 
 http_status() { curl -s -o /dev/null -w '%{http_code}' -H 'Host: nomatch.localhost' http://127.0.0.1:8080/; }
 main_pid() { systemctl show -p MainPID --value gatewayd; }
@@ -41,7 +43,8 @@ pid="$(main_pid)"
 sudo systemctl reload gatewayd || fail "systemctl reload"
 [[ "$(main_pid)" == "$pid" ]] || fail "reload restarted the process"
 [[ "$(generation)" -gt "$before" ]] || fail "reload did not publish a new generation"
-curl -fsS http://127.0.0.1:9090/metrics | grep -q '^gatewayd_' || fail "metrics endpoint"
+curl -fsS -o "$work/metrics" http://127.0.0.1:9090/metrics || fail "metrics endpoint"
+grep -q '^gatewayd_' "$work/metrics" || fail "metrics endpoint has no gatewayd_ series"
 
 step "re-install keeps an edited config"
 sudo python3 - <<'PY'
@@ -61,10 +64,23 @@ echo "9.9.9" >"$upgrade/VERSION"
 sudo "$upgrade/deploy/vm/install.sh"
 [[ "$(readlink /opt/zaaf-gracia/current)" == /opt/zaaf-gracia/releases/9.9.9 ]] || fail "upgrade symlink"
 systemctl is-active --quiet gatewayd || fail "not active after upgrade"
-sudo ln -sfn "/opt/zaaf-gracia/releases/$version" /opt/zaaf-gracia/current
+sudo ln -sfn "/opt/zaaf-gracia/releases/$version" /opt/zaaf-gracia/current.new
+sudo mv -T /opt/zaaf-gracia/current.new /opt/zaaf-gracia/current
 sudo systemctl restart gatewayd
 systemctl is-active --quiet gatewayd || fail "not active after rollback"
 [[ "$(readlink /opt/zaaf-gracia/current)" == "/opt/zaaf-gracia/releases/$version" ]] || fail "rollback symlink"
+
+step "a failing config check leaves current and the running service untouched"
+broken="$work/broken"
+cp -R "$release" "$broken"
+echo "9.9.8" >"$broken/VERSION"
+printf '#!/bin/sh\nexit 1\n' >"$broken/bin/gatewayd"
+pid="$(main_pid)"
+if sudo "$broken/deploy/vm/install.sh"; then fail "install succeeded although the config check failed"; fi
+[[ "$(readlink /opt/zaaf-gracia/current)" == "/opt/zaaf-gracia/releases/$version" ]] || fail "a failed check moved current"
+systemctl is-active --quiet gatewayd || fail "a failed check stopped the service"
+[[ "$(main_pid)" == "$pid" ]] || fail "a failed check restarted the service"
+[[ "$(http_status)" == 404 ]] || fail "gateway stopped answering after a failed check"
 
 step "invalid config fails the start (ExecStartPre check)"
 sudo cp /etc/gateway/gateway.json "$work/good.json"
@@ -84,11 +100,11 @@ sudo cp "$work/good.json" /etc/gateway/gateway.json
 [[ "$(generation)" == "$before" ]] || fail "a rejected reload changed the generation"
 [[ "$(http_status)" == 404 ]] || fail "gateway stopped answering after a rejected reload"
 
-step "SIGTERM drain stays within TimeoutStopSec"
+step "SIGTERM drain takes about 60 s at most (TimeoutStopSec is 75 s)"
 start=$(date +%s)
 sudo systemctl stop gatewayd
 elapsed=$(($(date +%s) - start))
-((elapsed <= 75)) || fail "stop took ${elapsed}s"
+((elapsed <= 65)) || fail "stop took ${elapsed}s (expected 55-60 s)"
 [[ "$(systemctl show -p Result --value gatewayd)" == success ]] || fail "stop result"
 sudo systemctl start gatewayd
 
