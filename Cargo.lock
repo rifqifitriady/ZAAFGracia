@@ -657,7 +657,9 @@ dependencies = [
 name = "gateway-distribution"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "gateway-config",
+ "h2",
  "http",
  "hyper-util",
  "openssl",

@@ -1,0 +1,1722 @@
+//! The distribution client (spec §4, §5, §10): one mTLS `Connect` stream at a
+//! time on the `managed-client` thread (its own current-thread tokio
+//! runtime), snapshots applied on the `managed-apply` thread, heartbeats every
+//! 10 s while an apply runs, reconnect with backoff.
+//!
+//! `Fencing` holds every decision that needs no I/O and is unit-tested; the
+//! async loop only moves messages. No lock is held across an `.await`, and
+//! nothing here writes to stderr: every line goes through `Events`.
+
+use std::convert::Infallible;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::{Channel, Endpoint};
+
+use crate::backoff::Backoff;
+use crate::bootstrap::Bootstrap;
+use crate::connector::{HandshakeError, OpenSslConnector, ssl_connector};
+use crate::envelope::{
+    self, ApplyFailure, MAX_PAYLOAD_BYTES, PAYLOAD_FORMAT, RevisionKey, VerifiedSnapshot,
+    errors_to_proto,
+};
+use crate::fence::{self, Fence, GENERATION_CONFLICT};
+use crate::identity::{self, Identity, now_ms};
+use crate::proto::configuration_service_client::ConfigurationServiceClient;
+use crate::proto::{self, ApplyStatus, control_message, node_message};
+use crate::status::ManagedStatus;
+
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// Nothing received for this long ends the stream (also right after Hello).
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DECODE_CAP: usize = 8 * 1024 * 1024;
+pub const ENCODE_CAP: usize = 256 * 1024;
+/// TCP, TLS and the HTTP/2 handshake together.
+const CHANNEL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Outbound messages buffered for the RPC. Sends never wait: a full queue
+/// means the control plane stopped reading, and the stream is ended.
+const OUTBOUND: usize = 16;
+
+/// What applying a snapshot gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    Applied,
+    Rejected(Vec<ApplyFailure>),
+}
+
+/// The gateway side of an apply (implemented in `apps/gatewayd/src/managed.rs`).
+/// Called on the `managed-apply` thread only; may block for a long time.
+/// The payload it gets is never larger than `MAX_PAYLOAD_BYTES` (4 MiB).
+pub trait Apply: Send + Sync + 'static {
+    fn apply(&self, snapshot: &VerifiedSnapshot) -> ApplyOutcome;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+/// Where the client writes its event lines (`gatewayd` routes them through
+/// its level-filtered event queue). Called on the client thread; it must
+/// not block.
+pub type Events = Arc<dyn Fn(EventLevel, &'static str, Value) + Send + Sync>;
+
+pub struct ClientConfig {
+    pub bootstrap: Bootstrap,
+    /// The identity loaded at startup; its node id is fixed for the process.
+    pub identity: Identity,
+    /// `gatewayd`'s `CARGO_PKG_VERSION`.
+    pub runtime_version: String,
+    /// The enforced capability list of `/v1/status`.
+    pub capabilities: Vec<String>,
+}
+
+/// What to do with one received snapshot.
+#[derive(Debug)]
+pub enum Step {
+    /// Hand it to the pipeline.
+    Apply(VerifiedSnapshot),
+    /// Answer at once (NACK, or ACK of a duplicate).
+    Reply(proto::ApplyResult),
+}
+
+/// The node's fencing state: the active revision, in memory only.
+pub struct Fencing {
+    node_id: String,
+    capabilities: Vec<String>,
+    runtime_version: String,
+    active: Option<RevisionKey>,
+}
+
+fn result(
+    node_id: &str,
+    attempted: &str,
+    ack: bool,
+    active: Option<&RevisionKey>,
+    errors: &[ApplyFailure],
+) -> proto::ApplyResult {
+    proto::ApplyResult {
+        node_id: node_id.to_string(),
+        attempted_snapshot_id: attempted.to_string(),
+        status: if ack {
+            ApplyStatus::Ack
+        } else {
+            ApplyStatus::Nack
+        } as i32,
+        active_revision: active.map(RevisionKey::to_proto),
+        errors: errors_to_proto(errors),
+    }
+}
+
+fn fence_failure(code: &'static str) -> ApplyFailure {
+    let (pointer, message) = match code {
+        fence::SOURCE_CHANGED => (
+            "/revision/source_id",
+            "the snapshot is from another deployment set; moving a node needs a restart",
+        ),
+        fence::EPOCH_STALE => (
+            "/revision/epoch",
+            "the snapshot's epoch is older than the active one",
+        ),
+        fence::GENERATION_STALE => (
+            "/revision/generation",
+            "the snapshot's generation is older than the active one",
+        ),
+        _ => (
+            "/revision/payload_sha256",
+            "the active revision has the same generation with other content",
+        ),
+    };
+    ApplyFailure::new(code, pointer, message)
+}
+
+impl Fencing {
+    pub fn new(node_id: &str, capabilities: Vec<String>, runtime_version: &str) -> Self {
+        Self {
+            node_id: node_id.to_string(),
+            capabilities,
+            runtime_version: runtime_version.to_string(),
+            active: None,
+        }
+    }
+
+    pub fn active(&self) -> Option<&RevisionKey> {
+        self.active.as_ref()
+    }
+
+    /// Envelope checks (including the 4 MiB cap), then fencing, then the
+    /// capability check (spec §6).
+    pub fn on_snapshot(&self, snapshot: proto::Snapshot, events: &Events) -> Step {
+        let attempted = snapshot
+            .revision
+            .as_ref()
+            .map(|r| r.snapshot_id.clone())
+            .unwrap_or_default();
+        let verified = match envelope::verify(snapshot, &self.runtime_version) {
+            Ok(verified) => verified,
+            Err(errors) => {
+                return Step::Reply(result(
+                    &self.node_id,
+                    &attempted,
+                    false,
+                    self.active(),
+                    &errors,
+                ));
+            }
+        };
+        match fence::decide(self.active(), &verified.revision) {
+            Fence::Duplicate => {
+                Step::Reply(result(&self.node_id, &attempted, true, self.active(), &[]))
+            }
+            Fence::Reject(code) => {
+                if code == GENERATION_CONFLICT {
+                    let active = self.active().map(RevisionKey::sha_hex);
+                    events(
+                        EventLevel::Error,
+                        "generation_conflict",
+                        json!({ "snapshot_id": attempted, "active_sha256": active, "incoming_sha256": verified.revision.sha_hex() }),
+                    );
+                }
+                Step::Reply(result(
+                    &self.node_id,
+                    &attempted,
+                    false,
+                    self.active(),
+                    &[fence_failure(code)],
+                ))
+            }
+            Fence::Accept => {
+                let missing = envelope::missing_capabilities(
+                    &verified.required_capabilities,
+                    &self.capabilities,
+                );
+                if missing.is_empty() {
+                    Step::Apply(verified)
+                } else {
+                    Step::Reply(result(
+                        &self.node_id,
+                        &attempted,
+                        false,
+                        self.active(),
+                        &missing,
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Records the pipeline's outcome; only an applied snapshot moves the
+    /// active revision.
+    pub fn on_outcome(
+        &mut self,
+        verified: &VerifiedSnapshot,
+        outcome: &ApplyOutcome,
+    ) -> proto::ApplyResult {
+        let id = &verified.revision.snapshot_id;
+        match outcome {
+            ApplyOutcome::Applied => {
+                self.active = Some(verified.revision.clone());
+                result(&self.node_id, id, true, self.active(), &[])
+            }
+            ApplyOutcome::Rejected(errors) => {
+                result(&self.node_id, id, false, self.active(), errors)
+            }
+        }
+    }
+
+    pub fn hello(&self) -> proto::NodeMessage {
+        proto::NodeMessage {
+            payload: Some(node_message::Payload::Hello(proto::Hello {
+                node_id: self.node_id.clone(),
+                deployment_set_id: String::new(),
+                runtime_version: self.runtime_version.clone(),
+                supported_payload_formats: vec![PAYLOAD_FORMAT.to_string()],
+                capabilities: self.capabilities.clone(),
+                active_revision: self.active().map(RevisionKey::to_proto),
+            })),
+        }
+    }
+}
+
+/// gRPC status names as the spec writes them.
+pub fn code_name(code: tonic::Code) -> &'static str {
+    use tonic::Code::*;
+    match code {
+        Ok => "OK",
+        Cancelled => "CANCELLED",
+        Unknown => "UNKNOWN",
+        InvalidArgument => "INVALID_ARGUMENT",
+        DeadlineExceeded => "DEADLINE_EXCEEDED",
+        NotFound => "NOT_FOUND",
+        AlreadyExists => "ALREADY_EXISTS",
+        PermissionDenied => "PERMISSION_DENIED",
+        ResourceExhausted => "RESOURCE_EXHAUSTED",
+        FailedPrecondition => "FAILED_PRECONDITION",
+        Aborted => "ABORTED",
+        OutOfRange => "OUT_OF_RANGE",
+        Unimplemented => "UNIMPLEMENTED",
+        Internal => "INTERNAL",
+        Unavailable => "UNAVAILABLE",
+        DataLoss => "DATA_LOSS",
+        Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+/// The apply thread's step for one snapshot: the 4 MiB cap is enforced
+/// here again, so `Apply::apply` (and `Reloader::apply_bytes` behind it)
+/// never sees a larger payload, and a panic becomes an `INTERNAL` NACK.
+fn run_apply(apply: &dyn Apply, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
+    if snapshot.payload.len() > MAX_PAYLOAD_BYTES {
+        return ApplyOutcome::Rejected(vec![ApplyFailure::new(
+            envelope::PAYLOAD_TOO_LARGE,
+            "/runtime_config_json",
+            "the payload is larger than 4194304 bytes",
+        )]);
+    }
+    catch_unwind(AssertUnwindSafe(|| apply.apply(snapshot))).unwrap_or_else(|_| {
+        ApplyOutcome::Rejected(vec![ApplyFailure::new(
+            "INTERNAL",
+            "",
+            "the apply failed unexpectedly",
+        )])
+    })
+}
+
+/// The stream timers; the constants in production, shorter in tests.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Timing {
+    pub(crate) heartbeat: Duration,
+    pub(crate) idle: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            heartbeat: HEARTBEAT_INTERVAL,
+            idle: IDLE_TIMEOUT,
+        }
+    }
+}
+
+enum Command {
+    Reconnect,
+    Shutdown,
+}
+
+/// Why a stream ended.
+enum End {
+    /// Never opened: connect, TLS or the RPC itself failed.
+    Failed(String, EventLevel),
+    /// Opened, then ended.
+    Closed(String, EventLevel),
+    Reconnect,
+    Shutdown,
+}
+
+fn command_end(command: Option<Command>) -> End {
+    match command {
+        Some(Command::Reconnect) => End::Reconnect,
+        Some(Command::Shutdown) | None => End::Shutdown,
+    }
+}
+
+/// The running client. `reconnect_now` is SIGHUP's action.
+pub struct ClientHandle {
+    commands: mpsc::UnboundedSender<Command>,
+    threads: std::sync::Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl ClientHandle {
+    /// Closes the current stream and reconnects at once with the backoff
+    /// reset; the identity is re-read on that attempt.
+    pub fn reconnect_now(&self) {
+        let _ = self.commands.send(Command::Reconnect);
+    }
+
+    /// Closes the stream and waits at most `within` for the `managed-client`
+    /// thread (and an idle `managed-apply` thread) to end. True when both
+    /// ended; an apply still running is left to finish on its own.
+    pub fn shutdown(&self, within: Duration) -> bool {
+        let _ = self.commands.send(Command::Shutdown);
+        let deadline = Instant::now() + within;
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ended = true;
+        for thread in threads {
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            } else {
+                ended = false;
+            }
+        }
+        ended
+    }
+}
+
+type Job = (VerifiedSnapshot, oneshot::Sender<ApplyOutcome>);
+
+/// Starts the `managed-apply` and `managed-client` threads.
+pub fn spawn(
+    config: ClientConfig,
+    apply: Arc<dyn Apply>,
+    events: Events,
+    status: Arc<ManagedStatus>,
+) -> std::io::Result<ClientHandle> {
+    spawn_with(config, apply, events, status, Timing::default())
+}
+
+pub(crate) fn spawn_with(
+    config: ClientConfig,
+    apply: Arc<dyn Apply>,
+    events: Events,
+    status: Arc<ManagedStatus>,
+    timing: Timing,
+) -> std::io::Result<ClientHandle> {
+    let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<Job>();
+    // Ends when the client thread drops `jobs_tx` and no apply is running.
+    let applier = std::thread::Builder::new()
+        .name("managed-apply".into())
+        .spawn(move || {
+            while let Ok((snapshot, reply)) = jobs_rx.recv() {
+                let _ = reply.send(run_apply(apply.as_ref(), &snapshot));
+            }
+        })?;
+    let (commands, mut commands_rx) = mpsc::unbounded_channel();
+    let client = std::thread::Builder::new()
+        .name("managed-client".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(_) => {
+                    events(
+                        EventLevel::Error,
+                        "managed_client_failed",
+                        json!({ "reason": "runtime" }),
+                    );
+                    return;
+                }
+            };
+            let mut client = Client {
+                fencing: Fencing::new(
+                    &config.identity.node_id,
+                    config.capabilities.clone(),
+                    &config.runtime_version,
+                ),
+                config,
+                trust: Vec::new(),
+                events,
+                status,
+                jobs: jobs_tx,
+                timing,
+                pending: None,
+                stream_id: 0,
+            };
+            runtime.block_on(client.run(&mut commands_rx));
+        })?;
+    Ok(ClientHandle {
+        commands,
+        threads: std::sync::Mutex::new(vec![client, applier]),
+    })
+}
+
+/// The one apply in flight, and the stream its snapshot came on.
+struct Pending {
+    verified: VerifiedSnapshot,
+    outcome: oneshot::Receiver<ApplyOutcome>,
+    stream_id: u64,
+}
+
+/// Resolves with the pending apply's outcome; never, when none is pending.
+async fn next_outcome(pending: &mut Option<Pending>) -> ApplyOutcome {
+    match pending.as_mut() {
+        Some(pending) => (&mut pending.outcome).await.unwrap_or_else(|_| {
+            ApplyOutcome::Rejected(vec![ApplyFailure::new(
+                "INTERNAL",
+                "",
+                "the apply thread stopped",
+            )])
+        }),
+        None => std::future::pending().await,
+    }
+}
+
+/// An open `Connect` stream. `_rpc` keeps the channel alive.
+struct Open {
+    _rpc: ConfigurationServiceClient<Channel>,
+    inbound: tonic::Streaming<proto::ControlMessage>,
+    tx: mpsc::Sender<proto::NodeMessage>,
+}
+
+struct Client {
+    config: ClientConfig,
+    trust: Vec<openssl::x509::X509>,
+    fencing: Fencing,
+    events: Events,
+    status: Arc<ManagedStatus>,
+    jobs: std::sync::mpsc::Sender<Job>,
+    timing: Timing,
+    /// Kept across streams: an apply outlives the stream that started it,
+    /// and its outcome still moves the active revision.
+    pending: Option<Pending>,
+    /// Number of the stream opened last (1, 2, ...).
+    stream_id: u64,
+}
+
+impl Client {
+    async fn run(&mut self, commands: &mut mpsc::UnboundedReceiver<Command>) {
+        let identity = &self.config.identity;
+        self.status.set_identity(
+            &identity.serial,
+            identity.not_after_ms,
+            identity.loaded_at_ms,
+        );
+        let mut backoff = Backoff::from_entropy();
+        let mut first = true;
+        loop {
+            if !first {
+                self.status.reconnects.fetch_add(1, Ordering::Relaxed);
+                self.reload_identity();
+            }
+            first = false;
+            let started = Instant::now();
+            let end = self.stream(commands).await;
+            let open_for = started.elapsed();
+            let (reason, level, opened) = match end {
+                End::Shutdown => return,
+                End::Reconnect => {
+                    backoff.reset();
+                    self.status.disconnected("reconnect requested", now_ms());
+                    continue;
+                }
+                End::Failed(reason, level) => (reason, level, false),
+                End::Closed(reason, level) => (reason, level, true),
+            };
+            let delay = backoff.after_stream(if opened { open_for } else { Duration::ZERO });
+            self.status
+                .disconnected(&reason, now_ms() + delay.as_millis() as u64);
+            (self.events)(
+                level,
+                "managed_disconnected",
+                json!({ "reason": reason, "retry_in_ms": delay.as_millis() as u64 }),
+            );
+            if !self.wait(delay, &mut backoff, commands).await {
+                return;
+            }
+        }
+    }
+
+    /// Sleeps `delay` before the next attempt. An apply that ends meanwhile
+    /// is still recorded. False on shutdown.
+    async fn wait(
+        &mut self,
+        delay: Duration,
+        backoff: &mut Backoff,
+        commands: &mut mpsc::UnboundedReceiver<Command>,
+    ) -> bool {
+        let sleep = tokio::time::sleep(delay);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => return true,
+                outcome = next_outcome(&mut self.pending) => {
+                    let pending = self.pending.take().expect("an apply was pending");
+                    let _ = self.finish(&pending.verified, &outcome, None);
+                }
+                command = commands.recv() => match command {
+                    Some(Command::Reconnect) => {
+                        backoff.reset();
+                        return true;
+                    }
+                    Some(Command::Shutdown) | None => return false,
+                },
+            }
+        }
+    }
+
+    /// Re-reads the certificate and key (one consistent pair, every startup
+    /// check, same node id); a failure keeps the old pair.
+    fn reload_identity(&mut self) {
+        let b = &self.config.bootstrap;
+        match identity::reload(
+            &self.config.identity,
+            &b.certificate_file,
+            &b.private_key_file,
+        ) {
+            Ok(next) => {
+                self.status
+                    .set_identity(&next.serial, next.not_after_ms, next.loaded_at_ms);
+                self.config.identity = next;
+            }
+            Err(error) => {
+                let p = error.problem();
+                (self.events)(
+                    EventLevel::Warn,
+                    "identity_reload_failed",
+                    json!({ "code": p.code, "pointer": p.pointer }),
+                );
+            }
+        }
+    }
+
+    /// Re-reads the CA bundle; a failure keeps the old one.
+    fn load_trust(&mut self) {
+        match identity::load_trust(&self.config.bootstrap.ca_file) {
+            Ok(trust) => self.trust = trust,
+            Err(error) => {
+                let p = error.problem();
+                (self.events)(
+                    EventLevel::Warn,
+                    "identity_reload_failed",
+                    json!({ "code": p.code, "pointer": p.pointer }),
+                );
+            }
+        }
+    }
+
+    /// One connection attempt and, once open, the stream until it ends.
+    /// Commands are honoured during the connect phase too.
+    async fn stream(&mut self, commands: &mut mpsc::UnboundedReceiver<Command>) -> End {
+        self.load_trust();
+        if !self.config.identity.valid_at(now_ms() as i64) {
+            (self.events)(
+                EventLevel::Warn,
+                "identity_expired",
+                json!({ "serial": self.config.identity.serial }),
+            );
+        }
+        let open = tokio::select! {
+            open = self.open() => open,
+            command = commands.recv() => return command_end(command),
+        };
+        let open = match open {
+            Ok(open) => open,
+            Err(end) => return end,
+        };
+        self.stream_id += 1;
+        self.status.connected_at(now_ms());
+        (self.events)(
+            EventLevel::Info,
+            "managed_connected",
+            json!({ "node_id": self.config.identity.node_id }),
+        );
+        match self.session(open, commands).await {
+            Ok(never) => match never {},
+            Err(end) => end,
+        }
+    }
+
+    /// TLS from the current identity and trust, the channel, then `Connect`
+    /// with Hello queued as the first message.
+    async fn open(&self) -> Result<Open, End> {
+        let tls = ssl_connector(
+            &self.config.identity.chain,
+            &self.config.identity.key,
+            &self.trust,
+        )
+        .map_err(|error| End::Failed(format!("TLS_SETUP {error}"), EventLevel::Error))?;
+        let connector = OpenSslConnector::new(tls, &self.config.bootstrap.server_name);
+        let endpoint = Endpoint::from_shared(self.config.bootstrap.endpoint.clone())
+            .map_err(|_| End::Failed("ENDPOINT_INVALID".into(), EventLevel::Error))?;
+        let channel =
+            match tokio::time::timeout(CHANNEL_TIMEOUT, endpoint.connect_with_connector(connector))
+                .await
+            {
+                Ok(Ok(channel)) => channel,
+                Ok(Err(error)) => {
+                    return Err(End::Failed(
+                        format!("CONNECT_FAILED {}", error_kind(&error)),
+                        EventLevel::Warn,
+                    ));
+                }
+                Err(_) => {
+                    return Err(End::Failed(
+                        "CONNECT_FAILED timeout".into(),
+                        EventLevel::Warn,
+                    ));
+                }
+            };
+        let mut rpc = ConfigurationServiceClient::new(channel)
+            .max_decoding_message_size(DECODE_CAP)
+            .max_encoding_message_size(ENCODE_CAP);
+        let (tx, rx) = mpsc::channel::<proto::NodeMessage>(OUTBOUND);
+        let _ = tx.try_send(self.fencing.hello());
+        let inbound = match tokio::time::timeout(
+            self.timing.idle,
+            rpc.connect(ReceiverStream::new(rx)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => response.into_inner(),
+            Ok(Err(status)) => return Err(End::Failed(describe(&status), level_of(&status))),
+            Err(_) => {
+                return Err(End::Failed(
+                    "UNAVAILABLE no answer to Hello".into(),
+                    EventLevel::Warn,
+                ));
+            }
+        };
+        Ok(Open {
+            _rpc: rpc,
+            inbound,
+            tx,
+        })
+    }
+
+    /// The open stream: snapshots in, results and heartbeats out. Ends only
+    /// with `Err`.
+    async fn session(
+        &mut self,
+        open: Open,
+        commands: &mut mpsc::UnboundedReceiver<Command>,
+    ) -> Result<Infallible, End> {
+        let Open {
+            _rpc,
+            mut inbound,
+            tx,
+        } = open;
+        let stream_id = self.stream_id;
+        let idle_for = self.timing.idle;
+        let mut idle = tokio::time::Instant::now() + idle_for;
+        let mut beat = tokio::time::interval_at(
+            tokio::time::Instant::now() + self.timing.heartbeat,
+            self.timing.heartbeat,
+        );
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut heartbeat = 0u64;
+        // A snapshot that arrived during an apply (the distributor never
+        // sends one); only the newest is kept.
+        let mut queued: Option<proto::Snapshot> = None;
+        loop {
+            tokio::select! {
+                message = inbound.message() => {
+                    idle = tokio::time::Instant::now() + idle_for;
+                    match message {
+                        Ok(Some(proto::ControlMessage { payload: Some(control_message::Payload::Snapshot(snapshot)) })) => {
+                            if self.pending.is_some() {
+                                queued = Some(snapshot);
+                            } else {
+                                self.handle(snapshot, &tx, stream_id)?;
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => return Err(End::Closed("stream ended".into(), EventLevel::Warn)),
+                        Err(status) => return Err(End::Closed(describe(&status), level_of(&status))),
+                    }
+                }
+                outcome = next_outcome(&mut self.pending) => {
+                    let pending = self.pending.take().expect("an apply was pending");
+                    // A result goes back only on the stream that sent the snapshot.
+                    let reply_on = (pending.stream_id == stream_id).then_some(&tx);
+                    self.finish(&pending.verified, &outcome, reply_on)?;
+                    if let Some(snapshot) = queued.take() {
+                        self.handle(snapshot, &tx, stream_id)?;
+                    }
+                }
+                _ = beat.tick() => {
+                    heartbeat += 1;
+                    send(&tx, proto::NodeMessage {
+                        payload: Some(node_message::Payload::Heartbeat(proto::Heartbeat { sequence: heartbeat })),
+                    })?;
+                }
+                _ = tokio::time::sleep_until(idle) => {
+                    return Err(End::Closed("UNAVAILABLE heartbeat_timeout".into(), EventLevel::Warn));
+                }
+                command = commands.recv() => return Err(command_end(command)),
+            }
+        }
+    }
+
+    /// Answers at once, or hands the snapshot to the apply thread.
+    fn handle(
+        &mut self,
+        snapshot: proto::Snapshot,
+        tx: &mpsc::Sender<proto::NodeMessage>,
+        stream_id: u64,
+    ) -> Result<(), End> {
+        match self.fencing.on_snapshot(snapshot, &self.events) {
+            Step::Reply(reply) => {
+                self.report(&reply);
+                send(tx, apply_message(reply))
+            }
+            Step::Apply(verified) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if self.jobs.send((verified.clone(), reply_tx)).is_err() {
+                    let failure = vec![ApplyFailure::new(
+                        "INTERNAL",
+                        "",
+                        "the apply thread stopped",
+                    )];
+                    return self.finish(&verified, &ApplyOutcome::Rejected(failure), Some(tx));
+                }
+                self.pending = Some(Pending {
+                    verified,
+                    outcome: reply_rx,
+                    stream_id,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Records an outcome and, when `tx` is given, answers on that stream.
+    fn finish(
+        &mut self,
+        verified: &VerifiedSnapshot,
+        outcome: &ApplyOutcome,
+        tx: Option<&mpsc::Sender<proto::NodeMessage>>,
+    ) -> Result<(), End> {
+        let reply = self.fencing.on_outcome(verified, outcome);
+        if matches!(outcome, ApplyOutcome::Applied) {
+            self.status
+                .set_active(&verified.deployment_set_id, &verified.revision);
+        }
+        self.report(&reply);
+        match tx {
+            Some(tx) => send(tx, apply_message(reply)),
+            None => Ok(()),
+        }
+    }
+
+    /// Status, counters and one `managed_apply` line for every ApplyResult.
+    fn report(&self, reply: &proto::ApplyResult) {
+        let ack = reply.status == ApplyStatus::Ack as i32;
+        let errors: Vec<ApplyFailure> = reply
+            .errors
+            .iter()
+            .map(|e| ApplyFailure::new(&e.code, e.pointer.clone(), e.message.clone()))
+            .collect();
+        self.status
+            .record_apply(now_ms(), &reply.attempted_snapshot_id, ack, &errors);
+        let codes: Vec<&str> = reply.errors.iter().map(|e| e.code.as_str()).collect();
+        (self.events)(
+            if ack {
+                EventLevel::Info
+            } else {
+                EventLevel::Warn
+            },
+            "managed_apply",
+            json!({ "snapshot_id": reply.attempted_snapshot_id, "status": if ack { "ack" } else { "nack" }, "error_codes": codes }),
+        );
+    }
+}
+
+/// Queues `message` without waiting; a full or closed queue ends the stream.
+fn send(tx: &mpsc::Sender<proto::NodeMessage>, message: proto::NodeMessage) -> Result<(), End> {
+    tx.try_send(message).map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => End::Closed(
+            "UNAVAILABLE the control plane stopped reading".into(),
+            EventLevel::Warn,
+        ),
+        mpsc::error::TrySendError::Closed(_) => {
+            End::Closed("stream ended".into(), EventLevel::Warn)
+        }
+    })
+}
+
+fn apply_message(reply: proto::ApplyResult) -> proto::NodeMessage {
+    proto::NodeMessage {
+        payload: Some(node_message::Payload::ApplyResult(reply)),
+    }
+}
+
+/// `CODE details`, e.g. `PERMISSION_DENIED node_not_registered`.
+fn describe(status: &tonic::Status) -> String {
+    let details: String = status.message().chars().take(64).collect();
+    format!("{} {details}", code_name(status.code()))
+        .trim_end()
+        .to_string()
+}
+
+/// Refusals the operator must act on are errors (spec §10).
+fn level_of(status: &tonic::Status) -> EventLevel {
+    match status.code() {
+        tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => EventLevel::Error,
+        _ => EventLevel::Warn,
+    }
+}
+
+/// A transport error's kind without addresses or certificate details. A
+/// refused control-plane certificate names OpenSSL's reason (for example
+/// `hostname mismatch`), which holds neither.
+fn error_kind(error: &tonic::transport::Error) -> String {
+    use std::error::Error;
+    let mut source = error.source();
+    while let Some(inner) = source {
+        if let Some(io) = inner.downcast_ref::<std::io::Error>() {
+            // `HandshakeError` travels inside the connector's `io::Error`.
+            let handshake = io
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<HandshakeError>());
+            if let Some(handshake) = handshake {
+                return match handshake.verify_result() {
+                    Some(verify) => format!("tls_certificate_refused {}", verify.error_string()),
+                    None => "tls_handshake".into(),
+                };
+            }
+            return match io.kind() {
+                std::io::ErrorKind::ConnectionRefused => "connection_refused",
+                std::io::ErrorKind::TimedOut => "timeout",
+                _ => "tls_or_io",
+            }
+            .into();
+        }
+        source = inner.source();
+    }
+    "transport".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::envelope::tests::{SET, snapshot};
+
+    type Seen = Arc<std::sync::Mutex<Vec<(EventLevel, String, Value)>>>;
+
+    fn events() -> (Events, Seen) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let events: Events = Arc::new(move |level, name, fields| {
+            sink.lock().unwrap().push((level, name.to_string(), fields))
+        });
+        (events, seen)
+    }
+
+    fn fencing() -> Fencing {
+        Fencing::new("edge-1", vec!["routing".into(), "managed".into()], "0.2.0")
+    }
+
+    fn reply(step: Step) -> proto::ApplyResult {
+        match step {
+            Step::Reply(reply) => reply,
+            Step::Apply(_) => panic!("expected a reply"),
+        }
+    }
+
+    fn verified(step: Step) -> VerifiedSnapshot {
+        match step {
+            Step::Apply(v) => v,
+            Step::Reply(r) => panic!("expected an apply, got {r:?}"),
+        }
+    }
+
+    #[test]
+    fn a_first_snapshot_is_applied_and_becomes_active_only_on_success() {
+        let (events, _) = events();
+        let mut fencing = fencing();
+        let v = verified(fencing.on_snapshot(snapshot(1, 3, b"{}"), &events));
+        let nack = fencing.on_outcome(
+            &v,
+            &ApplyOutcome::Rejected(vec![ApplyFailure::new("INVALID_VALUE", "/spec", "bad")]),
+        );
+        assert_eq!(
+            (nack.status, nack.active_revision.is_none()),
+            (ApplyStatus::Nack as i32, true)
+        );
+        assert_eq!(nack.errors[0].code, "INVALID_VALUE");
+        assert!(fencing.active().is_none());
+        let ack = fencing.on_outcome(&v, &ApplyOutcome::Applied);
+        assert_eq!(ack.status, ApplyStatus::Ack as i32);
+        assert_eq!(ack.active_revision.unwrap().generation, 3);
+        assert_eq!(ack.attempted_snapshot_id, format!("{SET}/1/3"));
+    }
+
+    #[test]
+    fn duplicates_are_acked_without_an_apply_and_conflicts_raise_an_event() {
+        let (events, seen) = events();
+        let mut fencing = fencing();
+        let v = verified(fencing.on_snapshot(snapshot(1, 3, b"{}"), &events));
+        fencing.on_outcome(&v, &ApplyOutcome::Applied);
+        let duplicate = reply(fencing.on_snapshot(snapshot(1, 3, b"{}"), &events));
+        assert_eq!(duplicate.status, ApplyStatus::Ack as i32);
+        let conflict = reply(fencing.on_snapshot(snapshot(1, 3, b"{ }"), &events));
+        assert_eq!(conflict.errors[0].code, GENERATION_CONFLICT);
+        assert_eq!(conflict.active_revision.unwrap().generation, 3);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            (seen[0].0, seen[0].1.as_str()),
+            (EventLevel::Error, "generation_conflict")
+        );
+        assert_eq!(seen[0].2["active_sha256"].as_str().unwrap().len(), 64);
+        let stale = reply(fencing.on_snapshot(snapshot(1, 2, b"{}"), &events));
+        assert_eq!(stale.errors[0].code, fence::GENERATION_STALE);
+        assert!(matches!(
+            fencing.on_snapshot(snapshot(2, 1, b"[]"), &events),
+            Step::Apply(_)
+        ));
+    }
+
+    #[test]
+    fn envelope_and_capability_failures_are_nacked_with_the_attempted_id() {
+        let (events, _) = events();
+        let fencing = fencing();
+        let mut bad = snapshot(1, 1, b"{}");
+        bad.revision.as_mut().unwrap().payload_sha256 = vec![0; 32];
+        let nack = reply(fencing.on_snapshot(bad, &events));
+        assert_eq!(nack.errors[0].code, envelope::PAYLOAD_DIGEST_MISMATCH);
+        assert_eq!(nack.attempted_snapshot_id, format!("{SET}/1/1"));
+        let mut needs = snapshot(1, 1, b"{}");
+        needs.required_capabilities.push("unknown_cap".into());
+        let nack = reply(fencing.on_snapshot(needs, &events));
+        assert_eq!(
+            (
+                nack.errors[0].code.as_str(),
+                nack.errors[0].pointer.as_str()
+            ),
+            (envelope::CAPABILITY_MISSING, "/required_capabilities/2")
+        );
+    }
+
+    #[test]
+    fn hello_carries_the_active_revision_and_no_set_id() {
+        let (events, _) = events();
+        let mut fencing = fencing();
+        let Some(node_message::Payload::Hello(hello)) = fencing.hello().payload else {
+            panic!()
+        };
+        assert_eq!(
+            (hello.node_id.as_str(), hello.deployment_set_id.as_str()),
+            ("edge-1", "")
+        );
+        assert_eq!(hello.supported_payload_formats, [PAYLOAD_FORMAT]);
+        assert!(hello.active_revision.is_none());
+        let v = verified(fencing.on_snapshot(snapshot(4, 9, b"{}"), &events));
+        fencing.on_outcome(&v, &ApplyOutcome::Applied);
+        let Some(node_message::Payload::Hello(hello)) = fencing.hello().payload else {
+            panic!()
+        };
+        assert_eq!(hello.active_revision.unwrap().epoch, "4");
+    }
+
+    #[test]
+    fn status_codes_are_named_like_the_spec() {
+        let status = tonic::Status::permission_denied("node_not_registered");
+        assert_eq!(describe(&status), "PERMISSION_DENIED node_not_registered");
+        assert_eq!(level_of(&status), EventLevel::Error);
+        assert_eq!(
+            level_of(&tonic::Status::unavailable("shutting_down")),
+            EventLevel::Warn
+        );
+    }
+
+    // ---- Beyond the brief: the 4 MiB cap and the apply thread's guard ----
+
+    #[test]
+    fn an_oversized_payload_is_nacked_and_never_reaches_the_pipeline() {
+        let (events, _) = events();
+        let fencing = fencing();
+        let big = vec![b' '; MAX_PAYLOAD_BYTES + 1];
+        let nack = reply(fencing.on_snapshot(snapshot(1, 1, &big), &events));
+        assert_eq!(nack.status, ApplyStatus::Nack as i32);
+        assert_eq!(nack.errors[0].code, envelope::PAYLOAD_TOO_LARGE);
+        assert_eq!(nack.attempted_snapshot_id, format!("{SET}/1/1"));
+        let fits = vec![b' '; MAX_PAYLOAD_BYTES];
+        assert!(matches!(
+            fencing.on_snapshot(snapshot(1, 1, &fits), &events),
+            Step::Apply(_)
+        ));
+    }
+
+    struct Recorder(std::sync::Mutex<Vec<usize>>);
+
+    impl Apply for Recorder {
+        fn apply(&self, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
+            self.0.lock().unwrap().push(snapshot.payload.len());
+            if snapshot.payload == b"panic" {
+                panic!("the pipeline panicked");
+            }
+            ApplyOutcome::Applied
+        }
+    }
+
+    #[test]
+    fn the_apply_thread_caps_the_payload_and_turns_a_panic_into_internal() {
+        let recorder = Recorder(std::sync::Mutex::new(Vec::new()));
+        let mut v = verify_ok(b"{}");
+        assert_eq!(run_apply(&recorder, &v), ApplyOutcome::Applied);
+        // A VerifiedSnapshot built by hand past `envelope::verify`.
+        v.payload = vec![b' '; MAX_PAYLOAD_BYTES + 1];
+        let ApplyOutcome::Rejected(errors) = run_apply(&recorder, &v) else {
+            panic!("an oversized payload must be refused")
+        };
+        assert_eq!(
+            (errors[0].code.as_str(), errors[0].pointer.as_str()),
+            (envelope::PAYLOAD_TOO_LARGE, "/runtime_config_json")
+        );
+        v.payload = b"panic".to_vec();
+        let ApplyOutcome::Rejected(errors) = run_apply(&recorder, &v) else {
+            panic!("a panic must be a NACK")
+        };
+        assert_eq!(errors[0].code, "INTERNAL");
+        assert_eq!(*recorder.0.lock().unwrap(), [2, 5]);
+    }
+
+    fn verify_ok(payload: &[u8]) -> VerifiedSnapshot {
+        envelope::verify(snapshot(1, 1, payload), "0.2.0").unwrap()
+    }
+
+    // ---- Beyond the brief: the stream loop against a fake control plane ----
+
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::identity::testpki::{self, Ca};
+    use fake::FakeCp;
+
+    const DAY: i64 = 86_400;
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn fast() -> Timing {
+        Timing {
+            heartbeat: Duration::from_millis(100),
+            idle: Duration::from_millis(700),
+        }
+    }
+
+    /// Node identity files issued by `ca` for `node_id` with `serial`.
+    fn write_identity(dir: &Path, ca: &Ca, node_id: &str, serial: u32) {
+        let key = testpki::key();
+        let uri = format!("zaaf://node/{node_id}");
+        let leaf = testpki::leaf(ca, &[uri.as_str()], serial, (0, 1), &key);
+        testpki::write(dir, &leaf, &[], &key, 0o600);
+    }
+
+    fn bootstrap(dir: &Path, port: u16) -> Bootstrap {
+        Bootstrap {
+            path: dir.join("bootstrap.json"),
+            endpoint: format!("https://127.0.0.1:{port}"),
+            host: "127.0.0.1".into(),
+            port,
+            server_name: "cp.test".into(),
+            certificate_file: dir.join("node.crt"),
+            private_key_file: dir.join("node.key"),
+            ca_file: dir.join("ca.pem"),
+            admin_socket: dir.join("admin.sock"),
+            metrics_address: "127.0.0.1:0".parse().unwrap(),
+        }
+    }
+
+    /// A gated pipeline: each apply reports its snapshot id and blocks
+    /// until the test releases an outcome.
+    struct Gate {
+        called: mpsc::UnboundedSender<String>,
+        outcomes: std::sync::Mutex<std::sync::mpsc::Receiver<ApplyOutcome>>,
+        running: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    impl Apply for Gate {
+        fn apply(&self, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            let _ = self.called.send(snapshot.revision.snapshot_id.clone());
+            let outcome = self
+                .outcomes
+                .lock()
+                .unwrap()
+                .recv()
+                .unwrap_or(ApplyOutcome::Applied);
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            outcome
+        }
+    }
+
+    struct Node {
+        dir: PathBuf,
+        ca: Ca,
+        handle: ClientHandle,
+        status: Arc<ManagedStatus>,
+        seen: Seen,
+        gate: Arc<Gate>,
+        called: mpsc::UnboundedReceiver<String>,
+        release: std::sync::mpsc::Sender<ApplyOutcome>,
+    }
+
+    impl Node {
+        async fn called(&mut self) -> String {
+            tokio::time::timeout(WAIT, self.called.recv())
+                .await
+                .expect("an apply in time")
+                .expect("the gate is alive")
+        }
+
+        fn rotate(&self, node_id: &str, serial: u32) {
+            write_identity(&self.dir, &self.ca, node_id, serial);
+        }
+
+        /// Waits for an event named `name` whose fields satisfy `test`.
+        async fn event(&self, name: &str, test: impl Fn(&Value) -> bool) -> (EventLevel, Value) {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let found = self
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, n, f)| n == name && test(f))
+                    .map(|(l, _, f)| (*l, f.clone()));
+                if let Some(found) = found {
+                    return found;
+                }
+                assert!(Instant::now() < deadline, "no {name} event");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    /// A node with identity `edge-1` (serial 2) talking to `cp`.
+    fn start(label: &str, cp: &FakeCp, ca: Ca) -> Node {
+        let dir = testpki::dir(label);
+        write_identity(&dir, &ca, "edge-1", 2);
+        std::fs::write(dir.join("ca.pem"), ca.cert.to_pem().unwrap()).unwrap();
+        let bootstrap = bootstrap(&dir, cp.port);
+        let identity =
+            identity::load(&bootstrap.certificate_file, &bootstrap.private_key_file).unwrap();
+        let status = Arc::new(ManagedStatus::new("edge-1", &bootstrap.endpoint));
+        let (events, seen) = events();
+        let (called_tx, called) = mpsc::unbounded_channel();
+        let (release, outcomes) = std::sync::mpsc::channel();
+        let gate = Arc::new(Gate {
+            called: called_tx,
+            outcomes: std::sync::Mutex::new(outcomes),
+            running: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+        });
+        let config = ClientConfig {
+            bootstrap,
+            identity,
+            runtime_version: "0.2.0".into(),
+            capabilities: vec!["routing".into(), "managed".into()],
+        };
+        let handle = spawn_with(
+            config,
+            Arc::clone(&gate) as Arc<dyn Apply>,
+            events,
+            Arc::clone(&status),
+            fast(),
+        )
+        .unwrap();
+        Node {
+            dir,
+            ca,
+            handle,
+            status,
+            seen,
+            gate,
+            called,
+            release,
+        }
+    }
+
+    fn snap(generation: u64) -> proto::ControlMessage {
+        let payload = format!("{{\"generation\":{generation}}}");
+        proto::ControlMessage {
+            payload: Some(control_message::Payload::Snapshot(snapshot(
+                1,
+                generation,
+                payload.as_bytes(),
+            ))),
+        }
+    }
+
+    fn id(generation: u64) -> String {
+        format!("{SET}/1/{generation}")
+    }
+
+    #[tokio::test]
+    async fn one_snapshot_is_in_flight_and_only_the_newest_queued_one_follows() {
+        let ca = testpki::ca_named("loop CA 1");
+        let mut cp = FakeCp::start(&ca).await;
+        let mut node = start("client-inflight", &cp, ca);
+
+        let (stream, serial) = cp.opened().await;
+        assert_eq!(serial, "2");
+        let hello = cp.hello(stream).await;
+        assert_eq!(
+            (hello.node_id.as_str(), hello.deployment_set_id.as_str()),
+            ("edge-1", "")
+        );
+        assert!(hello.active_revision.is_none());
+        node.event("managed_connected", |_| true).await;
+        assert!(node.status.is_connected());
+
+        cp.send(snap(1));
+        assert_eq!(node.called().await, id(1));
+        cp.send(snap(2));
+        cp.send(snap(3));
+        // Heartbeats keep flowing while the apply blocks, and the idle
+        // timer (700 ms) is reset by the control plane's own messages.
+        let first = cp.heartbeat(stream).await;
+        for _ in 0..3 {
+            cp.send(proto::ControlMessage {
+                payload: Some(control_message::Payload::Heartbeat(proto::Heartbeat {
+                    sequence: 1,
+                })),
+            });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert!(cp.heartbeat(stream).await > first);
+        assert!(node.called.try_recv().is_err(), "a second apply started");
+
+        node.release.send(ApplyOutcome::Applied).unwrap();
+        let ack = cp.apply_result(stream).await;
+        assert_eq!(
+            (ack.status, ack.attempted_snapshot_id.as_str()),
+            (ApplyStatus::Ack as i32, id(1).as_str())
+        );
+        // Generation 2 was replaced by 3 while waiting.
+        assert_eq!(node.called().await, id(3));
+        node.release
+            .send(ApplyOutcome::Rejected(vec![ApplyFailure::new(
+                "RESTART_REQUIRED",
+                "/spec/listeners/0/address",
+                "a listener changed",
+            )]))
+            .unwrap();
+        let nack = cp.apply_result(stream).await;
+        assert_eq!(nack.status, ApplyStatus::Nack as i32);
+        assert_eq!(nack.attempted_snapshot_id, id(3));
+        assert_eq!(nack.active_revision.unwrap().generation, 1);
+        assert_eq!(nack.errors[0].code, "RESTART_REQUIRED");
+
+        assert_eq!(node.gate.most.load(Ordering::SeqCst), 1);
+        assert_eq!(node.status.active_numbers(), (1, 1));
+        assert_eq!(
+            (
+                node.status.apply_ack.load(Ordering::Relaxed),
+                node.status.apply_nack.load(Ordering::Relaxed)
+            ),
+            (1, 1)
+        );
+        let json = node.status.to_json();
+        assert_eq!(json["last_apply"]["snapshot_id"], id(3));
+        assert_eq!(json["last_apply"]["errors"][0]["code"], "RESTART_REQUIRED");
+        assert_eq!(json["identity"]["serial"], "2");
+        assert_eq!(json["deployment_set_id"], SET);
+
+        let started = Instant::now();
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn silence_ends_the_stream_and_each_reconnect_rereads_the_identity() {
+        let ca = testpki::ca_named("loop CA 2");
+        let mut cp = FakeCp::start(&ca).await;
+        let node = start("client-silence", &cp, ca);
+        let (stream, serial) = cp.opened().await;
+        assert_eq!(serial, "2");
+        cp.hello(stream).await;
+
+        // Rotation on disk; the control plane then goes silent.
+        node.rotate("edge-1", 3);
+        let (level, fields) = node
+            .event("managed_disconnected", |f| {
+                f["reason"] == "UNAVAILABLE heartbeat_timeout"
+            })
+            .await;
+        assert_eq!(level, EventLevel::Warn);
+        assert!(fields["retry_in_ms"].as_u64().unwrap() <= 1000);
+        let (stream, serial) = cp.opened().await;
+        assert_eq!(serial, "3", "the reconnect uses the rotated files");
+        cp.hello(stream).await;
+        assert_eq!(node.status.to_json()["identity"]["serial"], "3");
+        assert!(node.status.reconnects.load(Ordering::Relaxed) >= 1);
+
+        // A re-read naming another node keeps the current pair.
+        node.rotate("edge-2", 4);
+        cp.close(14, "shutting_down");
+        node.event("managed_disconnected", |f| {
+            f["reason"] == "UNAVAILABLE shutting_down"
+        })
+        .await;
+        let (level, fields) = node.event("identity_reload_failed", |_| true).await;
+        assert_eq!(
+            (level, fields["code"].as_str()),
+            (EventLevel::Warn, Some(identity::IDENTITY_CHANGED))
+        );
+        let (_, serial) = cp.opened().await;
+        assert_eq!(serial, "3");
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn an_outcome_after_the_stream_ended_still_moves_the_active_revision() {
+        let ca = testpki::ca_named("loop CA 3");
+        let mut cp = FakeCp::start(&ca).await;
+        let mut node = start("client-late", &cp, ca);
+        let (first, _) = cp.opened().await;
+        cp.hello(first).await;
+        cp.send(snap(1));
+        assert_eq!(node.called().await, id(1));
+
+        // The stream ends during the apply; the node reconnects.
+        cp.close(14, "shutting_down");
+        let (second, _) = cp.opened().await;
+        assert!(cp.hello(second).await.active_revision.is_none());
+        node.release.send(ApplyOutcome::Applied).unwrap();
+        node.event("managed_apply", |f| f["snapshot_id"] == id(1))
+            .await;
+        assert_eq!(node.status.active_numbers(), (1, 1));
+        // That result belonged to the first stream; none is sent here.
+        assert!(cp.quiet_for(second, Duration::from_millis(300)).await);
+
+        // The newest snapshot again (as on every new stream): ACK, no apply.
+        cp.send(snap(1));
+        let ack = cp.apply_result(second).await;
+        assert_eq!(
+            (ack.status, ack.attempted_snapshot_id.as_str()),
+            (ApplyStatus::Ack as i32, id(1).as_str())
+        );
+        assert!(
+            node.called.try_recv().is_err(),
+            "a duplicate was re-applied"
+        );
+
+        // SIGHUP: a new stream at once, whose Hello reports the revision.
+        let asked = Instant::now();
+        node.handle.reconnect_now();
+        let (third, _) = cp.opened().await;
+        assert!(asked.elapsed() < Duration::from_millis(500));
+        let hello = cp.hello(third).await;
+        assert_eq!(hello.active_revision.unwrap().generation, 1);
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn refusals_are_errors_and_shutdown_is_prompt_while_connecting() {
+        let ca = testpki::ca_named("loop CA 4");
+        let cp = FakeCp::start(&ca).await;
+        cp.refuse(7, "node_not_registered");
+        let node = start("client-refused", &cp, ca);
+        let (level, _) = node
+            .event("managed_disconnected", |f| {
+                f["reason"] == "PERMISSION_DENIED node_not_registered"
+            })
+            .await;
+        assert_eq!(level, EventLevel::Error);
+        let json = node.status.to_json();
+        assert_eq!(json["control_plane"]["connected"], false);
+        assert_eq!(
+            json["control_plane"]["last_error"],
+            "PERMISSION_DENIED node_not_registered"
+        );
+        assert!(
+            json["control_plane"]["next_attempt_at_ms"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+
+        // A peer that accepts TCP and never answers the TLS handshake.
+        let hole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = hole.local_addr().unwrap().port();
+        let held = tokio::spawn(async move {
+            let mut kept = Vec::new();
+            while let Ok((tcp, _)) = hole.accept().await {
+                kept.push(tcp);
+            }
+        });
+        let ca = testpki::ca_named("loop CA 5");
+        let silent = FakeCp::start(&ca).await;
+        let node = start("client-hole", &FakeCp { port, ..silent }, ca);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = Instant::now();
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        held.abort();
+    }
+
+    /// A control plane speaking just enough gRPC over `h2` and OpenSSL:
+    /// it requires a client certificate from the test CA and reports what
+    /// the node sends.
+    mod fake {
+        use std::pin::Pin;
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicU64;
+
+        use bytes::{Buf, BufMut, Bytes, BytesMut};
+        use openssl::ssl::{
+            AlpnError, Ssl, SslAcceptor, SslMethod, SslVerifyMode, select_next_proto,
+        };
+        use prost::Message;
+        use tokio::net::TcpListener;
+        use tokio_openssl::SslStream;
+
+        use super::*;
+
+        pub enum Wire {
+            Opened(u64, String),
+            Message(u64, proto::NodeMessage),
+        }
+
+        pub enum Out {
+            Send(Box<proto::ControlMessage>),
+            Close(i32, &'static str),
+        }
+
+        type Current = Arc<Mutex<Option<mpsc::UnboundedSender<Out>>>>;
+        type Refusal = Arc<Mutex<Option<(i32, &'static str)>>>;
+
+        pub struct FakeCp {
+            pub port: u16,
+            pub wire: mpsc::UnboundedReceiver<Wire>,
+            pub current: Current,
+            pub refusal: Refusal,
+        }
+
+        fn serial_of(cert: &openssl::x509::X509Ref) -> String {
+            let hex = cert
+                .serial_number()
+                .to_bn()
+                .unwrap()
+                .to_hex_str()
+                .unwrap()
+                .to_lowercase();
+            hex.trim_start_matches('0').to_string()
+        }
+
+        impl FakeCp {
+            pub async fn start(ca: &Ca) -> FakeCp {
+                let now = identity::now_ms() as i64 / 1000;
+                let key = testpki::key();
+                let cert =
+                    testpki::server_leaf(ca, "cp.test", "127.0.0.1", (now - DAY, now + DAY), &key);
+                let mut builder =
+                    SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+                builder.set_certificate(&cert).unwrap();
+                builder.set_private_key(&key).unwrap();
+                builder.cert_store_mut().add_cert(ca.cert.clone()).unwrap();
+                builder.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+                builder.set_alpn_select_callback(|_, offered| {
+                    select_next_proto(b"\x02h2", offered).ok_or(AlpnError::NOACK)
+                });
+                let acceptor = Arc::new(builder.build());
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let (wire_tx, wire) = mpsc::unbounded_channel();
+                let current: Current = Arc::new(Mutex::new(None));
+                let refusal: Refusal = Arc::new(Mutex::new(None));
+                let streams = Arc::new(AtomicU64::new(0));
+                let (c, r) = (Arc::clone(&current), Arc::clone(&refusal));
+                tokio::spawn(async move {
+                    while let Ok((tcp, _)) = listener.accept().await {
+                        let acceptor = Arc::clone(&acceptor);
+                        let (wire_tx, c, r) = (wire_tx.clone(), Arc::clone(&c), Arc::clone(&r));
+                        let streams = Arc::clone(&streams);
+                        tokio::spawn(async move {
+                            let ssl = Ssl::new(acceptor.context()).unwrap();
+                            let mut tls = SslStream::new(ssl, tcp).unwrap();
+                            if Pin::new(&mut tls).accept().await.is_err() {
+                                return;
+                            }
+                            let serial = tls
+                                .ssl()
+                                .peer_certificate()
+                                .map(|c| serial_of(&c))
+                                .unwrap_or_default();
+                            let Ok(mut conn) = h2::server::handshake(tls).await else {
+                                return;
+                            };
+                            while let Some(Ok((request, respond))) = conn.accept().await {
+                                let n = streams.fetch_add(1, Ordering::SeqCst) + 1;
+                                tokio::spawn(rpc(
+                                    n,
+                                    serial.clone(),
+                                    request,
+                                    respond,
+                                    wire_tx.clone(),
+                                    Arc::clone(&c),
+                                    Arc::clone(&r),
+                                ));
+                            }
+                        });
+                    }
+                });
+                FakeCp {
+                    port,
+                    wire,
+                    current,
+                    refusal,
+                }
+            }
+
+            /// The next stream is refused with this gRPC status (trailers only).
+            pub fn refuse(&self, code: i32, message: &'static str) {
+                *self.refusal.lock().unwrap() = Some((code, message));
+            }
+
+            fn out(&self, out: Out) {
+                let current = self.current.lock().unwrap();
+                let _ = current.as_ref().expect("an open stream").send(out);
+            }
+
+            pub fn send(&self, message: proto::ControlMessage) {
+                self.out(Out::Send(Box::new(message)));
+            }
+
+            /// Ends the current stream with this gRPC status.
+            pub fn close(&self, code: i32, message: &'static str) {
+                self.out(Out::Close(code, message));
+            }
+
+            async fn next(&mut self) -> Wire {
+                tokio::time::timeout(WAIT, self.wire.recv())
+                    .await
+                    .expect("the node in time")
+                    .expect("the server is alive")
+            }
+
+            /// The next stream opened: its number and the peer serial.
+            pub async fn opened(&mut self) -> (u64, String) {
+                loop {
+                    if let Wire::Opened(n, serial) = self.next().await {
+                        return (n, serial);
+                    }
+                }
+            }
+
+            async fn payload(&mut self, stream: u64) -> node_message::Payload {
+                loop {
+                    if let Wire::Message(n, message) = self.next().await
+                        && n == stream
+                    {
+                        return message.payload.expect("a payload");
+                    }
+                }
+            }
+
+            pub async fn hello(&mut self, stream: u64) -> proto::Hello {
+                match self.payload(stream).await {
+                    node_message::Payload::Hello(hello) => hello,
+                    other => panic!("expected Hello first, got {other:?}"),
+                }
+            }
+
+            pub async fn heartbeat(&mut self, stream: u64) -> u64 {
+                loop {
+                    if let node_message::Payload::Heartbeat(beat) = self.payload(stream).await {
+                        return beat.sequence;
+                    }
+                }
+            }
+
+            pub async fn apply_result(&mut self, stream: u64) -> proto::ApplyResult {
+                loop {
+                    if let node_message::Payload::ApplyResult(result) = self.payload(stream).await {
+                        return result;
+                    }
+                }
+            }
+
+            /// True when `stream` carries nothing but heartbeats for `period`.
+            pub async fn quiet_for(&mut self, stream: u64, period: Duration) -> bool {
+                let deadline = tokio::time::Instant::now() + period;
+                loop {
+                    match tokio::time::timeout_at(deadline, self.wire.recv()).await {
+                        Err(_) => return true,
+                        Ok(Some(Wire::Message(n, message))) if n == stream => {
+                            if !matches!(message.payload, Some(node_message::Payload::Heartbeat(_)))
+                            {
+                                return false;
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => return false,
+                    }
+                }
+            }
+        }
+
+        fn frame(message: &proto::ControlMessage) -> Bytes {
+            let mut buf = BytesMut::new();
+            buf.put_u8(0);
+            buf.put_u32(message.encoded_len() as u32);
+            message.encode(&mut buf).unwrap();
+            buf.freeze()
+        }
+
+        fn status_headers(code: i32, message: &str) -> http::HeaderMap {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("grpc-status", code.to_string().parse().unwrap());
+            headers.insert("grpc-message", message.parse().unwrap());
+            headers
+        }
+
+        async fn rpc(
+            n: u64,
+            serial: String,
+            request: http::Request<h2::RecvStream>,
+            mut respond: h2::server::SendResponse<Bytes>,
+            wire: mpsc::UnboundedSender<Wire>,
+            current: Current,
+            refusal: Refusal,
+        ) {
+            let mut response = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            if let Some((code, message)) = refusal.lock().unwrap().take() {
+                response.headers_mut().extend(status_headers(code, message));
+                let _ = respond.send_response(response, true);
+                return;
+            }
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+            *current.lock().unwrap() = Some(out_tx);
+            let _ = wire.send(Wire::Opened(n, serial));
+            let Ok(mut send) = respond.send_response(response, false) else {
+                return;
+            };
+            let mut body = request.into_body();
+            let mut buf = BytesMut::new();
+            loop {
+                tokio::select! {
+                    chunk = body.data() => match chunk {
+                        Some(Ok(chunk)) => {
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                            buf.extend_from_slice(&chunk);
+                            while buf.len() >= 5 {
+                                let len = u32::from_be_bytes(buf[1..5].try_into().unwrap()) as usize;
+                                if buf.len() < 5 + len {
+                                    break;
+                                }
+                                buf.advance(5);
+                                let message = proto::NodeMessage::decode(buf.split_to(len).freeze()).unwrap();
+                                let _ = wire.send(Wire::Message(n, message));
+                            }
+                        }
+                        _ => break,
+                    },
+                    out = out_rx.recv() => match out {
+                        Some(Out::Send(message)) => {
+                            if send.send_data(frame(&message), false).is_err() {
+                                break;
+                            }
+                        }
+                        Some(Out::Close(code, message)) => {
+                            let _ = send.send_trailers(status_headers(code, message));
+                            break;
+                        }
+                        None => break,
+                    },
+                }
+            }
+        }
+    }
+}
