@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pki import TestCa
 
 from gateway_control.settings import ConfigError, load_settings, parse_settings
 
@@ -17,10 +18,12 @@ def files(tmp_path: Path) -> dict[str, Path]:
     binary = tmp_path / "gatewayd"
     binary.write_text("#!/bin/sh\n")
     binary.chmod(0o755)
-    cert, key = tmp_path / "tls.crt", tmp_path / "tls.key"
-    cert.write_text("cert")
-    key.write_text("key")
-    return {"dsn": dsn, "binary": binary, "cert": cert, "key": key}
+    pki = tmp_path / "pki"
+    pki.mkdir()
+    ca = TestCa(pki)
+    issued = ca.issue("control-plane", ["127.0.0.1"])
+    return {"dsn": dsn, "binary": binary, "cert": issued.cert_file, "key": issued.key_file, "ca": ca.ca_file,
+            "other_key": ca.other_key("other")}
 
 
 def config(files: dict[str, Path], **overrides: Any) -> dict[str, Any]:
@@ -141,3 +144,102 @@ def test_bad_oidc_urls_are_refused_at_load(files: dict[str, Path], key: str, url
 def test_good_oidc_urls_are_accepted(files: dict[str, Path], url: str) -> None:
     oidc = {"issuer": "https://idp.example", "audience": "a", "role_claim": ["g"], "discovery_url": url}
     assert parse_settings(config(files, oidc=oidc)).oidc.discovery_url == url
+
+
+# --- bad values are ConfigError (exit 2), never a TypeError or ValueError (M1) -------------------
+
+JUNK = [5, 1.5, True, [], [[1]], [["RS256"]], {"a": 1}]
+LEAF_KEYS = [
+    ("listen", "address"),
+    ("listen", "tls_cert_file"),
+    ("listen", "tls_key_file"),
+    ("database", "dsn_file"),
+    ("gatewayd", "binary"),
+    ("oidc", "issuer"),
+    ("oidc", "audience"),
+    ("oidc", "discovery_url"),
+    ("oidc", "algorithms"),
+    ("oidc", "role_claim"),
+    ("oidc", "ca_file"),
+]
+
+
+@pytest.mark.parametrize("junk", JUNK, ids=repr)
+@pytest.mark.parametrize(("section", "key"), LEAF_KEYS)
+def test_a_value_of_the_wrong_type_is_a_config_error(files: dict[str, Path], section: str, key: str, junk: Any) -> None:
+    document = config(files)
+    document.setdefault(section, {})[key] = junk
+    with pytest.raises(ConfigError):
+        parse_settings(document)
+
+
+@pytest.mark.parametrize("junk", [None, 5, [], ["admin"], {"a": 1}, [[]], "x"])
+def test_role_mapping_values_of_the_wrong_type_are_config_errors(files: dict[str, Path], junk: Any) -> None:
+    for mapping in ({"global": {"g": junk}}, {"global": junk}, {"sets": {"payments": {"g": junk}}}, {"sets": {"payments": junk}}, {"sets": junk}):
+        with pytest.raises(ConfigError):
+            parse_settings(config(files, role_mapping=mapping))
+
+
+@pytest.mark.parametrize("document", [[], "text", 5, None, {"database": []}, {"database": {"dsn_file": 1}}])
+def test_a_wrongly_shaped_document_is_a_config_error(document: Any) -> None:
+    with pytest.raises(ConfigError):
+        parse_settings(document)
+
+
+@pytest.mark.parametrize("raw", [b"", b"[" * 200_000, b"\xff\xfe", b'{"a": 1e999999}', b'{"a":' + b"9" * 6000 + b"}", b"{} trailing"])
+def test_unparseable_files_are_config_errors(tmp_path: Path, raw: bytes) -> None:
+    path = tmp_path / "control-plane.json"
+    path.write_bytes(raw)
+    with pytest.raises(ConfigError):
+        load_settings(path)
+
+
+def test_a_missing_config_file_is_a_config_error(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError):
+        load_settings(tmp_path / "missing.json")
+
+
+def test_valid_pem_files_are_accepted(files: dict[str, Path]) -> None:
+    listen = {"address": "0.0.0.0:8443", "tls_cert_file": str(files["cert"]), "tls_key_file": str(files["key"])}
+    settings = parse_settings(config(files, listen=listen, oidc={**config(files)["oidc"], "ca_file": str(files["ca"])}))
+    assert settings.oidc.ca_file == files["ca"] and settings.tls_key_file == files["key"]
+
+
+@pytest.mark.parametrize("content", [b"", b"not a certificate", b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"])
+def test_the_ca_file_must_be_a_pem_bundle(files: dict[str, Path], tmp_path: Path, content: bytes) -> None:
+    bad = tmp_path / "bad-ca.pem"
+    bad.write_bytes(content)
+    with pytest.raises(ConfigError, match="oidc.ca_file: must be a PEM certificate bundle") as error:
+        parse_settings(config(files, oidc={**config(files)["oidc"], "ca_file": str(bad)}))
+    assert "not a certificate" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["garbage-cert", "garbage-key", "empty-cert", "swapped", "mismatched-key"],
+)
+def test_the_tls_files_must_be_a_matching_pem_pair(files: dict[str, Path], tmp_path: Path, case: str) -> None:
+    garbage = tmp_path / "garbage.pem"
+    garbage.write_text("not pem")
+    empty = tmp_path / "empty.pem"
+    empty.write_bytes(b"")
+    cert, key = files["cert"], files["key"]
+    cert, key = {
+        "garbage-cert": (garbage, key),
+        "garbage-key": (cert, garbage),
+        "empty-cert": (empty, key),
+        "swapped": (key, cert),
+        "mismatched-key": (cert, files["other_key"]),
+    }[case]
+    listen = {"address": "0.0.0.0:8443", "tls_cert_file": str(cert), "tls_key_file": str(key)}
+    with pytest.raises(ConfigError, match="listen.tls_cert_file and listen.tls_key_file: must be a PEM certificate and its private key") as error:
+        parse_settings(config(files, listen=listen))
+    assert "not pem" not in str(error.value)
+
+
+@pytest.mark.parametrize(("section", "key"), [("listen", "tls_cert_file"), ("listen", "tls_key_file"), ("database", "dsn_file"), ("gatewayd", "binary"), ("oidc", "ca_file"), ("oidc", "issuer"), ("oidc", "discovery_url")])
+def test_a_path_or_url_with_a_nul_byte_is_a_config_error(files: dict[str, Path], section: str, key: str) -> None:
+    document = config(files)
+    document.setdefault(section, {})[key] = "/tmp/a\x00b"
+    with pytest.raises(ConfigError):
+        parse_settings(document)
