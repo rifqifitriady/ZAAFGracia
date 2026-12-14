@@ -31,6 +31,9 @@ done
 code="$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: nomatch.localhost' http://127.0.0.1:18080/)"
 [[ "$code" == 404 ]] || fail "unmatched host got $code"
 
+docker exec "$name" gatewayd reload --socket /run/gateway/admin.sock >/dev/null || fail "reload over the admin socket"
+[[ "$(docker inspect -f '{{.State.Health.Status}}' "$name")" == healthy ]] || fail "unhealthy after reload"
+
 start=$(date +%s)
 docker stop "$name" >/dev/null
 elapsed=$(($(date +%s) - start))
