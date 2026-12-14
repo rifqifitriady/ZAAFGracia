@@ -49,7 +49,7 @@ def test_problems_carry_code_and_request_id(client: TestClient) -> None:
 
 
 def test_options_is_405(client: TestClient) -> None:
-    response = client.options("/api/v1/me")  # Task 5 adds /api/v1/deployment-sets; switch back to it then
+    response = client.options("/api/v1/deployment-sets")
     assert (response.status_code, response.json()["code"]) == (405, "method_not_allowed")
 
 
