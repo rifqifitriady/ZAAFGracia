@@ -4,6 +4,7 @@ import { Link, useParams } from 'react-router';
 import { useDraft } from '../../draft/DraftProvider';
 import { strings } from '../../i18n/strings';
 import { routePath } from '../../paths';
+import { LiveRouteTraffic } from '../../traffic/LiveTraffic';
 import { PageHeader } from '../../ui/PageHeader';
 import buttonStyles from '../../ui/Button.module.css';
 import { RouteInspector } from './RouteInspector';
@@ -138,6 +139,7 @@ export function RoutesPage() {
 
         <RouteInspector route={selected} />
       </div>
+      {selected && <LiveRouteTraffic routeId={selected.id} />}
     </>
   );
 }

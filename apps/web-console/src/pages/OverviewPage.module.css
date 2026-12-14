@@ -248,6 +248,7 @@ a.changeId:hover {
 }
 .trafficLink {
   display: inline-flex;
+  justify-self: start;
   align-items: center;
   gap: var(--space-1);
   margin-top: var(--space-2);

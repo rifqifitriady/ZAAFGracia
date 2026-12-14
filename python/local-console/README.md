@@ -1,4 +1,4 @@
-# ZAAF Gracia local console (U2, apply mode U3a)
+# ZAAF Gracia local console (U2, apply mode U3a, live traffic U3c)
 
 `zaaf-console` serves the web console (`apps/web-console`) and a small JSON API on one origin,
 **on 127.0.0.1 only**. It keeps one draft of a native configuration and checks it with the real
@@ -78,6 +78,7 @@ in the console, or a separate `--state-dir` per configuration.
 | `POST /api/console/validate` | `{version, valid, errors[]}` from `gatewayd check` |
 | `POST /api/console/explain` | `{host, method, path, headers[], listener?}` → `{version, valid, ...}` from `gatewayd explain` |
 | `GET /api/console/diff` | `{version, changes[]}`: JSON-pointer changes from base to draft (arrays by index); in apply mode also `restart_required[]` |
+| `GET /api/runtime/traffic?window=1m\|5m\|15m` | live traffic (U3c, below): `{available: true, window_s, step_s, from_ms, to_ms, routes[], backends[]}`, or `{available: false, reason}`; 400 `invalid_window` |
 
 The apply endpoints (`/runtime`, `/apply`, `/rollback`, `/adopt-live`, `/history`, `/activity`) are
 listed under [Apply mode](#apply-mode-u3). Without `--admin-socket`, `GET /api/console/runtime` answers
@@ -85,6 +86,27 @@ listed under [Apply mode](#apply-mode-u3). Without `--admin-socket`, `GET /api/c
 `apply_not_configured`.
 
 Errors are Problem Details (`application/problem+json`) with a `code`.
+
+### Live traffic (U3c)
+
+`GET /api/runtime/traffic` reads gatewayd's Prometheus `/metrics` (V7) and answers req/s, p95 latency and
+the 4xx and 5xx shares per route and per upstream, plus each upstream's failures (requests that got no
+answer from it), totals for the window and a series per 5 s step. Rates come from two real scrapes only: a
+step longer than 12.5 s is a gap (`null`), and a ratio is `null` when there were no requests.
+
+- **Address.** `telemetry.metrics_address` of the configuration gatewayd runs, never from a request. Without
+  `--admin-socket` that is the `--config` document. In apply mode it is the configuration gatewayd reports in
+  `/v1/status` (by `config_sha256`, looked up in the live file and the kept revisions); a restart-pending
+  change takes effect after the restart, as it does in gatewayd.
+- **Only loopback.** An IP literal on loopback with a fixed port (no DNS); only `GET /metrics` is sent, with
+  2 s for connect and answer and at most 4 MiB.
+- **Only while someone looks.** Every 5 s while a request came in the last 2 minutes; 15 minutes are kept, and
+  a changed address starts over.
+- **Reasons** when `available` is false: `telemetry_disabled`, `metrics_not_loopback`, `metrics_port_unknown`
+  (port 0), `metrics_unreachable`, `metrics_invalid`, `metrics_too_large`, `warming_up` (no two scrapes yet),
+  and in apply mode `gateway_unreachable` (the admin socket did not answer, so the running configuration is
+  not known) and `running_config_unknown` (gatewayd runs bytes that are neither the live file nor a kept
+  revision). The console never guesses an address.
 
 ## Apply mode (U3)
 

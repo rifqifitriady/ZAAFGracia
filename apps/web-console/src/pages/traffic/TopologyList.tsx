@@ -2,12 +2,14 @@ import { Link } from 'react-router';
 import { strings } from '../../i18n/strings';
 import { routePath, upstreamEditPath } from '../../paths';
 import {
+  formatMetrics,
   formatShare,
   listenerTransport,
   serviceTransport,
   type PipelineStep,
   type Topology,
   type TopoRoute,
+  type TrafficFeed,
 } from '../../traffic/topology';
 import styles from './TrafficMap.module.css';
 
@@ -18,8 +20,9 @@ function pipelineText(steps: PipelineStep[]): string {
   return steps.map((step) => `${t.pipeline[step.kind]} (${step.ids.join(', ')})`).join(' → ');
 }
 
-function RouteItem({ route }: { route: TopoRoute }) {
+function RouteItem({ route, feed }: { route: TopoRoute; feed?: TrafficFeed }) {
   const hosts = route.hostnames.length > 0 ? route.hostnames.join(', ') : t.anyHost;
+  const live = formatMetrics(feed?.routes?.[route.id]);
   return (
     <li>
       <Link to={routePath(route.id)} className={styles.listLink}>
@@ -29,6 +32,7 @@ function RouteItem({ route }: { route: TopoRoute }) {
         {hosts} · {route.methods.join(', ')} {route.match}
       </span>
       <ul className={styles.listNested}>
+        {live && <li>{t.liveLine(live)}</li>}
         <li>{t.pipelineLine(pipelineText(route.pipeline))}</li>
         <li>
           {t.sendsTo}:{' '}
@@ -44,8 +48,8 @@ function RouteItem({ route }: { route: TopoRoute }) {
   );
 }
 
-/** The same topology as the diagram, as nested lists: the diagram's text alternative. */
-export function TopologyList({ topology }: { topology: Topology }) {
+/** The same topology as the diagram, as nested lists: the diagram's text alternative, live numbers included. */
+export function TopologyList({ topology, feed }: { topology: Topology; feed?: TrafficFeed }) {
   const routesOn = (listenerId: string) => topology.routes.filter((r) => r.listenerId === listenerId);
   const orphans = topology.routes.filter((r) => !r.listenerKnown);
   const orphanListeners = [...new Set(orphans.map((r) => r.listenerId))];
@@ -74,7 +78,7 @@ export function TopologyList({ topology }: { topology: Topology }) {
                 {routes.length === 0 ? (
                   <li>{t.noRoutes}</li>
                 ) : (
-                  routes.map((route) => <RouteItem key={route.id} route={route} />)
+                  routes.map((route) => <RouteItem key={route.id} route={route} feed={feed} />)
                 )}
               </ul>
             </li>
@@ -87,7 +91,7 @@ export function TopologyList({ topology }: { topology: Topology }) {
               {orphans
                 .filter((r) => r.listenerId === id)
                 .map((route) => (
-                  <RouteItem key={route.id} route={route} />
+                  <RouteItem key={route.id} route={route} feed={feed} />
                 ))}
             </ul>
           </li>
@@ -96,38 +100,42 @@ export function TopologyList({ topology }: { topology: Topology }) {
 
       <h3 className={styles.listHeading}>{t.columns.upstreams}</h3>
       <ul className={styles.list}>
-        {topology.services.map((service) => (
-          <li key={service.id}>
-            {service.missing ? (
-              <span className={styles.listName}>{service.id}</span>
-            ) : (
-              <Link to={upstreamEditPath(service.id)} className={styles.listLink}>
-                {service.id}
-              </Link>
-            )}{' '}
-            <span className={service.missing ? styles.listMissing : styles.listMeta}>
-              {service.missing
-                ? t.missing
-                : [serviceTransport(service), service.tls.serverName ? t.sni(service.tls.serverName) : null]
-                    .filter(Boolean)
-                    .join(' · ')}
-            </span>
-            <ul className={styles.listNested}>
-              <li>{service.usedBy.length > 0 ? t.usedBy(service.usedBy.join(', ')) : t.unused}</li>
-              {service.endpoints.length > 0 && (
-                <li>
-                  {t.instances}:{' '}
-                  {service.endpoints.map((endpoint, i) => (
-                    <span key={`${endpoint.address}-${i}`}>
-                      {i > 0 && ', '}
-                      <span className="mono">{endpoint.address}</span> ({t.weight(endpoint.weight, formatShare(endpoint.share))})
-                    </span>
-                  ))}
-                </li>
-              )}
-            </ul>
-          </li>
-        ))}
+        {topology.services.map((service) => {
+          const live = formatMetrics(feed?.backends?.[service.id]);
+          return (
+            <li key={service.id}>
+              {service.missing ? (
+                <span className={styles.listName}>{service.id}</span>
+              ) : (
+                <Link to={upstreamEditPath(service.id)} className={styles.listLink}>
+                  {service.id}
+                </Link>
+              )}{' '}
+              <span className={service.missing ? styles.listMissing : styles.listMeta}>
+                {service.missing
+                  ? t.missing
+                  : [serviceTransport(service), service.tls.serverName ? t.sni(service.tls.serverName) : null]
+                      .filter(Boolean)
+                      .join(' · ')}
+              </span>
+              <ul className={styles.listNested}>
+                {live && <li>{t.liveLine(live)}</li>}
+                <li>{service.usedBy.length > 0 ? t.usedBy(service.usedBy.join(', ')) : t.unused}</li>
+                {service.endpoints.length > 0 && (
+                  <li>
+                    {t.instances}:{' '}
+                    {service.endpoints.map((endpoint, i) => (
+                      <span key={`${endpoint.address}-${i}`}>
+                        {i > 0 && ', '}
+                        <span className="mono">{endpoint.address}</span> ({t.weight(endpoint.weight, formatShare(endpoint.share))})
+                      </span>
+                    ))}
+                  </li>
+                )}
+              </ul>
+            </li>
+          );
+        })}
       </ul>
     </section>
   );

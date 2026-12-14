@@ -64,6 +64,7 @@ export const strings = {
     userMenu: 'Account',
     roles: { administrator: 'Administrator' },
     changePassword: 'Change password',
+    loadingPage: 'Loading the page…',
   },
 
   nav: {
@@ -700,6 +701,11 @@ export const strings = {
     // Owner's wording: no live numbers until telemetry (V7) and a running gateway (U3) exist.
     liveNotice: 'Live traffic appears when the console is connected to a running gateway with telemetry (V7 + U3)',
     loading: 'Loading the traffic map…',
+    // With a live feed (local mode, U3c): the topology is still the draft's, the numbers are measured.
+    liveBadge: 'Live · last 5 min',
+    introLive:
+      'How a request travels through the draft configuration, from clients to upstream instances. The numbers on the edges are measured by the running gateway over the last 5 minutes; routes and upstreams it does not know show none.',
+    liveLine: (numbers: string) => `Live: ${numbers}`,
     empty: 'The draft has no listeners or routes yet, so there is nothing to draw.',
     region: 'Traffic map diagram',
     columns: { clients: 'Clients', listeners: 'Listeners', gateway: 'Gateway', routes: 'Routes', upstreams: 'Upstreams' },
@@ -741,6 +747,11 @@ export const strings = {
       { name: 'OpenTelemetry export', task: 'V7, FR-38' },
       { name: 'Canary and mirroring', task: 'R4' },
     ],
+  },
+
+  // The rest of the live traffic copy lives in traffic/copy.ts, in the lazy traffic chunk.
+  liveTraffic: {
+    loading: 'Loading live traffic…',
   },
 
   planned: {
