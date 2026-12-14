@@ -315,6 +315,7 @@ async def _offer(d: Distributor, session: Session, snapshot: SetSnapshot, contex
     if not session.is_new(snapshot):
         return None
     session.newest = (snapshot.epoch, snapshot.generation)
+    session.reset_retry()  # a newer revision replaces a pending retry (D3)
     missing = missing_for(snapshot, session.hello)
     if missing != session.missing:  # only a change is written, never one write per offer
         await d.status.compatibility(session, missing)
@@ -357,6 +358,13 @@ async def _result(d: Distributor, session: Session, result: pb.ApplyResult, cont
     waiting, session.waiting = session.waiting, None
     if waiting is not None:
         return (True, await _send(d, session, waiting, context))
+    # D3: the stream's loop sends it again when `retry_at` comes; nothing here waits.
+    if ack:
+        session.reset_retry()
+    elif sessions.is_temporary(result):
+        session.schedule_retry(in_flight, asyncio.get_running_loop().time())
+    else:
+        session.retry = None  # permanent: never sent again on this stream
     return (True, None)
 
 
@@ -393,11 +401,15 @@ async def _run(d: Distributor, session: Session, messages: AsyncIterator[pb.Node
                 sequence += 1
                 await context.write(pb.ControlMessage(heartbeat=pb.Heartbeat(sequence=sequence)))
                 next_beat = now + sessions.HEARTBEAT_SECONDS
+            if session.retry is not None and session.in_flight is None and now >= session.retry_at:
+                retry, session.retry = session.retry, None
+                apply_deadline = await _send(d, session, retry, context)
             if waiting is None:
                 waiting = asyncio.create_task(session.events.get())
             if reading is None:
                 reading = asyncio.create_task(_next(messages))
-            deadline = min(next_beat, idle_deadline, expiry, apply_deadline if apply_deadline is not None else float("inf"))
+            retry_at = session.retry_at if session.retry is not None and session.in_flight is None else float("inf")
+            deadline = min(next_beat, idle_deadline, expiry, retry_at, apply_deadline if apply_deadline is not None else float("inf"))
             await asyncio.wait({waiting, reading}, timeout=max(0.0, deadline - loop.time()), return_when=asyncio.FIRST_COMPLETED)
             # Control events first: a close or a snapshot is never starved by a chatty node.
             if waiting.done():
