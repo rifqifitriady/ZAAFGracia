@@ -35,11 +35,12 @@ MAX_STREAMS = 1000
 MAX_ERRORS = 200
 # Owner decision D3: a snapshot NACKed only for temporary reasons is sent again on the same stream
 # after 1 s, then 2 s, 4 s ... at most 60 s; an ACK, a newer revision and a new stream restart at 1 s.
-# The codes are gatewayd's managed apply outcomes `Busy` and `Timeout` (`apps/gatewayd/src/managed.rs`).
-# Every other code is permanent, `INTERNAL` included (gatewayd also reports `NotReady` as `INTERNAL`).
+# The codes are gatewayd's managed apply outcomes `Busy`, `Timeout` and `NotReady`
+# (`apps/gatewayd/src/managed.rs`, spec §3.4 and §5.2 step 6). Every other code is permanent,
+# `INTERNAL` and `SHUTTING_DOWN` included.
 RETRY_FIRST_SECONDS = 1.0
 RETRY_MAX_SECONDS = 60.0
-TEMPORARY_NACK_CODES = frozenset({"RELOAD_BUSY", "PREPARE_TIMEOUT"})
+TEMPORARY_NACK_CODES = frozenset({"RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"})
 
 
 class Close(Exception):
