@@ -38,20 +38,25 @@ async def accepted(
     cert_not_after: datetime,
     reported: Revision,
 ) -> datetime:
-    """Returns the row's new `connected_at`, which identifies this stream to `closed`."""
+    """Returns the row's new `connected_at`, which identifies this stream to `closed`.
+
+    `active_*` restarts from what the Hello reports as active: a node that restarted (no disk cache
+    in C2) runs nothing until its next ApplyResult, so the revision from before is no longer active."""
     cursor = await conn.execute(
         """INSERT INTO node_status (node_id, connected, connected_at, last_seen_at, runtime_version, capabilities,
                                     payload_formats, cert_serial, cert_not_after, reported_epoch, reported_generation,
-                                    reported_sha256)
-           VALUES (%s, true, now(), now(), %s, %s, %s, %s, %s, %s, %s, %s)
+                                    reported_sha256, active_epoch, active_generation, active_sha256)
+           VALUES (%s, true, now(), now(), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
            ON CONFLICT (node_id) DO UPDATE SET
                connected = true, connected_at = now(), last_seen_at = now(),
                runtime_version = EXCLUDED.runtime_version, capabilities = EXCLUDED.capabilities,
                payload_formats = EXCLUDED.payload_formats, cert_serial = EXCLUDED.cert_serial,
                cert_not_after = EXCLUDED.cert_not_after, reported_epoch = EXCLUDED.reported_epoch,
-               reported_generation = EXCLUDED.reported_generation, reported_sha256 = EXCLUDED.reported_sha256
+               reported_generation = EXCLUDED.reported_generation, reported_sha256 = EXCLUDED.reported_sha256,
+               active_epoch = EXCLUDED.active_epoch, active_generation = EXCLUDED.active_generation,
+               active_sha256 = EXCLUDED.active_sha256
            RETURNING connected_at""",
-        (node_id, runtime_version, capabilities, payload_formats, cert_serial, cert_not_after, *reported),
+        (node_id, runtime_version, capabilities, payload_formats, cert_serial, cert_not_after, *reported, *reported),
     )
     row = await cursor.fetchone()
     assert row is not None
