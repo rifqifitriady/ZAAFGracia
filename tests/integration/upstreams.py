@@ -234,18 +234,26 @@ class StaleKeepAliveServer:
     (head and `content-length` body) and recorded, and then the connection is
     ended without a response: `mode="close"` sends a FIN, as when an
     upstream's keep-alive timeout fires just as the gateway reuses the pooled
-    connection; `mode="reset"` sends a TCP RST. With `answer=0` even a fresh
-    connection gets no response. `delay` holds each answer back (seconds), so
-    concurrent requests open separate connections.
+    connection; `mode="reset"` sends a TCP RST; `mode="partial"` sends the
+    start of a response head (`PARTIAL_HEAD`) and then a FIN. With `answer=0`
+    even a fresh connection gets no response. `total`, when set, also caps
+    the answers across all connections: every request after the first
+    `total` is ended unanswered on whatever connection it arrives, pooled or
+    new, so a test does not depend on the gateway's pool timing. `delay`
+    holds each answer back (seconds), so concurrent requests open separate
+    connections.
 
     `received` lists every request the server read, answered or not, as
     `(method, path, body)`; `answered` counts the ones it answered and
     `connections` the connections it accepted."""
 
-    def __init__(self, mode: str = "close", answer: int = 1, delay: float = 0.0):
-        assert mode in ("close", "reset")
+    PARTIAL_HEAD = b"HTTP/1.1 200 OK\r\ncontent-"
+
+    def __init__(self, mode: str = "close", answer: int = 1, delay: float = 0.0, total: int | None = None):
+        assert mode in ("close", "reset", "partial")
         self.mode = mode
         self.answer = answer
+        self.total = total
         self.delay = delay
         self.port = free_port()
         self.received: list[tuple[str, str, bytes]] = []
@@ -298,9 +306,16 @@ class StaleKeepAliveServer:
                 body, buf = buf[:length], buf[length:]
                 with self._lock:
                     self.received.append((method, path, body))
-                if served >= self.answer:
+                    over_total = self.total is not None and self.answered >= self.total
+                    if not over_total and served < self.answer:
+                        # Counted before the answer is sent, so concurrent
+                        # connections cannot answer more than `total`.
+                        self.answered += 1
+                if over_total or served >= self.answer:
                     if self.mode == "reset":
                         conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    elif self.mode == "partial":
+                        conn.sendall(self.PARTIAL_HEAD)
                     return  # `with conn` closes it, unanswered
                 served += 1
                 time.sleep(self.delay)
@@ -310,8 +325,6 @@ class StaleKeepAliveServer:
                     + f"content-length: {len(reply)}\r\n\r\n".encode()
                     + reply
                 )
-                with self._lock:
-                    self.answered += 1
 
     def close(self) -> None:
         self.sock.close()

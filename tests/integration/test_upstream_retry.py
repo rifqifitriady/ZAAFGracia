@@ -1,10 +1,13 @@
-"""The one upstream retry the gateway makes: a reused pooled HTTP/1.1
-connection that the upstream closed before answering (README "Upstream
-retries"). Everything else is never retried, and the upstream's request
-count proves it."""
+"""The one upstream retry the gateway makes: a bodiless GET, HEAD or OPTIONS
+whose reused pooled HTTP/1.1 connection the upstream closed before sending
+any byte of a response (README "Upstream retries"). Everything else is never
+retried, and the upstream's request count proves it."""
 
 from __future__ import annotations
 
+import json
+import socket
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
@@ -15,6 +18,23 @@ from test_telemetry import sample, scrape_until
 from upstreams import StaleKeepAliveServer, free_port
 
 HOST = {"host": "api.localhost"}
+
+
+def raw_request(gw, method: str, path: str, headers: dict[str, str] | None = None) -> tuple[int, dict]:
+    """One request with exactly these headers and no body framing at all.
+    httpx (and http.client) add `content-length: 0` to a bodiless PUT or
+    POST, which would rule out the retry for that reason instead of the
+    method."""
+    lines = [f"{method} {path} HTTP/1.1", "host: api.localhost", "connection: close"]
+    lines += [f"{name}: {value}" for name, value in (headers or {}).items()]
+    with socket.create_connection(("127.0.0.1", gw.port), timeout=10) as sock:
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        data = b""
+        while chunk := sock.recv(65536):
+            data += chunk
+    head, _, body = data.partition(b"\r\n\r\n")
+    status = int(head.split(b" ", 2)[1])
+    return status, json.loads(body) if body else {}
 
 
 @pytest.fixture
@@ -66,21 +86,27 @@ def test_stale_pooled_connection_is_retried_once_on_a_new_connection(start_gatew
 
 
 def test_the_retry_is_made_at_most_once(start_gateway, stale, port):
-    # Two concurrent requests leave two answered connections in the pool.
-    # The next request reuses one (closed unanswered), and its retry reuses
-    # the other (closed unanswered too): it is not tried a third time.
-    up = stale(delay=0.3)
+    # The upstream answers only the first two requests it sees, on any
+    # connection; every later request is closed unanswered, pooled or new.
+    # Two concurrent requests leave (usually) two pooled connections, so the
+    # retry of /api/x is likely to reuse the second one, which is what makes
+    # a missing "at most once" visible as a third read. Whether the retry
+    # lands on a pooled or a new connection, the expected outcome is the
+    # same: 502 after exactly two reads.
+    up = stale(delay=0.3, answer=10, total=2)
     gw = start_gateway(make_config(port, [backend("stale", up.address)]))
     with httpx.Client(timeout=10) as c, ThreadPoolExecutor(2) as pool:
         warm = list(pool.map(lambda i: c.get(f"{gw.url}/api/warm{i}", headers=HOST), range(2)))
         assert [r.status_code for r in warm] == [200, 200]
-        assert up.connections == 2
+        # Lets the gateway return both warm connections to its pool; the
+        # outcome does not depend on it.
+        time.sleep(0.2)
         r = c.get(f"{gw.url}/api/x", headers=HOST)
     assert r.status_code == 502
     assert r.json()["code"] == "upstream_unavailable"
-    # Two tries of /api/x, both on the pooled connections; no third.
+    # Two tries of /api/x; no third.
     assert [path for _, path, _ in up.received].count("/api/x") == 2
-    assert up.connections == 2
+    assert up.answered == 2
     lines = gw.access_log(until=lambda e: len(e) >= 3)
     last = next(line for line in lines if line["path"] == "/api/x")
     assert last["status"] == 502
@@ -131,9 +157,9 @@ def test_refused_connection_is_502_and_not_retried(start_gateway, port):
 @pytest.mark.parametrize("method", ["PUT", "POST"])
 def test_request_body_sent_on_a_reused_connection_is_never_replayed(start_gateway, stale, port, method):
     # The upstream reads the whole second request, body included, and then
-    # resets the reused connection. PUT is idempotent and its body fits
-    # Pingora's retry buffer, so only the gateway's "no body byte sent"
-    # condition keeps it from being sent twice.
+    # resets the reused connection. Pingora's own default would retry the
+    # PUT (idempotent, body within the retry buffer); the gateway refuses it
+    # on the method, on the body framing and on the body bytes already sent.
     up = stale(mode="reset")
     gw = start_gateway(make_config(port, [backend("stale", up.address)]))
     with httpx.Client(timeout=10) as c:
@@ -153,19 +179,63 @@ def test_request_body_sent_on_a_reused_connection_is_never_replayed(start_gatewa
     assert ["retried" in line for line in lines] == [False, False]
 
 
-def test_bodiless_post_on_a_stale_connection_is_not_retried(start_gateway, stale, port):
-    # POST is not idempotent: even with no body it is never sent twice.
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])
+def test_bodiless_write_on_a_stale_connection_is_not_retried(start_gateway, stale, port, method):
+    # Only GET, HEAD and OPTIONS are retried: a write is never sent twice,
+    # not even a PUT or DELETE that RFC 9110 calls idempotent, and not even
+    # with no body and no body framing at all.
+    up = stale()
+    config = make_config(port, [backend("stale", up.address)])
+    config["spec"]["routes"][0]["matches"][0]["methods"].append("DELETE")
+    gw = start_gateway(config)
+    with httpx.Client(timeout=10) as c:
+        assert c.get(f"{gw.url}/api/one", headers=HOST).status_code == 200
+    status, body = raw_request(gw, method, "/api/item/7")
+    assert status == 502
+    assert body["code"] == "upstream_unavailable"
+    assert up.received == [("GET", "/api/one", b""), (method, "/api/item/7", b"")]
+    assert up.connections == 1
+    lines = gw.access_log(until=lambda e: len(e) >= 2)
+    assert [line["status"] for line in lines] == [200, 502]
+    assert ["retried" in line for line in lines] == [False, False]
+
+
+@pytest.mark.parametrize("header", [("content-length", "0"), ("expect", "100-continue")])
+def test_get_with_body_framing_or_expect_on_a_stale_connection_is_not_retried(start_gateway, stale, port, header):
     up = stale()
     gw = start_gateway(make_config(port, [backend("stale", up.address)]))
     with httpx.Client(timeout=10) as c:
         assert c.get(f"{gw.url}/api/one", headers=HOST).status_code == 200
-        r = c.post(f"{gw.url}/api/two", headers=HOST)
-    assert r.status_code == 502
-    assert r.json()["code"] == "upstream_unavailable"
-    assert up.received == [("GET", "/api/one", b""), ("POST", "/api/two", b"")]
+    status, body = raw_request(gw, "GET", "/api/x", dict([header]))
+    assert status == 502
+    assert body["code"] == "upstream_unavailable"
+    assert [path for _, path, _ in up.received] == ["/api/one", "/api/x"]
     assert up.connections == 1
     lines = gw.access_log(until=lambda e: len(e) >= 2)
     assert ["retried" in line for line in lines] == [False, False]
+
+
+def test_partial_response_head_then_close_is_not_retried(start_gateway, stale, port):
+    # The upstream reads the GET on the reused connection, sends the start of
+    # a response head and closes. Pingora 0.9.1 marks this ReusedOnly like a
+    # close before any byte, but the upstream had started answering, so the
+    # request must reach it exactly once.
+    up = stale(mode="partial")
+    gw = start_gateway(make_config(port, [backend("stale", up.address)]))
+    with httpx.Client(timeout=10) as c:
+        assert c.get(f"{gw.url}/api/one", headers=HOST).status_code == 200
+        r = c.get(f"{gw.url}/api/x", headers=HOST)
+    assert r.status_code == 502
+    assert r.json()["code"] == "upstream_unavailable"
+    assert up.received == [("GET", "/api/one", b""), ("GET", "/api/x", b"")]
+    assert up.connections == 1
+    lines = gw.access_log(until=lambda e: len(e) >= 2)
+    assert [line["status"] for line in lines] == [200, 502]
+    assert ["retried" in line for line in lines] == [False, False]
+    text = scrape_until(
+        gw, lambda t: sample(t, 'gatewayd_upstream_responses_total{backend="stale",status_class="error"}') == 1
+    )
+    assert "gatewayd_upstream_retries_total{" not in text
 
 
 def test_stream_request_on_a_stale_connection_is_not_retried(start_gateway, stale, port):
