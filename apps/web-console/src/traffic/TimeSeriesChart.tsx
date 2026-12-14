@@ -14,6 +14,8 @@ export interface Point {
   v: number | null;
   /** True when `v` is only a lower bound (a p95 above the largest latency bucket). Never set for a gap. */
   capped?: boolean;
+  /** Only with `v: null`: the step measured zero requests, so a ratio or p95 has nothing to divide ("no requests", not "not measured"). */
+  idle?: boolean;
 }
 
 /** Splits at nulls: a gap means "nothing measured", never a line drawn across it. */
@@ -78,17 +80,22 @@ export function TimeSeriesChart({ title, points, format }: { title: string; poin
     null,
   );
   const lastMeasured = measuredPoints[measuredPoints.length - 1]!;
+  const nullPoints = points.filter((p) => p.v === null);
+  const holes = { gaps: nullPoints.some((p) => !p.idle), idle: nullPoints.some((p) => p.idle) };
+  const newestPoint = points[points.length - 1]!;
   const summary =
     peak === null
-      ? t.summaryEmpty(title)
+      ? holes.gaps
+        ? t.summaryEmpty(title)
+        : t.summaryIdle(title)
       : t.summary(
           title,
           show(lastMeasured),
           show(peak),
-          measuredPoints.length < points.length,
+          holes,
           cappedPoints.length,
-          // "Latest" is the last measured value; when the newest step is a gap it says when that was.
-          points[points.length - 1]!.v === null ? clock(lastMeasured.t) : undefined,
+          // "Latest" is the last measured value; when the newest step has no value it says when that was.
+          newestPoint.v === null ? { at: clock(lastMeasured.t), idle: newestPoint.idle === true } : undefined,
         );
 
   return (
@@ -147,7 +154,7 @@ export function TimeSeriesChart({ title, points, format }: { title: string; poin
                 {points.map((p, i) => (
                   <tr key={`${p.t}-${i}`}>
                     <th scope="row">{clock(p.t)}</th>
-                    <td>{p.v === null ? t.notMeasured : show(p as Point & { v: number })}</td>
+                    <td>{p.v === null ? (p.idle ? t.noRequests : t.notMeasured) : show(p as Point & { v: number })}</td>
                   </tr>
                 ))}
               </tbody>

@@ -35,13 +35,18 @@ export function totalRps(traffic: Live): Point[] {
 
 type SeriesKey = keyof Omit<BackendTrafficSeries, 't'>;
 
-/** One series as chart points; a key a row does not carry gives no measured points. */
+/**
+ * One series as chart points; a key a row does not carry gives no measured points. A null ratio or p95 on a
+ * step that measured zero requests is `idle` ("no requests"); any other null is a gap ("not measured").
+ */
 export function seriesPoints(series: TrafficSeries | BackendTrafficSeries, key: Exclude<SeriesKey, 'p95_capped'>): Point[] {
   const values = (series as Partial<Record<SeriesKey, Array<number | boolean | null>>>)[key] ?? [];
   // Only p95 can be capped; the flag is per step and a gap never carries it.
   const capped = key === 'p95_ms' ? series.p95_capped : undefined;
+  const rps = (series as Partial<Record<SeriesKey, Array<number | boolean | null>>>).rps;
   return series.t.map((time, i) => {
     const v = (values[i] as number | null | undefined) ?? null;
+    if (v === null && key !== 'rps' && rps?.[i] === 0) return { t: time, v, idle: true };
     return v !== null && capped ? { t: time, v, capped: capped[i] === true } : { t: time, v };
   });
 }
