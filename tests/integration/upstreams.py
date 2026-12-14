@@ -157,7 +157,17 @@ class _EchoHandler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _handle
 
 
-class _QuietServer(ThreadingHTTPServer):
+class _EchoHTTPServer(ThreadingHTTPServer):
+    """socketserver listens with a backlog of 5 before Python 3.15. A burst of
+    new gateway connections (the soak's first requests) then overflows the
+    accept queue; Linux drops the SYN, the retransmit comes 1 s later, and the
+    gateway's 1000 ms connect timeout turns it into a 504. Python 3.15 uses
+    SOMAXCONN; this pins the larger backlog on every version."""
+
+    request_queue_size = 128
+
+
+class _QuietServer(_EchoHTTPServer):
     """Silences socketserver tracebacks for tests where the gateway hangs up on
     the upstream mid-request on purpose (413)."""
 
@@ -173,7 +183,7 @@ class EchoServer:
 
     def __init__(self, name: str, quiet: bool = False, tls: tuple[Path, Path] | None = None):
         self.port = free_port()
-        server_class = _QuietServer if quiet or tls else ThreadingHTTPServer
+        server_class = _QuietServer if quiet or tls else _EchoHTTPServer
         self.httpd = server_class(("127.0.0.1", self.port), _EchoHandler)
         if tls:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

@@ -648,3 +648,68 @@ fn a_fast_shutdown_exits_cleanly_and_removes_the_admin_socket() {
     assert!(exited, "{}", gateway.log());
     assert!(!Path::new(&gateway.socket).exists(), "socket left behind");
 }
+
+#[cfg(unix)]
+#[test]
+fn serve_sends_ready_to_notify_socket_after_listeners_accept() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixDatagram;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    // Short directory: sockaddr_un paths are limited to about 100 bytes.
+    let dir = std::env::temp_dir().join(format!("zg-notify-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket_path = dir.join("notify.sock");
+    let _ = std::fs::remove_file(&socket_path);
+    let notify = UnixDatagram::bind(&socket_path).unwrap();
+    notify
+        .set_read_timeout(Some(Duration::from_secs(40)))
+        .unwrap();
+
+    // Bind-and-drop port choice can lose a race (exit 3 LISTENER_UNAVAILABLE);
+    // retry with a fresh port. READY=1 is the outcome under test.
+    let mut received = None;
+    for attempt in 0..5 {
+        let mut doc: Value =
+            serde_json::from_slice(&std::fs::read(example("gateway-minimal.json")).unwrap())
+                .unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        doc["spec"]["listeners"][0]["address"] = json!(free.to_string());
+        // Never touch system paths or fixed ports, whichever release binds them.
+        doc["spec"]["admin"]["socket_path"] = json!(dir.join("admin.sock").to_str().unwrap());
+        doc["spec"]["telemetry"]["metrics_address"] = json!("127.0.0.1:0");
+        let path = temp_config("notify.json", &doc);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gatewayd"))
+            .args(["serve", "--config", path.to_str().unwrap()])
+            .env("NOTIFY_SOCKET", &socket_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let got = notify.recv(&mut buf).ok().map(|n| buf[..n].to_vec());
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        let lost_port_race = got.is_none()
+            && out.status.code() == Some(3)
+            && String::from_utf8_lossy(&out.stdout).contains("LISTENER_UNAVAILABLE");
+        if got.is_some() {
+            // READY=1 must come after the `ready` event, never before.
+            let ready_logged = BufReader::new(&out.stderr[..])
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line.contains("\"event\":\"ready\""));
+            assert!(ready_logged, "READY=1 sent but no ready event was logged");
+        }
+        received = got;
+        if !lost_port_race || attempt == 4 {
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(received.as_deref(), Some(&b"READY=1"[..]));
+}

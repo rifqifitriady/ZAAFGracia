@@ -1,0 +1,34 @@
+{
+  "apiVersion": "gateway.example.org/v1alpha1",
+  "kind": "GatewayConfig",
+  "metadata": { "name": "container-smoke" },
+  "spec": {
+    "listeners": [{ "id": "http", "address": "0.0.0.0:8080", "protocol": "HTTP", "http2": false }],
+    "admin": { "socket_path": "/run/gateway/admin.sock" },
+    "telemetry": { "metrics_address": "127.0.0.1:9090", "log_level": "info" },
+    "limits": { "max_in_flight": 64, "max_header_bytes": 32768, "max_body_bytes": 1048576 },
+    "timeouts": { "connect_ms": 500, "upstream_header_ms": 3000, "idle_ms": 60000, "total_ms": 0 },
+    "backends": [
+      {
+        "id": "none",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [{ "address": "127.0.0.1:9", "weight": 1 }],
+        "tls": { "enabled": false }
+      }
+    ],
+    "routes": [
+      {
+        "id": "api",
+        "listener_id": "http",
+        "hostnames": ["api.localhost"],
+        "matches": [{ "path": { "type": "PathPrefix", "value": "/api" }, "methods": ["GET"] }],
+        "action": { "type": "forward", "backend_refs": [{ "backend_id": "none", "weight": 1 }] },
+        "policy_ids": [],
+        "plugin_ids": []
+      }
+    ],
+    "policies": [],
+    "plugins": []
+  }
+}

@@ -31,3 +31,15 @@ Batasan yang diketahui: `timeouts.total_ms` (dan `total_timeout_ms` per route, y
 Semua contoh memakai `telemetry.metrics_address` `127.0.0.1:9090`. `gatewayd serve` membuka endpoint itu saat startup: `curl http://127.0.0.1:9090/metrics` mengembalikan teks Prometheus 0.0.4 (hanya `GET`, tanpa autentikasi, satu koneksi sekali waktu, batas 2 detik per koneksi). Jika port sudah dipakai, gateway berhenti dengan `METRICS_UNAVAILABLE` (exit code 3); ubah port, atau pakai `127.0.0.1:0` agar sistem memilih port bebas (event `starting` melaporkan alamat yang dipakai). Alamat non-loopback menghasilkan peringatan `METRICS_EXPOSED` karena endpoint tidak memiliki autentikasi.
 
 Setiap request menulis satu baris JSON (schema 1) ke stderr; `telemetry.log_level` memilih baris yang ditulis (`error`: hanya 5xx buatan gateway, `warn`: juga semua respons di luar 2xx/3xx, `info`: semua request, `debug`: menambah field `stream` dan peringatan Pingora). Baris `starting` dan `ready` selalu ditulis. Event reload (`reload`, `state_reset`, `generation_drained`) juga mengikuti `log_level`, sehingga pada `warn` reload yang berhasil tidak dicatat; reload menerapkan `log_level` baru saat konfigurasi dipublikasikan, sedangkan perubahan `metrics_address` memerlukan restart (`RESTART_REQUIRED`). Series metrik untuk route atau backend yang dihapus oleh reload baru dibuang setelah generasi lama yang memakainya di-drain dan dilepas, bukan saat reload. Field `client_ip` adalah data pribadi (NFR-08): retensi log menjadi tanggung jawab operator. Path dicatat tanpa query dan dipotong pada 512 byte; header dan body tidak pernah dicatat. Daftar metrik, field log dan batas kardinalitas ada di [README utama](../../README.md).
+
+## gateway-dev.json — pengembangan lokal tanpa root
+
+`gateway-dev.json` sama dengan `gateway-minimal.json`, kecuali `admin.socket_path` menunjuk ke `/tmp/zaaf-gracia-dev/admin.sock` sehingga `gatewayd serve` dapat dijalankan sebagai user biasa. Buat direktorinya lebih dulu dengan mode 0700 (socket admin menolak direktori induk yang dapat ditulis semua user, seperti `/tmp` itu sendiri):
+
+```bash
+mkdir -m 0700 -p /tmp/zaaf-gracia-dev
+target/release/gatewayd serve --config examples/standalone/gateway-dev.json
+target/release/gatewayd status --socket /tmp/zaaf-gracia-dev/admin.sock
+```
+
+Untuk instalasi VM gunakan `deploy/vm/install.sh` (lihat `docs/runbooks/vm.md`); konfigurasi produksi memakai `/run/gateway/admin.sock`.
