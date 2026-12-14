@@ -7,6 +7,7 @@ import { Button } from '../../ui/Button';
 import card from '../../ui/Card.module.css';
 import view from '../../ui/DataView.module.css';
 import { PageHeader } from '../../ui/PageHeader';
+import { ProblemLine } from '../configuration/ApplyResultCard';
 
 const t = strings.gateways;
 const r = strings.runtime;
@@ -63,6 +64,10 @@ export function GatewaysPage() {
   const retained = (status?.retained_generations ?? [])
     .map((g) => `${g.generation}${g.draining ? ` (${t.draining})` : ''}`)
     .join(', ');
+  const listeners = (Array.isArray(status?.listeners) ? status.listeners : [])
+    .map((listener) => t.listener(String(listener.id), String(listener.address)))
+    .join(', ');
+  const reloadProblems = Array.isArray(status?.last_reload?.problems) ? status.last_reload.problems : [];
   return (
     <>
       <PageHeader
@@ -102,6 +107,10 @@ export function GatewaysPage() {
               <dd className="mono">{short(status?.config_sha256)}</dd>
             </div>
             <div>
+              <dt>{t.listeners}</dt>
+              <dd>{listeners || '—'}</dd>
+            </div>
+            <div>
               <dt>{t.retained}</dt>
               <dd>{retained || '—'}</dd>
             </div>
@@ -110,6 +119,20 @@ export function GatewaysPage() {
               <dd>{status?.last_reload ? `${status.last_reload.result} · ${time(status.last_reload.at_ms)}` : '—'}</dd>
             </div>
           </dl>
+          {reloadProblems.length > 0 && (
+            <>
+              <h3 id="gateway-reload-problems" className={view.subheading}>
+                {t.lastReloadProblems}
+              </h3>
+              <ul className={view.list} aria-labelledby="gateway-reload-problems">
+                {reloadProblems.map((problem, index) => (
+                  <li key={`${index}-${problem.pointer}`}>
+                    <ProblemLine problem={problem} />
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
         </section>
         <section className={`${card.card} ${view.stack}`} aria-labelledby="gateway-states">
           <div className={card.cardHeader}>

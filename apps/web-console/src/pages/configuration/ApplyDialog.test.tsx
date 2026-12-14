@@ -6,6 +6,7 @@ import { ApiError, BackendUnavailable, NoAnswer } from '../../api/client';
 import type { ApplyOptions, ApplyResult } from '../../api/types';
 import { applyResult } from '../../test/fakeApi';
 import { ApplyDialog, type ApplyDialogProps } from './ApplyDialog';
+import { APPLY_REQUEST_TIMEOUT_MS } from '../../api/client';
 import { RESULT_POLL_LIMIT_MS, RESULT_POLL_MS } from './applyOutcome';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -131,9 +132,102 @@ describe('ApplyDialog with a lost answer (contract §6)', () => {
     await s.press(s.confirm());
     expect(within(s.dialog).getByRole('status')).toHaveTextContent('Checking the result…');
     expect(within(s.dialog).getByRole('button', { name: 'Apply' })).toBeDisabled();
-    expect(within(s.dialog).getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    // Checking can be left (Task 9 I1); the operation itself cannot be cancelled.
+    expect(within(s.dialog).queryByRole('button', { name: 'Cancel' })).toBeNull();
+    expect(within(s.dialog).getByRole('button', { name: 'Close' })).toBeEnabled();
     await s.wait(RESULT_POLL_MS);
     expect(s.onDone).toHaveBeenCalledTimes(1);
+  });
+
+  it('a POST that never answers turns into "Checking the result…" at its deadline (Task 9 I1)', async () => {
+    const s = setup({ run: vi.fn<Run>(() => new Promise<ApplyResult>(() => undefined)) });
+    let answer: (result: ApplyResult) => void = () => {};
+    s.recover.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+    await s.press(s.confirm());
+    await s.wait(APPLY_REQUEST_TIMEOUT_MS - 1);
+    expect(s.recover).not.toHaveBeenCalled();
+    expect(within(s.dialog).getByRole('status')).toHaveTextContent('Apply in progress');
+    await s.wait(1);
+    expect(within(s.dialog).getByRole('status')).toHaveTextContent('Checking the result…');
+    expect(s.recover).toHaveBeenCalledWith(s.run.mock.calls[0]![0]);
+    expect(s.dialog).not.toHaveTextContent(/failed/i);
+    await act(async () => answer(applyResult({ state: 'unknown' })));
+    expect(s.onDone).toHaveBeenCalledWith(expect.objectContaining({ state: 'unknown' }));
+  });
+
+  it('a look-up that never answers still ends in "Outcome unknown" at 60 s by the clock (Task 9 I1)', async () => {
+    const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new NoAnswer())) });
+    s.recover.mockImplementation(() => new Promise<ApplyResult>(() => undefined));
+    await s.press(s.confirm());
+    await s.wait(RESULT_POLL_LIMIT_MS - 1);
+    expect(within(s.dialog).getByRole('status')).toHaveTextContent('Checking the result…');
+    // The last look-up at 60 s gets what is left of the window: a millisecond.
+    await s.wait(2);
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('Outcome unknown — check Activity');
+    expect(s.recover.mock.calls.length).toBeLessThan(RESULT_POLL_LIMIT_MS / RESULT_POLL_MS);
+    const calls = s.recover.mock.calls.length;
+    await s.wait(RESULT_POLL_MS * 10);
+    expect(s.recover).toHaveBeenCalledTimes(calls);
+  });
+
+  it('Close while checking stops polling and hands the operation id to the page (Task 9 I1)', async () => {
+    const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new NoAnswer())) });
+    s.recover.mockRejectedValue(inProgress());
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('status')).toHaveTextContent('Checking the result…');
+    await s.press(within(s.dialog).getByRole('button', { name: 'Close' }));
+    expect(s.onUnresolved).toHaveBeenCalledWith(s.run.mock.calls[0]![0]);
+    expect(s.onCancel).not.toHaveBeenCalled();
+    const calls = s.recover.mock.calls.length;
+    await s.wait(RESULT_POLL_MS * 5);
+    expect(s.recover).toHaveBeenCalledTimes(calls);
+  });
+
+  it('Escape while checking also leaves with the operation id', async () => {
+    const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new NoAnswer())) });
+    s.recover.mockRejectedValue(inProgress());
+    await s.press(s.confirm());
+    fireEvent.keyDown(s.dialog, { key: 'Escape' });
+    await s.wait();
+    expect(s.onUnresolved).toHaveBeenCalledWith(s.run.mock.calls[0]![0]);
+  });
+
+  it('unmounting while checking stops polling (Task 9 M9)', async () => {
+    const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new NoAnswer())) });
+    s.recover.mockRejectedValue(inProgress());
+    await s.press(s.confirm());
+    const calls = s.recover.mock.calls.length;
+    cleanup();
+    await s.wait(RESULT_POLL_MS * 5);
+    expect(s.recover).toHaveBeenCalledTimes(calls);
+  });
+
+  it('a second dialog gets a new operation id (Task 9 M9)', async () => {
+    const first = setup();
+    await first.press(first.confirm());
+    cleanup();
+    const second = setup();
+    await second.press(second.confirm());
+    expect(second.run.mock.calls[0]![0]).toMatch(UUID);
+    expect(second.run.mock.calls[0]![0]).not.toBe(first.run.mock.calls[0]![0]);
+  });
+
+  it('a 409 on the retry whose look-up is 404 is someone else\'s operation (Task 9 M9)', async () => {
+    const s = setup();
+    s.run.mockRejectedValueOnce(new NoAnswer()).mockRejectedValueOnce(inProgress());
+    s.recover.mockRejectedValue(notKnown());
+    await s.press(s.confirm());
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('Another apply or rollback is running.');
+    expect(s.onDone).not.toHaveBeenCalled();
+  });
+
+  it('a JSON 5xx whose look-up is 404 shows that refusal, not the generic "no record" (Task 9 M1)', async () => {
+    const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new ApiError(500, 'brand_new_failure', 'x', {}))) });
+    s.recover.mockRejectedValue(notKnown());
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent('The console refused the request (brand_new_failure). Nothing was written.');
+    expect(s.dialog).toHaveTextContent('Trying again is safe');
   });
 });
 
@@ -205,6 +299,23 @@ describe('ApplyDialog refusals', () => {
     fireEvent.click(within(s.dialog).getByRole('checkbox', { name: 'Write file, restart pending' }));
     await s.press(s.confirm());
     expect(s.run.mock.calls[1]![1]).toEqual({ acknowledgeRestart: true });
+  });
+
+  it('a refusal moves focus to the alert, so keyboard users stay in the dialog (Task 9 M7)', async () => {
+    const s = setup();
+    s.run.mockRejectedValueOnce(new ApiError(412, 'version_conflict', 'x', {}));
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('alert')).toHaveFocus();
+  });
+
+  it('a CONFIG_INVALID on Rollback says the revision, not the draft, is no longer valid (Task 9 M2)', async () => {
+    const s = setup({ kind: 'rollback', confirmLabel: 'Roll back', title: 'Roll back the live gateway?' });
+    s.run.mockRejectedValueOnce(new ApiError(422, 'CONFIG_INVALID', 'x', { errors: [] }));
+    await s.press(s.confirm());
+    expect(within(s.dialog).getByRole('alert')).toHaveTextContent(
+      'This revision is no longer valid for the running gateway. Nothing was written.',
+    );
+    expect(s.dialog).not.toHaveTextContent('The draft is not valid');
   });
 
   it('a 412 on Rollback names the applied configuration, not the draft', async () => {

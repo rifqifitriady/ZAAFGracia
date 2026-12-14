@@ -67,6 +67,11 @@ export class TimedOut extends NoAnswer {
 export const REQUEST_TIMEOUT_MS = 30_000;
 /** The runtime poll and the outcome look-up are small and frequent; one hung answer must not block the next. */
 export const RUNTIME_REQUEST_TIMEOUT_MS = 10_000;
+/**
+ * Apply and Rollback: above the server's worst case (`gatewayd check`, then a reload that alone may take
+ * 45 s). Reaching it means the outcome is unknown (contract §6), never that the operation failed.
+ */
+export const APPLY_REQUEST_TIMEOUT_MS = 60_000;
 
 /** Retry-After in delay-seconds form; an HTTP date or garbage gives null. */
 function retryAfterSeconds(header: string | null): number | null {
@@ -99,8 +104,16 @@ export interface ConsoleApi {
   /** `appliedSeq` (from getHistory) goes in If-Match so two tabs cannot roll back twice. */
   rollback(historyId: string, appliedSeq: number, operationId: string, options?: ApplyOptions): Promise<ApplyResult>;
   getHistory(): Promise<HistoryResponse>;
-  getActivity(query?: { kind?: string; state?: string; before?: number }): Promise<{ records: ActivityRecord[] }>;
+  /** Newest first; `before` is an exclusive seq, `limit` 1–200 (server default 50). */
+  getActivity(query?: ActivityQuery): Promise<{ records: ActivityRecord[] }>;
   adoptLive(appliedSeq: number, operationId: string): Promise<AdoptResult>;
+}
+
+export interface ActivityQuery {
+  kind?: string;
+  state?: string;
+  before?: number;
+  limit?: number;
 }
 
 function applyBody(operationId: string, options: ApplyOptions, extra: Record<string, unknown>): string {
@@ -202,21 +215,30 @@ export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...ar
     getDiff: () => call<DiffResponse>('GET', '/api/console/diff'),
     getRuntime: () => call<RuntimeResponse>('GET', '/api/console/runtime', undefined, {}, RUNTIME_REQUEST_TIMEOUT_MS),
     apply: (draftVersion, operationId, options = {}) =>
-      call<ApplyResult>('POST', '/api/console/apply', applyBody(operationId, options, { draft_version: draftVersion }), {
-        'If-Match': `"${draftVersion}"`,
-      }),
+      call<ApplyResult>(
+        'POST',
+        '/api/console/apply',
+        applyBody(operationId, options, { draft_version: draftVersion }),
+        { 'If-Match': `"${draftVersion}"` },
+        APPLY_REQUEST_TIMEOUT_MS,
+      ),
     getApplyOperation: (operationId) =>
       call<ApplyResult>('GET', `/api/console/apply/${encodeURIComponent(operationId)}`, undefined, {}, RUNTIME_REQUEST_TIMEOUT_MS),
     rollback: (historyId, appliedSeq, operationId, options = {}) =>
-      call<ApplyResult>('POST', '/api/console/rollback', applyBody(operationId, options, { history_id: historyId }), {
-        'If-Match': `"${appliedSeq}"`,
-      }),
+      call<ApplyResult>(
+        'POST',
+        '/api/console/rollback',
+        applyBody(operationId, options, { history_id: historyId }),
+        { 'If-Match': `"${appliedSeq}"` },
+        APPLY_REQUEST_TIMEOUT_MS,
+      ),
     getHistory: () => call<HistoryResponse>('GET', '/api/console/history'),
     getActivity: (query = {}) => {
       const params = new URLSearchParams();
       if (query.kind) params.set('kind', query.kind);
       if (query.state) params.set('state', query.state);
       if (query.before !== undefined) params.set('before', String(query.before));
+      if (query.limit !== undefined) params.set('limit', String(query.limit));
       // Not `params.size`: Safari before 17 and Chrome before 113 lack it, and the filters would be lost.
       const search = params.toString();
       const suffix = search ? `?${search}` : '';

@@ -18,6 +18,36 @@ describe('Gateways page', () => {
     expect(within(table).getByText('Saved draft v1')).toBeInTheDocument();
   });
 
+  it('lists the listeners and the problems of the last reload (Task 9 M6)', async () => {
+    const base = runtimeResponse().runtime!.status!;
+    renderApp(
+      '/gateways',
+      fakeApi({
+        getRuntime: vi.fn(async () =>
+          runtimeResponse({
+            status: {
+              ...base,
+              listeners: [
+                { id: 'http', address: '0.0.0.0:8080' },
+                { id: 'https', address: '0.0.0.0:8443' },
+              ],
+              last_reload: {
+                at_ms: 1_700_000_000_000,
+                trigger: 'admin',
+                result: 'rejected',
+                problems: [{ code: 'TLS_UNAVAILABLE', pointer: '/spec/listeners/1/tls', message: 'cannot read the key' }],
+              },
+            },
+          }),
+        ),
+      }),
+    );
+    const runtimeCard = await screen.findByRole('region', { name: 'Running gateway' });
+    expect(within(runtimeCard).getByText('Listeners').nextSibling).toHaveTextContent('http 0.0.0.0:8080, https 0.0.0.0:8443');
+    const problems = within(runtimeCard).getByRole('list', { name: 'Problems in the last reload' });
+    expect(problems).toHaveTextContent('/spec/listeners/1/tls cannot read the key (TLS_UNAVAILABLE)');
+  });
+
   it('names the reason when the gateway is unreachable', async () => {
     renderApp(
       '/gateways',

@@ -2,7 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api/client';
 import { loadExampleConfig } from '../draft/example';
-import { applyResult, draftResponse, fakeApi, runtimeResponse } from '../test/fakeApi';
+import { applyModeApi, applyResult, draftResponse, fakeApi, runtimeResponse } from '../test/fakeApi';
 import { renderApp } from '../test/renderApp';
 
 /** Apply mode with a draft that differs from the applied base (one route renamed). */
@@ -10,7 +10,7 @@ function applyApi(overrides: Parameters<typeof fakeApi>[0] = {}) {
   const applied = loadExampleConfig();
   const draft = structuredClone(applied);
   draft.spec.routes[0]!.id = 'renamed-route';
-  return fakeApi({
+  return applyModeApi({
     getDraft: vi.fn(async () => ({ ...draftResponse(1), draft, base: applied })),
     getRuntime: vi.fn(async () => runtimeResponse()),
     getDiff: async () => ({

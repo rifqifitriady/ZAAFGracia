@@ -109,31 +109,18 @@
   margin-bottom: var(--space-2);
 }
 
-/* Tabs: the segmented pill look (Segmented), driven by React Aria's selection state. */
+/*
+ * Tabs: the segmented pill look, composed from Segmented.module.css so a redesign of the pills moves
+ * both. Only what differs is here: the spacing below, and React Aria's state attributes in place of
+ * Segmented's radio input.
+ */
 .tabList {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: var(--space-1);
+  composes: segmented from './Segmented.module.css';
   margin-bottom: var(--space-5);
-  padding: var(--space-1);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-pill);
-  background: var(--color-surface);
 }
 .tab {
-  display: inline-flex;
-  align-items: center;
-  min-height: 36px;
-  padding: 0 var(--space-4);
-  border-radius: var(--radius-pill);
-  color: var(--color-muted);
-  font-size: 14px;
-  font-weight: 500;
-  cursor: pointer;
+  composes: option from './Segmented.module.css';
   outline: none;
-  transition:
-    background-color var(--transition-fast),
-    color var(--transition-fast);
 }
 .tab[data-hovered] {
   color: var(--color-ink);
