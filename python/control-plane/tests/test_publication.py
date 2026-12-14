@@ -638,7 +638,7 @@ def test_a_statement_timeout_in_any_request_is_503_database_timeout(
     ]
 
 
-def test_a_draft_write_that_cannot_lock_its_row_in_time_is_set_busy(
+def test_a_draft_write_that_cannot_lock_its_row_in_time_is_database_timeout(
     make_client: Callable[..., TestClient], roles: dict[str, dict[str, str]], database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(pool_module, "LOCK_TIMEOUT", "300ms")
@@ -654,9 +654,9 @@ def test_a_draft_write_that_cannot_lock_its_row_in_time_is_set_busy(
         holder.rollback()
         holder.close()
     assert elapsed < 2.5
-    assert (response.status_code, response.json()["code"], response.headers["Retry-After"]) == (503, "set_busy", "1")
+    assert (response.status_code, response.json()["code"], response.headers["Retry-After"]) == (503, "database_timeout", "1")
     assert rows(database, "SELECT result, details->>'problem_code' FROM audit_log WHERE action = 'draft.update'") == [
-        ("error", "set_busy")
+        ("error", "database_timeout")
     ]
     assert put_draft(client, roles["editor"], set_id, variant(1), 0).status_code == 200
 
@@ -680,11 +680,43 @@ def test_a_write_behind_an_outside_lock_on_the_set_row_gives_up_after_the_lock_t
         holder.rollback()
         holder.close()
     assert elapsed < 2.5
-    assert (response.status_code, response.json()["code"], response.headers["Retry-After"]) == (503, "set_busy", "1")
+    assert (response.status_code, response.json()["code"], response.headers["Retry-After"]) == (503, "database_timeout", "1")
     assert rows(database, "SELECT version FROM drafts") == [(0,)]
     # The refusal's own audit row needs the same lock: it is given up as well, and that is logged.
     assert rows(database, "SELECT count(*) FROM audit_log WHERE action = 'draft.update'") == [(0,)]
     assert '"event":"audit_write_failed"' in capsys.readouterr().err
+
+
+def test_lock_timeouts_outside_the_publish_set_lock_are_database_timeout_never_set_busy(
+    make_client: Callable[..., TestClient], roles: dict[str, dict[str, str]], database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`set_busy` is only the publish set-lock timeout: a lock wait anywhere else is `database_timeout`."""
+    monkeypatch.setattr(pool_module, "LOCK_TIMEOUT", "300ms")
+    client = make_client()
+    admin = roles["admin"]
+    # Set creation waits for an open transaction that inserted the same name (unique index).
+    holder = psycopg.connect(database)
+    holder.execute("INSERT INTO deployment_sets (name) VALUES ('ledger')")
+    started = time.monotonic()
+    try:
+        created = client.post("/api/v1/deployment-sets", json={"name": "ledger"}, headers=admin)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert time.monotonic() - started < 2.5
+    assert (created.status_code, created.json()["code"], created.headers["Retry-After"]) == (503, "database_timeout", "1")
+    assert rows(database, "SELECT count(*) FROM deployment_sets WHERE name = 'ledger'") == [(0,)]
+    # A global role write waits for an open write of the same subject and scope (advisory lock).
+    holder = psycopg.connect(database)
+    holder.execute("SELECT pg_advisory_xact_lock(hashtextextended('bob' || '/' || '', 0))")
+    try:
+        assigned = client.put("/api/v1/role-assignments", json={"subject": "bob", "set_id": None, "role": "editor"}, headers=admin)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert (assigned.status_code, assigned.json()["code"], assigned.headers["Retry-After"]) == (503, "database_timeout", "1")
+    assert rows(database, "SELECT count(*) FROM role_assignments") == [(0,)]
+    assert client.post("/api/v1/deployment-sets", json={"name": "ledger"}, headers=admin).status_code == 201
 
 
 # --- beyond the brief: crash safety and NOTIFY ---------------------------------------------------

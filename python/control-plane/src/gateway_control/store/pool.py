@@ -3,9 +3,10 @@
 Every unit of work opens an explicit `conn.transaction()`. Every pool connection bounds lock waits
 (`lock_timeout`, 5 s as for the publish set lock) and statements (`statement_timeout`, 10 s), so no
 request waits forever (spec §7). A pool wait past 5 s or a lost connection becomes 503
-`database_unavailable`; a lock wait past the lock timeout 503 `set_busy`; a statement past the
-statement timeout 503 `database_timeout`; both of the last with `Retry-After: 1`. The DSN is never
-logged or put in an error.
+`database_unavailable`; a lock wait past the lock timeout or a statement past the statement timeout
+503 `database_timeout` (`Retry-After: 1`). `set_busy` is only the publish set-lock timeout, which
+the publish handler maps itself before the error reaches here. The DSN is never logged or put in an
+error.
 """
 
 from __future__ import annotations
@@ -78,10 +79,9 @@ class Database:
         try:
             async with self._pool.connection() as conn:
                 yield conn
-        # Both are OperationalErrors too, so they come first.
-        except psycopg.errors.LockNotAvailable as error:
-            raise Problem(503, "set_busy", "The deployment set is busy; retry shortly.", headers={"Retry-After": "1"}) from error
-        except psycopg.errors.QueryCanceled as error:
+        # Both are OperationalErrors too, so they come first. A lock timeout here is any lock wait
+        # but the publish set lock (that one is `set_busy`, mapped in publish.py).
+        except (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled) as error:
             raise Problem(503, "database_timeout", "The database did not answer in time.", headers={"Retry-After": "1"}) from error
         except (PoolTimeout, psycopg.OperationalError) as error:
             raise Problem(503, "database_unavailable", "The database is unavailable.") from error
