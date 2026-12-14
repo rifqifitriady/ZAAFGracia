@@ -16,7 +16,10 @@ Backend ratios, from `gatewayd_upstream_responses_total`, `all` being every clas
   ratio_error = error / all   upstream failures: V7's `error` class counts attempts that produced no response
                               (connect, TLS, timeout or protocol failure, or the total deadline)
 Each is `null` only when the backend had no responses in the window, and all three are in the backend's
-`series`. Routes have `ratio_4xx` and `ratio_5xx` only (their failures are already a 5xx to the client). A
+`series`. Every series (routes and backends) also carries `p95_capped`, a list aligned with `t`: `true` when
+that step's p95 lies above the largest finite bucket bound (`p95_ms` is then the bound, a lower bound and not a
+measurement), `false` when it does not, `null` where the step is a gap. The window total has its own `p95_capped`.
+Routes have `ratio_4xx` and `ratio_5xx` only (their failures are already a 5xx to the client). A
 backend that never answers shows `ratio_error` 1, `ratio_5xx` 0 and no latency.
 """
 
@@ -208,15 +211,17 @@ def _ms(seconds: float | None) -> float | None:
 
 
 def _series(*, backend: bool = False) -> dict[str, list[Any]]:
-    keys = ["t", "rps", "p95_ms", "ratio_4xx", "ratio_5xx"] + (["ratio_error"] if backend else [])
+    keys = ["t", "rps", "p95_ms", "p95_capped", "ratio_4xx", "ratio_5xx"] + (["ratio_error"] if backend else [])
     return {key: [] for key in keys}
 
 
 def _point(series: dict[str, list[Any]], t: int, rps: float | None, p95: float | None, r4: float | None, r5: float | None,
-           r_error: float | None = None) -> None:
+           r_error: float | None = None, capped: bool | None = None) -> None:
+    """`capped` is None only for a gap; a measured step is True or False."""
     series["t"].append(t)
     series["rps"].append(rps)
     series["p95_ms"].append(_ms(p95))
+    series["p95_capped"].append(capped)
     series["ratio_4xx"].append(r4)
     series["ratio_5xx"].append(r5)
     if "ratio_error" in series:
@@ -277,8 +282,9 @@ def summarise(scrapes: list[Scrape], window_s: int, max_gap: float = GAP_SECONDS
                 continue
             inc = _route_increase(before, after, name)
             buckets = _bucket_increase(before.route_buckets, after.route_buckets, name)
-            p95, _ = quantile(0.95, buckets)
-            _point(route_series[name], wall_ms, inc["all"] / dt, p95, _ratio(inc["4xx"], inc["all"]), _ratio(inc["5xx"], inc["all"]))
+            p95, step_capped = quantile(0.95, buckets)
+            _point(route_series[name], wall_ms, inc["all"] / dt, p95, _ratio(inc["4xx"], inc["all"]), _ratio(inc["5xx"], inc["all"]),
+                   capped=step_capped)
             for key, value in inc.items():
                 route_totals[name][key] += value
             route_parts[name].append(buckets)
@@ -287,15 +293,15 @@ def summarise(scrapes: list[Scrape], window_s: int, max_gap: float = GAP_SECONDS
                 _point(backend_series[name], wall_ms, None, None, None, None)
                 continue
             buckets = _bucket_increase(before.backend_buckets, after.backend_buckets, name)
-            p95, _ = quantile(0.95, buckets)
+            p95, step_capped = quantile(0.95, buckets)
             if name in after.upstream:
                 inc = _backend_increase(before, after, name)
                 _point(backend_series[name], wall_ms, inc["all"] / dt, p95, _ratio(inc["4xx"], inc["all"]),
-                       _ratio(inc["5xx"], inc["all"]), _ratio(inc["error"], inc["all"]))
+                       _ratio(inc["5xx"], inc["all"]), _ratio(inc["error"], inc["all"]), step_capped)
                 for key, value in inc.items():
                     backend_totals[name][key] += value
             else:  # latency only: without outcome counters there is no honest rate or ratio
-                _point(backend_series[name], wall_ms, None, p95, None, None)
+                _point(backend_series[name], wall_ms, None, p95, None, None, capped=step_capped)
             backend_parts[name].append(buckets)
 
     route_rows = []
