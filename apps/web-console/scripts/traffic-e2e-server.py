@@ -4,7 +4,9 @@ its base.
 
 The upstream binds port 0. gatewayd needs fixed ports in its configuration (the console reads only a
 fixed metrics port), so the listener and metrics ports are chosen at random and the start is retried
-with new ones when gatewayd cannot bind them. No port is picked and then bound by someone else later.
+with new ones when gatewayd cannot bind them. The `down` upstream's port is reserved for the whole run
+by a listening socket that resets every connection (see `DeadUpstream`), so nobody else can take it and
+the gateway records an upstream failure.
 
 The listener port is written to .local-e2e-traffic-listener for the test. Runs until SIGTERM or SIGINT,
 then stops gatewayd and the console.
@@ -18,6 +20,7 @@ import random
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -50,11 +53,34 @@ class Upstream(BaseHTTPRequestHandler):
         pass
 
 
-def closed_port() -> int:
-    """A loopback port nothing listens on: the `down` upstream, so the gateway records upstream failures."""
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+class DeadUpstream:
+    """The `down` upstream: a loopback port that never answers, so the gateway records upstream failures.
+
+    A listening socket is bound to port 0 and kept open for the whole run, so the OS gives that port to no
+    one else (a probe that is closed and whose number is used later leaves a window in which another process
+    could take the port and answer). A thread accepts every connection and resets it at once (SO_LINGER 0),
+    which the gateway sees as a connection reset: an upstream failure, quickly. A bound socket that never
+    listens would be closer to "nobody listens", but macOS silently drops connects to it (they time out),
+    which would make the test slow; this behaves the same on Linux and macOS."""
+
+    def __init__(self) -> None:
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen(16)
+        self.port: int = self.socket.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                connection, _ = self.socket.accept()
+            except OSError:  # closed by stop()
+                return
+            with connection:
+                connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+    def close(self) -> None:
+        self.socket.close()
 
 
 def config(listener: int, metrics: int, upstream: int, dead: int, admin: Path) -> dict:
@@ -83,8 +109,7 @@ def metrics_answer(port: int) -> bool:
         return False
 
 
-def start_gatewayd(gatewayd: str, work: Path, upstream: int) -> tuple[subprocess.Popen[bytes], Path, int]:
-    dead = closed_port()
+def start_gatewayd(gatewayd: str, work: Path, upstream: int, dead: int) -> tuple[subprocess.Popen[bytes], Path, int]:
     for attempt in range(20):
         listener, metrics = random.sample(range(20000, 60000), 2)
         path = work / "gateway.json"
@@ -94,7 +119,12 @@ def start_gatewayd(gatewayd: str, work: Path, upstream: int) -> tuple[subprocess
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and process.poll() is None:
             if metrics_answer(metrics):
-                return process, path, listener
+                # The answer must come from this gatewayd: if it already exited (a port was taken and the
+                # answer was someone else's), try other ports.
+                time.sleep(0.2)
+                if process.poll() is None:
+                    return process, path, listener
+                break
             time.sleep(0.1)
         process.terminate()
         process.wait()  # a port was taken (or the start was too slow): try other ports
@@ -110,7 +140,13 @@ def main() -> None:
 
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
-    gateway, config_path, listener = start_gatewayd(gatewayd, work, upstream.server_address[1])
+    dead = DeadUpstream()
+    try:
+        gateway, config_path, listener = start_gatewayd(gatewayd, work, upstream.server_address[1], dead.port)
+    except BaseException:  # no gatewayd binary, or it never came up: do not leave the temp dir behind
+        dead.close()
+        shutil.rmtree(work, ignore_errors=True)
+        raise
     LISTENER_FILE.write_text(f"{listener}\n")
 
     console = subprocess.Popen([
@@ -126,12 +162,15 @@ def main() -> None:
         for process in (console, gateway):
             if process.poll() is None:
                 process.terminate()
+        deadline = time.monotonic() + 3  # one shared budget: a test run has nothing worth draining
         for process in (console, gateway):
             try:
-                process.wait(timeout=10)
+                process.wait(timeout=max(0.1, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 process.kill()
+                process.wait()
         upstream.shutdown()
+        dead.close()
         shutil.rmtree(work, ignore_errors=True)
         sys.exit(0)
 

@@ -35,7 +35,8 @@ state in `.local-e2e-state/`. It uses `python/local-console/.venv/bin/python` an
 `pnpm test:e2e:traffic` (U3c) builds the console and runs `scripts/traffic-e2e-server.py`: an upstream,
 `gatewayd serve` with `telemetry.metrics_address` on a loopback port (retried on other ports if one is
 taken), and `zaaf-console` on 127.0.0.1:8092 with that config as its base. The tests send requests
-through the gateway (200, 404, 500, and a route to an upstream nothing listens on) and check the
+through the gateway (200, 404, 500, and a route to an upstream that resets every connection; its port is
+held open for the whole run, so nothing else can take it) and check the
 Overview chart and tables, upstream failures apart from 5xx, the Traffic map numbers and the route
 detail charts and data tables, with axe. Same `ZAAF_CONSOLE_PYTHON` and `ZAAF_GATEWAYD` overrides.
 
