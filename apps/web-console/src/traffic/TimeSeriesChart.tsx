@@ -1,10 +1,10 @@
 import { useId, useState } from 'react';
-import { strings } from '../i18n/strings';
 import { Button } from '../ui/Button';
 import view from '../ui/DataView.module.css';
+import { liveTraffic } from './copy';
 import styles from './TimeSeriesChart.module.css';
 
-const t = strings.liveTraffic;
+const t = liveTraffic;
 
 /** The plot's own units: 0–100 on both axes, stretched to the box by CSS (strokes do not stretch). */
 const SIZE = 100;
