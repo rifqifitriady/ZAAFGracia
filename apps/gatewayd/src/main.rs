@@ -1,3 +1,26 @@
+/// Re-exec child tests run with the gateway's panic hook installed, which
+/// logs a panic without its message (and may exit 3). A failed check in a
+/// child therefore prints its message to stdout first; the parent test shows
+/// the child's stdout when it fails.
+#[cfg(test)]
+macro_rules! child_fail {
+    ($($msg:tt)+) => {{
+        let message = format!($($msg)+);
+        println!("CHILD CHECK FAILED: {message}");
+        panic!("{message}")
+    }};
+}
+
+/// `assert!` for re-exec child tests (see `child_fail`).
+#[cfg(test)]
+macro_rules! child_check {
+    ($cond:expr, $($msg:tt)+) => {
+        if !$cond {
+            child_fail!($($msg)+)
+        }
+    };
+}
+
 mod admin;
 mod admin_client;
 mod check;
