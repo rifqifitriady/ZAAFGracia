@@ -228,7 +228,10 @@ fn reload_when_free(reloader: &Reloader) -> ReloadOutcome {
 #[test]
 fn a_timed_out_prepare_blocks_reloads_until_it_finishes() {
     let (prepare, entered, release) = gated_prepare();
-    let f = fixture_with(prepare, Duration::from_millis(100));
+    // The gate makes the first timeout deterministic whatever the deadline is;
+    // the deadline also applies to the real prepares that follow the release,
+    // so it must stay far above a debug-build prepare on a loaded host.
+    let f = fixture_with(prepare, Duration::from_secs(1));
     assert_eq!(f.reloader.reload(Trigger::Admin, false).result(), "timeout");
     entered.recv_timeout(Duration::from_secs(10)).unwrap();
     // The stuck prepare is still alive: no second one may start beside it.
@@ -596,4 +599,82 @@ fn a_reload_shares_the_lua_executor_until_its_bundles_or_sizing_change() {
         [expected.clone(), expected.clone(), expected]
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A telemetry whose post-publish hooks and result hook all panic.
+struct PanickingTelemetry;
+
+impl Telemetry for PanickingTelemetry {
+    fn reload_result(&self, _result: &'static str) {
+        panic!("reload_result exploded")
+    }
+    fn state_reset(&self, _kind: &'static str, _id: &str) {
+        panic!("state_reset exploded")
+    }
+    fn config_published(&self, _config: &CompiledConfig) {
+        panic!("config_published exploded")
+    }
+    fn retained_generations(&self, _count: u64) {
+        panic!("retained_generations exploded")
+    }
+}
+
+#[test]
+fn panicking_telemetry_hooks_do_not_stop_a_reload_or_the_next_one() {
+    let f = fixture_full(
+        Box::new(prepare_generation),
+        Duration::from_secs(30),
+        |_| Arc::new(PanickingTelemetry),
+    );
+    // The generation is published before the hooks run, so it is applied.
+    assert_eq!(f.reloader.reload(Trigger::Signal, true).result(), "ok");
+    assert_eq!(f.store.load().generation(), 2);
+    assert_eq!(f.reloader.last().unwrap().result, "ok");
+    // The reload lock is free and the next reload runs.
+    assert_eq!(f.reloader.reload(Trigger::Signal, true).result(), "ok");
+    assert_eq!(f.store.load().generation(), 3);
+    // A reload that resets state (a changed rate limit) calls the panicking
+    // `state_reset` hook: still applied, and the next reload still runs.
+    *f.next.lock().unwrap() = Ok(doc_with_limit(1));
+    assert_eq!(f.reloader.reload(Trigger::Signal, true).result(), "ok");
+    *f.next.lock().unwrap() = Ok(doc_with_limit(2));
+    assert_eq!(f.reloader.reload(Trigger::Signal, true).result(), "ok");
+    assert_eq!(f.store.load().generation(), 5);
+    assert_eq!(f.reloader.reload(Trigger::Signal, true).result(), "ok");
+    assert_eq!(f.store.load().generation(), 6);
+}
+
+#[test]
+fn a_panic_outside_prepare_is_internal_and_the_next_reload_runs() {
+    // A reloader whose loader panics on its first call.
+    let armed = Arc::new(AtomicBool::new(true));
+    let first = Generation::new(Snapshot::prepare(compile(&doc()), 1).unwrap());
+    let store = Arc::new(SnapshotStore::new_shared(Arc::clone(&first.snapshot)));
+    let tracker = Arc::new(GenerationTracker::new(first));
+    let reloader = Reloader::new(ReloaderParts {
+        path: PathBuf::from("/nonexistent/gateway.json"),
+        loader: Box::new(move |_path: &Path| {
+            if armed.swap(false, Ordering::SeqCst) {
+                panic!("loader exploded");
+            }
+            Ok(Loaded {
+                config: compile(&doc()),
+                sha256: "x".into(),
+            })
+        }),
+        prepare: Box::new(prepare_generation),
+        prepare_timeout: Duration::from_secs(30),
+        store: Arc::clone(&store),
+        tracker,
+        telemetry: Arc::new(NoTelemetry),
+        ready: Arc::new(AtomicBool::new(true)),
+        shutting_down: Arc::new(AtomicBool::new(false)),
+        initial_sha256: "initial".into(),
+        jwks: JwksRefreshers::start().unwrap(),
+    });
+    assert_eq!(reloader.reload(Trigger::Signal, true).result(), "internal");
+    assert_eq!(reloader.last().unwrap().result, "internal");
+    assert_eq!(store.load().generation(), 1);
+    assert_eq!(reloader.reload(Trigger::Signal, true).result(), "ok");
+    assert_eq!(store.load().generation(), 2);
 }

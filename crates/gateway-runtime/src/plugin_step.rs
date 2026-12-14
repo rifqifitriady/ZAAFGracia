@@ -171,6 +171,14 @@ impl PluginSet {
         &self.bundles
     }
 
+    /// Lua invocations waiting for a thread of this set's executor. A shared
+    /// executor has one queue, so the count includes calls queued by older
+    /// generations that share it; read it from one set (the active one) to
+    /// count a shared executor once.
+    pub fn queue_depth(&self) -> usize {
+        self.executor.queue_depth()
+    }
+
     /// Releases this set's hold on the executor. The executor stops (queued
     /// and running invocations finish, then its threads are joined) when the
     /// last set sharing it drops. Blocking in that case; dropping the set

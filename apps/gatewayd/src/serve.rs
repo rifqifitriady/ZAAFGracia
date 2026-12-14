@@ -4,25 +4,27 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gateway_config::{CompiledConfig, CompiledListener, Problem};
+use gateway_config::{CompiledConfig, CompiledListener, Problem, codes};
 use gateway_runtime::{
-    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, Generation, GenerationTracker,
-    JwksRefreshers, Level, Loaded, NoTelemetry, PLUGIN_UNAVAILABLE, PREPARE_TIMEOUT, PluginSet,
-    Reloader, ReloaderParts, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE, Telemetry,
-    build_server, emit, listener_tls, prepare_generation, run_args, spawn_janitor,
-    startup_warnings, unavailable_capabilities,
+    ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, GatewayTelemetry, Generation,
+    GenerationTracker, JwksRefreshers, Loaded, PLUGIN_UNAVAILABLE, PREPARE_TIMEOUT, PluginSet,
+    Reloader, ReloaderParts, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE, build_server,
+    emit_lifecycle, install_pingora_log, install_sink, listener_tls, prepare_generation, run_args,
+    set_level, spawn_janitor, startup_warnings, unavailable_capabilities,
 };
+use gateway_telemetry::{Metrics, MetricsServer};
 use serde_json::json;
 
 use crate::cli::ServeArgs;
 use crate::{admin, config_file, exit, output, sighup};
 
 pub const LISTENER_UNAVAILABLE: &str = "LISTENER_UNAVAILABLE";
+pub const METRICS_UNAVAILABLE: &str = "METRICS_UNAVAILABLE";
 /// A startup thread or signal handler could not be created.
 const SIGNAL_UNAVAILABLE: &str = "SIGNAL_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced.
-const CAPABILITIES: [&str; 8] = [
+const CAPABILITIES: [&str; 11] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -31,6 +33,9 @@ const CAPABILITIES: [&str; 8] = [
     "local_rate_limit",
     "lua_plugins",
     "reload",
+    "metrics",
+    "log_level",
+    "total_deadline",
 ];
 
 /// Access log queue length; entries beyond it are dropped and counted.
@@ -172,18 +177,19 @@ fn wait_for_listeners(addresses: &[SocketAddr], timeout: Duration) -> bool {
 /// `event=ready` and lets request-path panics stop being fatal. If they never
 /// do (Pingora gave up binding), reports `LISTENER_UNAVAILABLE` and exits.
 /// Raises `ready` for the admin socket, which is already serving by then.
-fn spawn_readiness(addresses: Vec<SocketAddr>, ready: Arc<AtomicBool>) {
+/// `addresses` also holds the metrics endpoint; `listeners` counts only the
+/// proxy listeners.
+fn spawn_readiness(addresses: Vec<SocketAddr>, listeners: usize, ready: Arc<AtomicBool>) {
     std::thread::Builder::new()
         .name("readiness".into())
         .spawn(move || {
             if wait_for_listeners(&addresses, READY_TIMEOUT) {
-                emit(
-                    Level::Info,
-                    "ready",
-                    json!({ "listeners": addresses.len() }),
-                );
-                ready.store(true, Ordering::SeqCst);
+                // Never filtered by log_level: operators wait for this line.
+                emit_lifecycle("ready", json!({ "listeners": listeners }));
+                // FATAL first: a reload admitted once `ready` is up may panic
+                // in prepare, and that must not exit the process.
                 FATAL.store(false, Ordering::SeqCst);
+                ready.store(true, Ordering::SeqCst);
             } else {
                 eprintln!(
                     "{}",
@@ -211,9 +217,11 @@ fn overlaps(a: SocketAddr, b: SocketAddr) -> bool {
 /// endpoints are I/O (3); unusable TLS material or plugins are configuration (1).
 fn exit_code(problem: &Problem) -> u8 {
     match problem.code {
-        TLS_UNAVAILABLE | ENDPOINT_UNRESOLVED | PLUGIN_UNAVAILABLE | admin::ADMIN_UNAVAILABLE => {
-            exit::IO
-        }
+        TLS_UNAVAILABLE
+        | ENDPOINT_UNRESOLVED
+        | PLUGIN_UNAVAILABLE
+        | METRICS_UNAVAILABLE
+        | admin::ADMIN_UNAVAILABLE => exit::IO,
         _ => exit::CONFIG,
     }
 }
@@ -223,10 +231,42 @@ fn start_admin(config: &CompiledConfig) -> Result<admin::AdminSocket, Problem> {
     admin::bind(Path::new(&config.native.spec.admin.socket_path))
 }
 
-/// Starts metrics and log-level handling (V7) and returns the telemetry sink
-/// the proxies report to. The seam starts nothing.
-fn start_telemetry(_config: &CompiledConfig) -> Result<Arc<dyn Telemetry>, Problem> {
-    Ok(Arc::new(NoTelemetry))
+/// Applies `log_level`, routes Pingora's own log and the event lines through
+/// the access-log queue, and opens the metrics endpoint. Binding happens here, before
+/// traffic, so a busy address fails startup with `METRICS_UNAVAILABLE`.
+fn start_telemetry(
+    config: &CompiledConfig,
+    log: &AccessLog,
+) -> Result<(Arc<GatewayTelemetry>, SocketAddr), Problem> {
+    let telemetry = &config.native.spec.telemetry;
+    set_level(telemetry.log_level.into());
+    install_pingora_log(log.clone());
+    // Events written by background threads (the JWKS refresher) share the
+    // bounded queue, so an unread stderr cannot stall them.
+    install_sink(log.clone());
+    let pointer = "/spec/telemetry/metrics_address";
+    let address: SocketAddr = telemetry.metrics_address.parse().map_err(|_| {
+        Problem::new(
+            codes::INVALID_ADDRESS,
+            pointer,
+            "metrics_address must be an IP address and port",
+        )
+    })?;
+    let metrics = Metrics::new(env!("CARGO_PKG_VERSION"));
+    let server = MetricsServer::start(address, Arc::clone(&metrics)).map_err(|error| {
+        Problem::new(
+            METRICS_UNAVAILABLE,
+            pointer,
+            format!("cannot bind the metrics endpoint: {}", error.kind()),
+        )
+    })?;
+    let dropped = log.clone();
+    metrics.register_counter(
+        "access_log_dropped_total",
+        "Access-log and event lines dropped because the queue was full.",
+        move || dropped.dropped() as f64,
+    );
+    Ok((Arc::new(GatewayTelemetry::new(metrics)), server.address()))
 }
 
 fn fail(args: &ServeArgs, problem: Problem) -> u8 {
@@ -336,10 +376,15 @@ pub fn run(args: &ServeArgs) -> u8 {
         Ok(socket) => socket,
         Err(problem) => return fail(args, problem),
     };
-    let telemetry = match start_telemetry(snapshot.config()) {
-        Ok(telemetry) => telemetry,
+    let log = AccessLog::start(ACCESS_LOG_CAPACITY);
+    let (telemetry, metrics_address) = match start_telemetry(snapshot.config(), &log) {
+        Ok(started) => started,
         Err(problem) => return fail(args, problem),
     };
+    // The process-wide JWKS refresher (one `jwks-refresh` thread) starts
+    // after telemetry, so its lines go through the event queue. Every JWKS
+    // cache of the first generation is registered with it; JWT routes answer
+    // 503 jwks_unavailable until a cache's first fetch succeeds.
     let jwks = match JwksRefreshers::start() {
         Ok(jwks) => jwks,
         Err(_) => {
@@ -358,7 +403,7 @@ pub fn run(args: &ServeArgs) -> u8 {
     jwks.add(first.snapshot.policies().jwks_sources());
     let store = Arc::new(SnapshotStore::new_shared(Arc::clone(&first.snapshot)));
     let tracker = Arc::new(GenerationTracker::new(first));
-    if spawn_janitor(Arc::clone(&tracker), Arc::clone(&telemetry)).is_err() {
+    if spawn_janitor(Arc::clone(&tracker), telemetry.clone()).is_err() {
         output::problems(
             args.output,
             &[Problem::new(
@@ -382,7 +427,7 @@ pub fn run(args: &ServeArgs) -> u8 {
         prepare_timeout: PREPARE_TIMEOUT,
         store: Arc::clone(&store),
         tracker: Arc::clone(&tracker),
-        telemetry: Arc::clone(&telemetry),
+        telemetry: telemetry.clone(),
         ready: Arc::clone(&ready),
         shutting_down: Arc::clone(&shutting_down),
         initial_sha256: sha256,
@@ -409,18 +454,65 @@ pub fn run(args: &ServeArgs) -> u8 {
             );
         }
     };
+    let metrics = Arc::clone(telemetry.metrics());
+    let generation = Arc::clone(&store);
+    metrics.register_gauge(
+        "generation",
+        "Configuration generation serving new requests.",
+        move || generation.load().generation() as f64,
+    );
+    // Read from the store at scrape time, so a reload that publishes a new
+    // snapshot is followed without re-registering.
+    let jwks_store = Arc::clone(&store);
+    metrics.register_labelled_gauge(
+        "jwks_age_seconds",
+        "Seconds since each JWT policy's JWKS was last fetched.",
+        "policy",
+        move || {
+            let now = std::time::Instant::now();
+            jwks_store
+                .load()
+                .policies()
+                .jwks_sources()
+                .iter()
+                .filter_map(|s| {
+                    s.cache
+                        .age(now)
+                        .map(|age| (s.policy_id.clone(), age.as_secs_f64()))
+                })
+                .collect()
+        },
+    );
+    let queue_store = Arc::clone(&store);
+    metrics.register_gauge(
+        "plugin_queue_depth",
+        "Lua invocations waiting for an executor thread.",
+        move || {
+            queue_store
+                .load()
+                .plugins()
+                .map_or(0, PluginSet::queue_depth) as f64
+        },
+    );
     let hooks = ServerHooks {
         telemetry,
+        metrics: Some(metrics),
         ..ServerHooks::default()
     };
-    let server = build_server(store, AccessLog::start(ACCESS_LOG_CAPACITY), tls, hooks);
-    emit(
-        Level::Info,
+    let server = build_server(store, log, tls, hooks);
+    emit_lifecycle(
         "starting",
-        json!({ "generation": 1, "listeners": listeners }),
+        json!({
+            "generation": 1,
+            "listeners": listeners,
+            "metrics_address": metrics_address.to_string(),
+        }),
     );
     drop(probes);
-    spawn_readiness(addresses, Arc::clone(&ready));
+    let listener_count = addresses.len();
+    let mut ready_addresses = addresses;
+    ready_addresses.push(metrics_address);
+    spawn_readiness(ready_addresses, listener_count, Arc::clone(&ready));
     server.run(run_args(Arc::clone(&shutting_down)));
     // `_admin` drops at the end of `run` and unlinks the socket.
     exit::OK

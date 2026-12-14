@@ -152,6 +152,27 @@ fn cache_fails_closed_until_the_first_fetch() {
 }
 
 #[test]
+fn age_is_none_before_the_first_fetch_and_follows_the_clock_after() {
+    let cache = JwksCache::new(300, 900);
+    let t0 = Instant::now();
+    assert_eq!(cache.age(t0), None);
+    cache.store(one_key_set(), t0);
+    assert_eq!(cache.age(t0), Some(Duration::ZERO));
+    assert_eq!(
+        cache.age(t0 + Duration::from_secs(42)),
+        Some(Duration::from_secs(42))
+    );
+    // A clock reading before the fetch never panics or goes negative.
+    assert_eq!(cache.age(t0 - Duration::from_secs(1)), Some(Duration::ZERO));
+    // A later fetch resets the age.
+    cache.store(one_key_set(), t0 + Duration::from_secs(100));
+    assert_eq!(
+        cache.age(t0 + Duration::from_secs(130)),
+        Some(Duration::from_secs(30))
+    );
+}
+
+#[test]
 fn cache_serves_keys_until_max_stale_then_fails_closed() {
     let cache = JwksCache::new(300, 900);
     let t0 = Instant::now();

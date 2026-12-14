@@ -1,0 +1,36 @@
+.ring {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.svg {
+  flex: none;
+  width: 64px;
+  height: 64px;
+  transform: rotate(-90deg);
+}
+.track,
+.value {
+  fill: none;
+  stroke-width: 7;
+}
+.track {
+  stroke: var(--color-surface-subtle);
+}
+.value {
+  stroke: var(--color-primary);
+  stroke-linecap: round;
+}
+.text {
+  min-width: 0;
+}
+.label {
+  margin: 0;
+  font-weight: 500;
+}
+.caption {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 14px;
+}

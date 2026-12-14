@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,13 +11,30 @@ use gateway_runtime::{
 use serde_json::Value;
 
 fn compile() -> CompiledConfig {
+    compile_doc(&minimal())
+}
+
+fn minimal() -> Value {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../examples/standalone/gateway-minimal.json"
     );
-    let doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn compile_doc(doc: &Value) -> CompiledConfig {
+    let native = parse_config(&serde_json::to_vec(doc).unwrap()).unwrap();
     compile_config(native, &CompileContext::standalone()).unwrap()
+}
+
+/// Generation `n` whose only route and backend are `route-n` and `backend-n`.
+fn renamed_generation(n: u64) -> Generation {
+    let mut doc = minimal();
+    doc["spec"]["routes"][0]["id"] = Value::from(format!("route-{n}"));
+    doc["spec"]["backends"][0]["id"] = Value::from(format!("backend-{n}"));
+    doc["spec"]["routes"][0]["action"]["backend_refs"][0]["backend_id"] =
+        Value::from(format!("backend-{n}"));
+    Generation::new(Snapshot::prepare(compile_doc(&doc), n).unwrap())
 }
 
 fn generation(n: u64) -> Generation {
@@ -220,6 +238,57 @@ fn a_panicking_telemetry_hook_does_not_stop_the_janitor() {
     wait_until("generation 2 to drain", || !spy.drained().is_empty());
     assert_eq!(spy.drained(), [(2, "generations".to_string())]);
     assert!(tracker.retained().is_empty());
+}
+
+/// Records each `generations_dropped` call as sorted id lists.
+#[derive(Default)]
+struct PruneSpy {
+    calls: Mutex<Vec<(Vec<String>, Vec<String>)>>,
+}
+
+impl Telemetry for PruneSpy {
+    fn generations_dropped(&self, routes: &HashSet<String>, backends: &HashSet<String>) {
+        let sorted = |ids: &HashSet<String>| ids.iter().cloned().collect::<BTreeSet<_>>();
+        self.calls.lock().unwrap().push((
+            sorted(routes).into_iter().collect(),
+            sorted(backends).into_iter().collect(),
+        ));
+    }
+}
+
+#[test]
+fn a_drop_reports_the_ids_of_every_generation_still_held() {
+    let tracker = Arc::new(GenerationTracker::new(renamed_generation(1)));
+    let spy = Arc::new(PruneSpy::default());
+    spawn_janitor(Arc::clone(&tracker), spy.clone()).unwrap();
+    let pin_1 = tracker_active(&tracker);
+    tracker.activate(renamed_generation(2), Instant::now());
+    let pin_2 = tracker_active(&tracker);
+    tracker.activate(renamed_generation(3), Instant::now());
+    // Nothing is dropped while both retired generations are pinned.
+    std::thread::sleep(2 * gateway_runtime::JANITOR_TICK + Duration::from_millis(200));
+    assert!(spy.calls.lock().unwrap().is_empty(), "pruned before a drop");
+
+    drop(pin_1);
+    wait_until("the janitor to drop generation 1", || {
+        !spy.calls.lock().unwrap().is_empty()
+    });
+    // Generation 2 is still pinned, so its ids are kept with the active ones.
+    assert_eq!(
+        spy.calls.lock().unwrap().clone(),
+        [(
+            vec!["route-2".to_string(), "route-3".to_string()],
+            vec!["backend-2".to_string(), "backend-3".to_string()]
+        )]
+    );
+    drop(pin_2);
+    wait_until("the janitor to drop generation 2", || {
+        spy.calls.lock().unwrap().len() == 2
+    });
+    assert_eq!(
+        spy.calls.lock().unwrap()[1],
+        (vec!["route-3".to_string()], vec!["backend-3".to_string()])
+    );
 }
 
 /// The active snapshot, as a request would pin it.

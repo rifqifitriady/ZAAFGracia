@@ -29,7 +29,10 @@ struct Reply {
 
 enum Failure {
     Connect(std::io::Error),
+    /// The socket did not answer within the client's timeout.
     Timeout,
+    /// Any other I/O error on the connection, such as a reset.
+    Io(std::io::Error),
     Malformed,
 }
 
@@ -56,6 +59,13 @@ fn run_with_timeout(args: &AdminArgs, method: &str, path: &str, timeout: Duratio
             eprintln!("error: the admin socket did not answer in time");
             return exit::IO;
         }
+        Err(Failure::Io(error)) => {
+            eprintln!(
+                "error: the connection to the admin socket failed: {}",
+                error.kind()
+            );
+            return exit::IO;
+        }
         Err(Failure::Malformed) => {
             eprintln!("error: the admin socket sent a malformed response");
             return exit::IO;
@@ -72,6 +82,15 @@ fn run_with_timeout(args: &AdminArgs, method: &str, path: &str, timeout: Duratio
     }
 }
 
+/// A socket timeout surfaces as `WouldBlock` (Unix) or `TimedOut`; anything
+/// else, a reset included, is a connection failure.
+fn io_failure(error: std::io::Error) -> Failure {
+    match error.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => Failure::Timeout,
+        _ => Failure::Io(error),
+    }
+}
+
 fn exchange(socket: &Path, method: &str, path: &str, timeout: Duration) -> Result<Reply, Failure> {
     let mut stream = UnixStream::connect(socket).map_err(Failure::Connect)?;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -80,9 +99,10 @@ fn exchange(socket: &Path, method: &str, path: &str, timeout: Duration) -> Resul
         "{method} {path} HTTP/1.1\r\nhost: gatewayd\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
     );
     let mut response = Vec::new();
-    if stream.write_all(request.as_bytes()).is_err() || stream.read_to_end(&mut response).is_err() {
-        return Err(Failure::Timeout);
-    }
+    stream
+        .write_all(request.as_bytes())
+        .and_then(|()| stream.read_to_end(&mut response).map(|_| ()))
+        .map_err(io_failure)?;
     let split = response
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -204,5 +224,16 @@ mod tests {
         assert!(matches!(reply, Err(Failure::Timeout)));
         assert!(started.elapsed() < Duration::from_millis(1400));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_a_read_or_write_timeout_is_reported_as_a_timeout() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+            assert!(matches!(io_failure(Error::from(kind)), Failure::Timeout));
+        }
+        for kind in [ErrorKind::ConnectionReset, ErrorKind::BrokenPipe] {
+            assert!(matches!(io_failure(Error::from(kind)), Failure::Io(_)));
+        }
     }
 }
