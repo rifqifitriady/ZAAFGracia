@@ -14,6 +14,9 @@ import time
 import httpx
 
 from conftest import admin_request, admin_socket_path, backend, gatewayd_bin, make_config
+from test_policy import (  # noqa: F401  (fixtures: jwks, signing_key, trust)
+    get, jwks, jwt_policy, policy_config, signing_key, trust,
+)
 from upstreams import free_port
 
 HOST = {"host": "api.localhost"}
@@ -167,3 +170,32 @@ def test_sighup_reloads_and_coalesces(start_gateway, echo, port):
     assert gw.proc.poll() is None, "SIGHUP must not end the process"
     generation = gw.admin("GET", "/v1/status")[1]["generation"]
     assert 3 <= generation <= 7
+
+
+def test_sighup_reload_with_a_jwt_policy_keeps_the_signal_thread_alive(
+        start_gateway, echo, port, jwks, trust, signing_key):
+    """A SIGHUP reload registers its JWKS caches on the signal thread, inside a
+    tokio runtime. A blocking registration would panic there, kill the thread
+    and silently stop every later SIGHUP reload."""
+    a, b, c = echo("echo-a"), echo("echo-b"), echo("echo-c")
+    gw = start_gateway(policy_config(port, a.address, [jwt_policy(jwks.url)], ["jwt"]), env=trust)
+    token = signing_key.token("alice")
+    wait_for(lambda: get(gw, token).status_code == 200)
+
+    # First SIGHUP: the JWT policy is carried over unchanged.
+    gw.write_config(policy_config(port, b.address, [jwt_policy(jwks.url)], ["jwt"]))
+    gw.proc.send_signal(signal.SIGHUP)
+    wait_for(lambda: gw.admin("GET", "/v1/status")[1]["generation"] == 2)
+    r = get(gw, token)
+    assert r.status_code == 200 and r.headers["x-upstream"] == "echo-b"
+
+    # Second SIGHUP: a changed JWT policy builds a new cache that needs its own
+    # refresh task. Applying it proves the signal thread survived the first.
+    gw.write_config(policy_config(port, c.address, [jwt_policy(jwks.url, refresh_seconds=120)], ["jwt"]))
+    gw.proc.send_signal(signal.SIGHUP)
+    wait_for(lambda: gw.admin("GET", "/v1/status")[1]["generation"] == 3)
+    r = wait_for(lambda: (resp := get(gw, token)).status_code == 200 and resp)
+    assert r.headers["x-upstream"] == "echo-c"
+    assert gw.admin("GET", "/v1/status")[1]["last_reload"]["trigger"] == "sighup"
+    assert "panicked" not in gw.log_path.read_text()
+    assert gw.proc.poll() is None

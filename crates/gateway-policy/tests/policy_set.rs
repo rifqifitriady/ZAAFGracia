@@ -4,7 +4,9 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use gateway_config::{JwtAlgorithm, JwtPolicy, LocalRateLimit, Policy, RateLimitKey};
-use gateway_policy::{KeySet, Now, PolicySet, Rejection, RequestFacts, policy_fingerprint};
+use gateway_policy::{
+    KeySet, Now, PolicySet, Rejection, RequestFacts, StateReset, policy_fingerprint,
+};
 use openssl::pkey::{PKey, Private};
 use serde_json::json;
 
@@ -332,4 +334,76 @@ fn fingerprint_covers_every_setting() {
     let a = PolicySet::new(&[jwt_policy()]);
     let b = PolicySet::new(&[jwt_policy()]);
     assert_eq!(a.fingerprint("jwt"), b.fingerprint("jwt"));
+}
+
+#[test]
+fn unchanged_policies_keep_their_bucket_and_changed_ones_start_fresh() {
+    let t0 = Instant::now();
+    let first = PolicySet::new(&[limit("ip", RateLimitKey::ClientIp, 2)]);
+    assert!(eval(&first, &["ip"], &[], now(t0)).is_ok());
+    assert!(eval(&first, &["ip"], &[], now(t0)).is_ok());
+    assert!(
+        eval(&first, &["ip"], &[], now(t0)).is_err(),
+        "burst of 2 used up"
+    );
+
+    let (kept, resets) =
+        PolicySet::carry_over(&[limit("ip", RateLimitKey::ClientIp, 2)], Some(&first));
+    assert!(resets.is_empty());
+    assert!(
+        eval(&kept, &["ip"], &[], now(t0)).is_err(),
+        "same bucket carried over"
+    );
+
+    let (fresh, resets) =
+        PolicySet::carry_over(&[limit("ip", RateLimitKey::ClientIp, 3)], Some(&kept));
+    assert_eq!(
+        resets,
+        [StateReset {
+            kind: "rate_limit",
+            policy_id: "ip".into()
+        }]
+    );
+    assert!(
+        eval(&fresh, &["ip"], &[], now(t0)).is_ok(),
+        "changed policy starts full"
+    );
+}
+
+#[test]
+fn unchanged_jwt_policies_share_their_jwks_cache_and_changed_ones_reset_it() {
+    let first = PolicySet::new(&[jwt_policy()]);
+    let (kept, resets) = PolicySet::carry_over(&[jwt_policy()], Some(&first));
+    assert!(resets.is_empty());
+    assert!(std::sync::Arc::ptr_eq(
+        &first.jwks_sources()[0].cache,
+        &kept.jwks_sources()[0].cache
+    ));
+
+    let Policy::Jwt(mut moved) = jwt_policy() else {
+        unreachable!()
+    };
+    moved.audience = "billing".into();
+    let (fresh, resets) = PolicySet::carry_over(&[Policy::Jwt(moved)], Some(&kept));
+    assert_eq!(
+        resets,
+        [StateReset {
+            kind: "jwks",
+            policy_id: "jwt".into()
+        }]
+    );
+    assert!(!std::sync::Arc::ptr_eq(
+        &kept.jwks_sources()[0].cache,
+        &fresh.jwks_sources()[0].cache
+    ));
+}
+
+#[test]
+fn new_and_removed_policies_report_no_reset() {
+    let first = PolicySet::new(&[limit("old", RateLimitKey::ClientIp, 1)]);
+    let (next, resets) =
+        PolicySet::carry_over(&[limit("new", RateLimitKey::ClientIp, 1)], Some(&first));
+    assert!(resets.is_empty());
+    assert_eq!(next.fingerprint("old"), None);
+    assert!(next.fingerprint("new").is_some());
 }
