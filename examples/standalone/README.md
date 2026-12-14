@@ -43,3 +43,12 @@ target/release/gatewayd status --socket /tmp/zaaf-gracia-dev/admin.sock
 ```
 
 Untuk instalasi VM gunakan `deploy/vm/install.sh` (lihat `docs/runbooks/vm.md`); konfigurasi produksi memakai `/run/gateway/admin.sock`.
+
+## gateway-health.json — upstream health (E3)
+
+`gateway-health.json` menambahkan blok `health` pada backend `echo` dengan dua endpoint (127.0.0.1:9000 dan 127.0.0.1:9001):
+- probe aktif `GET /healthz` setiap 5 detik (timeout 1 detik; tidak sehat setelah 3 kegagalan, sehat kembali setelah 2 keberhasilan);
+- deteksi pasif: eject setelah 5 kegagalan berturut-turut, selama 30 detik yang berlipat ganda hingga 300 detik, dengan 1 request half-open;
+- `max_ejected_percent: 50`, sehingga paling sedikit satu endpoint selalu menerima trafik.
+
+Endpoint yang tidak menjawab `/healthz` dengan status 200–399 dianggap tidak sehat. Lihat bagian "Upstream health" di [README utama](../../README.md).
