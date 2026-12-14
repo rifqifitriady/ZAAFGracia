@@ -19,6 +19,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from fastapi import APIRouter, Depends, Request
+
+from gateway_control.audit import audited, write
+from gateway_control.logs import log
+from gateway_control.problems import Problem, parse_if_match
+from gateway_control.publish import validation_json
+from gateway_control.rbac import SetAccess, set_access
+from gateway_control.services import get_services
+from gateway_control.store import drafts as drafts_store
+from gateway_control.store import validations as validations_store
+from gateway_control.store.drafts import sha256_hex
+
 TIMEOUT_SECONDS = 5.0
 OUTPUT_CAP_BYTES = 1024 * 1024
 MAX_CONCURRENT_CHECKS = 4
@@ -188,3 +200,49 @@ class Validator:
             return await self.runner.check_bytes(data)
         finally:
             self._slots.release()
+
+
+RUNNER_PROBLEMS: dict[str, tuple[int, str, str]] = {
+    "timeout": (504, "gatewayd_timeout", "gatewayd did not finish in time."),
+    "output_too_large": (502, "gatewayd_output_too_large", "gatewayd produced too much output."),
+    "failed": (502, "gatewayd_failed", "gatewayd failed."),
+    "unavailable": (502, "gatewayd_failed", "gatewayd failed."),
+}
+
+
+router = APIRouter(prefix="/api/v1")
+
+
+@router.post("/deployment-sets/{set_id}/draft/validate")
+async def validate_draft(request: Request, access: SetAccess = Depends(set_access("editor", "draft.validate"))) -> dict[str, Any]:
+    services = get_services(request)
+    set_id = access.deployment_set.id
+    entry = access.audit_entry(request, "draft.validate")
+    async with audited(services.db, entry):
+        # Optional here (unlike PUT and publish); repeated headers are one list, which parse_if_match refuses.
+        headers = request.headers.getlist("if-match")
+        expected = parse_if_match(", ".join(headers)) if headers else None
+        async with services.db.connection() as conn, conn.transaction():
+            draft = await drafts_store.get(conn, set_id)
+        entry.details["draft_version"] = draft.version
+        if expected is not None and expected != draft.version:
+            raise Problem(412, "version_conflict", "The draft changed.", headers={"ETag": f'"{draft.version}"'})
+        if draft.document is None:
+            raise Problem(409, "draft_empty", "The draft has no document yet.")
+        sha = sha256_hex(draft.document)
+        entry.details["content_sha256"] = sha
+        try:
+            result = await services.validator.check(draft.document)
+            errors = result_errors(result)
+        except ValidatorBusy:
+            raise Problem(503, "validator_busy", "Too many validations are running.", headers={"Retry-After": "2"}) from None
+        except GatewaydError as error:
+            log("gatewayd_failed", level="warn", request_id=entry.request_id, reason=error.kind, exit_status=error.exit_status)
+            status, code, title = RUNNER_PROBLEMS[error.kind]
+            raise Problem(status, code, title) from None
+        valid = result.exit_code == 0
+        entry.details.update(valid=valid, error_count=len(errors), error_codes=[e["code"] for e in errors])
+        async with services.db.connection() as conn, conn.transaction():
+            validation = await validations_store.upsert(conn, set_id, bytes.fromhex(sha), services.gatewayd_version, valid, errors)
+            await write(conn, entry, "ok" if valid else "invalid")
+    return {"draft_version": draft.version, "content_sha256": sha, **validation_json(validation)}
