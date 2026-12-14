@@ -109,7 +109,9 @@ jobs:
         run: |
           python3 -m venv .venv-e2e
           .venv-e2e/bin/pip install -r tests/integration/requirements.txt
-          .venv-e2e/bin/python -m pytest tests/integration -q
+          # The two distribution files need PostgreSQL and run in control-plane.yml.
+          .venv-e2e/bin/python -m pytest tests/integration -q \
+            --ignore=tests/integration/test_distribution.py --ignore=tests/integration/test_fencing.py
       - name: Short soak
         id: soak
         env:
