@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use gateway_config::{CompiledConfig, CompiledListener, Problem, codes};
 use gateway_runtime::{
     ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, GatewayTelemetry, Generation,
-    GenerationTracker, JwksRefreshers, Loaded, PLUGIN_UNAVAILABLE, PREPARE_TIMEOUT, PluginSet,
-    Reloader, ReloaderParts, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE, build_server,
-    emit_lifecycle, install_pingora_log, install_sink, listener_tls, prepare_generation, run_args,
-    set_level, spawn_janitor, startup_warnings, unavailable_capabilities,
+    GenerationTracker, HealthProbes, JwksRefreshers, Loaded, PLUGIN_UNAVAILABLE, PREPARE_TIMEOUT,
+    PluginSet, Reloader, ReloaderParts, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE,
+    build_server, emit_lifecycle, install_pingora_log, install_sink, listener_tls,
+    prepare_generation, run_args, set_level, spawn_janitor, startup_warnings,
+    unavailable_capabilities,
 };
 use gateway_telemetry::{Metrics, MetricsServer};
 use serde_json::json;
@@ -22,9 +23,11 @@ pub const LISTENER_UNAVAILABLE: &str = "LISTENER_UNAVAILABLE";
 pub const METRICS_UNAVAILABLE: &str = "METRICS_UNAVAILABLE";
 /// A startup thread or signal handler could not be created.
 const SIGNAL_UNAVAILABLE: &str = "SIGNAL_UNAVAILABLE";
+/// The upstream health thread or its runtime could not be created (E3).
+const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced.
-const CAPABILITIES: [&str; 11] = [
+const CAPABILITIES: [&str; 12] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -36,6 +39,7 @@ const CAPABILITIES: [&str; 11] = [
     "metrics",
     "log_level",
     "total_deadline",
+    "upstream_health",
 ];
 
 /// Access log queue length; entries beyond it are dropped and counted.
@@ -261,6 +265,9 @@ fn start_telemetry(
         )
     })?;
     let metrics = Metrics::new(env!("CARGO_PKG_VERSION"));
+    // Upstream-health samples are recorded for these backends (and those of
+    // later reloads) until a prune drops them.
+    metrics.backends_published(config.backends.iter().map(|b| b.id.clone()));
     let server = MetricsServer::start(address, Arc::clone(&metrics)).map_err(|error| {
         Problem::new(
             METRICS_UNAVAILABLE,
@@ -407,8 +414,26 @@ pub fn run(args: &ServeArgs) -> u8 {
             return exit::IO;
         }
     };
+    // One process-wide `upstream-health` thread runs every active probe
+    // (E3), idle when no backend has `active` health. Like the JWKS
+    // refresher, its event lines go through the event queue.
+    let health = match HealthProbes::start(telemetry.clone()) {
+        Ok(health) => health,
+        Err(_) => {
+            output::problems(
+                args.output,
+                &[Problem::new(
+                    HEALTH_UNAVAILABLE,
+                    "",
+                    "cannot start the upstream health thread",
+                )],
+            );
+            return exit::IO;
+        }
+    };
     let first = Generation::new(snapshot);
     jwks.add(first.snapshot.policies().jwks_sources());
+    health.add(first.snapshot.probe_targets());
     let store = Arc::new(SnapshotStore::new_shared(Arc::clone(&first.snapshot)));
     let tracker = Arc::new(GenerationTracker::new(first));
     if spawn_janitor(Arc::clone(&tracker), telemetry.clone()).is_err() {
@@ -440,6 +465,7 @@ pub fn run(args: &ServeArgs) -> u8 {
         shutting_down: Arc::clone(&shutting_down),
         initial_sha256: sha256,
         jwks: Arc::clone(&jwks),
+        health: Arc::clone(&health),
     }));
     sighup.attach(Arc::clone(&reloader));
     let admin_state = Arc::new(admin::AdminState {
@@ -490,6 +516,15 @@ pub fn run(args: &ServeArgs) -> u8 {
                 })
                 .collect()
         },
+    );
+    // Read from the active generation at scrape time (E3 §7). The rows come
+    // merged per address, in backend-id then configuration order.
+    let health_store = Arc::clone(&store);
+    metrics.register_pair_gauge(
+        "upstream_endpoint_healthy",
+        "1 when an endpoint of a backend with health is usable, else 0 (unhealthy, ejected or half-open), in the active generation.",
+        ("backend", "endpoint"),
+        move || health_store.load().health().gauge(Instant::now()),
     );
     let queue_store = Arc::clone(&store);
     metrics.register_gauge(

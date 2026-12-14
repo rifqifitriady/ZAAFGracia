@@ -19,7 +19,4 @@ log.workspace = true
 openssl.workspace = true
 pingora.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
-
-[dev-dependencies]
 tokio = { workspace = true, features = ["io-util"] }

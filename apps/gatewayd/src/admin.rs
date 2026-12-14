@@ -384,6 +384,25 @@ fn status(state: &AdminState) -> Value {
             "problems": r.problems,
         })
     });
+    // Active generation only; counts, never addresses (E3 §7).
+    let upstream_health: Vec<Value> = state
+        .reloader
+        .tracker()
+        .active_snapshot()
+        .health()
+        .status(Instant::now())
+        .into_iter()
+        .map(|(backend, s)| {
+            json!({
+                "backend": backend,
+                "endpoints": s.endpoints,
+                "healthy": s.healthy,
+                "half_open": s.half_open,
+                "ejected": s.ejected,
+                "excluded": s.excluded,
+            })
+        })
+        .collect();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "generation": active.generation,
@@ -395,6 +414,7 @@ fn status(state: &AdminState) -> Value {
         "retained_generations": retained,
         "last_reload": last,
         "capabilities": state.capabilities,
+        "upstream_health": upstream_health,
     })
 }
 
@@ -609,8 +629,8 @@ mod tests {
     // ---- end-to-end tests over a real socket and a real Reloader ----
 
     use gateway_runtime::{
-        Generation, GenerationTracker, JwksRefreshers, Loaded, NoTelemetry, ReloaderParts,
-        Snapshot, SnapshotStore, prepare_generation,
+        Generation, GenerationTracker, HealthProbes, JwksRefreshers, Loaded, NoTelemetry,
+        ReloaderParts, Snapshot, SnapshotStore, prepare_generation,
     };
 
     const MINIMAL: &str = include_str!("../../../examples/standalone/gateway-minimal.json");
@@ -658,6 +678,7 @@ mod tests {
             shutting_down: Arc::clone(&shutting_down),
             initial_sha256: "abc".into(),
             jwks: JwksRefreshers::start().unwrap(),
+            health: HealthProbes::start(Arc::new(NoTelemetry)).unwrap(),
         }));
         let state = Arc::new(AdminState {
             reloader,
@@ -754,7 +775,30 @@ mod tests {
         assert_eq!(status.body["listeners"][0]["id"], "http");
         assert_eq!(status.body["capabilities"], json!(["jwt"]));
         assert_eq!(status.body["retained_generations"], json!([]));
+        assert_eq!(status.body["upstream_health"], json!([]));
         assert_eq!(status.body["last_reload"], Value::Null);
+    }
+
+    #[test]
+    fn status_reports_upstream_health_per_backend_without_addresses() {
+        let rig = rig();
+        let mut doc: Value = serde_json::from_str(MINIMAL).unwrap();
+        doc["spec"]["backends"][0]["health"] = json!({ "passive": {} });
+        std::fs::write(&rig.config, doc.to_string()).unwrap();
+        assert_eq!(post(&rig.socket, "/v1/reload").status, 200);
+        let status = get(&rig.socket, "/v1/status");
+        assert_eq!(
+            status.body["upstream_health"],
+            json!([{
+                "backend": "echo", "endpoints": 1, "healthy": 1,
+                "half_open": 0, "ejected": 0, "excluded": 0
+            }])
+        );
+        assert!(
+            !status.body["upstream_health"]
+                .to_string()
+                .contains("127.0.0.1")
+        );
     }
 
     #[test]

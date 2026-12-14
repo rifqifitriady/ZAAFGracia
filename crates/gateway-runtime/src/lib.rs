@@ -6,6 +6,7 @@ mod capability;
 mod deadline;
 mod events;
 mod generation;
+mod health;
 mod jwks_refresh;
 mod lifecycle;
 mod limits;
@@ -34,6 +35,12 @@ pub use generation::{
     DRAIN_GRACE, Generation, GenerationTracker, JANITOR_TICK, Prepared, RETAINED_LIMIT, Reset,
     RetainedInfo, prepare_generation, spawn_janitor, wait_for_jwks,
 };
+pub use health::{
+    Admission, Admitted, BackendHealthStatus, Cause, Chosen, EndpointState, EndpointStatus,
+    EndpointView, HEALTH_THREAD, HealthProbes, HealthReset, HealthSelector, HealthTicket, Jitter,
+    MAX_PROBE_HEAD_BYTES, MAX_PROBES_IN_FLIGHT, NO_HEALTHY_UPSTREAM, PassiveOutcome, PingoraProber,
+    ProbeTarget, Prober, Reason, SplitMix, Transition, UpstreamHealth,
+};
 pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefreshers};
 pub use lifecycle::{Drain, GENERATION_DRAINED, Lifecycle};
 pub use limits::{InFlight, InFlightPermit, request_head_bytes};
@@ -49,7 +56,9 @@ pub use server::{
     GRACE_PERIOD_SECONDS, NoUpgradeShutdown, SHUTDOWN_TIMEOUT_SECONDS, ServerHooks, build_server,
     run_args,
 };
-pub use snapshot::{ENDPOINT_UNRESOLVED, Snapshot, SnapshotStore, StaleGeneration, Upstream};
+pub use snapshot::{
+    ENDPOINT_UNRESOLVED, NoHealthyUpstream, Snapshot, SnapshotStore, StaleGeneration, Upstream,
+};
 pub use telemetry::GatewayTelemetry;
 pub use tls::{CaBundle, TLS_INVALID, TLS_UNAVAILABLE, listener_tls};
 pub use weighted::WeightedCursor;

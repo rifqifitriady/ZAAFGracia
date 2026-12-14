@@ -39,12 +39,15 @@ impl Generation {
     }
 }
 
-/// Per-config state a reload replaced instead of carrying it over (V6b).
+/// Per-config state a reload replaced instead of carrying it over (V6b, E3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reset {
-    /// `rate_limit`, `jwks` or `lua_pool`.
+    /// `rate_limit`, `jwks`, `lua_pool` or `upstream_health`.
     pub kind: &'static str,
+    /// The policy id, `lua_executor`, or the backend id.
     pub id: String,
+    /// The endpoint's configured address; `upstream_health` only.
+    pub endpoint: Option<String>,
 }
 
 /// The result of preparing a candidate configuration.
@@ -58,7 +61,8 @@ pub struct Prepared {
 /// buckets, JWKS caches) of unchanged policies is carried over from `previous`
 /// (V6b). The Lua executor is shared when the bundle list and the executor
 /// configuration are unchanged; otherwise a new one starts and a `lua_pool`
-/// reset is reported.
+/// reset is reported. Endpoint health state is carried over by endpoint key
+/// (E3); a replaced one is an upstream_health reset.
 pub fn prepare_generation(
     config: CompiledConfig,
     generation: u64,
@@ -67,21 +71,29 @@ pub fn prepare_generation(
 ) -> Result<Prepared, Problem> {
     let (plugins, lua_replaced) =
         PluginSet::prepare_after(&config, config_dir, previous.plugins())?;
-    let (snapshot, policy_resets) = Snapshot::prepare_after(config, generation, previous)?;
+    let (snapshot, policy_resets, health_resets) =
+        Snapshot::prepare_after(config, generation, previous)?;
     let snapshot = snapshot.with_plugins(plugins.map(Arc::new));
     let mut resets: Vec<Reset> = policy_resets
         .into_iter()
         .map(|r| Reset {
             kind: r.kind,
             id: r.policy_id,
+            endpoint: None,
         })
         .collect();
     if lua_replaced {
         resets.push(Reset {
             kind: "lua_pool",
             id: "lua_executor".into(),
+            endpoint: None,
         });
     }
+    resets.extend(health_resets.into_iter().map(|r| Reset {
+        kind: "upstream_health",
+        id: r.backend,
+        endpoint: Some(r.endpoint),
+    }));
     Ok(Prepared {
         generation: Generation::new(snapshot),
         resets,

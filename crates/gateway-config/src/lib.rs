@@ -12,9 +12,9 @@ mod route;
 mod structure;
 
 pub use compile::{
-    CompileContext, CompiledBackend, CompiledBackendRef, CompiledBackendTls, CompiledConfig,
-    CompiledEndpoint, CompiledListener, CompiledMatch, CompiledRoute, JwksUrl, PathRule,
-    compile_config, parse_jwks_url,
+    CompileContext, CompiledActiveHealth, CompiledBackend, CompiledBackendRef, CompiledBackendTls,
+    CompiledConfig, CompiledEndpoint, CompiledHealth, CompiledListener, CompiledMatch,
+    CompiledPassiveHealth, CompiledRoute, JwksUrl, PathRule, compile_config, parse_jwks_url,
 };
 pub use error::{ConfigError, Problem, codes};
 pub use model::*;
