@@ -41,7 +41,7 @@ Status: parser/compiler/matcher offline dan CLI F0/V1 telah diimplementasikan; e
 | FR-33 | E2 | Missing scope/role/claim deny, valid identity allow, precedence, spoofed identity header dan cross-tenant restriction |
 | FR-34 | E1 | IPv4/IPv6/CIDR, deny precedence dan trusted proxy chain; client spoof tidak memengaruhi authorization |
 | FR-35 | E2, V3 | Client CA/chain/expiry/mapping, wrong cert rejection, rotation, revocation/freshness dan long-lived connection behavior |
-| FR-36 | E3 | Probe/half-open cap, fail/eject/recover, flapping/slow backend, all unavailable 503 dan zero implicit POST replay |
+| FR-36 | E3 | Probe/half-open cap, fail/eject/recover, flapping/slow backend, all unavailable 503 dan zero implicit POST replay. **Bukti E3:** unit `crates/gateway-runtime/src/health/{state,select,registry,probe}.rs`, `crates/gateway-runtime/tests/health.rs`; E2E `tests/integration/test_upstream_health.py` (half-open storm, flapping, slow probe, batas 64 probe, failover backend, 503 `no_healthy_upstream`, tanpa replay POST/PATCH) |
 | FR-37 | E4 | GET/HEAD/conditional subset, no cross-user cache leak, byte/entry/TTL cap, invalidation, private/no-store/Vary dan stream bypass |
 | FR-38 | V7, H1, U4 | Prometheus/log/OTel opt-in export fixtures, bounded labels/queue, collector outage, source/time-window/freshness/no-data dan safe correlation |
 | FR-39 | E5 | Supported OpenAPI subset, no arbitrary remote refs, hostile/deep schema caps, draft+diff+Rust check, opt-in request validation budget |
