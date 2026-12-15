@@ -15,4 +15,4 @@ pub use logs::{LogLevel, access_line, should_log};
 pub use metrics::{MAX_SERIES, Metrics, OTHER, StreamGuard, UNMATCHED};
 pub use observation::{Observation, PluginOutcome, PolicyOutcome};
 pub use redaction::{MAX_LOGGED_PATH_BYTES, log_path};
-pub use server::{METRICS_THREAD, MetricsServer};
+pub use server::{Handler, HttpServer, METRICS_THREAD, MetricsServer, Reply};

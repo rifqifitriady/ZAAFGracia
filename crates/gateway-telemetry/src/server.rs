@@ -1,5 +1,8 @@
-//! The `/metrics` endpoint: plain HTTP/1.1 on `telemetry.metrics_address`,
-//! served by one dedicated thread, one connection at a time.
+//! A one-thread plain HTTP/1.1 server, one connection at a time, with a
+//! 2 s budget per connection: the `/metrics` endpoint on
+//! `telemetry.metrics_address`, and in managed mode the readiness endpoint
+//! on `health.address` (C3 spec §10.7). Only `GET` is served; what a path
+//! answers comes from a handler.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -21,22 +24,34 @@ const MAX_DRAIN_BYTES: usize = 64 * 1024;
 /// `EMFILE` and `ENFILE`: accept keeps failing until descriptors free up.
 const FD_EXHAUSTED: [i32; 2] = [24, 23];
 
-/// A running metrics endpoint.
+/// What a path answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: String,
+}
+
+/// The routes: `Some` for a known path (served on `GET`, 405 otherwise),
+/// `None` for 404. Called on the server thread; it must not block.
+pub type Handler = Arc<dyn Fn(&str) -> Option<Reply> + Send + Sync>;
+
+/// A running one-thread HTTP endpoint.
 #[derive(Debug)]
-pub struct MetricsServer {
+pub struct HttpServer {
     address: SocketAddr,
 }
 
-impl MetricsServer {
+impl HttpServer {
     /// Binds `address` now (so a busy address fails startup at once) and
-    /// serves scrapes on a background thread. Port 0 picks a free port;
-    /// `address()` reports the one bound.
-    pub fn start(address: SocketAddr, metrics: Arc<Metrics>) -> io::Result<Self> {
+    /// serves on a background thread named `thread`. Port 0 picks a free
+    /// port; `address()` reports the one bound.
+    pub fn start(address: SocketAddr, thread: &str, handler: Handler) -> io::Result<Self> {
         let listener = TcpListener::bind(address)?;
         let address = listener.local_addr()?;
         std::thread::Builder::new()
-            .name(METRICS_THREAD.into())
-            .spawn(move || serve(listener, metrics))?;
+            .name(thread.into())
+            .spawn(move || serve(listener, handler))?;
         Ok(Self { address })
     }
 
@@ -45,12 +60,38 @@ impl MetricsServer {
     }
 }
 
-fn serve(listener: TcpListener, metrics: Arc<Metrics>) {
+/// A running metrics endpoint.
+#[derive(Debug)]
+pub struct MetricsServer {
+    server: HttpServer,
+}
+
+impl MetricsServer {
+    /// `GET /metrics` on `address` (see `HttpServer::start`).
+    pub fn start(address: SocketAddr, metrics: Arc<Metrics>) -> io::Result<Self> {
+        let handler: Handler = Arc::new(move |path| {
+            (path == "/metrics").then(|| Reply {
+                status: 200,
+                content_type: "text/plain; version=0.0.4; charset=utf-8",
+                body: metrics.render(),
+            })
+        });
+        Ok(Self {
+            server: HttpServer::start(address, METRICS_THREAD, handler)?,
+        })
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.server.address()
+    }
+}
+
+fn serve(listener: TcpListener, handler: Handler) {
     for stream in listener.incoming() {
         match stream {
-            // A bug in one scrape must not end the endpoint.
+            // A bug in one request must not end the endpoint.
             Ok(stream) => {
-                let _ = catch_unwind(AssertUnwindSafe(|| handle(stream, &metrics)));
+                let _ = catch_unwind(AssertUnwindSafe(|| handle(stream, &handler)));
             }
             Err(error)
                 if error
@@ -64,13 +105,13 @@ fn serve(listener: TcpListener, metrics: Arc<Metrics>) {
     }
 }
 
-fn handle(mut stream: TcpStream, metrics: &Metrics) -> io::Result<()> {
+fn handle(mut stream: TcpStream, handler: &Handler) -> io::Result<()> {
     // One budget for reading the head and writing the reply. A timeout per
     // read() or write() restarts on every byte, so a client trickling bytes
     // could hold the only serving thread for hours.
     let deadline = Instant::now() + IO_TIMEOUT;
     let response = match read_head(&mut stream, deadline)? {
-        Head::Complete(head) => respond(&head, metrics),
+        Head::Complete(head) => respond(&head, handler),
         Head::BareLf => Response::text(400, "Bad Request", "bad request\n"),
         Head::TooLarge => {
             Response::text(431, "Request Header Fields Too Large", "head too large\n")
@@ -183,6 +224,17 @@ struct Response {
     body: String,
 }
 
+/// Reason phrases of the statuses a handler returns.
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Unknown",
+    }
+}
+
 impl Response {
     fn text(status: u16, reason: &'static str, body: &str) -> Self {
         Self {
@@ -191,6 +243,16 @@ impl Response {
             content_type: "text/plain; charset=utf-8",
             allow: None,
             body: body.to_string(),
+        }
+    }
+
+    fn of(reply: Reply) -> Self {
+        Self {
+            status: reply.status,
+            reason: reason(reply.status),
+            content_type: reply.content_type,
+            allow: None,
+            body: reply.body,
         }
     }
 
@@ -212,8 +274,8 @@ impl Response {
     }
 }
 
-/// `GET /metrics` only: other paths are 404, other methods 405.
-fn respond(head: &[u8], metrics: &Metrics) -> Response {
+/// `GET` on the handler's paths: other paths are 404, other methods 405.
+fn respond(head: &[u8], handler: &Handler) -> Response {
     let line = head.split(|b| *b == b'\r').next().unwrap_or_default();
     let mut parts = line.split(|b| *b == b' ');
     let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
@@ -224,21 +286,18 @@ fn respond(head: &[u8], metrics: &Metrics) -> Response {
         return Response::text(400, "Bad Request", "bad request\n");
     }
     let path = target.split(|b| *b == b'?').next().unwrap_or_default();
-    if path != b"/metrics" {
+    let Some(reply) = std::str::from_utf8(path)
+        .ok()
+        .and_then(|path| handler(path))
+    else {
         return Response::text(404, "Not Found", "not found\n");
-    }
+    };
     if method != b"GET" {
         let mut response = Response::text(405, "Method Not Allowed", "method not allowed\n");
         response.allow = Some("GET");
         return response;
     }
-    Response {
-        status: 200,
-        reason: "OK",
-        content_type: "text/plain; version=0.0.4; charset=utf-8",
-        allow: None,
-        body: metrics.render(),
-    }
+    Response::of(reply)
 }
 
 #[cfg(test)]
@@ -347,6 +406,37 @@ mod tests {
         assert!(out.starts_with("HTTP/1.1 400"), "{out}");
         // Not after the read timeout: the head ended at the bare blank line.
         assert!(started.elapsed() < IO_TIMEOUT, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_handler_serves_its_own_paths_with_its_status() {
+        let handler: Handler = Arc::new(|path| match path {
+            "/health/ready" => Some(Reply {
+                status: 503,
+                content_type: "application/json",
+                body: r#"{"ready":false}"#.into(),
+            }),
+            "/health/live" => Some(Reply {
+                status: 200,
+                content_type: "application/json",
+                body: r#"{"live":true}"#.into(),
+            }),
+            _ => None,
+        });
+        let s = HttpServer::start("127.0.0.1:0".parse().unwrap(), "health", handler).unwrap();
+        let ready = exchange(s.address(), b"GET /health/ready HTTP/1.1\r\n\r\n");
+        assert!(
+            ready.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{ready}"
+        );
+        assert!(ready.contains("content-type: application/json\r\n"));
+        assert!(ready.ends_with(r#"{"ready":false}"#));
+        let live = exchange(s.address(), b"GET /health/live?x=1 HTTP/1.1\r\n\r\n");
+        assert!(live.starts_with("HTTP/1.1 200 OK\r\n"), "{live}");
+        let post = exchange(s.address(), b"POST /health/ready HTTP/1.1\r\n\r\n");
+        assert!(post.starts_with("HTTP/1.1 405"), "{post}");
+        let other = exchange(s.address(), b"GET /metrics HTTP/1.1\r\n\r\n");
+        assert!(other.starts_with("HTTP/1.1 404"), "{other}");
     }
 
     #[test]
