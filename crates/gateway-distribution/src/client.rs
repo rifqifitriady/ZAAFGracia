@@ -112,6 +112,40 @@ pub struct Startup {
     pub wait: Duration,
 }
 
+impl Startup {
+    /// What the cache load guarantees, enforced here so a wiring slip can
+    /// never open a rollback: the servable cache is also intact, so its
+    /// revision is the floor. A cache without a floor gets its own revision
+    /// as the floor. When both are set and differ, the floor never goes
+    /// down (fail-closed): a cache above it by fencing order raises it; a
+    /// cache below it, with other content at the same generation, or from
+    /// another source is not served, because serving it would move the
+    /// floor down or sideways (`finish_cached` makes it the floor).
+    fn settled(self) -> Self {
+        let Startup {
+            floor,
+            cached,
+            wait,
+        } = self;
+        let (floor, cached) = match (floor, cached) {
+            (None, Some(cached)) => (Some(cached.revision.clone()), Some(cached)),
+            (Some(floor), Some(cached)) if floor != cached.revision => {
+                if fence::decide(Some(&floor), false, &cached.revision) == Fence::Accept {
+                    (Some(cached.revision.clone()), Some(cached))
+                } else {
+                    (Some(floor), None)
+                }
+            }
+            (floor, cached) => (floor, cached),
+        };
+        Startup {
+            floor,
+            cached,
+            wait,
+        }
+    }
+}
+
 /// NACK codes the distributor retries (C2 D3); they keep the startup wait.
 pub const TEMPORARY: [&str; 3] = ["RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"];
 /// NACK codes of an envelope that never reached fencing: such a snapshot
@@ -533,7 +567,7 @@ pub(crate) fn spawn_with(
         .name(CLIENT_THREAD.into())
         .spawn(move || {
             let mut config = config;
-            let startup = std::mem::take(&mut config.startup);
+            let startup = std::mem::take(&mut config.startup).settled();
             let cached_source = startup
                 .cached
                 .as_ref()
@@ -1060,9 +1094,10 @@ impl Client {
 
     /// A NACK of an arrived control-plane snapshot from the cache's source:
     /// temporary codes keep waiting until the deadline, any other code
-    /// serves the cache now (C3 spec §10.4 step 3b).
+    /// serves the cache now (C3 spec §10.4 step 3b). A NACK without any
+    /// code (an empty list, or every error trimmed by N-7) is not temporary.
     fn refused(&mut self, codes: &[&str]) {
-        if codes.iter().all(|c| TEMPORARY.contains(c)) {
+        if !codes.is_empty() && codes.iter().all(|c| TEMPORARY.contains(c)) {
             if let Fallback::Waiting { held, .. } = &mut self.fallback {
                 *held = false;
             }
@@ -1570,6 +1605,60 @@ mod tests {
         let duplicate = reply(fencing.on_snapshot(snapshot(2, 7, b"{}"), &events));
         assert_eq!(duplicate.status, ApplyStatus::Ack as i32);
         assert_eq!(duplicate.active_revision.unwrap().generation, 7);
+    }
+
+    #[test]
+    fn startup_floor_is_never_below_the_cached_revision() {
+        let wait = Duration::from_secs(15);
+        let at = |epoch, generation, payload: &[u8]| verify_ok_at(epoch, generation, payload);
+        let startup = |floor: Option<RevisionKey>, cached: VerifiedSnapshot| {
+            Startup {
+                floor,
+                cached: Some(cached),
+                wait,
+            }
+            .settled()
+        };
+        // A cache without a floor: the cache's revision fences.
+        let settled = startup(None, at(1, 7, b"{}"));
+        assert_eq!(settled.floor, Some(key_of(1, 7, b"{}")));
+        assert_eq!(settled.cached.unwrap().revision, key_of(1, 7, b"{}"));
+        assert_eq!(settled.wait, wait);
+        // The same revision: unchanged.
+        let settled = startup(Some(key_of(1, 7, b"{}")), at(1, 7, b"{}"));
+        assert_eq!(settled.floor, Some(key_of(1, 7, b"{}")));
+        assert!(settled.cached.is_some());
+        // A cache above the floor raises it, and is served.
+        let settled = startup(Some(key_of(1, 6, b"{}")), at(1, 7, b"{}"));
+        assert_eq!(settled.floor, Some(key_of(1, 7, b"{}")));
+        assert!(settled.cached.is_some());
+        let settled = startup(Some(key_of(1, 9, b"{}")), at(2, 1, b"{}"));
+        assert_eq!(settled.floor, Some(key_of(2, 1, b"{}")));
+        assert!(settled.cached.is_some());
+        // Below the floor, the same generation with other content, or
+        // another source: the floor stays and the cache is not served, so
+        // serving it can never move the floor down or sideways.
+        for (floor, cached) in [
+            (key_of(1, 7, b"{}"), at(1, 6, b"{}")),
+            (key_of(2, 1, b"{}"), at(1, 9, b"{}")),
+            (key_of(1, 7, b"{}"), at(1, 7, b"[]")),
+            (
+                key_of(1, 7, b"{}"),
+                envelope::verify(other_set(9, 9), "0.2.0").unwrap(),
+            ),
+        ] {
+            let settled = startup(Some(floor.clone()), cached);
+            assert_eq!(settled.floor, Some(floor));
+            assert!(settled.cached.is_none());
+        }
+        // No cache: the floor alone, as loaded.
+        let settled = Startup {
+            floor: Some(key_of(1, 7, b"{}")),
+            cached: None,
+            wait,
+        }
+        .settled();
+        assert_eq!(settled.floor, Some(key_of(1, 7, b"{}")));
     }
 
     pub(crate) const OTHER_SET: &str = "0b9e8f3a-6c1d-4e2f-8a7b-5c4d3e2f1a0b";
@@ -2245,6 +2334,27 @@ mod tests {
             cp.hello(second).await.active_revision.unwrap().generation,
             7
         );
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn a_nack_without_codes_is_not_temporary() {
+        let ca = testpki::ca_named("cache CA 10");
+        let mut cp = FakeCp::start(&ca).await;
+        let mut node = start_full("cache-no-codes", &cp, ca, None, fast(), |_| {
+            (None, cached_seven(Duration::from_secs(60)))
+        });
+        let (stream, _) = cp.opened().await;
+        cp.hello(stream).await;
+        cp.send(snap(8));
+        assert_eq!(node.called().await, id(8));
+        node.release.send(ApplyOutcome::Rejected(vec![])).unwrap();
+        let nack = cp.apply_result(stream).await;
+        assert_eq!(nack.status, ApplyStatus::Nack as i32);
+        assert!(nack.errors.is_empty());
+        assert_eq!(node.called().await, id(7), "long before the 60 s wait");
+        node.release.send(ApplyOutcome::Applied).unwrap();
+        node.event("cache_applied", |f| f["generation"] == 7).await;
         assert!(node.handle.shutdown(Duration::from_secs(1)));
     }
 
