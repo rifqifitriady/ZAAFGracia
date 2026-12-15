@@ -126,7 +126,7 @@ describe('Apply (U3)', () => {
 
   it('shows the running gateway read-only on Gateways', async () => {
     renderApp('/gateways', applyApi());
-    expect(await screen.findByRole('heading', { level: 1, name: 'Gateways' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1, name: 'API Gateway' })).toBeInTheDocument();
     expect(await screen.findByText('In sync')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /reload|restart/i })).not.toBeInTheDocument();
   });
