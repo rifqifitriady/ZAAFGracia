@@ -269,7 +269,7 @@ fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
     let s = Arc::clone(status);
     metrics.register_gauge(
         "managed_last_contact_age_seconds",
-        "Seconds since the last control-plane message (NaN before one).",
+        "Seconds since the last control-plane message, or since the contact restored from the disk cache (NaN with neither).",
         move || {
             s.staleness()
                 .and_then(|st| st.age_ms())
