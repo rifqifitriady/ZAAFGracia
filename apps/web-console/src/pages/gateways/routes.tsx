@@ -12,6 +12,9 @@ const ApiGatewayDetailPage = lazy(() =>
 
 const NetworksPage = lazy(() => import('./NetworksPage').then((m) => ({ default: m.NetworksPage })));
 
+const EventGatewayPage = lazy(() => import('./EventGatewayPage').then((m) => ({ default: m.EventGatewayPage })));
+const VirtualClusterPage = lazy(() => import('./VirtualClusterPage').then((m) => ({ default: m.VirtualClusterPage })));
+
 function page(element: ReactNode) {
   return <Suspense fallback={<p>{strings.shell.loadingPage}</p>}>{element}</Suspense>;
 }
@@ -21,5 +24,7 @@ export const gatewayRoutes: RouteObject[] = [
   { path: 'gateways', element: <Navigate to={apiGatewayPath} replace /> },
   { path: 'gateways/api-gateway', element: page(<GatewaysPage />) },
   { path: 'gateways/api-gateway/:gatewayId', element: page(<ApiGatewayDetailPage />) },
+  { path: 'gateways/event-gateway', element: page(<EventGatewayPage />) },
+  { path: 'gateways/event-gateway/virtual-clusters/:clusterId', element: page(<VirtualClusterPage />) },
   { path: 'gateways/networks', element: page(<NetworksPage />) },
 ];
