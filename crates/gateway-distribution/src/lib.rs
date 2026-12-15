@@ -10,6 +10,7 @@ pub mod connector;
 pub mod envelope;
 pub mod fence;
 pub mod identity;
+pub mod paths;
 pub mod staleness;
 pub mod status;
 
