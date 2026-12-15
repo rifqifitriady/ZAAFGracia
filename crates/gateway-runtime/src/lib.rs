@@ -16,6 +16,7 @@ mod policy_step;
 mod proxy;
 mod reload;
 mod restart;
+mod serve_gate;
 mod server;
 mod snapshot;
 mod telemetry;
@@ -52,6 +53,7 @@ pub use reload::{
     ReloadOutcome, ReloadReport, Reloader, ReloaderParts, RestartCheck, Trigger,
 };
 pub use restart::{RESTART_REQUIRED, restart_required, restart_required_managed};
+pub use serve_gate::{CONFIG_STALE, ServeGate, serve_gate};
 pub use server::{
     GRACE_PERIOD_SECONDS, NoUpgradeShutdown, SHUTDOWN_TIMEOUT_SECONDS, ServerHooks, build_server,
     run_args,

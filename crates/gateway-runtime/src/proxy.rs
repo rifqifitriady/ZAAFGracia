@@ -24,6 +24,7 @@ use crate::lifecycle::Lifecycle;
 use crate::limits::{InFlight, InFlightPermit, request_head_bytes};
 use crate::plugin_step;
 use crate::policy_step;
+use crate::serve_gate::{CONFIG_STALE, serve_gate};
 use crate::snapshot::{Snapshot, SnapshotStore};
 
 /// Pingora adapter for one listener. Every request pins one snapshot in
@@ -160,6 +161,11 @@ impl ProxyHttp for GatewayProxy {
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut RequestCtx) -> Result<bool> {
+        // A managed node past its staleness limit (C3 §10.6); never closed
+        // in standalone mode.
+        if !serve_gate().is_open() {
+            return respond(session, ctx, 503, CONFIG_STALE).await;
+        }
         let Some(permit) = admit(&ctx.snapshot, &self.in_flight) else {
             return respond(session, ctx, 503, "overloaded").await;
         };
