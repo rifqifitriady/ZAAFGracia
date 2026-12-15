@@ -186,6 +186,19 @@ class ControlPlane:
             self.settings["distributor"]["listen"]["address"] = f"127.0.0.1:{port}"
             self.config.write_text(json.dumps(self.settings))
 
+    def start_api(self) -> None:
+        """The Admin API again after `halt()`, on the same port."""
+        self.api = self._spawn("serve", "api.stderr")
+        wait_for(self._api_ready, 30, "the Admin API")
+
+    def halt(self) -> None:
+        """The control plane goes down: the distributor and the Admin API stop (SIGTERM). The
+        database stays; nodes never talk to it."""
+        for process in (self.distributor, self.api):
+            if process is not None and process.poll() is None:
+                process.send_signal(signal.SIGTERM)
+                process.wait(10)
+
     def kill_distributor(self) -> None:
         assert self.distributor is not None
         self.distributor.kill()
@@ -248,25 +261,52 @@ class ManagedNode:
     """`gatewayd serve --managed`; the identity files live in the node's own directory so tests can
     rotate them by rename."""
 
-    def __init__(self, ca: TestCa, node_id: str, endpoint_port: int, *, issued: Issued | None = None) -> None:
+    def __init__(
+        self,
+        ca: TestCa,
+        node_id: str,
+        endpoint_port: int,
+        *,
+        issued: Issued | None = None,
+        startup_wait: int | None = 2,
+        bootstrap: dict[str, Any] | None = None,
+        env: dict[str, str] | None = None,
+        start: bool = True,
+    ) -> None:
+        """C3 defaults (spec §16): a private 0700 cache directory, `startup_wait_seconds: 2`
+        (`None`: the default 15 s), a readiness endpoint on a free loopback port, and the node and
+        test-CA directories and the repository's `plugins/` as allowed roots. `bootstrap` entries replace top-level sections; `env`
+        is added to the process environment (`SSL_CERT_FILE` for a JWKS server, for example)."""
         self.ca = ca
+        self.env = env or {}
         self.node_id = node_id
         self.dir = private_dir("zgn-")
         self.cert_file, self.key_file = self.dir / "node.crt", self.dir / "node.key"
         self.install(issued or ca.issue_client(f"{node_id}-{time.monotonic_ns()}", [f"zaaf://node/{node_id}"]))
         self.socket = str(self.dir / "admin.sock")
-        self.bootstrap = self.dir / "bootstrap.json"
-        self.bootstrap.write_text(json.dumps({
+        self.cache_dir = self.dir / "cache"
+        self.health_address = f"127.0.0.1:{free_port()}"
+        cache: dict[str, Any] = {"directory": str(self.cache_dir)}
+        if startup_wait is not None:
+            cache["startup_wait_seconds"] = startup_wait
+        doc: dict[str, Any] = {
             "apiVersion": "gateway.example.org/v1alpha1",
             "kind": "ManagedBootstrap",
             "control_plane": {"endpoint": f"https://127.0.0.1:{endpoint_port}"},
             "identity": {"certificate_file": str(self.cert_file), "private_key_file": str(self.key_file), "ca_file": str(ca.ca_file)},
             "admin": {"socket_path": self.socket},
             "telemetry": {"metrics_address": "127.0.0.1:0"},
-        }))
+            "cache": cache,
+            "files": {"allowed_roots": [str(self.dir), str(ca.directory), str(REPO / "plugins")]},
+            "health": {"address": self.health_address},
+        }
+        doc.update(bootstrap or {})
+        self.bootstrap = self.dir / "bootstrap.json"
+        self.bootstrap.write_text(json.dumps(doc))
         self.log_path = self.dir / "gatewayd.stderr"
         keep_log(f"node-{node_id}", self.log_path)
-        self.start()
+        if start:
+            self.start()
 
     def install(self, issued: Issued) -> None:
         """Replaces the identity files by rename, as an operator rotating them would."""
@@ -278,7 +318,11 @@ class ManagedNode:
 
     def start(self) -> None:
         with open(self.log_path, "ab") as stderr:
-            self.proc = subprocess.Popen([str(gatewayd_bin()), "serve", "--managed", str(self.bootstrap)], stderr=stderr)
+            self.proc = subprocess.Popen(
+                [str(gatewayd_bin()), "serve", "--managed", str(self.bootstrap)],
+                stderr=stderr,
+                env={**os.environ, **self.env},
+            )
         try:
             wait_for(lambda: self.request("GET", "/health/live")[0] == 200, 30, "the admin socket")
         except BaseException:
@@ -294,6 +338,22 @@ class ManagedNode:
 
     def status(self) -> dict[str, Any]:
         return self.request("GET", "/v1/status")[1]
+
+    def managed(self) -> dict[str, Any]:
+        return self.status().get("managed") or {}
+
+    def ready(self) -> tuple[int, dict[str, Any]]:
+        """`GET /health/ready` on the plain-HTTP readiness endpoint (C3 spec §10.7)."""
+        try:
+            response = httpx.get(f"http://{self.health_address}/health/ready", timeout=5)
+        except httpx.HTTPError:
+            return 0, {}
+        return response.status_code, response.json()
+
+    def edit_bootstrap(self, change: Callable[[dict[str, Any]], None]) -> None:
+        doc = json.loads(self.bootstrap.read_text())
+        change(doc)
+        self.bootstrap.write_text(json.dumps(doc))
 
     def lines(self) -> list[dict[str, Any]]:
         return json_lines(self.log_path.read_text())
