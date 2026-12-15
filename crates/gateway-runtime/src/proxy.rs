@@ -523,6 +523,13 @@ impl ProxyHttp for GatewayProxy {
                 .client_addr()
                 .and_then(|a| a.as_inet())
                 .map(|a| a.ip()),
+            // Until the client is resolved (Task 4), the peer is the client.
+            peer_ip: session
+                .client_addr()
+                .and_then(|a| a.as_inet())
+                .map(|a| a.ip()),
+            client_ip_fallback: None,
+            cors: None,
             method: request.method.as_str(),
             path: request.uri.path(),
             route_id,
