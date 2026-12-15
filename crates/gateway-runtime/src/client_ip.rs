@@ -2,6 +2,7 @@
 //! trusted proxy reported in `X-Forwarded-For` or `Forwarded`. Pure: no
 //! socket, unit-tested from header maps.
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv6Addr};
 
 use gateway_config::{CompiledClientIp, ForwardedHeader};
@@ -78,44 +79,99 @@ pub(crate) fn resolve(
     if !config.trusted.contains(peer_ip) {
         return Resolved::peer_only(peer, None);
     }
-    let entries = match config.header {
-        ForwardedHeader::XForwardedFor => xff_entries(headers),
-        ForwardedHeader::Forwarded => match forwarded_elements(headers) {
-            Some(elements) => elements,
-            None => return Resolved::peer_only(peer, Some(Fallback::Malformed)),
+    let walked = match config.header {
+        ForwardedHeader::XForwardedFor => walk(
+            headers,
+            "x-forwarded-for",
+            |line| Some(line.rsplit(|b| *b == b',')),
+            parse_xff_entry,
+            config,
+        ),
+        ForwardedHeader::Forwarded => {
+            let keep = usize::from(config.max_hops) + 1;
+            walk(
+                headers,
+                "forwarded",
+                |line| forwarded_line(line, keep).map(|e| e.into_iter().rev()),
+                parse_forwarded_element,
+                config,
+            )
+        }
+    };
+    match walked {
+        // No header, or only empty values: the peer is the client.
+        Ok(chain) if chain.is_empty() => Resolved::peer_only(peer, None),
+        Ok(chain) => Resolved {
+            client: chain.first().copied(),
+            chain,
+            fallback: None,
+            peer,
         },
-    };
-    // No header, or only empty values: the peer is the client.
-    if entries.iter().all(|e| e.iter().all(|b| is_ows(*b))) {
-        return Resolved::peer_only(peer, None);
+        Err(fallback) => Resolved::peer_only(peer, Some(fallback)),
     }
-    let parse = match config.header {
-        ForwardedHeader::XForwardedFor => parse_xff_entry,
-        ForwardedHeader::Forwarded => parse_forwarded_element,
-    };
+}
+
+/// Walks the lines of header `name` right to left, and each line's entries
+/// right to left (spec §2.5 steps 3 to 6), examining at most `max_hops`
+/// entries. `entries` splits one line, right to left, or returns `None`
+/// when the line cannot be split (an unterminated `Forwarded`
+/// quoted-string). A line left of the stopping point is never split, and
+/// an entry left of it is never parsed, so the walk is O(`max_hops`) lines
+/// and entries.
+///
+/// Returns the chain left to right (the client first), or an empty chain
+/// when the header is absent or holds only empty values.
+fn walk<'h, E>(
+    headers: &'h HMap,
+    name: &str,
+    entries: impl Fn(&'h [u8]) -> Option<E>,
+    parse: fn(&[u8]) -> Option<IpAddr>,
+    config: &CompiledClientIp,
+) -> Result<Vec<IpAddr>, Fallback>
+where
+    E: Iterator<Item = &'h [u8]>,
+{
+    let max_hops = usize::from(config.max_hops);
+    let values = headers.get_all(name);
+    // Every examined entry is pushed or ends the walk, so `chain.len()` is
+    // the number of entries examined.
     let mut chain = Vec::new();
-    for (examined, entry) in entries.iter().rev().enumerate() {
-        if examined == usize::from(config.max_hops) {
-            return Resolved::peer_only(peer, Some(Fallback::TooManyHops));
+    for line in values.iter().rev() {
+        if chain.len() == max_hops {
+            return Err(Fallback::TooManyHops);
         }
-        let Some(ip) = parse(entry) else {
-            return Resolved::peer_only(peer, Some(Fallback::Malformed));
+        let Some(line_entries) = entries(line.as_bytes()) else {
+            return Err(Fallback::Malformed);
         };
-        let ip = ip.to_canonical();
-        chain.push(ip);
-        if !config.trusted.contains(ip) {
-            break;
+        for entry in line_entries {
+            if chain.len() == max_hops {
+                return Err(Fallback::TooManyHops);
+            }
+            let Some(ip) = parse(entry) else {
+                // The first examined entry is empty: the header is "no
+                // header" when every value holds only empty entries.
+                let only_empty = chain.is_empty()
+                    && trim_ows(entry).is_empty()
+                    && values
+                        .iter()
+                        .all(|v| v.as_bytes().iter().all(|b| is_ows(*b) || *b == b','));
+                return if only_empty {
+                    Ok(Vec::new())
+                } else {
+                    Err(Fallback::Malformed)
+                };
+            };
+            let ip = ip.to_canonical();
+            chain.push(ip);
+            if !config.trusted.contains(ip) {
+                chain.reverse();
+                return Ok(chain);
+            }
         }
     }
-    // The last pushed entry is the first untrusted one, or the leftmost
-    // entry when every entry was trusted.
+    // Every entry was trusted: the leftmost one is the client.
     chain.reverse();
-    Resolved {
-        client: chain.first().copied(),
-        chain,
-        fallback: None,
-        peer,
-    }
+    Ok(chain)
 }
 
 fn is_ows(b: u8) -> bool {
@@ -134,16 +190,6 @@ fn trim_ows(mut s: &[u8]) -> &[u8] {
         s = rest;
     }
     s
-}
-
-/// Every `X-Forwarded-For` line joined with `,` in order (RFC 9110 field
-/// combination), split into entries. Nothing is parsed here.
-fn xff_entries(headers: &HMap) -> Vec<&[u8]> {
-    headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .flat_map(|v| v.as_bytes().split(|b| *b == b','))
-        .collect()
 }
 
 /// An `X-Forwarded-For` entry: an IPv4 or IPv6 literal, `[IPv6]`,
@@ -176,37 +222,42 @@ fn port_ok(port: &str) -> bool {
         && port.parse::<u16>().is_ok()
 }
 
-/// Every `Forwarded` line's elements, in order. The whole value is
-/// tokenised to find the element boundaries (a `,` inside a quoted-string
-/// is not one); `None` when a quoted-string is unterminated.
-fn forwarded_elements(headers: &HMap) -> Option<Vec<&[u8]>> {
-    let mut elements = Vec::new();
-    for value in headers.get_all("forwarded").iter() {
-        let bytes = value.as_bytes();
-        let mut start = 0;
-        let mut quoted = false;
-        let mut escaped = false;
-        for (i, b) in bytes.iter().enumerate() {
-            if quoted {
-                if escaped {
-                    escaped = false;
-                } else if *b == b'\\' {
-                    escaped = true;
-                } else if *b == b'"' {
-                    quoted = false;
-                }
-            } else if *b == b'"' {
-                quoted = true;
-            } else if *b == b',' {
-                elements.push(&bytes[start..i]);
-                start = i + 1;
-            }
+/// One `Forwarded` line's rightmost `keep` elements, left to right. The
+/// whole line is tokenised to find the element boundaries (a `,` inside a
+/// quoted-string is not one); `None` when a quoted-string is unterminated.
+/// Lines are tokenised one at a time, so a broken line sent by the client
+/// does not affect a line a proxy appended to its right.
+fn forwarded_line(line: &[u8], keep: usize) -> Option<VecDeque<&[u8]>> {
+    let mut elements = VecDeque::with_capacity(keep);
+    let mut push = |element| {
+        if elements.len() == keep {
+            elements.pop_front();
         }
+        elements.push_back(element);
+    };
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, b) in line.iter().enumerate() {
         if quoted {
-            return None;
+            if escaped {
+                escaped = false;
+            } else if *b == b'\\' {
+                escaped = true;
+            } else if *b == b'"' {
+                quoted = false;
+            }
+        } else if *b == b'"' {
+            quoted = true;
+        } else if *b == b',' {
+            push(&line[start..i]);
+            start = i + 1;
         }
-        elements.push(&bytes[start..]);
     }
+    if quoted {
+        return None;
+    }
+    push(&line[start..]);
     Some(elements)
 }
 
@@ -466,6 +517,127 @@ mod tests {
         let garbage = format!("{}, 203.0.113.7", "x".repeat(60_000));
         let r = run("10.0.0.5", "x-forwarded-for", &[&garbage], 1);
         assert_eq!((r.client, r.fallback), (Some(ip("203.0.113.7")), None));
+    }
+
+    /// A prefix of about 1 MiB of empty entries (the HTTP/1 header cap)
+    /// left of the client is never parsed, in both modes; a value of only
+    /// commas is no header.
+    #[test]
+    fn a_prefix_of_empty_entries_that_fills_the_header_cap_is_never_parsed() {
+        let commas = ", ".repeat(520_000);
+        let value = format!("{commas}203.0.113.7");
+        let r = run("10.0.0.5", "x-forwarded-for", &[&value], 10);
+        assert_eq!((r.client, r.fallback), (Some(ip("203.0.113.7")), None));
+        let value = format!("{commas}for=203.0.113.7");
+        let r = run("10.0.0.5", "forwarded", &[&value], 10);
+        assert_eq!((r.client, r.fallback), (Some(ip("203.0.113.7")), None));
+        for name in ["x-forwarded-for", "forwarded"] {
+            let r = run("10.0.0.5", name, &[&commas], 10);
+            assert_eq!(
+                (r.client, r.fallback),
+                (Some(ip("10.0.0.5")), None),
+                "{name}"
+            );
+        }
+    }
+
+    /// `", ,"` holds only empty values, so it is no header; an empty entry
+    /// beside an address is `malformed` once examined.
+    #[test]
+    fn only_empty_entries_are_no_header_but_an_examined_empty_entry_is_malformed() {
+        for value in [", ,", " , ", ","] {
+            let r = xff("10.0.0.5", Some(value));
+            assert_eq!(
+                (r.client, r.fallback),
+                (Some(ip("10.0.0.5")), None),
+                "{value}"
+            );
+            assert_eq!(r.forwarded_for().as_deref(), Some("10.0.0.5"), "{value}");
+        }
+        for value in [
+            "203.0.113.7, , 10.0.0.9",
+            "203.0.113.7, ",
+            ", , 203.0.113.7, ",
+        ] {
+            assert_eq!(
+                xff("10.0.0.5", Some(value)).fallback,
+                Some(Fallback::Malformed),
+                "{value}"
+            );
+        }
+        // Empty entries left of the client are never examined.
+        let r = xff("10.0.0.5", Some(", , 203.0.113.7"));
+        assert_eq!((r.client, r.fallback), (Some(ip("203.0.113.7")), None));
+    }
+
+    /// Owner decision B: each `Forwarded` line is tokenised on its own,
+    /// right to left, and a line left of the stopping point never is.
+    #[test]
+    fn forwarded_lines_are_tokenised_separately_from_the_right() {
+        let fwd = |lines: &[&str], max_hops| run("10.0.0.5", "forwarded", lines, max_hops);
+        // A client's broken line, then the proxy's own line: the real client.
+        let r = fwd(&["for=\"x", "for=198.51.100.9"], 2);
+        assert_eq!((r.client, r.fallback), (Some(ip("198.51.100.9")), None));
+        assert_eq!(r.forwarded_for().as_deref(), Some("198.51.100.9, 10.0.0.5"));
+        let r = fwd(&["for=\"x", "for=198.51.100.9, for=10.0.0.9"], 2);
+        assert_eq!(r.chain, [ip("198.51.100.9"), ip("10.0.0.9")]);
+        // The proxy appends on the same line: that line cannot be tokenised.
+        for lines in [
+            &["for=\"x, for=198.51.100.9"][..],
+            &["for=203.0.113.1", "for=\"x, for=198.51.100.9"][..],
+            &["for=198.51.100.9", "for=10.0.0.9, for=\"x"][..],
+        ] {
+            let r = fwd(lines, 2);
+            assert_eq!(
+                (r.client, r.fallback),
+                (Some(ip("10.0.0.5")), Some(Fallback::Malformed)),
+                "{lines:?}"
+            );
+        }
+        // Broken and unparsable lines left of an untrusted hop are never read.
+        let r = fwd(
+            &[
+                "for=\"x",
+                "for=unknown;;",
+                "for=6.6.6.6, for=203.0.113.7;proto=https",
+            ],
+            2,
+        );
+        assert_eq!((r.client, r.fallback), (Some(ip("203.0.113.7")), None));
+        // max_hops across lines: every examined hop trusted and more remain.
+        let r = fwd(&["for=203.0.113.7", "for=10.0.0.8", "for=10.0.0.9"], 2);
+        assert_eq!(
+            (r.client, r.fallback),
+            (Some(ip("10.0.0.5")), Some(Fallback::TooManyHops))
+        );
+        let r = fwd(&["for=\"x", "for=10.0.0.8", "for=10.0.0.9"], 2);
+        assert_eq!(
+            r.fallback,
+            Some(Fallback::TooManyHops),
+            "a broken line left of max_hops is never read"
+        );
+        let r = fwd(
+            &[
+                "for=203.0.113.7, for=10.0.0.7",
+                "for=10.0.0.8, for=10.0.0.9",
+            ],
+            3,
+        );
+        assert_eq!(r.fallback, Some(Fallback::TooManyHops));
+        // Exactly max_hops trusted hops across lines: the leftmost is the client.
+        let r = fwd(&["for=10.0.0.8", "for=10.0.0.9"], 2);
+        assert_eq!((r.client, r.fallback), (Some(ip("10.0.0.8")), None));
+        // Existing rules hold per line: case-insensitive `for`, quoted
+        // strings, a mapped address canonicalised, repeated `for` malformed.
+        let r = fwd(&["FOR=\"[::ffff:10.0.0.8]\"", "For=\"10.0.0.9:80\""], 2);
+        assert_eq!(r.chain, [ip("10.0.0.8"), ip("10.0.0.9")]);
+        for bad in ["for=_obf", "for=unknown", "for=10.0.0.8;for=10.0.0.9"] {
+            assert_eq!(
+                fwd(&["for=203.0.113.7", bad], 2).fallback,
+                Some(Fallback::Malformed),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
