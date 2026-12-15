@@ -96,7 +96,7 @@ export function GatewayTable({ runtime }: { runtime: RuntimeSnapshot | null }) {
             <tbody>
               {shown.map((row) => (
                 <tr key={row.id}>
-                  <th scope="row">
+                  <th scope="row" className={styles.nameCell}>
                     <span className={styles.identity}>
                       <span className={styles.identityIcon} aria-hidden="true">
                         <Server />

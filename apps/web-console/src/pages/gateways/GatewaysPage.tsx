@@ -10,6 +10,7 @@ import view from '../../ui/DataView.module.css';
 import { PageHeader } from '../../ui/PageHeader';
 import { ProblemLine } from '../configuration/ApplyResultCard';
 import { GatewayTable, NewGatewayButton } from './GatewayTable';
+import styles from './shared/Shared.module.css';
 
 const t = strings.gateways;
 const r = strings.runtime;
@@ -186,7 +187,7 @@ export function GatewaysPage() {
           </>
         }
       />
-      <div className={view.stack}>
+      <div className={styles.pageStack}>
         <GatewayTable runtime={snapshot} />
         {below}
       </div>

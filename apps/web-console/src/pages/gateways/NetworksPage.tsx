@@ -111,7 +111,7 @@ export function NetworksPage() {
               <tbody>
                 {rows.map((network) => (
                   <tr key={network.id}>
-                    <th scope="row">
+                    <th scope="row" className={styles.nameCell}>
                       <span className={styles.identity}>
                         <span className={styles.identityIcon} aria-hidden="true">
                           <NetworkIcon />
