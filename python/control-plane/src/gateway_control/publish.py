@@ -3,14 +3,15 @@
 `PUT .../draft` is a compare-and-set on the draft version. `POST .../publish` runs in one
 transaction: lock the set row, check the generation (`If-Match`), the draft version, that the exact
 content passed `gatewayd check` with the running gatewayd version, that it differs from the current
-revision, then insert the revision, its audit row and its outbox row (with NOTIFY) and commit.
+revision, then insert the revision, its rollout (C3 §4.2), its audit row and its outbox row (with
+NOTIFY) and commit. `rollout.mode = "immediate"` skips the canary and needs admin (C3 §7.2).
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import psycopg
@@ -19,12 +20,15 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from gateway_control.audit import audited, write
+from gateway_control.logs import log
 from gateway_control.problems import Problem, if_match_of, parse_if_match, read_json
-from gateway_control.rbac import SetAccess, set_access
+from gateway_control.rbac import SetAccess, forbidden, meets, set_access
 from gateway_control.services import get_services
 from gateway_control.store import drafts as drafts_store
 from gateway_control.store import outbox as outbox_store
 from gateway_control.store import revisions as revisions_store
+from gateway_control.store import rollouts as rollouts_store
+from gateway_control.store import set_policies as policies_store
 from gateway_control.store import sets as sets_store
 from gateway_control.store import validations as validations_store
 from gateway_control.store.drafts import MAX_DOCUMENT_BYTES, canonical_bytes, sha256_hex
@@ -106,10 +110,16 @@ async def put_draft(request: Request, access: SetAccess = Depends(set_access("ed
     return JSONResponse(body_out, headers={"ETag": f'"{draft.version}"'})
 
 
+class RolloutOption(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["canary", "immediate"] = "canary"
+
+
 class PublishBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     # Strict: the version the publisher reviewed is a JSON integer, not "1", 1.0 or true.
     draft_version: int = Field(ge=0, strict=True)
+    rollout: RolloutOption | None = None
 
 
 async def before_commit(conn: Connection, set_id: UUID, generation: int) -> None:
@@ -124,7 +134,12 @@ async def publish(request: Request, access: SetAccess = Depends(set_access("publ
     async with audited(services.db, entry):
         expected_generation = parse_if_match(if_match_of(request))
         body = await read_json(request, PublishBody)
+        requested_mode = body.rollout.mode if body.rollout is not None else "canary"
         entry.details["draft_version"] = body.draft_version
+        if body.rollout is not None:
+            entry.details["rollout_mode"] = requested_mode
+        if requested_mode == "immediate" and not meets(access.role, "admin"):
+            raise forbidden("admin")  # skipping every canary is an admin's call (C3 §2.3 item 2)
         async with services.db.connection() as conn, conn.transaction():
             # Explicit, so a server default of REPEATABLE READ or SERIALIZABLE cannot make the reads
             # below use a snapshot from before the set lock was granted.
@@ -152,19 +167,54 @@ async def publish(request: Request, access: SetAccess = Depends(set_access("publ
             latest = await revisions_store.latest(conn, set_id)
             if latest is not None and latest.content_sha256.hex() == sha:
                 raise Problem(409, "no_changes", "The draft equals the current revision.")
+            policy = await policies_store.get(conn, set_id)
             revision = await revisions_store.insert(
-                conn, set_id, generation + 1, bytes.fromhex(sha), draft.document, access.caller.subject, draft.version
+                conn, set_id, generation + 1, bytes.fromhex(sha), draft.document, access.caller.subject, draft.version,
+                max_stale_seconds=policy.max_stale_seconds,
             )
-            # The generation goes only on the row committed with the revision; if the commit fails,
-            # the `error` row written by `audited` does not name a generation that does not exist.
-            await write(conn, replace(entry, details={**entry.details, "generation": revision.generation}), "ok")
+            rollout, superseded = await rollouts_store.create(
+                conn, set_id, revision.generation, requested_mode=requested_mode, actor=access.caller.subject,
+                soak_seconds=policy.canary_soak_seconds,
+            )
+            # The generation and the rollout go only on the row committed with them; if the commit
+            # fails, the `error` row written by `audited` does not name what does not exist.
+            committed = {**entry.details, **rollout_details(revision.generation, rollout, superseded)}
+            await write(conn, replace(entry, details=committed), "ok")
             await outbox_store.insert(conn, set_id, revision.generation)
             await before_commit(conn, set_id, revision.generation)
+    log_rollout_created(rollout)
     location = f"/api/v1/deployment-sets/{set_id}/revisions/{revision.generation}"
+    summary = {**rollout_summary(rollout), "cohort_size": len(rollout.cohort), "soak_seconds": rollout.soak_seconds}
     return JSONResponse(
-        revision_json(revision),
+        {**revision_json(revision), "rollout": summary},
         status_code=201,
         headers={"Location": location, "ETag": f'"{revision.generation}"'},
+    )
+
+
+def rollout_details(generation: int, rollout: rollouts_store.Rollout, superseded: UUID | None) -> dict[str, Any]:
+    """Audit details of a publish or rollback committed with its rollout (C3 §7.4)."""
+    return {
+        "generation": generation,
+        "rollout_id": str(rollout.id),
+        "rollout_mode": rollout.mode,
+        "superseded_rollout_id": str(superseded) if superseded is not None else None,
+    }
+
+
+def rollout_summary(rollout: rollouts_store.Rollout) -> dict[str, Any]:
+    return {"id": str(rollout.id), "mode": rollout.mode, "state": rollout.state}
+
+
+def log_rollout_created(rollout: rollouts_store.Rollout) -> None:
+    log(
+        "rollout_created",
+        set_id=rollout.set_id,
+        rollout_id=rollout.id,
+        mode=rollout.mode,
+        state=rollout.state,
+        target_generation=rollout.target_generation,
+        cohort_size=len(rollout.cohort),
     )
 
 
@@ -176,6 +226,9 @@ def revision_json(revision: revisions_store.Revision) -> dict[str, Any]:
         "draft_version": revision.draft_version,
         "published_by": revision.published_by,
         "published_at": utc_iso(revision.published_at),
+        "kind": revision.kind,
+        "rollback_of": revision.rollback_of,
+        "max_stale_seconds": revision.max_stale_seconds,
     }
     if revision.document is not None:
         body["document"] = json.loads(revision.document)

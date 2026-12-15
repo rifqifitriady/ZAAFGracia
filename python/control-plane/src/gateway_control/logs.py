@@ -41,6 +41,15 @@ FIELDS = (
     "error_codes",
     "count",
     "port",
+    # C3 rollouts
+    "rollout_id",
+    "mode",
+    "state",
+    "target_generation",
+    "cohort_size",
+    "from",
+    "to",
+    "open",
 )
 
 
