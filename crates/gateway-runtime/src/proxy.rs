@@ -178,6 +178,7 @@ impl ProxyHttp for GatewayProxy {
             &session.req_header().headers,
         );
         let client = resolved.client;
+        let fallback = resolved.fallback.is_some();
         ctx.client = Some(resolved);
 
         // 2. Admission, header size, dot segments.
@@ -209,6 +210,12 @@ impl ProxyHttp for GatewayProxy {
             .routes
             .iter()
             .position(|r| std::ptr::eq(r, route));
+
+        // 5. ip_access: every bound policy must admit the client (§2.6).
+        if !route.ip_access.iter().all(|p| p.admits(client, fallback)) {
+            ctx.policy_outcome = Some(PolicyOutcome::IpDenied);
+            return respond(session, ctx, 403, "ip_denied").await;
+        }
 
         // 7. Stream and deadline setup, declared body limit.
         if let Some(route_limit) = route.max_body_bytes {
