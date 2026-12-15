@@ -102,13 +102,21 @@ pub enum Step {
     Reply(proto::ApplyResult),
 }
 
-/// The node's fencing state: the active revision, in memory only.
+/// The node's fencing state (C3 spec §10.3): the floor F (the revision
+/// this process serves, or after a restart the intact cache's revision) and
+/// whether a revision of this process serves.
 pub struct Fencing {
     node_id: String,
     capabilities: Vec<String>,
     runtime_version: String,
-    active: Option<RevisionKey>,
+    floor: Option<RevisionKey>,
+    serving: bool,
 }
+
+/// `attempted_snapshot_id` is cut to this many characters (review N-7).
+pub const MAX_ATTEMPTED_CHARS: usize = 128;
+/// Room for the `NodeMessage` field header around an `ApplyResult`.
+const FRAME_SLACK: usize = 16;
 
 fn result(
     node_id: &str,
@@ -117,9 +125,9 @@ fn result(
     active: Option<&RevisionKey>,
     errors: &[ApplyFailure],
 ) -> proto::ApplyResult {
-    proto::ApplyResult {
+    let mut reply = proto::ApplyResult {
         node_id: node_id.to_string(),
-        attempted_snapshot_id: attempted.to_string(),
+        attempted_snapshot_id: attempted.chars().take(MAX_ATTEMPTED_CHARS).collect(),
         status: if ack {
             ApplyStatus::Ack
         } else {
@@ -127,7 +135,14 @@ fn result(
         } as i32,
         active_revision: active.map(RevisionKey::to_proto),
         errors: errors_to_proto(errors),
+    };
+    // Review N-7: trailing errors go until the message fits the encode cap,
+    // so a NACK is never refused by the client's own transport.
+    while !reply.errors.is_empty() && prost::Message::encoded_len(&reply) + FRAME_SLACK > ENCODE_CAP
+    {
+        reply.errors.pop();
     }
+    reply
 }
 
 fn fence_failure(code: &'static str) -> ApplyFailure {
@@ -158,12 +173,30 @@ impl Fencing {
             node_id: node_id.to_string(),
             capabilities,
             runtime_version: runtime_version.to_string(),
-            active: None,
+            floor: None,
+            serving: false,
         }
     }
 
+    /// Starts from the intact cache's revision (C3 spec §10.4 step 1): it
+    /// fences, but nothing serves it yet.
+    pub fn with_floor(mut self, floor: Option<RevisionKey>) -> Self {
+        self.floor = floor;
+        self
+    }
+
+    /// The revision this process serves: what Hello and every ApplyResult
+    /// report. Never the persisted floor alone.
     pub fn active(&self) -> Option<&RevisionKey> {
-        self.active.as_ref()
+        self.floor.as_ref().filter(|_| self.serving)
+    }
+
+    pub fn floor(&self) -> Option<&RevisionKey> {
+        self.floor.as_ref()
+    }
+
+    pub fn is_serving(&self) -> bool {
+        self.serving
     }
 
     /// Envelope checks (including the 4 MiB cap), then fencing, then the
@@ -186,13 +219,13 @@ impl Fencing {
                 ));
             }
         };
-        match fence::decide(self.active(), &verified.revision) {
+        match fence::decide(self.floor(), self.serving, &verified.revision) {
             Fence::Duplicate => {
                 Step::Reply(result(&self.node_id, &attempted, true, self.active(), &[]))
             }
             Fence::Reject(code) => {
                 if code == GENERATION_CONFLICT {
-                    let active = self.active().map(RevisionKey::sha_hex);
+                    let active = self.floor().map(RevisionKey::sha_hex);
                     events(
                         EventLevel::Error,
                         "generation_conflict",
@@ -207,7 +240,17 @@ impl Fencing {
                     &[fence_failure(code)],
                 ))
             }
-            Fence::Accept => {
+            Fence::Accept | Fence::Moved => {
+                if self
+                    .floor()
+                    .is_some_and(|f| f.source_id != verified.revision.source_id)
+                {
+                    events(
+                        EventLevel::Warn,
+                        "source_changed",
+                        json!({ "snapshot_id": attempted, "from": self.floor().map(|f| f.source_id.clone()), "to": verified.revision.source_id }),
+                    );
+                }
                 let missing = envelope::missing_capabilities(
                     &verified.required_capabilities,
                     &self.capabilities,
@@ -228,7 +271,7 @@ impl Fencing {
     }
 
     /// Records the pipeline's outcome; only an applied snapshot moves the
-    /// active revision.
+    /// floor, and from then on this process serves.
     pub fn on_outcome(
         &mut self,
         revision: &RevisionKey,
@@ -237,7 +280,8 @@ impl Fencing {
         let id = &revision.snapshot_id;
         match outcome {
             ApplyOutcome::Applied => {
-                self.active = Some(revision.clone());
+                self.floor = Some(revision.clone());
+                self.serving = true;
                 result(&self.node_id, id, true, self.active(), &[])
             }
             ApplyOutcome::Rejected(errors) => {
@@ -1104,6 +1148,108 @@ mod tests {
             panic!()
         };
         assert_eq!(hello.active_revision.unwrap().epoch, "4");
+    }
+
+    fn key_of(epoch: u64, generation: u64, payload: &[u8]) -> RevisionKey {
+        verify_ok_at(epoch, generation, payload).revision
+    }
+
+    fn verify_ok_at(epoch: u64, generation: u64, payload: &[u8]) -> VerifiedSnapshot {
+        envelope::verify(snapshot(epoch, generation, payload), "0.2.0").unwrap()
+    }
+
+    #[test]
+    fn a_persisted_floor_fences_but_is_not_reported_until_it_serves() {
+        let (events, _) = events();
+        let floor = key_of(2, 7, b"{}");
+        let mut fencing = fencing().with_floor(Some(floor.clone()));
+        assert!(fencing.active().is_none());
+        let Some(node_message::Payload::Hello(hello)) = fencing.hello().payload else {
+            panic!()
+        };
+        assert!(
+            hello.active_revision.is_none(),
+            "an unserved floor is not reported"
+        );
+        // Rows 3, 5, 7 against the floor.
+        let stale = reply(fencing.on_snapshot(snapshot(2, 6, b"{}"), &events));
+        assert_eq!(stale.errors[0].code, fence::GENERATION_STALE);
+        assert!(stale.active_revision.is_none());
+        let epoch = reply(fencing.on_snapshot(snapshot(1, 9, b"{}"), &events));
+        assert_eq!(epoch.errors[0].code, fence::EPOCH_STALE);
+        let conflict = reply(fencing.on_snapshot(snapshot(2, 7, b"[]"), &events));
+        assert_eq!(conflict.errors[0].code, GENERATION_CONFLICT);
+        // Row 6b: the persisted revision itself is applied, not ACKed.
+        let same = verified(fencing.on_snapshot(snapshot(2, 7, b"{}"), &events));
+        assert_eq!(same.revision, floor);
+        fencing.on_outcome(&same.revision, &ApplyOutcome::Applied);
+        assert!(fencing.is_serving());
+        // Row 6a once serving.
+        let duplicate = reply(fencing.on_snapshot(snapshot(2, 7, b"{}"), &events));
+        assert_eq!(duplicate.status, ApplyStatus::Ack as i32);
+        assert_eq!(duplicate.active_revision.unwrap().generation, 7);
+    }
+
+    pub(crate) const OTHER_SET: &str = "0b9e8f3a-6c1d-4e2f-8a7b-5c4d3e2f1a0b";
+
+    /// A valid snapshot of another deployment set (a moved node).
+    pub(crate) fn other_set(epoch: u64, generation: u64) -> proto::Snapshot {
+        let mut other = snapshot(epoch, generation, b"{}");
+        other.deployment_set_id = OTHER_SET.into();
+        let revision = other.revision.as_mut().unwrap();
+        revision.source_id = format!("control-plane:{OTHER_SET}");
+        revision.snapshot_id = format!("{OTHER_SET}/{epoch}/{generation}");
+        other
+    }
+
+    #[test]
+    fn another_source_is_accepted_before_serving_and_refused_after() {
+        let (events, seen) = events();
+        let other = other_set(1, 1);
+        let moved = fencing().with_floor(Some(key_of(2, 7, b"{}")));
+        assert!(matches!(
+            moved.on_snapshot(other.clone(), &events),
+            Step::Apply(_)
+        ));
+        let seen_now = seen.lock().unwrap().clone();
+        assert_eq!(seen_now.len(), 1);
+        assert_eq!(
+            (seen_now[0].0, seen_now[0].1.as_str()),
+            (EventLevel::Warn, "source_changed")
+        );
+        assert_eq!(seen_now[0].2["to"], format!("control-plane:{OTHER_SET}"));
+        let mut serving = fencing();
+        let v = verified(serving.on_snapshot(snapshot(2, 7, b"{}"), &events));
+        serving.on_outcome(&v.revision, &ApplyOutcome::Applied);
+        let refused = reply(serving.on_snapshot(other, &events));
+        assert_eq!(refused.errors[0].code, fence::SOURCE_CHANGED);
+    }
+
+    #[test]
+    fn an_apply_result_is_cut_to_fit_the_encode_cap() {
+        let long = "x".repeat(300);
+        let errors: Vec<ApplyFailure> = (0..envelope::MAX_ERRORS)
+            .map(|i| {
+                ApplyFailure::new(
+                    "INVALID_VALUE",
+                    format!("/spec/routes/{i}"),
+                    "\u{1F600}".repeat(600),
+                )
+            })
+            .collect();
+        let nack = result("edge-1", &long, false, None, &errors);
+        assert_eq!(
+            nack.attempted_snapshot_id.chars().count(),
+            MAX_ATTEMPTED_CHARS
+        );
+        assert!(prost::Message::encoded_len(&nack) + FRAME_SLACK <= ENCODE_CAP);
+        assert!(!nack.errors.is_empty() && nack.errors.len() < envelope::MAX_ERRORS);
+        assert_eq!(
+            nack.errors[0].pointer, "/spec/routes/0",
+            "the first errors are kept"
+        );
+        let small = result("edge-1", "s/1/1", false, None, &errors[..3]);
+        assert_eq!(small.errors.len(), 3);
     }
 
     #[test]
