@@ -144,8 +144,11 @@ def test_a_limit_counts_from_the_last_contact_across_a_restart(
     wait_for(lambda: node.ready()[0] == 200, 20, "ready from the cache")
     assert get(port).status_code == 200
     wait_for(lambda: get(port).status_code == 503, 25, "503 config_stale")
-    # The gate closes at the limit itself, not before and not noticeably after.
-    assert -1 <= time.monotonic() - deadline <= 10
+    # The gate closes at the limit itself (10 s after the crafted contact) and the answer is seen
+    # within the spec's 10-15 s window (§16.2): at most 5 s past the deadline.
+    late = time.monotonic() - deadline
+    print(f"config_stale seen {late:+.2f} s after the deadline")  # shown by -s / -rP
+    assert -1 <= late <= 5, f"config_stale seen {late:+.2f} s after the deadline"
     assert_config_stale(get(port))
     assert node.ready() == (503, {"ready": False, "reasons": ["snapshot_stale"]})
     # The monitor thread logs the transition on its next 1 s tick.

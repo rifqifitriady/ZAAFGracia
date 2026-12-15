@@ -115,13 +115,18 @@ def run_outage(
 ) -> None:
     set_a, set_b = cp.create_set("outage-a"), cp.create_set("outage-b")
     # C3a's set policy (spec §7.1): both fields are required; the limit is stored on the next revision.
-    policy = cp.call("GET", f"/deployment-sets/{set_b}/policy").json()
+    policy_path = f"/deployment-sets/{set_b}/policy"
+    got = cp.call("GET", policy_path)
+    if got.status_code != 200:
+        raise AssertionError(f"GET {policy_path} -> {got.status_code}: {got.text}")
+    policy = got.json()
     updated = cp.call(
-        "PUT", f"/deployment-sets/{set_b}/policy",
+        "PUT", policy_path,
         json={"canary_soak_seconds": policy["canary_soak_seconds"], "max_stale_seconds": LIMIT},
         headers={"If-Match": f'"{policy["version"]}"'},
     )
-    assert updated.status_code == 200, updated.text
+    if updated.status_code != 200:
+        raise AssertionError(f"PUT {policy_path} -> {updated.status_code}: {updated.text}")
     cp.register("edge-a", set_a)
     cp.register("edge-b", set_b)
     a = ManagedNode(ca, "edge-a", cp.port, env={"SSL_CERT_FILE": str(ca.ca_file)})

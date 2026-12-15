@@ -16,7 +16,9 @@ on:
 
 concurrency:
   group: nightly-${{ github.ref }}
-  cancel-in-progress: false
+  # A newer push to a pull request cancels the older 45-minute run; scheduled and manual runs are
+  # never cancelled.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
