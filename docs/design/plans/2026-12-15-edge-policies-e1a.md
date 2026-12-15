@@ -29,8 +29,8 @@
   - `SCHEMA_VIOLATION`: `must contain at least 1 item(s)` / `must contain at most 1000 item(s)` (new `Checker::max_items`); `must set allow, deny or both` at the policy; `must be between 1 and 10` at `/max_hops`; `must be an IPv4 or IPv6 address or CIDR range` (pattern or length); `must be a lowercase HTTP header name`; `items must be unique`.
   - `INVALID_VALUE`: `must be an IPv4 or IPv6 address or CIDR range` (does not parse, prefix too long); `address bits beyond the prefix length must be zero`; `write IPv4-mapped addresses as IPv4`; `trusting every address would let any client choose its IP; list the proxies' ranges` (`/0` in `trusted_proxies`); `must be an origin such as https://app.example.com (scheme, host, optional port, no path), or *` at `/allow_origins/{j}`; `* must be the only origin`; `credentials cannot be allowed for the * origin; list the origins` at `/allow_credentials`.
   - `CONFLICTING_POLICIES` at `/spec/routes/{r}/policy_ids`: `a route can bind at most one CORS policy`.
-- **Client IP resolution** (spec §2.5): every address, the peer included, is normalised with `to_canonical()` before any comparison, log or header, also without `client_ip` (owner, §8.4 item 2). Untrusted peers' `X-Forwarded-For` and `Forwarded` are ignored and removed. Walk right to left, at most `max_hops` entries; entries left of the stopping point are never parsed (except `Forwarded` tokenisation). Fallback `malformed` or `too_many_hops`: client = peer, counted and logged, no event line. A fallback client never matches an `allow` list (still checked against `deny`). The upstream always gets one `x-forwarded-for`: `client, chain…, peer` when a chain was resolved from a trusted peer, else `peer`; never `Forwarded`.
-- **`ip_access`** (spec §2.6): after route match, for each bound policy in `policy_ids` order; refused if in `deny`, or `allow` non-empty and the client not in it (or a fallback client); no client IP (non-IP socket) is refused; several policies intersect. Refusal: 403 `{code: "ip_denied", request_id}`, `cache-control: no-store`, CORS headers per §3.4, `policy: "ip_denied"` in the log. Never an identity.
+- **Client IP resolution** (spec §2.5): every address, the peer included, is normalised with `to_canonical()` before any comparison, log or header, also without `client_ip` (owner, §8.4 item 2). Untrusted peers' `X-Forwarded-For` and `Forwarded` are ignored and removed. Walk right to left, at most `max_hops` entries; entries left of the stopping point are never parsed. `Forwarded` is tokenised one line at a time, lines right to left; a line left of the stopping point is never tokenised (owner decision B, spec §8.4 item 9). Fallback `malformed` or `too_many_hops`: client = peer, counted and logged, no event line. A fallback client is refused by every `ip_access` policy, deny-only included (owner decision A, spec §8.4 item 9). The upstream always gets one `x-forwarded-for`: `client, chain…, peer` when a chain was resolved from a trusted peer, else `peer`; never `Forwarded`.
+- **`ip_access`** (spec §2.6): after route match, for each bound policy in `policy_ids` order; refused if in `deny`, or `allow` non-empty and the client not in it; a fallback client and no client IP (non-IP socket) are refused by every policy, deny-only included; several policies intersect. Refusal: 403 `{code: "ip_denied", request_id}`, `cache-control: no-store`, CORS headers per §3.4, `policy: "ip_denied"` in the log. Never an identity.
 - **CORS** (spec §3.4): a preflight is `OPTIONS` + `Origin` + an `Access-Control-Request-Method` naming one of the nine methods; the route is selected with ACRM as the method. If that route binds `cors`, the gateway answers after `ip_access`: allowed → **204** with `Access-Control-Allow-Origin` (normalised configured origin or `*`), `-Allow-Methods`, `-Allow-Headers` (only when non-empty), `-Allow-Credentials: true` (only with credentials), `-Max-Age` (only when set), `Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers`, `x-request-id`, no body, no `content-length`; otherwise **403** `cors_preflight_denied` with no `Access-Control-*` and the same `Vary`. Never forwarded; no JWT, rate limit or Lua; no token spent; the connection is kept alive only when the preflight declared no body. Otherwise the request is an ordinary `OPTIONS`.
 - **Actual requests on a `cors` route:** on every final response (status ≥ 200), upstream or gateway-generated, upstream `access-control-*` headers are removed; with an allowed origin `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials: true` (with credentials) and `Access-Control-Expose-Headers` (when non-empty) are set; `Origin` is merged into `Vary` (appended unless already listed case-insensitively or `Vary: *`; never replacing it), with or without an `Origin`. Responses before route match (503 `overloaded`, 431, 400 `bad_request`, 404 `no_route`) have no CORS headers. Routes without `cors` are unchanged.
 - **Error codes:** 403 `ip_denied`; 403 `cors_preflight_denied`; 204 for an allowed preflight (error null). No new config code.
@@ -5429,6 +5429,8 @@ normalised (IPv4-mapped written as IPv4)."
 
 - [ ] **Step 1: Write the failing tests**
 
+`tests/integration/test_client_ip.py` already holds this task's two `allow_list` tests, deselected in Task 4: `test_untrusted_peer_cannot_spoof_xff_into_an_allow_list` and `test_forced_fallback_is_denied_by_allow_lists`. Do not change them. Since the Task 4 fix wave (owner decisions A and B, spec §8.4 item 9), `test_forced_fallback_is_denied_by_allow_lists` expects 403 `ip_denied` for a forced fallback under an allow list, and under a deny-only policy that does not list the proxy, in both header modes.
+
 Create `tests/integration/test_ip_access.py`:
 
 ```python
@@ -5538,6 +5540,12 @@ def test_empty_allow_admits_everyone_not_denied(start_gateway, echo, port):
     assert_ip_denied(send(gw, "/api/x", [("x-forwarded-for", "2001:db8::5")]))
     # An IPv4-mapped client is compared as IPv4.
     assert_ip_denied(send(gw, "/api/x", [("x-forwarded-for", "::ffff:192.0.2.5")]))
+    # A forced fallback (malformed or too_many_hops) is refused by a
+    # deny-only policy too, although the proxy 127.0.0.1 is not denied.
+    for value in ("unknown", "192.0.2.5, _hidden", "192.0.2.5, 127.0.0.8, 127.0.0.9"):
+        assert_ip_denied(send(gw, "/api/fallback", [("x-forwarded-for", value)]))
+    line = log_line(gw, "/api/fallback")
+    assert (line["client_ip"], line["client_ip_fallback"], line["policy"]) == ("127.0.0.1", "malformed", "ip_denied")
 
 
 def test_two_policies_are_an_intersection(start_gateway, echo, port):
@@ -5555,7 +5563,7 @@ export OPENSSL_DIR="$(brew --prefix openssl@3)" OPENSSL_NO_VENDOR=1 CMAKE=/opt/h
 cargo build --release --locked -p gatewayd
 $PY -m pytest tests/integration/test_ip_access.py tests/integration/test_client_ip.py -q
 ```
-Expected: failures such as `assert 200 == 403` in `test_ipv4_allow_and_deny`, `test_deny_wins_over_allow`, `test_two_policies_are_an_intersection`, `test_untrusted_peer_cannot_spoof_xff_into_an_allow_list` and `test_forced_fallback_is_denied_by_allow_lists` (the policies parse and compile since Task 1 but nothing enforces them yet).
+Expected: failures such as `assert 200 == 403` in `test_ipv4_allow_and_deny`, `test_deny_wins_over_allow`, `test_empty_allow_admits_everyone_not_denied`, `test_two_policies_are_an_intersection`, `test_untrusted_peer_cannot_spoof_xff_into_an_allow_list` and `test_forced_fallback_is_denied_by_allow_lists` (the policies parse and compile since Task 1 but nothing enforces them yet).
 
 - [ ] **Step 3: Implement**
 
@@ -5617,7 +5625,8 @@ git add crates/gateway-runtime/src/proxy.rs \
 git commit -m "feat(runtime): enforce ip_access policies with 403 ip_denied
 
 Deny wins, an empty allow list admits everyone not denied, several
-policies intersect, and a fallback client never matches an allow list."
+policies intersect, and a fallback client is refused by every policy,
+deny-only included."
 ```
 
 
@@ -10416,9 +10425,9 @@ Without `client_ip` on a listener, the client is the TCP peer, and any `X-Forwar
 ```
 
 - `trusted_proxies` (1–1000 IPv4 or IPv6 addresses or CIDR ranges) lists the peers allowed to report the client. `/0` is refused: it would let any client choose its address. List only proxies that **append** to `X-Forwarded-For` (or `Forwarded`); a proxy that passes a client's header on unchanged lets that client choose its address.
-- `header` is `x_forwarded_for` (default) or `forwarded` (RFC 7239 `for=` parameters).
+- `header` is `x_forwarded_for` (default) or `forwarded` (RFC 7239 `for=` parameters). Each `Forwarded` line is read on its own, from the last line back.
 - `max_hops` (1–10, default 1) is the largest number of header entries examined: the trusted proxies a request may pass besides the peer.
-- Only when the peer is trusted is the header read. It is walked from the right; the first entry not in `trusted_proxies` is the client. Entries to its left are never parsed. If every examined entry is trusted and none remain, the leftmost is the client.
+- Only when the peer is trusted is the header read. It is walked from the right; the first entry not in `trusted_proxies` is the client. Entries to its left are never parsed, and a `Forwarded` line wholly to its left is never read. If every examined entry is trusted and none remain, the leftmost is the client.
 - A malformed examined entry, or `max_hops` trusted entries with more remaining, is a fallback: the client is the peer, `gatewayd_client_ip_fallbacks_total{listener,reason}` counts it and the access-log line has `client_ip_fallback`. No event line is written per request.
 - The upstream always receives exactly one `X-Forwarded-For`: `client, proxies…, peer` when the chain was resolved, else the peer. It never receives `Forwarded`, `X-Forwarded-Host`, `X-Forwarded-Proto` or `X-Real-IP` (emitting them is planned with PROXY protocol, R1).
 - The resolved client is the `client_ip` rate-limit key, the address `ip_access` checks and the access log's `client_ip`. Lua plugins still see the forwarding headers as the client sent them: a plugin must not trust them.
@@ -10434,7 +10443,7 @@ Without `client_ip` on a listener, the client is the TCP peer, and any `X-Forwar
 `allow` and `deny` hold up to 1000 IPv4 or IPv6 addresses or CIDR ranges each; at least one must be non-empty. A range must have its host bits zero (`10.0.0.0/8`, not `10.0.0.1/8`), IPv4-mapped entries must be written as IPv4, and zone ids, brackets and ports are refused. Bound to a route, the policy runs right after route match, before the request body limit, JWT, rate limits and plugins:
 
 - `deny` always wins; an empty `allow` admits everyone not denied; a non-empty `allow` admits only its ranges.
-- A fallback client (see above) never matches `allow`, so an attacker who sends a malformed header through a trusted proxy is refused by an allow list; `deny` still applies to it.
+- A fallback client (see above) is refused by every `ip_access` policy, deny-only included. An attacker who sends a malformed header through a trusted proxy is therefore refused, not checked as the proxy's address.
 - A request without a client IP (a non-IP socket) is refused.
 - Several `ip_access` policies on one route must all admit the request.
 - A refusal is 403 `{"code":"ip_denied","request_id":…}` with `cache-control: no-store`, counted in `gatewayd_ip_denied_total` and logged with `policy: "ip_denied"`.
@@ -10478,7 +10487,7 @@ In the rate-limit bullet, replace `` `client_ip` keys are the full peer address 
 Append these bullets to `## Known limitations`:
 
 ```markdown
-- Client IP trust is per listener and header-based only: PROXY protocol and emitting `Forwarded`, `X-Forwarded-Proto` or `X-Forwarded-Host` upstream are not supported (planned with R1). A trusted proxy that does not append to the header lets the client choose its address, and with `header: forwarded` an unbalanced quoted-string anywhere in the header forces a fallback to the proxy's address.
+- Client IP trust is per listener and header-based only: PROXY protocol and emitting `Forwarded`, `X-Forwarded-Proto` or `X-Forwarded-Host` upstream are not supported (planned with R1). A trusted proxy that does not append to the header lets the client choose its address. With `header: forwarded`, a proxy that appends to the client's own `Forwarded` line, rather than adding a line, lets the client force a fallback with an unbalanced quoted-string. The client is then the proxy's address, for the rate-limit key and the log; every `ip_access` policy refuses it.
 - CORS preflights are answered locally without upstream I/O inside `max_in_flight`, but they are not rate-limited. Origins are exact: no wildcard or regular-expression origins.
 - Lua plugins see the forwarding headers as the client sent them, not the resolved client IP.
 ```
@@ -10559,7 +10568,7 @@ In `docs/ACCEPTANCE_MATRIX.md`, replace the FR-28 row with
 and the FR-34 row with
 
 ```markdown
-| FR-34 | E1 | IPv4/IPv6/CIDR, deny precedence dan trusted proxy chain; client spoof tidak memengaruhi authorization. **Bukti E1a:** unit `crates/gateway-config/src/cidr.rs`, `crates/gateway-runtime/src/client_ip.rs`; E2E `tests/integration/test_ip_access.py` (IPv4, IPv6, deny precedence, allow kosong, interseksi), `tests/integration/test_client_ip.py` (trusted chain, mode `Forwarded`, fallback dihitung, spoof dari peer tidak dipercaya, fallback paksa ditolak allow list, rate-limit key); console `ListenerEditorPage.test.tsx` |
+| FR-34 | E1 | IPv4/IPv6/CIDR, deny precedence dan trusted proxy chain; client spoof tidak memengaruhi authorization. **Bukti E1a:** unit `crates/gateway-config/src/cidr.rs`, `crates/gateway-runtime/src/client_ip.rs`; E2E `tests/integration/test_ip_access.py` (IPv4, IPv6, deny precedence, allow kosong, interseksi), `tests/integration/test_client_ip.py` (trusted chain, mode `Forwarded`, fallback dihitung, spoof dari peer tidak dipercaya, fallback paksa ditolak setiap policy `ip_access`, rate-limit key); console `ListenerEditorPage.test.tsx` |
 ```
 
 - [ ] **Step 8: Final verification**
@@ -10593,8 +10602,8 @@ git commit -m "docs: client IP, IP access and CORS (E1a) with evidence and the v
 
 - **§1 Decisions (E1a rows).** Client IP: Tasks 1 (config) and 4 (runtime). IP access: Tasks 1 and 5. CORS: Tasks 1 and 6. Request order: Tasks 4–6 (`request_filter` steps 1–7 and 13). Console: Tasks 1, 8, 9. Hot reload: Tasks 4 (`a_listener_client_ip_change_is_hot`), 10 and 11. Capabilities: Task 7 and "C2 and capability names". Access log: Tasks 3, 4, 6 and 12.
 - **§2.1–2.4 Shapes, validation, compiled form, cap.** Task 1: every row of the §2.2 table has a parse or compile test; `CidrSet` in `cidr.rs`; `CompiledClientIp`, `CompiledIpAccess`. The cap is a Global Constraint and in the schema.
-- **§2.5 Resolution.** Task 4: every row of the example table is `client_ip::tests::spec_table`; quoted `Forwarded`, several lines, ports, brackets, 10 hops and a 60 KB garbage prefix are unit-tested; `sanitize_forwarding_headers` with the chain; E2E `test_client_ip.py`.
-- **§2.6 `ip_access` evaluation.** Task 1 (`admits`, order, intersection), Task 5 (runtime and E2E), `Native` state in Task 1.
+- **§2.5 Resolution.** Task 4: every row of the example table is `client_ip::tests::spec_table`; quoted `Forwarded`, several lines, `Forwarded` lines tokenised separately (owner decision B), ports, brackets, 10 hops, a 60 KB garbage prefix and a 1 MiB prefix of empty entries are unit-tested; `sanitize_forwarding_headers` with the chain; E2E `test_client_ip.py`.
+- **§2.6 `ip_access` evaluation.** Task 1 (`admits`, order, intersection; a fallback refused by every policy since the Task 4 fix wave), Task 5 (runtime and E2E), `Native` state in Task 1.
 - **§3.1–3.3 CORS config.** Task 1 (origin grammar and normalisation, `*` rules, header names, conflict).
 - **§3.4 Runtime.** Task 6 (preflight detection and re-selection in `select_preflight`, 204/403, never forwarded, keep-alive rule, actual responses, gateway errors, `Vary` merge, routes without `cors` unchanged).
 - **§4 Error codes.** Tasks 5 and 6; README in Task 12.
