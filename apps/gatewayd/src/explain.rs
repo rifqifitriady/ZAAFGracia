@@ -1,4 +1,4 @@
-use gateway_config::{Problem, RequestMeta, select_route};
+use gateway_config::{PreflightDecision, Problem, RequestMeta, select_preflight, select_route};
 use serde_json::{Value, json};
 
 use crate::cli::{ExplainArgs, Output};
@@ -30,10 +30,25 @@ pub fn run(args: &ExplainArgs) -> u8 {
         return exit::USAGE;
     }
 
-    let route = select_route(&config, &request);
+    // A CORS preflight is routed with its Access-Control-Request-Method,
+    // exactly as at runtime (E1 spec §3.4); anything else as given.
+    let preflight = select_preflight(&config, &request);
+    let route = match &preflight {
+        Some(preflight) => Some(preflight.route),
+        None => select_route(&config, &request),
+    };
+    let cors_preflight = preflight.as_ref().map(|p| match &p.decision {
+        PreflightDecision::Allowed { .. } => json!({
+            "policy_id": p.cors.policy_id, "status": 204, "reason": Value::Null,
+        }),
+        PreflightDecision::Denied(denial) => json!({
+            "policy_id": p.cors.policy_id, "status": 403, "reason": denial.as_str(),
+        }),
+    });
     match args.output {
         Output::Json => output::json(&match route {
-            Some(route) => json!({
+            Some(route) => {
+                let mut body = json!({
                 "matched": true,
                 "evaluation_scope": "static-routing-only",
                 "listener_id": route.listener_id,
@@ -47,7 +62,12 @@ pub fn run(args: &ExplainArgs) -> u8 {
                 },
                 "policy_ids": route.policy_ids,
                 "plugin_ids": route.plugin_ids,
-            }),
+                });
+                if let Some(cors_preflight) = cors_preflight {
+                    body["cors_preflight"] = cors_preflight;
+                }
+                body
+            }
             None => json!({
                 "matched": false,
                 "evaluation_scope": "static-routing-only",
@@ -69,6 +89,19 @@ pub fn run(args: &ExplainArgs) -> u8 {
                     route.listener_id,
                     targets.join(", ")
                 );
+                if let Some(p) = &preflight {
+                    match &p.decision {
+                        PreflightDecision::Allowed { .. } => println!(
+                            "CORS preflight answered by the gateway: 204 (policy `{}`)",
+                            p.cors.policy_id
+                        ),
+                        PreflightDecision::Denied(denial) => println!(
+                            "CORS preflight refused: 403, {} (policy `{}`)",
+                            denial.as_str().replace('_', " "),
+                            p.cors.policy_id
+                        ),
+                    }
+                }
                 println!("static routing only: policies and plugins were not evaluated");
             }
             None => println!(

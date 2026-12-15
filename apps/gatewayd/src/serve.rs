@@ -27,7 +27,7 @@ const SIGNAL_UNAVAILABLE: &str = "SIGNAL_UNAVAILABLE";
 const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced.
-const CAPABILITIES: [&str; 12] = [
+const CAPABILITIES: [&str; 15] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -40,6 +40,9 @@ const CAPABILITIES: [&str; 12] = [
     "log_level",
     "total_deadline",
     "upstream_health",
+    "client_ip",
+    "ip_access",
+    "cors",
 ];
 
 /// Access log queue length; entries beyond it are dropped and counted.
