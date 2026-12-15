@@ -534,6 +534,10 @@ pub(crate) fn spawn_with(
         .spawn(move || {
             let mut config = config;
             let startup = std::mem::take(&mut config.startup);
+            let cached_source = startup
+                .cached
+                .as_ref()
+                .map(|cached| cached.revision.source_id.clone());
             let mut client = Client {
                 fencing: Fencing::new(
                     &config.identity.node_id,
@@ -560,6 +564,8 @@ pub(crate) fn spawn_with(
                 pending: None,
                 stream_id: 0,
                 opened: None,
+                cached_source,
+                ruled_out: false,
             };
             // Before the first snapshot serves, the gateway's panic hook
             // exits the process on a panic here (a dead client would strand
@@ -634,13 +640,6 @@ enum Fallback {
 }
 
 impl Fallback {
-    fn source(&self) -> Option<&str> {
-        match self {
-            Fallback::Waiting { snapshot, .. } => Some(&snapshot.revision.source_id),
-            _ => None,
-        }
-    }
-
     /// A permanent NACK of the cache's own source: serve it now.
     fn now(&mut self) {
         if let Fallback::Waiting {
@@ -715,6 +714,14 @@ struct Client {
     /// When the current stream's Hello was answered; `None` between streams.
     opened: Option<Instant>,
     fallback: Fallback,
+    /// The servable cache's source, for the whole process (not only while
+    /// it waits): a control-plane snapshot from any other source rules the
+    /// cache out (fencing row 2a).
+    cached_source: Option<String>,
+    /// Set once another source arrived; never reset. The cache is then no
+    /// longer servable for the rest of the process (C3 spec §10.3 row 2a),
+    /// whatever state the fallback was in.
+    ruled_out: bool,
 }
 
 impl Client {
@@ -991,9 +998,10 @@ impl Client {
     }
 
     /// SIGHUP while nothing serves: a failed cache apply is tried again,
-    /// if the cache is still fresh (C3 spec §10.4 step 4).
+    /// if the cache is still fresh and no other source ruled it out (C3
+    /// spec §10.4 step 4, §10.3 row 2a).
     fn retry_cache(&mut self) {
-        if self.fencing.is_serving() {
+        if self.fencing.is_serving() || self.ruled_out {
             return;
         }
         let Fallback::Failed(snapshot) = std::mem::replace(&mut self.fallback, Fallback::None)
@@ -1019,16 +1027,20 @@ impl Client {
 
     /// A control-plane snapshot that passed the envelope arrived: one from
     /// the cache's own source holds the fallback while it applies; one from
-    /// another source rules the cache out (fencing row 2a).
+    /// another source rules the cache out for good (fencing row 2a), in
+    /// every state of the fallback. A cached apply already in flight cannot
+    /// be called back; `finish_cached` drops it if it fails.
     fn arrived(&mut self, source: &str) {
-        match self.fallback.source() {
-            Some(cached) if cached == source => {
-                if let Fallback::Waiting { held, .. } = &mut self.fallback {
-                    *held = true;
-                }
+        let Some(cached) = self.cached_source.as_deref() else {
+            return;
+        };
+        if cached != source {
+            self.ruled_out = true;
+            if !matches!(self.fallback, Fallback::Applying(_)) {
+                self.fallback = Fallback::None;
             }
-            Some(_) => self.fallback = Fallback::None,
-            None => {}
+        } else if let Fallback::Waiting { held, .. } = &mut self.fallback {
+            *held = true;
         }
     }
 
@@ -1202,7 +1214,8 @@ impl Client {
 
     /// The cache's own outcome: no ApplyResult. Applied: the node serves
     /// it as `active_from_cache` and reconnects at once, so the next Hello
-    /// reports it (C3 spec §10.4 step 3). Failed: logged, kept for SIGHUP.
+    /// reports it (C3 spec §10.4 step 3). Failed: logged, kept for SIGHUP
+    /// unless the cache was ruled out meanwhile.
     fn finish_cached(&mut self, attempt: &Attempt, outcome: &ApplyOutcome) -> Result<(), End> {
         let Fallback::Applying(snapshot) = std::mem::replace(&mut self.fallback, Fallback::None)
         else {
@@ -1229,7 +1242,10 @@ impl Client {
                     "cache_apply_failed",
                     json!({ "error_codes": codes }),
                 );
-                self.fallback = Fallback::Failed(snapshot);
+                // Kept for SIGHUP, unless another source ruled it out.
+                if !self.ruled_out {
+                    self.fallback = Fallback::Failed(snapshot);
+                }
                 Ok(())
             }
         }
@@ -2263,6 +2279,100 @@ mod tests {
         node.event("cache_applied", |_| true).await;
         assert_eq!(node.status.to_json()["state"], "active_from_cache");
         let _ = cp.opened().await;
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    /// `other_set(1, generation)` as a control message.
+    fn moved(generation: u64) -> proto::ControlMessage {
+        proto::ControlMessage {
+            payload: Some(control_message::Payload::Snapshot(tests::other_set(
+                1, generation,
+            ))),
+        }
+    }
+
+    fn moved_id(generation: u64) -> String {
+        format!("{}/1/{generation}", tests::OTHER_SET)
+    }
+
+    /// After the cache was ruled out by another source and nothing serves,
+    /// SIGHUP must not hand the old set's cache to the pipeline: the next
+    /// apply after the reconnect is the control plane's own snapshot.
+    async fn sighup_never_serves_the_old_set(node: &mut Node, cp: &mut FakeCp) {
+        node.handle.reconnect_now();
+        let (stream, _) = cp.opened().await;
+        assert!(cp.hello(stream).await.active_revision.is_none());
+        cp.send(moved(2));
+        assert_eq!(
+            node.called().await,
+            moved_id(2),
+            "the old set's cache was handed to the pipeline again"
+        );
+        node.release.send(rejected("TLS_UNAVAILABLE")).unwrap();
+        assert_eq!(
+            cp.apply_result(stream).await.status,
+            ApplyStatus::Nack as i32
+        );
+        assert!(cp.quiet_for(stream, Duration::from_millis(300)).await);
+        assert!(node.called.try_recv().is_err());
+        assert_eq!(node.status.to_json()["state"], "waiting_for_snapshot");
+    }
+
+    #[tokio::test]
+    async fn another_source_after_a_failed_cache_apply_rules_the_cache_out_for_good() {
+        let ca = testpki::ca_named("cache CA 6");
+        let mut cp = FakeCp::start(&ca).await;
+        let mut node = start_full("cache-failed-moved", &cp, ca, None, fast(), |_| {
+            (None, cached_seven(Duration::ZERO))
+        });
+        assert_eq!(node.called().await, id(7));
+        node.release.send(rejected("TLS_UNAVAILABLE")).unwrap();
+        node.event("cache_apply_failed", |_| true).await;
+        let (stream, _) = cp.opened().await;
+        cp.hello(stream).await;
+        // Row 2a: the moved snapshot is accepted, and its apply fails too.
+        cp.send(moved(1));
+        assert_eq!(node.called().await, moved_id(1));
+        node.event("source_changed", |_| true).await;
+        node.release.send(rejected("TLS_UNAVAILABLE")).unwrap();
+        assert_eq!(
+            cp.apply_result(stream).await.status,
+            ApplyStatus::Nack as i32
+        );
+        sighup_never_serves_the_old_set(&mut node, &mut cp).await;
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn another_source_during_the_cache_apply_rules_the_cache_out_for_good() {
+        let ca = testpki::ca_named("cache CA 7");
+        let mut cp = FakeCp::start(&ca).await;
+        let mut node = start_full("cache-applying-moved", &cp, ca, None, fast(), |_| {
+            (None, cached_seven(Duration::ZERO))
+        });
+        // The cache is in the pipeline when the moved snapshot arrives.
+        assert_eq!(node.called().await, id(7));
+        let (stream, _) = cp.opened().await;
+        cp.hello(stream).await;
+        cp.send(moved(1));
+        let deadline = Instant::now() + WAIT;
+        while node.staleness.last_contact_wall_ms().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the moved snapshot never arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        node.release.send(rejected("TLS_UNAVAILABLE")).unwrap();
+        node.event("cache_apply_failed", |_| true).await;
+        assert_eq!(node.called().await, moved_id(1));
+        node.event("source_changed", |_| true).await;
+        node.release.send(rejected("TLS_UNAVAILABLE")).unwrap();
+        assert_eq!(
+            cp.apply_result(stream).await.status,
+            ApplyStatus::Nack as i32
+        );
+        sighup_never_serves_the_old_set(&mut node, &mut cp).await;
         assert!(node.handle.shutdown(Duration::from_secs(1)));
     }
 
