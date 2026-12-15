@@ -1,6 +1,7 @@
 import { Check, Eye, FileCog, Route as RouteIcon, Search, Server } from 'lucide-react';
 import { useId, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
+import { useConsoleApi } from '../../api/ApiContext';
 import type { RuntimeSnapshot } from '../../api/types';
 import { useDraft } from '../../draft/DraftProvider';
 import { strings } from '../../i18n/strings';
@@ -34,11 +35,11 @@ export function GatewayTable({ runtime }: { runtime: RuntimeSnapshot | null }) {
   const [query, setQuery] = useState('');
   const [type, setType] = useState('all');
   const [visible, setVisible] = useState(COLUMNS.map((c) => c.id));
-  const titleId = useId();
   const searchId = useId();
   const typeId = useId();
 
-  const rows = apiGatewayRows(draft, runtime);
+  const example = useConsoleApi() === null;
+  const rows = apiGatewayRows(draft, runtime, example);
   const types = [...new Set(rows.map((row) => row.deployment))];
   const shown = filterGatewayRows(rows, query, type);
   const has = (id: string) => visible.includes(id);
@@ -50,10 +51,7 @@ export function GatewayTable({ runtime }: { runtime: RuntimeSnapshot | null }) {
   };
 
   return (
-    <section className={card.card} aria-labelledby={titleId}>
-      <h2 id={titleId} className={`${card.cardTitle} visually-hidden`}>
-        {t.tableTitle}
-      </h2>
+    <div className={card.card}>
       <div className={styles.toolbar} role="group" aria-label={t.filtersLabel}>
         <label className={styles.search} htmlFor={searchId}>
           <Search aria-hidden="true" />
@@ -107,7 +105,7 @@ export function GatewayTable({ runtime }: { runtime: RuntimeSnapshot | null }) {
                     </span>
                   </th>
                   {has('deployment') && <td>{DEPLOYMENT_TEXT[row.deployment]}</td>}
-                  {has('source') && <td>{t.configFile}</td>}
+                  {has('source') && <td>{row.source === 'example' ? t.exampleDraft : t.configFile}</td>}
                   {has('nodes') && <td>{row.nodes ?? t.unknown}</td>}
                   {has('services') && <td>{row.services}</td>}
                   {has('analytics') && (
@@ -147,7 +145,7 @@ export function GatewayTable({ runtime }: { runtime: RuntimeSnapshot | null }) {
           </table>
         </div>
       )}
-    </section>
+    </div>
   );
 }
 

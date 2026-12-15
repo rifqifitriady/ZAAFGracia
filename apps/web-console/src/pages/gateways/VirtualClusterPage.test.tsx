@@ -2,14 +2,14 @@ import { screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { renderApp } from '../../test/renderApp';
 
-const ORDERS = '019a5b11-2c4e-7a31-90b7-1d2f3a4b5c6d';
-const EXAMPLE = '019a5a05-7935-7240-85e2-e999fe66d066';
+const ORDERS = '7c1d9e30-48ab-4f52-b6e3-0a95d1f8e247';
+const EXAMPLE = '5b8e2f14-3c70-4d96-8a1e-c4f7d02a9b35';
 const path = (id: string) => `/gateways/event-gateway/virtual-clusters/${id}`;
 
 describe('Virtual cluster detail (sample data)', () => {
   it('is marked as sample data, with a breadcrumb back to Event Gateway', async () => {
     renderApp(path(EXAMPLE));
-    expect(await screen.findByRole('heading', { level: 1, name: 'example_virtual_cluster' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1, name: 'sample_virtual_cluster' })).toBeInTheDocument();
     expect(screen.getByText('Sample data')).toBeInTheDocument();
     expect(screen.getByRole('note')).toHaveTextContent('has no backend in this product yet');
     const crumbs = screen.getByRole('navigation', { name: 'Breadcrumb' });
@@ -20,21 +20,21 @@ describe('Virtual cluster detail (sample data)', () => {
     renderApp(path(ORDERS));
     const about = await screen.findByRole('region', { name: 'About this virtual cluster' });
     expect(within(about).getByRole('button', { name: 'Copy ID' })).toBeInTheDocument();
-    expect(within(about).getByText('team:orders')).toBeInTheDocument();
+    expect(within(about).getByText('team:checkout')).toBeInTheDocument();
   });
 
   it('lists the configuration as key-value pairs, with Advanced separate', async () => {
     renderApp(path(ORDERS));
     const panel = await screen.findByRole('tabpanel');
     const value = (label: string) => within(panel).getByText(label, { selector: 'dt' }).nextSibling;
-    expect(value('Name')).toHaveTextContent('orders_virtual_cluster');
-    expect(value('Description')).toHaveTextContent('Order events for the storefront services.');
-    expect(value('Backend cluster')).toHaveTextContent('default_backend_cluster');
-    expect(value('DNS label')).toHaveTextContent('orders');
+    expect(value('Name')).toHaveTextContent('checkout_virtual_cluster');
+    expect(value('Description')).toHaveTextContent('Checkout events for the shop services.');
+    expect(value('Backend cluster')).toHaveTextContent('primary_backend_cluster');
+    expect(value('DNS label')).toHaveTextContent('checkout');
     expect(value('Authentication strategy')).toHaveTextContent('SASL plain');
     expect(value('ACL mode')).toHaveTextContent('enforce');
-    expect(value('Last updated')).toHaveTextContent('1 Dec 2025, 14:45 UTC');
-    expect(within(panel).getByRole('link', { name: 'default_backend_cluster' })).toHaveAttribute('href', '/gateways/event-gateway#backend-clusters');
+    expect(value('Last updated')).toHaveTextContent('27 Nov 2026, 14:45 UTC');
+    expect(within(panel).getByRole('link', { name: 'primary_backend_cluster' })).toHaveAttribute('href', '/gateways/event-gateway#backend-clusters');
   });
 
   it('shows a dash for an empty description', async () => {
@@ -48,7 +48,7 @@ describe('Virtual cluster detail (sample data)', () => {
     const select = await screen.findByRole('combobox', { name: 'Format' });
     await user.selectOptions(select, 'json');
     const json = screen.getByLabelText('Configuration as JSON');
-    expect(JSON.parse(json.textContent!)).toMatchObject({ name: 'orders_virtual_cluster', dns_label: 'orders', acl_mode: 'enforce' });
+    expect(JSON.parse(json.textContent!)).toMatchObject({ name: 'checkout_virtual_cluster', dns_label: 'checkout', acl_mode: 'enforce' });
     await user.selectOptions(select, 'structured');
     expect(screen.queryByLabelText('Configuration as JSON')).toBeNull();
   });

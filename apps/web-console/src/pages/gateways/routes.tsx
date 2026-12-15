@@ -1,5 +1,5 @@
 import { lazy, Suspense, type ReactNode } from 'react';
-import { Navigate, type RouteObject } from 'react-router';
+import { Navigate, useLocation, type RouteObject } from 'react-router';
 import { strings } from '../../i18n/strings';
 import { apiGatewayPath } from '../../paths';
 
@@ -23,9 +23,15 @@ function page(element: ReactNode) {
   return <Suspense fallback={<p>{strings.shell.loadingPage}</p>}>{element}</Suspense>;
 }
 
+/** The old flat `/gateways` URL, kept alive: same query string and hash, on the API Gateway page. */
+function LegacyGatewaysRedirect() {
+  const { search, hash } = useLocation();
+  return <Navigate to={{ pathname: apiGatewayPath, search, hash }} replace />;
+}
+
 /** Children of the console root, under `/gateways`. The old `/gateways` URL redirects to API Gateway. */
 export const gatewayRoutes: RouteObject[] = [
-  { path: 'gateways', element: <Navigate to={apiGatewayPath} replace /> },
+  { path: 'gateways', element: <LegacyGatewaysRedirect /> },
   { path: 'gateways/api-gateway', element: page(<GatewaysPage />) },
   { path: 'gateways/api-gateway/:gatewayId', element: page(<ApiGatewayDetailPage />) },
   { path: 'gateways/event-gateway', element: page(<EventGatewayPage />) },

@@ -13,6 +13,7 @@ import view from '../../ui/DataView.module.css';
 import { PageHeader } from '../../ui/PageHeader';
 import { matchSummary } from '../routes/routeView';
 import { Search } from 'lucide-react';
+import { gatewayRouteId } from './apiGateways';
 import { CopyId } from './shared/CopyId';
 import styles from './shared/Shared.module.css';
 
@@ -177,7 +178,7 @@ export function ApiGatewayDetailPage() {
   const { gatewayId = '' } = useParams();
   const aboutId = useId();
 
-  if (gatewayId !== draft.metadata.name) {
+  if (gatewayId !== gatewayRouteId(draft.metadata.name)) {
     return (
       <>
         <PageHeader title={t.home} />
@@ -191,12 +192,13 @@ export function ApiGatewayDetailPage() {
     );
   }
 
+  const name = draft.metadata.name.trim() === '' ? strings.gatewaysMenu.api.unnamed : draft.metadata.name;
   const listeners = draft.spec.listeners.map((l) => strings.gateways.listener(l.id, l.address)).join(', ');
   return (
     <>
-      <Breadcrumbs current={draft.metadata.name} />
+      <Breadcrumbs current={name} />
       <PageHeader
-        title={draft.metadata.name}
+        title={name}
         actions={
           <Link to="/configuration" className={`${buttonStyles.button} ${buttonStyles.secondary}`}>
             {t.openConfiguration}
@@ -209,7 +211,7 @@ export function ApiGatewayDetailPage() {
         </h2>
         <dl className={view.facts}>
           <Fact label={t.id}>
-            <CopyId value={draft.metadata.name} label={t.id} />
+            <CopyId value={name} label={t.id} />
           </Fact>
           <Fact label={t.listeners}>{listeners || '—'}</Fact>
           <Fact label={t.metrics}>{draft.spec.telemetry.metrics_address || '—'}</Fact>

@@ -1,4 +1,4 @@
-import { Cloud, Container, Server, Workflow } from 'lucide-react';
+import { Cloud, FileCog, Server, Workflow } from 'lucide-react';
 import { useId, useState, type ReactNode } from 'react';
 import { Dialog, Heading, Modal, ModalOverlay } from 'react-aria-components';
 import { strings } from '../../i18n/strings';
@@ -14,13 +14,13 @@ type TypeId = keyof typeof t.types;
 const icons: Record<TypeId, ReactNode> = {
   selfManaged: <Server aria-hidden="true" width={20} height={20} />,
   eventProxy: <Workflow aria-hidden="true" width={20} height={20} />,
-  ingress: <Container aria-hidden="true" width={20} height={20} />,
-  cloud: <Cloud aria-hidden="true" width={20} height={20} />,
+  standalone: <FileCog aria-hidden="true" width={20} height={20} />,
+  hosted: <Cloud aria-hidden="true" width={20} height={20} />,
 };
 
 const groups: Array<{ hint: string; types: TypeId[] }> = [
-  { hint: t.youHost, types: ['selfManaged', 'eventProxy', 'ingress'] },
-  { hint: t.cloudHosted, types: ['cloud'] },
+  { hint: t.youHost, types: ['selfManaged', 'standalone', 'eventProxy'] },
+  { hint: t.cloudHosted, types: ['hosted'] },
 ];
 
 /**

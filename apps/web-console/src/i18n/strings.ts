@@ -611,7 +611,6 @@ export const strings = {
   },
 
   gateways: {
-    title: 'Gateways',
     notConfigured: 'Start zaaf-console with --admin-socket to see the running gateway.',
     readiness: 'Readiness',
     version: 'Version',

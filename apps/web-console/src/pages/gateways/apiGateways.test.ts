@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { loadExampleConfig } from '../../draft/example';
 import { runtimeResponse } from '../../test/fakeApi';
-import { apiGatewayRows, filterGatewayRows } from './apiGateways';
+import { apiGatewayRows, filterGatewayRows, gatewayRouteId } from './apiGateways';
 
 describe('apiGatewayRows', () => {
   it('builds one row from the draft: name, services, analytics and derived labels', () => {
@@ -32,6 +32,21 @@ describe('apiGatewayRows', () => {
     const row = apiGatewayRows(draft, null)[0]!;
     expect(row.analytics).toBe(false);
     expect(row.labels).toEqual(['log:info', 'protocol:HTTP', 'protocol:HTTPS']);
+  });
+});
+
+describe('gatewayRouteId', () => {
+  it('is the name itself when it can be a URL segment', () => {
+    expect(gatewayRouteId('standalone-demo')).toBe('standalone-demo');
+    expect(gatewayRouteId('a/b')).toBe('a/b');
+  });
+  it('falls back to "unnamed" for a name that is empty or would not survive in a URL', () => {
+    for (const name of ['', '   ', '.', '..']) expect(gatewayRouteId(name)).toBe('unnamed');
+  });
+  it('gives the row of an unnamed draft a visible name and a route ID that the detail page accepts', () => {
+    const draft = loadExampleConfig();
+    draft.metadata.name = '';
+    expect(apiGatewayRows(draft, null)[0]).toMatchObject({ id: 'unnamed', name: '(unnamed)' });
   });
 });
 

@@ -75,14 +75,17 @@ describe('AI Gateway: New gateway dialog (preview)', () => {
     const group = within(dialog).getByRole('radiogroup', { name: 'Deployment type' });
     const radios = within(group).getAllByRole('radio');
     expect(radios.map((r) => r.closest('label')!.textContent)).toEqual([
-      expect.stringContaining('Self-managed hybrid'),
-      expect.stringContaining('Native event proxy'),
-      expect.stringContaining('Kubernetes ingress'),
-      expect.stringContaining('Dedicated cloud'),
+      expect.stringContaining('Managed node'),
+      expect.stringContaining('Standalone node'),
+      expect.stringContaining('Event proxy'),
+      expect.stringContaining('Hosted node'),
     ]);
     expect(radios[0]).toBeChecked();
-    expect(within(dialog).getByText('Beta')).toBeInTheDocument();
-    expect(within(dialog).getByText('Read-only')).toBeInTheDocument();
+    // The options that have no backend at all are marked as preview.
+    expect(within(radios[0]!.closest('label')!).queryByText('Preview')).toBeNull();
+    expect(within(radios[1]!.closest('label')!).queryByText('Preview')).toBeNull();
+    expect(within(radios[2]!.closest('label')!).getByText('Preview')).toBeInTheDocument();
+    expect(within(radios[3]!.closest('label')!).getByText('Preview')).toBeInTheDocument();
     await user.click(radios[3]!);
     expect(radios[3]).toBeChecked();
     expect(radios[0]).not.toBeChecked();
