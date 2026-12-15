@@ -700,6 +700,8 @@ mod tests {
             },
             required_capabilities: vec![],
             payload: payload.to_vec(),
+            max_stale_seconds: 0,
+            minimum_runtime_version: String::new(),
         }
     }
 

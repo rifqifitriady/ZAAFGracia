@@ -4,6 +4,7 @@
 
 pub mod backoff;
 pub mod bootstrap;
+pub mod cache;
 pub mod client;
 pub mod clock;
 pub mod connector;

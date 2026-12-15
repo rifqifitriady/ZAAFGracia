@@ -662,6 +662,7 @@ dependencies = [
  "h2",
  "http",
  "hyper-util",
+ "libc",
  "openssl",
  "prost",
  "regex",

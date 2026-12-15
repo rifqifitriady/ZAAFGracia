@@ -11,6 +11,7 @@ publish.workspace = true
 gateway-config.workspace = true
 http = "1"
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+libc = "0.2"
 openssl.workspace = true
 serde_json.workspace = true
 prost = { version = "=0.14.6", default-features = false, features = ["std", "derive"] }
