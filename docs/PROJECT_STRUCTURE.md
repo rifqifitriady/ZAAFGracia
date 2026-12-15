@@ -8,7 +8,7 @@ Monorepo dipilih agar perubahan kontrak Rust, Lua, Python, dan contoh dapat dire
 api-gateway-mvp/
 ├── README.md
 ├── Cargo.toml / Cargo.lock / rust-toolchain.toml
-├── .github/workflows/rust.yml
+├── .github/workflows/{rust,control-plane,package,nightly}.yml  # nightly.yml: outage CP 30 menit (C3)
 ├── .editorconfig
 ├── .gitignore
 ├── apps/
@@ -35,8 +35,10 @@ api-gateway-mvp/
 ├── examples/
 │   ├── standalone/{gateway.json,gateway-lua.json,gateway-jwt.json}
 │   └── kubernetes/gateway-api-demo.json
-├── deploy/{vm,kubernetes}/
+├── deploy/vm/{gatewayd.service,gatewayd-managed.service,install.sh,uninstall.sh}  # gatewayd-managed.service: C3
+├── deploy/kubernetes/
 ├── tests/{contract,integration,protocol,kubernetes}/README.md
+├── tests/integration/{managed_cache.py,fake_control_plane.py,requirements.lock,test_cp_outage*.py,test_secret_bootstrap.py}  # C3b
 ├── tools/{check_blueprint.py,proto-gen/}
 ├── scripts/check-tls-backend.sh
 ├── artifacts/README.md
@@ -54,6 +56,7 @@ api-gateway-mvp/
     ├── IMPLEMENTATION_PLAN.md
     ├── ACCEPTANCE_MATRIX.md
     ├── PROJECT_STRUCTURE.md
+    ├── runbooks/managed.md  # C3
     ├── REFERENCES.md
     └── adr/DECISIONS.md
 ```
@@ -91,7 +94,7 @@ Semua path berikut relatif terhadap root project. Path ini adalah peta target ke
 | Linux packaging | `deploy/vm/{gatewayd.service,gatewayd-managed.service,install.sh,uninstall.sh}` | User, directories, permissions, lifecycle; uninstall tidak menghapus config tanpa opsi eksplisit; `gatewayd-managed.service` untuk node managed (C3, `docs/runbooks/managed.md`) |
 | Container | `deploy/Dockerfile.gatewayd`, `deploy/Dockerfile.control-plane`, `deploy/Dockerfile.controller` | Non-root multi-stage build dengan base image terpin |
 | Kubernetes | `deploy/kubernetes/base/{deployment,service,rbac,controller}.yaml`, `deploy/helm/` | Preview pre-provisioned, kemudian packaging setelah uji |
-| CI | `.github/workflows/{rust,python,contracts,protocol,kubernetes,release}.yml` | Pemeriksaan sesuai scope, tidak melewati gate konformansi |
+| CI | `.github/workflows/{rust,python,contracts,protocol,kubernetes,release,nightly}.yml` (`nightly.yml`: outage CP 30 menit dengan timeline sebagai artifact, C3) | Pemeriksaan sesuai scope, tidak melewati gate konformansi |
 
 ## Kepemilikan dan interface
 

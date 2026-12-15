@@ -27,8 +27,10 @@ TimeoutStartSec=60
 TimeoutStopSec=75
 Restart=on-failure
 RestartSec=2
-# Exit 1 (invalid bootstrap or identity, CACHE_DIRECTORY_INVALID) and 2 (usage) do not fix
-# themselves on restart.
+# Exit 1 (invalid bootstrap or identity, CACHE_DIRECTORY_INVALID) and 2 (usage) of the main process
+# do not fix themselves on restart. A failing ExecStartPre check is not covered by this: it is
+# retried until the start limit (5 starts in 10 s) is hit, and the unit then stays failed until
+# `systemctl reset-failed gatewayd-managed`.
 RestartPreventExitStatus=1 2
 # /run/gateway holds the admin socket (/run/gateway/admin.sock).
 RuntimeDirectory=gateway
@@ -49,7 +51,8 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-# Listener ports >= 1024 need no capability. For 80/443 see docs/runbooks/vm.md.
+# Listener ports >= 1024 need no capability. For 80/443 see docs/runbooks/vm.md; its drop-in is
+# written for gatewayd.service, use `systemctl edit gatewayd-managed` instead.
 CapabilityBoundingSet=
 AmbientCapabilities=
 

@@ -27,7 +27,7 @@ A managed node runs `gatewayd serve --managed BOOTSTRAP` and takes its routes an
    sudo systemctl daemon-reload
    ```
 
-   `gatewayd-managed.service` runs `ExecStartPre=… check --managed /etc/gateway/bootstrap.json`, `ExecStart=… serve --managed /etc/gateway/bootstrap.json`, `ExecReload=/bin/kill -HUP $MAINPID` and `StateDirectory=gateway`. Never run both units on one host: they share the admin socket and the state directory. Every later run of `install.sh` (an upgrade) enables `gatewayd.service` again, and without `--no-start` starts it: run it with `--no-start`, run `sudo systemctl disable gatewayd.service` again, then `sudo systemctl restart gatewayd-managed`. `uninstall.sh` removes only `gatewayd.service`: disable and delete `gatewayd-managed.service` first, and note that `--purge` also deletes `/var/lib/gateway`, the disk cache included.
+   `gatewayd-managed.service` runs `ExecStartPre=… check --managed /etc/gateway/bootstrap.json`, `ExecStart=… serve --managed /etc/gateway/bootstrap.json`, `ExecReload=/bin/kill -HUP $MAINPID` and `StateDirectory=gateway`. Never run both units on one host: they share the admin socket and the state directory. Every later run of `install.sh` (an upgrade) enables `gatewayd.service` again, and without `--no-start` starts it: run it with `--no-start`, run `sudo systemctl disable gatewayd.service` again, install the new release's managed unit (`sudo install -m 0644 ./zaaf-gracia-<version>-linux-<arch>/deploy/vm/gatewayd-managed.service /etc/systemd/system/ && sudo systemctl daemon-reload`, since the installer never updates it) and `sudo systemctl restart gatewayd-managed`. `uninstall.sh` removes only `gatewayd.service`: disable and delete `gatewayd-managed.service` first, and note that `--purge` also deletes `/var/lib/gateway`, the disk cache included.
 
 2. Install the identity (owner `root:gateway`):
 
@@ -39,7 +39,7 @@ A managed node runs `gatewayd serve --managed BOOTSTRAP` and takes its routes an
 
    The key must give other users no access (`mode & 0o007 == 0`); the certificate, the CA file and the bootstrap file must not be writable by group or others (`mode & 0o022 == 0`). Otherwise the node exits 1 with `IDENTITY_INVALID` or `BOOTSTRAP_INVALID`.
 
-3. Mount the listener and upstream TLS files **inside an allowed root**, for example `/etc/gateway/tls` (directory 0750 `root:gateway`, keys 0640, certificates 0644). The node never receives these files from the control plane: the published document only names their paths.
+3. Mount the listener and upstream TLS files **inside an allowed root**, for example `/etc/gateway/tls` (directory 0750 `root:gateway`, keys 0640, certificates 0644). Create the directory before step 5: `sudo install -d -m 0750 -o root -g gateway /etc/gateway/tls`. Every `files.allowed_roots` entry must exist, or `check --managed` (the unit's `ExecStartPre`) exits 1 with `BOOTSTRAP_INVALID` at `/files/allowed_roots/<n>`. The node never receives these files from the control plane: the published document only names their paths.
 
 4. Write `/etc/gateway/bootstrap.json` (0640 `root:gateway`):
 
@@ -61,7 +61,7 @@ A managed node runs `gatewayd serve --managed BOOTSTRAP` and takes its routes an
    }
    ```
 
-   - `cache.enabled` (default `true`), `cache.directory` (default `/var/lib/gateway/managed`) and `cache.startup_wait_seconds` (0–120, default 15) control the disk cache (section 8). `systemd` creates `/var/lib/gateway`; the node creates `managed/` inside it with mode 0700 (a custom `cache.directory` needs an existing parent). A cache directory owned by another user, or with any group or world bit, stops the start with exit 1 `CACHE_DIRECTORY_INVALID`.
+   - `cache.enabled` (default `true`), `cache.directory` (default `/var/lib/gateway/managed`) and `cache.startup_wait_seconds` (0–120, default 15) control the disk cache (section 8). `systemd` creates `/var/lib/gateway`; the node creates `managed/` inside it with mode 0700 (a custom `cache.directory` needs an existing parent). Keep the cache directory under `/var/lib/gateway`: the shipped unit has `ProtectSystem=strict` and makes only `/var/lib/gateway` (`StateDirectory`) and `/run/gateway` writable. For a directory elsewhere, add a drop-in (`sudo systemctl edit gatewayd-managed`) with `[Service]` and `ReadWritePaths=/srv/gw-cache`, and create the directory (0700, owner `gateway`). Without it the node fails in one of two ways: a directory that does not exist cannot be created, so `serve` exits 1 `CACHE_DIRECTORY_INVALID` (`check --managed` passed, because it creates nothing; the exit 1 is not retried); a directory you pre-created passes both, but every ACK then logs `cache_write_failed` (error) and `gatewayd_managed_cache_writes_total{result="error"}` rises, so no cache is ever written and nothing serves after an offline restart. A cache directory owned by another user, or with any group or world bit, stops the start with exit 1 `CACHE_DIRECTORY_INVALID`.
    - `files.allowed_roots` (1–16 existing directories; default: the bootstrap file's directory) confines every certificate, key, CA and `plugin_root` path a published document may name. The identity files, the bootstrap file and the cache directory are refused even inside a root. A path outside is NACKed `PATH_NOT_ALLOWED` with its JSON pointer.
    - `health.address` is optional: a plain-HTTP readiness endpoint for a load balancer (section 13). An address that cannot be bound stops the start with exit 3 `HEALTH_ENDPOINT_UNAVAILABLE`.
 
@@ -158,7 +158,9 @@ curl -sS "${auth[@]}" "$API/deployment-sets/$SET/revisions" | jq '.items[] | {ge
 generation=$(curl -sS "${auth[@]}" "$API/deployment-sets/$SET" | jq -r .generation)
 curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/rollback" -H "If-Match: \"$generation\"" \
   -H 'Content-Type: application/json' -d '{"generation": 12}'
-# Also reset the draft to that content (send the draft version you reviewed):
+# Alternative to the call above: also reset the draft to that content (send the draft version you
+# reviewed). The call above moved the generation, so read it again; a stale If-Match is a 412.
+generation=$(curl -sS "${auth[@]}" "$API/deployment-sets/$SET" | jq -r .generation)
 curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/rollback" -H "If-Match: \"$generation\"" \
   -H 'Content-Type: application/json' -d '{"generation": 12, "reset_draft": true, "draft_version": 31}'
 ```
@@ -236,21 +238,22 @@ Nodes accept a higher epoch at any generation, so the restored history is delive
 
    ```bash
    sudo systemctl stop gatewayd-managed
-   sudo rm -f /var/lib/gateway/managed/snapshot.v1* /var/lib/gateway/managed/contact.v1*
+   sudo find /var/lib/gateway/managed -maxdepth 1 \( -name 'snapshot.v1*' -o -name 'contact.v1*' \) -delete
    sudo systemctl start gatewayd-managed
    ```
 
-   Without a cache the node has no fencing floor and accepts any valid snapshot of its set, but it also has nothing to serve until the control plane answers: do not do this during an outage. Use the `cache.directory` of the bootstrap if it is not the default.
+   The `find` runs as root, so the file names are matched in the cache directory (the directory is 0700 `gateway`, and a glob typed after `sudo` would be expanded by your own shell, which cannot read it). It removes `snapshot.v1`, `contact.v1`, their `.rejected` copies and `.tmp-<pid>` leftovers, the only files the node writes there, and nothing else.
+   Without a cache the node has no fencing floor and accepts any valid snapshot of its set, but it also has nothing to serve until the control plane answers: do not do this during an outage. Use the `cache.directory` of the bootstrap if it is not the default (section 2).
 
 ## 12. Inspect, clear or recover the cache
 
 - Files: `/var/lib/gateway/managed/snapshot.v1` (the last ACKed snapshot) and `contact.v1` (the last control-plane contact, written at most every 60 s and at clean shutdown). Each starts with a line `zaaf-managed-cache 1 sha256=<hex>` followed by JSON. They contain no private key and no secret value, but they hold the published document: keep the directory 0700 and owned by `gateway`.
 - A file that fails a check at startup (permissions, size, checksum, format, another node's id) is renamed `<name>.rejected` and logged `cache_rejected{file, reason}`; the node then behaves as if it had no cache. Look at it, then delete it. A `snapshot.v1` that is intact but fails the envelope or staleness check (`reason: "envelope"` or `"stale"`) is kept, is not served, and still fences: the node refuses older revisions as if it served it.
-- To clear the cache (for example before re-using a disk image for another node):
+- To clear the cache (for example before re-using a disk image for another node). Clearing removes the node's replay protection and its ability to restart without the control plane; confirm that is intended. After a database restore, follow section 11 instead (fence first):
 
   ```bash
   sudo systemctl stop gatewayd-managed
-  sudo rm -f /var/lib/gateway/managed/snapshot.v1* /var/lib/gateway/managed/contact.v1*
+  sudo find /var/lib/gateway/managed -maxdepth 1 \( -name 'snapshot.v1*' -o -name 'contact.v1*' \) -delete
   sudo systemctl start gatewayd-managed
   ```
 
@@ -278,7 +281,8 @@ The endpoint exposes nothing but readiness, uses one thread with a 2 s budget pe
 | Rollout stays in `canary` | `/rollouts/{id}` `cohort[]`: `connected`, `on_target`, `last_result` | A disconnected cohort node holds the gate: bring it back, unflag it for future rollouts, or force-promote. |
 | Every snapshot NACKed `EPOCH_STALE` after a database restore | `last_result.errors` in `/nodes`; `managed.active` epoch against the set's epoch | Section 11: fence, or clear the node's cache after confirming the restore. |
 | Every snapshot NACKed `RELOAD_BUSY`, after one `PREPARE_TIMEOUT` | Journal `managed_apply` lines; `managed.state` | A first prepare that never finished: restart the node (section 8). |
-| Exit 1 `CACHE_DIRECTORY_INVALID` | `ls -ld /var/lib/gateway/managed` | `sudo chown gateway:gateway` and `sudo chmod 0700` it. |
+| Exit 1 `CACHE_DIRECTORY_INVALID` | `ls -ld /var/lib/gateway/managed` (or the bootstrap's `cache.directory`) | `sudo chown gateway:gateway /var/lib/gateway/managed` and `sudo chmod 0700 /var/lib/gateway/managed`. For a directory outside `/var/lib/gateway`, add `ReadWritePaths=` (section 2). |
+| `cache_write_failed` in the journal, `gatewayd_managed_cache_writes_total{result="error"}` rising | `managed.cache.last_write_error` in `/v1/status`; `ls -ld` of the cache directory | The cache is not being written: check ownership and mode, free space, and that the directory is writable under the unit (`ReadWritePaths=`, section 2). |
 | Exit 3 `HEALTH_ENDPOINT_UNAVAILABLE` | `ss -ltnp` on `health.address` | Free the port or change the address. |
 
 ## 15. curl reference
