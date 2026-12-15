@@ -3,6 +3,7 @@
 
 mod access_log;
 mod capability;
+mod client_ip;
 mod deadline;
 mod events;
 mod generation;

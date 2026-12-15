@@ -111,6 +111,16 @@ mod tests {
     }
 
     #[test]
+    fn a_listener_client_ip_change_is_hot() {
+        let active = compile(&doc());
+        let mut changed = doc();
+        changed["spec"]["listeners"][0]["client_ip"] =
+            json!({ "trusted_proxies": ["10.0.0.0/8"], "max_hops": 2 });
+        assert!(restart_required(&active, &compile(&changed)).is_empty());
+        assert!(restart_required(&compile(&changed), &active).is_empty());
+    }
+
+    #[test]
     fn listener_admin_and_metrics_changes_need_a_restart() {
         let active = compile(&doc());
         let mut changed = doc();
