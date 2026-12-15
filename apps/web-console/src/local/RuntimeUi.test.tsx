@@ -329,12 +329,14 @@ async function userRefresh() {
 
 describe('navigation', () => {
   it.each([
-    ['/gateways', 'Gateways', '/gateways/api-gateway', 'API Gateway'],
+    ['/gateways', 'API Gateway', '/gateways/api-gateway', 'API Gateway'],
     ['/configuration', 'Configuration', '/configuration', 'Configuration'],
     ['/activity', 'Activity', '/activity', 'Activity'],
   ])('opens %s from its menu entry, no longer marked planned', async (_from, label, path, heading) => {
     const { user, router } = renderApp('/');
     const nav = await screen.findByRole('navigation', { name: 'Main navigation' });
+    // API Gateway lives in the Gateways group, which starts collapsed away from /gateways.
+    if (label === 'API Gateway') await user.click(within(nav).getByRole('button', { name: 'Gateways' }));
     const link = within(nav).getByRole('link', { name: new RegExp(`^${label}`) });
     expect(link).not.toHaveTextContent(/planned/i);
     await user.click(link);
