@@ -40,7 +40,7 @@ export function BarColumns({ label, data, format = plain }: { label: string; dat
   if (data.length === 0) return <Empty />;
   const max = Math.max(...data.map((d) => d.value));
   return (
-    <div className={styles.scroll}>
+    <div className={styles.scroll} role="region" aria-label={t.chartRegion(label)} tabIndex={0}>
       <ul className={styles.columns} aria-label={label}>
         {data.map((d, i) => (
           <li key={d.label} className={`${styles.column} ${series(i)}`}>
@@ -85,7 +85,7 @@ export function StackedColumns({ label, rows, seriesNames }: { label: string; ro
   const max = Math.max(...totals);
   return (
     <div className={styles.figure}>
-      <div className={styles.scroll}>
+      <div className={styles.scroll} role="region" aria-label={t.chartRegion(label)} tabIndex={0}>
         <ul className={styles.columns} aria-label={label}>
           {rows.map((row, r) => (
             <li key={row.label} className={styles.column}>

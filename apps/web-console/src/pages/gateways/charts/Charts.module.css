@@ -65,8 +65,8 @@
   align-items: end;
   gap: var(--space-4);
   min-height: 190px;
-  overflow-x: auto;
   padding-bottom: var(--space-1);
+  min-width: min-content;
 }
 .column {
   display: grid;
@@ -112,6 +112,7 @@
   color: var(--color-muted);
 }
 .scroll {
+  position: relative;
   overflow-x: auto;
   min-width: 0;
 }
@@ -250,6 +251,7 @@
   justify-self: start;
 }
 .tableBox {
+  position: relative;
   max-height: 260px;
   overflow: auto;
 }

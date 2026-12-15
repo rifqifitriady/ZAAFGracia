@@ -65,6 +65,8 @@
 
 /* A table region that scrolls sideways inside its card; focusable so the keyboard can scroll it. */
 .tableWrap {
+  /* Positioned, so the visually-hidden text inside it (absolute) is clipped with it and cannot widen the page. */
+  position: relative;
   overflow-x: auto;
   min-width: 0;
 }
@@ -135,6 +137,7 @@
 }
 .identity {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3);
   min-width: 0;
@@ -309,6 +312,7 @@
 }
 .stackGap {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-5);
   min-width: 0;
 }
@@ -607,6 +611,7 @@
   margin-bottom: var(--space-3);
 }
 .flowScroll {
+  position: relative;
   overflow-x: auto;
   min-width: 0;
 }
@@ -651,4 +656,16 @@
   .bigDialog {
     padding: var(--space-4);
   }
+}
+
+/* A column of cards that may shrink: the single grid column must not grow to the widest table inside. */
+.pageStack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+}
+
+/* The name column of a table keeps room for its icon, name and badge when the table scrolls. */
+.nameCell {
+  min-width: 15rem;
 }

@@ -28,6 +28,7 @@ export const gatewaysMenu = {
     showTable: 'Show data table',
     hideTable: 'Hide data table',
     tableRegion: (title: string) => `${title}: data table`,
+    chartRegion: (title: string) => `${title}: chart`,
     noData: 'No data',
     percent: (value: number, total: number) => `${total === 0 ? 0 : Math.round((value / total) * 100)}%`,
   },
