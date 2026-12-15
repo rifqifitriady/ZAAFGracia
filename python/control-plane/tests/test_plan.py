@@ -137,7 +137,7 @@ def test_a_soak_of_zero_promotes_at_the_first_evaluation_and_no_member_holds_tri
         {"active": None},  # nothing active yet
         {"active": BASELINE},  # still on the baseline
         {"active": (2, 3, b"t" * 32)},  # a fence's new epoch: the target at another epoch
-        {"result": "nack", "errors": (("RELOAD_BUSY", ""),), "active": BASELINE},  # a temporary NACK
+        {"result": "nack", "errors": (("RELOAD_BUSY", ""),), "active": BASELINE},  # a NACKed node still on the baseline
     ],
 )
 def test_the_gate_closes_and_the_soak_restarts(fields: dict[str, object]) -> None:
@@ -145,6 +145,17 @@ def test_the_gate_closes_and_the_soak_restarts(fields: dict[str, object]) -> Non
     assert (closed.state, closed.gate_since) == ("canary", None)
     reopened = plan.evaluate("canary", None, 300, TARGET, [member(), member("c2")], T0 + timedelta(seconds=500))
     assert (reopened.state, reopened.gate_since) == ("canary", T0 + timedelta(seconds=500))
+
+
+def test_a_temporary_nack_changes_no_state_and_does_not_hold_a_gate_that_active_keeps_open() -> None:
+    # A NACK carried by a node already on the target does not hold the gate: `evaluate` reads `active`,
+    # not `result`, for the gate. Spec-consistent because the combination cannot occur in the C2/C3
+    # flow (`is_new` never resends the key a node runs; a fence's new epoch makes `active` differ).
+    fields: dict[str, object] = {"result": "nack", "errors": (("RELOAD_BUSY", ""),), "active": TARGET}
+    held = plan.evaluate("canary", T0, 300, TARGET, [member(), member("c2", **fields)], T0 + timedelta(seconds=299))
+    assert (held.state, held.gate_since, held.halt_reason) == ("canary", T0, ())
+    promoted = plan.evaluate("canary", T0, 300, TARGET, [member(), member("c2", **fields)], T0 + timedelta(seconds=300))
+    assert (promoted.state, promoted.gate_since) == ("promoted", T0)
 
 
 def test_restart_required_blocks_and_an_ack_returns_to_canary() -> None:
