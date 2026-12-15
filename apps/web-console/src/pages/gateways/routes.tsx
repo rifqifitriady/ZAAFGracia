@@ -15,6 +15,10 @@ const NetworksPage = lazy(() => import('./NetworksPage').then((m) => ({ default:
 const EventGatewayPage = lazy(() => import('./EventGatewayPage').then((m) => ({ default: m.EventGatewayPage })));
 const VirtualClusterPage = lazy(() => import('./VirtualClusterPage').then((m) => ({ default: m.VirtualClusterPage })));
 
+const AiModelsPage = lazy(() => import('./AiModelsPage').then((m) => ({ default: m.AiModelsPage })));
+const AiDashboardPage = lazy(() => import('./AiDashboardPage').then((m) => ({ default: m.AiDashboardPage })));
+const AiConsumptionPage = lazy(() => import('./AiConsumptionPage').then((m) => ({ default: m.AiConsumptionPage })));
+
 function page(element: ReactNode) {
   return <Suspense fallback={<p>{strings.shell.loadingPage}</p>}>{element}</Suspense>;
 }
@@ -26,5 +30,8 @@ export const gatewayRoutes: RouteObject[] = [
   { path: 'gateways/api-gateway/:gatewayId', element: page(<ApiGatewayDetailPage />) },
   { path: 'gateways/event-gateway', element: page(<EventGatewayPage />) },
   { path: 'gateways/event-gateway/virtual-clusters/:clusterId', element: page(<VirtualClusterPage />) },
+  { path: 'gateways/ai-gateway', element: page(<AiModelsPage />) },
+  { path: 'gateways/ai-gateway/dashboard', element: page(<AiDashboardPage />) },
+  { path: 'gateways/ai-gateway/consumption', element: page(<AiConsumptionPage />) },
   { path: 'gateways/networks', element: page(<NetworksPage />) },
 ];
