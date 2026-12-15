@@ -72,6 +72,7 @@ Semua path berikut relatif terhadap root project. Path ini adalah peta target ke
 | Policy | `crates/gateway-policy/Cargo.toml`, `crates/gateway-policy/src/{lib,identity,jwt,jwks,rate_limit,decision}.rs` | Native policy dan state; JWT fetcher terpisah dari pure evaluation |
 | Runtime | `crates/gateway-runtime/Cargo.toml`, `crates/gateway-runtime/src/{lib,proxy,context,snapshot,upstream,tls,distribution,python_plugin}.rs` | Adapter Pingora, resource registry dan bounded I/O |
 | Distribution | `crates/gateway-distribution/src/{bootstrap,identity,connector,client,envelope,fence,backoff,status}.rs`, `apps/gatewayd/src/managed.rs` | C2: managed node; tonic over the OpenSSL connector, no Pingora; applies snapshots through the `Apply` trait |
+| Offline and staleness | `crates/gateway-distribution/src/{cache,clock,staleness,paths}.rs`, `crates/gateway-runtime/src/serve_gate.rs`, `crates/gateway-telemetry/src/server.rs` | C3b: disk cache and persisted fencing, startup wait and cache fallback, staleness limit and 503 `config_stale`, allowed roots, readiness endpoint on the metrics server's handler |
 | Lua | `crates/gateway-lua/Cargo.toml`, `crates/gateway-lua/src/{lib,manifest,executor,capability,output}.rs` | Executor, budget, SDK output; tanpa route mutation |
 | Telemetry | `crates/gateway-telemetry/Cargo.toml`, `crates/gateway-telemetry/src/{lib,metrics,logs,redaction}.rs` | Observability dan redaction; tidak menyimpan credential |
 | Web console | `apps/web-console/{package.json,src/,tests/}` | U1–U4; browser UI, design tokens/DT Flow mapping, forms, diff dan capability-aware state; source belum dibuat |
@@ -87,7 +88,7 @@ Semua path berikut relatif terhadap root project. Path ini adalah peta target ke
 | Controller | `python/controller/pyproject.toml`, `python/controller/src/gateway_controller/{main,watch,queue,leader,reconcile,translate,permissions,status,distribution}.py` | Adapter Kubernetes, tanpa PostgreSQL wajib |
 | Plugin server | `python/plugin-server/pyproject.toml`, `python/plugin-server/src/gateway_plugin_server/{main,server,limits,loader}.py` | Runtime plugin terpisah, tanpa DB/admin credential |
 | Generated contracts | `crates/gateway-distribution/src/proto/gateway.control.v1.rs` (`cargo run -p proto-gen`), `python/control-plane/src/gateway_control/proto/` (`scripts/gen_proto.sh`) | Dihasilkan dari `contracts/proto`, di-commit, diperiksa drift di CI |
-| Linux packaging | `deploy/vm/{gatewayd.service,install.sh,uninstall.sh}` | User, directories, permissions, lifecycle; uninstall tidak menghapus config tanpa opsi eksplisit |
+| Linux packaging | `deploy/vm/{gatewayd.service,gatewayd-managed.service,install.sh,uninstall.sh}` | User, directories, permissions, lifecycle; uninstall tidak menghapus config tanpa opsi eksplisit; `gatewayd-managed.service` untuk node managed (C3, `docs/runbooks/managed.md`) |
 | Container | `deploy/Dockerfile.gatewayd`, `deploy/Dockerfile.control-plane`, `deploy/Dockerfile.controller` | Non-root multi-stage build dengan base image terpin |
 | Kubernetes | `deploy/kubernetes/base/{deployment,service,rbac,controller}.yaml`, `deploy/helm/` | Preview pre-provisioned, kemudian packaging setelah uji |
 | CI | `.github/workflows/{rust,python,contracts,protocol,kubernetes,release}.yml` | Pemeriksaan sesuai scope, tidak melewati gate konformansi |

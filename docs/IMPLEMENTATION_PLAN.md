@@ -213,7 +213,7 @@ fn path_prefix_obeys_segment_boundary() {
 
 - [ ] Uji canary NACK tidak lanjut ke semua node; node yang belum siap tidak masuk trafik.
 - [ ] Matikan CP 30 menit; uji static route dan credential freshness secara terpisah dengan clock-controlled tests.
-- [ ] Restart DP ketika CP putus, dengan dan tanpa mounted secret bootstrap; readiness harus sesuai kontrak, tidak menyajikan listener TLS palsu.
+- [ ] Restart DP ketika CP putus, dengan dan tanpa mounted secret bootstrap (identity dan file TLS); readiness harus sesuai kontrak, tidak menyajikan listener TLS palsu.
 - [ ] Uji rollback konten lama memakai generation baru; jalankan E2E dan breakpoint `feat: harden managed rollout and offline behavior`.
 
 ### C4 — Python external plugin opt-in
@@ -325,6 +325,7 @@ Semua checkbox di sini belum selesai. Acuan wajib: [spesifikasi UI/UX](ui/WEB_CO
 **Depends:** U3+C2/C3; view K8s memerlukan K2/K3. **Produces:** node inventory, source provenance dan telemetry yang nyata.
 
 - [ ] Tampilkan observed/active revision, ACK/NACK, source owner, freshness, granularity telemetry dan no-data.
+- [ ] View node lintas deployment set (fleet-wide `/nodes`); C3 hanya menyediakan `GET /deployment-sets/{id}/nodes` per set.
 - [ ] Resource Kubernetes read-only; jangan mengubah source of truth melalui form CP. Tampilkan namespace/name/UID/generation dan conditions yang benar.
 - [ ] Uji no permission, deleted resource, stale event, multi-node partial apply, telemetry outage dan responsive/a11y pada view tersebut.
 
@@ -346,6 +347,7 @@ Semua task berikut **planned**, terpisah dari scope M1. Capability flags membuat
 **Target:** M2-extension. **Depends:** V3/V4/V6+ C1–C3 untuk managed lifecycle. **Files target:** gateway-policy credential/introspection/authz, runtime client-TLS, CP credential metadata/secret provider dan tests.
 
 - [ ] Threat model dan kontrak secret terpisah dari config publik; raw API key hanya creation response, verifier/storage aman, scope/expiry/overlap rotate/revoke dengan propagasi terukur.
+- [ ] CP secret bundle (dipindah dari C3): `Snapshot.secrets` terisi, digest per secret, tanpa secret di disk cache node; sampai saat itu node menolak bundle tidak kosong dengan `SECRETS_UNSUPPORTED`.
 - [ ] JWT access-token verification tetap V4; opaque token introspection memakai TLS/trusted endpoint, credentials terpisah, bounded cache+deadline/singleflight dan fail-closed. Uji inactive/expired/outage/cache eviction serta ID/refresh token rejection.
 - [ ] Coarse scopes/claims/roles berasal identity tervalidasi; buang identity header client dan uji cross-tenant deny. Admin role bukan role pengguna API.
 - [ ] Uji client mTLS chain/expiry/wrong CA, mapping identity, cert rotation dan revocation/freshness; long-lived connection handling eksplisit.

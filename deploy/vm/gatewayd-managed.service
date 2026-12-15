@@ -1,0 +1,57 @@
+# ZAAF Gracia gateway in managed mode: systemd unit for a node that takes its configuration
+# from the control plane (docs/runbooks/managed.md). Install it in place of gatewayd.service,
+# never next to it: both use the same admin socket and state directory.
+[Unit]
+Description=ZAAF Gracia API gateway (managed node)
+Documentation=https://github.com/rifqifitriady/ZAAFGracia/blob/main/docs/runbooks/managed.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=gateway
+Group=gateway
+# Validates the bootstrap, loads the identity and checks the cache directory, with no network
+# access and without creating anything (exit 1: invalid, exit 3: unreadable).
+ExecStartPre=/opt/zaaf-gracia/current/gatewayd check --managed /etc/gateway/bootstrap.json
+ExecStart=/opt/zaaf-gracia/current/gatewayd serve --managed /etc/gateway/bootstrap.json
+# A managed node refuses `gatewayd reload` (MANAGED_MODE). SIGHUP re-reads the node identity,
+# reconnects at once, and retries the disk cache while nothing serves.
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+# READY=1 is sent once the admin socket is up, before any snapshot: "started" means the process
+# is up. Traffic readiness is GET /health/ready (admin socket, or health.address).
+TimeoutStartSec=60
+# SIGTERM: Pingora waits its 55 s grace period, then up to 5 s to stop; 15 s margin.
+TimeoutStopSec=75
+Restart=on-failure
+RestartSec=2
+# Exit 1 (invalid bootstrap or identity, CACHE_DIRECTORY_INVALID) and 2 (usage) do not fix
+# themselves on restart.
+RestartPreventExitStatus=1 2
+# /run/gateway holds the admin socket (/run/gateway/admin.sock).
+RuntimeDirectory=gateway
+RuntimeDirectoryMode=0750
+# /var/lib/gateway holds the disk cache: gatewayd creates /var/lib/gateway/managed with mode 0700
+# (bootstrap cache.directory, the default). Its snapshot.v1 and contact.v1 are mode 0600.
+StateDirectory=gateway
+StateDirectoryMode=0750
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Listener ports >= 1024 need no capability. For 80/443 see docs/runbooks/vm.md.
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

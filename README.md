@@ -241,7 +241,8 @@ The operator reference for `serve` is in **[docs/OPERATIONS.md](docs/OPERATIONS.
 - [Upstream retries](docs/OPERATIONS.md#upstream-retries): the one stale-connection retry and everything that is never retried.
 - [Upstream health](docs/OPERATIONS.md#upstream-health): the `health` block, active probes, passive ejection, selection, reload behaviour, events and status.
 - [Reload and admin socket](docs/OPERATIONS.md#reload-and-admin-socket): triggers, the pipeline, restart-only changes, generations, state carried over, drain, shutdown and the admin API.
-- [Managed mode (C2)](docs/OPERATIONS.md#managed-mode-c2): `serve --managed`, the bootstrap, node identity and rotation, readiness, ACK and NACK codes, fencing, reconnects and status.
+- [Managed mode (C2)](docs/OPERATIONS.md#managed-mode-c2): `serve --managed`, the bootstrap, node identity and rotation, readiness, ACK and NACK codes, fencing, reconnects and status; the disk cache, staleness limit, allowed roots and readiness endpoint (C3b).
+- [Managed runbook](docs/runbooks/managed.md): installing a managed node, rollouts and rollback, control-plane outages, restarts without the control plane, certificates and troubleshooting.
 - [Known limitations](docs/OPERATIONS.md#known-limitations): the full list.
 
 ## Limits
@@ -254,7 +255,7 @@ The main limits of v0.1.0; the full list with the reasons is in [Known limitatio
 - The access log records `client_ip`, which is personal data, and paths as sent (without the query): set log retention and access accordingly.
 - `timeouts.total_ms` is best effort on Pingora 0.9.1, and WebSocket works over HTTP/1.1 `Upgrade` only (no WebSocket over HTTP/2).
 - Certificate rotation, listener changes, `admin.socket_path` and `telemetry.metrics_address` need a restart, and a reload does not follow a swapped symlink (such as a Kubernetes ConfigMap volume).
-- A managed node (C2) holds its active revision in memory only: restarted while the control plane is unreachable, it serves nothing until it connects. A managed node applies a listener change only after a restart, and node certificates have no revocation list (keep them short-lived). Rollout, rollback, secrets and a disk cache are C3.
+- A managed node restarted while the control plane is unreachable serves its disk cache after a 15 s wait, and only when the TLS files the cached document names are mounted (snapshots carry no secrets). A managed node applies a listener change only after a restart, and node certificates have no revocation list (keep them short-lived).
 
 ## Test
 

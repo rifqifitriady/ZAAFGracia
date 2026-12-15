@@ -345,7 +345,7 @@ The first-snapshot prepare (`serve::prepare_first` and the steps before it in `M
 
 **Credentials keep their own rules** (owner decision 5):
 - **JWKS.** Each JWT policy's `max_stale_seconds` applies as today; the node fetches its JWKS from the IdP directly, so a control-plane outage alone does not age it.
-- **Listener and upstream TLS files.** No enforcement. Expiry is exposed only as `gatewayd_listener_certificate_not_after_seconds{listener}` (Unix seconds, read from the active generation at scrape time, standalone too).
+- **Listener and upstream TLS files.** No enforcement. Expiry is exposed only as `gatewayd_listener_certificate_not_after_seconds{listener}` (Unix seconds, read once from the first generation's listener certificate files when the listeners are bound, standalone too; listener TLS material is read only at startup, so changing it needs a restart).
 - **Node identity.** Expiry affects reconnection only (C2 §3.2); traffic is unaffected. Gauge `gatewayd_managed_identity_not_after_seconds`.
 
 ### 10.7 Readiness and the readiness endpoint
