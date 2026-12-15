@@ -15,7 +15,10 @@ export interface SchemaIssue {
 const ajv = new Ajv2020({ allErrors: true, strict: true, strictRequired: false });
 const validate = ajv.compile(schema);
 
-const POLICY_BRANCH = /^#\/\$defs\/policy\/oneOf\/(\d+)\//;
+// `$defs/policy` refers to `$defs/cidr` and `$defs/headerName` (E1a), so Ajv compiles it as its own
+// function and reports its paths from that schema's root (`#/oneOf/N/...`); `#/$defs/policy/oneOf/N/...`
+// is the form of an inlined policy schema.
+const POLICY_BRANCH = /^#(?:\/\$defs\/policy)?\/oneOf\/(\d+)\//;
 const POLICY_KINDS = ['local_rate_limit', 'jwt'] as const;
 
 /** The value at an RFC 6901 pointer, or undefined when the path does not exist. */

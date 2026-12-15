@@ -46,6 +46,9 @@ const FIELDS: Record<Policy['kind'], FieldSpec[]> = {
     { name: 'max_stale_seconds', label: t.maxStale, type: 'number' },
     { name: 'clock_skew_seconds', label: t.skew, type: 'number' },
   ],
+  // Forms for the E1a kinds follow with their editor; until then they have no fields here.
+  ip_access: [],
+  cors: [],
 };
 
 function withPolicy(config: GatewayConfig, previousId: string | null, policy: Policy): GatewayConfig {

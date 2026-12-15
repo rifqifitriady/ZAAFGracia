@@ -407,3 +407,54 @@ fn new_and_removed_policies_report_no_reset() {
     assert_eq!(next.fingerprint("old"), None);
     assert!(next.fingerprint("new").is_some());
 }
+
+fn ip_access(id: &str, deny: &str) -> Policy {
+    Policy::IpAccess(gateway_config::IpAccessPolicy {
+        id: id.into(),
+        allow: vec![],
+        deny: vec![deny.into()],
+    })
+}
+
+fn cors(id: &str, origin: &str) -> Policy {
+    Policy::Cors(gateway_config::CorsPolicy {
+        id: id.into(),
+        allow_origins: vec![origin.into()],
+        allow_methods: vec![gateway_config::Method::GET],
+        allow_headers: vec![],
+        expose_headers: vec![],
+        allow_credentials: false,
+        max_age_seconds: None,
+    })
+}
+
+#[test]
+fn ip_access_and_cors_are_known_but_skipped_by_evaluate() {
+    let t0 = Instant::now();
+    let set = PolicySet::new(&[
+        ip_access("ip", "10.0.0.0/8"),
+        cors("web", "https://a.example"),
+    ]);
+    // Bound ids are known, so they do not fail closed, and nothing is decided
+    // here: the runtime's own steps evaluate both kinds.
+    assert_eq!(eval(&set, &["ip", "web"], &[], now(t0)), Ok(None));
+    assert!(set.fingerprint("ip").is_some() && set.fingerprint("web").is_some());
+    assert!(set.jwks_sources().is_empty());
+}
+
+#[test]
+fn stateless_policies_never_report_a_state_reset() {
+    let old = PolicySet::new(&[
+        ip_access("ip", "10.0.0.0/8"),
+        cors("web", "https://a.example"),
+    ]);
+    let (new, resets) = PolicySet::carry_over(
+        &[
+            ip_access("ip", "192.0.2.0/24"),
+            cors("web", "https://b.example"),
+        ],
+        Some(&old),
+    );
+    assert!(resets.is_empty(), "{resets:?}");
+    assert_ne!(new.fingerprint("ip"), old.fingerprint("ip"));
+}

@@ -36,6 +36,7 @@ function Facts({ policy }: { policy: Policy }) {
       </>
     );
   }
+  if (policy.kind !== 'jwt') return null;
   return (
     <>
       <div>

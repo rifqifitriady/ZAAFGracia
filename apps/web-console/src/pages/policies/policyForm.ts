@@ -1,4 +1,4 @@
-import type { JwtPolicy, LocalRateLimitPolicy, Policy } from '../../contract/native-config';
+import type { CorsPolicy, IpAccessPolicy, JwtPolicy, LocalRateLimitPolicy, Policy } from '../../contract/native-config';
 import { isWholeNumber } from '../routes/routeForm';
 
 export function blankPolicy(kind: Policy['kind']): Policy {
@@ -21,6 +21,8 @@ export function blankPolicy(kind: Policy['kind']): Policy {
 export const NUMERIC_FIELDS = {
   local_rate_limit: ['rate_per_second', 'burst'] as const satisfies (keyof LocalRateLimitPolicy)[],
   jwt: ['refresh_seconds', 'max_stale_seconds', 'clock_skew_seconds'] as const satisfies (keyof JwtPolicy)[],
+  ip_access: [] as const satisfies (keyof IpAccessPolicy)[],
+  cors: [] as const satisfies (keyof CorsPolicy)[],
 };
 
 export type PolicyForm = Record<string, string>;

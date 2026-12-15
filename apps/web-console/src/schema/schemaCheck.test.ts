@@ -71,6 +71,41 @@ describe('checkSchema', () => {
   });
 });
 
+describe('checkSchema: E1a contract', () => {
+  it('accepts listener client_ip and the ip_access and cors policy kinds', () => {
+    const config = loadExampleConfig();
+    config.spec.listeners[0]!.client_ip = {
+      trusted_proxies: ['10.0.0.0/8', '2001:db8:10::/48'],
+      header: 'forwarded',
+      max_hops: 2,
+    };
+    config.spec.policies.push(
+      { id: 'office-only', kind: 'ip_access', allow: ['203.0.113.0/24'], deny: ['203.0.113.66'] },
+      { id: 'deny-only', kind: 'ip_access', deny: ['::1'] },
+      {
+        id: 'web-app',
+        kind: 'cors',
+        allow_origins: ['https://app.example.com'],
+        allow_methods: ['GET', 'POST'],
+        allow_headers: ['authorization', 'content-type'],
+        expose_headers: ['x-request-id'],
+        allow_credentials: true,
+        max_age_seconds: 600,
+      },
+    );
+    expect(checkSchema(config)).toEqual([]);
+  });
+
+  it('rejects an address that is not CIDR-shaped and an empty ip_access policy', () => {
+    const config = loadExampleConfig();
+    config.spec.listeners[0]!.client_ip = { trusted_proxies: ['10.0.0.0/8 '] };
+    config.spec.policies.push({ id: 'nobody', kind: 'ip_access' });
+    const found = checkSchema(config).map((issue) => `${issue.code} ${issue.pointer}`);
+    expect(found).toContain('schema.pattern /spec/listeners/0/client_ip/trusted_proxies/0');
+    expect(found).toContain('schema.anyOf /spec/policies/1');
+  });
+});
+
 describe('issuesUnder', () => {
   it('selects issues for one resource without matching sibling prefixes', () => {
     const issues = [
