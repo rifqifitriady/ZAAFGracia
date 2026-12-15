@@ -165,27 +165,40 @@ impl Staleness {
     }
 }
 
-/// Writes the anchor to `contact.v1`; true on success.
-pub type Persist = Box<dyn Fn(i64) -> bool + Send>;
+/// What one `Persist` call did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Persisted {
+    /// `contact.v1` now holds the anchor.
+    Written,
+    /// The write was tried and failed: retried at most every
+    /// `PERSIST_EVERY_MS` (and always at shutdown).
+    Failed,
+    /// Nothing to write yet (nothing serves, plan decision 7, or no cache):
+    /// no write was tried, and the next tick tries again.
+    Skipped,
+}
+
+/// Writes the anchor to `contact.v1`.
+pub type Persist = Box<dyn Fn(i64) -> Persisted + Send>;
 
 /// One monitor step's memory: the last state logged, the last anchor
-/// written and when the last write was tried.
+/// written and when a write last failed.
 #[derive(Debug, Default)]
 pub struct Watch {
     stale: bool,
     persisted_ms: Option<i64>,
-    /// Monotonic time of the last attempt, successful or not: a failing
+    /// Monotonic time of the last write error, cleared by a write: a failing
     /// `Persist` is retried at most every `PERSIST_EVERY_MS`, not on every
-    /// tick.
-    attempted_mono_ms: Option<i64>,
+    /// tick. A skipped write never sets it.
+    failed_mono_ms: Option<i64>,
 }
 
 impl Watch {
     /// Logs a change of state once, and persists the anchor when it is at
-    /// least `PERSIST_EVERY_MS` newer than the one written last and the last
-    /// attempt is at least that old (`force`: whenever it changed since the
-    /// last successful write, at clean shutdown, however recent the last
-    /// attempt).
+    /// least `PERSIST_EVERY_MS` newer than the one written last, and no
+    /// write failed in the last `PERSIST_EVERY_MS` (`force`: whenever it
+    /// changed since the last write, at clean shutdown, however recent a
+    /// failure).
     pub fn tick(&mut self, staleness: &Staleness, persist: &Persist, events: &Events, force: bool) {
         let stale = staleness.is_stale();
         if stale != self.stale {
@@ -210,14 +223,18 @@ impl Watch {
         };
         let now = staleness.clock.mono_ms();
         let recent = self
-            .attempted_mono_ms
+            .failed_mono_ms
             .is_some_and(|at| now - at < PERSIST_EVERY_MS);
         if !due || (recent && !force) {
             return;
         }
-        self.attempted_mono_ms = Some(now);
-        if persist(latest) {
-            self.persisted_ms = Some(latest);
+        match persist(latest) {
+            Persisted::Written => {
+                self.persisted_ms = Some(latest);
+                self.failed_mono_ms = None;
+            }
+            Persisted::Failed => self.failed_mono_ms = Some(now),
+            Persisted::Skipped => {}
         }
     }
 }
@@ -359,7 +376,7 @@ mod tests {
         let w = Arc::clone(&written);
         let persist: Persist = Box::new(move |ms| {
             w.lock().unwrap().push(ms);
-            true
+            Persisted::Written
         });
         let mut watch = Watch::default();
         watch.tick(&s, &persist, &events, false);
@@ -400,7 +417,7 @@ mod tests {
         let t = Arc::clone(&tried);
         let persist: Persist = Box::new(move |ms| {
             t.lock().unwrap().push(ms);
-            false
+            Persisted::Failed
         });
         let mut watch = Watch::default();
         s.contact();
@@ -427,6 +444,34 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_persist_is_retried_on_the_next_tick() {
+        // After a restart nothing serves yet: the write is skipped, not
+        // failed, and the first tick after the node serves writes at once.
+        let clock = TestClock::new(9_000_000);
+        let (s, _) = staleness(&clock);
+        let (events, _) = sink();
+        let serving = Arc::new(AtomicBool::new(false));
+        let written: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let (on, w) = (Arc::clone(&serving), Arc::clone(&written));
+        let persist: Persist = Box::new(move |ms| {
+            if !on.load(Ordering::SeqCst) {
+                return Persisted::Skipped;
+            }
+            w.lock().unwrap().push(ms);
+            Persisted::Written
+        });
+        let mut watch = Watch::default();
+        assert!(!s.restore(9_000_000 - 3_600_000), "an old contact.v1");
+        watch.tick(&s, &persist, &events, false);
+        assert!(written.lock().unwrap().is_empty());
+        clock.advance(Duration::from_secs(1));
+        s.contact();
+        serving.store(true, Ordering::SeqCst);
+        watch.tick(&s, &persist, &events, false);
+        assert_eq!(*written.lock().unwrap(), [9_001_000], "not written at once");
+    }
+
+    #[test]
     fn the_monitor_thread_persists_once_more_at_shutdown() {
         let clock = TestClock::new(1_000);
         let (s, _) = staleness(&clock);
@@ -438,7 +483,7 @@ mod tests {
             Arc::clone(&s),
             Box::new(move |ms| {
                 w.lock().unwrap().push(ms);
-                true
+                Persisted::Written
             }),
             events,
             Duration::from_secs(3600),
