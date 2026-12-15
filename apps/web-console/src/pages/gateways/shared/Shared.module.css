@@ -1,0 +1,273 @@
+/* Controls and markers shared by the Gateways menu pages. Existing tokens only. */
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-4);
+}
+.search {
+  flex: 1 1 240px;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height);
+  padding: 0 var(--space-5);
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+}
+.search svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--color-muted);
+}
+.search input {
+  flex: 1;
+  border: 0;
+  outline: none;
+  min-width: 0;
+  background: transparent;
+}
+.search input::placeholder {
+  color: var(--color-muted);
+  opacity: 1;
+}
+.search:focus-within {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+}
+.select {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 500;
+  font-size: 14px;
+}
+.select select {
+  min-height: var(--control-height);
+  padding: 0 var(--space-4);
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  max-width: 100%;
+}
+.count {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.empty {
+  margin: var(--space-4) 0 0;
+  color: var(--color-muted);
+}
+
+/* A table region that scrolls sideways inside its card; focusable so the keyboard can scroll it. */
+.tableWrap {
+  overflow-x: auto;
+  min-width: 0;
+}
+.tableWrap:focus-visible {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+  border-radius: var(--radius-control);
+}
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.table th,
+.table td {
+  text-align: left;
+  vertical-align: middle;
+  padding: var(--space-3) var(--space-4) var(--space-3) 0;
+  border-top: 1px solid var(--color-border);
+}
+.table thead th {
+  border-top: 0;
+  padding-top: 0;
+  color: var(--color-muted);
+  font-weight: 500;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.table tbody th {
+  font-weight: 600;
+}
+.table td.number,
+.table th.number {
+  font-variant-numeric: tabular-nums;
+}
+.rowEnd {
+  width: 1%;
+  text-align: right;
+  padding-right: 0;
+}
+.sortButton {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.sortButton svg {
+  width: 14px;
+  height: 14px;
+}
+.sortButton:hover {
+  color: var(--color-ink);
+}
+.link {
+  color: var(--color-primary-hover);
+  font-weight: 600;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.link:hover {
+  text-decoration: underline;
+}
+.identity {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.identityIcon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-tile);
+  background: var(--color-selection);
+  color: var(--color-primary-hover);
+}
+.identityIcon svg {
+  width: 18px;
+  height: 18px;
+}
+.identityText {
+  display: grid;
+  min-width: 0;
+}
+.description {
+  color: var(--color-muted);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.chips {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+}
+.chip {
+  display: inline-block;
+  max-width: 24ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-subtle);
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.8;
+}
+.more {
+  color: var(--color-primary-hover);
+  font-size: 12px;
+  font-weight: 600;
+}
+.quiet {
+  color: var(--color-muted);
+}
+
+/* Sample data note and "what this page will do" card. */
+.notice {
+  margin: 0 0 var(--space-5);
+  padding: var(--space-3) var(--space-5);
+  border-radius: var(--radius-control);
+  background: var(--color-warning-tint);
+  color: var(--color-warning);
+  font-size: 14px;
+  font-weight: 500;
+}
+.willDo {
+  margin-top: var(--space-6);
+  display: grid;
+  gap: var(--space-2);
+}
+.willDo p {
+  margin: 0;
+}
+.willDo h2 {
+  margin-top: var(--space-2);
+}
+
+.reason {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 13px;
+  max-width: 48ch;
+}
+.actionWithReason {
+  display: grid;
+  gap: var(--space-1);
+  justify-items: end;
+}
+
+.copy {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 100%;
+}
+.copy code {
+  overflow-wrap: anywhere;
+}
+
+/* Menus reuse the account menu's popover look (UserMenu.module.css); only the checked marks and danger tone are here. */
+.menuCheck {
+  margin-left: auto;
+  width: 16px;
+  height: 16px;
+}
+.danger {
+  color: var(--color-danger);
+}
+
+/* Breadcrumb trail above a detail page's title. */
+.breadcrumbs {
+  margin-bottom: var(--space-2);
+  font-size: 14px;
+}
+.breadcrumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.breadcrumbs li:not(:last-child)::after {
+  content: '/';
+  margin-left: var(--space-2);
+  color: var(--color-muted);
+}
+.breadcrumbs li[aria-current] {
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+.tabs {
+  margin-top: var(--space-6);
+}
