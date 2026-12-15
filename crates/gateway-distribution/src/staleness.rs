@@ -126,6 +126,14 @@ impl Staleness {
         self.lock().anchor.map(|a| a.wall_ms)
     }
 
+    /// True when a revision with this limit may still serve now on this
+    /// tracker's clock (spec §10.2 check 8, §10.6 "at startup"). Without
+    /// any contact, a limited revision is stale.
+    pub fn fresh_for(&self, limit_seconds: u64) -> bool {
+        let contact = self.last_contact_wall_ms().unwrap_or(0);
+        fresh_at(contact, self.clock.wall_ms(), limit_seconds)
+    }
+
     /// Wall time at which the node turns stale, when a limit applies.
     pub fn stale_at_wall_ms(&self) -> Option<i64> {
         let inner = self.lock();

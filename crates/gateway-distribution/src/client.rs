@@ -32,7 +32,7 @@ use crate::fence::{self, Fence, GENERATION_CONFLICT};
 use crate::identity::{self, Identity, now_ms};
 use crate::proto::configuration_service_client::ConfigurationServiceClient;
 use crate::proto::{self, ApplyStatus, control_message, node_message};
-use crate::staleness::{Staleness, fresh_at};
+use crate::staleness::Staleness;
 use crate::status::ManagedStatus;
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -978,6 +978,11 @@ impl Client {
                 json!({ "generation": snapshot.revision.generation }),
             );
         }
+        // Up to 120 s after the load, or later when a control-plane apply
+        // held the fallback: the limit may have passed meanwhile (§10.6).
+        if !self.still_fresh(&snapshot) {
+            return;
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         let attempt = Attempt::of(&snapshot, Origin::Cache);
         if self
@@ -1008,13 +1013,7 @@ impl Client {
         else {
             return;
         };
-        let contact = self.config.staleness.last_contact_wall_ms().unwrap_or(0);
-        if !fresh_at(contact, now_ms() as i64, snapshot.max_stale_seconds) {
-            (self.events)(
-                EventLevel::Warn,
-                "cache_rejected",
-                json!({ "file": cache::SNAPSHOT_FILE, "reason": "stale" }),
-            );
+        if !self.still_fresh(&snapshot) {
             return;
         }
         self.fallback = Fallback::Waiting {
@@ -1023,6 +1022,21 @@ impl Client {
             held: false,
             early: true,
         };
+    }
+
+    /// The servable cache's staleness check, run again right before it is
+    /// applied. A stale cache is not servable: it is dropped and logged
+    /// `cache_rejected{stale}`; the fencing state is kept (C3 spec §10.6).
+    fn still_fresh(&self, snapshot: &VerifiedSnapshot) -> bool {
+        if self.config.staleness.fresh_for(snapshot.max_stale_seconds) {
+            return true;
+        }
+        (self.events)(
+            EventLevel::Warn,
+            "cache_rejected",
+            json!({ "file": cache::SNAPSHOT_FILE, "reason": "stale" }),
+        );
+        false
     }
 
     /// A control-plane snapshot that passed the envelope arrived: one from
@@ -1875,6 +1889,21 @@ mod tests {
         timing: Timing,
         setup: impl FnOnce(&Path) -> (Option<Arc<Cache>>, Startup),
     ) -> Node {
+        let clock = crate::clock::SystemClock::shared();
+        start_on(label, cp, ca, panics, timing, clock, |dir, _| setup(dir))
+    }
+
+    /// `start_full` with the staleness tracker on `clock`; `setup` may
+    /// restore its anchor before the client starts.
+    fn start_on(
+        label: &str,
+        cp: &FakeCp,
+        ca: Ca,
+        panics: Option<Panics>,
+        timing: Timing,
+        clock: Arc<dyn crate::clock::Clock>,
+        setup: impl FnOnce(&Path, &Staleness) -> (Option<Arc<Cache>>, Startup),
+    ) -> Node {
         let dir = testpki::dir(label);
         write_identity(&dir, &ca, "edge-1", 2);
         std::fs::write(dir.join("ca.pem"), ca.cert.to_pem().unwrap()).unwrap();
@@ -1897,11 +1926,8 @@ mod tests {
             running: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
         });
-        let staleness = Arc::new(Staleness::new(
-            crate::clock::SystemClock::shared(),
-            Box::new(|_| {}),
-        ));
-        let (cache, startup) = setup(&dir);
+        let staleness = Arc::new(Staleness::new(clock, Box::new(|_| {})));
+        let (cache, startup) = setup(&dir, &staleness);
         let config = ClientConfig {
             bootstrap,
             identity,
@@ -2373,6 +2399,50 @@ mod tests {
             ApplyStatus::Nack as i32
         );
         sighup_never_serves_the_old_set(&mut node, &mut cp).await;
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn a_cache_that_turns_stale_during_the_wait_is_not_applied() {
+        let ca = testpki::ca_named("cache CA 8");
+        let mut cp = FakeCp::start(&ca).await;
+        // Wall time as the system's, so only the test clock can age it.
+        let loaded_at = now_ms() as i64;
+        let clock = crate::clock::TestClock::new(loaded_at);
+        let on = Arc::clone(&clock) as Arc<dyn crate::clock::Clock>;
+        // The control plane stays silent (no contact), and the stream stays
+        // open through the wait.
+        let quiet = Timing {
+            idle: Duration::from_secs(30),
+            ..fast()
+        };
+        let mut node = start_on("cache-stale-wait", &cp, ca, None, quiet, on, |_, s| {
+            let mut startup = cached_seven(Duration::from_secs(2));
+            startup.cached.as_mut().unwrap().max_stale_seconds = 1800;
+            // Fresh at load: the last contact is now.
+            s.restore(loaded_at);
+            (None, startup)
+        });
+        // The limit passes during the wait, with no message from the
+        // control plane to renew the anchor.
+        clock.advance(Duration::from_secs(1800));
+        let (stream, _) = cp.opened().await;
+        assert!(cp.hello(stream).await.active_revision.is_none());
+        let (level, _) = node
+            .event("cache_rejected", |f| {
+                f["file"] == cache::SNAPSHOT_FILE && f["reason"] == "stale"
+            })
+            .await;
+        assert_eq!(level, EventLevel::Warn);
+        assert!(cp.quiet_for(stream, Duration::from_millis(300)).await);
+        assert!(node.called.try_recv().is_err(), "a stale cache was applied");
+        assert_eq!(node.status.to_json()["state"], "waiting_for_snapshot");
+        // The fencing state is kept: the floor still fences, unreported.
+        cp.send(snap(6));
+        let nack = cp.apply_result(stream).await;
+        assert_eq!(nack.errors[0].code, fence::GENERATION_STALE);
+        assert!(nack.active_revision.is_none());
+        assert!(node.called.try_recv().is_err());
         assert!(node.handle.shutdown(Duration::from_secs(1)));
     }
 
