@@ -2316,6 +2316,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_cache_write_still_acks_and_is_counted() {
+        let ca = testpki::ca_named("cache CA 11");
+        let mut cp = FakeCp::start(&ca).await;
+        let mut node = start_full("cache-write-fails", &cp, ca, None, patient(), |dir| {
+            let cache = cache_in(dir);
+            // The temporary file's name is taken (O_EXCL), even for root.
+            let taken = format!("{}.tmp-{}", cache::SNAPSHOT_FILE, std::process::id());
+            std::fs::create_dir(dir.join("cache").join(taken)).unwrap();
+            (Some(cache), Startup::default())
+        });
+        node.status.configure(
+            crate::status::Settings {
+                cache_enabled: true,
+                cache_directory: node.dir.join("cache").display().to_string(),
+                wait_seconds: 0,
+                health_address: None,
+            },
+            Arc::clone(&node.staleness),
+        );
+        let (stream, _) = cp.opened().await;
+        cp.hello(stream).await;
+        cp.send(snap(1));
+        assert_eq!(node.called().await, id(1));
+        node.release.send(ApplyOutcome::Applied).unwrap();
+        let ack = cp.apply_result(stream).await;
+        assert_eq!(
+            ack.status,
+            ApplyStatus::Ack as i32,
+            "a write failure is no NACK"
+        );
+        let (level, fields) = node.event("cache_write_failed", |_| true).await;
+        assert_eq!(level, EventLevel::Error);
+        assert!(fields["io"].is_string());
+        assert_eq!(fields.as_object().unwrap().len(), 1, "no path in the event");
+        assert_eq!(node.status.cache_writes_error.load(Ordering::Relaxed), 1);
+        assert_eq!(node.status.cache_writes_ok.load(Ordering::Relaxed), 0);
+        let cache = &node.status.to_json()["cache"];
+        assert_eq!(cache["last_write_error"], fields["io"]);
+        assert!(cache["last_write_at_ms"].is_i64());
+        assert_eq!(node.status.to_json()["state"], "active");
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_alone_is_contact_and_sends_are_not() {
+        let ca = testpki::ca_named("cache CA 12");
+        let mut cp = FakeCp::start(&ca).await;
+        // A silent control plane must not end the stream meanwhile.
+        let node = start_with("contact-heartbeat", &cp, ca, None, patient());
+        let (stream, _) = cp.opened().await;
+        cp.hello(stream).await;
+        // The node's own heartbeats (every 100 ms here) are no contact.
+        cp.heartbeat(stream).await;
+        cp.heartbeat(stream).await;
+        assert!(node.staleness.last_contact_wall_ms().is_none());
+        cp.send(proto::ControlMessage {
+            payload: Some(control_message::Payload::Heartbeat(proto::Heartbeat {
+                sequence: 1,
+            })),
+        });
+        let deadline = Instant::now() + WAIT;
+        while node.staleness.last_contact_wall_ms().is_none() {
+            assert!(Instant::now() < deadline, "a heartbeat was no contact");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
     async fn a_permanent_nack_of_the_same_source_serves_the_cache_at_once() {
         let ca = testpki::ca_named("cache CA 3");
         let mut cp = FakeCp::start(&ca).await;
