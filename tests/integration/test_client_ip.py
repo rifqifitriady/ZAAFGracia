@@ -113,6 +113,18 @@ def test_forwarded_header_mode(start_gateway, echo, port):
     line = log_line(gw, "/api/fwd")
     assert (line["client_ip"], line["peer_ip"]) == ("2001:db8::7", "127.0.0.1")
 
+    # Each line is tokenised on its own: a client's broken line does not
+    # spoil the line the proxy appended after it (owner decision B).
+    r = send(gw, "/api/fwd-lines", [("forwarded", 'for="x'), ("forwarded", "for=203.0.113.9")])
+    assert upstream_values(r, "x-forwarded-for") == ["203.0.113.9, 127.0.0.1"]
+    line = log_line(gw, "/api/fwd-lines")
+    assert line["client_ip"] == "203.0.113.9" and "client_ip_fallback" not in line
+    # Appended on the same line, the broken quote makes the line malformed.
+    r = send(gw, "/api/fwd-same", [("forwarded", 'for="x, for=203.0.113.9')])
+    assert upstream_values(r, "x-forwarded-for") == ["127.0.0.1"]
+    line = log_line(gw, "/api/fwd-same")
+    assert (line["client_ip"], line["client_ip_fallback"]) == ("127.0.0.1", "malformed")
+
 
 def test_too_many_hops_and_malformed_fall_back_and_are_counted(start_gateway, echo, port):
     gw = start_gateway(edge_config(port, echo().address, client_ip={**TRUSTED, "max_hops": 1}))
@@ -157,13 +169,31 @@ def test_forced_fallback_is_denied_by_allow_lists(start_gateway, echo, port):
         r = send(gw, "/api/forced", [("x-forwarded-for", value)])
         assert r.status_code == 403, value
         assert r.json()["code"] == "ip_denied", value
-    # A deny-only policy still checks a fallback client against deny.
-    deny_only = [ip_access("block", deny=["127.0.0.1"])]
+    # A deny-only policy refuses a fallback client too, although the proxy
+    # itself is not denied (owner decision A).
+    deny_only = [ip_access("block", deny=["198.51.100.0/24"])]
     gw.write_config(edge_config(port, echo().address, client_ip=TRUSTED, policies=deny_only, bound=["block"]))
     status, body = gw.admin("POST", "/v1/reload")
     assert status == 200 and body["generation"] == 2, body
-    assert send(gw, "/api/forced", [("x-forwarded-for", "unknown")]).status_code == 403
     assert send(gw, "/api/ok", [("x-forwarded-for", "203.0.113.7")]).status_code == 200
+    assert send(gw, "/api/denied", [("x-forwarded-for", "198.51.100.9")]).status_code == 403
+    for value in ("unknown", "198.51.100.9, _hidden", "198.51.100.9, 127.0.0.8, 127.0.0.9"):
+        r = send(gw, "/api/forced", [("x-forwarded-for", value)])
+        assert r.status_code == 403, value
+        assert r.json()["code"] == "ip_denied", value
+    # The same in Forwarded mode: a denied client who breaks the line its
+    # proxy appends to is refused, and one who sends a broken line of its
+    # own is resolved and refused by deny.
+    forwarded = {**TRUSTED, "header": "forwarded"}
+    gw.write_config(edge_config(port, echo().address, client_ip=forwarded, policies=deny_only, bound=["block"]))
+    status, body = gw.admin("POST", "/v1/reload")
+    assert status == 200 and body["generation"] == 3, body
+    assert send(gw, "/api/ok", [("forwarded", "for=203.0.113.7")]).status_code == 200
+    for lines in ([("forwarded", 'for="x, for=198.51.100.9')],
+                  [("forwarded", 'for="x'), ("forwarded", "for=198.51.100.9")]):
+        r = send(gw, "/api/forced", lines)
+        assert r.status_code == 403, lines
+        assert r.json()["code"] == "ip_denied", lines
 
 
 def test_spoofed_xff_does_not_change_rate_limit_key_or_identity(start_gateway, echo, port):
@@ -172,7 +202,13 @@ def test_spoofed_xff_does_not_change_rate_limit_key_or_identity(start_gateway, e
     # Untrusted peer: every request is keyed by the peer, whatever it claims.
     statuses = []
     for i in range(20):
-        statuses.append(send(gw, f"/api/u{i}", [("x-forwarded-for", f"203.0.113.{i + 1}")]).status_code)
+        r = send(gw, f"/api/u{i}", [("x-forwarded-for", f"203.0.113.{i + 1}"), ("forwarded", f"for=203.0.113.{i + 1}")])
+        if i == 0:
+            # The untrusted peer's headers are replaced, not passed on.
+            assert r.status_code == 200
+            assert upstream_values(r, "x-forwarded-for") == ["127.0.0.1"]
+            assert upstream_values(r, "forwarded") == []
+        statuses.append(r.status_code)
         if statuses[-1] == 429:
             break
     assert statuses[-1] == 429, statuses
