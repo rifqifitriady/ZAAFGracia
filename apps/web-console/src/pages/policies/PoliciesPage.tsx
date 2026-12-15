@@ -1,4 +1,4 @@
-import { Gauge, KeyRound, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Gauge, Globe, KeyRound, Pencil, Plus, ShieldBan, Trash2, type LucideIcon } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router';
 import type { Policy } from '../../contract/native-config';
@@ -12,47 +12,96 @@ import buttonStyles from '../../ui/Button.module.css';
 import { PageHeader } from '../../ui/PageHeader';
 import r from '../../ui/ResourceList.module.css';
 import { Segmented } from '../../ui/Segmented';
+import { policyKindLabel, type PolicyKind } from './policyKind';
 
 const t = strings.policies;
 
-type Filter = 'all' | 'local_rate_limit' | 'jwt';
+type Filter = 'all' | PolicyKind;
+
+const ICONS: Record<PolicyKind, LucideIcon> = {
+  local_rate_limit: Gauge,
+  jwt: KeyRound,
+  ip_access: ShieldBan,
+  cors: Globe,
+};
+
+/** At most three origins, then "+N more". */
+function originSummary(origins: string[]): string {
+  if (origins.length === 1 && origins[0] === '*') return t.anyOrigin;
+  const shown = origins.slice(0, 3).join(', ');
+  return origins.length > 3 ? `${shown} ${t.moreOrigins(origins.length - 3)}` : shown;
+}
 
 function Facts({ policy }: { policy: Policy }) {
-  if (policy.kind === 'local_rate_limit') {
-    return (
-      <>
-        <div>
-          <dt>{t.rate}</dt>
-          <dd>{policy.rate_per_second}</dd>
-        </div>
-        <div>
-          <dt>{t.burst}</dt>
-          <dd>{policy.burst}</dd>
-        </div>
-        <div>
-          <dt>{t.key}</dt>
-          <dd>{policy.key === 'client_ip' ? t.keyClientIp : t.keyJwtSubject}</dd>
-        </div>
-      </>
-    );
+  switch (policy.kind) {
+    case 'local_rate_limit':
+      return (
+        <>
+          <div>
+            <dt>{t.rate}</dt>
+            <dd>{policy.rate_per_second}</dd>
+          </div>
+          <div>
+            <dt>{t.burst}</dt>
+            <dd>{policy.burst}</dd>
+          </div>
+          <div>
+            <dt>{t.key}</dt>
+            <dd>{policy.key === 'client_ip' ? t.keyClientIp : t.keyJwtSubject}</dd>
+          </div>
+        </>
+      );
+    case 'jwt':
+      return (
+        <>
+          <div>
+            <dt>{t.issuer}</dt>
+            <dd>{policy.issuer}</dd>
+          </div>
+          <div>
+            <dt>{t.audience}</dt>
+            <dd>{policy.audience}</dd>
+          </div>
+          <div>
+            <dt>{t.jwksUrl}</dt>
+            <dd className="mono">{policy.jwks_url}</dd>
+          </div>
+        </>
+      );
+    case 'ip_access': {
+      const allow = policy.allow ?? [];
+      const deny = policy.deny ?? [];
+      return (
+        <>
+          <div>
+            <dt>{t.allow}</dt>
+            <dd>{allow.length === 0 ? t.everyoneNotDenied : t.ranges(allow.length)}</dd>
+          </div>
+          <div>
+            <dt>{t.deny}</dt>
+            <dd>{deny.length === 0 ? t.none : t.ranges(deny.length)}</dd>
+          </div>
+        </>
+      );
+    }
+    case 'cors':
+      return (
+        <>
+          <div>
+            <dt>{t.origins}</dt>
+            <dd className="mono">{originSummary(policy.allow_origins)}</dd>
+          </div>
+          <div>
+            <dt>{t.methods}</dt>
+            <dd>{policy.allow_methods.join(', ')}</dd>
+          </div>
+          <div>
+            <dt>{t.credentials}</dt>
+            <dd>{policy.allow_credentials ? t.yes : t.no}</dd>
+          </div>
+        </>
+      );
   }
-  if (policy.kind !== 'jwt') return null;
-  return (
-    <>
-      <div>
-        <dt>{t.issuer}</dt>
-        <dd>{policy.issuer}</dd>
-      </div>
-      <div>
-        <dt>{t.audience}</dt>
-        <dd>{policy.audience}</dd>
-      </div>
-      <div>
-        <dt>{t.jwksUrl}</dt>
-        <dd className="mono">{policy.jwks_url}</dd>
-      </div>
-    </>
-  );
 }
 
 export function PoliciesPage() {
@@ -71,8 +120,9 @@ export function PoliciesPage() {
   };
 
   const policies = draft.spec.policies;
-  const rateLimits = policies.filter((p) => p.kind === 'local_rate_limit').length;
+  const count = (kind: PolicyKind) => policies.filter((p) => p.kind === kind).length;
   const shown = filter === 'all' ? policies : policies.filter((p) => p.kind === filter);
+  const secondary = `${buttonStyles.button} ${buttonStyles.secondary}`;
 
   return (
     <>
@@ -84,9 +134,17 @@ export function PoliciesPage() {
               <Plus aria-hidden="true" />
               {t.newRateLimit}
             </Link>
-            <Link to={newPolicyPath('jwt')} className={`${buttonStyles.button} ${buttonStyles.secondary}`}>
+            <Link to={newPolicyPath('jwt')} className={secondary}>
               <Plus aria-hidden="true" />
               {t.newJwt}
+            </Link>
+            <Link to={newPolicyPath('ip_access')} className={secondary}>
+              <Plus aria-hidden="true" />
+              {t.newIpAccess}
+            </Link>
+            <Link to={newPolicyPath('cors')} className={secondary}>
+              <Plus aria-hidden="true" />
+              {t.newCors}
             </Link>
           </>
         }
@@ -102,8 +160,10 @@ export function PoliciesPage() {
               onChange={setFilter}
               options={[
                 { value: 'all', label: t.filterAll, count: policies.length },
-                { value: 'local_rate_limit', label: t.filterRateLimit, count: rateLimits },
-                { value: 'jwt', label: t.filterJwt, count: policies.length - rateLimits },
+                { value: 'local_rate_limit', label: t.filterRateLimit, count: count('local_rate_limit') },
+                { value: 'jwt', label: t.filterJwt, count: count('jwt') },
+                { value: 'ip_access', label: t.filterIpAccess, count: count('ip_access') },
+                { value: 'cors', label: t.filterCors, count: count('cors') },
               ]}
             />
           </div>
@@ -113,7 +173,7 @@ export function PoliciesPage() {
             <ul className={r.list}>
               {shown.map((policy) => {
                 const usedBy = referencingRoutes(draft, 'policy', policy.id);
-                const Icon = policy.kind === 'jwt' ? KeyRound : Gauge;
+                const Icon = ICONS[policy.kind];
                 return (
                   <li key={policy.id} className={r.item}>
                     <div className={r.ticket}>
@@ -124,7 +184,7 @@ export function PoliciesPage() {
                         <div className={r.titleBlock}>
                           <h2 className={r.itemTitle}>{policy.id}</h2>
                           <div className={r.chips}>
-                            <Badge tone="primary">{policy.kind === 'jwt' ? t.kindJwt : t.kindRateLimit}</Badge>
+                            <Badge tone="primary">{policyKindLabel(policy.kind)}</Badge>
                             {policy.kind === 'local_rate_limit' && <Badge tone="neutral">{strings.status.perNode}</Badge>}
                           </div>
                         </div>

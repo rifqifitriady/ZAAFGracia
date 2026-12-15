@@ -19,7 +19,12 @@ const validate = ajv.compile(schema);
 // function and reports its paths from that schema's root (`#/oneOf/N/...`); `#/$defs/policy/oneOf/N/...`
 // is the form of an inlined policy schema.
 const POLICY_BRANCH = /^#(?:\/\$defs\/policy)?\/oneOf\/(\d+)\//;
-const POLICY_KINDS = ['local_rate_limit', 'jwt'] as const;
+export const POLICY_KINDS = ['local_rate_limit', 'jwt', 'ip_access', 'cors'] as const;
+/** The `ip_access` branch's "allow, deny or both" anyOf: its clauses are reported once, as the anyOf. */
+const IP_ACCESS_ANY_OF = /^#(?:\/\$defs\/policy)?\/oneOf\/2\/anyOf(\/|$)/;
+/** Address list entries (`$defs/cidr`) and header-name list entries (`$defs/headerName`). */
+const CIDR_ENTRY = /\/(allow|deny|trusted_proxies)\/\d+$/;
+const HEADER_ENTRY = /\/(allow_headers|expose_headers)\/\d+$/;
 
 /** The value at an RFC 6901 pointer, or undefined when the path does not exist. */
 export function valueAt(document: unknown, pointer: string): unknown {
@@ -46,6 +51,20 @@ function relevant(error: ErrorObject, document: unknown): boolean {
 
 function describe(error: ErrorObject): SchemaIssue {
   const { keyword, params, instancePath } = error;
+  if (CIDR_ENTRY.test(instancePath) && ['pattern', 'minLength', 'maxLength'].includes(keyword)) {
+    return {
+      code: `schema.${keyword}`,
+      pointer: instancePath,
+      message: 'Must be an IPv4 or IPv6 address or CIDR range, such as 10.0.0.0/8 or 2001:db8::/32.',
+    };
+  }
+  if (HEADER_ENTRY.test(instancePath) && (keyword === 'pattern' || keyword === 'not')) {
+    return {
+      code: `schema.${keyword}`,
+      pointer: instancePath,
+      message: keyword === 'not' ? '* is not supported. List the header names.' : 'Must be a lowercase HTTP header name.',
+    };
+  }
   switch (keyword) {
     case 'required': {
       const property = (params as { missingProperty: string }).missingProperty;
@@ -67,6 +86,14 @@ function describe(error: ErrorObject): SchemaIssue {
         message: `Add at least ${limit} item${limit === 1 ? '' : 's'}.`,
       };
     }
+    case 'maxItems': {
+      const limit = (params as { limit: number }).limit;
+      return { code: 'schema.max_items', pointer: instancePath, message: `Remove items: at most ${limit}.` };
+    }
+    case 'anyOf':
+      return IP_ACCESS_ANY_OF.test(error.schemaPath)
+        ? { code: 'schema.anyOf', pointer: instancePath, message: 'Add at least one range to Allow or Deny.' }
+        : { code: 'schema.anyOf', pointer: instancePath, message: `Value ${error.message ?? 'is invalid'}.` };
     case 'pattern':
       return {
         code: 'schema.pattern',
@@ -89,6 +116,7 @@ export function checkSchema(document: unknown): SchemaIssue[] {
   const issues: SchemaIssue[] = [];
   for (const error of validate.errors ?? []) {
     if (error.keyword === 'oneOf' || error.keyword === 'if' || !relevant(error, document)) continue;
+    if (error.keyword !== 'anyOf' && IP_ACCESS_ANY_OF.test(error.schemaPath)) continue;
     const issue = describe(error);
     const key = `${issue.pointer}|${issue.code}`;
     if (!seen.has(key)) {
