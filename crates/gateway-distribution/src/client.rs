@@ -1070,14 +1070,18 @@ impl Client {
             "cache_rejected",
             json!({ "file": cache::SNAPSHOT_FILE, "reason": "stale" }),
         );
+        self.status.cache_turned_stale(now_ms() as i64);
         false
     }
 
     /// A control-plane snapshot that passed the envelope arrived: one from
     /// the cache's own source holds the fallback while it applies; one from
-    /// another source rules the cache out for good (fencing row 2a), in
-    /// every state of the fallback. A cached apply already in flight cannot
-    /// be called back; `finish_cached` drops it if it fails.
+    /// another source rules the cache out for good (fencing row 2a).
+    /// Snapshots are queued while any apply is pending, so this sees only
+    /// `Waiting`, `Failed` or `None`: a snapshot queued behind a cached
+    /// apply is handled after `finish_cached` (or dropped by the reconnect
+    /// when the cache applied, and then fenced as row 2b). The `Applying`
+    /// guard is belt-and-braces for that invariant.
     fn arrived(&mut self, source: &str) {
         let Some(cached) = self.cached_source.as_deref() else {
             return;
@@ -1263,8 +1267,7 @@ impl Client {
 
     /// The cache's own outcome: no ApplyResult. Applied: the node serves
     /// it as `active_from_cache` and reconnects at once, so the next Hello
-    /// reports it (C3 spec §10.4 step 3). Failed: logged, kept for SIGHUP
-    /// unless the cache was ruled out meanwhile.
+    /// reports it (C3 spec §10.4 step 3). Failed: logged, kept for SIGHUP.
     fn finish_cached(&mut self, attempt: &Attempt, outcome: &ApplyOutcome) -> Result<(), End> {
         let Fallback::Applying(snapshot) = std::mem::replace(&mut self.fallback, Fallback::None)
         else {
@@ -1291,7 +1294,8 @@ impl Client {
                     "cache_apply_failed",
                     json!({ "error_codes": codes }),
                 );
-                // Kept for SIGHUP, unless another source ruled it out.
+                // Kept for SIGHUP. `ruled_out` cannot be set yet (see
+                // `arrived`); the guard is belt-and-braces.
                 if !self.ruled_out {
                     self.fallback = Fallback::Failed(snapshot);
                 }
@@ -2648,6 +2652,24 @@ mod tests {
             s.restore(loaded_at);
             (None, startup)
         });
+        node.status.configure(
+            crate::status::Settings {
+                cache_enabled: true,
+                cache_directory: node.dir.join("cache").display().to_string(),
+                wait_seconds: 2,
+                health_address: None,
+            },
+            Arc::clone(&node.staleness),
+        );
+        node.status.cache_loaded(&cache::CacheLoad {
+            at_ms: loaded_at,
+            result: cache::LoadResult::Servable,
+            reason: None,
+            revision: Some(key_of(1, 7, br#"{"generation":7}"#)),
+            stored_at_ms: Some(loaded_at),
+            snapshot: None,
+            last_contact_ms: Some(loaded_at),
+        });
         // The limit passes during the wait, with no message from the
         // control plane to renew the anchor.
         clock.advance(Duration::from_secs(1800));
@@ -2661,7 +2683,14 @@ mod tests {
         assert_eq!(level, EventLevel::Warn);
         assert!(cp.quiet_for(stream, Duration::from_millis(300)).await);
         assert!(node.called.try_recv().is_err(), "a stale cache was applied");
-        assert_eq!(node.status.to_json()["state"], "waiting_for_snapshot");
+        let status = node.status.to_json();
+        assert_eq!(status["state"], "waiting_for_snapshot");
+        // Shown as if check 8 had failed at load (spec §10.4 step 4).
+        let load = &status["cache"]["last_load"];
+        assert_eq!(
+            (&load["result"], &load["reason"]),
+            (&json!("intact"), &json!("stale"))
+        );
         // The fencing state is kept: the floor still fences, unreported.
         cp.send(snap(6));
         let nack = cp.apply_result(stream).await;

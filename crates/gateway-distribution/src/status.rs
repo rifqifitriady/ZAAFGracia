@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
 
-use crate::cache::CacheLoad;
+use crate::cache::{CacheLoad, LoadResult};
 use crate::envelope::{ApplyFailure, RevisionKey};
 use crate::staleness::Staleness;
 
@@ -151,6 +151,18 @@ impl ManagedStatus {
         if let Some(load) = inner.last_load.as_mut() {
             load.at_ms = at_ms;
             load.reason = Some("apply_failed");
+        }
+    }
+
+    /// The servable cache turned stale before it was applied (at the end of
+    /// the startup wait or on a SIGHUP retry): it is now only intact, shown
+    /// as if check 8 had failed at load (C3 spec §10.2, §10.4 step 4).
+    pub fn cache_turned_stale(&self, at_ms: i64) {
+        let mut inner = self.lock();
+        if let Some(load) = inner.last_load.as_mut() {
+            load.at_ms = at_ms;
+            load.result = LoadResult::Intact.as_str();
+            load.reason = Some("stale");
         }
     }
 
