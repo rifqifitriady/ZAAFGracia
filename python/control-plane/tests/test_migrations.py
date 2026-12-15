@@ -14,8 +14,8 @@ from conftest import PgServer
 from gateway_control.store.migrate import Migration, MigrationError, load_migrations, migrate, pending
 
 TABLES = {"deployment_sets", "drafts", "validations", "revisions", "audit_log", "outbox", "role_assignments", "schema_migrations",
-          "set_epochs", "node_identities", "node_status"}
-SHIPPED = [m.version for m in load_migrations()]  # [1, 2] since C2
+          "set_epochs", "node_identities", "node_status", "set_policies", "rollouts"}
+SHIPPED = [m.version for m in load_migrations()]  # [1, 2, 3] since C3
 NEXT = SHIPPED[-1] + 1  # a version after every shipped migration, for test-only migrations
 
 
@@ -23,9 +23,9 @@ def connect(dsn: str) -> psycopg.Connection:
     return psycopg.connect(dsn, autocommit=True)
 
 
-def test_the_package_ships_0001_initial_and_0002_distribution() -> None:
+def test_the_package_ships_0001_initial_0002_distribution_and_0003_rollout() -> None:
     migrations = load_migrations()
-    assert [(m.version, m.name) for m in migrations] == [(1, "initial"), (2, "distribution")]
+    assert [(m.version, m.name) for m in migrations] == [(1, "initial"), (2, "distribution"), (3, "rollout")]
     assert all(len(m.sha256) == 64 for m in migrations)
 
 
@@ -311,7 +311,7 @@ def test_outbox_rows_are_never_deleted(database: str) -> None:
 
 
 def test_0002_backfills_an_epoch_for_every_existing_set(empty_database: str) -> None:
-    initial, distribution = load_migrations()
+    initial, distribution = load_migrations()[:2]
     with connect(empty_database) as conn:
         migrate(conn, [initial])
         conn.execute("INSERT INTO deployment_sets (name) VALUES ('payments')")
@@ -387,3 +387,169 @@ def test_node_status_defaults_and_constraints(database: str) -> None:
             with pytest.raises((psycopg.errors.CheckViolation, psycopg.errors.ForeignKeyViolation)):
                 conn.execute(statement)
         conn.execute("UPDATE node_status SET last_result = 'nack', compatibility = 'incompatible', last_errors = (SELECT jsonb_agg(i) FROM generate_series(1, 200) i)")
+
+
+# --- C3: 0003_rollout ----------------------------------------------------------------------------
+
+
+def _rollout(conn: psycopg.Connection, set_id: uuid.UUID, target: int, *, mode: str = "immediate", state: str = "promoted",
+             cohort: list[str] | None = None, baseline: int | None = None) -> uuid.UUID:
+    row = conn.execute(
+        """INSERT INTO rollouts (set_id, target_generation, baseline_generation, mode, state, cohort, soak_seconds, created_by)
+           VALUES (%s, %s, %s, %s, %s, %s, 300, 'test') RETURNING id""",
+        (set_id, target, baseline, mode, state, cohort or []),
+    ).fetchone()
+    assert row is not None
+    return row[0]
+
+
+def test_0003_backfills_policies_and_one_promoted_rollout_per_published_set(empty_database: str) -> None:
+    initial, distribution, rollout = load_migrations()[:3]
+    with connect(empty_database) as conn:
+        migrate(conn, [initial, distribution])
+        published, empty = _set(conn), _set(conn)
+        for generation in (1, 2, 3):
+            _revision(conn, published, generation)
+        conn.execute("INSERT INTO node_identities (node_id, set_id, created_by, updated_by) VALUES ('edge-1', %s, 'a', 'a')", (published,))
+        assert migrate(conn, [initial, distribution, rollout]) == [3]
+        policies = conn.execute("SELECT set_id, canary_soak_seconds, max_stale_seconds, version, updated_by FROM set_policies ORDER BY set_id").fetchall()
+        assert sorted(policies) == sorted([(published, 300, None, 0, None), (empty, 300, None, 0, None)])
+        assert conn.execute(
+            """SELECT target_generation, baseline_generation, mode, state, cohort, soak_seconds, version, created_by, promoted_by,
+                      promoted_at IS NOT NULL, ended_at IS NOT NULL, gate_since, halt_reason FROM rollouts WHERE set_id = %s""",
+            (published,),
+        ).fetchall() == [(3, None, "immediate", "promoted", [], 300, 1, "system:migration", "system:migration", True, True, None, None)]
+        assert conn.execute("SELECT count(*) FROM rollouts WHERE set_id = %s", (empty,)).fetchone() == (0,)
+        assert conn.execute("SELECT DISTINCT kind, rollback_of, max_stale_seconds FROM revisions").fetchall() == [("publish", None, None)]
+        assert conn.execute("SELECT canary FROM node_identities").fetchall() == [(False,)]
+
+
+def test_a_new_set_gets_its_policy_and_policies_are_bounded_and_never_deleted(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        assert conn.execute("SELECT canary_soak_seconds, max_stale_seconds, version FROM set_policies WHERE set_id = %s", (set_id,)).fetchone() == (300, None, 0)
+        update = "UPDATE set_policies SET canary_soak_seconds = %s, max_stale_seconds = %s WHERE set_id = %s"
+        for soak, limit in ((0, 1800), (86400, 31536000), (5, None)):
+            conn.execute(update, (soak, limit, set_id))
+        for soak, limit in ((-1, None), (86401, None), (0, 1799), (0, 31536001), (0, 0)):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute(update, (soak, limit, set_id))
+        with pytest.raises(psycopg.errors.RestrictViolation):
+            conn.execute("DELETE FROM set_policies WHERE set_id = %s", (set_id,))
+        with pytest.raises(psycopg.errors.RestrictViolation):
+            conn.execute("TRUNCATE set_policies")
+
+
+def test_revision_kind_rollback_of_and_limit_rules(database: str) -> None:
+    insert = """INSERT INTO revisions (set_id, generation, content_sha256, document, published_by, draft_version, kind, rollback_of, max_stale_seconds)
+                VALUES (%s, %s, sha256(%s::bytea), %s::bytea, 'test', 1, %s, %s, %s)"""
+    with connect(database) as conn:
+        set_id = _set(conn)
+        conn.execute(insert, (set_id, 1, b"a", b"a", "publish", None, 1800))
+        for kind, rollback_of, limit in (("rollback", None, None), ("publish", 1, None), ("rollback", 2, None), ("other", None, None), ("publish", None, 1799)):
+            with pytest.raises((psycopg.errors.CheckViolation, psycopg.errors.ForeignKeyViolation)):
+                conn.execute(insert, (set_id, 2, b"b", b"b", kind, rollback_of, limit))
+        conn.execute(insert, (set_id, 2, b"a", b"a", "rollback", 1, None))
+        assert conn.execute("SELECT generation, kind, rollback_of, max_stale_seconds FROM revisions ORDER BY 1").fetchall() == [
+            (1, "publish", None, 1800), (2, "rollback", 1, None),
+        ]
+        with pytest.raises(psycopg.errors.RestrictViolation):
+            conn.execute("UPDATE revisions SET max_stale_seconds = NULL")  # still append-only
+
+
+def test_rollouts_follow_their_revisions_and_one_is_open_per_set(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            _rollout(conn, set_id, 1)  # no such revision
+        for generation in (1, 2, 3, 4):
+            _revision(conn, set_id, generation)
+        _rollout(conn, set_id, 1)
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            _rollout(conn, set_id, 1)  # one rollout per revision
+        for kwargs in (
+            {"mode": "canary", "state": "canary", "cohort": []},  # a canary needs a cohort
+            {"mode": "immediate", "state": "promoted", "cohort": ["edge-1"]},  # an immediate one has none
+            {"mode": "immediate", "state": "canary"},  # immediate is promoted at creation
+            {"mode": "canary", "state": "halted", "cohort": ["edge-1"]},  # a canary starts in canary
+            {"mode": "canary", "state": "canary", "cohort": ["edge-1"], "baseline": 2},  # the baseline is older
+        ):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                _rollout(conn, set_id, 2, **kwargs)  # type: ignore[arg-type]
+        _rollout(conn, set_id, 2, mode="canary", state="canary", cohort=["edge-1"], baseline=1)
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            _rollout(conn, set_id, 3, mode="canary", state="canary", cohort=["edge-1"], baseline=1)  # one open per set
+        _rollout(conn, set_id, 3)  # a promoted one beside the open one
+
+
+@pytest.mark.parametrize(
+    ("path", "legal"),
+    [
+        (["blocked", "canary", "halted", "promoted"], True),
+        (["blocked", "halted", "superseded"], True),
+        (["superseded"], True),
+        (["blocked", "promoted"], True),
+        (["halted", "canary"], False),
+        (["promoted", "superseded"], False),
+        (["superseded", "canary"], False),
+    ],
+)
+def test_rollout_transitions_follow_the_state_machine(database: str, path: list[str], legal: bool) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        for generation in (1, 2):
+            _revision(conn, set_id, generation)
+        rollout_id = _rollout(conn, set_id, 2, mode="canary", state="canary", cohort=["edge-1"], baseline=1)
+        *legal_steps, last = path
+        for state in legal_steps:
+            conn.execute("UPDATE rollouts SET state = %s, version = version + 1 WHERE id = %s", (state, rollout_id))
+        step = "UPDATE rollouts SET state = %s, version = version + 1 WHERE id = %s"
+        if legal:
+            conn.execute(step, (last, rollout_id))
+            assert conn.execute("SELECT state, version FROM rollouts WHERE id = %s", (rollout_id,)).fetchone() == (last, len(path) + 1)
+        else:
+            with pytest.raises(psycopg.errors.CheckViolation, match="illegal rollout transition"):
+                conn.execute(step, (last, rollout_id))
+
+
+def test_rollout_versions_identity_and_deletes(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        for generation in (1, 2):
+            _revision(conn, set_id, generation)
+        rollout_id = _rollout(conn, set_id, 2, mode="canary", state="canary", cohort=["edge-1"], baseline=1)
+        conn.execute("UPDATE rollouts SET gate_since = now() WHERE id = %s", (rollout_id,))  # no state change: same version
+        for statement in (
+            "UPDATE rollouts SET gate_since = NULL, version = 2 WHERE id = %s",  # the ETag moves only with the state
+            "UPDATE rollouts SET state = 'halted' WHERE id = %s",  # a state change moves it by one
+            "UPDATE rollouts SET state = 'halted', version = 3 WHERE id = %s",
+        ):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute(statement, (rollout_id,))
+        for statement in (
+            "UPDATE rollouts SET cohort = '{edge-2}' WHERE id = %s",
+            "UPDATE rollouts SET soak_seconds = 1 WHERE id = %s",
+            "UPDATE rollouts SET target_generation = 1 WHERE id = %s",
+            "UPDATE rollouts SET created_by = 'mallory' WHERE id = %s",
+            "DELETE FROM rollouts WHERE id = %s",
+        ):
+            with pytest.raises(psycopg.errors.RestrictViolation):
+                conn.execute(statement, (rollout_id,))
+        with pytest.raises(psycopg.errors.RestrictViolation):
+            conn.execute("TRUNCATE rollouts")
+        halt = """UPDATE rollouts SET state = 'halted', version = 2, halted_by = 'root', halt_reason = %s::jsonb WHERE id = %s"""
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(halt, (json.dumps([{"node_id": "edge-1", "code": "X", "pointer": ""}] * 201), rollout_id))
+        conn.execute(halt, (json.dumps([{"node_id": None, "code": "MANUAL_HALT", "pointer": ""}]), rollout_id))
+        assert conn.execute("SELECT state, version FROM rollouts WHERE id = %s", (rollout_id,)).fetchone() == ("halted", 2)
+
+
+def test_node_identities_gain_a_canary_flag(database: str) -> None:
+    with connect(database) as conn:
+        set_id = _set(conn)
+        conn.execute("INSERT INTO node_identities (node_id, set_id, created_by, updated_by) VALUES ('edge-1', %s, 'a', 'a')", (set_id,))
+        conn.execute("INSERT INTO node_identities (node_id, set_id, canary, created_by, updated_by) VALUES ('edge-c', %s, true, 'a', 'a')", (set_id,))
+        assert conn.execute("SELECT node_id, canary FROM node_identities ORDER BY 1").fetchall() == [("edge-1", False), ("edge-c", True)]
+        conn.execute("UPDATE node_identities SET canary = true WHERE node_id = 'edge-1'")
+        with pytest.raises(psycopg.errors.NotNullViolation):
+            conn.execute("UPDATE node_identities SET canary = NULL WHERE node_id = 'edge-1'")
