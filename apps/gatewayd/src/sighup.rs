@@ -1,4 +1,5 @@
-//! SIGHUP reloads the configuration. Pingora 0.9.1 installs no SIGHUP
+//! SIGHUP reloads the configuration; in managed mode it re-reads the identity
+//! and reconnects instead (C2 spec §3.2). Pingora 0.9.1 installs no SIGHUP
 //! handler, so without this the default action would end the process.
 //! Signals that arrive while a reload runs are coalesced by tokio into one
 //! more `recv`, so they cause at most one re-run.
@@ -10,15 +11,24 @@ use gateway_runtime::{Level, Reloader, Trigger, emit};
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
 
+/// What SIGHUP does in managed mode.
+pub type ManagedAction = Box<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 pub struct SighupSlot {
     reloader: OnceLock<Arc<Reloader>>,
+    managed: OnceLock<ManagedAction>,
 }
 
 impl SighupSlot {
     /// From now on SIGHUP reloads through `reloader`.
     pub fn attach(&self, reloader: Arc<Reloader>) {
         let _ = self.reloader.set(reloader);
+    }
+
+    /// Managed mode: from now on SIGHUP runs `action` and never reloads.
+    pub fn attach_managed(&self, action: ManagedAction) {
+        let _ = self.managed.set(action);
     }
 }
 
@@ -51,6 +61,16 @@ pub fn install() -> std::io::Result<Arc<SighupSlot>> {
                 };
                 let _ = registered_tx.send(Ok(()));
                 while hangups.recv().await.is_some() {
+                    if let Some(action) = thread_slot.managed.get() {
+                        if catch_unwind(AssertUnwindSafe(action)).is_err() {
+                            emit(
+                                Level::Error,
+                                "sighup_panicked",
+                                json!({ "trigger": "sighup" }),
+                            );
+                        }
+                        continue;
+                    }
                     match thread_slot.reloader.get() {
                         // Blocking is fine: this runtime runs nothing else.
                         // `reload` contains its own panics; this guard keeps the

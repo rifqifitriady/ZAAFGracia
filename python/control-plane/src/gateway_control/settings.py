@@ -24,6 +24,8 @@ ROLES = ("viewer", "editor", "publisher", "admin")
 ALGORITHMS = ("RS256", "ES256")
 SET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 DEFAULT_LISTEN = "127.0.0.1:8470"
+DEFAULT_DISTRIBUTOR_LISTEN = "127.0.0.1:8471"
+DEFAULT_DISTRIBUTOR_HEALTH = "127.0.0.1:8472"
 
 
 class ConfigError(Exception):
@@ -41,6 +43,21 @@ class OidcSettings:
 
 
 @dataclass(frozen=True)
+class DistributorSettings:
+    """The optional `distributor` section (C2): gRPC with a required client certificate, and a
+    plain-HTTP health endpoint. Port 0 picks a free port (tests). Parsing checks only the section's
+    shape; `check_distributor_files` checks the files, for the distributor command only."""
+
+    host: str
+    port: int
+    tls_cert_file: Path
+    tls_key_file: Path
+    client_ca_file: Path
+    health_host: str
+    health_port: int
+
+
+@dataclass(frozen=True)
 class Settings:
     host: str
     port: int
@@ -51,6 +68,7 @@ class Settings:
     oidc: OidcSettings
     global_roles: dict[str, str]
     set_roles: dict[str, dict[str, str]]
+    distributor: DistributorSettings | None = None
 
 
 def load_settings(path: Path) -> Settings:
@@ -73,7 +91,9 @@ def parse_settings(document: Any) -> Settings:
 
 
 def _parse_settings(document: Any) -> Settings:
-    top = _object(document, "config", {"listen", "database", "gatewayd", "oidc", "role_mapping"}, {"database", "gatewayd", "oidc"})
+    top = _object(
+        document, "config", {"listen", "database", "gatewayd", "oidc", "role_mapping", "distributor"}, {"database", "gatewayd", "oidc"}
+    )
     listen = _object(top.get("listen", {}), "listen", {"address", "tls_cert_file", "tls_key_file"})
     host, port = _listen_address(_string(listen.get("address", DEFAULT_LISTEN), "listen.address"))
     cert = _optional_file(listen.get("tls_cert_file"), "listen.tls_cert_file")
@@ -114,7 +134,78 @@ def _parse_settings(document: Any) -> Settings:
         oidc=oidc,
         global_roles=global_roles,
         set_roles=set_roles,
+        distributor=_distributor(top["distributor"]) if "distributor" in top else None,
     )
+
+
+def _distributor(value: Any) -> DistributorSettings:
+    section = _object(
+        value,
+        "distributor",
+        {"listen", "tls_cert_file", "tls_key_file", "client_ca_file", "health_address"},
+        {"tls_cert_file", "tls_key_file", "client_ca_file"},
+    )
+    listen = _object(section.get("listen", {}), "distributor.listen", {"address"})
+    host, port = _bind_address(listen.get("address", DEFAULT_DISTRIBUTOR_LISTEN), "distributor.listen.address")
+    health_host, health_port = _bind_address(section.get("health_address", DEFAULT_DISTRIBUTOR_HEALTH), "distributor.health_address")
+    cert = Path(_string(section["tls_cert_file"], "distributor.tls_cert_file"))
+    key = Path(_string(section["tls_key_file"], "distributor.tls_key_file"))
+    ca = Path(_string(section["client_ca_file"], "distributor.client_ca_file"))
+    return DistributorSettings(host, port, cert, key, ca, health_host, health_port)
+
+
+def check_distributor_files(settings: DistributorSettings) -> None:
+    """The distributor's own file checks, run only by `gateway-control distributor` before it starts
+    (spec §7.1: `serve` ignores the section, so a file only the distributor uses, owned by another
+    account or with a bad mode, never stops the Admin API). Raises ConfigError (exit 2)."""
+    try:
+        _optional_file(str(settings.tls_cert_file), "distributor.tls_cert_file")
+        _optional_file(str(settings.client_ca_file), "distributor.client_ca_file")
+        _private_file(settings.tls_key_file, "distributor.tls_key_file")
+        _check_tls_pair(settings.tls_cert_file, settings.tls_key_file, "distributor.tls_cert_file and distributor.tls_key_file")
+        _check_ca_file(settings.client_ca_file, "distributor.client_ca_file")
+    except (TypeError, ValueError, OSError, RecursionError) as error:
+        raise ConfigError("distributor: a file has the wrong type or form") from error
+
+
+def _bind_address(value: Any, key: str) -> tuple[str, int]:
+    """HOST:PORT with a port from 0 (any free port) to 65535; an IPv6 host is a literal in brackets
+    (`[::1]:8471`). Returns the bare host."""
+    text = _string(value, key)
+    host, sep, port_text = text.rpartition(":")
+    bracketed = host.startswith("[") and host.endswith("]")
+    if bracketed:
+        host = host[1:-1]
+    if (
+        not sep
+        or not host
+        or not (port_text.isascii() and port_text.isdigit())
+        or int(port_text) > 65535
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text)
+        # A bare `::1:8471` is ambiguous, and `[name]` is not a literal.
+        or not (_is_ipv6(host) if bracketed else ":" not in host)
+    ):
+        raise ConfigError(f"{key}: must be HOST:PORT with a port from 0 to 65535, an IPv6 host in brackets")
+    return host, int(port_text)
+
+
+def _is_ipv6(host: str) -> bool:
+    try:
+        return isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address)
+    except ValueError:
+        return False
+
+
+def _private_file(path: Path, key: str) -> None:
+    """A regular file with mode 0600 or 0400 (private keys)."""
+    try:
+        info = path.stat()
+    except (OSError, ValueError) as error:
+        raise ConfigError(f"{key}: cannot be read") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise ConfigError(f"{key}: must be a regular file")
+    if stat.S_IMODE(info.st_mode) not in (0o600, 0o400):
+        raise ConfigError(f"{key}: mode must be 0600 or 0400")
 
 
 def _oidc(value: Any) -> OidcSettings:
@@ -231,19 +322,19 @@ def _optional_file(value: Any, key: str) -> Path | None:
     return path
 
 
-def _check_ca_file(path: Path) -> None:
+def _check_ca_file(path: Path, key: str = "oidc.ca_file") -> None:
     try:
         ssl.create_default_context(cafile=str(path))
     except (ssl.SSLError, OSError, ValueError) as error:
-        raise ConfigError("oidc.ca_file: must be a PEM certificate bundle") from error
+        raise ConfigError(f"{key}: must be a PEM certificate bundle") from error
 
 
-def _check_tls_pair(cert: Path, key: Path) -> None:
+def _check_tls_pair(cert: Path, key: Path, name: str = "listen.tls_cert_file and listen.tls_key_file") -> None:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
         context.load_cert_chain(str(cert), str(key), password=lambda: b"")  # never prompt for a passphrase
     except (ssl.SSLError, OSError, ValueError) as error:
-        raise ConfigError("listen.tls_cert_file and listen.tls_key_file: must be a PEM certificate and its private key") from error
+        raise ConfigError(f"{name}: must be a PEM certificate and its private key") from error
 
 
 def _read_dsn(path: Path) -> str:

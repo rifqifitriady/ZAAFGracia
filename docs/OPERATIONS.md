@@ -9,6 +9,7 @@ How `gatewayd serve` starts, what it exposes and where its limits are. This is t
 - [Upstream retries](#upstream-retries)
 - [Upstream health](#upstream-health)
 - [Reload and admin socket](#reload-and-admin-socket)
+- [Managed mode (C2)](#managed-mode-c2)
 - [Known limitations](#known-limitations)
 
 ## Startup, readiness and failure behaviour
@@ -214,10 +215,75 @@ A backend may have an optional `health` block. A backend without one behaves exa
 - **Shutdown.** At SIGTERM or SIGQUIT `/health/ready` turns 503 with `reasons: ["shutting_down"]` and stays so for the 55 s grace period. SIGINT also turns it 503, but the process exits at once, so there is no grace period. Reloads are refused with 503 `shutting_down` from then on (and with 503 `not_ready` until the startup readiness line).
 - **Admin socket.** `admin.socket_path` is a Unix socket opened by `serve` on its own threads (not a Pingora service).
   - The parent directory must exist and must not be writable by every user. A stale socket file (nothing accepts connections on it) is replaced. A live socket, or any other file at the path, stops startup with `ADMIN_UNAVAILABLE` at `/spec/admin/socket_path` (exit 3). The socket is created with mode 0660 and the process's group; membership of that group is the access control. It is removed on a normal exit. After a fatal exit (`LISTENER_UNAVAILABLE` from the readiness check, or a panic before readiness) the file stays; the stale-socket check replaces it on the next start.
-  - Endpoints: `GET /health/live` (200), `GET /health/ready` (200, or 503 with `reasons`: `listeners_not_accepting`, `shutting_down`), `GET /v1/status` (version, generation, `config_sha256`, `activated_at_ms`, readiness, listeners, retained generations with `pinned` and `draining`, the last reload, enforced capabilities, and `upstream_health`: per backend with `health`, `endpoints`, `healthy`, `half_open`, `ejected` and `excluded`, never addresses) and `POST /v1/reload` (200 with `generation`, `previous`, `changed` and `warnings`). An unknown path is 404; a wrong method is 405 with `Allow`. Errors are `application/problem+json` with `type`, `title`, `status`, `code`, `request_id` and `errors[]`.
+  - Endpoints: `GET /health/live` (200), `GET /health/ready` (200, or 503 with `reasons`: `listeners_not_accepting`, `shutting_down`, and `no_snapshot` on a [managed](#managed-mode-c2) node), `GET /v1/status` (version, generation, `config_sha256`, `activated_at_ms`, readiness, listeners, retained generations with `pinned` and `draining`, the last reload, enforced capabilities, and `upstream_health`: per backend with `health`, `endpoints`, `healthy`, `half_open`, `ejected` and `excluded`, never addresses) and `POST /v1/reload` (200 with `generation`, `previous`, `changed` and `warnings`). An unknown path is 404; a wrong method is 405 with `Allow`. Errors are `application/problem+json` with `type`, `title`, `status`, `code`, `request_id` and `errors[]`.
   - Limits: HTTP/1.1 with `Connection: close` (only the first request of a connection is answered), a request head of at most 8 KiB that must arrive completely within 5 s, no request body, and 8 connections at once (more get 503 `busy`).
 - **CLI.** `gatewayd reload --socket PATH` and `gatewayd status --socket PATH` accept `--output text|json`. The client waits up to 45 s for an answer (30 s prepare, 5 s JWKS, and a margin). Exit codes: 0 success; 1 the reload was rejected (HTTP 409 or 422); 2 invalid arguments; 3 the socket cannot be reached (a permission error hints at the group), or any other answer (503, 504, 500, a malformed reply, no answer in time).
-- **Logs.** Each reload logs a `reload` event with `trigger` (`admin` or `sighup`), `result`, `generation`, `previous`, `changed` and the problem codes and pointers (`info` when applied, `warn` otherwise); after the new generation is published, each reset state logs one `{"level":"info","event":"state_reset","kind":"rate_limit"|"jwks"|"lua_pool"|"upstream_health","id":...}` line (`id` is the policy id, `lua_executor` for the Lua executor, or the backend id for `upstream_health`, whose line also has `endpoint`, the configured address; a reload that resets nothing logs none); `generation_drained` (`info`) is logged when a retired generation is dropped, and `reload_ignored` (`warn`) for a SIGHUP that arrives before the reloader exists. These lines go through the access-log queue and follow `telemetry.log_level` like every other event line: at `warn` or `error` successful reloads, resets and drains are not logged. An applied reload's own `reload` and `state_reset` lines already follow the level it applies. Resets have no metric: the `state_reset` line is their only record. The metrics `gatewayd_reload_total` and `gatewayd_retained_generations` are not filtered.
+- **Logs.** Each reload logs a `reload` event with `trigger` (`admin` or `sighup`, or `managed` for a snapshot a [managed](#managed-mode-c2) node applies; `/v1/status` `last_reload.trigger` uses the same values), `result`, `generation`, `previous`, `changed` and the problem codes and pointers (`info` when applied, `warn` otherwise); after the new generation is published, each reset state logs one `{"level":"info","event":"state_reset","kind":"rate_limit"|"jwks"|"lua_pool"|"upstream_health","id":...}` line (`id` is the policy id, `lua_executor` for the Lua executor, or the backend id for `upstream_health`, whose line also has `endpoint`, the configured address; a reload that resets nothing logs none); `generation_drained` (`info`) is logged when a retired generation is dropped, and `reload_ignored` (`warn`) for a SIGHUP that arrives before the reloader exists. These lines go through the access-log queue and follow `telemetry.log_level` like every other event line: at `warn` or `error` successful reloads, resets and drains are not logged. An applied reload's own `reload` and `state_reset` lines already follow the level it applies. Resets have no metric: the `state_reset` line is their only record. The metrics `gatewayd_reload_total` and `gatewayd_retained_generations` are not filtered.
+
+## Managed mode (C2)
+
+`gatewayd serve --managed /etc/gateway/bootstrap.json` takes its routes and listeners from the control plane instead of a file. `serve` takes exactly one of `--config` and `--managed`; both or neither is exit 2. `gatewayd check --managed FILE [--output json]` validates the bootstrap and loads the identity without any network access. The control-plane side (the distributor, node registration, fencing and the nodes view) is described in [python/control-plane/README.md](../python/control-plane/README.md).
+
+The bootstrap ([contracts/config/managed-bootstrap-v1alpha1.schema.json](../contracts/config/managed-bootstrap-v1alpha1.schema.json), at most 64 KiB) holds only the control-plane endpoint, the identity files, the admin socket and the metrics address:
+
+```json
+{
+  "apiVersion": "gateway.example.org/v1alpha1",
+  "kind": "ManagedBootstrap",
+  "control_plane": { "endpoint": "https://control.example.internal:8471" },
+  "identity": {
+    "certificate_file": "/etc/gateway/node.crt",
+    "private_key_file": "/etc/gateway/node.key",
+    "ca_file": "/etc/gateway/control-plane-ca.pem"
+  },
+  "admin": { "socket_path": "/run/gateway/admin.sock" },
+  "telemetry": { "metrics_address": "127.0.0.1:9090" }
+}
+```
+
+- **Identity.** The operator's CA issues the node certificate. Its single URI SAN `zaaf://node/<node-id>` (`^[a-z0-9][a-z0-9-]{0,62}$`) is the node id. The key file must give other users no access at all (`mode & 0o007 == 0`, for example 0600 or 0640). `control_plane.server_name` (default: the endpoint host) is verified in the distributor's certificate against `ca_file`, the only trust store. A global admin registers the node id to a deployment set ([Node registration](../python/control-plane/README.md#node-registration)); an unregistered node is refused with `PERMISSION_DENIED node_not_registered` and keeps retrying on the reconnect schedule below.
+- **Exit codes at startup.** Unreadable bootstrap 3. Invalid bootstrap 1, `BOOTSTRAP_INVALID` with JSON pointers. Unreadable identity file 3, `IDENTITY_UNAVAILABLE`. Unusable identity 1, `IDENTITY_INVALID`: unparseable, key and certificate do not match, a key file other users can access, or not exactly one `zaaf://node/` SAN. An admin socket or metrics address that cannot be used 3. An expired or not-yet-valid certificate only logs `identity_expired` at `warn`.
+- **Rotation without restart.** Replace the certificate and key files (write new files, then rename them into place). The node re-reads them at every connection attempt. SIGHUP re-reads them at once and reconnects, with the backoff reset. At the latest, the distributor closes the stream (`UNAUTHENTICATED certificate_expired`) when the old certificate's `notAfter` passes, and the reconnect picks up the new pair. A re-read that fails, or that names another node id (`IDENTITY_CHANGED`), logs `identity_reload_failed` and keeps the old pair. SIGHUP never reloads configuration in managed mode.
+- **systemd.** No managed unit is shipped. The shipped `deploy/vm/gatewayd.service` runs `ExecReload=gatewayd reload --socket ...`, which a managed node refuses (`MANAGED_MODE`, exit 1). A managed unit needs `--managed` in `ExecStart` and `ExecReload=/bin/kill -HUP $MAINPID`, so `systemctl reload` re-reads the identity.
+- **Startup and readiness.** systemd `READY=1` is sent once the admin socket is up, so "started" means the process is up. Traffic readiness is `GET /health/ready`, which answers 503 `{"ready":false,"reasons":["no_snapshot"]}` until the first snapshot is serving. No listener is bound before that, and `/v1/status` shows `generation: 0`, `config_sha256: null`, `upstream_health: []` and `managed.state: "waiting_for_snapshot"`.
+  - The first snapshot goes through the standalone startup steps on the `managed-apply` thread. A first snapshot that fails (an invalid document, an unbindable listener, a missing `ca_file`) is NACKed and the node keeps waiting instead of exiting.
+  - The node sends the ACK only once every listener accepts. If they do not within 35 s, it exits 3 with `LISTENER_UNAVAILABLE` and sends no ACK.
+  - SIGTERM or SIGINT before the first snapshot serves, even while it is being prepared, exits 0 within 1 s. Once serving, the signals behave as in standalone mode (SIGTERM drains for 55 s).
+- **Snapshots.** Later snapshots (at most 4 MiB) go through the same reload pipeline as `POST /v1/reload`. A managed node refuses that endpoint with 409 `MANAGED_MODE`, and `gatewayd reload --socket` exits 1. The bootstrap owns `spec.admin.socket_path` and `spec.telemetry.metrics_address`: different snapshot values are ignored, with one `managed_field_ignored` warning per pointer and per apply. The snapshot's `telemetry.log_level` applies.
+- **ACK and NACK.** Every snapshot gets one answer. A NACK carries at most 200 errors, each with a code, a JSON pointer and a message, never configuration values. The codes:
+  - envelope: `ENVELOPE_INVALID`, `PAYLOAD_FORMAT_UNSUPPORTED`, `PAYLOAD_TOO_LARGE` (over 4,194,304 bytes), `PAYLOAD_DIGEST_MISMATCH`, `SECRETS_UNSUPPORTED`, `RUNTIME_TOO_OLD`, and `CAPABILITY_MISSING` (one per missing name);
+  - fencing: `SOURCE_CHANGED`, `EPOCH_STALE`, `GENERATION_STALE`, `GENERATION_CONFLICT`;
+  - apply: the configuration's own problems, with the codes and pointers that `gatewayd check` and a reload report, plus `RESTART_REQUIRED`, `PREPARE_TIMEOUT`, `RELOAD_BUSY`, `NOT_READY`, `SHUTTING_DOWN` and `INTERNAL`.
+
+  `RELOAD_BUSY`, `PREPARE_TIMEOUT` and `NOT_READY` are temporary. The distributor sends such a snapshot again on the same stream after 1 s, doubling to 60 s, until it gets an ACK, a newer revision replaces it, or the stream ends. Every other code is permanent and is not resent. Today's node never answers `NOT_READY`; the code is reserved.
+- **Restart-required changes.** A change in the number of listeners, or of any listener's id, address, protocol, `http2` or TLS certificate or key path, is always NACKed `RESTART_REQUIRED`, and the active configuration keeps serving. The deployment set's nodes view lists it in `last_result.errors`. Restart the node to apply it: the node then receives the newest snapshot as its first and binds the new listeners.
+- **Fencing.** A node refuses a snapshot from another deployment set (`SOURCE_CHANGED`), an older epoch (`EPOCH_STALE`), an older generation within the same epoch (`GENERATION_STALE`), or the same generation with other content (`GENERATION_CONFLICT`, also logged as `generation_conflict` at `error` with both hashes). A higher epoch is accepted at any generation. The same revision again is acknowledged without a reload. The active revision is held in memory only, so after a restart any valid snapshot is accepted.
+- **Control-plane outage.** The node keeps serving its active configuration with no time limit and stays ready. Heartbeats go both ways every 10 s, and 30 s without a message ends the stream. The node reconnects with exponential backoff: 1 s doubling to 60 s, with each wait drawn between half and the full step. The backoff resets after a stream stayed open for 60 s, and on SIGHUP. Refusals (`PERMISSION_DENIED`, `UNAUTHENTICATED`) follow the same schedule and are logged at `error`. The distributor also ends a stream it cannot write to within 30 s (`UNAVAILABLE write_timeout`), cuts a connection that does not answer its keepalive PING within 10 s (one every 20 s), and renews every connection after about an hour; the node then reconnects like after any other end. The node sets no keepalive of its own. A restart while the control plane is down leaves the node at `no_snapshot` until it connects (a disk cache is C3).
+- **Client failure.** Before the first snapshot serves, a panic on the `managed-client` thread is fatal (exit 3). After that, the panic is contained:
+  - the node keeps serving and traffic is never interrupted;
+  - the process logs `managed_client_panic` (with the source location), then `managed_client_failed` at `error` with `reason: "panic"` and `retry_in_ms`;
+  - the client restarts in the process after the reconnect backoff, which grows across consecutive crashes;
+  - `/v1/status` shows the node disconnected, with `last_error` `CLIENT_FAILED`, until the new stream's Hello is answered.
+
+  If the restarted client cannot get a runtime, it logs `managed_client_failed` with `reason: "runtime"` and stays disconnected. A panic while a later snapshot is applied, on the `managed-apply` thread, logs `managed_apply_panic`, and that snapshot is NACKed `INTERNAL`.
+- **Status and metrics.**
+  - `/v1/status` adds `managed`, which is `null` in standalone mode. Its fields are `node_id`, `deployment_set_id`, `state`, `control_plane{endpoint, connected, connected_at_ms, last_error, next_attempt_at_ms}`, `active`, `last_apply` and `identity{serial, not_after_ms, loaded_at_ms}`.
+  - The capability list includes `managed` and `upstream_health` (13 names). The distributor requires `upstream_health` from a node only when a backend of the document has `health`.
+  - Metrics: `gatewayd_managed_connected`, `gatewayd_managed_epoch`, `gatewayd_managed_generation`, `gatewayd_managed_apply_total{result="ack|nack"}` and `gatewayd_managed_reconnects_total`.
+- **Logs.** Besides the standalone lines, a managed node writes these events:
+  - `managed_started` (`node_id`, `endpoint`, `metrics_address`);
+  - `managed_connected`;
+  - `managed_disconnected` (`reason`, `retry_in_ms`);
+  - `managed_reconnect` (`trigger: "sighup"`);
+  - `managed_apply` (`snapshot_id`, `status`, `error_codes`);
+  - `managed_field_ignored`;
+  - `generation_conflict`;
+  - `identity_expired`;
+  - `identity_reload_failed` (`code`, `pointer`);
+  - `managed_client_failed`, `managed_client_panic` and `managed_apply_panic`.
+
+  None of them carries a payload, a key or a certificate.
+- **One TLS library.** The control-plane client uses OpenSSL like the data plane. `scripts/check-tls-backend.sh` fails CI if another TLS stack enters the dependency tree of `gatewayd` or `gateway-distribution`.
 
 ## Known limitations
 
@@ -271,3 +337,8 @@ A backend may have an optional `health` block. A backend without one behaves exa
   - an outcome that arrives after its endpoint was ejected, or recovered, belongs to an ended period and is not counted;
   - two reloads published within one janitor pass can drop the probe and ejection samples of a backend that the first one added, until it is published again.
 - Health checks use HTTP or TCP/TLS; the gRPC health-checking protocol (`grpc.health.v1`) is not supported. Balancing is weighted round-robin only, and there is no retry to another endpoint.
+- [Managed mode](#managed-mode-c2) keeps the active revision in memory only: a node that restarts while the control plane is unreachable binds no listener and stays at `no_snapshot` until it connects. A disk cache, canary rollout, rollback and secret bundles are C3.
+- Managed nodes have no certificate revocation (no CRL or OCSP). Deleting a node's registration closes its stream within a second; issue node certificates valid for at most 30 days.
+- A managed node applies a listener change only after a restart: the snapshot is NACKed `RESTART_REQUIRED` and the old listeners keep serving.
+- A snapshot can name any local file path the `gateway` user can read: listener certificate and key files, a backend `ca_file`, and `plugin_root`, whose Lua code then runs. In managed mode a control-plane publisher chooses these paths, not the node's operator; the shipped unit's `User=gateway` and `ProtectSystem=strict` limit the reach. C3 adds a bootstrap `files.allowed_roots` list that a snapshot's paths must stay inside (and secret bundles instead of key paths).
+- The distributor has no cap on connections before the TLS handshake: an unauthenticated peer that can reach its port can hold idle TCP connections, each for up to the 5 s handshake timeout, until the process runs out of file descriptors. Restrict the port to node networks, limit connections per source address and raise `LimitNOFILE` ([Distributor (C2)](../python/control-plane/README.md#distributor-c2)). A real accept cap in front of TLS (a TCP proxy or a custom acceptor) comes with distributor high availability in E9.

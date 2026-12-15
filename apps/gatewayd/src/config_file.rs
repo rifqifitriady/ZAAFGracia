@@ -36,13 +36,32 @@ pub fn load(path: &Path) -> Result<CompiledConfig, LoadError> {
 
 /// Like `load`, and also returns the lower-case hex SHA-256 of the file bytes.
 pub fn load_with_digest(path: &Path) -> Result<(CompiledConfig, String), LoadError> {
-    let bytes = read_bounded(path)?;
-    let digest = sha256_hex(&bytes);
-    let native = parse_config(&bytes)?;
+    compile_bytes(&read_bounded(path)?)
+}
+
+/// Parses and compiles configuration bytes (a file's, or a control-plane
+/// snapshot's) and returns them with the lower-case hex SHA-256 of the bytes.
+pub fn compile_bytes(bytes: &[u8]) -> Result<(CompiledConfig, String), LoadError> {
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(too_large());
+    }
+    let digest = sha256_hex(bytes);
+    let native = parse_config(bytes)?;
     Ok((
         compile_config(native, &CompileContext::standalone())?,
         digest,
     ))
+}
+
+fn too_large() -> LoadError {
+    LoadError {
+        exit_code: exit::CONFIG,
+        problems: vec![Problem::new(
+            CONFIG_TOO_LARGE,
+            "",
+            format!("configuration file is larger than {MAX_CONFIG_BYTES} bytes"),
+        )],
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -67,14 +86,7 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, LoadError> {
         .read_to_end(&mut bytes)
         .map_err(io_error)?;
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(LoadError {
-            exit_code: exit::CONFIG,
-            problems: vec![Problem::new(
-                CONFIG_TOO_LARGE,
-                "",
-                format!("configuration file is larger than {MAX_CONFIG_BYTES} bytes"),
-            )],
-        });
+        return Err(too_large());
     }
     Ok(bytes)
 }
@@ -216,6 +228,20 @@ mod tests {
         let plain = load(&path).ok().unwrap();
         let (with_digest, _) = load_with_digest(&path).ok().unwrap();
         assert_eq!(plain.native, with_digest.native);
+    }
+
+    #[test]
+    fn compile_bytes_matches_the_file_path_and_caps_the_size() {
+        let path = temp_file("bytes.json", FIXED.as_bytes());
+        let (from_file, file_digest) = load_with_digest(&path).ok().unwrap();
+        let (from_bytes, digest) = compile_bytes(FIXED.as_bytes()).ok().unwrap();
+        assert_eq!(
+            (digest.as_str(), from_bytes.native),
+            (file_digest.as_str(), from_file.native)
+        );
+        let big = vec![b' '; MAX_CONFIG_BYTES as usize + 1];
+        let error = compile_bytes(&big).err().unwrap();
+        assert_eq!(error.problems[0].code, CONFIG_TOO_LARGE);
     }
 
     #[test]

@@ -35,6 +35,11 @@ DETAIL_KEYS = frozenset(
         "subject",
         "role",
         "previous_role",
+        # C2
+        "node_id",
+        "epoch",
+        "previous_epoch",
+        "reported_epochs",  # fence: [{node_id, reported_epoch}] of the nodes above the current epoch
     }
 )
 MAX_ERROR_CODES = 20

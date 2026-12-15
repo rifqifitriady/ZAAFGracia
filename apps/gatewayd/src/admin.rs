@@ -1,6 +1,7 @@
 //! The admin Unix socket (spec §3.1): `GET /health/live`, `GET /health/ready`,
-//! `GET /v1/status`, `POST /v1/reload`. A minimal HTTP/1.1 server on its own
-//! threads (not a Pingora service: Pingora's UDS bind deletes whatever file
+//! `GET /v1/status`, `POST /v1/reload`. In managed mode (C2) it serves from
+//! startup, before any snapshot, and reload is refused with `MANAGED_MODE`.
+//! A minimal HTTP/1.1 server on its own threads (not a Pingora service: Pingora's UDS bind deletes whatever file
 //! the path names). Access control is the socket file's permissions: mode
 //! 0660, the process group.
 
@@ -9,15 +10,18 @@ use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gateway_config::Problem;
+use gateway_distribution::ManagedStatus;
 use gateway_runtime::{ReloadOutcome, Reloader, Trigger};
 use serde_json::{Value, json};
 
 pub const ADMIN_UNAVAILABLE: &str = "ADMIN_UNAVAILABLE";
+/// `POST /v1/reload` on a managed node: the control plane owns the config.
+pub const MANAGED_MODE: &str = "MANAGED_MODE";
 const POINTER: &str = "/spec/admin/socket_path";
 /// Largest request head the admin server reads.
 pub const MAX_HEAD_BYTES: usize = 8 * 1024;
@@ -137,13 +141,30 @@ pub fn bind(path: &Path) -> Result<AdminSocket, Problem> {
 
 /// What the admin endpoints read.
 pub struct AdminState {
-    pub reloader: Arc<Reloader>,
+    /// Set once the first generation serves (at startup in standalone mode,
+    /// with the first snapshot in managed mode).
+    pub reloader: OnceLock<Arc<Reloader>>,
     pub ready: Arc<AtomicBool>,
     pub shutting_down: Arc<AtomicBool>,
-    /// `[{ "id", "address" }]` of the listeners.
-    pub listeners: Value,
+    /// `[{ "id", "address" }]` of the listeners, set with the reloader.
+    pub listeners: OnceLock<Value>,
     /// Names of the enforced capabilities.
     pub capabilities: Vec<&'static str>,
+    /// `Some` in managed mode.
+    pub managed: Option<Arc<ManagedStatus>>,
+}
+
+impl AdminState {
+    pub fn new(capabilities: Vec<&'static str>, managed: Option<Arc<ManagedStatus>>) -> Self {
+        Self {
+            reloader: OnceLock::new(),
+            ready: Arc::new(AtomicBool::new(false)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            listeners: OnceLock::new(),
+            capabilities,
+            managed,
+        }
+    }
 }
 
 /// The running admin server; dropping it removes the socket file.
@@ -352,9 +373,13 @@ fn route(request: &Request, state: &AdminState) -> Response {
     }
 }
 
+/// Closed set of reasons: `no_snapshot`, `listeners_not_accepting`,
+/// `shutting_down`.
 fn ready(state: &AdminState) -> Response {
     let mut reasons = Vec::new();
-    if !state.ready.load(Ordering::SeqCst) {
+    if state.reloader.get().is_none() {
+        reasons.push("no_snapshot");
+    } else if !state.ready.load(Ordering::SeqCst) {
         reasons.push("listeners_not_accepting");
     }
     if state.shutting_down.load(Ordering::SeqCst) {
@@ -368,58 +393,79 @@ fn ready(state: &AdminState) -> Response {
 }
 
 fn status(state: &AdminState) -> Value {
-    let active = state.reloader.active();
-    let retained: Vec<Value> = state
-        .reloader
-        .tracker()
-        .retained()
-        .iter()
-        .map(|r| json!({ "generation": r.generation, "pinned": r.pinned, "draining": r.draining }))
-        .collect();
-    let last = state.reloader.last().map(|r| {
-        json!({
-            "at_ms": r.at_ms,
-            "trigger": r.trigger.as_str(),
-            "result": r.result,
-            "problems": r.problems,
-        })
-    });
-    // Active generation only; counts, never addresses (E3 §7).
-    let upstream_health: Vec<Value> = state
-        .reloader
-        .tracker()
-        .active_snapshot()
-        .health()
-        .status(Instant::now())
-        .into_iter()
-        .map(|(backend, s)| {
-            json!({
-                "backend": backend,
-                "endpoints": s.endpoints,
-                "healthy": s.healthy,
-                "half_open": s.half_open,
-                "ejected": s.ejected,
-                "excluded": s.excluded,
-            })
-        })
-        .collect();
-    json!({
+    let shutting_down = state.shutting_down.load(Ordering::SeqCst);
+    let mut body = json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "generation": active.generation,
-        "config_sha256": active.config_sha256,
-        "activated_at_ms": active.activated_at_ms,
-        "ready": state.ready.load(Ordering::SeqCst) && !state.shutting_down.load(Ordering::SeqCst),
-        "shutting_down": state.shutting_down.load(Ordering::SeqCst),
-        "listeners": state.listeners,
-        "retained_generations": retained,
-        "last_reload": last,
+        "generation": 0,
+        "config_sha256": null,
+        "activated_at_ms": null,
+        "ready": false,
+        "shutting_down": shutting_down,
+        "listeners": state.listeners.get().cloned().unwrap_or_else(|| json!([])),
+        "retained_generations": [],
+        "last_reload": null,
         "capabilities": state.capabilities,
-        "upstream_health": upstream_health,
-    })
+        "upstream_health": [],
+        "managed": state.managed.as_ref().map(|m| m.to_json()),
+    });
+    if let Some(reloader) = state.reloader.get() {
+        let active = reloader.active();
+        let retained: Vec<Value> = reloader
+            .tracker()
+            .retained()
+            .iter()
+            .map(|r| json!({ "generation": r.generation, "pinned": r.pinned, "draining": r.draining }))
+            .collect();
+        let last = reloader.last().map(|r| {
+            json!({
+                "at_ms": r.at_ms,
+                "trigger": r.trigger.as_str(),
+                "result": r.result,
+                "problems": r.problems,
+            })
+        });
+        // Active generation only; counts, never addresses (E3 §7).
+        let upstream_health: Vec<Value> = reloader
+            .tracker()
+            .active_snapshot()
+            .health()
+            .status(Instant::now())
+            .into_iter()
+            .map(|(backend, s)| {
+                json!({
+                    "backend": backend,
+                    "endpoints": s.endpoints,
+                    "healthy": s.healthy,
+                    "half_open": s.half_open,
+                    "ejected": s.ejected,
+                    "excluded": s.excluded,
+                })
+            })
+            .collect();
+        body["generation"] = json!(active.generation);
+        body["config_sha256"] = json!(active.config_sha256);
+        body["activated_at_ms"] = json!(active.activated_at_ms);
+        body["ready"] = json!(state.ready.load(Ordering::SeqCst) && !shutting_down);
+        body["retained_generations"] = json!(retained);
+        body["last_reload"] = json!(last);
+        body["upstream_health"] = json!(upstream_health);
+    }
+    body
 }
 
 fn reload(state: &AdminState) -> Response {
-    match state.reloader.reload(Trigger::Admin, false) {
+    if state.managed.is_some() {
+        return problem(
+            409,
+            MANAGED_MODE,
+            "this node is managed: its configuration comes from the control plane",
+            &[],
+        );
+    }
+    let Some(reloader) = state.reloader.get() else {
+        return problem(503, "not_ready", "the gateway is still starting", &[]);
+    };
+    match reloader.reload(Trigger::Admin, false) {
         ReloadOutcome::Applied {
             generation,
             previous,
@@ -641,6 +687,7 @@ mod tests {
         config: PathBuf,
         ready: Arc<AtomicBool>,
         shutting_down: Arc<AtomicBool>,
+        state: Arc<AdminState>,
         _server: AdminServer,
     }
 
@@ -681,20 +728,22 @@ mod tests {
             health: HealthProbes::start(Arc::new(NoTelemetry)).unwrap(),
         }));
         let state = Arc::new(AdminState {
-            reloader,
+            reloader: OnceLock::from(reloader),
             ready: Arc::clone(&ready),
             shutting_down: Arc::clone(&shutting_down),
-            listeners: json!([{ "id": "http", "address": "127.0.0.1:8080" }]),
+            listeners: OnceLock::from(json!([{ "id": "http", "address": "127.0.0.1:8080" }])),
             capabilities: vec!["jwt"],
+            managed: None,
         });
         let socket = dir.join("admin.sock");
-        let server = serve(bind(&socket).unwrap(), state).unwrap();
+        let server = serve(bind(&socket).unwrap(), Arc::clone(&state)).unwrap();
         Rig {
             dir,
             socket,
             config,
             ready,
             shutting_down,
+            state,
             _server: server,
         }
     }
@@ -777,6 +826,64 @@ mod tests {
         assert_eq!(status.body["retained_generations"], json!([]));
         assert_eq!(status.body["upstream_health"], json!([]));
         assert_eq!(status.body["last_reload"], Value::Null);
+        assert_eq!(status.body["managed"], Value::Null);
+    }
+
+    /// A managed node before its first snapshot: no reloader yet.
+    fn managed_rig() -> (Rig, Arc<AdminState>) {
+        let rig = rig();
+        let state = Arc::new(AdminState::new(
+            vec!["managed"],
+            Some(Arc::new(ManagedStatus::new("edge-1", "https://cp:8471"))),
+        ));
+        (rig, state)
+    }
+
+    #[test]
+    fn a_managed_node_before_its_first_snapshot_is_not_ready_and_refuses_reload() {
+        let (rig, state) = managed_rig();
+        let socket = rig.dir.join("managed.sock");
+        let _server = serve(bind(&socket).unwrap(), Arc::clone(&state)).unwrap();
+        let ready = get(&socket, "/health/ready");
+        assert_eq!(
+            (ready.status, ready.body),
+            (503, json!({ "ready": false, "reasons": ["no_snapshot"] }))
+        );
+        let status = get(&socket, "/v1/status").body;
+        assert_eq!(status["generation"], 0);
+        assert_eq!(status["config_sha256"], Value::Null);
+        assert_eq!(status["listeners"], json!([]));
+        assert_eq!(status["upstream_health"], json!([]));
+        assert_eq!(status["managed"]["state"], "waiting_for_snapshot");
+        assert_eq!(status["managed"]["node_id"], "edge-1");
+        let reload = post(&socket, "/v1/reload");
+        assert_eq!(
+            (reload.status, reload.body["code"].as_str()),
+            (409, Some(MANAGED_MODE))
+        );
+        state.shutting_down.store(true, Ordering::SeqCst);
+        assert_eq!(
+            get(&socket, "/health/ready").body["reasons"],
+            json!(["no_snapshot", "shutting_down"])
+        );
+    }
+
+    #[test]
+    fn a_managed_node_reports_its_generation_once_serving() {
+        let (rig, state) = managed_rig();
+        let socket = rig.dir.join("serving.sock");
+        let _server = serve(bind(&socket).unwrap(), Arc::clone(&state)).unwrap();
+        let _ = state
+            .reloader
+            .set(Arc::clone(rig.state.reloader.get().unwrap()));
+        assert_eq!(
+            get(&socket, "/health/ready").body["reasons"],
+            json!(["listeners_not_accepting"])
+        );
+        state.ready.store(true, Ordering::SeqCst);
+        assert_eq!(get(&socket, "/health/ready").status, 200);
+        assert_eq!(get(&socket, "/v1/status").body["generation"], 1);
+        assert_eq!(post(&socket, "/v1/reload").status, 409);
     }
 
     #[test]
