@@ -10,6 +10,8 @@ use std::path::{Component, Path, PathBuf};
 
 use gateway_config::Problem;
 
+use crate::bootstrap::Bootstrap;
+
 pub const PATH_NOT_ALLOWED: &str = "PATH_NOT_ALLOWED";
 
 /// One root: as written in the bootstrap (made absolute and normalised)
@@ -71,6 +73,21 @@ impl PathPolicy {
             denied_files: denied_files.iter().map(|p| Forms::of(p)).collect(),
             denied_trees: denied_trees.iter().map(|p| Forms::of(p)).collect(),
         }
+    }
+
+    /// The bootstrap's roots; the identity files, the bootstrap file and
+    /// the cache directory are denied.
+    pub fn for_bootstrap(bootstrap: &Bootstrap) -> Self {
+        Self::new(
+            bootstrap.allowed_roots.clone(),
+            &[
+                &bootstrap.certificate_file,
+                &bootstrap.private_key_file,
+                &bootstrap.ca_file,
+                &bootstrap.path,
+            ],
+            &[&bootstrap.cache.directory],
+        )
     }
 
     fn inside_lexically(&self, path: &Path) -> bool {

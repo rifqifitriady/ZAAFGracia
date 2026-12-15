@@ -1178,6 +1178,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicUsize;
 
+    use crate::bootstrap::CacheSettings;
     use crate::identity::testpki::{self, Ca};
     use fake::FakeCp;
 
@@ -1212,6 +1213,13 @@ mod tests {
             ca_file: dir.join("ca.pem"),
             admin_socket: dir.join("admin.sock"),
             metrics_address: "127.0.0.1:0".parse().unwrap(),
+            cache: CacheSettings {
+                enabled: false,
+                directory: dir.join("cache"),
+                startup_wait: Duration::ZERO,
+            },
+            allowed_roots: vec![],
+            health_address: None,
         }
     }
 

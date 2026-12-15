@@ -11,7 +11,7 @@
 //! snapshots go through `Reloader::apply_bytes`.
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,6 +21,7 @@ use gateway_config::{CompiledConfig, Problem};
 use gateway_distribution::bootstrap::{self, Bootstrap, BootstrapError};
 use gateway_distribution::client::{self, ClientConfig, ClientHandle};
 use gateway_distribution::identity::{self, IdentityError, now_ms};
+use gateway_distribution::paths::PathPolicy;
 use gateway_distribution::{
     Apply, ApplyFailure, ApplyOutcome, EventLevel, Events, ManagedStatus, VerifiedSnapshot,
 };
@@ -162,11 +163,18 @@ fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
     );
 }
 
-/// Compiles snapshot bytes like a configuration file. The bootstrap owns the
-/// admin socket and metrics address: different snapshot values are ignored,
-/// with one `managed_field_ignored` warning each (spec §3.5).
+/// Compiles snapshot bytes like a configuration file, then confines the
+/// node-local paths it names to `files.allowed_roots` (C3 spec §10.8). The
+/// bootstrap owns the admin socket and metrics address: different snapshot
+/// values are ignored, with one `managed_field_ignored` warning each (C2
+/// spec §3.5).
 fn load_snapshot(bootstrap: &Bootstrap, bytes: &[u8]) -> Result<Loaded, Vec<Problem>> {
     let (config, sha256) = config_file::compile_bytes(bytes).map_err(|error| error.problems)?;
+    let refused =
+        PathPolicy::for_bootstrap(bootstrap).check_all(&snapshot_paths(bootstrap, &config));
+    if !refused.is_empty() {
+        return Err(refused);
+    }
     for pointer in ignored_fields(&config, &bootstrap.admin_socket, bootstrap.metrics_address) {
         emit(
             Level::Warn,
@@ -175,6 +183,40 @@ fn load_snapshot(bootstrap: &Bootstrap, bytes: &[u8]) -> Result<Loaded, Vec<Prob
         );
     }
     Ok(Loaded { config, sha256 })
+}
+
+/// The node-local paths a snapshot names, absolute, with their pointers:
+/// `plugin_root` resolves against the bootstrap directory (as the runtime
+/// resolves it in managed mode), TLS files against the working directory
+/// (as `listener_tls` and the upstream CA bundle open them).
+fn snapshot_paths(bootstrap: &Bootstrap, config: &CompiledConfig) -> Vec<(String, PathBuf)> {
+    let spec = &config.native.spec;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let mut paths = Vec::new();
+    if let Some(root) = &spec.plugin_root {
+        paths.push((
+            "/spec/plugin_root".to_string(),
+            bootstrap.directory().join(root),
+        ));
+    }
+    for (i, listener) in spec.listeners.iter().enumerate() {
+        if let Some(tls) = &listener.tls {
+            paths.push((
+                format!("/spec/listeners/{i}/tls/certificate_file"),
+                cwd.join(&tls.certificate_file),
+            ));
+            paths.push((
+                format!("/spec/listeners/{i}/tls/private_key_file"),
+                cwd.join(&tls.private_key_file),
+            ));
+        }
+    }
+    for (i, backend) in spec.backends.iter().enumerate() {
+        if let Some(ca_file) = &backend.tls.ca_file {
+            paths.push((format!("/spec/backends/{i}/tls/ca_file"), cwd.join(ca_file)));
+        }
+    }
+    paths
 }
 
 /// The snapshot fields the bootstrap owns whose values differ from it.
@@ -762,6 +804,60 @@ mod tests {
         assert_eq!(
             ignored_fields(&other.config, &b.admin_socket, b.metrics_address),
             ["/spec/admin/socket_path", "/spec/telemetry/metrics_address"]
+        );
+    }
+
+    #[test]
+    fn snapshot_paths_outside_the_allowed_roots_are_refused_with_their_pointers() {
+        let b = bootstrap();
+        let codes = |edit: fn(&mut serde_json::Value)| -> Vec<(String, String)> {
+            match load_snapshot(&b, &minimal(edit)) {
+                Ok(_) => vec![],
+                Err(problems) => problems
+                    .into_iter()
+                    .map(|p| (p.code.to_string(), p.pointer))
+                    .collect(),
+            }
+        };
+        assert!(codes(|_| {}).is_empty());
+        assert!(codes(|doc| doc["spec"]["plugin_root"] = json!("plugins")).is_empty());
+        assert_eq!(
+            codes(|doc| doc["spec"]["plugin_root"] = json!("../other")),
+            [(
+                "PATH_NOT_ALLOWED".to_string(),
+                "/spec/plugin_root".to_string()
+            )]
+        );
+        assert_eq!(
+            codes(|doc| {
+                doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+                doc["spec"]["listeners"][0]["tls"] = json!({
+                    "certificate_file": "/etc/elsewhere/tls.crt",
+                    "private_key_file": "/etc/gateway/node.key",
+                });
+            }),
+            [
+                (
+                    "PATH_NOT_ALLOWED".to_string(),
+                    "/spec/listeners/0/tls/certificate_file".to_string()
+                ),
+                (
+                    "PATH_NOT_ALLOWED".to_string(),
+                    "/spec/listeners/0/tls/private_key_file".to_string()
+                ),
+            ],
+            "outside every root, and the identity key itself"
+        );
+        assert_eq!(
+            codes(|doc| doc["spec"]["backends"][0]["tls"] = json!({
+                "enabled": true,
+                "server_name": "echo.internal",
+                "ca_file": "/etc/gateway/../../root/ca.pem",
+            })),
+            [(
+                "PATH_NOT_ALLOWED".to_string(),
+                "/spec/backends/0/tls/ca_file".to_string()
+            )]
         );
     }
 
