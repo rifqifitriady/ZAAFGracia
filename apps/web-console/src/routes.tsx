@@ -1,6 +1,7 @@
 import { lazy, Suspense, type ReactNode } from 'react';
 import type { RouteObject } from 'react-router';
 import { ConsoleRoot } from './local/ConsoleRoot';
+import { gatewayRoutes } from './pages/gateways/routes';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { PlannedPage } from './pages/PlannedPage';
@@ -19,7 +20,6 @@ const ConfigurationPage = lazy(() =>
   import('./pages/configuration/ConfigurationPage').then((m) => ({ default: m.ConfigurationPage })),
 );
 const ExplainPage = lazy(() => import('./pages/explain/ExplainPage').then((m) => ({ default: m.ExplainPage })));
-const GatewaysPage = lazy(() => import('./pages/gateways/GatewaysPage').then((m) => ({ default: m.GatewaysPage })));
 const PolicyEditorPage = lazy(() =>
   import('./pages/policies/PolicyEditorPage').then((m) => ({ default: m.PolicyEditorPage })),
 );
@@ -51,7 +51,7 @@ export const appRoutes: RouteObject[] = [
       { path: 'policies/new/:kind', element: page(<PolicyEditorPage />) },
       { path: 'policies/:policyId/edit', element: page(<PolicyEditorPage />) },
       { path: 'explain', element: page(<ExplainPage />) },
-      { path: 'gateways', element: page(<GatewaysPage />) },
+      ...gatewayRoutes,
       { path: 'configuration', element: page(<ConfigurationPage />) },
       { path: 'activity', element: page(<ActivityPage />) },
       ...plannedItems().map((item) => ({ path: item.path.slice(1), element: <PlannedPage item={item} /> })),

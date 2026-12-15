@@ -2,6 +2,8 @@
  * English UI copy. Every user-visible string lives here so an Indonesian catalogue can be added
  * later without touching components. Strings marked VERBATIM come from the spec/design docs.
  */
+import { gatewaysMenu } from './gatewaysMenu';
+
 /** `new` is part of the console's own create URLs (see src/paths.ts). */
 const RESERVED_ID = 'The ID "new" is reserved by the console. Choose another ID.';
 
@@ -609,7 +611,6 @@ export const strings = {
   },
 
   gateways: {
-    title: 'Gateways',
     notConfigured: 'Start zaaf-console with --admin-socket to see the running gateway.',
     readiness: 'Readiness',
     version: 'Version',
@@ -768,6 +769,8 @@ export const strings = {
     willDo: 'What this page will do',
     prerequisites: 'Prerequisites',
   },
+
+  gatewaysMenu,
 
   notFound: 'Page not found.',
 } as const;

@@ -50,6 +50,18 @@ const pages = [
   { name: 'policies', path: '/policies', heading: 'Policies' },
   { name: 'planned-gateway-api', path: '/reverse-proxy/gateway-api', heading: 'Gateway API' },
   { name: 'traffic-map', path: '/traffic', heading: 'Traffic map' },
+  { name: 'api-gateway', path: '/gateways/api-gateway', heading: 'API Gateway' },
+  { name: 'api-gateway-detail', path: '/gateways/api-gateway/standalone-demo', heading: 'standalone-demo' },
+  { name: 'event-gateway', path: '/gateways/event-gateway', heading: 'Event Gateway' },
+  {
+    name: 'virtual-cluster',
+    path: '/gateways/event-gateway/virtual-clusters/7c1d9e30-48ab-4f52-b6e3-0a95d1f8e247',
+    heading: 'checkout_virtual_cluster',
+  },
+  { name: 'ai-gateway-models', path: '/gateways/ai-gateway', heading: 'AI Gateway' },
+  { name: 'ai-gateway-dashboard', path: '/gateways/ai-gateway/dashboard', heading: 'AI Gateway' },
+  { name: 'ai-gateway-consumption', path: '/gateways/ai-gateway/consumption', heading: 'AI Gateway' },
+  { name: 'networks', path: '/gateways/networks', heading: 'Networks' },
 ];
 
 for (const { name, path, heading } of pages) {
@@ -385,4 +397,201 @@ test('drawer close button shows a high-contrast focus ring (below 1200 px)', asy
   expect(ring.active).toBe(true);
   expect(ring.color).toBe('rgb(255, 255, 255)');
   expect(ring.width).toBe('3px');
+});
+
+// ---- Gateways menu group -------------------------------------------------------------------------------------
+
+const SAMPLE_PATHS = [
+  '/gateways/event-gateway',
+  '/gateways/event-gateway/virtual-clusters/7c1d9e30-48ab-4f52-b6e3-0a95d1f8e247',
+  '/gateways/ai-gateway',
+  '/gateways/ai-gateway/dashboard',
+  '/gateways/ai-gateway/consumption',
+  '/gateways/networks',
+];
+
+test('the old /gateways URL lands on API Gateway', async ({ page }) => {
+  await page.goto('/gateways');
+  await expect(page).toHaveURL(/\/gateways\/api-gateway$/);
+  await expect(page.getByRole('heading', { level: 1, name: 'API Gateway' })).toBeVisible();
+});
+
+test('the Gateways group expands to four sub-menus in order and opens each page', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
+  const nav = await openNav(page);
+  const group = nav.getByRole('button', { name: 'Gateways', exact: true });
+  await expect(group).toHaveAttribute('aria-expanded', 'false');
+  await group.click();
+  await expect(group).toHaveAttribute('aria-expanded', 'true');
+  const panelId = await group.getAttribute('aria-controls');
+  const items = nav.locator(`[id="${panelId}"] > li`);
+  await expect(items).toHaveCount(4);
+  await expect(items.locator('a')).toContainText(['API Gateway', 'Event Gateway', 'AI Gateway', 'Networks']);
+  await nav.getByRole('link', { name: /^Networks/ }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Networks' })).toBeVisible();
+  // The group is expanded and the page marked current when a child page is open.
+  const reopened = await openNav(page);
+  await expect(reopened.getByRole('link', { name: /^Networks/ })).toHaveAttribute('aria-current', 'page');
+});
+
+test('sidebar at phone width: the group fits the drawer, nothing is clipped, a tap opens the page', async ({ page }) => {
+  test.skip((page.viewportSize()?.width ?? 0) >= 768, 'Phone widths only');
+  await page.goto('/');
+  await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
+  await page.getByRole('button', { name: 'Open navigation' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Main navigation' });
+  await dialog.getByRole('button', { name: 'Gateways', exact: true }).click();
+  const viewport = page.viewportSize()!;
+  for (const name of [/^API Gateway/, /^Event Gateway/, /^AI Gateway/, /^Networks/]) {
+    const link = dialog.getByRole('link', { name });
+    await expect(link).toBeVisible();
+    const box = (await link.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);
+    expect(box.height).toBeGreaterThanOrEqual(44);
+    expect(await link.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }
+  await expectNoAxeViolations(page);
+  await dialog.getByRole('link', { name: /^Event Gateway/ }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole('heading', { level: 1, name: 'Event Gateway' })).toBeVisible();
+});
+
+test('the sidebar group opens and moves focus by keyboard', async ({ page }) => {
+  await page.goto('/upstreams');
+  await expect(page.getByRole('heading', { level: 1, name: 'Upstreams' })).toBeVisible();
+  const nav = await openNav(page);
+  const group = nav.getByRole('button', { name: 'Gateways', exact: true });
+  await group.focus();
+  await page.keyboard.press('Enter');
+  await expect(group).toHaveAttribute('aria-expanded', 'true');
+  await page.keyboard.press('Tab');
+  await expect(nav.getByRole('link', { name: /^API Gateway/ })).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(nav.getByRole('link', { name: /^Event Gateway/ })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { level: 1, name: 'Event Gateway' })).toBeVisible();
+});
+
+for (const path of SAMPLE_PATHS) {
+  test(`${path} says it is sample data`, async ({ page }) => {
+    await page.goto(path);
+    const main = page.getByRole('main');
+    await expect(main.getByText('Sample data', { exact: true })).toBeVisible();
+    await expect(main.getByRole('note')).toContainText('has no backend in this product yet');
+  });
+}
+
+test('API Gateway lists the real draft gateway and keeps New disabled with a visible reason', async ({ page }) => {
+  await page.goto('/gateways/api-gateway');
+  const table = page.getByRole('table', { name: 'Gateways' });
+  await expect(table.getByRole('link', { name: 'standalone-demo' })).toBeVisible();
+  const create = page.getByRole('button', { name: 'New', exact: true });
+  await expect(create).toBeDisabled();
+  await expect(page.getByText(/cannot create another one/)).toBeVisible();
+  await expect(page.getByRole('main').getByText('Sample data')).toHaveCount(0);
+});
+
+test('Networks: the state segment and the filter narrow the table; a wide table scrolls in its own region', async ({ page }) => {
+  await page.goto('/gateways/networks');
+  const table = page.getByRole('table', { name: 'Available networks' });
+  await expect(table.getByRole('rowheader')).toHaveCount(6);
+  await page.getByText('Ready', { exact: false }).locator('visible=true').first().click();
+  await expect(table.getByRole('rowheader')).toHaveCount(3);
+  await page.getByRole('searchbox', { name: 'Filter networks' }).fill('frankfurt');
+  await expect(table.getByRole('rowheader')).toHaveCount(1);
+  await page.getByRole('searchbox', { name: 'Filter networks' }).fill('zzz');
+  await expect(page.getByText('No network matches the filter.')).toBeVisible();
+  await page.getByRole('searchbox', { name: 'Filter networks' }).fill('');
+  const region = page.getByRole('region', { name: 'Available networks table' });
+  // Whatever the width, the page itself never scrolls sideways; the table scrolls inside its region.
+  await expectNoHorizontalPageScroll(page);
+  if ((page.viewportSize()?.width ?? 0) < 768) {
+    expect(await region.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+    await region.focus();
+    await expect(region).toBeFocused();
+  }
+});
+
+test('Networks: the row menu and the preview dialog have no accessibility violations and change nothing', async ({ page }) => {
+  await page.goto('/gateways/networks');
+  await page.getByRole('button', { name: 'Actions for default' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Terminate' })).toBeVisible();
+  await expectNoAxeViolations(page);
+  await page.getByRole('menuitem', { name: 'Terminate' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Preview only' });
+  await expect(dialog).toContainText('Nothing was changed.');
+  await expectNoAxeViolations(page);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole('table', { name: 'Available networks' }).getByRole('rowheader')).toHaveCount(6);
+});
+
+test('AI Gateway: the New gateway dialog fits the screen, is accessible, and cannot create anything', async ({ page }) => {
+  await page.goto('/gateways/ai-gateway');
+  await page.getByRole('button', { name: 'New gateway' }).click();
+  const dialog = page.getByRole('dialog', { name: 'New gateway' });
+  await expect(dialog).toBeVisible();
+  const viewport = page.viewportSize()!;
+  const box = (await dialog.boundingBox())!;
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(viewport.width + 0.5);
+  expect(box.y + box.height).toBeLessThanOrEqual(viewport.height + 0.5);
+  await dialog.getByRole('button', { name: 'Advanced settings' }).click();
+  await expect(dialog.getByRole('textbox', { name: 'Labels' })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Create gateway' })).toBeDisabled();
+  await expect(dialog.getByText(/Preview only: AI Gateway has no backend yet/)).toBeVisible();
+  await expectNoAxeViolations(page);
+  await screenshot(page, 'ai-gateway-new-gateway-dialog');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+});
+
+test('AI Gateway dashboard: the time range changes the numbers, and the chart has a data table', async ({ page }) => {
+  await page.goto('/gateways/ai-gateway/dashboard');
+  const model = page.getByRole('region', { name: 'Model usage count' });
+  await expect(model.getByRole('list')).toContainText('model-large18');
+  await page.getByRole('combobox', { name: 'Time range' }).selectOption('7d');
+  await expect(model.getByRole('list')).toContainText('model-large117');
+  const tokens = page.getByRole('region', { name: 'Token usage by provider' });
+  await tokens.getByRole('button', { name: 'Show data table' }).click();
+  await expect(tokens.getByRole('table', { name: 'Token usage by provider' })).toBeVisible();
+  await expectNoAxeViolations(page);
+  await expectNoHorizontalPageScroll(page);
+});
+
+test('AI Gateway consumption: the diagram scrolls inside its own region and has a table alternative', async ({ page }) => {
+  await page.goto('/gateways/ai-gateway/consumption');
+  const diagram = page.getByRole('region', { name: 'Consumption flow diagram' });
+  await expect(diagram).toBeVisible();
+  if ((page.viewportSize()?.width ?? 0) < 768) expect(await diagram.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+  await page.getByRole('button', { name: 'Show data table' }).click();
+  await expect(page.getByRole('table', { name: 'Requests from each agent to each provider' })).toBeVisible();
+  await expectNoAxeViolations(page);
+  await expectNoHorizontalPageScroll(page);
+});
+
+test('Event Gateway: a virtual cluster opens from the list, shows JSON, and its Actions are a preview', async ({ page }) => {
+  await page.goto('/gateways/event-gateway');
+  await page.getByRole('link', { name: 'checkout_virtual_cluster' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'checkout_virtual_cluster' })).toBeVisible();
+  await page.getByRole('combobox', { name: 'Format' }).selectOption('json');
+  await expect(page.getByLabel('Configuration as JSON')).toContainText('"dns_label": "checkout"');
+  await page.getByRole('tab', { name: 'Policies' }).click();
+  await expect(page.getByRole('table', { name: 'Policies' })).toBeVisible();
+  await page.getByRole('button', { name: 'Actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Delete' }).click();
+  await expect(page.getByRole('dialog', { name: 'Preview only' })).toContainText('Nothing was changed.');
+  await expectNoAxeViolations(page);
+});
+
+test('API Gateway detail: tabs by keyboard, routes link to the route', async ({ page }) => {
+  await page.goto('/gateways/api-gateway/standalone-demo');
+  const tab = page.getByRole('tab', { name: 'Analytics' });
+  await tab.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('tab', { name: 'Routes' })).toHaveAttribute('aria-selected', 'true');
+  await page.getByRole('table', { name: 'Routes' }).getByRole('link', { name: 'echo-route' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'API Routes' })).toBeVisible();
 });

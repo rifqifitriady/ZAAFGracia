@@ -238,7 +238,8 @@ describe('runtime state when answers are missing or old (Task 8 M3, M6, M7)', ()
     const api = applyApi({ restart_pending: true });
     const { user } = renderApp('/gateways', api);
     const notice = await screen.findByText('A written configuration waits for a gateway restart.');
-    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    // The page is a lazy chunk; the banner can show before it has loaded.
+    await user.click(await screen.findByRole('button', { name: 'Refresh' }));
     await waitFor(() => expect(api.getRuntime.mock.calls.length).toBeGreaterThanOrEqual(2));
     expect(screen.getByText('A written configuration waits for a gateway restart.')).toBe(notice);
   });
@@ -328,16 +329,18 @@ async function userRefresh() {
 
 describe('navigation', () => {
   it.each([
-    ['/gateways', 'Gateways'],
-    ['/configuration', 'Configuration'],
-    ['/activity', 'Activity'],
-  ])('opens %s from its menu entry, no longer marked planned', async (path, label) => {
+    ['/gateways', 'API Gateway', '/gateways/api-gateway', 'API Gateway'],
+    ['/configuration', 'Configuration', '/configuration', 'Configuration'],
+    ['/activity', 'Activity', '/activity', 'Activity'],
+  ])('opens %s from its menu entry, no longer marked planned', async (_from, label, path, heading) => {
     const { user, router } = renderApp('/');
     const nav = await screen.findByRole('navigation', { name: 'Main navigation' });
+    // API Gateway lives in the Gateways group, which starts collapsed away from /gateways.
+    if (label === 'API Gateway') await user.click(within(nav).getByRole('button', { name: 'Gateways' }));
     const link = within(nav).getByRole('link', { name: new RegExp(`^${label}`) });
     expect(link).not.toHaveTextContent(/planned/i);
     await user.click(link);
     expect(router.state.location.pathname).toBe(path);
-    expect(await screen.findByRole('heading', { level: 1, name: label })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1, name: heading })).toBeInTheDocument();
   });
 });

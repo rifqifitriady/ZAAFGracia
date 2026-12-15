@@ -1,4 +1,4 @@
-import { screen, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { fakeApi, runtimeResponse } from '../../test/fakeApi';
 import { renderApp } from '../../test/renderApp';
@@ -89,5 +89,127 @@ describe('Gateways page', () => {
   it('without --admin-socket says how to enable it', async () => {
     renderApp('/gateways', fakeApi());
     expect(await screen.findByText('Start zaaf-console with --admin-socket to see the running gateway.')).toBeInTheDocument();
+  });
+});
+
+describe('API Gateway page (the Gateways table over the real draft)', () => {
+  it('redirects the old /gateways URL to /gateways/api-gateway', async () => {
+    const { router } = renderApp('/gateways');
+    expect(await screen.findByRole('heading', { level: 1, name: 'API Gateway' })).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/gateways/api-gateway');
+  });
+
+  it('keeps the query string and the hash of the old /gateways URL when it redirects', async () => {
+    const { router } = renderApp('/gateways?x=1&y=two#section');
+    expect(await screen.findByRole('heading', { level: 1, name: 'API Gateway' })).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/gateways/api-gateway');
+    expect(router.state.location.search).toBe('?x=1&y=two');
+    expect(router.state.location.hash).toBe('#section');
+  });
+
+  it('lists the draft gateway in a table with column headers and its real counts', async () => {
+    renderApp('/gateways/api-gateway');
+    const table = await screen.findByRole('table', { name: 'Gateways' });
+    expect(within(table).getAllByRole('columnheader').map((th) => th.textContent)).toEqual([
+      'Gateway',
+      'Deployment type',
+      'Configuration source',
+      'Data plane nodes',
+      'Services',
+      'Analytics',
+      'Labels',
+      'Actions',
+    ]);
+    const row = within(table).getByRole('row', { name: /standalone-demo/ });
+    expect(within(row).getByRole('rowheader')).toHaveTextContent('standalone-demo');
+    expect(within(row).getByText('Self-managed')).toBeInTheDocument();
+    // Example mode has no file behind it, so the table says it is the bundled example.
+    expect(within(row).getByText('Example draft')).toBeInTheDocument();
+    expect(within(row).queryByText('Configuration file')).toBeNull();
+    // One upstream in the example, and no runtime to count a node from in example mode.
+    const cells = within(row).getAllByRole('cell');
+    expect(cells[2]).toHaveTextContent('—');
+    expect(cells[3]).toHaveTextContent('1');
+    expect(within(row).getByText('Metrics endpoint set')).toBeInTheDocument();
+    expect(within(row).getByText('log:info')).toBeInTheDocument();
+    expect(within(row).getByText('protocol:HTTP')).toBeInTheDocument();
+  });
+
+  it('names the configuration file as the source when the console is connected to one', async () => {
+    renderApp('/gateways/api-gateway', fakeApi());
+    const table = await screen.findByRole('table', { name: 'Gateways' });
+    const row = within(table).getByRole('row', { name: /standalone-demo/ });
+    expect(within(row).getByText('Configuration file')).toBeInTheDocument();
+    expect(within(row).queryByText('Example draft')).toBeNull();
+  });
+
+  it('announces the table once: no region or heading repeats the name of its caption', async () => {
+    renderApp('/gateways/api-gateway');
+    await screen.findByRole('table', { name: 'Gateways' });
+    expect(screen.queryByRole('heading', { name: 'Gateways' })).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Gateways' })).toBeNull();
+  });
+
+  it('counts one data plane node when the runtime answers', async () => {
+    renderApp('/gateways/api-gateway', fakeApi({ getRuntime: vi.fn(async () => runtimeResponse()) }));
+    // The table is re-created when the runtime answer arrives, so look the row up again each time.
+    await waitFor(() => {
+      const row = within(screen.getByRole('table', { name: 'Gateways' })).getByRole('row', { name: /standalone-demo/ });
+      expect(within(row).getAllByRole('cell')[2]).toHaveTextContent('1');
+    });
+    // The running gateway cards are still on the page, below the table.
+    expect(await screen.findByRole('region', { name: 'Running gateway' })).toBeInTheDocument();
+  });
+
+  it('keeps New disabled and says why in visible text', async () => {
+    renderApp('/gateways/api-gateway');
+    const button = await screen.findByRole('button', { name: 'New' });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAccessibleDescription(/cannot create another one/);
+    expect(screen.getByText(/cannot create another one/)).toBeVisible();
+  });
+
+  it('searches by name or ID and says so when nothing matches', async () => {
+    const { user } = renderApp('/gateways/api-gateway');
+    const search = await screen.findByRole('searchbox', { name: 'Search by name or ID' });
+    await user.type(search, 'zzz');
+    expect(screen.queryByRole('table', { name: 'Gateways' })).toBeNull();
+    expect(screen.getByText('No gateway matches the search and filter.')).toBeInTheDocument();
+    await user.clear(search);
+    await user.type(search, 'STANDALONE');
+    expect(screen.getByRole('table', { name: 'Gateways' })).toBeInTheDocument();
+  });
+
+  it('filters by deployment type', async () => {
+    const { user } = renderApp('/gateways/api-gateway');
+    const select = await screen.findByRole('combobox', { name: 'Deployment type' });
+    expect(within(select).getAllByRole('option').map((o) => o.textContent)).toEqual(['All', 'Self-managed']);
+    await user.selectOptions(select, 'self-managed');
+    expect(screen.getByRole('table', { name: 'Gateways' })).toBeInTheDocument();
+  });
+
+  it('hides and shows optional columns from the column chooser', async () => {
+    const { user } = renderApp('/gateways/api-gateway');
+    const table = await screen.findByRole('table', { name: 'Gateways' });
+    expect(within(table).getByRole('columnheader', { name: 'Labels' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Choose columns' }));
+    await user.click(await screen.findByRole('menuitemcheckbox', { name: 'Labels' }));
+    await user.keyboard('{Escape}');
+    expect(within(screen.getByRole('table', { name: 'Gateways' })).queryByRole('columnheader', { name: 'Labels' })).toBeNull();
+  });
+
+  it('opens the detail from the name link and from the row menu', async () => {
+    const { user, router } = renderApp('/gateways/api-gateway');
+    await user.click(await screen.findByRole('link', { name: 'standalone-demo' }));
+    expect(router.state.location.pathname).toBe('/gateways/api-gateway/standalone-demo');
+    await router.navigate('/gateways/api-gateway');
+    await user.click(await screen.findByRole('button', { name: 'Actions for standalone-demo' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Open Configuration' }));
+    expect(router.state.location.pathname).toBe('/configuration');
+  });
+
+  it('keeps a table that scrolls in its own focusable region', async () => {
+    renderApp('/gateways/api-gateway');
+    expect(await screen.findByRole('region', { name: 'Gateways table' })).toHaveAttribute('tabindex', '0');
   });
 });
