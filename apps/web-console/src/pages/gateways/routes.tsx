@@ -10,6 +10,8 @@ const ApiGatewayDetailPage = lazy(() =>
   import('./ApiGatewayDetailPage').then((m) => ({ default: m.ApiGatewayDetailPage })),
 );
 
+const NetworksPage = lazy(() => import('./NetworksPage').then((m) => ({ default: m.NetworksPage })));
+
 function page(element: ReactNode) {
   return <Suspense fallback={<p>{strings.shell.loadingPage}</p>}>{element}</Suspense>;
 }
@@ -19,4 +21,5 @@ export const gatewayRoutes: RouteObject[] = [
   { path: 'gateways', element: <Navigate to={apiGatewayPath} replace /> },
   { path: 'gateways/api-gateway', element: page(<GatewaysPage />) },
   { path: 'gateways/api-gateway/:gatewayId', element: page(<ApiGatewayDetailPage />) },
+  { path: 'gateways/networks', element: page(<NetworksPage />) },
 ];
