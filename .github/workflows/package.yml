@@ -108,10 +108,13 @@ jobs:
       - name: End-to-end proxy tests
         run: |
           python3 -m venv .venv-e2e
-          .venv-e2e/bin/pip install -r tests/integration/requirements.txt
-          # The two distribution files need PostgreSQL and run in control-plane.yml.
+          .venv-e2e/bin/pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r tests/integration/requirements.lock
+          # The managed-mode files need PostgreSQL or the control plane and run in control-plane.yml;
+          # the 30-minute outage runs in nightly.yml.
           .venv-e2e/bin/python -m pytest tests/integration -q \
-            --ignore=tests/integration/test_distribution.py --ignore=tests/integration/test_fencing.py
+            --ignore=tests/integration/test_distribution.py --ignore=tests/integration/test_fencing.py \
+            --ignore=tests/integration/test_cp_outage.py --ignore=tests/integration/test_cp_outage_30min.py \
+            --ignore=tests/integration/test_secret_bootstrap.py
       - name: Short soak
         id: soak
         env:
