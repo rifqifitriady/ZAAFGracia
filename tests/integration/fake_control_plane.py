@@ -146,3 +146,5 @@ class FakeControlPlane:
         self._call(self._server.stop(0))
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join(10)
+        if not self._thread.is_alive():
+            self._loop.close()

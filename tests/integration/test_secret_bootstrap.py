@@ -6,9 +6,9 @@ port the node knows."""
 
 from __future__ import annotations
 
+import base64
 import json
 import os
-import re
 import shutil
 import signal
 import ssl
@@ -56,6 +56,10 @@ def last_load(node: ManagedNode) -> dict[str, Any]:
     return node.managed()["cache"]["last_load"]
 
 
+def reload_counts(node: ManagedNode) -> list[str]:
+    return sorted(line for line in node.metrics().splitlines() if line.startswith("gatewayd_reload_total"))
+
+
 def restart_offline(node: ManagedNode, plane: Plane) -> None:
     node.stop()
     plane.down()
@@ -82,13 +86,19 @@ def test_cache_with_mounted_tls_serves_after_the_wait_then_the_control_plane_con
     assert node.events("startup_wait_expired") and node.events("cache_applied")
     context = ssl.create_default_context(cafile=str(ca.ca_file))
     assert get(port, "https", context).status_code == 200
-    reloads = re.findall(r'gatewayd_reload_total\{result="ok"\} (\d+)', node.metrics())
+    reloads = reload_counts(node)
     fake = plane.up()
     assert fake.hello().active_revision.generation == 3
     assert apply(fake, data, 3).status == ACK  # a duplicate: no re-apply
     wait_for(lambda: node.managed()["state"] == "active", 10, "state active")
-    assert re.findall(r'gatewayd_reload_total\{result="ok"\} (\d+)', node.metrics()) == reloads
+    assert reload_counts(node) == reloads, "the duplicate was applied again"
+    assert node.managed()["active"]["generation"] == 3
     assert "gatewayd_managed_serving_from_cache 0" in node.metrics()
+    # Control: the counter moves for a real change, so the equality above could have failed.
+    changed = https_doc(node, port, echo, tls).replace(b'"echo-a"', b'"echo-b"')
+    assert changed != data
+    assert apply(fake, changed, 4).status == ACK
+    assert reload_counts(node) != reloads, "gatewayd_reload_total does not move on an apply"
 
 
 def test_the_default_wait_applies_the_cache_no_earlier_than_15_s(
@@ -159,8 +169,10 @@ def test_a_missing_upstream_ca_file_binds_nothing(
     upstream_ca.unlink()
     node.start()
     wait_for(lambda: node.events("cache_apply_failed"), 20, "cache_apply_failed")
+    assert node.events("cache_apply_failed")[-1]["error_codes"], "cache_apply_failed names no code"
+    assert last_load(node)["result"] == "servable"
     assert not accepts(port)
-    assert node.ready()[0] == 503
+    assert node.ready() == (503, {"ready": False, "reasons": ["no_snapshot"]})
 
 
 def test_without_a_cache_the_node_waits_as_in_c2(ca: TestCa, plane: Plane, nodes: list[ManagedNode]) -> None:
@@ -319,6 +331,7 @@ def test_paths_outside_the_allowed_roots_are_refused(
         )
         result = apply(plane(), json.dumps(doc).encode(), 1)
         assert result.status == NACK
+        assert len(result.errors) == 1, "one error per path"
         return result.errors[0].code, result.errors[0].pointer
 
     key = "/spec/listeners/0/tls/private_key_file"
@@ -326,6 +339,7 @@ def test_paths_outside_the_allowed_roots_are_refused(
     assert code(tls.cert_file, escape) == ("PATH_NOT_ALLOWED", key)
     assert code(tls.cert_file, link) == ("PATH_NOT_ALLOWED", key)
     assert code(tls.cert_file, node.key_file) == ("PATH_NOT_ALLOWED", key)
+    assert code(tls.cert_file, node.cache_dir / "listener.key") == ("PATH_NOT_ALLOWED", key)
     assert not accepts(port)
 
 
@@ -346,29 +360,84 @@ def test_a_first_prepare_held_by_a_fifo_times_out_then_is_busy_then_acks(
     assert 29 <= time.monotonic() - started < 40
     busy = apply(plane(), data, 2)
     assert (busy.status, busy.errors[0].code) == (NACK, "RELOAD_BUSY")
-    writer = threading.Thread(target=lambda: fifo.write_bytes(ca.ca_file.read_bytes()))
+    # Daemon: with the held prepare gone, `open()` on a FIFO nobody reads would block for ever.
+    writer = threading.Thread(target=lambda: fifo.write_bytes(ca.ca_file.read_bytes()), daemon=True)
     writer.start()
     writer.join(10)
-    time.sleep(1)  # the held prepare finishes and drops its probes
     fifo.unlink()
     shutil.copy(ca.ca_file, fifo)
-    assert apply(plane(), data, 3).status == ACK
+    # The held prepare finishes and drops its probes on its own time: `RELOAD_BUSY` is temporary
+    # (spec §10.5), so resend until the ACK, within a bound.
+    deadline = time.monotonic() + 30
+    generation = 3
+    while True:
+        released = apply(plane(), data, generation)
+        if released.status == ACK:
+            break
+        assert (released.status, released.errors[0].code) == (NACK, "RELOAD_BUSY"), released
+        assert time.monotonic() < deadline, "the held prepare did not finish within 30 s of the release"
+        time.sleep(0.5)
+
+
+def key_needles(*keys: Path) -> dict[str, bytes]:
+    """Every base64 line of each PEM private key body (a key embedded anywhere, wrapped or JSON
+    escaped, still shows its lines)."""
+    return {
+        f"{key.name}:{n}": line
+        for key in keys
+        for n, line in enumerate(key.read_bytes().splitlines()[1:-1])
+        if len(line) >= 32
+    }
+
+
+def leaks(directory: Path, needles: dict[str, bytes]) -> set[str]:
+    """The needles found in any file of `directory`, searched in the raw bytes and, for a cache
+    file, in its decoded `payload_base64` too (the document is stored base64-wrapped, so a key or a
+    secret inside it is invisible to a raw search)."""
+    found: set[str] = set()
+    for path in directory.iterdir():
+        if not path.is_file():
+            continue
+        haystacks = [path.read_bytes()]
+        try:
+            haystacks.append(base64.b64decode(managed_cache.read(path)["payload_base64"]))
+        except (AssertionError, KeyError, ValueError):
+            pass  # not a cache file (a `.rejected` copy, say): the raw search covers it
+        found |= {name for name, needle in needles.items() if any(needle in data for data in haystacks)}
+    return found
 
 
 def test_the_cache_directory_never_holds_keys_or_secrets(
-    ca: TestCa, plane: Plane, nodes: list[ManagedNode], echo: Any
+    ca: TestCa, plane: Plane, nodes: list[ManagedNode], echo: Any, tmp_path: Path
 ) -> None:
+    """Spec §16.3 and NFR-08: the cache (every file, the decoded document included) and the node's
+    stderr hold neither a private key nor the canary. The scan proves it can fail: the same scan
+    finds a key line and the canary planted in a copy of the cache."""
     node = ManagedNode(ca, "edge-1", plane.port)
     nodes.append(node)
     tls = ca.issue("listener", ["127.0.0.1"])
     data = https_doc(node, free_port(), echo, tls)
     served_and_cached(node, plane, data)
     secret = pb.SecretMaterial(secret_id="s", version="1", media_type="text/plain", value=CANARY.encode())
-    assert apply(plane(), data, 4, secrets=(secret,)).errors[0].code == "SECRETS_UNSUPPORTED"
+    refused = apply(plane(), data, 4, secrets=(secret,))
+    assert refused.errors[0].code == "SECRETS_UNSUPPORTED"
     node.stop()
-    blobs = b"".join(p.read_bytes() for p in node.cache_dir.iterdir() if p.is_file())
-    for key in (tls.key_file, node.key_file):
-        body = b"".join(key.read_bytes().splitlines()[1:-1])
-        assert body not in blobs.replace(b"\n", b"")
-    assert CANARY.encode() not in blobs
-    assert SET_ID.encode() in blobs, "the cache holds the published document"
+    stored = managed_cache.read(node.cache_dir / managed_cache.SNAPSHOT)
+    assert stored["revision"]["generation"] == 3, "the refused snapshot touched the cache"
+    assert base64.b64decode(stored["payload_base64"]) == data, "the cache holds the published document"
+    assert stored["deployment_set_id"] == SET_ID
+    needles = {**key_needles(tls.key_file, node.key_file), "canary": CANARY.encode()}
+    assert len(needles) >= 3, "the keys' base64 lines were not read"
+    assert leaks(node.cache_dir, needles) == set(), "a key or the canary is in the cache"
+    stderr = node.log_path.read_bytes()
+    assert [name for name, needle in needles.items() if needle in stderr] == [], "a key or the canary is in stderr"
+    # The scan can fail: plant both in a copy of the cache, inside the document.
+    planted = tmp_path / "planted"
+    shutil.copytree(node.cache_dir, planted)
+    body = dict(stored)
+    document_with_secrets = json.loads(data)
+    document_with_secrets["leak"] = [CANARY, tls.key_file.read_text()]
+    body["payload_base64"] = base64.b64encode(json.dumps(document_with_secrets).encode()).decode()
+    managed_cache.write(planted / managed_cache.SNAPSHOT, body)
+    planted_names = {name for name in needles if name.startswith(tls.key_file.name)} | {"canary"}
+    assert leaks(planted, needles) == planted_names, "the scan cannot see a key or the canary inside the document"

@@ -275,7 +275,9 @@ class ManagedNode:
     ) -> None:
         """C3 defaults (spec §16): a private 0700 cache directory, `startup_wait_seconds: 2`
         (`None`: the default 15 s), a readiness endpoint on a free loopback port, and the node and
-        test-CA directories and the repository's `plugins/` as allowed roots. `bootstrap` entries replace top-level sections; `env`
+        test-CA directories and the repository's `plugins/` as allowed roots. `bootstrap` entries replace
+        whole top-level sections (an overridden `files` or `health` loses the defaults; `cache` must keep
+        `directory` or set `enabled: false`, else ValueError); `env`
         is added to the process environment (`SSL_CERT_FILE` for a JWKS server, for example)."""
         self.ca = ca
         self.env = env or {}
@@ -301,6 +303,7 @@ class ManagedNode:
             "health": {"address": self.health_address},
         }
         doc.update(bootstrap or {})
+        self._check_cache(doc)
         self.bootstrap = self.dir / "bootstrap.json"
         self.bootstrap.write_text(json.dumps(doc))
         self.log_path = self.dir / "gatewayd.stderr"
@@ -350,9 +353,19 @@ class ManagedNode:
             return 0, {}
         return response.status_code, response.json()
 
+    @staticmethod
+    def _check_cache(doc: dict[str, Any]) -> None:
+        """A `cache` section without `directory` would fall back to `/var/lib/gateway/managed`
+        (exit 1 on a runner without it, a shared real path on a machine that has it): a test
+        that replaces the section sets `directory` or deliberately turns the cache off."""
+        cache = doc.get("cache") or {}
+        if "directory" not in cache and cache.get("enabled") is not False:
+            raise ValueError("a bootstrap `cache` section needs `directory`, or `enabled: false` for no cache")
+
     def edit_bootstrap(self, change: Callable[[dict[str, Any]], None]) -> None:
         doc = json.loads(self.bootstrap.read_text())
         change(doc)
+        self._check_cache(doc)
         self.bootstrap.write_text(json.dumps(doc))
 
     def lines(self) -> list[dict[str, Any]]:

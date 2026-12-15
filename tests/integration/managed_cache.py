@@ -20,6 +20,7 @@ import pytest
 from control_plane import ManagedNode, wait_for
 from fake_control_plane import FakeControlPlane, pb, snapshot
 from pki import TestCa
+from upstreams import free_port
 
 ACK = pb.APPLY_STATUS_ACK
 
@@ -72,7 +73,7 @@ class Plane:
     def __init__(self, ca: TestCa) -> None:
         self.ca = ca
         self.issued = ca.issue("fake-cp", ["127.0.0.1"])
-        self.fake: FakeControlPlane | None = FakeControlPlane(ca, self.issued)
+        self.fake: FakeControlPlane | None = FakeControlPlane(ca, self.issued, free_port())
         self.port = self.fake.port
 
     def __call__(self) -> FakeControlPlane:
