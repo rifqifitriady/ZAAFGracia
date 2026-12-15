@@ -62,5 +62,7 @@ pub use snapshot::{
     ENDPOINT_UNRESOLVED, NoHealthyUpstream, Snapshot, SnapshotStore, StaleGeneration, Upstream,
 };
 pub use telemetry::GatewayTelemetry;
-pub use tls::{CaBundle, TLS_INVALID, TLS_UNAVAILABLE, listener_tls};
+pub use tls::{
+    CaBundle, TLS_INVALID, TLS_UNAVAILABLE, listener_certificate_not_after, listener_tls,
+};
 pub use weighted::WeightedCursor;

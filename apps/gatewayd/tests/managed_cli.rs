@@ -122,7 +122,8 @@ impl Node {
                 "ca_file": dir.join("ca.pem"),
             },
             "admin": { "socket_path": dir.join("admin.sock") },
-            "telemetry": { "metrics_address": "127.0.0.1:0" }
+            "telemetry": { "metrics_address": "127.0.0.1:0" },
+            "cache": { "directory": dir.join("cache") }
         });
         let bootstrap = dir.join("bootstrap.json");
         std::fs::write(&bootstrap, serde_json::to_vec(&doc).unwrap()).unwrap();
@@ -360,7 +361,21 @@ fn before_the_first_snapshot_the_node_waits_sends_ready_and_stops_on_sigterm() {
     assert_eq!(status["managed"]["state"], "waiting_for_snapshot");
     assert_eq!(status["managed"]["node_id"], "edge-1");
     assert_eq!(status["managed"]["identity"]["serial"], "7");
-    assert_eq!(status["capabilities"].as_array().unwrap().len(), 13);
+    assert_eq!(status["capabilities"].as_array().unwrap().len(), 14);
+    assert!(
+        status["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("managed_staleness"))
+    );
+    assert_eq!(
+        status["managed"]["startup"],
+        json!({ "wait_seconds": 15, "source": null })
+    );
+    assert_eq!(status["managed"]["cache"]["enabled"], true);
+    assert_eq!(status["managed"]["cache"]["last_load"]["result"], "absent");
+    assert_eq!(status["managed"]["staleness"]["stale"], false);
+    assert_eq!(status["managed"]["health_address"], Value::Null);
     let (code, body) = request(&node.socket(), "POST", "/v1/reload").unwrap();
     assert_eq!((code, body["code"].as_str()), (409, Some("MANAGED_MODE")));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -439,6 +454,107 @@ fn admin_socket_and_metrics_bind_failures_exit_3_at_the_bootstrap_pointers() {
         )
     );
     assert!(!node.socket().exists(), "the admin socket was left behind");
+}
+
+/// `GET path` over plain HTTP; `(status, body)`.
+fn http_get(address: &str, path: &str) -> Option<(u16, Value)> {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(address).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: lb\r\n\r\n").ok()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).ok()?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status = text.split(' ').nth(1)?.parse().ok()?;
+    Some((
+        status,
+        serde_json::from_str(text.split_once("\r\n\r\n")?.1).unwrap_or(Value::Null),
+    ))
+}
+
+#[test]
+fn an_open_cache_directory_exits_1_in_check_and_serve() {
+    let node = Node::new("cachedir", &["zaaf://node/edge-1"], 0o600, (0, 1));
+    // Missing with an existing parent: check passes and creates nothing.
+    let (code, _) = check_json(&node);
+    assert_eq!(code, Some(0));
+    assert!(
+        !node.dir.join("cache").exists(),
+        "check created the cache directory"
+    );
+    std::fs::create_dir(node.dir.join("cache")).unwrap();
+    std::fs::set_permissions(
+        node.dir.join("cache"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    for (code, body) in [check_json(&node), serve_briefly(&node)] {
+        assert_eq!(
+            (
+                code,
+                body["errors"][0]["code"].as_str(),
+                body["errors"][0]["pointer"].as_str()
+            ),
+            (
+                Some(1),
+                Some("CACHE_DIRECTORY_INVALID"),
+                Some("/cache/directory")
+            )
+        );
+    }
+    assert!(
+        !node.socket().exists(),
+        "serve bound the admin socket first"
+    );
+}
+
+#[test]
+fn the_readiness_endpoint_serves_readiness_and_a_busy_address_exits_3() {
+    let node = Node::new("health", &["zaaf://node/edge-1"], 0o600, (0, 1));
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = busy.local_addr().unwrap().to_string();
+    node.edit(|doc| doc["health"] = json!({ "address": taken }));
+    let (code, body) = serve_briefly(&node);
+    assert_eq!(
+        (
+            code,
+            body["errors"][0]["code"].as_str(),
+            body["errors"][0]["pointer"].as_str()
+        ),
+        (
+            Some(3),
+            Some("HEALTH_ENDPOINT_UNAVAILABLE"),
+            Some("/health/address")
+        )
+    );
+    drop(busy);
+
+    let free = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    node.edit(|doc| doc["health"] = json!({ "address": free }));
+    let managed = start(&node, None);
+    assert_eq!(
+        http_get(&free, "/health/ready").unwrap(),
+        (503, json!({ "ready": false, "reasons": ["no_snapshot"] }))
+    );
+    assert_eq!(http_get(&free, "/health/live").unwrap().0, 200);
+    assert_eq!(http_get(&free, "/v1/status").unwrap().0, 404);
+    let (_, status) = request(&node.socket(), "GET", "/v1/status").unwrap();
+    assert_eq!(status["managed"]["health_address"], json!(free));
+    let log = std::fs::read_to_string(&managed.stderr).unwrap();
+    assert!(log.contains("\"event\":\"health_listening\""), "{log}");
+    assert_eq!(
+        std::fs::metadata(node.dir.join("cache"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700,
+        "serve creates the cache directory 0700"
+    );
 }
 
 #[test]

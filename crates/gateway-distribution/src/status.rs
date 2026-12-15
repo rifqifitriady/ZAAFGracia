@@ -166,6 +166,17 @@ impl ManagedStatus {
         }
     }
 
+    /// The serving revision's source: `contact.v1` is written for it.
+    pub fn active_source(&self) -> Option<String> {
+        self.lock().active.as_ref().map(|a| a.source_id.clone())
+    }
+
+    /// The node certificate's expiry, for
+    /// `gatewayd_managed_identity_not_after_seconds`.
+    pub fn identity_not_after_ms(&self) -> i64 {
+        self.lock().not_after_ms
+    }
+
     /// 1 while the active revision came from the cache and is unconfirmed.
     pub fn serving_from_cache(&self) -> bool {
         self.lock().from_cache

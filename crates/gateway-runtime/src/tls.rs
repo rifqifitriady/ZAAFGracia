@@ -38,6 +38,29 @@ pub fn listener_tls(listeners: &[CompiledListener]) -> Result<Vec<Option<TlsSett
         .collect()
 }
 
+/// `(listener id, Unix seconds)` of each HTTPS listener's leaf certificate
+/// expiry, for `gatewayd_listener_certificate_not_after_seconds` (C3
+/// §10.6). Listener TLS changes need a restart, so the first generation's
+/// files are the active ones for the life of the process. A file that
+/// cannot be read or parsed is left out (prepare already refused it).
+pub fn listener_certificate_not_after(listeners: &[CompiledListener]) -> Vec<(String, f64)> {
+    let epoch = match Asn1Time::from_unix(0) {
+        Ok(epoch) => epoch,
+        Err(_) => return Vec::new(),
+    };
+    listeners
+        .iter()
+        .filter_map(|listener| {
+            let tls = listener.tls.as_ref()?;
+            let pem = std::fs::read(&tls.certificate_file).ok()?;
+            let leaf = X509::stack_from_pem(&pem).ok()?.into_iter().next()?;
+            let diff = epoch.diff(leaf.not_after()).ok()?;
+            let seconds = i64::from(diff.days) * 86_400 + i64::from(diff.secs);
+            Some((listener.id.clone(), seconds as f64))
+        })
+        .collect()
+}
+
 /// Loads the `ca_file` of every TLS backend, in backend order (`None` when
 /// the backend is plaintext or uses the system trust store).
 pub fn backend_cas(backends: &[CompiledBackend]) -> Result<Vec<Option<CaBundle>>, Problem> {
@@ -163,4 +186,74 @@ fn internal(pointer: &str) -> Problem {
         pointer,
         "the TLS library could not prepare this certificate",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_config::ListenerProtocol;
+    use openssl::ec::{EcGroup, EcKey};
+    use openssl::hash::MessageDigest;
+    use openssl::nid::Nid;
+    use openssl::x509::{X509Builder, X509NameBuilder};
+
+    /// A self-signed certificate valid until `not_after` (Unix seconds).
+    fn certificate(not_after: i64) -> Vec<u8> {
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "listener.test").unwrap();
+        let name = name.build();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::from_unix(not_after - 86_400).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::from_unix(not_after).unwrap())
+            .unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+        builder.build().to_pem().unwrap()
+    }
+
+    fn listener(id: &str, certificate_file: Option<String>) -> CompiledListener {
+        CompiledListener {
+            id: id.into(),
+            address: "127.0.0.1:8443".parse().unwrap(),
+            protocol: if certificate_file.is_some() {
+                ListenerProtocol::Https
+            } else {
+                ListenerProtocol::Http
+            },
+            http2: false,
+            tls: certificate_file.map(|certificate_file| ListenerTls {
+                certificate_file,
+                private_key_file: "/unused.key".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn certificate_expiry_is_read_per_https_listener() {
+        let dir = std::env::temp_dir().join(format!("zaaf-tls-not-after-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("leaf.pem");
+        std::fs::write(&file, certificate(2_000_000_000)).unwrap();
+        let listeners = [
+            listener("plain", None),
+            listener("https", Some(file.to_string_lossy().into_owned())),
+            listener(
+                "missing",
+                Some(dir.join("none.pem").to_string_lossy().into_owned()),
+            ),
+        ];
+        assert_eq!(
+            listener_certificate_not_after(&listeners),
+            [("https".to_string(), 2_000_000_000.0)]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

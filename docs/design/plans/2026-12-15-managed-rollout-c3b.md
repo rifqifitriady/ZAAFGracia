@@ -213,7 +213,7 @@ The staleness rule as pure, clock-injected code (spec §10.6), the `managed-cont
 - Consumes: `gateway_distribution::client::{Events, EventLevel}` (C2: `Events = Arc<dyn Fn(EventLevel, &str, Value) + Send + Sync>`); `gateway_runtime::proxy` `request_filter` and its problem-response helper.
 - Produces:
   - `clock::Clock` (trait, `Send + Sync + 'static`): `fn mono_ms(&self) -> i64`, `fn wall_ms(&self) -> i64`, `fn instant_at(&self, mono_ms: i64) -> Instant`; `clock::SystemClock::shared() -> Arc<dyn Clock>`; `clock::TestClock::new(wall_ms: i64) -> Arc<TestClock>`, `TestClock::advance(&self, by: Duration)`, `TestClock::now(&self) -> Instant`.
-  - `staleness::{PERSIST_EVERY_MS: i64 = 60_000, MONITOR_TICK: Duration = 1 s, MONITOR_THREAD: &str = "managed-contact"}`; `type Publish = Box<dyn Fn(Option<Instant>) + Send + Sync>`; `type Persist = Box<dyn Fn(i64) -> bool + Send>`; `fn deadline(anchor_mono_ms: Option<i64>, limit_seconds: u64) -> Option<i64>`; `fn fresh_at(contact_wall_ms: i64, now_wall_ms: i64, limit_seconds: u64) -> bool`.
+  - `staleness::{PERSIST_EVERY_MS: i64 = 60_000, MONITOR_TICK: Duration = 1 s, MONITOR_THREAD: &str = "managed-contact"}`; `type Publish = Box<dyn Fn(Option<Instant>) + Send + Sync>`; `enum Persisted { Written, Failed, Skipped }`; `type Persist = Box<dyn Fn(i64) -> Persisted + Send>` (only `Failed` starts the 60 s retry gate); `fn deadline(anchor_mono_ms: Option<i64>, limit_seconds: u64) -> Option<i64>`; `fn fresh_at(contact_wall_ms: i64, now_wall_ms: i64, limit_seconds: u64) -> bool`.
   - `staleness::Staleness::new(clock: Arc<dyn Clock>, publish: Publish) -> Staleness` with `contact(&self)`, `restore(&self, wall_ms: i64) -> bool` (true when the time was in the future and was clamped to now; `Cache::load` logs `cache_clock_skew` for a persisted future time), `set_limit(&self, seconds: u64)`, `limit_seconds(&self) -> u64`, `last_contact_wall_ms(&self) -> Option<i64>`, `stale_at_wall_ms(&self) -> Option<i64>`, `age_ms(&self) -> Option<i64>`, `is_stale(&self) -> bool`, `to_json(&self) -> Value` (`{max_stale_seconds, last_contact_at_ms, stale_at_ms, stale}`).
   - `staleness::Watch::tick(&mut self, &Staleness, &Persist, &Events, force: bool)`; `staleness::Monitor::spawn(staleness: Arc<Staleness>, persist: Persist, events: Events, tick: Duration) -> io::Result<Monitor>`, `Monitor::shutdown(self)` (persists once more).
   - `gateway_runtime::serve_gate::{CONFIG_STALE = "config_stale", ServeGate, serve_gate}`: `ServeGate::new()`, `set_deadline(&self, at: Option<Instant>)`, `is_open_at(&self, now: Instant) -> bool`, `is_open(&self) -> bool`; `serve_gate() -> &'static ServeGate`. `proxy.rs` answers 503 `config_stale` first in `request_filter` when `!serve_gate().is_open()`.
@@ -6537,7 +6537,7 @@ diff --git a/apps/gatewayd/src/managed.rs b/apps/gatewayd/src/managed.rs
  use gateway_distribution::identity::{self, IdentityError, now_ms};
  use gateway_distribution::paths::PathPolicy;
 -use gateway_distribution::staleness::Staleness;
-+use gateway_distribution::staleness::{MONITOR_TICK, Monitor, Persist, Staleness};
++use gateway_distribution::staleness::{MONITOR_TICK, Monitor, Persist, Persisted, Staleness};
 +use gateway_distribution::status::Settings;
  use gateway_distribution::{
      Apply, ApplyFailure, ApplyOutcome, EventLevel, Events, ManagedStatus, VerifiedSnapshot,
@@ -6585,7 +6585,7 @@ diff --git a/apps/gatewayd/src/managed.rs b/apps/gatewayd/src/managed.rs
      match output {
          Output::Json => output::json(&json!({
              "valid": true,
-@@ -124,8 +138,85 @@ fn events() -> Events {
+@@ -124,8 +138,91 @@ fn events() -> Events {
      })
  }
  
@@ -6637,11 +6637,17 @@ diff --git a/apps/gatewayd/src/managed.rs b/apps/gatewayd/src/managed.rs
 +}
 +
 +/// `contact.v1` for the serving revision's source; nothing while nothing
-+/// serves (C3 spec §10.2).
++/// serves (C3 spec §10.2, plan decision 7). The `managed-contact` monitor is
++/// the only writer of `contact.v1`. Only `Failed` holds the next write off
++/// for 60 s: a `Skipped` write is tried again on the next tick, so the first
++/// one after a revision starts serving is not delayed.
 +fn persist_contact(cache: Option<Arc<Cache>>, status: Arc<ManagedStatus>) -> Persist {
 +    Box::new(move |wall_ms| match (&cache, status.active_source()) {
-+        (Some(cache), Some(source)) => cache.store_contact(&source, wall_ms).is_ok(),
-+        _ => false,
++        (Some(cache), Some(source)) => match cache.store_contact(&source, wall_ms) {
++            Ok(()) => Persisted::Written,
++            Err(_) => Persisted::Failed,
++        },
++        _ => Persisted::Skipped, // nothing serves (plan decision 7), or no cache
 +    })
 +}
 +
@@ -6673,7 +6679,7 @@ diff --git a/apps/gatewayd/src/managed.rs b/apps/gatewayd/src/managed.rs
  fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
      let s = Arc::clone(status);
      metrics.register_gauge(
-@@ -163,6 +254,58 @@ fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
+@@ -163,6 +260,58 @@ fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
          "Connection attempts after the first.",
          move || s.reconnects.load(Ordering::Relaxed) as f64,
      );
@@ -6732,7 +6738,7 @@ diff --git a/apps/gatewayd/src/managed.rs b/apps/gatewayd/src/managed.rs
  }
  
  /// Compiles snapshot bytes like a configuration file, then confines the
-@@ -510,6 +653,11 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
+@@ -510,6 +659,11 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
                      "message": "the metrics endpoint is reachable from other hosts and has no authentication" }),
          );
      }
@@ -6744,7 +6750,7 @@ diff --git a/apps/gatewayd/src/managed.rs b/apps/gatewayd/src/managed.rs
      // A panic before the first generation serves is fatal, as in standalone,
      // except while the `managed-apply` thread prepares a first snapshot:
      // that panic is contained and NACKed `INTERNAL` (`serve::contained`).
-@@ -545,6 +693,20 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
+@@ -545,6 +699,20 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
          identity.not_after_ms,
          identity.loaded_at_ms,
      );
@@ -6765,7 +6771,7 @@ diff --git a/apps/gatewayd/src/managed.rs b/apps/gatewayd/src/managed.rs
      register_metrics(telemetry.metrics(), &status);
      let admin = Arc::new(admin::AdminState::new(
          CAPABILITIES.to_vec(),
-@@ -564,6 +726,41 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
+@@ -564,6 +732,41 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
          }
      };
  
@@ -6807,7 +6813,7 @@ diff --git a/apps/gatewayd/src/managed.rs b/apps/gatewayd/src/managed.rs
      // 3. The distribution client, then READY=1: "started" means the process
      // and the admin socket are up; traffic readiness is /health/ready.
      let (first_tx, first_rx) = mpsc::channel::<FirstSnapshot>();
-@@ -584,11 +781,10 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
+@@ -584,11 +787,10 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
          bootstrap: bootstrap.clone(),
          identity,
          runtime_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -6823,7 +6829,7 @@ diff --git a/apps/gatewayd/src/managed.rs b/apps/gatewayd/src/managed.rs
      };
      let client: Arc<ClientHandle> = match client::spawn(
          config,
-@@ -614,6 +810,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
+@@ -614,6 +816,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
      let Some(handed) = wait_for_first(&first_rx, &stop) else {
          admin.shutting_down.store(true, Ordering::SeqCst);
          let _ = client.shutdown(STOP_WITHIN);
@@ -6831,7 +6837,7 @@ diff --git a/apps/gatewayd/src/managed.rs b/apps/gatewayd/src/managed.rs
          // `_admin_server` drops here and unlinks the socket.
          return exit::OK;
      };
-@@ -654,6 +851,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
+@@ -654,6 +857,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
          },
      );
      let _ = client.shutdown(STOP_WITHIN);

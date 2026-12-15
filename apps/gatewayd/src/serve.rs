@@ -31,7 +31,7 @@ const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced (and a managed node sends in
 /// `Hello`).
-pub(crate) const CAPABILITIES: [&str; 13] = [
+pub(crate) const CAPABILITIES: [&str; 14] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -45,6 +45,7 @@ pub(crate) const CAPABILITIES: [&str; 13] = [
     "total_deadline",
     "upstream_health",
     "managed",
+    "managed_staleness",
 ];
 
 /// Access log queue length; entries beyond it are dropped and counted.
@@ -537,6 +538,16 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
         "generation",
         "Configuration generation serving new requests.",
         move || generation.load().generation() as f64,
+    );
+    // Listener TLS changes need a restart, so the first generation's files
+    // stay the active ones: read once here (C3 spec §10.6).
+    let not_after =
+        gateway_runtime::listener_certificate_not_after(&store.load().config().listeners);
+    metrics.register_labelled_gauge(
+        "listener_certificate_not_after_seconds",
+        "Expiry of each HTTPS listener's certificate, in Unix seconds.",
+        "listener",
+        move || not_after.clone(),
     );
     // Read from the store at scrape time, so a reload that publishes a new
     // snapshot is followed without re-registering.

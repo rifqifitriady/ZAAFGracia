@@ -19,19 +19,21 @@ use std::time::Duration;
 
 use gateway_config::{CompiledConfig, Problem};
 use gateway_distribution::bootstrap::{self, Bootstrap, BootstrapError};
+use gateway_distribution::cache::{self, Cache};
 use gateway_distribution::client::{self, ClientConfig, ClientHandle, Startup};
 use gateway_distribution::clock::SystemClock;
 use gateway_distribution::identity::{self, IdentityError, now_ms};
 use gateway_distribution::paths::PathPolicy;
-use gateway_distribution::staleness::Staleness;
+use gateway_distribution::staleness::{MONITOR_TICK, Monitor, Persist, Persisted, Staleness};
+use gateway_distribution::status::Settings;
 use gateway_distribution::{
     Apply, ApplyFailure, ApplyOutcome, EventLevel, Events, ManagedStatus, VerifiedSnapshot,
 };
 use gateway_runtime::{
     AccessLog, Level, Loaded, METRICS_EXPOSED, PREPARE_TIMEOUT, ReloadOutcome, Reloader, Trigger,
-    emit, emit_lifecycle, set_level, startup_warnings, unavailable_capabilities,
+    emit, emit_lifecycle, serve_gate, set_level, startup_warnings, unavailable_capabilities,
 };
-use gateway_telemetry::Metrics;
+use gateway_telemetry::{Handler, HttpServer, Metrics, Reply};
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -48,6 +50,11 @@ const WAIT_TICK: Duration = Duration::from_millis(50);
 /// Bootstrap fields named in startup problems.
 const BOOTSTRAP_ADMIN_POINTER: &str = "/admin/socket_path";
 const BOOTSTRAP_METRICS_POINTER: &str = "/telemetry/metrics_address";
+const BOOTSTRAP_HEALTH_POINTER: &str = "/health/address";
+/// `health.address` cannot be bound: exit 3 (C3 spec §10.1).
+pub(crate) const HEALTH_ENDPOINT_UNAVAILABLE: &str = "HEALTH_ENDPOINT_UNAVAILABLE";
+/// The readiness endpoint's thread.
+const HEALTH_THREAD: &str = "health";
 
 fn bootstrap_exit(error: &BootstrapError) -> u8 {
     match error {
@@ -81,12 +88,19 @@ fn load_all(path: &Path, output: Output) -> Result<(Bootstrap, identity::Identit
     Ok((bootstrap, identity))
 }
 
-/// `gatewayd check --managed FILE`: no network access.
+/// `gatewayd check --managed FILE`: no network access, nothing created or
+/// bound; the cache directory is checked as startup checks it.
 pub fn check(path: &Path, output: Output) -> u8 {
     let (bootstrap, identity) = match load_all(path, output) {
         Ok(loaded) => loaded,
         Err(code) => return code,
     };
+    if bootstrap.cache.enabled
+        && let Err(problem) = cache::check_directory(&bootstrap.cache.directory, false)
+    {
+        output::problems(output, &[problem]);
+        return exit::CONFIG;
+    }
     match output {
         Output::Json => output::json(&json!({
             "valid": true,
@@ -124,8 +138,91 @@ fn events() -> Events {
     })
 }
 
-/// Gauges `managed_connected`, `managed_epoch`, `managed_generation`;
-/// counters `managed_apply_total{result}` and `managed_reconnects_total`.
+/// The capability list a managed node enforces and sends in `Hello`.
+fn capabilities() -> Vec<String> {
+    CAPABILITIES.iter().map(|c| c.to_string()).collect()
+}
+
+/// The cache, or `None` with `cache.enabled: false`. The directory is
+/// checked (and created when its parent exists) before anything binds.
+fn open_cache(bootstrap: &Bootstrap, node_id: &str) -> Result<Option<Arc<Cache>>, Problem> {
+    if !bootstrap.cache.enabled {
+        return Ok(None);
+    }
+    Cache::open(
+        &bootstrap.cache.directory,
+        node_id,
+        env!("CARGO_PKG_VERSION"),
+        capabilities(),
+        SystemClock::shared(),
+        events(),
+    )
+    .map(|cache| Some(Arc::new(cache)))
+}
+
+/// C3 spec §10.4 step 1: what the cache gives startup. The persisted last
+/// contact becomes the staleness anchor (clamped to now when in the future).
+fn load_startup(
+    cache: Option<&Cache>,
+    status: &ManagedStatus,
+    staleness: &Staleness,
+    wait: Duration,
+) -> Startup {
+    let Some(cache) = cache else {
+        return Startup::default();
+    };
+    let load = cache.load();
+    status.cache_loaded(&load);
+    if let Some(contact) = load.last_contact_ms {
+        staleness.restore(contact);
+    }
+    Startup {
+        floor: load.revision,
+        cached: load.snapshot,
+        wait,
+    }
+}
+
+/// `contact.v1` for the serving revision's source; nothing while nothing
+/// serves (C3 spec §10.2, plan decision 7). The `managed-contact` monitor is
+/// the only writer of `contact.v1`. Only `Failed` holds the next write off
+/// for 60 s: a `Skipped` write is tried again on the next tick, so the first
+/// one after a revision starts serving is not delayed.
+fn persist_contact(cache: Option<Arc<Cache>>, status: Arc<ManagedStatus>) -> Persist {
+    Box::new(move |wall_ms| match (&cache, status.active_source()) {
+        (Some(cache), Some(source)) => match cache.store_contact(&source, wall_ms) {
+            Ok(()) => Persisted::Written,
+            Err(_) => Persisted::Failed,
+        },
+        _ => Persisted::Skipped, // nothing serves (plan decision 7), or no cache
+    })
+}
+
+/// `GET /health/ready` and `/health/live` on `health.address`, with the
+/// admin socket's codes and bodies (C3 spec §10.7).
+fn start_health(address: SocketAddr, admin: Arc<admin::AdminState>) -> Result<HttpServer, Problem> {
+    let handler: Handler = Arc::new(move |path| {
+        admin::health(&admin, path).map(|(status, body)| Reply {
+            status,
+            content_type: "application/json",
+            body: body.to_string(),
+        })
+    });
+    HttpServer::start(address, HEALTH_THREAD, handler).map_err(|error| {
+        Problem::new(
+            HEALTH_ENDPOINT_UNAVAILABLE,
+            BOOTSTRAP_HEALTH_POINTER,
+            format!("cannot bind the readiness endpoint: {}", error.kind()),
+        )
+    })
+}
+
+/// Gauges `managed_connected`, `managed_epoch`, `managed_generation`,
+/// `managed_stale`, `managed_last_contact_age_seconds`,
+/// `managed_max_stale_seconds`, `managed_serving_from_cache`,
+/// `managed_identity_not_after_seconds`; counters
+/// `managed_apply_total{result}`, `managed_reconnects_total` and
+/// `managed_cache_writes_total{result}`.
 fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
     let s = Arc::clone(status);
     metrics.register_gauge(
@@ -162,6 +259,58 @@ fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
         "managed_reconnects_total",
         "Connection attempts after the first.",
         move || s.reconnects.load(Ordering::Relaxed) as f64,
+    );
+    let s = Arc::clone(status);
+    metrics.register_gauge(
+        "managed_stale",
+        "1 while the set's staleness limit has passed since the last control-plane message.",
+        move || f64::from(u8::from(s.staleness().is_some_and(|st| st.is_stale()))),
+    );
+    let s = Arc::clone(status);
+    metrics.register_gauge(
+        "managed_last_contact_age_seconds",
+        "Seconds since the last control-plane message (NaN before one).",
+        move || {
+            s.staleness()
+                .and_then(|st| st.age_ms())
+                .map_or(f64::NAN, |ms| ms as f64 / 1000.0)
+        },
+    );
+    let s = Arc::clone(status);
+    metrics.register_gauge(
+        "managed_max_stale_seconds",
+        "Staleness limit of the serving revision (0: none).",
+        move || s.staleness().map_or(0.0, |st| st.limit_seconds() as f64),
+    );
+    let s = Arc::clone(status);
+    metrics.register_gauge(
+        "managed_serving_from_cache",
+        "1 while the revision applied from the disk cache is not yet confirmed by the control plane.",
+        move || f64::from(u8::from(s.serving_from_cache())),
+    );
+    let s = Arc::clone(status);
+    metrics.register_labelled_counter(
+        "managed_cache_writes_total",
+        "Writes of the snapshot cache file, by result.",
+        "result",
+        move || {
+            vec![
+                (
+                    "ok".into(),
+                    s.cache_writes_ok.load(Ordering::Relaxed) as f64,
+                ),
+                (
+                    "error".into(),
+                    s.cache_writes_error.load(Ordering::Relaxed) as f64,
+                ),
+            ]
+        },
+    );
+    let s = Arc::clone(status);
+    metrics.register_gauge(
+        "managed_identity_not_after_seconds",
+        "Expiry of the node certificate, in Unix seconds.",
+        move || s.identity_not_after_ms() as f64 / 1000.0,
     );
 }
 
@@ -510,6 +659,11 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
                     "message": "the metrics endpoint is reachable from other hosts and has no authentication" }),
         );
     }
+    // The cache directory is checked (and created) before anything binds.
+    let cache = match open_cache(&bootstrap, &identity.node_id) {
+        Ok(cache) => cache,
+        Err(problem) => return serve::fail(args.output, problem),
+    };
     // A panic before the first generation serves is fatal, as in standalone,
     // except while the `managed-apply` thread prepares a first snapshot:
     // that panic is contained and NACKed `INTERNAL` (`serve::contained`).
@@ -545,6 +699,20 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
         identity.not_after_ms,
         identity.loaded_at_ms,
     );
+    // The staleness deadline closes the process-wide serve gate (C3 §10.6).
+    let staleness = Arc::new(Staleness::new(
+        SystemClock::shared(),
+        Box::new(|at| serve_gate().set_deadline(at)),
+    ));
+    status.configure(
+        Settings {
+            cache_enabled: bootstrap.cache.enabled,
+            cache_directory: bootstrap.cache.directory.display().to_string(),
+            wait_seconds: bootstrap.cache.startup_wait.as_secs(),
+            health_address: bootstrap.health_address.map(|a| a.to_string()),
+        },
+        Arc::clone(&staleness),
+    );
     register_metrics(telemetry.metrics(), &status);
     let admin = Arc::new(admin::AdminState::new(
         CAPABILITIES.to_vec(),
@@ -562,6 +730,41 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
                 ),
             );
         }
+    };
+
+    // The readiness endpoint, bound with the admin socket and metrics, so a
+    // load balancer sees 503 before the first snapshot (C3 spec §10.7).
+    let _health = match bootstrap.health_address {
+        Some(address) => match start_health(address, Arc::clone(&admin)) {
+            Ok(server) => {
+                emit(
+                    Level::Info,
+                    "health_listening",
+                    json!({ "address": server.address().to_string() }),
+                );
+                Some(server)
+            }
+            Err(problem) => {
+                output::problems(args.output, &[problem]);
+                return exit::IO;
+            }
+        },
+        None => None,
+    };
+    let startup = load_startup(
+        cache.as_deref(),
+        &status,
+        &staleness,
+        bootstrap.cache.startup_wait,
+    );
+    let monitor = match Monitor::spawn(
+        Arc::clone(&staleness),
+        persist_contact(cache.clone(), Arc::clone(&status)),
+        events(),
+        MONITOR_TICK,
+    ) {
+        Ok(monitor) => monitor,
+        Err(_) => return signal_unavailable(args.output, "cannot start the contact monitor"),
     };
 
     // 3. The distribution client, then READY=1: "started" means the process
@@ -584,11 +787,10 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
         bootstrap: bootstrap.clone(),
         identity,
         runtime_version: env!("CARGO_PKG_VERSION").to_string(),
-        capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
-        // Wired to the cache and the serve gate in a later task.
-        staleness: Arc::new(Staleness::new(SystemClock::shared(), Box::new(|_| {}))),
-        cache: None,
-        startup: Startup::default(),
+        capabilities: capabilities(),
+        staleness,
+        cache,
+        startup,
     };
     let client: Arc<ClientHandle> = match client::spawn(
         config,
@@ -614,6 +816,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
     let Some(handed) = wait_for_first(&first_rx, &stop) else {
         admin.shutting_down.store(true, Ordering::SeqCst);
         let _ = client.shutdown(STOP_WITHIN);
+        monitor.shutdown();
         // `_admin_server` drops here and unlinks the socket.
         return exit::OK;
     };
@@ -654,6 +857,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
         },
     );
     let _ = client.shutdown(STOP_WITHIN);
+    monitor.shutdown();
     code
 }
 
@@ -661,6 +865,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
 mod tests {
     use super::*;
     use gateway_distribution::bootstrap::parse;
+    use serde_json::Value;
     use std::path::PathBuf;
 
     fn bootstrap() -> Bootstrap {
@@ -760,6 +965,142 @@ mod tests {
             payload: payload.to_vec(),
             max_stale_seconds: 0,
             minimum_runtime_version: String::new(),
+        }
+    }
+
+    const SET: &str = "6f1c1b7e-2f0a-4c55-9d43-0d1f5a3b9e21";
+
+    /// A snapshot whose envelope verifies, requiring `capabilities`.
+    fn cacheable(
+        generation: u64,
+        capabilities: &[&str],
+        max_stale_seconds: u64,
+    ) -> VerifiedSnapshot {
+        let payload = b"{}".to_vec();
+        VerifiedSnapshot {
+            deployment_set_id: SET.into(),
+            revision: gateway_distribution::RevisionKey {
+                source_id: format!("control-plane:{SET}"),
+                epoch: 1,
+                generation,
+                snapshot_id: format!("{SET}/1/{generation}"),
+                payload_sha256: openssl::sha::sha256(&payload),
+            },
+            required_capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
+            payload,
+            max_stale_seconds,
+            minimum_runtime_version: String::new(),
+        }
+    }
+
+    /// A private (0700) cache directory, removed on drop.
+    struct CacheDir(PathBuf);
+
+    impl CacheDir {
+        fn new(label: &str) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let dir =
+                std::env::temp_dir().join(format!("zaaf-managed-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn open(&self) -> Arc<Cache> {
+            Arc::new(
+                Cache::open(
+                    &self.0,
+                    "edge-1",
+                    env!("CARGO_PKG_VERSION"),
+                    capabilities(),
+                    SystemClock::shared(),
+                    Arc::new(|_, _, _| {}),
+                )
+                .unwrap(),
+            )
+        }
+    }
+
+    impl Drop for CacheDir {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tracker() -> Staleness {
+        Staleness::new(SystemClock::shared(), Box::new(|_| {}))
+    }
+
+    /// Task 8's three-valued `Persist`: nothing to write is `Skipped` (the
+    /// next tick tries again), never `Failed` (which would hold the first
+    /// write after serving starts off for 60 s, C3 spec §10.2).
+    #[test]
+    fn persist_contact_writes_only_while_serving_and_reports_what_it_did() {
+        use std::os::unix::fs::PermissionsExt;
+        let status = Arc::new(ManagedStatus::new("edge-1", "https://127.0.0.1:8471"));
+        assert_eq!(
+            persist_contact(None, Arc::clone(&status))(1_000),
+            Persisted::Skipped,
+            "no cache"
+        );
+        let dir = CacheDir::new("persist");
+        let persist = persist_contact(Some(dir.open()), Arc::clone(&status));
+        assert_eq!(persist(1_000), Persisted::Skipped, "nothing serves yet");
+        assert!(!dir.0.join("contact.v1").exists());
+        let snapshot = cacheable(1, &["routing", "managed"], 0);
+        status.set_active(&snapshot.deployment_set_id, &snapshot.revision);
+        assert_eq!(persist(2_000), Persisted::Written);
+        let written = std::fs::read_to_string(dir.0.join("contact.v1")).unwrap();
+        assert!(
+            written.contains(&format!("\"source_id\":\"control-plane:{SET}\""))
+                && written.contains("\"last_contact_at_ms\":2000"),
+            "{written}"
+        );
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(persist(3_000), Persisted::Failed, "an unwritable directory");
+    }
+
+    /// C3 spec §10.4 step 1: an intact and a servable cache both set the
+    /// fencing floor to their revision and restore the staleness anchor;
+    /// only a servable one is offered for serving.
+    #[test]
+    fn load_startup_fences_with_an_intact_or_a_servable_cache_and_restores_the_contact() {
+        let wait = Duration::from_secs(15);
+        let status = ManagedStatus::new("edge-1", "https://127.0.0.1:8471");
+        status.configure(
+            Settings {
+                cache_enabled: true,
+                cache_directory: "/var/lib/gateway/managed".into(),
+                wait_seconds: 15,
+                health_address: None,
+            },
+            Arc::new(tracker()),
+        );
+        let staleness = tracker();
+        let startup = load_startup(None, &status, &staleness, wait);
+        assert!(startup.floor.is_none() && startup.cached.is_none());
+        assert_eq!(staleness.last_contact_wall_ms(), None);
+
+        for (label, capabilities, servable) in [
+            ("servable", &["routing", "managed"][..], true),
+            ("intact", &["routing", "teleport"][..], false),
+        ] {
+            let dir = CacheDir::new(label);
+            let cache = dir.open();
+            let snapshot = cacheable(7, capabilities, 0);
+            let stored_at = cache.store(&snapshot).unwrap();
+            let staleness = tracker();
+            let startup = load_startup(Some(&cache), &status, &staleness, wait);
+            assert_eq!(startup.floor, Some(snapshot.revision.clone()), "{label}");
+            assert_eq!(startup.cached.is_some(), servable, "{label}");
+            assert_eq!(startup.wait, wait);
+            assert_eq!(staleness.last_contact_wall_ms(), Some(stored_at), "{label}");
+            assert_eq!(
+                status.to_json()["cache"]["last_load"]["result"],
+                Value::from(label)
+            );
         }
     }
 
