@@ -174,11 +174,15 @@ function ListenerEditor() {
                     id="listener-header"
                     className={f.select}
                     value={form.header}
+                    aria-describedby="listener-header-help"
                     onChange={(e) => edit({ ...form, header: e.target.value as ForwardedHeader })}
                   >
                     <option value="x_forwarded_for">{t.headerName('x_forwarded_for')}</option>
                     <option value="forwarded">{t.headerName('forwarded')}</option>
                   </select>
+                  <span id="listener-header-help" className={f.help}>
+                    {t.headerHelp}
+                  </span>
                 </div>
                 <div className={f.field}>
                   <label className={f.label} htmlFor="listener-max-hops">

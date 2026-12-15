@@ -217,10 +217,13 @@ export const strings = {
     trust: 'Trust forwarding headers from these proxies',
     trustedProxies: 'Trusted proxies',
     trustedProxiesHelp:
-      'Only connections from these ranges may report the client address. Forwarding headers from anyone else are removed.',
+      "Only connections from these ranges may report the client address. Forwarding headers from anyone else are removed. List only proxies that append to the header: a proxy that passes the client's header on lets the client choose its address.",
     header: 'Header',
+    headerHelp:
+      "Pick the header your proxy rewrites. The client's copy of the other header gets through and is ignored here.",
     maxHops: 'Maximum hops',
-    maxHopsHelp: 'How many proxies, besides the one connecting, a request may pass.',
+    maxHopsHelp:
+      'How many proxies, besides the one connecting, a request may pass. If the chain cannot be read or is longer than this, the client is taken to be the connecting proxy and every IP access policy refuses it. Forwarded lines are read from the last line back.',
     maxHopsInvalid: 'Maximum hops must be a whole number such as 2.',
     lineIssue: (line: number, message: string) => `Line ${line}: ${message}`,
     goneFromDraft: 'This listener is no longer in the draft (the draft was reset).',

@@ -28,13 +28,20 @@ describe('listener editor', () => {
     const proxies = screen.getByLabelText('Trusted proxies');
     // An empty list is reported at once, as in every editor's edit mode.
     expect(proxies).toHaveAccessibleDescription(
-      'Only connections from these ranges may report the client address. Forwarding headers from anyone else are removed. Add at least 1 item.',
+      "Only connections from these ranges may report the client address. Forwarding headers from anyone else are removed. List only proxies that append to the header: a proxy that passes the client's header on lets the client choose its address. Add at least 1 item.",
     );
     await user.type(proxies, '10.0.0.0/8{Enter}2001:db8:10::/48');
     expect(proxies).toHaveAttribute('aria-invalid', 'false');
-    await user.selectOptions(screen.getByLabelText('Header'), 'forwarded');
+    const header = screen.getByLabelText('Header');
+    expect(header).toHaveAccessibleDescription(
+      "Pick the header your proxy rewrites. The client's copy of the other header gets through and is ignored here.",
+    );
+    await user.selectOptions(header, 'forwarded');
     const hops = screen.getByLabelText('Maximum hops');
     expect(hops).toHaveValue('1');
+    expect(hops).toHaveAccessibleDescription(
+      'How many proxies, besides the one connecting, a request may pass. If the chain cannot be read or is longer than this, the client is taken to be the connecting proxy and every IP access policy refuses it. Forwarded lines are read from the last line back.',
+    );
     await user.clear(hops);
     await user.type(hops, '2');
     await user.click(screen.getByRole('button', { name: 'Save to draft' }));
