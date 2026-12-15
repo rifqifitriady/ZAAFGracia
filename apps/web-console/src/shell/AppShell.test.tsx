@@ -54,10 +54,12 @@ describe('app shell', () => {
     expect(within(nav).getByRole('link', { name: /^Diagnostics & Topology/ })).toBeInTheDocument();
   });
 
-  it('has twelve Reverse Proxy children and fourteen planned pages', () => {
+  it('has twelve Reverse Proxy children and thirteen planned pages', () => {
     const group = navigation.find((e) => 'children' in e);
     expect(group && 'children' in group ? group.children.length : 0).toBe(12);
-    expect(plannedItems().length).toBe(14);
+    // EntryPoints & Listeners became a real page in E1a.
+    expect(plannedItems().length).toBe(13);
+    expect(plannedItems().map((item) => item.path)).not.toContain('/reverse-proxy/entrypoints');
   });
 
   it('renders a planned page with no actions and its prerequisites', async () => {

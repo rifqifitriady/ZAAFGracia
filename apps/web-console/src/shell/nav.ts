@@ -74,14 +74,8 @@ export const navigation: NavEntry[] = [
           prerequisites: 'R8; FR-58, FR-81.',
         },
       },
-      {
-        label: 'EntryPoints & Listeners',
-        path: rp('entrypoints'),
-        planned: {
-          description: 'Bind address, protocol, trusted proxies, limits and TLS defaults, showing which changes need a restart.',
-          prerequisites: 'R1, R4; FR-59.',
-        },
-      },
+      // E1a: listeners and their client IP settings. Bind settings stay read-only (restart).
+      { label: 'EntryPoints & Listeners', path: rp('entrypoints') },
       {
         label: 'HTTP Routers',
         path: rp('http-routers'),

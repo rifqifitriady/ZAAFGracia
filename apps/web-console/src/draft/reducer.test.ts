@@ -110,6 +110,25 @@ describe('draftReducer', () => {
   });
 });
 
+describe('setListenerClientIp', () => {
+  const clientIp = { trusted_proxies: ['10.0.0.0/8'], max_hops: 2 };
+
+  it('sets a copy of client_ip on one listener and removes it with null', () => {
+    const set = draftReducer(fresh(), { type: 'setListenerClientIp', listenerId: 'http', clientIp });
+    expect(set.draft.spec.listeners[0]!.client_ip).toEqual(clientIp);
+    expect(set.draft.spec.listeners[0]!.client_ip).not.toBe(clientIp);
+    expect(set.dirty).toBe(true);
+    const removed = draftReducer(set, { type: 'setListenerClientIp', listenerId: 'http', clientIp: null });
+    expect('client_ip' in removed.draft.spec.listeners[0]!).toBe(false);
+    expect(removed.dirty).toBe(false);
+  });
+
+  it('ignores a listener that is not in the draft', () => {
+    const state = fresh();
+    expect(draftReducer(state, { type: 'setListenerClientIp', listenerId: 'nope', clientIp })).toBe(state);
+  });
+});
+
 describe('idInUse', () => {
   it('ignores the resource being edited', () => {
     const { draft } = fresh();

@@ -10,7 +10,13 @@ export type Listener = {
   protocol: 'HTTP' | 'HTTPS';
   http2: boolean;
   tls?: ListenerTls;
+  client_ip?: ClientIp;
 };
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "cidr".
+ */
+export type Cidr = string;
 export type BackendTls = {
   enabled: boolean;
   server_name?: string;
@@ -20,7 +26,12 @@ export type BackendTls = {
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
  * via the `definition` "policy".
  */
-export type Policy = LocalRateLimitPolicy | JwtPolicy;
+export type Policy = LocalRateLimitPolicy | JwtPolicy | IpAccessPolicy | CorsPolicy;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "headerName".
+ */
+export type HeaderName = string;
 
 export interface GatewayConfig {
   apiVersion: 'gateway.example.org/v1alpha1';
@@ -64,6 +75,14 @@ export interface GatewayConfig {
 export interface ListenerTls {
   certificate_file: string;
   private_key_file: string;
+}
+export interface ClientIp {
+  /**
+   * @maxItems 1000
+   */
+  trusted_proxies: Cidr[];
+  header?: 'x_forwarded_for' | 'forwarded';
+  max_hops?: number;
 }
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
@@ -165,6 +184,39 @@ export interface JwtPolicy {
   refresh_seconds: number;
   max_stale_seconds: number;
   clock_skew_seconds: number;
+}
+export interface IpAccessPolicy {
+  id: string;
+  kind: 'ip_access';
+  /**
+   * @maxItems 1000
+   */
+  allow?: Cidr[];
+  /**
+   * @maxItems 1000
+   */
+  deny?: Cidr[];
+}
+export interface CorsPolicy {
+  id: string;
+  kind: 'cors';
+  /**
+   * @maxItems 100
+   */
+  allow_origins: string[];
+  allow_methods: (
+    'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS' | 'CONNECT' | 'TRACE'
+  )[];
+  /**
+   * @maxItems 64
+   */
+  allow_headers?: HeaderName[];
+  /**
+   * @maxItems 64
+   */
+  expose_headers?: HeaderName[];
+  allow_credentials?: boolean;
+  max_age_seconds?: number;
 }
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema

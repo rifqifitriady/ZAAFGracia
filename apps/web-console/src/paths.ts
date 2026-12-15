@@ -8,12 +8,14 @@ const segment = encodeURIComponent;
 export const routesPath = '/routes';
 export const upstreamsPath = '/upstreams';
 export const policiesPath = '/policies';
+export const listenersPath = '/reverse-proxy/entrypoints';
 
 export const routePath = (id: string) => `/routes/${segment(id)}`;
 export const routeEditPath = (id: string) => `/routes/${segment(id)}/edit`;
 export const upstreamEditPath = (id: string) => `/upstreams/${segment(id)}/edit`;
 export const policyEditPath = (id: string) => `/policies/${segment(id)}/edit`;
-export const newPolicyPath = (kind: 'local_rate_limit' | 'jwt') => `/policies/new/${kind}`;
+export const listenerEditPath = (id: string) => `/reverse-proxy/entrypoints/${segment(id)}/edit`;
+export const newPolicyPath = (kind: 'local_rate_limit' | 'jwt' | 'ip_access' | 'cors') => `/policies/new/${kind}`;
 
 /**
  * `new` is part of the console's own create URLs (`/routes/new`, `/policies/new/:kind`), and the

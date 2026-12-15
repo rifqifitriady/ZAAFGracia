@@ -50,9 +50,9 @@ def test_required_capabilities_follow_the_document() -> None:
     assert capabilities.required_capabilities(DOCUMENT) == ["routing", "managed"]
     full = {
         "spec": {
-            "listeners": [{"protocol": "HTTPS"}],
+            "listeners": [{"protocol": "HTTPS", "client_ip": {"trusted_proxies": ["10.0.0.0/8"]}}],
             "backends": [{"tls": {"enabled": True}}, {"health": {"passive": {"consecutive_failures": 5}}}],
-            "policies": [{"kind": "jwt"}, {"kind": "local_rate_limit"}],
+            "policies": [{"kind": "jwt"}, {"kind": "local_rate_limit"}, {"kind": "ip_access"}, {"kind": "cors"}],
             "plugins": [{"id": "p"}],
         }
     }
@@ -65,6 +65,20 @@ def test_a_backend_health_block_requires_upstream_health() -> None:
     assert capabilities.required_capabilities(with_health) == ["routing", "managed", "upstream_health"]
     for backends in ([{"id": "a"}], [{"id": "a", "health": None}], [{"id": "a", "health": "on"}]):
         assert capabilities.required_capabilities({"spec": {"backends": backends}}) == ["routing", "managed"], backends
+
+
+def test_edge_fields_require_their_capabilities() -> None:
+    """E1a: a node without `client_ip`, `ip_access` or `cors` is shown incompatible, never sent the document."""
+    client_ip = {"spec": {"listeners": [{"id": "l"}, {"id": "m", "client_ip": {"trusted_proxies": ["10.0.0.0/8"]}}]}}
+    assert capabilities.required_capabilities(client_ip) == ["routing", "managed", "client_ip"]
+    ip_access = {"spec": {"policies": [{"kind": "jwt"}, {"kind": "ip_access", "allow": ["10.0.0.0/8"]}]}}
+    assert capabilities.required_capabilities(ip_access) == ["routing", "managed", "jwt", "ip_access"]
+    cors = {"spec": {"policies": [{"kind": "cors"}]}}
+    assert capabilities.required_capabilities(cors) == ["routing", "managed", "cors"]
+    both = {"spec": {"policies": [{"kind": "cors"}, {"kind": "ip_access"}]}}
+    assert capabilities.required_capabilities(both) == ["routing", "managed", "ip_access", "cors"]
+    for listeners in ([{"id": "l"}], [{"id": "l", "client_ip": None}], [{"id": "l", "client_ip": "on"}], ["x"]):
+        assert capabilities.required_capabilities({"spec": {"listeners": listeners}}) == ["routing", "managed"], listeners
 
 
 # --- the consumer --------------------------------------------------------------------------------
@@ -265,6 +279,7 @@ def test_required_capabilities_never_fail_on_odd_shapes() -> None:
         {"spec": {"listeners": ["HTTPS"], "backends": [{"tls": {"enabled": "true"}}, {"tls": True}], "policies": [3, {"kind": ["jwt"]}]}},
         {"spec": {"backends": [{"health": []}, {"health": True}]}},
         {"spec": {"plugins": []}},
+        {"spec": {"listeners": [{"client_ip": []}, {"client_ip": 1}], "policies": [{"kind": "Cors"}, {"kind": None}]}},
     ):
         assert capabilities.required_capabilities(document) == ["routing", "managed"], document
 

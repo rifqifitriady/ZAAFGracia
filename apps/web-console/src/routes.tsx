@@ -20,6 +20,10 @@ const ConfigurationPage = lazy(() =>
   import('./pages/configuration/ConfigurationPage').then((m) => ({ default: m.ConfigurationPage })),
 );
 const ExplainPage = lazy(() => import('./pages/explain/ExplainPage').then((m) => ({ default: m.ExplainPage })));
+const ListenersPage = lazy(() => import('./pages/listeners/ListenersPage').then((m) => ({ default: m.ListenersPage })));
+const ListenerEditorPage = lazy(() =>
+  import('./pages/listeners/ListenerEditorPage').then((m) => ({ default: m.ListenerEditorPage })),
+);
 const PolicyEditorPage = lazy(() =>
   import('./pages/policies/PolicyEditorPage').then((m) => ({ default: m.PolicyEditorPage })),
 );
@@ -50,6 +54,8 @@ export const appRoutes: RouteObject[] = [
       { path: 'policies', element: <PoliciesPage /> },
       { path: 'policies/new/:kind', element: page(<PolicyEditorPage />) },
       { path: 'policies/:policyId/edit', element: page(<PolicyEditorPage />) },
+      { path: 'reverse-proxy/entrypoints', element: page(<ListenersPage />) },
+      { path: 'reverse-proxy/entrypoints/:listenerId/edit', element: page(<ListenerEditorPage />) },
       { path: 'explain', element: page(<ExplainPage />) },
       ...gatewayRoutes,
       { path: 'configuration', element: page(<ConfigurationPage />) },

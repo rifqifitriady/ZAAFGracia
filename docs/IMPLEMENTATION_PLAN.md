@@ -337,9 +337,9 @@ Semua task berikut **planned**, terpisah dari scope M1. Capability flags membuat
 **Target:** M1.1. **Depends:** V2/V3/V4/V6/V7. **Files target:** config model/schema/IR, native policy/runtime adapters, integration CORS/transform/IP tests dan form UI bila tersedia.
 
 - [ ] Definisikan typed rules/order: route match→bounded rewrite→auth resource context→policy→upstream; simpan original/effective metadata untuk diagnosis aman. Ambiguous auth/rewrite configuration ditolak.
-- [ ] Uji credentialed CORS tanpa wildcard, Vary Origin, allowed/disallowed preflight dan CORS pada reject responses; tidak menganggap preflight auth bypass untuk request aktual.
+- [x] Uji credentialed CORS tanpa wildcard, Vary Origin, allowed/disallowed preflight dan CORS pada reject responses; tidak menganggap preflight auth bypass untuk request aktual. **Bukti E1a:** unit `crates/gateway-config/src/cors.rs`, `crates/gateway-runtime/src/cors.rs`, `crates/gateway-config/tests/{parse,compile,routing}.rs`; E2E `tests/integration/test_cors.py`; CLI `apps/gatewayd/tests/config_cli.rs` (`explain_answers_a_cors_preflight_like_the_runtime`). Urutan: `ip_access` dan preflight CORS dijalankan sesudah route match dan sebelum auth; keduanya tidak mengubah path, jadi konteks auth tidak berubah (spec E1 §7).
 - [ ] Uji version header/path selection, duplicate header/query, encoding, protected-header/CRLF, response header limits dan backward compatibility.
-- [ ] Uji IPv4/IPv6, deny precedence dan spoofed forwarding chain; hanya trusted peers boleh memengaruhi client IP.
+- [x] Uji IPv4/IPv6, deny precedence dan spoofed forwarding chain; hanya trusted peers boleh memengaruhi client IP. **Bukti E1a:** unit `crates/gateway-config/src/cidr.rs`, `crates/gateway-runtime/src/client_ip.rs`; E2E `tests/integration/test_client_ip.py`, `tests/integration/test_ip_access.py`, kasus reload di `tests/integration/test_reload.py`.
 
 ### E2 — API credential lifecycle dan identity integrations
 

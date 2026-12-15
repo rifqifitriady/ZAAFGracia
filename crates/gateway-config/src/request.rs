@@ -66,6 +66,13 @@ impl RequestMeta {
         self
     }
 
+    /// The same request with another method (a CORS preflight is routed
+    /// with its `Access-Control-Request-Method`).
+    pub fn with_method(mut self, method: &str) -> Self {
+        self.method = method.to_string();
+        self
+    }
+
     /// Adds one header value. Repeated names are kept as separate values.
     pub fn with_header(mut self, name: &str, value: &str) -> Self {
         self.headers

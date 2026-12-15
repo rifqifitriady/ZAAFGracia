@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { loadExampleConfig } from '../draft/example';
-import { checkSchema, issuesUnder, unchangedIssues } from './schemaCheck';
+import schema from '../../../../contracts/config/native-v1alpha1.schema.json';
+import { checkSchema, issuesUnder, POLICY_KINDS, unchangedIssues } from './schemaCheck';
 
 describe('checkSchema', () => {
   it('accepts the bundled example', () => {
@@ -68,6 +69,109 @@ describe('checkSchema', () => {
     config.spec.backends[0]!.health = { active: { path: '/a#b' } };
     const pointers = checkSchema(config).map((issue) => `${issue.code} ${issue.pointer}`);
     expect(pointers).toContain('schema.pattern /spec/backends/0/health/active/path');
+  });
+});
+
+describe('checkSchema: E1a contract', () => {
+  it('accepts listener client_ip and the ip_access and cors policy kinds', () => {
+    const config = loadExampleConfig();
+    config.spec.listeners[0]!.client_ip = {
+      trusted_proxies: ['10.0.0.0/8', '2001:db8:10::/48'],
+      header: 'forwarded',
+      max_hops: 2,
+    };
+    config.spec.policies.push(
+      { id: 'office-only', kind: 'ip_access', allow: ['203.0.113.0/24'], deny: ['203.0.113.66'] },
+      { id: 'deny-only', kind: 'ip_access', deny: ['::1'] },
+      {
+        id: 'web-app',
+        kind: 'cors',
+        allow_origins: ['https://app.example.com'],
+        allow_methods: ['GET', 'POST'],
+        allow_headers: ['authorization', 'content-type'],
+        expose_headers: ['x-request-id'],
+        allow_credentials: true,
+        max_age_seconds: 600,
+      },
+    );
+    expect(checkSchema(config)).toEqual([]);
+  });
+
+  it('rejects an address that is not CIDR-shaped and an empty ip_access policy', () => {
+    const config = loadExampleConfig();
+    config.spec.listeners[0]!.client_ip = { trusted_proxies: ['10.0.0.0/8 '] };
+    config.spec.policies.push({ id: 'nobody', kind: 'ip_access' });
+    const found = checkSchema(config).map((issue) => `${issue.code} ${issue.pointer}`);
+    expect(found).toContain('schema.pattern /spec/listeners/0/client_ip/trusted_proxies/0');
+    expect(found).toContain('schema.anyOf /spec/policies/1');
+  });
+});
+
+describe('checkSchema: E1a messages', () => {
+  it('filters on exactly the four policy kinds, in the order of the schema branches', () => {
+    expect(new Set(POLICY_KINDS)).toEqual(new Set(['local_rate_limit', 'jwt', 'ip_access', 'cors']));
+    expect(POLICY_KINDS).toHaveLength(4);
+    const branches = schema.$defs.policy.oneOf.map((branch) => branch.properties.kind.const);
+    expect([...POLICY_KINDS]).toEqual(branches);
+  });
+
+  it('reports only the branch of each of the four policy kinds', () => {
+    const config = loadExampleConfig();
+    config.spec.policies.push(
+      { id: 'office', kind: 'ip_access', allow: ['10.0.0.0/8'], colour: 'red' } as never,
+      { id: 'web', kind: 'cors', allow_origins: ['https://a.example'], allow_methods: [] },
+    );
+    expect(checkSchema(config)).toEqual([
+      { code: 'schema.unknown_field', pointer: '/spec/policies/1/colour', message: 'Unknown field "colour".' },
+      { code: 'schema.min_items', pointer: '/spec/policies/2/allow_methods', message: 'Add at least 1 item.' },
+    ]);
+  });
+
+  it('explains address, header-name and list-size problems', () => {
+    const config = loadExampleConfig();
+    config.spec.listeners[0]!.client_ip = {
+      trusted_proxies: Array.from({ length: 1001 }, (_, i) => `10.0.${Math.floor(i / 256)}.${i % 256}`),
+    };
+    config.spec.policies.push(
+      { id: 'office', kind: 'ip_access', deny: ['10.0.0.0/8', 'office'] },
+      {
+        id: 'web',
+        kind: 'cors',
+        allow_origins: ['https://a.example'],
+        allow_methods: ['GET'],
+        allow_headers: ['Content-Type', '*'],
+      },
+    );
+    expect(checkSchema(config)).toEqual([
+      {
+        code: 'schema.max_items',
+        pointer: '/spec/listeners/0/client_ip/trusted_proxies',
+        message: 'Remove items: at most 1000.',
+      },
+      {
+        code: 'schema.pattern',
+        pointer: '/spec/policies/1/deny/1',
+        message: 'Must be an IPv4 or IPv6 address or CIDR range, such as 10.0.0.0/8 or 2001:db8::/32.',
+      },
+      {
+        code: 'schema.pattern',
+        pointer: '/spec/policies/2/allow_headers/0',
+        message: 'Must be a lowercase HTTP header name.',
+      },
+      {
+        code: 'schema.not',
+        pointer: '/spec/policies/2/allow_headers/1',
+        message: '* is not supported. List the header names.',
+      },
+    ]);
+  });
+
+  it('reports an ip_access policy without ranges once, on the policy', () => {
+    const config = loadExampleConfig();
+    config.spec.policies.push({ id: 'nobody', kind: 'ip_access', allow: [], deny: [] });
+    expect(checkSchema(config)).toEqual([
+      { code: 'schema.anyOf', pointer: '/spec/policies/1', message: 'Add at least one range to Allow or Deny.' },
+    ]);
   });
 });
 

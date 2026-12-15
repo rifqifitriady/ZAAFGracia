@@ -4,6 +4,7 @@ import { ComboBox, Input, Label, ListBox, ListBoxItem, Popover, type Key } from 
 import { useNavigate } from 'react-router';
 import { useDraft } from '../draft/DraftProvider';
 import { strings } from '../i18n/strings';
+import { policyKindLabel } from '../pages/policies/policyKind';
 import { policyEditPath, routePath, upstreamEditPath } from '../paths';
 import styles from './FindInDraft.module.css';
 
@@ -43,7 +44,7 @@ export function FindInDraft() {
         key: `policy:${p.id}`,
         kind: 'policy' as const,
         id: p.id,
-        detail: p.kind === 'jwt' ? strings.policies.kindJwt : strings.policies.kindRateLimit,
+        detail: policyKindLabel(p.kind),
         href: policyEditPath(p.id),
       })),
     ],

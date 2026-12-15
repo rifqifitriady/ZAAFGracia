@@ -8,7 +8,7 @@ from typing import Any
 
 ALWAYS = ("routing", "managed")
 # Every name this module can require; each must be one gatewayd lists (checked end to end).
-NAMES = (*ALWAYS, "https_listeners", "upstream_tls", "jwt", "local_rate_limit", "lua_plugins", "upstream_health")
+NAMES = (*ALWAYS, "https_listeners", "upstream_tls", "jwt", "local_rate_limit", "lua_plugins", "upstream_health", "client_ip", "ip_access", "cors")
 
 
 def _objects(value: Any) -> list[dict[str, Any]]:
@@ -35,4 +35,11 @@ def required_capabilities(document: Any) -> list[str]:
     # A node without E3 does not know the field: shown as incompatible rather than NACKed.
     if any(isinstance(b.get("health"), dict) for b in _objects(spec.get("backends"))):
         required.append("upstream_health")
+    # E1a fields: a node without them would NACK the document at parse time, so it is shown incompatible.
+    if any(isinstance(listener.get("client_ip"), dict) for listener in _objects(spec.get("listeners"))):
+        required.append("client_ip")
+    if "ip_access" in kinds:
+        required.append("ip_access")
+    if "cors" in kinds:
+        required.append("cors")
     return required

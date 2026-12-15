@@ -8,6 +8,7 @@ How `gatewayd serve` starts, what it exposes and where its limits are. This is t
 - [Total deadline and resource protection](#total-deadline-and-resource-protection)
 - [Upstream retries](#upstream-retries)
 - [Upstream health](#upstream-health)
+- [Client IP, IP access and CORS](#client-ip-ip-access-and-cors)
 - [Reload and admin socket](#reload-and-admin-socket)
 - [Managed mode (C2)](#managed-mode-c2)
 - [Known limitations](#known-limitations)
@@ -50,6 +51,9 @@ The endpoint runs on its own thread and handles one connection at a time. Only `
 | `gatewayd_access_log_dropped_total` | counter | none | Access-log and event lines dropped because the queue was full. |
 | `gatewayd_auth_rejections_total` | counter | `route`, `reason` | Requests refused by a JWT policy with 401; `reason` is `missing` or `invalid`. A 503 `jwks_unavailable` is not counted here. |
 | `gatewayd_rate_limited_total` | counter | `route` | Requests refused by a local rate limit (429). |
+| `gatewayd_ip_denied_total` | counter | `route` | Requests refused by an `ip_access` policy (403 `ip_denied`). |
+| `gatewayd_cors_preflights_total` | counter | `route`, `result` | CORS preflights answered by the gateway: `result` is `allowed` (204) or `denied` (403 `cors_preflight_denied`). An allowed preflight is also a 2xx in `requests_total`; a preflight refused earlier by `ip_access` is not counted here. |
+| `gatewayd_client_ip_fallbacks_total` | counter | `listener`, `reason` | Requests from a trusted proxy whose forwarded chain was not used, so the client is the proxy itself: `reason` is `malformed` (an examined entry did not parse) or `too_many_hops` (`max_hops` entries were trusted and more remained). |
 | `gatewayd_plugin_failures_total` | counter | `route`, `code` | Lua plugin failures; `code` is `plugin_failed` (500) or `plugin_overloaded` (503). |
 | `gatewayd_jwks_age_seconds` | gauge | `policy` | Seconds since each bound JWT policy's JWKS was last fetched successfully, read from the active generation at scrape time; absent for a policy until its first fetch. A cache carried over by a reload keeps its age (it is not refetched); a changed policy's new cache is absent until its first fetch. |
 | `gatewayd_plugin_queue_depth` | gauge | none | Lua invocations waiting for a thread of the active generation's executor (0 without plugins). An executor shared across generations has one queue and is counted once, including calls queued by requests on retired generations; a replaced executor that is still draining is not counted. |
@@ -58,7 +62,7 @@ The endpoint runs on its own thread and handles one connection at a time. Only `
 
 Cardinality is bounded by design:
 
-- Labels are configuration ids (route, backend, JWT policy) or closed enums (status class, error code, reason, plugin code). A path, query, IP address, token or subject is never a label.
+- Labels are configuration ids (route, backend, JWT policy, listener) or closed enums (status class, error code, reason, plugin code). A path, query, IP address, token or subject is never a label.
 - A request that matched no route is reported under the route `_none`. So is a request refused before routing: 503 `overloaded`, 431 `header_too_large` and a 400 `bad_request` that happens before a route is chosen.
 - At most 1024 labelled series are kept across all families (`MAX_SERIES`). The first 960 label sets are kept as they come; the last 64 are reserved for `_other`. Once the 960 are used, a new route or backend is counted under `_other`, and so is a new status class or error code of a route that already has series, so `requests_total` and `request_duration_seconds` for such a route can disagree. Observations that would need a 1025th series are left out of that metric; the access log still has the request. A route or backend that a reload removes keeps its series until no held generation has it any more: once the janitor drops the last generation that still had it (after its last request ended, see [Reload and admin socket](#reload-and-admin-socket)), its series are pruned, which frees room under the cap. Nothing is pruned when a reload publishes, because requests still running on the old generation would recreate the series.
 - Secrets never appear in `/metrics`; an end-to-end canary test checks `authorization`, `x-api-key`, `cookie`, query and body.
@@ -67,7 +71,7 @@ Cardinality is bounded by design:
 
 Every request that reaches the gateway's request handling writes one JSON line on stderr (schema 1); requests Pingora refuses while parsing the head write none (see Known limitations), through a bounded queue of 4096 lines and a single writer thread, so a slow log reader never slows traffic: when the queue is full the line is dropped and counted in `gatewayd_access_log_dropped_total`. Event lines (JWKS refresh, reload and drain events, and other background events) go through the same queue and share its drop counter; only `starting`, `ready`, the startup `warn` problems and the fatal and `runtime_panic` lines are written to stderr directly. A log failure never changes readiness.
 
-Schema 1 may gain optional fields (such as `path_truncated` and `retried`) without a schema change: a consumer must ignore fields it does not know and must not reject a line for having them. Removing or renaming a field, or changing a field's meaning or type, would raise the schema number.
+Schema 1 may gain optional fields (such as `path_truncated` and `retried`) without a schema change: a consumer must ignore fields it does not know and must not reject a line for having them. Removing or renaming a field, or changing a field's meaning or type, would raise the schema number. One exception was made in E1a, by owner decision: `client_ip` is the client resolved through the listener's trusted proxies when the listener configures `client_ip`; otherwise it equals `peer_ip`, the TCP peer, as before. A consumer that needs the TCP peer reads `peer_ip`. Since E1a, every address is written in canonical form: an IPv4 client of a dual-stack listener is `1.2.3.4`, not `::ffff:1.2.3.4`.
 
 | Field | Meaning |
 |---|---|
@@ -76,7 +80,9 @@ Schema 1 may gain optional fields (such as `path_truncated` and `retried`) witho
 | `request_id` | The id also sent as `x-request-id`. |
 | `generation` | Configuration generation that served the request. |
 | `listener_id`, `protocol`, `tls` | Listener id, `http/1.0`, `http/1.1` or `h2`, and whether the connection used TLS. |
-| `client_ip` | Peer address. Personal data: see below. |
+| `client_ip` | The resolved client: the TCP peer, or the client a trusted proxy reported when the listener configures `client_ip` (see [Client IP, IP access and CORS](#client-ip-ip-access-and-cors)). Canonical form. Personal data: see below. |
+| `peer_ip` | The TCP peer, canonical form; null for non-IP sockets. Personal data. |
+| `client_ip_fallback` | Present only when a trusted proxy's chain was not used: `malformed` or `too_many_hops`. `client_ip` is then the proxy. |
 | `method`, `path` | Request method and path. |
 | `route_id`, `backend_id`, `upstream` | Matched route and chosen backend ids (null when none) and the upstream address. |
 | `status`, `upstream_status` | Status sent to the client (null if no response head was written) and status the upstream answered with. |
@@ -84,14 +90,15 @@ Schema 1 may gain optional fields (such as `path_truncated` and `retried`) witho
 | `duration_ms`, `upstream_ms`, `stage_ms.pre_upstream` | Total time, time to the upstream response head, and the gateway's own time before the upstream was chosen. |
 | `bytes_in`, `bytes_out` | Request and response body bytes. |
 | `jwt_policy` | Id of the JWT policy that validated the token (see the [status table](../README.md#status)); never the subject. |
-| `policy` | Outcome of the route's policies: `allowed`, `auth_rejected`, `rate_limited` or `unavailable`; null without policies. |
+| `policy` | Outcome of the route's policies: `allowed`, `auth_rejected`, `rate_limited`, `unavailable` or `ip_denied`; null without policies, and null for an answered CORS preflight. |
+| `cors` | Present only on a route with a `cors` policy when the request sent `Origin`: `preflight` (answered 204), `preflight_denied` (403), `allowed` (actual request, CORS headers sent) or `origin_not_allowed` (actual request, no CORS headers). |
 | `plugin` | Outcome of the route's plugins: `applied`, `failed` or `overloaded`; null without plugins. |
 | `deadline_exceeded` | True when the total deadline ended the request. |
 | `path_truncated` | Present, and true, only when `path` was cut. |
 | `retried` | Present, and true, only when the request was [retried](#upstream-retries) once on a new try. The other fields describe the final try; `upstream_ms` counts from the first. Optional like `path_truncated`, so the schema stays 1. |
 | `stream` | Present at `debug` only: whether the request was a stream request. |
 
-- `client_ip` is personal data (PRD NFR-08). The gateway does not rotate, anonymise or expire logs: retention and access control for the log are the operator's job.
+- `client_ip` and `peer_ip` are personal data (PRD NFR-08). The gateway does not rotate, anonymise or expire logs: retention and access control for the log are the operator's job.
 - `path` is the request path without the query, logged as sent, and is cut at 512 bytes (on a character boundary; `path_truncated` is then true). The query, headers and bodies are never logged. Because the path is logged as sent, a secret embedded in a path segment or matrix parameter (`/reset/<token>`, `;jsessionid=`) lands in the log: do not put credentials in paths, or treat the access log as sensitive.
 - `telemetry.log_level` decides which lines are written: `error` keeps gateway-generated 5xx only; `warn` also keeps every response outside 2xx/3xx and requests without a response; `info` (the default) keeps every request; `debug` keeps every request, adds the `stream` field and writes Pingora's own warnings and errors as `{"level","event":"pingora","target"}` lines without message text (Pingora's messages contain request paths and peer addresses). Event lines, including the JWKS lines `jwks_refreshed` (`info`) and `jwks_refresh_failed` (`warn`), follow the same level. `starting` and `ready` are never filtered, and neither are the startup `warn` problems and the fatal lines (`LISTENER_UNAVAILABLE`, `runtime_panic`). A reload applies a new `log_level` as it publishes. A WebSocket `101` counts as a response outside 2xx/3xx, so it is logged at `warn`.
 - A line that does not fit the queue is dropped, not the request: the counter is the only trace of it.
@@ -182,6 +189,60 @@ A backend may have an optional `health` block. A backend without one behaves exa
 
 `examples/standalone/gateway-health.json` is a servable example.
 
+## Client IP, IP access and CORS
+
+### Client IP
+
+Without `client_ip` on a listener, the client is the TCP peer, and any `X-Forwarded-For`, `Forwarded`, `X-Forwarded-Host`, `X-Forwarded-Proto` or `X-Real-IP` the client sent is removed before the request goes upstream. A listener behind a load balancer or CDN can trust it:
+
+```json
+"client_ip": { "trusted_proxies": ["10.0.0.0/8", "2001:db8:10::/48"], "header": "x_forwarded_for", "max_hops": 2 }
+```
+
+- `trusted_proxies` (1–1000 IPv4 or IPv6 addresses or CIDR ranges) lists the peers allowed to report the client. `/0` is refused: it would let any client choose its address. The refusal is a guard, not a proof: any set of ranges that together cover every address (for example `0.0.0.0/1` plus `128.0.0.0/1`, or `::/1` plus `8000::/1`) is just as unsafe and is not detected, so list the proxies' own ranges. List only proxies that **append** to `X-Forwarded-For` (or `Forwarded`); a proxy that passes a client's header on unchanged lets that client choose its address.
+- `header` is `x_forwarded_for` (default) or `forwarded` (RFC 7239 `for=` parameters). Choose the header your proxies rewrite: a client's copy of the other header passes through them unchanged and is ignored here. Each `Forwarded` line is read on its own, from the last line back.
+- `max_hops` (1–10, default 1) is the largest number of header entries examined: the trusted proxies a request may pass besides the peer.
+- Only when the peer is trusted is the header read. It is walked from the right; the first entry not in `trusted_proxies` is the client. Entries to its left are never parsed, and a `Forwarded` line wholly to its left is never read. If every examined entry is trusted and none remain, the leftmost is the client.
+- A malformed examined entry, or `max_hops` trusted entries with more remaining, is a fallback: the client is the peer, `gatewayd_client_ip_fallbacks_total{listener,reason}` counts it and the access-log line has `client_ip_fallback`. No event line is written per request.
+- The upstream always receives exactly one `X-Forwarded-For`: `client, proxies…, peer` when the chain was resolved, else the peer. It never receives `Forwarded`, `X-Forwarded-Host`, `X-Forwarded-Proto` or `X-Real-IP` (emitting them is planned with PROXY protocol, R1).
+- The resolved client is the `client_ip` rate-limit key, the address `ip_access` checks and the access log's `client_ip`. Lua plugins still see the forwarding headers as the client sent them: a plugin must not trust them.
+- Every address is normalised: an IPv4-mapped IPv6 address (`::ffff:1.2.3.4`, which a dual-stack `[::]` listener reports for IPv4 clients) is written and compared as `1.2.3.4`.
+- `client_ip` is hot: a reload applies it to new requests.
+
+### IP access
+
+```json
+{ "id": "office-only", "kind": "ip_access", "allow": ["203.0.113.0/24", "2001:db8:ff::/48"], "deny": ["203.0.113.66"] }
+```
+
+`allow` and `deny` hold up to 1000 IPv4 or IPv6 addresses or CIDR ranges each; at least one must be non-empty. A range must have its host bits zero (`10.0.0.0/8`, not `10.0.0.1/8`), IPv4-mapped entries must be written as IPv4, and zone ids, brackets and ports are refused. Bound to a route, the policy runs right after route match, before the request body limit, JWT, rate limits and plugins:
+
+- `deny` always wins; an empty `allow` admits everyone not denied; a non-empty `allow` admits only its ranges.
+- A fallback client (see above) is refused by every `ip_access` policy, deny-only included. An attacker who sends a malformed header through a trusted proxy is therefore refused, not checked as the proxy's address.
+- A request without a client IP (a non-IP socket) is refused.
+- Several `ip_access` policies on one route must all admit the request.
+- A refusal is 403 `{"code":"ip_denied","request_id":…}` with `cache-control: no-store`, counted in `gatewayd_ip_denied_total` and logged with `policy: "ip_denied"`.
+- An address is a network signal only, never an identity: it sets no subject or consumer.
+
+### CORS
+
+```json
+{ "id": "web-app", "kind": "cors",
+  "allow_origins": ["https://app.example.com", "http://localhost:5173"],
+  "allow_methods": ["GET", "POST", "DELETE"],
+  "allow_headers": ["authorization", "content-type", "x-api-version"],
+  "expose_headers": ["x-request-id"],
+  "allow_credentials": true,
+  "max_age_seconds": 600 }
+```
+
+- Origins are `scheme://host[:port]` with `http` or `https`, no path (not even `/`), query, fragment or user info; they are compared exactly after lowercasing and removing the default port. `*` must be the only origin and cannot be combined with `allow_credentials`. `null` cannot be configured. Header names are lowercase; `*` is not supported in `allow_headers` or `expose_headers`.
+- A route binds at most one `cors` policy (`CONFLICTING_POLICIES`).
+- **Preflight:** an `OPTIONS` request with `Origin` and one `Access-Control-Request-Method` naming a method is routed as if it used that method. If that route has a `cors` policy, the gateway answers after `ip_access` and never forwards it: 204 with the configured `Access-Control-Allow-Origin`, `-Allow-Methods`, `-Allow-Headers`, `-Allow-Credentials` and `-Max-Age` when the origin, the method and every requested header are allowed, else 403 `cors_preflight_denied` without `Access-Control-*` headers. Both carry `Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers`. No JWT, rate limit or plugin runs and no rate-limit token is spent. Otherwise the `OPTIONS` request is routed and forwarded as before, so an upstream that answers its own preflights keeps doing so on routes without `cors`.
+- `gatewayd explain` of a preflight reports what the CORS policy alone would answer (204, or 403 `cors_preflight_denied`) and does not apply `ip_access`: a real preflight from an address that an `ip_access` policy refuses is answered 403 `ip_denied`, where `explain` shows 204.
+- **Actual requests:** on every response of the route, upstream or gateway error (401, 403, 413, 429, 5xx), upstream `Access-Control-*` headers are removed, the configured ones are set when the request's single `Origin` is allowed, and `Origin` is added to `Vary`. Responses sent before a route is chosen (503 `overloaded`, 431, 400, 404 `no_route`) have no CORS headers.
+- CORS is not access control and does not protect against CSRF: a request from a disallowed origin still reaches the upstream, without CORS headers, and the browser hides the response. Use JWT or `ip_access` to refuse requests.
+
 ## Reload and admin socket
 
 `serve` applies a new configuration without restarting and without dropping connections.
@@ -268,7 +329,7 @@ The bootstrap ([contracts/config/managed-bootstrap-v1alpha1.schema.json](../cont
   If the restarted client cannot get a runtime, it logs `managed_client_failed` with `reason: "runtime"` and stays disconnected. A panic while a later snapshot is applied, on the `managed-apply` thread, logs `managed_apply_panic`, and that snapshot is NACKed `INTERNAL`.
 - **Status and metrics.**
   - `/v1/status` adds `managed`, which is `null` in standalone mode. Its fields are `node_id`, `deployment_set_id`, `state`, `control_plane{endpoint, connected, connected_at_ms, last_error, next_attempt_at_ms}`, `active`, `last_apply` and `identity{serial, not_after_ms, loaded_at_ms}`.
-  - The capability list includes `managed` and `upstream_health` (13 names). The distributor requires `upstream_health` from a node only when a backend of the document has `health`.
+  - The capability list includes `managed` and `upstream_health` (16 names, with `client_ip`, `ip_access` and `cors` from E1a). The distributor requires `upstream_health` from a node only when a backend of the document has `health`, `client_ip` only when a listener has `client_ip`, and `ip_access` or `cors` only when a policy of that kind exists; a node without the name is shown as incompatible and is sent nothing.
   - Metrics: `gatewayd_managed_connected`, `gatewayd_managed_epoch`, `gatewayd_managed_generation`, `gatewayd_managed_apply_total{result="ack|nack"}` and `gatewayd_managed_reconnects_total`.
 - **Logs.** Besides the standalone lines, a managed node writes these events:
   - `managed_started` (`node_id`, `endpoint`, `metrics_address`);
@@ -291,7 +352,7 @@ The bootstrap ([contracts/config/managed-bootstrap-v1alpha1.schema.json](../cont
 - `timeouts.total_ms` (and route `total_timeout_ms`, which takes precedence) is best effort on Pingora 0.9.1: it shortens the connect, upstream read and downstream write timeouts and is checked before the response head (504 `deadline_exceeded`) and before every body chunk (connection closed, logged with `deadline_exceeded: true`). The upstream read timeout is fixed before the request is sent, so a stall after the first response chunk can overshoot the deadline by up to `upstream_header_ms`. WebSocket, SSE and gRPC requests are exempt and keep `stream_idle_ms`.
 - The only upstream retry is the stale-connection retry described in [Upstream retries](#upstream-retries). Its signal is "a reused connection closed before any byte of a response head arrived", which cannot prove the upstream never read the request: an upstream that reads a bodiless `GET`, `HEAD` or `OPTIONS` and then closes the connection without answering receives it twice (these are safe methods, RFC 9110 §9.2.1). An upstream that sends part of a response head and then closes is not retried. Pingora 0.9.1 marks both cases `ReusedOnly`, so the gateway tells them apart by Pingora's error text (`bytes already read: N`); a unit test runs Pingora's own response-head reader and pins that text, so a Pingora upgrade that rewords it fails the tests, and until the guard is updated the retry stays off (it never widens). Every write method and every request that declares a body still gets 502 `upstream_unavailable` in that race: keep `timeouts.idle_ms` below the upstream's keep-alive timeout. The `HTTP2` backend case has no end-to-end test yet.
 - A request that Pingora 0.9.1 refuses while parsing the head (a malformed header, an absolute-form URI with user info, a head over Pingora's own size limit) gets an error response from Pingora but no access-log line and no metric, because the gateway's `logging` hook is never called for it. There is no hook to change this.
-- The access log records `client_ip`, which is personal data (NFR-08): set retention and access for gateway logs accordingly. Paths are logged as sent (so path-embedded secrets are logged), without the query and cut at 512 bytes; headers and bodies are never logged.
+- The access log records `client_ip` and `peer_ip`, which are personal data (NFR-08): set retention and access for gateway logs accordingly. Paths are logged as sent (so path-embedded secrets are logged), without the query and cut at 512 bytes; headers and bodies are never logged.
 - `/metrics` has no authentication; keep `metrics_address` on loopback or behind a network boundary. Process metrics (`process_resident_memory_bytes`, `process_open_fds`) exist on Linux only.
 - A client that stops reading is cut after `idle_ms` per stalled write (`stream_idle_ms` for streams); Pingora's `min_send_rate` is not used.
 - When the access-log reader is slow, lines are dropped and counted in `gatewayd_access_log_dropped_total`; traffic is not slowed and readiness does not change.
@@ -312,7 +373,7 @@ The bootstrap ([contracts/config/managed-bootstrap-v1alpha1.schema.json](../cont
 - JWT: the token comes only from exactly one `Authorization: Bearer <token>` header; several `Authorization` headers, or a value that is not visible ASCII, give 401. The token is at most 8192 bytes (larger tokens, for example with many group claims, give 401). `sub` must be a non-empty string of at most 256 bytes without control characters, otherwise 401. Only RS256 with a `kid` from the configured JWKS; `alg: none`, HMAC and other algorithms, `crit` headers and `typ` other than `JWT`/`at+jwt` are refused. Issuer and keys come only from the policy, never from the token. A route binds at most one JWT policy (`CONFLICTING_POLICIES`). There are no authorization rules yet, so V4 never answers 403. A duplicated member name in a token's JSON header or claims resolves to its last value; the signature covers the exact bytes, so only the issuer can produce such a token.
 - JWKS keys: only RSA public keys with a `kid` are used, with an odd public exponent of at least 65537, an odd modulus of 2048 to 8192 bits, `use` absent or `sig`, `alg` absent or `RS256`, and `key_ops` (if present) containing `verify`. A key carrying any private member (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`) is ignored, as are other key types and a `kid` listed twice with different keys. A document needs at most 64 keys and at least one usable key, or the fetch counts as failed.
 - JWKS freshness: the first fetch happens at startup; the next one is due at `min(refresh_seconds, 3/4 of max_stale_seconds)` (whole seconds, at least 1 s) after the last success, so it is under way before the keys go stale. A failed fetch is retried after `min(refresh_seconds, 5 s)` and the last good keys stay usable until `max_stale_seconds` after they were fetched, then the route fails closed with 503. A token with an unknown `kid` is refused at once (401) and triggers at most one early refetch per 10 s; the request never waits for it. Revocation is limited to this: a key removed from the JWKS stays trusted until the next successful fetch.
-- Rate limits are per node, not a cluster quota: N gateway nodes allow up to N times the configured rate. Each policy has its own buckets, and `jwt_subject` buckets are per policy and subject, so equal `sub` values from different issuers never share a bucket. The JWT policy runs before rate limits, so refused tokens never spend a bucket, and a `jwt_subject` limit needs a JWT policy on the same route (`MISSING_DEPENDENCY`). When a route lists several rate limits they are checked in the order listed and each spends its token before the next is checked, so a request refused by a later limit has still spent the tokens of the earlier ones (fail closed). About 100 000 keys are tracked per policy: the bound is per shard (16 shards of 6 250 keys, by key hash), so a new key can be answered 429 while its shard is full even though the policy tracks fewer than 100 000 keys in total. `client_ip` keys are the full peer address (an IPv6 address is not grouped by /64, so one client can use many keys). When a shard is full, only buckets that have refilled completely are evicted, and a new key that finds no room is answered 429 with a `Retry-After` for the earliest time room can appear, rather than let through.
+- Rate limits are per node, not a cluster quota: N gateway nodes allow up to N times the configured rate. Each policy has its own buckets, and `jwt_subject` buckets are per policy and subject, so equal `sub` values from different issuers never share a bucket. The JWT policy runs before rate limits, so refused tokens never spend a bucket, and a `jwt_subject` limit needs a JWT policy on the same route (`MISSING_DEPENDENCY`). When a route lists several rate limits they are checked in the order listed and each spends its token before the next is checked, so a request refused by a later limit has still spent the tokens of the earlier ones (fail closed). About 100 000 keys are tracked per policy: the bound is per shard (16 shards of 6 250 keys, by key hash), so a new key can be answered 429 while its shard is full even though the policy tracks fewer than 100 000 keys in total. `client_ip` keys are the full resolved client address (see [Client IP](#client-ip)) (an IPv6 address is not grouped by /64, so one client can use many keys). When a shard is full, only buckets that have refilled completely are evicted, and a new key that finds no room is answered 429 with a `Retry-After` for the earliest time room can appear, rather than let through.
 - Path hygiene models one level of percent-decoding: `%2e` forms and `;`/`%3b` parameter forms of dot segments are rejected with 400, but double-encoded forms such as `%252e` and backslashes are forwarded raw.
 - Lua plugins are trusted administrator code (ADR-003). Each call runs in a fresh environment without `pcall`/`xpcall`, coroutines, `io`, `os`, `package`, `debug`, `require`, `load`, `print`, `collectgarbage`, `getmetatable`/`setmetatable` (string methods still work), `string.dump`, `string.pack`, `string.packsize` or `string.unpack`. It runs under the bundle manifest's `limits` (at most 10 ms, 100 000 VM instructions and 8 MiB). The instruction count and the deadline are checked every 100 instructions.
 - Lua library calls are bounded before they run, and check the deadline themselves:
@@ -337,6 +398,9 @@ The bootstrap ([contracts/config/managed-bootstrap-v1alpha1.schema.json](../cont
   - an outcome that arrives after its endpoint was ejected, or recovered, belongs to an ended period and is not counted;
   - two reloads published within one janitor pass can drop the probe and ejection samples of a backend that the first one added, until it is published again.
 - Health checks use HTTP or TCP/TLS; the gRPC health-checking protocol (`grpc.health.v1`) is not supported. Balancing is weighted round-robin only, and there is no retry to another endpoint.
+- Client IP trust is per listener and header-based only: PROXY protocol and emitting `Forwarded`, `X-Forwarded-Proto` or `X-Forwarded-Host` upstream are not supported (planned with R1). A trusted proxy that does not append to the header lets the client choose its address. With `header: forwarded`, a proxy that appends to the client's own `Forwarded` line, rather than adding a line, lets the client force a fallback with an unbalanced quoted-string. The client is then the proxy's address, for the rate-limit key and the log; every `ip_access` policy refuses it.
+- CORS preflights are answered locally without upstream I/O inside `max_in_flight`, but they are not rate-limited. Origins are exact: no wildcard or regular-expression origins.
+- Lua plugins see the forwarding headers as the client sent them, not the resolved client IP.
 - [Managed mode](#managed-mode-c2) keeps the active revision in memory only: a node that restarts while the control plane is unreachable binds no listener and stays at `no_snapshot` until it connects. A disk cache, canary rollout, rollback and secret bundles are C3.
 - Managed nodes have no certificate revocation (no CRL or OCSP). Deleting a node's registration closes its stream within a second; issue node certificates valid for at most 30 days.
 - A managed node applies a listener change only after a restart: the snapshot is NACKed `RESTART_REQUIRED` and the old listeners keep serving.

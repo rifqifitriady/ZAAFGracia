@@ -52,3 +52,13 @@ Untuk instalasi VM gunakan `deploy/vm/install.sh` (lihat `docs/runbooks/vm.md`);
 - `max_ejected_percent: 50`, sehingga paling sedikit satu endpoint selalu menerima trafik.
 
 Endpoint yang tidak menjawab `/healthz` dengan status 200–399 dianggap tidak sehat. Lihat bagian "Upstream health" di [README utama](../../README.md).
+
+## gateway-edge.json — client IP, IP access dan CORS (E1a)
+
+`gateway-edge.json` memperluas contoh minimal:
+- listener `http` mempercayai proxy di `10.0.0.0/8` dan `2001:db8:10::/48` (`client_ip`, header `X-Forwarded-For`, paling banyak 2 hop); dari peer lain, header forwarding diabaikan dan dihapus;
+- policy `office-only` (`ip_access`) mengizinkan `127.0.0.0/8`, `::1`, `203.0.113.0/24` dan `2001:db8:ff::/48`, dan menolak `203.0.113.66` (deny selalu menang) dengan 403 `ip_denied`;
+- policy `web-app` (`cors`) mengizinkan origin `https://app.example.com` dan `http://localhost:5173` dengan credentials; preflight dijawab gateway sendiri (204 atau 403 `cors_preflight_denied`) dan tidak pernah diteruskan ke upstream;
+- rate limit `ip-limit` memakai IP client hasil resolusi.
+
+Coba `gatewayd explain --config examples/standalone/gateway-edge.json --host api.localhost --method OPTIONS --path /api/orders --header "Origin: https://app.example.com" --header "Access-Control-Request-Method: DELETE" --output json`: hasilnya memuat `cors_preflight` dengan `status` 204. Lihat bagian "Client IP, IP access and CORS" di [OPERATIONS](../../docs/OPERATIONS.md).

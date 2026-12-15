@@ -155,6 +155,15 @@ fn reload_and_status_report_generations_and_exit_codes() {
     let status = run(&["status", "--socket", socket, "--output", "json"]);
     let body: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(body["generation"], 2);
+    let capabilities: Vec<&str> = body["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for name in ["client_ip", "ip_access", "cors"] {
+        assert!(capabilities.contains(&name), "{name} in {capabilities:?}");
+    }
     assert_eq!(body["last_reload"]["result"], "invalid");
 }
 

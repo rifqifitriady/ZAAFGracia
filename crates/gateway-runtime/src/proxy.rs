@@ -6,9 +6,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use gateway_config::{BackendProtocol, RequestMeta, select_route};
+use gateway_config::{
+    BackendProtocol, PreflightDecision, RequestMeta, select_preflight, select_route, single_origin,
+};
 use gateway_policy::{Identity, Rejection};
-use gateway_telemetry::{Observation, PluginOutcome, PolicyOutcome, StreamGuard, access_line};
+use gateway_telemetry::{
+    CorsOutcome, Observation, PluginOutcome, PolicyOutcome, StreamGuard, access_line,
+};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::protocols::{ALPN, Digest};
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
@@ -17,6 +21,8 @@ use pingora::{Error, ErrorSource, ErrorType, Result, RetryType};
 use serde_json::json;
 
 use crate::access_log::AccessLog;
+use crate::client_ip::{self, Resolved};
+use crate::cors::{self, CorsState};
 use crate::deadline::{DEADLINE_EXCEEDED, Deadline};
 use crate::events::{self, Telemetry};
 use crate::health::{self, Cause, HealthTicket, NO_HEALTHY_UPSTREAM, PassiveOutcome};
@@ -64,7 +70,14 @@ pub struct RequestCtx {
     snapshot: Arc<Snapshot>,
     request_id: String,
     started: Instant,
+    /// The resolved client (E1a); set first in `request_filter`.
+    client: Option<Resolved>,
     route_index: Option<usize>,
+    /// CORS headers owed by every final response; `None` when the route
+    /// binds no `cors` policy or no route matched yet.
+    cors: Option<CorsState>,
+    /// The `cors` access-log field.
+    cors_outcome: Option<CorsOutcome>,
     backend_id: Option<String>,
     upstream: Option<SocketAddr>,
     /// Gateway error code for the access log; `None` when the upstream answered.
@@ -118,7 +131,10 @@ impl RequestCtx {
             snapshot,
             request_id: next_request_id(),
             started: Instant::now(),
+            client: None,
             route_index: None,
+            cors: None,
+            cors_outcome: None,
             backend_id: None,
             upstream: None,
             error: None,
@@ -160,6 +176,24 @@ impl ProxyHttp for GatewayProxy {
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut RequestCtx) -> Result<bool> {
+        // 1. Client IP (E1 spec §2.5), read from the pinned snapshot's
+        // listener so a reload applies to new requests only.
+        let snapshot = Arc::clone(&ctx.snapshot);
+        let listener = snapshot
+            .config()
+            .listeners
+            .iter()
+            .find(|l| l.id == self.listener_id);
+        let resolved = client_ip::resolve(
+            peer_ip(session),
+            listener.and_then(|l| l.client_ip.as_ref()),
+            &session.req_header().headers,
+        );
+        let client = resolved.client;
+        let fallback = resolved.fallback.is_some();
+        ctx.client = Some(resolved);
+
+        // 2. Admission, header size, dot segments.
         let Some(permit) = admit(&ctx.snapshot, &self.in_flight) else {
             return respond(session, ctx, 503, "overloaded").await;
         };
@@ -179,8 +213,14 @@ impl ProxyHttp for GatewayProxy {
         let Some(meta) = request_meta(session.req_header(), &self.listener_id) else {
             return respond(session, ctx, 400, "bad_request").await;
         };
-        let snapshot = Arc::clone(&ctx.snapshot);
-        let Some(route) = select_route(snapshot.config(), &meta) else {
+        // 3. Route match; a CORS preflight is routed with its
+        // Access-Control-Request-Method (§3.4).
+        let preflight = select_preflight(snapshot.config(), &meta);
+        let route = match &preflight {
+            Some(preflight) => Some(preflight.route),
+            None => select_route(snapshot.config(), &meta),
+        };
+        let Some(route) = route else {
             return respond(session, ctx, 404, "no_route").await;
         };
         ctx.route_index = snapshot
@@ -188,6 +228,53 @@ impl ProxyHttp for GatewayProxy {
             .routes
             .iter()
             .position(|r| std::ptr::eq(r, route));
+
+        // 4. The CORS decision of an actual request (pure; no response yet).
+        if preflight.is_some() {
+            ctx.cors = Some(CorsState::Preflight);
+        } else if let Some(policy) = &route.cors {
+            let origin = single_origin(
+                session
+                    .req_header()
+                    .headers
+                    .get_all("origin")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok()),
+            );
+            let has_origin = session.req_header().headers.contains_key("origin");
+            let allow_origin = policy.allow_origin(origin);
+            ctx.cors_outcome = has_origin.then_some(if allow_origin.is_some() {
+                CorsOutcome::Allowed
+            } else {
+                CorsOutcome::OriginNotAllowed
+            });
+            ctx.cors = Some(CorsState::Actual {
+                cors: Arc::clone(policy),
+                allow_origin,
+            });
+        }
+
+        // 5. ip_access: every bound policy must admit the client (§2.6).
+        if !route.ip_access.iter().all(|p| p.admits(client, fallback)) {
+            ctx.policy_outcome = Some(PolicyOutcome::IpDenied);
+            return respond(session, ctx, 403, "ip_denied").await;
+        }
+
+        // 6. The preflight answer: never forwarded, nothing else runs.
+        if let Some(preflight) = preflight {
+            return match preflight.decision {
+                PreflightDecision::Allowed { allow_origin } => {
+                    ctx.cors_outcome = Some(CorsOutcome::Preflight);
+                    respond_preflight(session, ctx, preflight.cors, &allow_origin).await
+                }
+                PreflightDecision::Denied(_) => {
+                    ctx.cors_outcome = Some(CorsOutcome::PreflightDenied);
+                    respond(session, ctx, 403, "cors_preflight_denied").await
+                }
+            };
+        }
+
+        // 7. Stream and deadline setup, declared body limit.
         if let Some(route_limit) = route.max_body_bytes {
             ctx.body_limit = ctx.body_limit.min(route_limit);
         }
@@ -219,12 +306,9 @@ impl ProxyHttp for GatewayProxy {
             return respond(session, ctx, 413, "body_too_large").await;
         }
 
-        let client_ip = session
-            .client_addr()
-            .and_then(|a| a.as_inet())
-            .map(|a| a.ip());
+        // 9. JWT, then rate limits; the `client_ip` key is the resolved client.
         ctx.policy_outcome = (!route.policy_ids.is_empty()).then_some(PolicyOutcome::Allowed);
-        match policy_step::enforce(&snapshot, route, session.req_header(), client_ip) {
+        match policy_step::enforce(&snapshot, route, session.req_header(), client) {
             Ok(identity) => ctx.identity = identity,
             Err(rejection) => {
                 ctx.policy_outcome = Some(policy_outcome(&rejection));
@@ -364,11 +448,11 @@ impl ProxyHttp for GatewayProxy {
         upstream_request: &mut RequestHeader,
         ctx: &mut RequestCtx,
     ) -> Result<()> {
-        let peer_ip = session
-            .client_addr()
-            .and_then(|a| a.as_inet())
-            .map(|a| a.ip());
-        sanitize_forwarding_headers(upstream_request, peer_ip)?;
+        let forwarded_for = match &ctx.client {
+            Some(resolved) => resolved.forwarded_for(),
+            None => peer_ip(session).map(|ip| ip.to_string()),
+        };
+        sanitize_forwarding_headers(upstream_request, forwarded_for.as_deref())?;
         plugin_step::apply(upstream_request, &ctx.header_mutations)?;
         upstream_request.insert_header("x-request-id", ctx.request_id.as_str())
     }
@@ -402,6 +486,9 @@ impl ProxyHttp for GatewayProxy {
     ) -> Result<()> {
         // Last moment a deadline can still become a 504 for the client.
         ctx.deadline.check()?;
+        if let Some(state) = &ctx.cors {
+            state.apply(response)?;
+        }
         response.insert_header("x-request-id", ctx.request_id.as_str())
     }
 
@@ -506,6 +593,8 @@ impl ProxyHttp for GatewayProxy {
         let error = ctx.error.or_else(|| e.map(|e| classify(e).1));
         let config = ctx.snapshot.config();
         let route_id = ctx.route_index.map(|i| config.routes[i].id.as_str());
+        let peer = peer_ip(session);
+        let client = ctx.client.as_ref();
         let request = session.req_header();
         let obs = Observation {
             request_id: &ctx.request_id,
@@ -519,10 +608,10 @@ impl ProxyHttp for GatewayProxy {
                 "http/1.1"
             },
             tls: session.digest().is_some_and(|d| d.ssl_digest.is_some()),
-            client_ip: session
-                .client_addr()
-                .and_then(|a| a.as_inet())
-                .map(|a| a.ip()),
+            client_ip: client.map_or(peer, |c| c.client),
+            peer_ip: peer,
+            client_ip_fallback: client.and_then(|c| c.fallback).map(|f| f.as_str()),
+            cors: ctx.cors_outcome,
             method: request.method.as_str(),
             path: request.uri.path(),
             route_id,
@@ -558,6 +647,15 @@ fn policy_outcome(rejection: &Rejection) -> PolicyOutcome {
         Rejection::KeysUnavailable => PolicyOutcome::Unavailable,
         Rejection::RateLimited { .. } => PolicyOutcome::RateLimited,
     }
+}
+
+/// The downstream TCP peer, canonical (IPv4-mapped IPv6 written as IPv4,
+/// E1 spec §2.5); `None` for non-IP sockets.
+fn peer_ip(session: &Session) -> Option<IpAddr> {
+    session
+        .client_addr()
+        .and_then(|a| a.as_inet())
+        .map(|a| a.ip().to_canonical())
 }
 
 /// What `error_while_proxy` knows about a failed try.
@@ -828,14 +926,20 @@ pub fn classify(e: &Error) -> (u16, &'static str) {
     }
 }
 
-/// Client-supplied forwarding headers are never trusted: they are removed and
-/// `x-forwarded-for` is set to the downstream peer's IP (omitted when unknown).
-fn sanitize_forwarding_headers(request: &mut RequestHeader, peer_ip: Option<IpAddr>) -> Result<()> {
+/// Every forwarding header the client sent is removed, and one
+/// `x-forwarded-for` is set to `forwarded_for` (omitted when `None`, i.e.
+/// the peer is unknown): `client, chain…, peer` when the client was
+/// resolved through a trusted proxy (`client_ip::Resolved::forwarded_for`),
+/// else the peer. Headers from untrusted peers never reach the upstream.
+fn sanitize_forwarding_headers(
+    request: &mut RequestHeader,
+    forwarded_for: Option<&str>,
+) -> Result<()> {
     for name in FORWARDING_HEADERS {
         request.remove_header(name);
     }
-    match peer_ip {
-        Some(ip) => request.insert_header("x-forwarded-for", ip.to_string()),
+    match forwarded_for {
+        Some(value) => request.insert_header("x-forwarded-for", value.to_string()),
         None => Ok(()),
     }
 }
@@ -909,6 +1013,11 @@ async fn respond_with(
     for (name, value) in headers {
         response.insert_header(*name, value.as_str())?;
     }
+    // Every gateway error after route match carries the route's CORS
+    // headers (E1 spec §3.4).
+    if let Some(state) = &ctx.cors {
+        state.apply(&mut response)?;
+    }
     // The request body may be unread; never reuse the connection.
     session.set_keepalive(None);
     session
@@ -918,6 +1027,38 @@ async fn respond_with(
         session.write_response_body(Some(body), true).await?;
     }
     Ok(true)
+}
+
+/// Answers an allowed CORS preflight: 204 with the configured CORS headers,
+/// no body and no `content-length` (RFC 9110 §8.6). The connection is kept
+/// alive only when the preflight declared no body.
+async fn respond_preflight(
+    session: &mut Session,
+    ctx: &mut RequestCtx,
+    policy: &gateway_config::CompiledCors,
+    allow_origin: &str,
+) -> Result<bool> {
+    let mut response = ResponseHeader::build(204, Some(7))?;
+    cors::preflight_headers(&mut response, policy, allow_origin)?;
+    response.insert_header("x-request-id", ctx.request_id.as_str())?;
+    if declares_body(session.req_header()) {
+        session.set_keepalive(None);
+    }
+    session
+        .write_response_header(Box::new(response), true)
+        .await?;
+    Ok(true)
+}
+
+/// True when the request declares a body: any `transfer-encoding`, or a
+/// `content-length` other than 0.
+fn declares_body(request: &RequestHeader) -> bool {
+    let headers = &request.headers;
+    headers.contains_key("transfer-encoding")
+        || headers
+            .get_all("content-length")
+            .iter()
+            .any(|v| v.as_bytes().iter().any(|b| *b != b'0'))
 }
 
 /// True when the request asks for a long-lived stream: a WebSocket upgrade
@@ -995,10 +1136,10 @@ fn next_request_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        H1_HEAD_READ_CONTEXT, RequestCtx, RetryFacts, admit, classify, failure_outcome,
-        has_dot_segment, head_outcome, is_stream_request, no_response_head_bytes, passive_failure,
-        replayable_request, sanitize_forwarding_headers, stale_reuse_retry, stale_signal,
-        tls_sni_is_valid, upload_unfinished,
+        H1_HEAD_READ_CONTEXT, RequestCtx, RetryFacts, admit, classify, declares_body,
+        failure_outcome, has_dot_segment, head_outcome, is_stream_request, no_response_head_bytes,
+        passive_failure, replayable_request, sanitize_forwarding_headers, stale_reuse_retry,
+        stale_signal, tls_sni_is_valid, upload_unfinished,
     };
     use crate::health::{Cause, PassiveOutcome};
     use crate::limits::InFlight;
@@ -1398,7 +1539,7 @@ mod tests {
             request.append_header(name, value).unwrap();
         }
         request.append_header("x-forwarded-for", "7.7.7.7").unwrap();
-        sanitize_forwarding_headers(&mut request, Some("10.1.2.3".parse().unwrap())).unwrap();
+        sanitize_forwarding_headers(&mut request, Some("10.1.2.3")).unwrap();
         let xff: Vec<_> = request.headers.get_all("x-forwarded-for").iter().collect();
         assert_eq!(xff, ["10.1.2.3"]);
         for name in [
@@ -1418,6 +1559,28 @@ mod tests {
         request.append_header("x-forwarded-for", "6.6.6.6").unwrap();
         sanitize_forwarding_headers(&mut request, None).unwrap();
         assert!(request.headers.get("x-forwarded-for").is_none());
+    }
+
+    #[test]
+    fn forwarding_headers_carry_a_resolved_chain() {
+        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        request
+            .append_header("x-forwarded-for", "6.6.6.6, 203.0.113.7")
+            .unwrap();
+        request.append_header("forwarded", "for=6.6.6.6").unwrap();
+        sanitize_forwarding_headers(&mut request, Some("203.0.113.7, 10.0.0.5")).unwrap();
+        let xff: Vec<_> = request.headers.get_all("x-forwarded-for").iter().collect();
+        assert_eq!(xff, ["203.0.113.7, 10.0.0.5"]);
+        assert!(request.headers.get("forwarded").is_none());
+    }
+
+    #[test]
+    fn a_preflight_declares_a_body_by_length_or_transfer_encoding() {
+        assert!(!declares_body(&request(&[])));
+        assert!(!declares_body(&request(&[("content-length", "0")])));
+        assert!(!declares_body(&request(&[("content-length", "00")])));
+        assert!(declares_body(&request(&[("content-length", "5")])));
+        assert!(declares_body(&request(&[("transfer-encoding", "chunked")])));
     }
 
     #[test]

@@ -156,6 +156,49 @@ def test_explain_shows_the_matching_route(client) -> None:
     assert body["action"]["backend_refs"] == [{"backend_id": "echo", "weight": 1}]
 
 
+CORS = {
+    "id": "web-app", "kind": "cors", "allow_origins": ["https://app.example.com"],
+    "allow_methods": ["GET", "POST"], "allow_headers": ["content-type"],
+}  # fmt: skip
+
+
+def with_cors() -> dict:
+    document = copy.deepcopy(EXAMPLE)
+    document["spec"]["policies"].append(CORS)
+    document["spec"]["routes"][0]["policy_ids"].append("web-app")
+    return document
+
+
+def explain_preflight(client, origin: str, request_headers: str) -> dict:
+    headers = [
+        {"name": "Origin", "value": origin},
+        {"name": "Access-Control-Request-Method", "value": "POST"},
+        {"name": "Access-Control-Request-Headers", "value": request_headers},
+    ]
+    response = client.post(
+        "/api/console/explain",
+        json={"host": "api.localhost", "method": "OPTIONS", "path": "/api/orders", "headers": headers},
+        headers=CSRF,
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def test_explain_passes_the_cors_preflight_through(client) -> None:
+    put_draft(client, with_cors(), 1)
+    allowed = explain_preflight(client, "https://app.example.com", "Content-Type")
+    assert allowed["version"] == 2 and allowed["matched"] is True
+    assert allowed["route_id"] == "echo-route"
+    assert allowed["cors_preflight"] == {"policy_id": "web-app", "status": 204, "reason": None}
+    denied = explain_preflight(client, "https://app.example.com", "x-other")
+    assert denied["cors_preflight"] == {"policy_id": "web-app", "status": 403, "reason": "headers_not_allowed"}
+    # Not a preflight: the key is absent.
+    plain = client.post(
+        "/api/console/explain", json={"host": "api.localhost", "method": "GET", "path": "/api/orders"}, headers=CSRF
+    ).json()
+    assert "cors_preflight" not in plain
+
+
 def test_explain_on_an_invalid_draft_returns_the_validation_errors(client) -> None:
     put_draft(client, broken_example(), 1)
     body = client.post(

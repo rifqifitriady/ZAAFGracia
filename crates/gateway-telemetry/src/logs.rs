@@ -46,6 +46,7 @@ pub fn access_line(level: LogLevel, obs: &Observation<'_>) -> Option<Value> {
         "protocol": obs.protocol,
         "tls": obs.tls,
         "client_ip": obs.client_ip.map(|ip| ip.to_string()),
+        "peer_ip": obs.peer_ip.map(|ip| ip.to_string()),
         "method": obs.method,
         "path": path,
         "route_id": obs.route_id,
@@ -70,6 +71,12 @@ pub fn access_line(level: LogLevel, obs: &Observation<'_>) -> Option<Value> {
     }
     if obs.retried {
         map.insert("retried".into(), Value::Bool(true));
+    }
+    if let Some(reason) = obs.client_ip_fallback {
+        map.insert("client_ip_fallback".into(), Value::from(reason));
+    }
+    if let Some(cors) = obs.cors {
+        map.insert("cors".into(), Value::from(cors.as_str()));
     }
     if level == LogLevel::Debug {
         map.insert("stream".into(), Value::Bool(obs.stream));
@@ -147,6 +154,29 @@ mod tests {
         let line = access_line(LogLevel::Info, &retried).unwrap();
         assert_eq!(line["retried"], true);
         assert_eq!(line["schema"], 1);
+    }
+
+    #[test]
+    fn client_ip_fields_and_cors_are_written_only_when_due() {
+        let plain = access_line(LogLevel::Info, &obs(Some(200), None)).unwrap();
+        assert_eq!(plain["peer_ip"], Value::Null);
+        assert!(plain.get("client_ip_fallback").is_none());
+        assert!(plain.get("cors").is_none());
+        let resolved = Observation {
+            client_ip: Some("203.0.113.7".parse().unwrap()),
+            peer_ip: Some("10.0.0.5".parse().unwrap()),
+            client_ip_fallback: Some("too_many_hops"),
+            cors: Some(crate::observation::CorsOutcome::PreflightDenied),
+            policy: Some(crate::observation::PolicyOutcome::IpDenied),
+            ..obs(Some(403), Some("ip_denied"))
+        };
+        let line = access_line(LogLevel::Info, &resolved).unwrap();
+        assert_eq!(line["schema"], 1);
+        assert_eq!(line["client_ip"], "203.0.113.7");
+        assert_eq!(line["peer_ip"], "10.0.0.5");
+        assert_eq!(line["client_ip_fallback"], "too_many_hops");
+        assert_eq!(line["cors"], "preflight_denied");
+        assert_eq!(line["policy"], "ip_denied");
     }
 
     #[test]

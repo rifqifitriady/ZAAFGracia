@@ -300,6 +300,57 @@ def test_a_node_without_upstream_health_is_incompatible_with_a_backend_health_bl
     ]
 
 
+EDGE_DOCUMENTS = {
+    "client_ip": {"listeners": [{"id": "l", "client_ip": {"trusted_proxies": ["10.0.0.0/8"]}}]},
+    "ip_access": {"policies": [{"id": "p", "kind": "ip_access", "allow": ["10.0.0.0/8"]}]},
+    "cors": {"policies": [{"id": "p", "kind": "cors", "allow_origins": ["*"], "allow_methods": ["GET"]}]},
+}
+
+
+@pytest.mark.parametrize("name", list(EDGE_DOCUMENTS))
+def test_a_node_without_an_edge_capability_is_incompatible_with_a_document_that_uses_it(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, name: str
+) -> None:
+    """E1a (spec §8.3): a node from before E1a is shown incompatible instead of NACKing the parse."""
+    running = start_distributor()
+    node = connect_node(running, capabilities=tuple(c for c in fake_gatewayd_capabilities() if c != name))
+    publish_document(database, payments, {**DOCUMENT, "spec": EDGE_DOCUMENTS[name]})
+    node.no_snapshot(2.0)
+    assert rows(database, "SELECT compatibility, missing_capabilities FROM node_status WHERE node_id = 'edge-1'") == [
+        ("incompatible", [name])
+    ]
+
+
+@pytest.mark.parametrize("name", list(EDGE_DOCUMENTS))
+def test_a_node_without_an_edge_capability_still_gets_a_document_that_does_not_use_it(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, name: str
+) -> None:
+    running = start_distributor()
+    node = connect_node(running, capabilities=tuple(c for c in fake_gatewayd_capabilities() if c != name))
+    publish_document(database, payments, doc(1))
+    assert node.snapshot().revision.generation == 1
+    assert rows(database, "SELECT compatibility, missing_capabilities FROM node_status WHERE node_id = 'edge-1'") == [
+        ("compatible", [])
+    ]
+
+
+def test_a_mixed_fleet_sends_a_cors_document_only_to_the_nodes_that_know_cors(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    """Spec §11.6: the node lacking `cors` is marked incompatible while the current node gets the snapshot."""
+    register_node(database, "edge-2", payments)
+    running = start_distributor()
+    old = connect_node(running, "edge-1", capabilities=tuple(c for c in fake_gatewayd_capabilities() if c != "cors"))
+    current = connect_node(running, "edge-2")
+    publish_document(database, payments, {**DOCUMENT, "spec": EDGE_DOCUMENTS["cors"]})
+    snapshot = current.snapshot()
+    assert list(snapshot.required_capabilities) == ["routing", "managed", "cors"]
+    old.no_snapshot(2.0)
+    assert rows(
+        database, "SELECT node_id, compatibility, missing_capabilities FROM node_status ORDER BY node_id"
+    ) == [("edge-1", "incompatible", ["cors"]), ("edge-2", "compatible", [])]
+
+
 def test_health_reports_live_and_ready(start_distributor: Start) -> None:
     running = start_distributor()
 

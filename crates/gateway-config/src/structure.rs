@@ -35,6 +35,9 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
                 512,
             );
         }
+        if let Some(client_ip) = &l.client_ip {
+            check_client_ip(&mut c, &format!("{p}/client_ip"), client_ip);
+        }
     }
 
     c.length("/spec/admin/socket_path", &spec.admin.socket_path, 1, 512);
@@ -215,6 +218,14 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
                     30,
                 );
             }
+            Policy::IpAccess(a) => {
+                if a.allow.is_empty() && a.deny.is_empty() {
+                    c.problem(&p, "must set allow, deny or both");
+                }
+                c.cidr_list(&format!("{p}/allow"), &a.allow, 0);
+                c.cidr_list(&format!("{p}/deny"), &a.deny, 0);
+            }
+            Policy::Cors(cors) => check_cors(&mut c, &p, cors),
         }
     }
 
@@ -321,6 +332,81 @@ fn check_health(c: &mut Checker, p: &str, health: &BackendHealth) {
     );
 }
 
+/// `listeners[].client_ip` (E1a).
+fn check_client_ip(c: &mut Checker, p: &str, client_ip: &ClientIp) {
+    c.cidr_list(
+        &format!("{p}/trusted_proxies"),
+        &client_ip.trusted_proxies,
+        1,
+    );
+    c.opt_range(&format!("{p}/max_hops"), client_ip.max_hops, 1, 10);
+}
+
+/// `kind: cors` (E1a). Origin grammar and the `*` rules live in `compile.rs`.
+fn check_cors(c: &mut Checker, p: &str, cors: &CorsPolicy) {
+    let origins = format!("{p}/allow_origins");
+    c.min_items(&origins, cors.allow_origins.len(), 1);
+    c.max_items(&origins, cors.allow_origins.len(), 100);
+    for (j, origin) in cors.allow_origins.iter().enumerate() {
+        c.length(&format!("{origins}/{j}"), origin, 1, 300);
+    }
+    let methods = format!("{p}/allow_methods");
+    c.min_items(&methods, cors.allow_methods.len(), 1);
+    c.unique(&methods, &cors.allow_methods);
+    for field in ["allow_headers", "expose_headers"] {
+        let names = if field == "allow_headers" {
+            &cors.allow_headers
+        } else {
+            &cors.expose_headers
+        };
+        let pointer = format!("{p}/{field}");
+        c.max_items(&pointer, names.len(), 64);
+        for (j, name) in names.iter().enumerate() {
+            if name == "*" {
+                // A token, but a CORS wildcard reads wider than it acts
+                // (spec §3.1).
+                c.problem(
+                    &format!("{pointer}/{j}"),
+                    "* is not supported; list the header names",
+                );
+            } else {
+                c.header_name(&format!("{pointer}/{j}"), name);
+            }
+        }
+        c.unique(&pointer, names);
+    }
+    c.opt_range(
+        &format!("{p}/max_age_seconds"),
+        cors.max_age_seconds,
+        0,
+        86_400,
+    );
+}
+
+/// `$defs/cidr`: `^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$`, 2 to 49 characters.
+fn cidr_shape_ok(value: &str) -> bool {
+    let (address, prefix) = match value.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (value, None),
+    };
+    (2..=49).contains(&value.len())
+        && !address.is_empty()
+        && address
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        && prefix
+            .is_none_or(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The E1 header-name rule: a lowercase RFC 9110 token of 1 to 128 bytes,
+/// `^[a-z0-9!#$%&'*+.^_`|~-]{1,128}$`.
+pub(crate) fn header_name_ok(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+.^_`|~-".contains(&b)
+        })
+}
+
 /// `^/[!-"$-~]{0,255}$` without the length: `/`, then visible ASCII other
 /// than `#`.
 fn probe_path_ok(path: &str) -> bool {
@@ -396,6 +482,39 @@ impl Checker {
     fn min_items(&mut self, pointer: &str, len: usize, min: usize) {
         if len < min {
             self.problem(pointer, &format!("must contain at least {min} item(s)"));
+        }
+    }
+
+    fn max_items(&mut self, pointer: &str, len: usize, max: usize) {
+        if len > max {
+            self.problem(pointer, &format!("must contain at most {max} item(s)"));
+        }
+    }
+
+    /// Each repeated item is reported at its own index.
+    fn unique<T: Eq + std::hash::Hash>(&mut self, pointer: &str, items: &[T]) {
+        let mut seen = HashSet::new();
+        for (k, item) in items.iter().enumerate() {
+            if !seen.insert(item) {
+                self.problem(&format!("{pointer}/{k}"), "items must be unique");
+            }
+        }
+    }
+
+    /// An address list: `min` to 1000 entries, each a `$defs/cidr` string.
+    fn cidr_list(&mut self, pointer: &str, entries: &[String], min: usize) {
+        self.min_items(pointer, entries.len(), min);
+        self.max_items(pointer, entries.len(), 1000);
+        for (j, entry) in entries.iter().enumerate() {
+            if !cidr_shape_ok(entry) {
+                self.problem(&format!("{pointer}/{j}"), crate::cidr::NOT_A_RANGE);
+            }
+        }
+    }
+
+    fn header_name(&mut self, pointer: &str, name: &str) {
+        if !header_name_ok(name) {
+            self.problem(pointer, "must be a lowercase HTTP header name");
         }
     }
 }

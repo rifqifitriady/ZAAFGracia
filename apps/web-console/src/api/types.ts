@@ -70,6 +70,15 @@ export interface ExplainMatch {
   action: { type: 'forward'; backend_refs: Array<{ backend_id: string; weight: number }> } | null;
   policy_ids?: string[];
   plugin_ids?: string[];
+  /**
+   * Present when the request is a CORS preflight for a route that binds a `cors` policy (E1a): the
+   * route was selected with Access-Control-Request-Method, and the gateway answers it locally.
+   */
+  cors_preflight?: {
+    policy_id: string;
+    status: 204 | 403;
+    reason: null | 'origin_not_allowed' | 'method_not_allowed' | 'headers_not_allowed';
+  };
 }
 
 /** An invalid draft cannot be explained; the answer is its validation result. */

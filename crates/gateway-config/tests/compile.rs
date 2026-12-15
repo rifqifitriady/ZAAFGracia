@@ -1,6 +1,9 @@
 mod common;
 
-use gateway_config::{CompileContext, ConfigError, PathRule, codes, compile_config, parse_config};
+use gateway_config::{
+    AllowedOrigins, CompileContext, ConfigError, ForwardedHeader, PathRule, codes, compile_config,
+    parse_config,
+};
 use serde_json::{Value, json};
 
 fn compile(doc: &Value) -> Result<gateway_config::CompiledConfig, ConfigError> {
@@ -32,7 +35,12 @@ fn compiles_minimal_config() {
 
 #[test]
 fn compiles_every_shipped_example() {
-    for name in ["gateway.json", "gateway-jwt.json", "gateway-lua.json"] {
+    for name in [
+        "gateway.json",
+        "gateway-jwt.json",
+        "gateway-lua.json",
+        "gateway-edge.json",
+    ] {
         let path = format!(
             "{}/../../examples/standalone/{name}",
             env!("CARGO_MANIFEST_DIR")
@@ -649,4 +657,259 @@ fn health_cross_field_errors() {
         "passive": { "ejection_ms": 1000, "max_ejection_ms": 1000 }
     })))
     .unwrap();
+}
+
+// --- E1a: listener client_ip, ip_access and cors -----------------------------
+
+fn compile_problems(doc: &Value) -> Vec<(&'static str, String, String)> {
+    compile(doc)
+        .unwrap_err()
+        .problems
+        .into_iter()
+        .map(|p| (p.code, p.pointer, p.message))
+        .collect()
+}
+
+fn invalid(pointer: &str, message: &str) -> (&'static str, String, String) {
+    (
+        codes::INVALID_VALUE,
+        pointer.to_string(),
+        message.to_string(),
+    )
+}
+
+#[test]
+fn client_ip_defaults_are_resolved() {
+    let mut doc = common::minimal();
+    doc["spec"]["listeners"][0]["client_ip"] = json!({ "trusted_proxies": ["10.0.0.0/8"] });
+    let compiled = compile(&doc).unwrap();
+    let client_ip = compiled.listeners[0].client_ip.as_ref().unwrap();
+    assert_eq!(client_ip.header, ForwardedHeader::XForwardedFor);
+    assert_eq!(client_ip.max_hops, 1);
+    assert!(client_ip.trusted.contains("10.9.8.7".parse().unwrap()));
+    assert!(
+        compile(&common::minimal()).unwrap().listeners[0]
+            .client_ip
+            .is_none()
+    );
+}
+
+#[test]
+fn address_entries_are_checked_after_parsing() {
+    let mut doc = common::minimal();
+    doc["spec"]["listeners"][0]["client_ip"] = json!({
+        "trusted_proxies": ["10.0.0.1/8", "::ffff:10.0.0.1", "10.0.0.0/33", "0.0.0.0/0", "::/0", "999.0.0.1", "10.0.0.1:80"]
+    });
+    let p = "/spec/listeners/0/client_ip/trusted_proxies";
+    let trust_all =
+        "trusting every address would let any client choose its IP; list the proxies' ranges";
+    assert_eq!(
+        compile_problems(&doc),
+        [
+            invalid(&format!("{p}/3"), trust_all),
+            invalid(&format!("{p}/4"), trust_all),
+            invalid(
+                &format!("{p}/0"),
+                "address bits beyond the prefix length must be zero"
+            ),
+            invalid(&format!("{p}/1"), "write IPv4-mapped addresses as IPv4"),
+            invalid(
+                &format!("{p}/2"),
+                "must be an IPv4 or IPv6 address or CIDR range"
+            ),
+            invalid(
+                &format!("{p}/5"),
+                "must be an IPv4 or IPv6 address or CIDR range"
+            ),
+            invalid(
+                &format!("{p}/6"),
+                "must be an IPv4 or IPv6 address or CIDR range"
+            ),
+        ]
+    );
+}
+
+fn ip_access(id: &str, allow: &[&str], deny: &[&str]) -> Value {
+    json!({ "id": id, "kind": "ip_access", "allow": allow, "deny": deny })
+}
+
+#[test]
+fn ip_access_compiles_in_policy_order_and_allows_zero_ranges_and_overlaps() {
+    let mut doc = common::minimal();
+    doc["spec"]["policies"] = json!([
+        ip_access(
+            "office",
+            &["203.0.113.0/24", "203.0.113.0/25"],
+            &["203.0.113.66"]
+        ),
+        ip_access("block", &[], &["0.0.0.0/0", "::/0"]),
+    ]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["block", "office"]);
+    let compiled = compile(&doc).unwrap();
+    let ids: Vec<&str> = compiled.routes[0]
+        .ip_access
+        .iter()
+        .map(|p| p.id.as_str())
+        .collect();
+    assert_eq!(ids, ["block", "office"]);
+    let office = &compiled.routes[0].ip_access[1];
+    assert!(office.allow.contains("203.0.113.200".parse().unwrap()));
+    assert!(office.deny.contains("203.0.113.66".parse().unwrap()));
+    assert!(compiled.routes[0].cors.is_none());
+
+    doc["spec"]["policies"][0]["allow"] = json!(["203.0.113.1/24", "::ffff:1.2.3.4"]);
+    assert_eq!(
+        compile_problems(&doc),
+        [
+            invalid(
+                "/spec/policies/0/allow/0",
+                "address bits beyond the prefix length must be zero"
+            ),
+            invalid(
+                "/spec/policies/0/allow/1",
+                "write IPv4-mapped addresses as IPv4"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn ip_access_admits_by_deny_then_allow() {
+    let mut doc = common::minimal();
+    doc["spec"]["policies"] = json!([
+        ip_access("office", &["203.0.113.0/24"], &["203.0.113.66"]),
+        ip_access("open", &[], &["198.51.100.0/24"]),
+        ip_access("lan", &["127.0.0.0/8"], &[]),
+    ]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["office", "open", "lan"]);
+    let compiled = compile(&doc).unwrap();
+    let [office, open, lan] = [
+        &compiled.routes[0].ip_access[0],
+        &compiled.routes[0].ip_access[1],
+        &compiled.routes[0].ip_access[2],
+    ];
+    let ip = |s: &str| Some(s.parse().unwrap());
+    // Not a fallback: deny wins, then allow; an empty allow admits everyone
+    // not denied.
+    for (policy, client, admitted) in [
+        (office, "203.0.113.7", true),
+        (office, "::ffff:203.0.113.7", true),
+        (office, "203.0.113.66", false),
+        (office, "198.51.100.1", false),
+        (open, "192.0.2.1", true),
+        (open, "203.0.113.7", true),
+        (open, "198.51.100.9", false),
+        (open, "::ffff:198.51.100.9", false),
+        (lan, "127.0.0.1", true),
+        (lan, "192.0.2.1", false),
+    ] {
+        assert_eq!(
+            policy.admits(ip(client), false),
+            admitted,
+            "{} {client}",
+            policy.id
+        );
+    }
+    // A fallback client is refused by every policy (allow only, deny only,
+    // allow and deny), whatever its address. No client IP is refused too.
+    for policy in [office, open, lan] {
+        for client in [
+            "203.0.113.7",
+            "203.0.113.66",
+            "198.51.100.9",
+            "192.0.2.1",
+            "127.0.0.1",
+        ] {
+            assert!(
+                !policy.admits(ip(client), true),
+                "{} fallback {client}",
+                policy.id
+            );
+        }
+        assert!(!policy.admits(None, false), "{} no client IP", policy.id);
+        assert!(!policy.admits(None, true), "{} no client IP", policy.id);
+    }
+}
+
+fn cors_policy(id: &str, origins: &[&str], credentials: bool) -> Value {
+    json!({
+        "id": id, "kind": "cors", "allow_origins": origins, "allow_methods": ["GET", "POST"],
+        "allow_headers": ["content-type"], "allow_credentials": credentials
+    })
+}
+
+#[test]
+fn cors_compiles_onto_the_route_with_normalised_origins() {
+    let mut doc = common::minimal();
+    doc["spec"]["policies"] = json!([cors_policy(
+        "web",
+        &["HTTPS://App.Example.com:443", "http://localhost:5173"],
+        true
+    )]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["web"]);
+    let compiled = compile(&doc).unwrap();
+    let cors = compiled.routes[0].cors.as_ref().unwrap();
+    assert_eq!(cors.policy_id, "web");
+    let AllowedOrigins::List(list) = &cors.origins else {
+        panic!("{:?}", cors.origins)
+    };
+    let mut origins: Vec<&str> = list.iter().map(String::as_str).collect();
+    origins.sort();
+    assert_eq!(
+        origins,
+        ["http://localhost:5173", "https://app.example.com"]
+    );
+    assert_eq!(cors.allow_methods, "GET, POST");
+    assert!(cors.credentials);
+}
+
+#[test]
+fn cors_origin_and_wildcard_errors() {
+    let mut doc = common::minimal();
+    doc["spec"]["policies"] = json!([
+        cors_policy("a", &["https://a.example/", "null"], false),
+        cors_policy("b", &["https://b.example", "*"], false),
+        cors_policy("c", &["*"], true),
+    ]);
+    let origin = "must be an origin such as https://app.example.com (scheme, host, optional port, no path), or *";
+    assert_eq!(
+        compile_problems(&doc),
+        [
+            invalid("/spec/policies/0/allow_origins/0", origin),
+            invalid("/spec/policies/0/allow_origins/1", origin),
+            invalid(
+                "/spec/policies/1/allow_origins/1",
+                "* must be the only origin"
+            ),
+            invalid(
+                "/spec/policies/2/allow_credentials",
+                "credentials cannot be allowed for the * origin; list the origins"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_route_binds_at_most_one_cors_policy() {
+    let mut doc = common::minimal();
+    doc["spec"]["policies"] = json!([
+        cors_policy("a", &["https://a.example"], false),
+        cors_policy("b", &["*"], false)
+    ]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["a", "b"]);
+    assert_eq!(
+        compile_problems(&doc),
+        [(
+            codes::CONFLICTING_POLICIES,
+            "/spec/routes/0/policy_ids".to_string(),
+            "a route can bind at most one CORS policy".to_string()
+        )]
+    );
+    // One CORS policy beside other kinds is fine.
+    doc["spec"]["policies"] = json!([
+        cors_policy("a", &["https://a.example"], false),
+        ip_access("ip", &["10.0.0.0/8"], &[])
+    ]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["ip", "a"]);
+    compile(&doc).unwrap();
 }
