@@ -9,6 +9,7 @@ mod duplicate;
 mod error;
 mod model;
 mod parse;
+mod protected;
 mod request;
 mod route;
 mod structure;
@@ -27,5 +28,6 @@ pub use cors::{
 pub use error::{ConfigError, Problem, codes};
 pub use model::*;
 pub use parse::parse_config;
+pub use protected::{PROTECTED_REQUEST_HEADERS, is_protected_request_header};
 pub use request::{RequestMeta, RequestMetaError};
 pub use route::select_route;

@@ -7,27 +7,10 @@ pub const MAX_VALUE_BYTES: usize = 4096;
 /// Total bytes of names and values across one plugin's mutations.
 pub const MAX_MUTATION_BYTES: usize = 16 * 1024;
 
-/// Headers a plugin may never set, append or remove: framing, routing,
-/// identity, credentials and gateway-owned headers. Every `x-forwarded-*`
-/// header is protected too (see `is_protected`).
-const PROTECTED: [&str; 16] = [
-    "host",
-    "content-length",
-    "transfer-encoding",
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "upgrade",
-    "expect",
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "forwarded",
-    "x-real-ip",
-    "x-request-id",
-];
+/// True for headers a plugin may not touch: the shared list of
+/// `gateway_config::PROTECTED_REQUEST_HEADERS` plus every `x-forwarded-*`
+/// header. E1b route filters refuse the same names.
+pub use gateway_config::is_protected_request_header as is_protected;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MutationOp {
@@ -60,12 +43,6 @@ pub struct RawMutation {
 /// contains a header name or value from the output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputError(pub &'static str);
-
-/// True for headers a plugin may not touch.
-pub fn is_protected(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    PROTECTED.contains(&name.as_str()) || name.starts_with("x-forwarded-")
-}
 
 /// Turns raw mutations into validated ones, refusing the whole output on the
 /// first problem.
