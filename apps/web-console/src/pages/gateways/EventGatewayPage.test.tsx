@@ -19,7 +19,7 @@ describe('Event Gateway page (sample data)', () => {
     const about = await screen.findByRole('region', { name: 'About this event gateway' });
     expect(within(about).getByRole('button', { name: 'Copy Event gateway ID' })).toBeInTheDocument();
     expect(within(about).getByText('env:demo')).toBeInTheDocument();
-    expect(within(about).getByText('Created').nextSibling).toHaveTextContent('6 Nov 2025, 08:34 UTC');
+    expect(within(about).getByText('Created').nextSibling).toHaveTextContent('14 Oct 2026, 09:20 UTC');
   });
 
   it('shows health counters that match the tables', async () => {
@@ -35,7 +35,7 @@ describe('Event Gateway page (sample data)', () => {
     renderApp('/gateways/event-gateway');
     const table = await screen.findByRole('table', { name: 'Backend clusters' });
     expect(within(table).getAllByRole('columnheader').map((th) => th.textContent)).toEqual(['Name', 'Status', 'Brokers']);
-    expect(within(within(table).getByRole('row', { name: /analytics_backend_cluster/ })).getByText('Degraded')).toBeInTheDocument();
+    expect(within(within(table).getByRole('row', { name: /reporting_backend_cluster/ })).getByText('Degraded')).toBeInTheDocument();
   });
 
   it('lists the virtual clusters and links each to its detail', async () => {
@@ -47,10 +47,10 @@ describe('Event Gateway page (sample data)', () => {
       'Backend cluster',
       'Authentication',
     ]);
-    expect(vcNames()).toEqual(['example_virtual_cluster', 'orders_virtual_cluster', 'metrics_virtual_cluster']);
-    expect(within(vcTable()).getByRole('link', { name: 'orders_virtual_cluster' })).toHaveAttribute(
+    expect(vcNames()).toEqual(['sample_virtual_cluster', 'checkout_virtual_cluster', 'telemetry_virtual_cluster']);
+    expect(within(vcTable()).getByRole('link', { name: 'checkout_virtual_cluster' })).toHaveAttribute(
       'href',
-      '/gateways/event-gateway/virtual-clusters/019a5b11-2c4e-7a31-90b7-1d2f3a4b5c6d',
+      '/gateways/event-gateway/virtual-clusters/7c1d9e30-48ab-4f52-b6e3-0a95d1f8e247',
     );
   });
 
@@ -58,11 +58,11 @@ describe('Event Gateway page (sample data)', () => {
     const { user } = renderApp('/gateways/event-gateway');
     const filter = await screen.findByRole('searchbox', { name: 'Filter virtual clusters' });
     await user.type(filter, 'team:data');
-    expect(vcNames()).toEqual(['metrics_virtual_cluster']);
+    expect(vcNames()).toEqual(['telemetry_virtual_cluster']);
     await user.clear(filter);
     await user.selectOptions(screen.getByRole('combobox', { name: 'Authentication' }), 'sasl-plain');
-    expect(vcNames()).toEqual(['orders_virtual_cluster']);
-    await user.type(filter, 'metrics');
+    expect(vcNames()).toEqual(['checkout_virtual_cluster']);
+    await user.type(filter, 'telemetry');
     expect(screen.queryByRole('table', { name: 'Virtual clusters' })).toBeNull();
     expect(screen.getByText('No virtual cluster matches the filter.')).toBeInTheDocument();
   });

@@ -28,7 +28,7 @@ sidebar, as planned pages carry "Planned".
 
 Extends `GatewaysPage`. A "Gateways" table (search by name or ID, type filter, column chooser, row menu) with one
 row per gateway the console knows, which today is the single gateway of the draft: name from `metadata.name`,
-deployment type "Self-managed", configuration source "Configuration file", data plane nodes from the runtime
+deployment type "Self-managed", configuration source "Configuration file" ("Example draft" when the console has no local API, so the bundled example is not shown as a real file), data plane nodes from the runtime
 (1 reachable, 0 not, "—" unknown), services = upstream count, analytics = metrics endpoint set, labels =
 derived chips (log level, listener protocols) with "+N" overflow. The existing "Running gateway" and
 "Draft, desired and active" cards stay below the table, unchanged. "New" is disabled with a written reason (a
@@ -50,8 +50,8 @@ turning the route into a `PlannedPage`, because these pages show a layout). All 
 - AI Gateway: view links Models / Dashboard / Consumption. Models: filter, gateway select, "Showing N models"
   (live region), card grid. Dashboard: time-range select, refresh (local only), tiles: model usage, provider
   usage, status codes, security report, token usage over time, consumer tokens, cost per consumer. Consumption:
-  agents to providers flow. "New gateway" opens a form dialog (deployment-type cards, name, description,
-  advanced settings) whose create button is disabled with a reason.
+  agents to providers flow. "New gateway" opens a form dialog (deployment-type cards in this product's own terms: managed node, standalone node, and two marked Preview because
+  they have no backend; name, description, advanced settings) whose create button is disabled with a reason.
 - Networks: filter, All/Ready/Initializing/Terminating segment (counts), sortable columns, column chooser, row
   menu (View details opens a read-only dialog; Attach transit gateway and Terminate open a "Preview only" dialog).
 

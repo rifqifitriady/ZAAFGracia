@@ -124,4 +124,12 @@ describe('API Gateway detail', () => {
     renderDetail(draft);
     expect(await screen.findByRole('heading', { level: 1, name: 'team/gw' })).toBeInTheDocument();
   });
+
+  it('opens the detail page of a gateway whose draft has no name, from the same link the table uses', async () => {
+    const draft = loadExampleConfig();
+    draft.metadata.name = '';
+    renderDetail(draft, 'unnamed');
+    expect(await screen.findByRole('heading', { level: 1, name: '(unnamed)' })).toBeInTheDocument();
+    expect(screen.queryByText(/No gateway has the ID/)).toBeNull();
+  });
 });

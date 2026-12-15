@@ -4,12 +4,22 @@ import { strings } from '../../i18n/strings';
 
 const t = strings.gatewaysMenu.api;
 
+/**
+ * The ID a gateway carries in its detail URL: `metadata.name`, except for a name that is empty or would
+ * not survive as a path segment (`.` and `..` are resolved away by the browser). The table link and the
+ * detail page both go through this, so they always agree.
+ */
+export function gatewayRouteId(name: string): string {
+  return name.trim() === '' || name === '.' || name === '..' ? 'unnamed' : name;
+}
+
 export interface ApiGatewayRow {
-  /** The gateway's ID: `metadata.name`, which is also what the URL carries. */
+  /** The gateway's ID in URLs, see `gatewayRouteId`. */
   id: string;
   name: string;
   deployment: 'self-managed';
-  source: 'file';
+  /** 'example' when the console runs without a local API: the draft is the bundled example, not a file. */
+  source: 'file' | 'example';
   /** Data plane nodes: 1 when the runtime answered, 0 when it did not, null when there is no runtime to ask. */
   nodes: number | null;
   /** Upstreams (backends) of the draft. */
@@ -23,14 +33,14 @@ export interface ApiGatewayRow {
  * The gateways this console can show, from the real draft and runtime. The console is connected to exactly
  * one gateway, so this is one row; it is a list so the table does not change when more can be listed.
  */
-export function apiGatewayRows(draft: GatewayConfig, runtime: RuntimeSnapshot | null): ApiGatewayRow[] {
+export function apiGatewayRows(draft: GatewayConfig, runtime: RuntimeSnapshot | null, example = false): ApiGatewayRow[] {
   const protocols = [...new Set(draft.spec.listeners.map((l) => l.protocol))];
   return [
     {
-      id: draft.metadata.name,
-      name: draft.metadata.name,
+      id: gatewayRouteId(draft.metadata.name),
+      name: draft.metadata.name.trim() === '' ? t.unnamed : draft.metadata.name,
       deployment: 'self-managed',
-      source: 'file',
+      source: example ? 'example' : 'file',
       nodes: runtime === null ? null : runtime.reachable ? 1 : 0,
       services: draft.spec.backends.length,
       analytics: draft.spec.telemetry.metrics_address.trim() !== '',

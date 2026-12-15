@@ -55,8 +55,8 @@ const pages = [
   { name: 'event-gateway', path: '/gateways/event-gateway', heading: 'Event Gateway' },
   {
     name: 'virtual-cluster',
-    path: '/gateways/event-gateway/virtual-clusters/019a5b11-2c4e-7a31-90b7-1d2f3a4b5c6d',
-    heading: 'orders_virtual_cluster',
+    path: '/gateways/event-gateway/virtual-clusters/7c1d9e30-48ab-4f52-b6e3-0a95d1f8e247',
+    heading: 'checkout_virtual_cluster',
   },
   { name: 'ai-gateway-models', path: '/gateways/ai-gateway', heading: 'AI Gateway' },
   { name: 'ai-gateway-dashboard', path: '/gateways/ai-gateway/dashboard', heading: 'AI Gateway' },
@@ -403,7 +403,7 @@ test('drawer close button shows a high-contrast focus ring (below 1200 px)', asy
 
 const SAMPLE_PATHS = [
   '/gateways/event-gateway',
-  '/gateways/event-gateway/virtual-clusters/019a5b11-2c4e-7a31-90b7-1d2f3a4b5c6d',
+  '/gateways/event-gateway/virtual-clusters/7c1d9e30-48ab-4f52-b6e3-0a95d1f8e247',
   '/gateways/ai-gateway',
   '/gateways/ai-gateway/dashboard',
   '/gateways/ai-gateway/consumption',
@@ -574,10 +574,10 @@ test('AI Gateway consumption: the diagram scrolls inside its own region and has 
 
 test('Event Gateway: a virtual cluster opens from the list, shows JSON, and its Actions are a preview', async ({ page }) => {
   await page.goto('/gateways/event-gateway');
-  await page.getByRole('link', { name: 'orders_virtual_cluster' }).click();
-  await expect(page.getByRole('heading', { level: 1, name: 'orders_virtual_cluster' })).toBeVisible();
+  await page.getByRole('link', { name: 'checkout_virtual_cluster' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'checkout_virtual_cluster' })).toBeVisible();
   await page.getByRole('combobox', { name: 'Format' }).selectOption('json');
-  await expect(page.getByLabel('Configuration as JSON')).toContainText('"dns_label": "orders"');
+  await expect(page.getByLabel('Configuration as JSON')).toContainText('"dns_label": "checkout"');
   await page.getByRole('tab', { name: 'Policies' }).click();
   await expect(page.getByRole('table', { name: 'Policies' })).toBeVisible();
   await page.getByRole('button', { name: 'Actions', exact: true }).click();

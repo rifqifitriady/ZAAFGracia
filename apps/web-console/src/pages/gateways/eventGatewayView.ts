@@ -20,7 +20,7 @@ export function filterVirtualClusters(
   });
 }
 
-/** "6 Nov 2025, 08:34 UTC": fixed zone, so a sample date reads the same everywhere. */
+/** "14 Oct 2026, 09:20 UTC": fixed zone, so a sample date reads the same everywhere. */
 export function formatSampleTime(iso: string, locale: string): string {
   return `${new Intl.DateTimeFormat(locale, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' }).format(new Date(iso))} UTC`;
 }

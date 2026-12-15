@@ -99,6 +99,14 @@ describe('API Gateway page (the Gateways table over the real draft)', () => {
     expect(router.state.location.pathname).toBe('/gateways/api-gateway');
   });
 
+  it('keeps the query string and the hash of the old /gateways URL when it redirects', async () => {
+    const { router } = renderApp('/gateways?x=1&y=two#section');
+    expect(await screen.findByRole('heading', { level: 1, name: 'API Gateway' })).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/gateways/api-gateway');
+    expect(router.state.location.search).toBe('?x=1&y=two');
+    expect(router.state.location.hash).toBe('#section');
+  });
+
   it('lists the draft gateway in a table with column headers and its real counts', async () => {
     renderApp('/gateways/api-gateway');
     const table = await screen.findByRole('table', { name: 'Gateways' });
@@ -115,7 +123,9 @@ describe('API Gateway page (the Gateways table over the real draft)', () => {
     const row = within(table).getByRole('row', { name: /standalone-demo/ });
     expect(within(row).getByRole('rowheader')).toHaveTextContent('standalone-demo');
     expect(within(row).getByText('Self-managed')).toBeInTheDocument();
-    expect(within(row).getByText('Configuration file')).toBeInTheDocument();
+    // Example mode has no file behind it, so the table says it is the bundled example.
+    expect(within(row).getByText('Example draft')).toBeInTheDocument();
+    expect(within(row).queryByText('Configuration file')).toBeNull();
     // One upstream in the example, and no runtime to count a node from in example mode.
     const cells = within(row).getAllByRole('cell');
     expect(cells[2]).toHaveTextContent('—');
@@ -123,6 +133,21 @@ describe('API Gateway page (the Gateways table over the real draft)', () => {
     expect(within(row).getByText('Metrics endpoint set')).toBeInTheDocument();
     expect(within(row).getByText('log:info')).toBeInTheDocument();
     expect(within(row).getByText('protocol:HTTP')).toBeInTheDocument();
+  });
+
+  it('names the configuration file as the source when the console is connected to one', async () => {
+    renderApp('/gateways/api-gateway', fakeApi());
+    const table = await screen.findByRole('table', { name: 'Gateways' });
+    const row = within(table).getByRole('row', { name: /standalone-demo/ });
+    expect(within(row).getByText('Configuration file')).toBeInTheDocument();
+    expect(within(row).queryByText('Example draft')).toBeNull();
+  });
+
+  it('announces the table once: no region or heading repeats the name of its caption', async () => {
+    renderApp('/gateways/api-gateway');
+    await screen.findByRole('table', { name: 'Gateways' });
+    expect(screen.queryByRole('heading', { name: 'Gateways' })).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Gateways' })).toBeNull();
   });
 
   it('counts one data plane node when the runtime answers', async () => {

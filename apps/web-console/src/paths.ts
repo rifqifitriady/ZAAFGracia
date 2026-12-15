@@ -22,13 +22,11 @@ export const newPolicyPath = (kind: 'local_rate_limit' | 'jwt') => `/policies/ne
 export const isReservedId = (id: string) => id.trim().toLowerCase() === 'new';
 
 // Gateways menu group. `/gateways` is the old flat URL and only redirects to the API Gateway page.
-export const gatewaysPath = '/gateways';
 export const apiGatewayPath = '/gateways/api-gateway';
 export const eventGatewayPath = '/gateways/event-gateway';
 export const aiGatewayPath = '/gateways/ai-gateway';
 export const aiGatewayDashboardPath = '/gateways/ai-gateway/dashboard';
 export const aiGatewayConsumptionPath = '/gateways/ai-gateway/consumption';
-export const networksPath = '/gateways/networks';
 
 export const apiGatewayDetailPath = (id: string) => `/gateways/api-gateway/${segment(id)}`;
 export const virtualClusterPath = (id: string) => `/gateways/event-gateway/virtual-clusters/${segment(id)}`;

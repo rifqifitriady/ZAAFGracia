@@ -1,7 +1,8 @@
-import { act, screen, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { strings } from '../../i18n/strings';
 import { navigation, plannedItems, isGroup } from '../../shell/nav';
+import { fakeApi } from '../../test/fakeApi';
 import { renderApp } from '../../test/renderApp';
 
 const GROUP = 'Gateways';
@@ -22,10 +23,12 @@ describe('Gateways navigation group', () => {
     ]);
   });
 
-  it('leaves the planned pages and the Reverse Proxy group as they were', () => {
-    const rp = navigation.find((e) => isGroup(e) && e.label === 'Reverse Proxy & Ingress Controller');
-    expect(rp && isGroup(rp) ? rp.children.length : 0).toBe(12);
-    expect(plannedItems().length).toBe(14);
+  it('has no planned child: every Gateways page is built (sample pages are tagged Sample instead)', () => {
+    const group = navigation.find((e) => isGroup(e) && e.label === GROUP);
+    const children = group && isGroup(group) ? group.children : [];
+    expect(children).toHaveLength(CHILDREN.length);
+    expect(children.some((c) => c.planned)).toBe(false);
+    expect(plannedItems().some((c) => c.path.startsWith('/gateways'))).toBe(false);
   });
 
   it('collapses at first on an unrelated page, and expands to the four links in order', async () => {
@@ -116,7 +119,7 @@ describe('every Gateways route renders', () => {
     ['/gateways/api-gateway', 'API Gateway'],
     ['/gateways/api-gateway/standalone-demo', 'standalone-demo'],
     ['/gateways/event-gateway', 'Event Gateway'],
-    ['/gateways/event-gateway/virtual-clusters/019a5a05-7935-7240-85e2-e999fe66d066', 'example_virtual_cluster'],
+    ['/gateways/event-gateway/virtual-clusters/5b8e2f14-3c70-4d96-8a1e-c4f7d02a9b35', 'sample_virtual_cluster'],
     ['/gateways/ai-gateway', 'AI Gateway'],
     ['/gateways/ai-gateway/dashboard', 'AI Gateway'],
     ['/gateways/ai-gateway/consumption', 'AI Gateway'],
@@ -130,7 +133,7 @@ describe('every Gateways route renders', () => {
 describe('sample data pages are marked and offline', () => {
   const sample = [
     '/gateways/event-gateway',
-    '/gateways/event-gateway/virtual-clusters/019a5a05-7935-7240-85e2-e999fe66d066',
+    '/gateways/event-gateway/virtual-clusters/5b8e2f14-3c70-4d96-8a1e-c4f7d02a9b35',
     '/gateways/ai-gateway',
     '/gateways/ai-gateway/dashboard',
     '/gateways/ai-gateway/consumption',
@@ -151,21 +154,70 @@ describe('sample data pages are marked and offline', () => {
     expect(screen.queryByText('Sample data')).toBeNull();
   });
 
-  it.each(sample)('%s makes no network request', async (path) => {
+  it.each(sample)('%s makes no network request, even when every control is pressed', async (path) => {
     const fetchSpy = vi.fn(async () => new Response('{}'));
+    const xhrOpen = vi.fn();
+    class SpyXhr {
+      open = xhrOpen;
+      send = vi.fn();
+      setRequestHeader = vi.fn();
+      addEventListener = vi.fn();
+    }
     vi.stubGlobal('fetch', fetchSpy);
+    vi.stubGlobal('XMLHttpRequest', SpyXhr);
     try {
-      const { user } = renderApp(path);
+      const api = fakeApi();
+      const { user } = renderApp(path, api);
       await screen.findByRole('heading', { level: 1 });
-      // Press every enabled button on the page that is not a navigation or a menu opener, then look again.
-      const main = within(screen.getByRole('main'));
-      for (const button of main.queryAllByRole('button')) {
-        if (button.hasAttribute('aria-haspopup') || button.getAttribute('aria-expanded') !== null) continue;
-        if (!(button as HTMLButtonElement).disabled) await user.click(button);
-        const close = screen.queryByRole('button', { name: /^(Close|Cancel)$/ });
-        if (close) await user.click(close);
+      // Let the shell finish its own start-up calls; only what the page does after this point counts.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      const calls = () => Object.values(api).reduce((n, method) => n + (vi.isMockFunction(method) ? method.mock.calls.length : 0), 0);
+      const before = calls();
+      const fetchBefore = fetchSpy.mock.calls.length;
+
+      const dismiss = async () => {
+        for (let guard = 0; guard < 3; guard += 1) {
+          const dialog = screen.queryByRole('dialog');
+          if (!dialog) return;
+          const close = within(dialog).queryByRole('button', { name: /^(Close|Cancel)$/ });
+          if (close) await user.click(close);
+          else await user.keyboard('{Escape}');
+          await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+        }
+      };
+      // Menu entries are menuitem, or menuitemcheckbox in the column chooser.
+      const menuItems = () =>
+        waitFor(() => {
+          const found = Array.from(document.querySelectorAll<HTMLElement>('[role^="menuitem"]'));
+          expect(found.length).toBeGreaterThan(0);
+          return found;
+        });
+      const mainButtons = () => within(screen.getByRole('main')).queryAllByRole('button');
+      const total = mainButtons().length;
+      for (let index = 0; index < total; index += 1) {
+        const button = mainButtons()[index];
+        if (!button || (button as HTMLButtonElement).disabled) continue;
+        if (button.hasAttribute('aria-haspopup')) {
+          // Open the menu once to count its items, then press each one in turn.
+          await user.click(button);
+          const items = await menuItems();
+          await user.keyboard('{Escape}');
+          for (let item = 0; item < items.length; item += 1) {
+            await user.click(mainButtons()[index]!);
+            await user.click((await menuItems())[item]!);
+            await user.keyboard('{Escape}');
+            await dismiss();
+          }
+        } else {
+          await user.click(button);
+          await dismiss();
+        }
       }
-      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(calls()).toBe(before);
+      expect(fetchSpy.mock.calls.length).toBe(fetchBefore);
+      expect(xhrOpen).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
     }
