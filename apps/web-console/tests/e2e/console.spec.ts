@@ -48,6 +48,9 @@ const pages = [
   { name: 'route-editor', path: '/routes/echo-route/edit', heading: 'Edit route echo-route' },
   { name: 'upstreams', path: '/upstreams', heading: 'Upstreams' },
   { name: 'policies', path: '/policies', heading: 'Policies' },
+  { name: 'policy-editor-cors', path: '/policies/new/cors', heading: 'New CORS' },
+  { name: 'listeners', path: '/reverse-proxy/entrypoints', heading: 'EntryPoints & Listeners' },
+  { name: 'listener-editor', path: '/reverse-proxy/entrypoints/http/edit', heading: 'Edit listener http' },
   { name: 'planned-gateway-api', path: '/reverse-proxy/gateway-api', heading: 'Gateway API' },
   { name: 'traffic-map', path: '/traffic', heading: 'Traffic map' },
 ];
@@ -385,4 +388,77 @@ test('drawer close button shows a high-contrast focus ring (below 1200 px)', asy
   expect(ring.active).toBe(true);
   expect(ring.color).toBe('rgb(255, 255, 255)');
   expect(ring.width).toBe('3px');
+});
+
+interface ExportedEdge {
+  spec: {
+    listeners: Array<{ id: string; client_ip?: unknown }>;
+    routes: Array<{ id: string; policy_ids: string[] }>;
+    policies: Array<{ id: string; kind: string }>;
+  };
+}
+
+// The draft lives in memory, so this test moves through the app by its links, never page.goto.
+test('E1a: create a CORS policy, bind it to a route and trust a proxy on a listener', async ({ page }) => {
+  await page.goto('/policies');
+  await page.getByRole('link', { name: 'New CORS policy' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'New CORS' })).toBeVisible();
+  await page.getByLabel('Policy ID', { exact: true }).fill('web-cors');
+  await page.getByLabel('Origins', { exact: true }).fill('https://app.example.com\n*');
+  await page.getByLabel('Allow credentials', { exact: true }).check();
+  await expect(page.locator('#policy-allow_origins-issues')).toContainText(
+    'A wildcard origin cannot be used with credentials. List the origins instead.',
+  );
+  await page.getByLabel('Origins', { exact: true }).fill('https://app.example.com');
+  await page.getByRole('checkbox', { name: 'POST', exact: true }).check();
+  await page.getByLabel('Allowed request headers', { exact: true }).fill('Content-Type');
+  await page.getByRole('button', { name: 'Save to draft' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Policies' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'web-cors' })).toBeVisible();
+
+  let nav = await openNav(page);
+  await nav.getByRole('link', { name: 'API Routes' }).click();
+  await page.getByRole('link', { name: 'echo-route' }).locator('visible=true').click();
+  await page.getByRole('link', { name: 'Edit route' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Edit route echo-route' })).toBeVisible();
+  await expect(page.getByText('IP access and CORS run before authentication. A route can use one CORS policy.')).toBeVisible();
+  await page.getByRole('checkbox', { name: 'web-cors (CORS)' }).check();
+  await page.getByRole('button', { name: 'Save to draft' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'API Routes' })).toBeVisible();
+
+  nav = await openNav(page);
+  const group = nav.getByRole('button', { name: 'Reverse Proxy & Ingress Controller' });
+  if ((await group.getAttribute('aria-expanded')) !== 'true') await group.click();
+  await nav.getByRole('link', { name: 'EntryPoints & Listeners' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'EntryPoints & Listeners' })).toBeVisible();
+  await page.getByRole('link', { name: 'Edit http' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Edit listener http' })).toBeVisible();
+  await page.getByLabel('Trust forwarding headers from these proxies', { exact: true }).check();
+  await page.getByLabel('Trusted proxies', { exact: true }).fill('10.0.0.0/8\nnot-an-ip');
+  await expect(page.locator('#listener-trusted-proxies-issues')).toContainText('Line 2: Must be an IPv4 or IPv6 address');
+  await page.getByLabel('Trusted proxies', { exact: true }).fill('10.0.0.0/8');
+  await page.getByLabel('Maximum hops', { exact: true }).fill('2');
+  await expectNoAxeViolations(page);
+  await page.getByRole('button', { name: 'Save to draft' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'EntryPoints & Listeners' })).toBeVisible();
+  await expect(page.getByText('From X-Forwarded-For via 1 trusted range, up to 2 hops')).toBeVisible();
+
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Export JSON' }).click(),
+  ]);
+  const draft = JSON.parse(readFileSync(await download.path(), 'utf8')) as ExportedEdge;
+  expect(draft.spec.policies.find((p) => p.id === 'web-cors')).toEqual({
+    id: 'web-cors',
+    kind: 'cors',
+    allow_origins: ['https://app.example.com'],
+    allow_methods: ['GET', 'POST'],
+    allow_headers: ['content-type'],
+    allow_credentials: true,
+  });
+  expect(draft.spec.routes.find((r) => r.id === 'echo-route')!.policy_ids).toEqual(['ip-limit', 'web-cors']);
+  expect(draft.spec.listeners.find((l) => l.id === 'http')!.client_ip).toEqual({
+    trusted_proxies: ['10.0.0.0/8'],
+    max_hops: 2,
+  });
 });

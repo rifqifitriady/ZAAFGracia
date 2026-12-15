@@ -315,6 +315,7 @@ function RouteEditor() {
             <span className={f.step}>4</span>
             {t.policy}
           </legend>
+          <p className={f.help}>{t.policyOrderNote}</p>
           {draft.spec.policies.length === 0 ? (
             <p className={f.help}>{t.noPoliciesDefined}</p>
           ) : (

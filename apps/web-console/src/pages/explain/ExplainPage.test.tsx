@@ -1,6 +1,7 @@
 import { screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../../api/client';
+import type { ExplainMatch } from '../../api/types';
 import { draftResponse, fakeApi } from '../../test/fakeApi';
 import { renderApp } from '../../test/renderApp';
 import { parseHeaderLines } from './ExplainPage';
@@ -106,6 +107,46 @@ describe('Explain page', () => {
     expect(await screen.findByText('This draft was changed in another tab or window.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Reload server draft' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Keep my changes and overwrite' })).toBeInTheDocument();
+  });
+
+  it('shows the CORS preflight answer when gatewayd reports one', async () => {
+    const api = fakeApi();
+    const answer = (cors_preflight: NonNullable<ExplainMatch['cors_preflight']>): ExplainMatch => ({
+      version: 1,
+      valid: true,
+      matched: true,
+      evaluation_scope: 'static-routing-only',
+      listener_id: 'http',
+      route_id: 'echo-route',
+      action: { type: 'forward', backend_refs: [{ backend_id: 'echo', weight: 1 }] },
+      policy_ids: ['web-app'],
+      plugin_ids: [],
+      cors_preflight,
+    });
+    api.explain
+      .mockResolvedValueOnce(answer({ policy_id: 'web-app', status: 204, reason: null }))
+      .mockResolvedValueOnce(answer({ policy_id: 'web-app', status: 403, reason: 'origin_not_allowed' }));
+    const { user } = renderApp('/explain', api);
+    await user.selectOptions(await screen.findByLabelText('Method'), 'OPTIONS');
+    await user.type(
+      screen.getByLabelText('Headers'),
+      'Origin: https://app.example.com{Enter}Access-Control-Request-Method: POST',
+    );
+    await user.click(screen.getByRole('button', { name: 'Explain request' }));
+    const result = await screen.findByRole('region', { name: 'Result' });
+    expect(within(result).getByText('CORS preflight')).toBeInTheDocument();
+    expect(within(result).getByText('Answered by the gateway: 204')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Explain request' }));
+    // A new answer replaces the result region.
+    const refused = await screen.findByRole('region', { name: 'Result' });
+    expect(await within(refused).findByText('Refused: 403, origin not allowed')).toBeInTheDocument();
+  });
+
+  it('has no CORS preflight row for an ordinary request', async () => {
+    const { user } = renderApp('/explain', fakeApi());
+    await user.click(await screen.findByRole('button', { name: 'Explain request' }));
+    const result = await screen.findByRole('region', { name: 'Result' });
+    expect(within(result).queryByText('CORS preflight')).toBeNull();
   });
 
   it('explains that the page needs the local console in example mode', async () => {

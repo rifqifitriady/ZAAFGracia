@@ -176,6 +176,7 @@ export const strings = {
     weight: 'Weight',
     policies: 'Policies applied to this route',
     noPoliciesDefined: 'No policies are defined in this draft.',
+    policyOrderNote: 'IP access and CORS run before authentication. A route can use one CORS policy.',
     extraMatches: (count: number) =>
       `This route has ${count} matches. The editor changes the first one; the others are kept unchanged.`,
     extraBackends: (count: number) =>
@@ -190,6 +191,41 @@ export const strings = {
     unsavedBody: 'Your edits to this form have not been saved to the draft.',
     keepEditing: 'Keep editing',
     discard: 'Discard changes',
+  },
+
+  listeners: {
+    title: 'EntryPoints & Listeners',
+    empty: 'No listeners in this draft.',
+    address: 'Address',
+    protocol: 'Protocol',
+    http2: 'HTTP/2',
+    tls: 'TLS',
+    tlsFiles: 'Certificate and key files set',
+    tlsNone: 'None',
+    yes: 'Yes',
+    no: 'No',
+    clientIp: 'Client IP',
+    connectionAddress: 'Connection address',
+    headerName: (header: 'x_forwarded_for' | 'forwarded') =>
+      header === 'forwarded' ? 'Forwarded' : 'X-Forwarded-For',
+    clientIpSummary: (header: string, ranges: number, hops: number) =>
+      `From ${header} via ${ranges} trusted range${ranges === 1 ? '' : 's'}, up to ${hops} hop${hops === 1 ? '' : 's'}`,
+    edit: 'Edit',
+    editTitle: (id: string) => `Edit listener ${id}`,
+    bindSettings: 'Bind settings',
+    restartNote: 'Address, protocol, HTTP/2 and TLS need a restart; change them in the configuration file.',
+    trust: 'Trust forwarding headers from these proxies',
+    trustedProxies: 'Trusted proxies',
+    trustedProxiesHelp:
+      'Only connections from these ranges may report the client address. Forwarding headers from anyone else are removed.',
+    header: 'Header',
+    maxHops: 'Maximum hops',
+    maxHopsHelp: 'How many proxies, besides the one connecting, a request may pass.',
+    maxHopsInvalid: 'Maximum hops must be a whole number such as 2.',
+    lineIssue: (line: number, message: string) => `Line ${line}: ${message}`,
+    goneFromDraft: 'This listener is no longer in the draft (the draft was reset).',
+    save: 'Save to draft',
+    cancel: 'Cancel',
   },
 
   upstreams: {
@@ -429,6 +465,9 @@ export const strings = {
     invalidDraft: 'The draft has validation errors, so it cannot be explained. Fix them first.',
     stale: 'The draft changed after this result. Explain the request again to see the current answer.',
     invalidHeader: (line: string) => `"${line}" is not in the form Name: Value.`,
+    corsPreflight: 'CORS preflight',
+    preflightAllowed: 'Answered by the gateway: 204',
+    preflightDenied: (reason: string) => `Refused: 403, ${reason.replace(/_/g, ' ')}`,
     requiresLocal: 'Explain needs the local console (U2). Start zaaf-console to use it.',
   },
 
