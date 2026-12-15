@@ -85,7 +85,7 @@ fn probe_listeners(listeners: &[CompiledListener]) -> Result<Vec<TcpListener>, P
 static FATAL: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    /// Set on the `managed-apply` thread while it prepares a first snapshot
+    /// Set on the `first-prepare` thread while it prepares a first snapshot
     /// (see `contained`): a panic there is a NACK even while `FATAL` is set.
     static CONTAINED: Cell<bool> = const { Cell::new(false) };
 }

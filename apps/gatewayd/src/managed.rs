@@ -28,8 +28,8 @@ use gateway_distribution::{
     Apply, ApplyFailure, ApplyOutcome, EventLevel, Events, ManagedStatus, VerifiedSnapshot,
 };
 use gateway_runtime::{
-    AccessLog, Level, Loaded, METRICS_EXPOSED, ReloadOutcome, Reloader, Trigger, emit,
-    emit_lifecycle, set_level, startup_warnings, unavailable_capabilities,
+    AccessLog, Level, Loaded, METRICS_EXPOSED, PREPARE_TIMEOUT, ReloadOutcome, Reloader, Trigger,
+    emit, emit_lifecycle, set_level, startup_warnings, unavailable_capabilities,
 };
 use gateway_telemetry::Metrics;
 use serde_json::json;
@@ -284,11 +284,20 @@ struct FirstSnapshot {
 /// Compiles snapshot bytes (`load_snapshot`; a stand-in in tests).
 type Load = fn(&Bootstrap, &[u8]) -> Result<Loaded, Vec<Problem>>;
 
+/// The thread that prepares a first snapshot (C3 spec §10.5, review N-2).
+pub(crate) const FIRST_PREPARE_THREAD: &str = "first-prepare";
+
 struct ManagedApply {
     bootstrap: Bootstrap,
     load: Load,
     reloader: OnceLock<Arc<Reloader>>,
     first: Mutex<Option<mpsc::Sender<FirstSnapshot>>>,
+    /// V6's 30 s; shorter in tests.
+    prepare_timeout: Duration,
+    /// A first prepare that outlived its deadline, left to finish: while it
+    /// runs, another first snapshot answers `RELOAD_BUSY` instead of racing
+    /// it for the probe sockets.
+    stuck: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Apply for ManagedApply {
@@ -301,15 +310,24 @@ impl Apply for ManagedApply {
 }
 
 impl ManagedApply {
+    fn new(bootstrap: Bootstrap, load: Load, first: mpsc::Sender<FirstSnapshot>) -> Self {
+        Self {
+            bootstrap,
+            load,
+            reloader: OnceLock::new(),
+            first: Mutex::new(Some(first)),
+            prepare_timeout: PREPARE_TIMEOUT,
+            stuck: Mutex::new(None),
+        }
+    }
+
     /// The standalone startup steps (spec §3.3 step 5). Any failure is a NACK
     /// and the node keeps waiting; it never exits for a bad first snapshot,
     /// not even when preparing it panics.
     fn apply_first(&self, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
-        let (first, sha256, level) = match serve::contained(|| self.prepare_first(snapshot)) {
-            Ok(Ok(prepared)) => prepared,
-            Ok(Err(outcome)) => return outcome,
-            // The hook logged it; the probes and plugins dropped on unwind.
-            Err(_) => return single("INTERNAL", "the apply failed unexpectedly"),
+        let (first, sha256, level) = match self.prepare_within(snapshot) {
+            Ok(prepared) => prepared,
+            Err(outcome) => return outcome,
         };
         let Some(sender) = self.first.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return single("INTERNAL", "the first snapshot was already handed over");
@@ -332,33 +350,73 @@ impl ManagedApply {
         }
     }
 
-    /// Compile, checks and `serve::prepare_first`: the part that runs
-    /// control-plane input, with panics contained.
-    fn prepare_first(
+    /// `prepare_first` on the `first-prepare` thread with V6's deadline (C3
+    /// spec §10.5). On timeout the thread is left to finish and the snapshot
+    /// is NACKed `PREPARE_TIMEOUT` (temporary: the distributor retries it).
+    fn prepare_within(
         &self,
         snapshot: &VerifiedSnapshot,
     ) -> Result<(FirstGeneration, String, Level), ApplyOutcome> {
-        let loaded = (self.load)(&self.bootstrap, &snapshot.payload).map_err(rejected)?;
-        let unavailable = unavailable_capabilities(&loaded.config);
-        if !unavailable.is_empty() {
-            return Err(rejected(unavailable));
+        let mut stuck = self.stuck.lock().unwrap_or_else(|e| e.into_inner());
+        if stuck.as_ref().is_some_and(|thread| !thread.is_finished()) {
+            return Err(single("RELOAD_BUSY", "an earlier prepare has not finished"));
         }
-        // The snapshot's metrics address is ignored, so is its warning.
-        for warning in startup_warnings(&loaded.config)
-            .into_iter()
-            .filter(|w| w.code != METRICS_EXPOSED)
-        {
-            emit(
-                Level::Warn,
-                "config_warning",
-                json!({ "code": warning.code, "pointer": warning.pointer, "message": warning.message }),
-            );
+        *stuck = None;
+        let (tx, rx) = mpsc::channel();
+        let (bootstrap, load, snapshot) = (self.bootstrap.clone(), self.load, snapshot.clone());
+        let thread = std::thread::Builder::new()
+            .name(FIRST_PREPARE_THREAD.into())
+            .spawn(move || {
+                // A late result is dropped with its probe sockets.
+                let _ = tx.send(serve::contained(|| {
+                    prepare_first(&bootstrap, load, &snapshot)
+                }));
+            })
+            .map_err(|_| single("INTERNAL", "cannot start the prepare thread"))?;
+        match rx.recv_timeout(self.prepare_timeout) {
+            Ok(Ok(prepared)) => prepared,
+            // The hook logged it; the probes and plugins dropped on unwind.
+            Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
+                Err(single("INTERNAL", "the apply failed unexpectedly"))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                *stuck = Some(thread);
+                Err(single(
+                    "PREPARE_TIMEOUT",
+                    "preparing the configuration took too long",
+                ))
+            }
         }
-        let level = loaded.config.native.spec.telemetry.log_level.into();
-        let first = serve::prepare_first(loaded.config, self.bootstrap.directory())
-            .map_err(|problem| rejected(vec![problem]))?;
-        Ok((first, loaded.sha256, level))
     }
+}
+
+/// Compile, checks and `serve::prepare_first`: the part that runs
+/// control-plane input, with panics contained by the caller.
+fn prepare_first(
+    bootstrap: &Bootstrap,
+    load: Load,
+    snapshot: &VerifiedSnapshot,
+) -> Result<(FirstGeneration, String, Level), ApplyOutcome> {
+    let loaded = load(bootstrap, &snapshot.payload).map_err(rejected)?;
+    let unavailable = unavailable_capabilities(&loaded.config);
+    if !unavailable.is_empty() {
+        return Err(rejected(unavailable));
+    }
+    // The snapshot's metrics address is ignored, so is its warning.
+    for warning in startup_warnings(&loaded.config)
+        .into_iter()
+        .filter(|w| w.code != METRICS_EXPOSED)
+    {
+        emit(
+            Level::Warn,
+            "config_warning",
+            json!({ "code": warning.code, "pointer": warning.pointer, "message": warning.message }),
+        );
+    }
+    let level = loaded.config.native.spec.telemetry.log_level.into();
+    let first = serve::prepare_first(loaded.config, bootstrap.directory())
+        .map_err(|problem| rejected(vec![problem]))?;
+    Ok((first, loaded.sha256, level))
 }
 
 /// SIGTERM and SIGINT raise `stop`, from startup on. While waiting for the
@@ -509,12 +567,11 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
     // 3. The distribution client, then READY=1: "started" means the process
     // and the admin socket are up; traffic readiness is /health/ready.
     let (first_tx, first_rx) = mpsc::channel::<FirstSnapshot>();
-    let apply = Arc::new(ManagedApply {
-        bootstrap: bootstrap.clone(),
-        load: load_snapshot,
-        reloader: OnceLock::new(),
-        first: Mutex::new(Some(first_tx)),
-    });
+    let apply = Arc::new(ManagedApply::new(
+        bootstrap.clone(),
+        load_snapshot,
+        first_tx,
+    ));
     emit_lifecycle(
         "managed_started",
         json!({
@@ -679,12 +736,7 @@ mod tests {
     #[test]
     fn a_first_snapshot_that_cannot_compile_is_nacked_and_keeps_waiting() {
         let (tx, rx) = mpsc::channel();
-        let apply = ManagedApply {
-            bootstrap: bootstrap(),
-            load: load_snapshot,
-            reloader: OnceLock::new(),
-            first: Mutex::new(Some(tx)),
-        };
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
         let snapshot = verified(b"{\"apiVersion\": 1}");
         assert!(matches!(apply.apply(&snapshot), ApplyOutcome::Rejected(_)));
         assert!(rx.try_recv().is_err());
@@ -737,12 +789,7 @@ mod tests {
         }
         serve::install_panic_hook();
         let (tx, rx) = mpsc::channel();
-        let apply = ManagedApply {
-            bootstrap: bootstrap(),
-            load: panicking_load,
-            reloader: OnceLock::new(),
-            first: Mutex::new(Some(tx)),
-        };
+        let apply = ManagedApply::new(bootstrap(), panicking_load, tx);
         let outcome = apply.apply(&verified(b"{}"));
         let ApplyOutcome::Rejected(errors) = &outcome else {
             child_fail!("a panicking first prepare must be a NACK, got {outcome:?}")
@@ -815,6 +862,59 @@ mod tests {
         );
     }
 
+    /// Released by the test below; the load then refuses the snapshot.
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+
+    fn held_load(_: &Bootstrap, _: &[u8]) -> Result<Loaded, Vec<Problem>> {
+        while !RELEASE.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(vec![Problem::new("INVALID_VALUE", "/spec", "refused")])
+    }
+
+    /// Releases the held load when dropped, so a failing assertion cannot
+    /// leave the abandoned prepare spinning for the rest of the test run.
+    struct Release;
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            RELEASE.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_first_prepare_past_its_deadline_is_nacked_and_blocks_the_next_until_it_ends() {
+        let _release = Release;
+        let (tx, _rx) = mpsc::channel();
+        let mut apply = ManagedApply::new(bootstrap(), held_load, tx);
+        apply.prepare_timeout = Duration::from_millis(200);
+        let code = |outcome: ApplyOutcome| match outcome {
+            ApplyOutcome::Rejected(errors) => errors[0].code.clone(),
+            ApplyOutcome::Applied => "ACK".into(),
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(code(apply.apply(&verified(b"{}"))), "PREPARE_TIMEOUT");
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert_eq!(code(apply.apply(&verified(b"{}"))), "RELOAD_BUSY");
+        RELEASE.store(true, Ordering::SeqCst);
+        let give_up = std::time::Instant::now() + Duration::from_secs(10);
+        while apply
+            .stuck
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| !t.is_finished())
+        {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the released prepare did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(code(apply.apply(&verified(b"{}"))), "INVALID_VALUE");
+        assert!(apply.first.lock().unwrap().is_some(), "still waiting");
+    }
+
     #[test]
     fn snapshot_paths_outside_the_allowed_roots_are_refused_with_their_pointers() {
         let b = bootstrap();
@@ -875,12 +975,7 @@ mod tests {
         mpsc::Receiver<FirstSnapshot>,
     ) {
         let (tx, rx) = mpsc::channel();
-        let apply = Arc::new(ManagedApply {
-            bootstrap: bootstrap(),
-            load: load_snapshot,
-            reloader: OnceLock::new(),
-            first: Mutex::new(Some(tx.clone())),
-        });
+        let apply = Arc::new(ManagedApply::new(bootstrap(), load_snapshot, tx.clone()));
         (apply, tx, rx)
     }
 
