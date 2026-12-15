@@ -19,9 +19,11 @@ use std::time::Duration;
 
 use gateway_config::{CompiledConfig, Problem};
 use gateway_distribution::bootstrap::{self, Bootstrap, BootstrapError};
-use gateway_distribution::client::{self, ClientConfig, ClientHandle};
+use gateway_distribution::client::{self, ClientConfig, ClientHandle, Startup};
+use gateway_distribution::clock::SystemClock;
 use gateway_distribution::identity::{self, IdentityError, now_ms};
 use gateway_distribution::paths::PathPolicy;
+use gateway_distribution::staleness::Staleness;
 use gateway_distribution::{
     Apply, ApplyFailure, ApplyOutcome, EventLevel, Events, ManagedStatus, VerifiedSnapshot,
 };
@@ -526,6 +528,10 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
         identity,
         runtime_version: env!("CARGO_PKG_VERSION").to_string(),
         capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+        // Wired to the cache and the serve gate in a later task.
+        staleness: Arc::new(Staleness::new(SystemClock::shared(), Box::new(|_| {}))),
+        cache: None,
+        startup: Startup::default(),
     };
     let client: Arc<ClientHandle> = match client::spawn(
         config,

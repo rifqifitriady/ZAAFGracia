@@ -22,6 +22,7 @@ use tonic::transport::{Channel, Endpoint};
 
 use crate::backoff::{self, Backoff};
 use crate::bootstrap::Bootstrap;
+use crate::cache::{self, Cache};
 use crate::connector::{HandshakeError, OpenSslConnector, ssl_connector};
 use crate::envelope::{
     self, ApplyFailure, MAX_PAYLOAD_BYTES, PAYLOAD_FORMAT, RevisionKey, VerifiedSnapshot,
@@ -31,6 +32,7 @@ use crate::fence::{self, Fence, GENERATION_CONFLICT};
 use crate::identity::{self, Identity, now_ms};
 use crate::proto::configuration_service_client::ConfigurationServiceClient;
 use crate::proto::{self, ApplyStatus, control_message, node_message};
+use crate::staleness::{Staleness, fresh_at};
 use crate::status::ManagedStatus;
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -91,7 +93,37 @@ pub struct ClientConfig {
     pub runtime_version: String,
     /// The enforced capability list of `/v1/status`.
     pub capabilities: Vec<String>,
+    /// The anchor and limit of C3 §10.6; every received message is contact.
+    pub staleness: Arc<Staleness>,
+    /// `snapshot.v1` is written here after each applied control-plane
+    /// snapshot, before its ACK; `None` with `cache.enabled: false`.
+    pub cache: Option<Arc<Cache>>,
+    pub startup: Startup,
 }
+
+/// What the cache gave startup (C3 spec §10.4).
+#[derive(Debug, Default)]
+pub struct Startup {
+    /// The intact cache's revision: the fencing floor.
+    pub floor: Option<RevisionKey>,
+    /// The servable cache: applied when `wait` ends with no control-plane
+    /// snapshot, or at once after a permanent NACK of its own source.
+    pub cached: Option<VerifiedSnapshot>,
+    pub wait: Duration,
+}
+
+/// NACK codes the distributor retries (C2 D3); they keep the startup wait.
+pub const TEMPORARY: [&str; 3] = ["RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"];
+/// NACK codes of an envelope that never reached fencing: such a snapshot
+/// does not count as arrived (C3 spec §10.4 step 2).
+const ENVELOPE_CODES: [&str; 6] = [
+    envelope::ENVELOPE_INVALID,
+    envelope::PAYLOAD_FORMAT_UNSUPPORTED,
+    envelope::PAYLOAD_TOO_LARGE,
+    envelope::PAYLOAD_DIGEST_MISMATCH,
+    envelope::SECRETS_UNSUPPORTED,
+    envelope::RUNTIME_TOO_OLD,
+];
 
 /// What to do with one received snapshot.
 #[derive(Debug)]
@@ -378,13 +410,16 @@ enum End {
     Failed(String, EventLevel),
     /// Opened, then ended.
     Closed(String, EventLevel),
+    /// The cache now serves: reconnect at once so Hello reports it.
     Reconnect,
+    /// SIGHUP: reconnect at once, and retry a failed cache apply.
+    Retry,
     Shutdown,
 }
 
 fn command_end(command: Option<Command>) -> End {
     match command {
-        Some(Command::Reconnect) => End::Reconnect,
+        Some(Command::Reconnect) => End::Retry,
         Some(Command::Shutdown) | None => End::Shutdown,
     }
 }
@@ -424,7 +459,40 @@ impl ClientHandle {
     }
 }
 
-type Job = (VerifiedSnapshot, oneshot::Sender<ApplyOutcome>);
+/// Where a snapshot handed to the apply thread came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    ControlPlane,
+    Cache,
+}
+
+type Job = (VerifiedSnapshot, Origin, oneshot::Sender<ApplyOutcome>);
+
+/// After an applied control-plane snapshot, on the apply thread and before
+/// the outcome goes back (so the ACK follows the write): `snapshot.v1`. A
+/// failure is logged and counted, never turned into a NACK (C3 §10.2).
+fn record(cache: &Cache, snapshot: &VerifiedSnapshot, status: &ManagedStatus, events: &Events) {
+    let generation = snapshot.revision.generation;
+    match cache.store(snapshot) {
+        Ok(stored_at_ms) => {
+            status.cache_written(generation, stored_at_ms);
+            events(
+                EventLevel::Debug,
+                "cache_written",
+                json!({ "generation": generation, "stored_at_ms": stored_at_ms }),
+            );
+        }
+        Err(error) => {
+            let kind = error.kind().to_string();
+            status.cache_write_failed(now_ms() as i64, &kind);
+            events(
+                EventLevel::Error,
+                "cache_write_failed",
+                json!({ "io": kind }),
+            );
+        }
+    }
+}
 
 /// Starts the `managed-apply` and `managed-client` threads.
 pub fn spawn(
@@ -444,24 +512,44 @@ pub(crate) fn spawn_with(
     timing: Timing,
 ) -> std::io::Result<ClientHandle> {
     let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<Job>();
+    let cache = config.cache.clone();
+    let (apply_status, apply_events) = (Arc::clone(&status), Arc::clone(&events));
     // Ends when the client thread drops `jobs_tx` and no apply is running.
     let applier = std::thread::Builder::new()
         .name(APPLY_THREAD.into())
         .spawn(move || {
-            while let Ok((snapshot, reply)) = jobs_rx.recv() {
-                let _ = reply.send(run_apply(apply.as_ref(), &snapshot));
+            while let Ok((snapshot, origin, reply)) = jobs_rx.recv() {
+                let outcome = run_apply(apply.as_ref(), &snapshot);
+                if let (ApplyOutcome::Applied, Origin::ControlPlane, Some(cache)) =
+                    (&outcome, origin, &cache)
+                {
+                    record(cache, &snapshot, &apply_status, &apply_events);
+                }
+                let _ = reply.send(outcome);
             }
         })?;
     let (commands, mut commands_rx) = mpsc::unbounded_channel();
     let client = std::thread::Builder::new()
         .name(CLIENT_THREAD.into())
         .spawn(move || {
+            let mut config = config;
+            let startup = std::mem::take(&mut config.startup);
             let mut client = Client {
                 fencing: Fencing::new(
                     &config.identity.node_id,
                     config.capabilities.clone(),
                     &config.runtime_version,
-                ),
+                )
+                .with_floor(startup.floor),
+                fallback: match startup.cached {
+                    Some(snapshot) => Fallback::Waiting {
+                        snapshot,
+                        deadline: Instant::now() + startup.wait,
+                        held: false,
+                        early: false,
+                    },
+                    None => Fallback::None,
+                },
                 config,
                 trust: Vec::new(),
                 events,
@@ -511,14 +599,73 @@ pub(crate) fn spawn_with(
 struct Attempt {
     deployment_set_id: String,
     revision: RevisionKey,
+    max_stale_seconds: u64,
+    origin: Origin,
 }
 
 impl Attempt {
-    fn of(verified: &VerifiedSnapshot) -> Self {
+    fn of(verified: &VerifiedSnapshot, origin: Origin) -> Self {
         Self {
             deployment_set_id: verified.deployment_set_id.clone(),
             revision: verified.revision.clone(),
+            max_stale_seconds: verified.max_stale_seconds,
+            origin,
         }
+    }
+}
+
+/// The cache fallback of C3 spec §10.4 steps 2–4.
+enum Fallback {
+    /// No servable cache, the cache was used, or another source ruled it out.
+    None,
+    /// The servable cache, applied at `deadline` unless a control-plane
+    /// snapshot arrived (`held` while it applies). `early`: a permanent
+    /// NACK of its own source moved the deadline to now.
+    Waiting {
+        snapshot: VerifiedSnapshot,
+        deadline: Instant,
+        held: bool,
+        early: bool,
+    },
+    /// Handed to the apply thread; kept for a SIGHUP retry.
+    Applying(VerifiedSnapshot),
+    /// Its apply failed; SIGHUP retries it while nothing serves.
+    Failed(VerifiedSnapshot),
+}
+
+impl Fallback {
+    fn source(&self) -> Option<&str> {
+        match self {
+            Fallback::Waiting { snapshot, .. } => Some(&snapshot.revision.source_id),
+            _ => None,
+        }
+    }
+
+    /// A permanent NACK of the cache's own source: serve it now.
+    fn now(&mut self) {
+        if let Fallback::Waiting {
+            deadline,
+            held,
+            early,
+            ..
+        } = self
+        {
+            *deadline = Instant::now();
+            *held = false;
+            *early = true;
+        }
+    }
+}
+
+/// Resolves when the cache is due; never while an apply is pending.
+async fn fallback_due(fallback: &Fallback, pending: bool) {
+    match fallback {
+        Fallback::Waiting {
+            deadline,
+            held: false,
+            ..
+        } if !pending => tokio::time::sleep_until((*deadline).into()).await,
+        _ => std::future::pending().await,
     }
 }
 
@@ -567,6 +714,7 @@ struct Client {
     stream_id: u64,
     /// When the current stream's Hello was answered; `None` between streams.
     opened: Option<Instant>,
+    fallback: Fallback,
 }
 
 impl Client {
@@ -604,7 +752,10 @@ impl Client {
             let (end, open_for) = self.stream(commands).await;
             let (reason, level) = match end {
                 End::Shutdown => return,
-                End::Reconnect => {
+                End::Reconnect | End::Retry => {
+                    if matches!(end, End::Retry) {
+                        self.retry_cache();
+                    }
                     self.backoff.reset();
                     self.status.disconnected("reconnect requested", now_ms());
                     continue;
@@ -669,15 +820,18 @@ impl Client {
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         loop {
+            let busy = self.pending.is_some();
             tokio::select! {
                 _ = &mut sleep => return true,
                 outcome = next_outcome(&mut self.pending) => {
                     let pending = self.pending.take().expect("an apply was pending");
                     let _ = self.finish(&pending.attempt, &outcome, None);
                 }
+                _ = fallback_due(&self.fallback, busy) => self.use_cache(),
                 command = commands.recv() => match command {
                     Some(Command::Reconnect) => {
                         self.backoff.reset();
+                        self.retry_cache();
                         return true;
                     }
                     Some(Command::Shutdown) | None => return false,
@@ -739,9 +893,26 @@ impl Client {
                 json!({ "serial": self.config.identity.serial }),
             );
         }
-        let open = tokio::select! {
-            open = self.open() => open,
-            command = commands.recv() => return (command_end(command), Duration::ZERO),
+        let dial = match self.dial() {
+            Ok(dial) => dial,
+            Err(end) => return (end, Duration::ZERO),
+        };
+        let opening = open(dial);
+        tokio::pin!(opening);
+        // The cache may come due, and its apply end, while connecting.
+        let open = loop {
+            let busy = self.pending.is_some();
+            tokio::select! {
+                open = &mut opening => break open,
+                command = commands.recv() => return (command_end(command), Duration::ZERO),
+                outcome = next_outcome(&mut self.pending) => {
+                    let pending = self.pending.take().expect("an apply was pending");
+                    if let Err(end) = self.finish(&pending.attempt, &outcome, None) {
+                        return (end, Duration::ZERO);
+                    }
+                }
+                _ = fallback_due(&self.fallback, busy) => self.use_cache(),
+            }
         };
         let open = match open {
             Ok(open) => open,
@@ -763,9 +934,10 @@ impl Client {
         (end, open_for)
     }
 
-    /// TLS from the current identity and trust, the channel, then `Connect`
-    /// with Hello queued as the first message.
-    async fn open(&self) -> Result<Open, End> {
+    /// TLS from the current identity and trust, the endpoint and Hello:
+    /// everything `open` needs, owned, so the client stays free while it
+    /// connects.
+    fn dial(&self) -> Result<Dial, End> {
         let tls = ssl_connector(
             &self.config.identity.chain,
             &self.config.identity.key,
@@ -775,49 +947,102 @@ impl Client {
         let connector = OpenSslConnector::new(tls, &self.config.bootstrap.server_name);
         let endpoint = Endpoint::from_shared(self.config.bootstrap.endpoint.clone())
             .map_err(|_| End::Failed("ENDPOINT_INVALID".into(), EventLevel::Error))?;
-        let channel =
-            match tokio::time::timeout(CHANNEL_TIMEOUT, endpoint.connect_with_connector(connector))
-                .await
-            {
-                Ok(Ok(channel)) => channel,
-                Ok(Err(error)) => {
-                    return Err(End::Failed(
-                        format!("CONNECT_FAILED {}", error_kind(&error)),
-                        EventLevel::Warn,
-                    ));
-                }
-                Err(_) => {
-                    return Err(End::Failed(
-                        "CONNECT_FAILED timeout".into(),
-                        EventLevel::Warn,
-                    ));
-                }
-            };
-        let mut rpc = ConfigurationServiceClient::new(channel)
-            .max_decoding_message_size(DECODE_CAP)
-            .max_encoding_message_size(ENCODE_CAP);
-        let (tx, rx) = mpsc::channel::<proto::NodeMessage>(OUTBOUND);
-        let _ = tx.try_send(self.fencing.hello());
-        let inbound = match tokio::time::timeout(
-            self.timing.idle,
-            rpc.connect(ReceiverStream::new(rx)),
-        )
-        .await
-        {
-            Ok(Ok(response)) => response.into_inner(),
-            Ok(Err(status)) => return Err(End::Failed(describe(&status), level_of(&status))),
-            Err(_) => {
-                return Err(End::Failed(
-                    "UNAVAILABLE no answer to Hello".into(),
-                    EventLevel::Warn,
-                ));
-            }
-        };
-        Ok(Open {
-            _rpc: rpc,
-            inbound,
-            tx,
+        Ok(Dial {
+            connector,
+            endpoint,
+            hello: self.fencing.hello(),
+            idle: self.timing.idle,
         })
+    }
+
+    /// Applies the servable cache through the first-snapshot path, on the
+    /// apply thread like any snapshot (C3 spec §10.4 step 3). No ACK.
+    fn use_cache(&mut self) {
+        let Fallback::Waiting {
+            snapshot, early, ..
+        } = std::mem::replace(&mut self.fallback, Fallback::None)
+        else {
+            return;
+        };
+        if !early {
+            (self.events)(
+                EventLevel::Info,
+                "startup_wait_expired",
+                json!({ "generation": snapshot.revision.generation }),
+            );
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let attempt = Attempt::of(&snapshot, Origin::Cache);
+        if self
+            .jobs
+            .send((snapshot.clone(), Origin::Cache, reply_tx))
+            .is_err()
+        {
+            self.fallback = Fallback::Failed(snapshot);
+            return;
+        }
+        self.fallback = Fallback::Applying(snapshot);
+        // Stream 0 never exists: no result goes to the control plane.
+        self.pending = Some(Pending {
+            attempt,
+            outcome: reply_rx,
+            stream_id: 0,
+        });
+    }
+
+    /// SIGHUP while nothing serves: a failed cache apply is tried again,
+    /// if the cache is still fresh (C3 spec §10.4 step 4).
+    fn retry_cache(&mut self) {
+        if self.fencing.is_serving() {
+            return;
+        }
+        let Fallback::Failed(snapshot) = std::mem::replace(&mut self.fallback, Fallback::None)
+        else {
+            return;
+        };
+        let contact = self.config.staleness.last_contact_wall_ms().unwrap_or(0);
+        if !fresh_at(contact, now_ms() as i64, snapshot.max_stale_seconds) {
+            (self.events)(
+                EventLevel::Warn,
+                "cache_rejected",
+                json!({ "file": cache::SNAPSHOT_FILE, "reason": "stale" }),
+            );
+            return;
+        }
+        self.fallback = Fallback::Waiting {
+            snapshot,
+            deadline: Instant::now(),
+            held: false,
+            early: true,
+        };
+    }
+
+    /// A control-plane snapshot that passed the envelope arrived: one from
+    /// the cache's own source holds the fallback while it applies; one from
+    /// another source rules the cache out (fencing row 2a).
+    fn arrived(&mut self, source: &str) {
+        match self.fallback.source() {
+            Some(cached) if cached == source => {
+                if let Fallback::Waiting { held, .. } = &mut self.fallback {
+                    *held = true;
+                }
+            }
+            Some(_) => self.fallback = Fallback::None,
+            None => {}
+        }
+    }
+
+    /// A NACK of an arrived control-plane snapshot from the cache's source:
+    /// temporary codes keep waiting until the deadline, any other code
+    /// serves the cache now (C3 spec §10.4 step 3b).
+    fn refused(&mut self, codes: &[&str]) {
+        if codes.iter().all(|c| TEMPORARY.contains(c)) {
+            if let Fallback::Waiting { held, .. } = &mut self.fallback {
+                *held = false;
+            }
+        } else {
+            self.fallback.now();
+        }
     }
 
     /// The open stream: snapshots in, results and heartbeats out. Ends only
@@ -845,9 +1070,14 @@ impl Client {
         // sends one); only the newest is kept.
         let mut queued: Option<proto::Snapshot> = None;
         loop {
+            let busy = self.pending.is_some();
             tokio::select! {
                 message = inbound.message() => {
                     idle = tokio::time::Instant::now() + idle_for;
+                    if matches!(message, Ok(Some(_))) {
+                        // C3 §10.6: any message on an answered stream is contact.
+                        self.config.staleness.contact();
+                    }
                     match message {
                         Ok(Some(proto::ControlMessage { payload: Some(control_message::Payload::Snapshot(snapshot)) })) => {
                             if self.pending.is_some() {
@@ -870,6 +1100,7 @@ impl Client {
                         self.handle(snapshot, &tx, stream_id)?;
                     }
                 }
+                _ = fallback_due(&self.fallback, busy) => self.use_cache(),
                 _ = beat.tick() => {
                     heartbeat += 1;
                     send(&tx, proto::NodeMessage {
@@ -891,15 +1122,34 @@ impl Client {
         tx: &mpsc::Sender<proto::NodeMessage>,
         stream_id: u64,
     ) -> Result<(), End> {
+        let source = snapshot
+            .revision
+            .as_ref()
+            .map(|r| r.source_id.clone())
+            .unwrap_or_default();
         match self.fencing.on_snapshot(snapshot, &self.events) {
             Step::Reply(reply) => {
+                let codes: Vec<&str> = reply.errors.iter().map(|e| e.code.as_str()).collect();
+                let reached_fencing = !codes.iter().any(|c| ENVELOPE_CODES.contains(c));
+                if reply.status == ApplyStatus::Nack as i32 && reached_fencing {
+                    self.arrived(&source);
+                    self.refused(&codes);
+                } else if reply.status == ApplyStatus::Ack as i32 {
+                    // A duplicate: the control plane confirms what serves.
+                    self.status.confirm_active();
+                }
                 self.report(&reply);
                 send(tx, apply_message(reply))
             }
             Step::Apply(verified) => {
+                self.arrived(&source);
                 let (reply_tx, reply_rx) = oneshot::channel();
-                let attempt = Attempt::of(&verified);
-                if self.jobs.send((verified, reply_tx)).is_err() {
+                let attempt = Attempt::of(&verified, Origin::ControlPlane);
+                if self
+                    .jobs
+                    .send((verified, Origin::ControlPlane, reply_tx))
+                    .is_err()
+                {
                     let failure = vec![ApplyFailure::new(
                         "INTERNAL",
                         "",
@@ -927,15 +1177,61 @@ impl Client {
         outcome: &ApplyOutcome,
         tx: Option<&mpsc::Sender<proto::NodeMessage>>,
     ) -> Result<(), End> {
+        if attempt.origin == Origin::Cache {
+            return self.finish_cached(attempt, outcome);
+        }
         let reply = self.fencing.on_outcome(&attempt.revision, outcome);
-        if matches!(outcome, ApplyOutcome::Applied) {
-            self.status
-                .set_active(&attempt.deployment_set_id, &attempt.revision);
+        match outcome {
+            ApplyOutcome::Applied => {
+                self.fallback = Fallback::None;
+                self.config.staleness.set_limit(attempt.max_stale_seconds);
+                self.status
+                    .set_active(&attempt.deployment_set_id, &attempt.revision);
+            }
+            ApplyOutcome::Rejected(errors) => {
+                let codes: Vec<&str> = errors.iter().map(|e| e.code.as_str()).collect();
+                self.refused(&codes);
+            }
         }
         self.report(&reply);
         match tx {
             Some(tx) => send(tx, apply_message(reply)),
             None => Ok(()),
+        }
+    }
+
+    /// The cache's own outcome: no ApplyResult. Applied: the node serves
+    /// it as `active_from_cache` and reconnects at once, so the next Hello
+    /// reports it (C3 spec §10.4 step 3). Failed: logged, kept for SIGHUP.
+    fn finish_cached(&mut self, attempt: &Attempt, outcome: &ApplyOutcome) -> Result<(), End> {
+        let Fallback::Applying(snapshot) = std::mem::replace(&mut self.fallback, Fallback::None)
+        else {
+            return Ok(());
+        };
+        match outcome {
+            ApplyOutcome::Applied => {
+                let _ = self.fencing.on_outcome(&attempt.revision, outcome);
+                self.config.staleness.set_limit(attempt.max_stale_seconds);
+                self.status
+                    .set_active_from_cache(&attempt.deployment_set_id, &attempt.revision);
+                (self.events)(
+                    EventLevel::Info,
+                    "cache_applied",
+                    json!({ "generation": attempt.revision.generation }),
+                );
+                Err(End::Reconnect)
+            }
+            ApplyOutcome::Rejected(errors) => {
+                let codes: Vec<&str> = errors.iter().map(|e| e.code.as_str()).collect();
+                self.status.cache_apply_failed(now_ms() as i64);
+                (self.events)(
+                    EventLevel::Error,
+                    "cache_apply_failed",
+                    json!({ "error_codes": codes }),
+                );
+                self.fallback = Fallback::Failed(snapshot);
+                Ok(())
+            }
         }
     }
 
@@ -960,6 +1256,62 @@ impl Client {
             json!({ "snapshot_id": reply.attempted_snapshot_id, "status": if ack { "ack" } else { "nack" }, "error_codes": codes }),
         );
     }
+}
+
+/// What `open` needs, taken from the client before the connect starts.
+struct Dial {
+    connector: OpenSslConnector,
+    endpoint: Endpoint,
+    hello: proto::NodeMessage,
+    idle: Duration,
+}
+
+/// The channel, then `Connect` with Hello queued as the first message.
+async fn open(dial: Dial) -> Result<Open, End> {
+    let Dial {
+        connector,
+        endpoint,
+        hello,
+        idle,
+    } = dial;
+    let channel =
+        match tokio::time::timeout(CHANNEL_TIMEOUT, endpoint.connect_with_connector(connector))
+            .await
+        {
+            Ok(Ok(channel)) => channel,
+            Ok(Err(error)) => {
+                return Err(End::Failed(
+                    format!("CONNECT_FAILED {}", error_kind(&error)),
+                    EventLevel::Warn,
+                ));
+            }
+            Err(_) => {
+                return Err(End::Failed(
+                    "CONNECT_FAILED timeout".into(),
+                    EventLevel::Warn,
+                ));
+            }
+        };
+    let mut rpc = ConfigurationServiceClient::new(channel)
+        .max_decoding_message_size(DECODE_CAP)
+        .max_encoding_message_size(ENCODE_CAP);
+    let (tx, rx) = mpsc::channel::<proto::NodeMessage>(OUTBOUND);
+    let _ = tx.try_send(hello);
+    let inbound = match tokio::time::timeout(idle, rpc.connect(ReceiverStream::new(rx))).await {
+        Ok(Ok(response)) => response.into_inner(),
+        Ok(Err(status)) => return Err(End::Failed(describe(&status), level_of(&status))),
+        Err(_) => {
+            return Err(End::Failed(
+                "UNAVAILABLE no answer to Hello".into(),
+                EventLevel::Warn,
+            ));
+        }
+    };
+    Ok(Open {
+        _rpc: rpc,
+        inbound,
+        tx,
+    })
 }
 
 /// Queues `message` without waiting; a full or closed queue ends the stream.
@@ -1403,6 +1755,7 @@ mod tests {
         gate: Arc<Gate>,
         called: mpsc::UnboundedReceiver<String>,
         release: std::sync::mpsc::Sender<ApplyOutcome>,
+        staleness: Arc<Staleness>,
     }
 
     impl Node {
@@ -1467,6 +1820,45 @@ mod tests {
         panics: Option<Panics>,
         timing: Timing,
     ) -> Node {
+        start_full(label, cp, ca, panics, timing, |_| {
+            (None, Startup::default())
+        })
+    }
+
+    /// A cache in `<dir>/cache` for `edge-1`.
+    fn cache_in(dir: &Path) -> Arc<Cache> {
+        let (events, _) = events();
+        Arc::new(
+            Cache::open(
+                &dir.join("cache"),
+                "edge-1",
+                "0.2.0",
+                vec!["routing".into(), "managed".into()],
+                crate::clock::SystemClock::shared(),
+                events,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The servable cache holds generation 7 (`snap(7)`'s payload).
+    fn cached_seven(wait: Duration) -> Startup {
+        let cached = verify_ok_at(1, 7, br#"{"generation":7}"#);
+        Startup {
+            floor: Some(cached.revision.clone()),
+            cached: Some(cached),
+            wait,
+        }
+    }
+
+    fn start_full(
+        label: &str,
+        cp: &FakeCp,
+        ca: Ca,
+        panics: Option<Panics>,
+        timing: Timing,
+        setup: impl FnOnce(&Path) -> (Option<Arc<Cache>>, Startup),
+    ) -> Node {
         let dir = testpki::dir(label);
         write_identity(&dir, &ca, "edge-1", 2);
         std::fs::write(dir.join("ca.pem"), ca.cert.to_pem().unwrap()).unwrap();
@@ -1489,11 +1881,19 @@ mod tests {
             running: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
         });
+        let staleness = Arc::new(Staleness::new(
+            crate::clock::SystemClock::shared(),
+            Box::new(|_| {}),
+        ));
+        let (cache, startup) = setup(&dir);
         let config = ClientConfig {
             bootstrap,
             identity,
             runtime_version: "0.2.0".into(),
             capabilities: vec!["routing".into(), "managed".into()],
+            staleness: Arc::clone(&staleness),
+            cache,
+            startup,
         };
         let handle = spawn_with(
             config,
@@ -1512,6 +1912,7 @@ mod tests {
             gate,
             called,
             release,
+            staleness,
         }
     }
 
@@ -1687,6 +2088,181 @@ mod tests {
         assert!(asked.elapsed() < Duration::from_millis(500));
         let hello = cp.hello(third).await;
         assert_eq!(hello.active_revision.unwrap().generation, 1);
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    // ---- C3: startup wait, cache fallback, cache writes, contact ----
+
+    fn rejected(code: &str) -> ApplyOutcome {
+        ApplyOutcome::Rejected(vec![ApplyFailure::new(code, "", "refused")])
+    }
+
+    #[tokio::test]
+    async fn the_cache_serves_when_the_wait_ends_and_the_control_plane_confirms_it() {
+        let ca = testpki::ca_named("cache CA 1");
+        let mut cp = FakeCp::start(&ca).await;
+        let mut node = start_full("cache-wait", &cp, ca, None, fast(), |_| {
+            (None, cached_seven(Duration::from_millis(300)))
+        });
+        let (first, _) = cp.opened().await;
+        assert!(
+            cp.hello(first).await.active_revision.is_none(),
+            "the floor is not reported"
+        );
+        let started = Instant::now();
+        assert_eq!(node.called().await, id(7));
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        node.event("startup_wait_expired", |f| f["generation"] == 7)
+            .await;
+        node.release.send(ApplyOutcome::Applied).unwrap();
+        node.event("cache_applied", |f| f["generation"] == 7).await;
+        assert_eq!(node.status.to_json()["state"], "active_from_cache");
+        assert_eq!(
+            node.status.apply_ack.load(Ordering::Relaxed),
+            0,
+            "no ACK for the cache"
+        );
+
+        // It reconnects at once; the new Hello reports the cached revision,
+        // and the control plane's resend is a duplicate: ACK, no re-apply.
+        let (second, _) = cp.opened().await;
+        assert_eq!(
+            cp.hello(second).await.active_revision.unwrap().generation,
+            7
+        );
+        cp.send(snap(7));
+        let ack = cp.apply_result(second).await;
+        assert_eq!(ack.status, ApplyStatus::Ack as i32);
+        assert!(node.called.try_recv().is_err());
+        assert_eq!(node.status.to_json()["state"], "active");
+        assert!(
+            node.staleness.last_contact_wall_ms().is_some(),
+            "a message is contact"
+        );
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_in_time_is_applied_and_cached_and_the_cache_is_not_used() {
+        let ca = testpki::ca_named("cache CA 2");
+        let mut cp = FakeCp::start(&ca).await;
+        let mut node = start_full("cache-in-time", &cp, ca, None, fast(), |dir| {
+            (
+                Some(cache_in(dir)),
+                cached_seven(Duration::from_millis(300)),
+            )
+        });
+        let (stream, _) = cp.opened().await;
+        cp.hello(stream).await;
+        let mut eight = snap(8);
+        if let Some(control_message::Payload::Snapshot(s)) = eight.payload.as_mut() {
+            s.max_stale_seconds = 1800;
+        }
+        cp.send(eight);
+        assert_eq!(node.called().await, id(8));
+        // Held past the deadline: the cache must not start meanwhile.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        node.release.send(ApplyOutcome::Applied).unwrap();
+        assert_eq!(
+            cp.apply_result(stream).await.status,
+            ApplyStatus::Ack as i32
+        );
+        assert!(cp.quiet_for(stream, Duration::from_millis(400)).await);
+        assert!(node.called.try_recv().is_err(), "the cache was applied");
+        assert_eq!(node.staleness.limit_seconds(), 1800);
+        let status = node.status.to_json();
+        assert_eq!(status["state"], "active");
+        assert_eq!(node.status.cache_writes_ok.load(Ordering::Relaxed), 1);
+        let load = cache_in(&node.dir).load();
+        assert_eq!(
+            load.revision.unwrap().generation,
+            8,
+            "written before the ACK"
+        );
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn a_permanent_nack_of_the_same_source_serves_the_cache_at_once() {
+        let ca = testpki::ca_named("cache CA 3");
+        let mut cp = FakeCp::start(&ca).await;
+        let mut node = start_full("cache-stale-cp", &cp, ca, None, fast(), |_| {
+            (None, cached_seven(Duration::from_secs(60)))
+        });
+        let (stream, _) = cp.opened().await;
+        cp.hello(stream).await;
+        cp.send(snap(6));
+        let nack = cp.apply_result(stream).await;
+        assert_eq!(nack.errors[0].code, fence::GENERATION_STALE);
+        assert_eq!(node.called().await, id(7), "long before the 60 s wait");
+        node.release.send(ApplyOutcome::Applied).unwrap();
+        let (second, _) = cp.opened().await;
+        assert_eq!(
+            cp.hello(second).await.active_revision.unwrap().generation,
+            7
+        );
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn a_temporary_nack_keeps_waiting_and_another_source_rules_the_cache_out() {
+        let ca = testpki::ca_named("cache CA 4");
+        let mut cp = FakeCp::start(&ca).await;
+        let mut node = start_full("cache-moved", &cp, ca, None, fast(), |_| {
+            (None, cached_seven(Duration::from_millis(400)))
+        });
+        let (stream, _) = cp.opened().await;
+        cp.hello(stream).await;
+        // Same source, temporary NACK: the cache still waits for its deadline.
+        cp.send(snap(8));
+        assert_eq!(node.called().await, id(8));
+        node.release.send(rejected("RELOAD_BUSY")).unwrap();
+        assert_eq!(
+            cp.apply_result(stream).await.status,
+            ApplyStatus::Nack as i32
+        );
+        // Another source arrives before the deadline: the cache is out.
+        cp.send(proto::ControlMessage {
+            payload: Some(control_message::Payload::Snapshot(tests::other_set(1, 1))),
+        });
+        assert_eq!(node.called().await, format!("{}/1/1", tests::OTHER_SET));
+        node.event("source_changed", |_| true).await;
+        node.release.send(rejected("TLS_UNAVAILABLE")).unwrap();
+        assert_eq!(
+            cp.apply_result(stream).await.status,
+            ApplyStatus::Nack as i32
+        );
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            node.called.try_recv().is_err(),
+            "the old set's cache was used"
+        );
+        assert_eq!(node.status.to_json()["state"], "waiting_for_snapshot");
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn a_failed_cache_apply_is_retried_on_sighup() {
+        let ca = testpki::ca_named("cache CA 5");
+        let mut cp = FakeCp::start(&ca).await;
+        let mut node = start_full("cache-retry", &cp, ca, None, fast(), |_| {
+            (None, cached_seven(Duration::ZERO))
+        });
+        assert_eq!(node.called().await, id(7));
+        node.release.send(rejected("TLS_UNAVAILABLE")).unwrap();
+        let (_, failed) = node
+            .event("cache_apply_failed", |f| {
+                f["error_codes"][0] == "TLS_UNAVAILABLE"
+            })
+            .await;
+        assert_eq!(failed["error_codes"].as_array().unwrap().len(), 1);
+        assert_eq!(node.status.to_json()["state"], "waiting_for_snapshot");
+        node.handle.reconnect_now();
+        assert_eq!(node.called().await, id(7));
+        node.release.send(ApplyOutcome::Applied).unwrap();
+        node.event("cache_applied", |_| true).await;
+        assert_eq!(node.status.to_json()["state"], "active_from_cache");
+        let _ = cp.opened().await;
         assert!(node.handle.shutdown(Duration::from_secs(1)));
     }
 

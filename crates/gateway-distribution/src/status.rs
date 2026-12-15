@@ -224,6 +224,12 @@ impl ManagedStatus {
         self.activate(deployment_set_id, revision, Source::ControlPlane);
     }
 
+    /// The control plane ACKed the serving revision as a duplicate:
+    /// `active_from_cache` becomes `active`.
+    pub fn confirm_active(&self) {
+        self.lock().from_cache = false;
+    }
+
     /// The cached revision is active, unconfirmed: `active_from_cache`.
     pub fn set_active_from_cache(&self, deployment_set_id: &str, revision: &RevisionKey) {
         self.activate(deployment_set_id, revision, Source::Cache);
