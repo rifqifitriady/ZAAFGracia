@@ -779,33 +779,56 @@ fn ip_access_admits_by_deny_then_allow() {
     doc["spec"]["policies"] = json!([
         ip_access("office", &["203.0.113.0/24"], &["203.0.113.66"]),
         ip_access("open", &[], &["198.51.100.0/24"]),
+        ip_access("lan", &["127.0.0.0/8"], &[]),
     ]);
-    doc["spec"]["routes"][0]["policy_ids"] = json!(["office", "open"]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["office", "open", "lan"]);
     let compiled = compile(&doc).unwrap();
-    let [office, open] = [
+    let [office, open, lan] = [
         &compiled.routes[0].ip_access[0],
         &compiled.routes[0].ip_access[1],
+        &compiled.routes[0].ip_access[2],
     ];
     let ip = |s: &str| Some(s.parse().unwrap());
-    assert!(office.admits(ip("203.0.113.7"), false));
-    assert!(office.admits(ip("::ffff:203.0.113.7"), false));
-    assert!(!office.admits(ip("203.0.113.66"), false), "deny wins");
-    assert!(!office.admits(ip("198.51.100.1"), false));
-    assert!(
-        !office.admits(ip("203.0.113.7"), true),
-        "a fallback client never matches allow"
-    );
-    assert!(!office.admits(None, false), "no client IP is refused");
-    assert!(
-        open.admits(ip("192.0.2.1"), false),
-        "empty allow admits everyone not denied"
-    );
-    assert!(
-        open.admits(ip("192.0.2.1"), true),
-        "a fallback client is still checked against deny only"
-    );
-    assert!(!open.admits(ip("198.51.100.9"), true));
-    assert!(!open.admits(None, false));
+    // Not a fallback: deny wins, then allow; an empty allow admits everyone
+    // not denied.
+    for (policy, client, admitted) in [
+        (office, "203.0.113.7", true),
+        (office, "::ffff:203.0.113.7", true),
+        (office, "203.0.113.66", false),
+        (office, "198.51.100.1", false),
+        (open, "192.0.2.1", true),
+        (open, "203.0.113.7", true),
+        (open, "198.51.100.9", false),
+        (open, "::ffff:198.51.100.9", false),
+        (lan, "127.0.0.1", true),
+        (lan, "192.0.2.1", false),
+    ] {
+        assert_eq!(
+            policy.admits(ip(client), false),
+            admitted,
+            "{} {client}",
+            policy.id
+        );
+    }
+    // A fallback client is refused by every policy (allow only, deny only,
+    // allow and deny), whatever its address. No client IP is refused too.
+    for policy in [office, open, lan] {
+        for client in [
+            "203.0.113.7",
+            "203.0.113.66",
+            "198.51.100.9",
+            "192.0.2.1",
+            "127.0.0.1",
+        ] {
+            assert!(
+                !policy.admits(ip(client), true),
+                "{} fallback {client}",
+                policy.id
+            );
+        }
+        assert!(!policy.admits(None, false), "{} no client IP", policy.id);
+        assert!(!policy.admits(None, true), "{} no client IP", policy.id);
+    }
 }
 
 fn cors_policy(id: &str, origins: &[&str], credentials: bool) -> Value {

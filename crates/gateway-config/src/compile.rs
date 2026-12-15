@@ -68,18 +68,19 @@ pub struct CompiledIpAccess {
 }
 
 impl CompiledIpAccess {
-    /// Whether the policy admits `client` (spec §2.6). `fallback` marks a
-    /// client that is the trusted peer itself because its forwarding chain
-    /// could not be used: it never matches `allow`, but `deny` still
-    /// applies. A request without a client IP (non-IP socket) is refused.
+    /// Whether the policy admits `client` (spec §2.6): deny wins, then a
+    /// non-empty `allow` must hold the client. `fallback` marks a client
+    /// that is the trusted peer itself because its forwarding chain could
+    /// not be used; like a request without a client IP (non-IP socket), it
+    /// is refused by every policy, deny-only included.
     pub fn admits(&self, client: Option<IpAddr>, fallback: bool) -> bool {
-        let Some(client) = client else {
-            return false;
-        };
-        if self.deny.contains(client) {
-            return false;
+        match client {
+            Some(client) if !fallback => {
+                !self.deny.contains(client)
+                    && (self.allow.is_empty() || self.allow.contains(client))
+            }
+            _ => false,
         }
-        self.allow.is_empty() || (!fallback && self.allow.contains(client))
     }
 }
 
