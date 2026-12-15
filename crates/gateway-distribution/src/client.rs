@@ -2143,6 +2143,9 @@ mod tests {
     async fn the_cache_serves_when_the_wait_ends_and_the_control_plane_confirms_it() {
         let ca = testpki::ca_named("cache CA 1");
         let mut cp = FakeCp::start(&ca).await;
+        // Taken before the client starts its 300 ms wait: a lower bound
+        // that a slow connect cannot break.
+        let started = Instant::now();
         let mut node = start_full("cache-wait", &cp, ca, None, fast(), |_| {
             (None, cached_seven(Duration::from_millis(300)))
         });
@@ -2151,9 +2154,8 @@ mod tests {
             cp.hello(first).await.active_revision.is_none(),
             "the floor is not reported"
         );
-        let started = Instant::now();
         assert_eq!(node.called().await, id(7));
-        assert!(started.elapsed() >= Duration::from_millis(250));
+        assert!(started.elapsed() >= Duration::from_millis(300));
         node.event("startup_wait_expired", |f| f["generation"] == 7)
             .await;
         node.release.send(ApplyOutcome::Applied).unwrap();
@@ -2246,12 +2248,26 @@ mod tests {
         assert!(node.handle.shutdown(Duration::from_secs(1)));
     }
 
+    /// The wait of the two tests below: long enough that connect, Hello and
+    /// a NACK round trip always finish before it, even on a loaded runner.
+    const LONG_WAIT: Duration = Duration::from_secs(5);
+
+    /// `fast()`, but a silent control plane does not end the stream.
+    fn patient() -> Timing {
+        Timing {
+            idle: Duration::from_secs(30),
+            ..fast()
+        }
+    }
+
     #[tokio::test]
-    async fn a_temporary_nack_keeps_waiting_and_another_source_rules_the_cache_out() {
+    async fn a_temporary_nack_keeps_waiting_until_the_deadline() {
         let ca = testpki::ca_named("cache CA 4");
         let mut cp = FakeCp::start(&ca).await;
-        let mut node = start_full("cache-moved", &cp, ca, None, fast(), |_| {
-            (None, cached_seven(Duration::from_millis(400)))
+        // Taken before the client starts its wait (a lower bound).
+        let started = Instant::now();
+        let mut node = start_full("cache-temporary", &cp, ca, None, patient(), |_| {
+            (None, cached_seven(LONG_WAIT))
         });
         let (stream, _) = cp.opened().await;
         cp.hello(stream).await;
@@ -2263,18 +2279,48 @@ mod tests {
             cp.apply_result(stream).await.status,
             ApplyStatus::Nack as i32
         );
-        // Another source arrives before the deadline: the cache is out.
-        cp.send(proto::ControlMessage {
-            payload: Some(control_message::Payload::Snapshot(tests::other_set(1, 1))),
+        // Served at the deadline, not at once (a permanent code would), and
+        // not dropped.
+        assert_eq!(node.called().await, id(7));
+        assert!(started.elapsed() >= LONG_WAIT, "served before the deadline");
+        let (_, expired) = node.event("startup_wait_expired", |_| true).await;
+        assert_eq!(expired["generation"], 7);
+        node.release.send(ApplyOutcome::Applied).unwrap();
+        node.event("cache_applied", |f| f["generation"] == 7).await;
+        assert_eq!(node.status.to_json()["state"], "active_from_cache");
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn another_source_during_the_wait_rules_the_cache_out() {
+        let ca = testpki::ca_named("cache CA 9");
+        let mut cp = FakeCp::start(&ca).await;
+        let started = Instant::now();
+        let mut node = start_full("cache-moved", &cp, ca, None, patient(), |_| {
+            (None, cached_seven(LONG_WAIT))
         });
-        assert_eq!(node.called().await, format!("{}/1/1", tests::OTHER_SET));
+        let (stream, _) = cp.opened().await;
+        cp.hello(stream).await;
+        // A temporary NACK of its own source keeps the cache waiting ...
+        cp.send(snap(8));
+        assert_eq!(node.called().await, id(8));
+        node.release.send(rejected("RELOAD_BUSY")).unwrap();
+        assert_eq!(
+            cp.apply_result(stream).await.status,
+            ApplyStatus::Nack as i32
+        );
+        // ... and another source arriving before the deadline rules it out.
+        cp.send(moved(1));
+        assert_eq!(node.called().await, moved_id(1));
         node.event("source_changed", |_| true).await;
         node.release.send(rejected("TLS_UNAVAILABLE")).unwrap();
         assert_eq!(
             cp.apply_result(stream).await.status,
             ApplyStatus::Nack as i32
         );
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        // Quiet well past the deadline: the old set's cache is never used.
+        let past = started + LONG_WAIT + Duration::from_millis(700);
+        tokio::time::sleep_until(past.into()).await;
         assert!(
             node.called.try_recv().is_err(),
             "the old set's cache was used"
