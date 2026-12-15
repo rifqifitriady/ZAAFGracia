@@ -4,6 +4,7 @@
 mod access_log;
 mod capability;
 mod client_ip;
+mod cors;
 mod deadline;
 mod events;
 mod generation;
