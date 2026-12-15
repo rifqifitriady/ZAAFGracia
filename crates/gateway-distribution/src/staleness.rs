@@ -168,18 +168,24 @@ impl Staleness {
 /// Writes the anchor to `contact.v1`; true on success.
 pub type Persist = Box<dyn Fn(i64) -> bool + Send>;
 
-/// One monitor step's memory: the last state logged and the last anchor
-/// written.
+/// One monitor step's memory: the last state logged, the last anchor
+/// written and when the last write was tried.
 #[derive(Debug, Default)]
 pub struct Watch {
     stale: bool,
     persisted_ms: Option<i64>,
+    /// Monotonic time of the last attempt, successful or not: a failing
+    /// `Persist` is retried at most every `PERSIST_EVERY_MS`, not on every
+    /// tick.
+    attempted_mono_ms: Option<i64>,
 }
 
 impl Watch {
     /// Logs a change of state once, and persists the anchor when it is at
-    /// least `PERSIST_EVERY_MS` newer than the one written last (`force`:
-    /// whenever it changed, at clean shutdown).
+    /// least `PERSIST_EVERY_MS` newer than the one written last and the last
+    /// attempt is at least that old (`force`: whenever it changed since the
+    /// last successful write, at clean shutdown, however recent the last
+    /// attempt).
     pub fn tick(&mut self, staleness: &Staleness, persist: &Persist, events: &Events, force: bool) {
         let stale = staleness.is_stale();
         if stale != self.stale {
@@ -202,7 +208,15 @@ impl Watch {
             Some(written) if force => latest != written,
             Some(written) => latest - written >= PERSIST_EVERY_MS,
         };
-        if due && persist(latest) {
+        let now = staleness.clock.mono_ms();
+        let recent = self
+            .attempted_mono_ms
+            .is_some_and(|at| now - at < PERSIST_EVERY_MS);
+        if !due || (recent && !force) {
+            return;
+        }
+        self.attempted_mono_ms = Some(now);
+        if persist(latest) {
             self.persisted_ms = Some(latest);
         }
     }
@@ -375,6 +389,41 @@ mod tests {
             written.lock().unwrap().last(),
             Some(&(5_060_000 + 1_800_000))
         );
+    }
+
+    #[test]
+    fn a_failing_persist_is_retried_at_most_every_minute_and_at_shutdown() {
+        let clock = TestClock::new(7_000_000);
+        let (s, _) = staleness(&clock);
+        let (events, _) = sink();
+        let tried: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let t = Arc::clone(&tried);
+        let persist: Persist = Box::new(move |ms| {
+            t.lock().unwrap().push(ms);
+            false
+        });
+        let mut watch = Watch::default();
+        s.contact();
+        watch.tick(&s, &persist, &events, false);
+        assert_eq!(*tried.lock().unwrap(), [7_000_000]);
+        // One tick a second, with and without new contact: no retry flood.
+        for second in 1..60 {
+            clock.advance(Duration::from_secs(1));
+            if second % 2 == 0 {
+                s.contact();
+            }
+            watch.tick(&s, &persist, &events, false);
+        }
+        assert_eq!(tried.lock().unwrap().len(), 1, "retried within a minute");
+        // A minute after the attempt: tried again, even with no new contact.
+        clock.advance(Duration::from_secs(1));
+        watch.tick(&s, &persist, &events, false);
+        assert_eq!(*tried.lock().unwrap(), [7_000_000, 7_058_000]);
+        watch.tick(&s, &persist, &events, false);
+        assert_eq!(tried.lock().unwrap().len(), 2);
+        // Shutdown always tries, however recent the last attempt.
+        watch.tick(&s, &persist, &events, true);
+        assert_eq!(*tried.lock().unwrap(), [7_000_000, 7_058_000, 7_058_000]);
     }
 
     #[test]
