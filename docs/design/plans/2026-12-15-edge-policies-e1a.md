@@ -10185,12 +10185,18 @@ def test_edge_metric_families_and_log_fields(start_gateway, echo, port):
         {"id": "web", "kind": "cors", "allow_origins": ["https://app.example.com"], "allow_methods": ["GET"]},
     ]
     config["spec"]["routes"][0]["policy_ids"] = ["block", "web"]
+    # A fallback client is refused by every ip_access policy (spec 8.4 item 9),
+    # so the malformed-header request goes to a route that binds none.
+    open_route = copy.deepcopy(config["spec"]["routes"][0])
+    open_route.update(id="open", policy_ids=[])
+    open_route["matches"][0]["path"]["value"] = "/open"
+    config["spec"]["routes"].append(open_route)
     gw = start_gateway(config)
     origin = "https://app.example.com"
     with httpx.Client(timeout=10) as c:
         url = f"{gw.url}/api/m"
         assert c.get(url, headers={**HOST, "x-forwarded-for": "198.51.100.7"}).status_code == 403
-        assert c.get(url, headers={**HOST, "x-forwarded-for": "unknown"}).status_code == 200
+        assert c.get(f"{gw.url}/open", headers={**HOST, "x-forwarded-for": "unknown"}).status_code == 200
         assert c.options(url, headers={**HOST, "origin": origin, "access-control-request-method": "GET"}).status_code == 204
         assert c.options(url, headers={**HOST, "origin": origin, "access-control-request-method": "HEAD"}).status_code == 403
         assert c.get(url, headers={**HOST, "origin": origin}).status_code == 200
