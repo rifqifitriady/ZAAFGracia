@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from gateway_control import publish, rbac, validate
+from gateway_control import nodes, publish, rbac, validate
 from gateway_control.audit import AuditEntry, audited, write
 from gateway_control.auth import KeyCache, TokenVerifier
 from gateway_control.logs import log
@@ -135,6 +135,7 @@ def create_app(
     app.include_router(rbac.router)
     app.include_router(publish.router)
     app.include_router(validate.router)
+    app.include_router(nodes.router)
     return app
 
 

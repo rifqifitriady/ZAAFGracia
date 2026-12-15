@@ -9,6 +9,9 @@ on:
       - "rust-toolchain.toml"
       - "apps/gatewayd/**"
       - "crates/**"
+      - "tools/**"
+      - "scripts/check-tls-backend.sh"
+      - "contracts/proto/**"
       - "contracts/config/**"
       - "examples/standalone/**"
       - "tests/integration/**"
@@ -20,6 +23,9 @@ on:
       - "rust-toolchain.toml"
       - "apps/gatewayd/**"
       - "crates/**"
+      - "tools/**"
+      - "scripts/check-tls-backend.sh"
+      - "contracts/proto/**"
       - "contracts/config/**"
       - "examples/standalone/**"
       - "tests/integration/**"
@@ -38,6 +44,7 @@ jobs:
   verify:
     name: Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -62,6 +69,25 @@ jobs:
         run: cargo "+$RUST_TOOLCHAIN" fmt --all -- --check
       - name: Lint
         run: cargo "+$RUST_TOOLCHAIN" clippy --workspace --all-targets --locked -- -D warnings
+      - name: One TLS backend (OpenSSL)
+        run: |
+          scripts/check-tls-backend.sh
+          # Self-test: a crate that is in the tree must make the guard fail.
+          if TLS_BACKEND_EXTRA_DENYLIST=openssl-sys scripts/check-tls-backend.sh >/dev/null 2>&1; then
+            echo "the TLS backend guard passed with a crate that is in the tree" >&2
+            exit 1
+          fi
+      - name: Generated Rust proto code is current
+        run: |
+          cargo "+$RUST_TOOLCHAIN" run --locked -p proto-gen
+          git diff --exit-code -- crates/gateway-distribution/src/proto
+          # New files are invisible to git diff.
+          untracked="$(git status --porcelain --untracked-files=all -- crates/gateway-distribution/src/proto)"
+          if [ -n "$untracked" ]; then
+            echo "proto-gen wrote files that are not checked in:" >&2
+            echo "$untracked" >&2
+            exit 1
+          fi
       - name: Test
         run: cargo "+$RUST_TOOLCHAIN" test --workspace --locked
       - name: Build release binary
@@ -70,4 +96,7 @@ jobs:
         run: |
           python3 -m venv .venv-e2e
           .venv-e2e/bin/pip install -r tests/integration/requirements.txt
-          .venv-e2e/bin/python -m pytest tests/integration -q
+          ZAAF_INTEROP_PYTHON="$PWD/.venv-e2e/bin/python" cargo "+$RUST_TOOLCHAIN" test --locked -p gateway-distribution --test interop -- --ignored
+          # The two distribution files need PostgreSQL and run in control-plane.yml.
+          .venv-e2e/bin/python -m pytest tests/integration -q \
+            --ignore=tests/integration/test_distribution.py --ignore=tests/integration/test_fencing.py

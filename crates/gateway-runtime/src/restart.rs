@@ -9,14 +9,45 @@ pub const RESTART_REQUIRED: &str = "RESTART_REQUIRED";
 /// Every change between `active` and `candidate` that needs a restart. Empty
 /// means the candidate can be reloaded. Messages never contain values.
 pub fn restart_required(active: &CompiledConfig, candidate: &CompiledConfig) -> Vec<Problem> {
-    let mut problems = Vec::new();
-    let mut push = |pointer: String, what: &str| {
-        problems.push(Problem::new(
-            RESTART_REQUIRED,
-            pointer,
-            format!("changing {what} requires a restart"),
+    let mut problems = listener_changes(active, candidate);
+    let (old, new) = (&active.native.spec, &candidate.native.spec);
+    if old.admin.socket_path != new.admin.socket_path {
+        problems.push(problem(
+            "/spec/admin/socket_path".into(),
+            "the admin socket path",
         ));
-    };
+    }
+    if old.telemetry.metrics_address != new.telemetry.metrics_address {
+        problems.push(problem(
+            "/spec/telemetry/metrics_address".into(),
+            "the metrics address",
+        ));
+    }
+    problems
+}
+
+/// Managed mode (C2 spec §3.5): the bootstrap owns the admin socket and the
+/// metrics address, so only listener changes need a restart.
+pub fn restart_required_managed(
+    active: &CompiledConfig,
+    candidate: &CompiledConfig,
+) -> Vec<Problem> {
+    listener_changes(active, candidate)
+}
+
+fn problem(pointer: String, what: &str) -> Problem {
+    Problem::new(
+        RESTART_REQUIRED,
+        pointer,
+        format!("changing {what} requires a restart"),
+    )
+}
+
+/// Listener id, address, protocol, `http2` and TLS path changes, one problem
+/// per changed pointer.
+fn listener_changes(active: &CompiledConfig, candidate: &CompiledConfig) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    let mut push = |pointer: String, what: &str| problems.push(problem(pointer, what));
     if active.listeners.len() != candidate.listeners.len() {
         push("/spec/listeners".into(), "the number of listeners");
     } else {
@@ -51,16 +82,6 @@ pub fn restart_required(active: &CompiledConfig, candidate: &CompiledConfig) -> 
                 );
             }
         }
-    }
-    let (old, new) = (&active.native.spec, &candidate.native.spec);
-    if old.admin.socket_path != new.admin.socket_path {
-        push("/spec/admin/socket_path".into(), "the admin socket path");
-    }
-    if old.telemetry.metrics_address != new.telemetry.metrics_address {
-        push(
-            "/spec/telemetry/metrics_address".into(),
-            "the metrics address",
-        );
     }
     problems
 }
@@ -145,6 +166,21 @@ mod tests {
             "private_key_file": "/etc/gateway/a.key",
         });
         doc
+    }
+
+    #[test]
+    fn managed_mode_ignores_the_admin_socket_and_metrics_address() {
+        let active = compile(&doc());
+        let mut changed = doc();
+        changed["spec"]["admin"]["socket_path"] = json!("/run/other/admin.sock");
+        changed["spec"]["telemetry"]["metrics_address"] = json!("127.0.0.1:19090");
+        assert!(restart_required_managed(&active, &compile(&changed)).is_empty());
+        changed["spec"]["listeners"][0]["address"] = json!("127.0.0.1:18081");
+        changed["spec"]["listeners"][0]["http2"] = json!(true);
+        assert_eq!(
+            pointers(&restart_required_managed(&active, &compile(&changed))),
+            ["/spec/listeners/0/address", "/spec/listeners/0/http2"]
+        );
     }
 
     #[test]

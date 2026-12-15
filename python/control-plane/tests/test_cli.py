@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import socket
 import subprocess
@@ -34,9 +35,9 @@ def config_for(tmp_path: Path, issuer: FakeIssuer, gatewayd_bin: Path) -> Any:
 def test_migrate_then_check(empty_database: str, config_for: Any, capsys: pytest.CaptureFixture[str]) -> None:
     config = config_for(empty_database)
     assert cli.main(["migrate", "--config", config, "--check"]) == 1
-    assert "pending migrations: 0001" in capsys.readouterr().out
+    assert "pending migrations: 0001, 0002" in capsys.readouterr().out
     assert cli.main(["migrate", "--config", config]) == 0
-    assert "applied migrations: 0001" in capsys.readouterr().out
+    assert "applied migrations: 0001, 0002" in capsys.readouterr().out
     assert cli.main(["migrate", "--config", config]) == 0
     assert "schema is up to date" in capsys.readouterr().out
     assert cli.main(["migrate", "--config", config, "--check"]) == 0
@@ -109,7 +110,7 @@ def test_a_malformed_dsn_is_a_config_error_not_a_crash(config_for: Any, capsys: 
 
 def test_help_exits_0(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["--help"]) == 0
-    assert "{serve,migrate}" in capsys.readouterr().out
+    assert "{serve,migrate,distributor}" in capsys.readouterr().out
 
 
 def test_serve_starts_uvicorn_with_the_config(database: str, config_for: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -273,3 +274,110 @@ def test_real_serve_writes_only_json_lines_and_no_dsn_part(
                  ".s.PGSQL", token["Authorization"].split()[1], "Uvicorn", "Traceback", f"127.0.0.1:{port}"]
     for secret in forbidden:
         assert secret not in stdout + stderr, secret
+
+
+# --- C2: distributor -----------------------------------------------------------------------------
+
+
+def test_distributor_needs_its_section_and_a_current_schema(
+    database: str, empty_database: str, config_for: Any, distributor_section: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("gateway_control.distributor.server.serve", lambda settings: pytest.fail("must not start"))
+    assert cli.main(["distributor", "--config", config_for(database)]) == 2
+    assert "no distributor section" in capsys.readouterr().err
+    assert cli.main(["distributor", "--config", config_for(empty_database, distributor=distributor_section)]) == 3
+    assert "schema_outdated" in capsys.readouterr().err
+
+
+def test_serve_and_migrate_ignore_the_distributor_files(
+    database: str, config_for: Any, distributor_section: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Spec §7.1: `serve` ignores the section. A key only the distributor uses, with a bad mode or
+    unreadable by the serve account, must not stop the Admin API; the distributor itself exits 2."""
+    Path(distributor_section["tls_key_file"]).chmod(0o640)
+    config = config_for(database, distributor={**distributor_section, "client_ca_file": "/nonexistent/ca.pem"})
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **options: seen.update(app=app, **options))
+    assert cli.main(["serve", "--config", config]) == 0
+    assert seen["app"].title == "ZAAF Gracia control plane"
+    assert cli.main(["migrate", "--check", "--config", config]) == 0
+    capsys.readouterr()
+    monkeypatch.setattr("gateway_control.distributor.server.serve", lambda settings: pytest.fail("must not start"))
+    assert cli.main(["distributor", "--config", config]) == 2
+    assert "distributor.client_ca_file: must be a readable file" in capsys.readouterr().err
+    assert cli.main(["distributor", "--config", config_for(database, distributor=distributor_section)]) == 2
+    assert "distributor.tls_key_file: mode must be 0600 or 0400" in capsys.readouterr().err
+
+
+def test_distributor_runs_until_sigterm(database: str, config_for: Any, distributor_section: dict[str, Any]) -> None:
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    config = config_for(database, distributor=distributor_section)
+    process = subprocess.Popen([sys.executable, "-m", "gateway_control", "distributor", "--config", config], stderr=subprocess.PIPE, text=True)
+    assert process.stderr is not None
+    deadline = time.monotonic() + 20
+    line = ""
+    while '"event":"distributor_listening"' not in line:
+        assert time.monotonic() < deadline and process.poll() is None
+        line = process.stderr.readline()
+    process.send_signal(signal.SIGTERM)
+    assert process.wait(10) == 0
+    process.stderr.close()
+
+
+def test_distributor_exits_3_when_an_address_is_taken(
+    database: str, config_for: Any, distributor_section: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with socket.socket() as taken:
+        taken.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)  # a second binder that also set it could share
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        address = f"127.0.0.1:{taken.getsockname()[1]}"
+        grpc_taken = {**distributor_section, "listen": {"address": address}}
+        assert cli.main(["distributor", "--config", config_for(database, distributor=grpc_taken)]) == 3
+        assert "listen_unavailable: cannot bind distributor.listen.address" in capsys.readouterr().err
+        health_taken = {**distributor_section, "health_address": address}
+        assert cli.main(["distributor", "--config", config_for(database, distributor=health_taken)]) == 3
+        assert "listen_unavailable: cannot bind distributor.health_address" in capsys.readouterr().err
+
+
+def test_the_distributor_process_writes_json_lines_only(
+    database: str, config_for: Any, distributor_section: dict[str, Any], test_ca: Any, tmp_path: Path
+) -> None:
+    from fake_node import FakeNode, hello
+    from pki import TestCa
+
+    config = config_for(database, distributor=distributor_section)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GRPC_")}
+    process = subprocess.Popen(
+        [sys.executable, "-m", "gateway_control", "distributor", "--config", config], stderr=subprocess.PIPE, text=True, env=env
+    )
+    assert process.stderr is not None
+    try:
+        deadline = time.monotonic() + 20
+        lines: list[str] = []
+        while '"event":"distributor_listening"' not in (lines[-1] if lines else ""):
+            assert time.monotonic() < deadline and process.poll() is None
+            lines.append(process.stderr.readline())
+        port = json.loads(lines[-1])["port"]
+        stranger = TestCa(tmp_path, name="untrusted CA").issue_client("stranger", ["zaaf://node/edge-1"])
+        nameless = test_ca.issue_client(f"nameless-{os.getpid()}", [])
+        for cert in (stranger, nameless):
+            node = FakeNode(port, test_ca.ca_file, cert.cert_file, cert.key_file, hello("edge-1"))
+            node.ended()
+            node.close()
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(10) == 0
+        lines += process.stderr.read().splitlines()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(10)
+        process.stderr.close()
+    events = [json.loads(line)["event"] for line in lines if line.strip()]
+    assert "stream_refused" in events

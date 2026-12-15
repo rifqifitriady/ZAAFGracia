@@ -12,7 +12,9 @@ license = "GPL-3.0-only"
 dependencies = [
   "cryptography==50.0.2",
   "fastapi==0.165.0",
+  "grpcio==1.85.4",
   "httpx2==2.16.2",
+  "protobuf==7.36.2",
   "psycopg[binary]==3.3.9",
   "psycopg-pool==3.3.3",
   "PyJWT==2.15.1",
@@ -22,6 +24,10 @@ dependencies = [
 [project.optional-dependencies]
 test = [
   "pytest==9.2.0",
+]
+# Only to regenerate src/gateway_control/proto (scripts/gen_proto.sh); never imported at runtime.
+codegen = [
+  "grpcio-tools==1.85.4",
 ]
 
 [project.scripts]

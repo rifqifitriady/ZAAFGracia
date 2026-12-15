@@ -13,7 +13,9 @@ use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use crate::error::escape_token;
 
 /// Returns the JSON pointer of the first repeated object key, if any.
-pub(crate) fn find_duplicate_key(bytes: &[u8]) -> Result<Option<String>, serde_json::Error> {
+/// Public so other documents of the gateway (the managed bootstrap) apply
+/// the same rule.
+pub fn find_duplicate_key(bytes: &[u8]) -> Result<Option<String>, serde_json::Error> {
     let mut found = None;
     let mut de = serde_json::Deserializer::from_slice(bytes);
     Walk {
