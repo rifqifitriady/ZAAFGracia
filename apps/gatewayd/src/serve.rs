@@ -1,33 +1,37 @@
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gateway_config::{CompiledConfig, CompiledListener, Problem, codes};
+use gateway_distribution::client;
 use gateway_runtime::{
     ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, GatewayTelemetry, Generation,
-    GenerationTracker, HealthProbes, JwksRefreshers, Loaded, PLUGIN_UNAVAILABLE, PREPARE_TIMEOUT,
-    PluginSet, Reloader, ReloaderParts, ServerHooks, Snapshot, SnapshotStore, TLS_UNAVAILABLE,
-    build_server, emit_lifecycle, install_pingora_log, install_sink, listener_tls,
+    GenerationTracker, HealthProbes, JwksRefreshers, Level, Loaded, PLUGIN_UNAVAILABLE,
+    PREPARE_TIMEOUT, PluginSet, Reloader, ReloaderParts, ServerHooks, Snapshot, SnapshotStore,
+    TLS_UNAVAILABLE, build_server, emit_lifecycle, install_pingora_log, install_sink, listener_tls,
     prepare_generation, run_args, set_level, spawn_janitor, startup_warnings,
     unavailable_capabilities,
 };
 use gateway_telemetry::{Metrics, MetricsServer};
-use serde_json::json;
+use pingora::listeners::tls::TlsSettings;
+use serde_json::{Value, json};
 
-use crate::cli::ServeArgs;
+use crate::cli::{Output, ServeArgs};
 use crate::{admin, config_file, exit, output, sd_notify, sighup};
 
 pub const LISTENER_UNAVAILABLE: &str = "LISTENER_UNAVAILABLE";
 pub const METRICS_UNAVAILABLE: &str = "METRICS_UNAVAILABLE";
 /// A startup thread or signal handler could not be created.
-const SIGNAL_UNAVAILABLE: &str = "SIGNAL_UNAVAILABLE";
+pub(crate) const SIGNAL_UNAVAILABLE: &str = "SIGNAL_UNAVAILABLE";
 /// The upstream health thread or its runtime could not be created (E3).
 const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
-/// Capabilities `/v1/status` lists as enforced.
-const CAPABILITIES: [&str; 15] = [
+/// Capabilities `/v1/status` lists as enforced (and a managed node sends in
+/// `Hello`).
+pub(crate) const CAPABILITIES: [&str; 16] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -40,13 +44,14 @@ const CAPABILITIES: [&str; 15] = [
     "log_level",
     "total_deadline",
     "upstream_health",
+    "managed",
     "client_ip",
     "ip_access",
     "cors",
 ];
 
 /// Access log queue length; entries beyond it are dropped and counted.
-const ACCESS_LOG_CAPACITY: usize = 4096;
+pub(crate) const ACCESS_LOG_CAPACITY: usize = 4096;
 
 /// Binds every listener address, reporting the first that is unusable. The
 /// returned sockets reserve the addresses: the caller keeps them alive while
@@ -82,6 +87,31 @@ fn probe_listeners(listeners: &[CompiledListener]) -> Result<Vec<TcpListener>, P
 /// any panic terminates the process. Cleared by the readiness thread.
 static FATAL: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// Set on the `managed-apply` thread while it prepares a first snapshot
+    /// (see `contained`): a panic there is a NACK even while `FATAL` is set.
+    static CONTAINED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with panics on this thread contained: the hook logs them as not
+/// fatal and `f`'s panic comes back as `Err`. A managed node waits for its
+/// first snapshot with `FATAL` set for as long as the control plane takes,
+/// and that snapshot is control-plane input: a panic preparing it must be
+/// a NACK, not an exit that systemd would turn into a restart loop on the
+/// same revision (spec §3.3 step 5). Panics on other threads, and on this
+/// one outside `f`, stay fatal. Standalone never calls it.
+pub(crate) fn contained<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CONTAINED.with(|c| c.set(false));
+        }
+    }
+    CONTAINED.with(|c| c.set(true));
+    let _reset = Reset;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+}
+
 /// Pingora has no panic containment of its own, but tokio contains panics in
 /// request tasks (the connection is dropped, the process lives). That is the
 /// behaviour wanted once serving: Pingora and h2 have panics reachable from
@@ -90,10 +120,17 @@ static FATAL: AtomicBool = AtomicBool::new(false);
 /// listeners in spawned tokio tasks and `expect`s the result, so a bind failure
 /// would panic a task that tokio swallows, leaving a running process with a
 /// dead listener. The hook therefore always logs one safe JSON line and exits
-/// with `exit::IO` only while `FATAL` is set (or on the access-log thread, see
-/// below). Unlike `panic = "abort"` it behaves identically in debug builds
+/// with `exit::IO` only while `FATAL` is set and the panicking thread is not
+/// inside `contained` (or on the access-log thread, see below). Unlike `panic = "abort"` it behaves identically in debug builds
 /// (the CLI tests). The line never carries the panic payload.
-fn install_panic_hook() {
+///
+/// Once serving, the managed mode's two threads get their own non-fatal
+/// events instead of "a request task panicked": `managed_client_panic` on the
+/// distribution client's thread (the client restarts, or a task on its
+/// runtime that tokio caught ends its stream) and `managed_apply_panic` on the
+/// apply thread (the snapshot is NACKed `INTERNAL`). Every panic still gets
+/// exactly one line, with its own location.
+pub(crate) fn install_panic_hook() {
     FATAL.store(true, Ordering::SeqCst);
     std::panic::set_hook(Box::new(|info| {
         use std::io::Write;
@@ -101,21 +138,45 @@ fn install_panic_hook() {
         // in normal operation. If it ever dies the gateway would silently stop
         // producing access logs, so that is treated as fatal in every phase.
         let on_access_log_thread = std::thread::current().name() == Some(ACCESS_LOG_THREAD);
-        let fatal = FATAL.load(Ordering::SeqCst) || on_access_log_thread;
+        let contained = CONTAINED.try_with(Cell::get).unwrap_or(false);
+        let fatal = (FATAL.load(Ordering::SeqCst) && !contained) || on_access_log_thread;
         let location = info
             .location()
             .map(|l| format!("{}:{}", safe_source_path(l.file()), l.line()))
             .unwrap_or_default();
+        let thread = std::thread::current();
+        let (event, message) = if fatal {
+            (
+                "runtime_panic",
+                "the gateway hit an unrecoverable runtime error and is exiting",
+            )
+        } else if contained {
+            (
+                "runtime_panic",
+                "preparing the first snapshot failed unexpectedly; it is refused and the gateway keeps waiting",
+            )
+        } else if thread.name() == Some(client::CLIENT_THREAD) {
+            (
+                "managed_client_panic",
+                "the distribution client panicked; it restarts or its stream ends, and the gateway keeps serving",
+            )
+        } else if thread.name() == Some(client::APPLY_THREAD) {
+            (
+                "managed_apply_panic",
+                "applying a snapshot failed unexpectedly; it is refused as INTERNAL and the gateway keeps serving",
+            )
+        } else {
+            (
+                "runtime_panic",
+                "a request task panicked; its connection was dropped and the gateway keeps serving",
+            )
+        };
         let line = json!({
             "level": "error",
-            "event": "runtime_panic",
+            "event": event,
             "location": location,
             "fatal": fatal,
-            "message": if fatal {
-                "the gateway hit an unrecoverable runtime error and is exiting"
-            } else {
-                "a request task panicked; its connection was dropped and the gateway keeps serving"
-            }
+            "message": message,
         });
         let _ = writeln!(std::io::stderr(), "{line}");
         if fatal {
@@ -183,10 +244,16 @@ fn wait_for_listeners(addresses: &[SocketAddr], timeout: Duration) -> bool {
 /// Ends the startup phase once every listener accepts connections: logs
 /// `event=ready` and lets request-path panics stop being fatal. If they never
 /// do (Pingora gave up binding), reports `LISTENER_UNAVAILABLE` and exits.
-/// Raises `ready` for the admin socket, which is already serving by then.
+/// Raises `ready` for the admin socket, which is already serving by then,
+/// then calls `on_ready` (systemd notification, or the managed first ACK).
 /// `addresses` also holds the metrics endpoint; `listeners` counts only the
 /// proxy listeners.
-fn spawn_readiness(addresses: Vec<SocketAddr>, listeners: usize, ready: Arc<AtomicBool>) {
+fn spawn_readiness(
+    addresses: Vec<SocketAddr>,
+    listeners: usize,
+    ready: Arc<AtomicBool>,
+    on_ready: Box<dyn FnOnce() + Send>,
+) {
     std::thread::Builder::new()
         .name("readiness".into())
         .spawn(move || {
@@ -197,14 +264,7 @@ fn spawn_readiness(addresses: Vec<SocketAddr>, listeners: usize, ready: Arc<Atom
                 // in prepare, and that must not exit the process.
                 FATAL.store(false, Ordering::SeqCst);
                 ready.store(true, Ordering::SeqCst);
-                // Under systemd `Type=notify`, start completes only now. Failing to
-                // notify never stops the gateway: systemd then times the start out.
-                if let Err(error) = sd_notify::notify_ready(std::env::var_os("NOTIFY_SOCKET").as_deref()) {
-                    eprintln!(
-                        "{}",
-                        json!({ "level": "warn", "event": "sd_notify_failed", "message": error.kind().to_string() })
-                    );
-                }
+                on_ready();
             } else {
                 eprintln!(
                     "{}",
@@ -230,37 +290,41 @@ fn overlaps(a: SocketAddr, b: SocketAddr) -> bool {
 
 /// Exit code for a startup problem: unreadable files and unresolvable
 /// endpoints are I/O (3); unusable TLS material or plugins are configuration (1).
-fn exit_code(problem: &Problem) -> u8 {
+pub(crate) fn exit_code(problem: &Problem) -> u8 {
     match problem.code {
         TLS_UNAVAILABLE
         | ENDPOINT_UNRESOLVED
         | PLUGIN_UNAVAILABLE
         | METRICS_UNAVAILABLE
+        | LISTENER_UNAVAILABLE
         | admin::ADMIN_UNAVAILABLE => exit::IO,
         _ => exit::CONFIG,
     }
 }
 
 /// Binds the admin socket (V6a). Serving starts once the reloader exists.
-fn start_admin(config: &CompiledConfig) -> Result<admin::AdminSocket, Problem> {
-    admin::bind(Path::new(&config.native.spec.admin.socket_path))
+pub(crate) fn start_admin(socket_path: &Path) -> Result<admin::AdminSocket, Problem> {
+    admin::bind(socket_path)
 }
 
-/// Applies `log_level`, routes Pingora's own log and the event lines through
-/// the access-log queue, and opens the metrics endpoint. Binding happens here, before
-/// traffic, so a busy address fails startup with `METRICS_UNAVAILABLE`.
-fn start_telemetry(
-    config: &CompiledConfig,
+pub(crate) const METRICS_POINTER: &str = "/spec/telemetry/metrics_address";
+
+/// Applies `level`, routes Pingora's own log and the event lines through the
+/// access-log queue, and opens the metrics endpoint at `address`. Binding
+/// happens here, before traffic, so a busy address fails startup with
+/// `METRICS_UNAVAILABLE` at `pointer` (the native or the bootstrap field).
+pub(crate) fn start_telemetry(
+    address: &str,
+    level: Level,
+    pointer: &str,
     log: &AccessLog,
 ) -> Result<(Arc<GatewayTelemetry>, SocketAddr), Problem> {
-    let telemetry = &config.native.spec.telemetry;
-    set_level(telemetry.log_level.into());
+    set_level(level);
     install_pingora_log(log.clone());
     // Events written by background threads (the JWKS refresher) share the
     // bounded queue, so an unread stderr cannot stall them.
     install_sink(log.clone());
-    let pointer = "/spec/telemetry/metrics_address";
-    let address: SocketAddr = telemetry.metrics_address.parse().map_err(|_| {
+    let address: SocketAddr = address.parse().map_err(|_| {
         Problem::new(
             codes::INVALID_ADDRESS,
             pointer,
@@ -268,9 +332,6 @@ fn start_telemetry(
         )
     })?;
     let metrics = Metrics::new(env!("CARGO_PKG_VERSION"));
-    // Upstream-health samples are recorded for these backends (and those of
-    // later reloads) until a prune drops them.
-    metrics.backends_published(config.backends.iter().map(|b| b.id.clone()));
     let server = MetricsServer::start(address, Arc::clone(&metrics)).map_err(|error| {
         Problem::new(
             METRICS_UNAVAILABLE,
@@ -287,118 +348,106 @@ fn start_telemetry(
     Ok((Arc::new(GatewayTelemetry::new(metrics)), server.address()))
 }
 
-fn fail(args: &ServeArgs, problem: Problem) -> u8 {
+pub(crate) fn fail(output: Output, problem: Problem) -> u8 {
     let code = exit_code(&problem);
-    output::problems(args.output, &[problem]);
+    output::problems(output, &[problem]);
     code
 }
 
-pub fn run(args: &ServeArgs) -> u8 {
-    // Before anything slow: SIGHUP's default action would end the process.
-    let sighup = match sighup::install() {
-        Ok(slot) => slot,
-        Err(_) => {
-            output::problems(
-                args.output,
-                &[Problem::new(
-                    SIGNAL_UNAVAILABLE,
-                    "",
-                    "cannot install the SIGHUP handler",
-                )],
-            );
-            return exit::IO;
-        }
-    };
+/// The first generation: TLS material, plugins and snapshot prepared, and
+/// every listener address reserved by a probe socket.
+pub(crate) struct FirstGeneration {
+    snapshot: Snapshot,
+    tls: Vec<Option<TlsSettings>>,
+    probes: Vec<TcpListener>,
+    addresses: Vec<SocketAddr>,
+    listeners: Vec<Value>,
+}
 
-    let (config, sha256) = match config_file::load_with_digest(&args.config) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            output::problems(args.output, &error.problems);
-            return error.exit_code;
-        }
-    };
-    // A reload never takes a path from a caller: it re-reads this one.
-    let config_path = match std::fs::canonicalize(&args.config) {
-        Ok(path) => path,
-        Err(e) => {
-            output::problems(
-                args.output,
-                &[Problem::new(
-                    config_file::IO_ERROR,
-                    "",
-                    format!("cannot resolve the configuration path: {}", e.kind()),
-                )],
-            );
-            return exit::IO;
-        }
-    };
-
-    let unavailable = unavailable_capabilities(&config);
-    if !unavailable.is_empty() {
-        output::problems(args.output, &unavailable);
-        return exit::CONFIG;
+impl FirstGeneration {
+    /// The first configuration's backend ids, for
+    /// `Metrics::backends_published` (E3): its callers publish them once the
+    /// metrics registry exists, so upstream-health samples are recorded for
+    /// these backends (and those of later reloads) until a prune drops them.
+    pub(crate) fn backend_ids(&self) -> impl Iterator<Item = String> + '_ {
+        self.snapshot.config().backends.iter().map(|b| b.id.clone())
     }
-    for warning in startup_warnings(&config) {
-        eprintln!(
-            "{}",
-            json!({ "level": "warn", "code": warning.code, "pointer": warning.pointer, "message": warning.message })
-        );
-    }
+}
 
+/// The startup steps before any socket is handed to Pingora, in order:
+/// `listener_tls`, `PluginSet::prepare` (plugin roots resolve against
+/// `config_dir`), the panic hook, `probe_listeners`, `Snapshot::prepare`.
+/// Standalone `serve` and the first managed snapshot share it.
+pub(crate) fn prepare_first(
+    config: CompiledConfig,
+    config_dir: &Path,
+) -> Result<FirstGeneration, Problem> {
     // Certificates and keys are checked before any socket is bound.
-    let tls = match listener_tls(&config.listeners) {
-        Ok(tls) => tls,
-        Err(problem) => return fail(args, problem),
-    };
-
+    let tls = listener_tls(&config.listeners)?;
     // Plugin bundles are read and compiled, and the Lua executor started,
-    // before any socket is bound. `plugin_root` is relative to the file, as
-    // resolved (a symlinked configuration behaves as a reload does).
-    let config_dir = config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("/"));
-    let plugins = match PluginSet::prepare(&config, config_dir) {
-        Ok(plugins) => plugins.map(Arc::new),
-        Err(problem) => return fail(args, problem),
-    };
-
+    // before any socket is bound.
+    let plugins = PluginSet::prepare(&config, config_dir)?.map(Arc::new);
     install_panic_hook();
-
     // Fail fast with a clear error if a listener address cannot be bound.
     // Every probe socket stays open until all listeners are checked, so
     // addresses that collide with each other are caught too, and they are held
     // through snapshot preparation and server construction; they are released
     // immediately before Pingora binds again.
-    let probes = match probe_listeners(&config.listeners) {
-        Ok(probes) => probes,
-        Err(problem) => {
-            output::problems(args.output, &[problem]);
-            return exit::IO;
-        }
-    };
-
-    let addresses: Vec<SocketAddr> = config.listeners.iter().map(|l| l.address).collect();
-    let listeners: Vec<_> = config
+    let probes = probe_listeners(&config.listeners)?;
+    let addresses = config.listeners.iter().map(|l| l.address).collect();
+    let listeners = config
         .listeners
         .iter()
         .map(|l| json!({ "id": l.id, "address": l.address.to_string(), "http2": l.http2 }))
         .collect();
-    let snapshot = match Snapshot::prepare(config, 1) {
-        Ok(snapshot) => snapshot.with_plugins(plugins),
-        Err(problem) => return fail(args, problem),
-    };
-    // Admin and telemetry start after every configuration error has been
-    // reported, and before the listeners are released to Pingora.
-    let admin_socket = match start_admin(snapshot.config()) {
-        Ok(socket) => socket,
-        Err(problem) => return fail(args, problem),
-    };
-    let log = AccessLog::start(ACCESS_LOG_CAPACITY);
-    let (telemetry, metrics_address) = match start_telemetry(snapshot.config(), &log) {
-        Ok(started) => started,
-        Err(problem) => return fail(args, problem),
-    };
+    let snapshot = Snapshot::prepare(config, 1)?.with_plugins(plugins);
+    Ok(FirstGeneration {
+        snapshot,
+        tls,
+        probes,
+        addresses,
+        listeners,
+    })
+}
+
+/// What differs between standalone and managed once the first generation is
+/// prepared.
+pub(crate) struct GenerationRun {
+    pub output: Output,
+    /// Lower-case hex SHA-256 of the first configuration's bytes.
+    pub sha256: String,
+    /// The path a reload resolves against: the configuration file, or the
+    /// bootstrap file in managed mode.
+    pub reload_path: PathBuf,
+    /// Builds the reloader from the shared parts (`Reloader::new` with the
+    /// file loader, or `Reloader::new_managed`).
+    pub reloader: Box<dyn FnOnce(ReloaderParts) -> Reloader>,
+    pub telemetry: Arc<GatewayTelemetry>,
+    pub metrics_address: SocketAddr,
+    pub log: AccessLog,
+    pub admin: Arc<admin::AdminState>,
+    /// Standalone: served here once the reloader exists. Managed: `None`,
+    /// the admin socket is already serving.
+    pub admin_socket: Option<admin::AdminSocket>,
+    /// Called once with the reloader (SIGHUP attach, managed apply).
+    pub on_reloader: Box<dyn FnOnce(Arc<Reloader>)>,
+    /// Called on the readiness thread once every listener accepts.
+    pub on_ready: Box<dyn FnOnce() + Send>,
+    /// Managed: the stop flag of `gatewayd`'s own SIGTERM/SIGINT handler,
+    /// so a stop at the hand-over is not lost (`NoUpgradeShutdown`).
+    /// Standalone: `None`.
+    pub early_stop: Option<Arc<AtomicBool>>,
+}
+
+/// Starts serving the first generation and runs Pingora until shutdown.
+pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8 {
+    let FirstGeneration {
+        snapshot,
+        tls,
+        probes,
+        addresses,
+        listeners,
+    } = first;
     // The process-wide JWKS refresher (one `jwks-refresh` thread) starts
     // after telemetry, so its lines go through the event queue. Every JWKS
     // cache of the first generation is registered with it; JWT routes answer
@@ -407,7 +456,7 @@ pub fn run(args: &ServeArgs) -> u8 {
         Ok(jwks) => jwks,
         Err(_) => {
             output::problems(
-                args.output,
+                run.output,
                 &[Problem::new(
                     SIGNAL_UNAVAILABLE,
                     "",
@@ -417,6 +466,7 @@ pub fn run(args: &ServeArgs) -> u8 {
             return exit::IO;
         }
     };
+    let telemetry = run.telemetry;
     // One process-wide `upstream-health` thread runs every active probe
     // (E3), idle when no backend has `active` health. Like the JWKS
     // refresher, its event lines go through the event queue.
@@ -424,7 +474,7 @@ pub fn run(args: &ServeArgs) -> u8 {
         Ok(health) => health,
         Err(_) => {
             output::problems(
-                args.output,
+                run.output,
                 &[Problem::new(
                     HEALTH_UNAVAILABLE,
                     "",
@@ -441,7 +491,7 @@ pub fn run(args: &ServeArgs) -> u8 {
     let tracker = Arc::new(GenerationTracker::new(first));
     if spawn_janitor(Arc::clone(&tracker), telemetry.clone()).is_err() {
         output::problems(
-            args.output,
+            run.output,
             &[Problem::new(
                 SIGNAL_UNAVAILABLE,
                 "",
@@ -450,46 +500,39 @@ pub fn run(args: &ServeArgs) -> u8 {
         );
         return exit::IO;
     }
-    let ready = Arc::new(AtomicBool::new(false));
-    let shutting_down = Arc::new(AtomicBool::new(false));
-    let reloader = Arc::new(Reloader::new(ReloaderParts {
-        path: config_path,
-        loader: Box::new(|path: &Path| {
-            config_file::load_with_digest(path)
-                .map(|(config, sha256)| Loaded { config, sha256 })
-                .map_err(|error| error.problems)
-        }),
+    let admin_state = run.admin;
+    let reloader = Arc::new((run.reloader)(ReloaderParts {
+        path: run.reload_path,
+        loader: Box::new(|_: &Path| Err(Vec::new())),
         prepare: Box::new(prepare_generation),
         prepare_timeout: PREPARE_TIMEOUT,
         store: Arc::clone(&store),
         tracker: Arc::clone(&tracker),
         telemetry: telemetry.clone(),
-        ready: Arc::clone(&ready),
-        shutting_down: Arc::clone(&shutting_down),
-        initial_sha256: sha256,
+        ready: Arc::clone(&admin_state.ready),
+        shutting_down: Arc::clone(&admin_state.shutting_down),
+        initial_sha256: run.sha256,
         jwks: Arc::clone(&jwks),
         health: Arc::clone(&health),
     }));
-    sighup.attach(Arc::clone(&reloader));
-    let admin_state = Arc::new(admin::AdminState {
-        reloader: Arc::clone(&reloader),
-        ready: Arc::clone(&ready),
-        shutting_down: Arc::clone(&shutting_down),
-        listeners: json!(listeners),
-        capabilities: CAPABILITIES.to_vec(),
-    });
-    let _admin = match admin::serve(admin_socket, admin_state) {
-        Ok(server) => server,
-        Err(e) => {
-            return fail(
-                args,
-                Problem::new(
-                    admin::ADMIN_UNAVAILABLE,
-                    "/spec/admin/socket_path",
-                    format!("cannot start the admin server: {}", e.kind()),
-                ),
-            );
-        }
+    let _ = admin_state.listeners.set(json!(listeners));
+    let _ = admin_state.reloader.set(Arc::clone(&reloader));
+    (run.on_reloader)(Arc::clone(&reloader));
+    let _admin = match run.admin_socket {
+        Some(socket) => match admin::serve(socket, Arc::clone(&admin_state)) {
+            Ok(server) => Some(server),
+            Err(e) => {
+                return fail(
+                    run.output,
+                    Problem::new(
+                        admin::ADMIN_UNAVAILABLE,
+                        "/spec/admin/socket_path",
+                        format!("cannot start the admin server: {}", e.kind()),
+                    ),
+                );
+            }
+        },
+        None => None,
     };
     let metrics = Arc::clone(telemetry.metrics());
     let generation = Arc::clone(&store);
@@ -545,27 +588,158 @@ pub fn run(args: &ServeArgs) -> u8 {
         metrics: Some(metrics),
         ..ServerHooks::default()
     };
-    let server = build_server(store, log, tls, hooks);
+    let server = build_server(store, run.log, tls, hooks);
     emit_lifecycle(
         "starting",
         json!({
             "generation": 1,
             "listeners": listeners,
-            "metrics_address": metrics_address.to_string(),
+            "metrics_address": run.metrics_address.to_string(),
         }),
     );
     drop(probes);
     let listener_count = addresses.len();
     let mut ready_addresses = addresses;
-    ready_addresses.push(metrics_address);
-    spawn_readiness(ready_addresses, listener_count, Arc::clone(&ready));
-    server.run(run_args(Arc::clone(&shutting_down)));
+    ready_addresses.push(run.metrics_address);
+    spawn_readiness(
+        ready_addresses,
+        listener_count,
+        Arc::clone(&admin_state.ready),
+        run.on_ready,
+    );
+    server.run(run_args(
+        Arc::clone(&admin_state.shutting_down),
+        run.early_stop,
+    ));
     // `_admin` drops at the end of `run` and unlinks the socket.
     exit::OK
 }
 
+/// Under systemd `Type=notify`, start completes only now. Failing to notify
+/// never stops the gateway: systemd then times the start out.
+pub(crate) fn notify_systemd() {
+    if let Err(error) = sd_notify::notify_ready(std::env::var_os("NOTIFY_SOCKET").as_deref()) {
+        eprintln!(
+            "{}",
+            json!({ "level": "warn", "event": "sd_notify_failed", "message": error.kind().to_string() })
+        );
+    }
+}
+
+pub fn run(args: &ServeArgs, path: &Path) -> u8 {
+    // Before anything slow: SIGHUP's default action would end the process.
+    let sighup = match sighup::install() {
+        Ok(slot) => slot,
+        Err(_) => {
+            output::problems(
+                args.output,
+                &[Problem::new(
+                    SIGNAL_UNAVAILABLE,
+                    "",
+                    "cannot install the SIGHUP handler",
+                )],
+            );
+            return exit::IO;
+        }
+    };
+
+    let (config, sha256) = match config_file::load_with_digest(path) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            output::problems(args.output, &error.problems);
+            return error.exit_code;
+        }
+    };
+    // A reload never takes a path from a caller: it re-reads this one.
+    let config_path = match std::fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(e) => {
+            output::problems(
+                args.output,
+                &[Problem::new(
+                    config_file::IO_ERROR,
+                    "",
+                    format!("cannot resolve the configuration path: {}", e.kind()),
+                )],
+            );
+            return exit::IO;
+        }
+    };
+
+    let unavailable = unavailable_capabilities(&config);
+    if !unavailable.is_empty() {
+        output::problems(args.output, &unavailable);
+        return exit::CONFIG;
+    }
+    for warning in startup_warnings(&config) {
+        eprintln!(
+            "{}",
+            json!({ "level": "warn", "code": warning.code, "pointer": warning.pointer, "message": warning.message })
+        );
+    }
+
+    // `plugin_root` is relative to the file, as resolved (a symlinked
+    // configuration behaves as a reload does).
+    let config_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("/"))
+        .to_path_buf();
+    let first = match prepare_first(config, &config_dir) {
+        Ok(first) => first,
+        Err(problem) => return fail(args.output, problem),
+    };
+    // Admin and telemetry start after every configuration error has been
+    // reported, and before the listeners are released to Pingora.
+    let spec = &first.snapshot.config().native.spec;
+    let admin_socket = match start_admin(Path::new(&spec.admin.socket_path)) {
+        Ok(socket) => socket,
+        Err(problem) => return fail(args.output, problem),
+    };
+    let log = AccessLog::start(ACCESS_LOG_CAPACITY);
+    let (telemetry, metrics_address) = match start_telemetry(
+        &spec.telemetry.metrics_address,
+        spec.telemetry.log_level.into(),
+        METRICS_POINTER,
+        &log,
+    ) {
+        Ok(started) => started,
+        Err(problem) => return fail(args.output, problem),
+    };
+    telemetry.metrics().backends_published(first.backend_ids());
+    let admin = Arc::new(admin::AdminState::new(CAPABILITIES.to_vec(), None));
+    serve_generation(
+        first,
+        GenerationRun {
+            output: args.output,
+            sha256,
+            reload_path: config_path,
+            reloader: Box::new(|parts| {
+                Reloader::new(ReloaderParts {
+                    loader: Box::new(|path: &Path| {
+                        config_file::load_with_digest(path)
+                            .map(|(config, sha256)| Loaded { config, sha256 })
+                            .map_err(|error| error.problems)
+                    }),
+                    ..parts
+                })
+            }),
+            telemetry,
+            metrics_address,
+            log,
+            admin,
+            admin_socket: Some(admin_socket),
+            on_reloader: Box::new(move |reloader| sighup.attach(reloader)),
+            on_ready: Box::new(notify_systemd),
+            early_stop: None,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use gateway_distribution::client;
+
     use super::{
         FATAL, connect_target, install_panic_hook, overlaps, safe_source_path, wait_for_listeners,
     };
@@ -644,6 +818,134 @@ mod tests {
             .join()
             .ok();
         std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    /// Serving phase, on the distribution client's thread: one named line per
+    /// panic, and the process lives. Covers a panic the client's restart loop
+    /// catches and one in a task on the client's runtime, which tokio catches
+    /// (tonic's buffer worker and hyper's connection task run there).
+    #[test]
+    #[ignore = "re-exec helper for panic_hook_names_a_client_thread_panic"]
+    fn panic_hook_client_thread_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        install_panic_hook();
+        FATAL.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (caught, task_failed) = std::thread::Builder::new()
+            .name(client::CLIENT_THREAD.into())
+            .spawn(|| {
+                let caught =
+                    std::panic::catch_unwind(|| panic!("secret-payload-must-not-be-logged"));
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let task = runtime.block_on(async {
+                    tokio::spawn(async { panic!("secret-payload-must-not-be-logged") }).await
+                });
+                (caught.is_err(), task.is_err_and(|e| e.is_panic()))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        child_check!(caught, "the client thread's panic was not caught");
+        child_check!(task_failed, "the task's panic was not caught by tokio");
+        println!("SURVIVED");
+    }
+
+    /// Serving phase, on the managed-apply thread: `run_apply` catches the
+    /// panic (a NACK `INTERNAL`); the line names the apply, not a request.
+    #[test]
+    #[ignore = "re-exec helper for panic_hook_names_an_apply_thread_panic"]
+    fn panic_hook_apply_thread_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        install_panic_hook();
+        FATAL.store(false, std::sync::atomic::Ordering::SeqCst);
+        let caught = std::thread::Builder::new()
+            .name(client::APPLY_THREAD.into())
+            .spawn(|| {
+                std::panic::catch_unwind(|| panic!("secret-payload-must-not-be-logged")).is_err()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        child_check!(caught, "the apply thread's panic was not caught");
+        println!("SURVIVED");
+    }
+
+    /// Startup phase, on the distribution client's thread: still fatal.
+    #[test]
+    #[ignore = "re-exec helper for panic_hook_names_a_client_thread_panic"]
+    fn panic_hook_client_thread_startup_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        install_panic_hook();
+        std::thread::Builder::new()
+            .name(client::CLIENT_THREAD.into())
+            .spawn(|| panic!("secret-payload-must-not-be-logged"))
+            .unwrap()
+            .join()
+            .ok();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    /// The JSON lines a child wrote to stderr.
+    fn hook_lines(stderr: &str) -> Vec<serde_json::Value> {
+        stderr
+            .lines()
+            .filter(|l| l.starts_with('{'))
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn panic_hook_names_a_client_thread_panic() {
+        let out = run_child("serve::tests::panic_hook_client_thread_child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+        assert!(stdout.contains("SURVIVED"), "{stdout}\n{stderr}");
+        // One line for each of the two panics, the tokio-caught one included,
+        // each with its own location; none says "a request task panicked".
+        let lines = hook_lines(&stderr);
+        assert_eq!(lines.len(), 2, "{stderr}");
+        for line in &lines {
+            assert_eq!(line["event"], "managed_client_panic", "{stderr}");
+            assert_eq!(line["level"], "error", "{stderr}");
+            assert_eq!(line["fatal"], false, "{stderr}");
+            let location = line["location"].as_str().unwrap_or_default();
+            assert!(
+                location.starts_with("apps/gatewayd/src/serve.rs:"),
+                "{stderr}"
+            );
+        }
+        assert_ne!(lines[0]["location"], lines[1]["location"], "{stderr}");
+        assert!(!stderr.contains("request task"), "{stderr}");
+        assert!(!stderr.contains("secret-payload"), "{stderr}");
+
+        let out = run_child("serve::tests::panic_hook_client_thread_startup_child");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("\"fatal\":true"), "{stderr}");
+        assert!(!stderr.contains("secret-payload"), "{stderr}");
+    }
+
+    #[test]
+    fn panic_hook_names_an_apply_thread_panic() {
+        let out = run_child("serve::tests::panic_hook_apply_thread_child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+        assert!(stdout.contains("SURVIVED"), "{stdout}\n{stderr}");
+        let lines = hook_lines(&stderr);
+        assert_eq!(lines.len(), 1, "{stderr}");
+        assert_eq!(lines[0]["event"], "managed_apply_panic", "{stderr}");
+        assert_eq!(lines[0]["fatal"], false, "{stderr}");
+        assert!(!stderr.contains("request task"), "{stderr}");
+        assert!(!stderr.contains("secret-payload"), "{stderr}");
     }
 
     #[test]

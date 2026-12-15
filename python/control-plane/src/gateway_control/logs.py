@@ -31,6 +31,16 @@ FIELDS = (
     "code",
     "reason",
     "exit_status",
+    # C2 distributor
+    "node_id",
+    "serial",
+    "peer",
+    "snapshot_id",
+    "generation",
+    "epoch",
+    "error_codes",
+    "count",
+    "port",
 )
 
 
@@ -46,7 +56,12 @@ def log(event: str, *, level: str = "info", **fields: Any) -> None:
     for name in FIELDS:
         value = fields.get(name)
         if value is not None:
-            record[name] = value if isinstance(value, (bool, int, float)) else str(value)
+            if isinstance(value, (bool, int, float)):
+                record[name] = value
+            elif isinstance(value, (list, tuple)):
+                record[name] = [str(item) for item in value]
+            else:
+                record[name] = str(value)
     sys.stderr.write(json.dumps(record, separators=(",", ":")) + "\n")
     sys.stderr.flush()
 

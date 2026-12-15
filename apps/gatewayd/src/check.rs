@@ -1,10 +1,12 @@
+use std::path::Path;
+
 use serde_json::json;
 
 use crate::cli::{CheckArgs, Output};
 use crate::{config_file, exit, output};
 
-pub fn run(args: &CheckArgs) -> u8 {
-    let config = match config_file::load(&args.config) {
+pub fn run(args: &CheckArgs, path: &Path) -> u8 {
+    let config = match config_file::load(path) {
         Ok(config) => config,
         Err(error) => {
             output::problems(args.output, &error.problems);

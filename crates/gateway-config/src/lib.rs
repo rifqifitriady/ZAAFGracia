@@ -25,6 +25,7 @@ pub use cors::{
     AllowedOrigins, CompiledCors, Preflight, PreflightDecision, PreflightDenial, normalise_origin,
     request_header_names, select_preflight, single_origin,
 };
+pub use duplicate::find_duplicate_key;
 pub use error::{ConfigError, Problem, codes};
 pub use model::*;
 pub use parse::parse_config;

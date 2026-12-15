@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from pki import TestCa
 
-from gateway_control.settings import ConfigError, load_settings, parse_settings
+from gateway_control.settings import ConfigError, check_distributor_files, load_settings, parse_settings
 
 
 @pytest.fixture
@@ -251,3 +251,104 @@ def test_a_dsn_libpq_cannot_parse_is_a_config_error_that_does_not_echo_it(files:
     with pytest.raises(ConfigError, match="database.dsn_file: is not a valid connection string") as error:
         parse_settings(config(files))
     assert "s3cret" not in str(error.value)
+
+
+# --- C2: the distributor section -----------------------------------------------------------------
+
+
+def distributor(files: dict[str, Path], **overrides: Any) -> dict[str, Any]:
+    files["key"].chmod(0o600)
+    section: dict[str, Any] = {"tls_cert_file": str(files["cert"]), "tls_key_file": str(files["key"]), "client_ca_file": str(files["ca"])}
+    section.update(overrides)
+    return section
+
+
+def test_the_distributor_section_is_optional_and_gets_its_defaults(files: dict[str, Path]) -> None:
+    assert parse_settings(config(files)).distributor is None
+    settings = parse_settings(config(files, distributor=distributor(files)))
+    assert settings.distributor is not None
+    d = settings.distributor
+    assert (d.host, d.port, d.health_host, d.health_port) == ("127.0.0.1", 8471, "127.0.0.1", 8472)
+    assert (d.tls_cert_file, d.tls_key_file, d.client_ca_file) == (files["cert"], files["key"], files["ca"])
+    zero = parse_settings(config(files, distributor=distributor(files, listen={"address": "0.0.0.0:0"}, health_address="[::1]:0"))).distributor
+    assert zero is not None and (zero.host, zero.port, zero.health_host, zero.health_port) == ("0.0.0.0", 0, "::1", 0)
+    v6 = parse_settings(config(files, distributor=distributor(files, listen={"address": "[::]:8471"}, health_address="[::1]:8472"))).distributor
+    assert v6 is not None and (v6.host, v6.port, v6.health_host, v6.health_port) == ("::", 8471, "::1", 8472)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"extra": 1}, "distributor: unknown key 'extra'"),
+        ({"listen": {"address": "127.0.0.1"}}, "distributor.listen.address"),
+        ({"listen": {"address": "127.0.0.1:70000"}}, "distributor.listen.address"),
+        ({"listen": {"address": "127.0.0.1:²"}}, "distributor.listen.address"),
+        ({"listen": {"address": "127.0.0.1\n:8471"}}, "distributor.listen.address"),
+        ({"listen": {"address": ":8471"}}, "distributor.listen.address"),
+        ({"health_address": "nope"}, "distributor.health_address"),
+        ({"health_address": "a b:8472"}, "distributor.health_address"),
+        # IPv6 hosts are bracketed literals: a bare one is ambiguous and never bound as written.
+        ({"listen": {"address": "::1:8471"}}, "distributor.listen.address"),
+        ({"listen": {"address": "[localhost]:8471"}}, "distributor.listen.address"),
+        ({"listen": {"address": "[127.0.0.1]:8471"}}, "distributor.listen.address"),
+        ({"health_address": "::1:8472"}, "distributor.health_address"),
+        ({"client_ca_file": ""}, "distributor.client_ca_file"),
+        ({"tls_key_file": 5}, "distributor.tls_key_file"),
+    ],
+)
+def test_invalid_distributor_sections_are_refused(files: dict[str, Path], change: dict[str, Any], message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        parse_settings(config(files, distributor=distributor(files, **change)))
+
+
+def test_the_distributor_needs_its_files_and_a_private_key(files: dict[str, Path]) -> None:
+    for key in ("tls_cert_file", "tls_key_file", "client_ca_file"):
+        section = distributor(files)
+        del section[key]
+        with pytest.raises(ConfigError, match=f"missing key '{key}'"):
+            parse_settings(config(files, distributor=section))
+    section = distributor(files)
+    files["key"].chmod(0o644)
+    with pytest.raises(ConfigError, match="distributor.tls_key_file: mode must be 0600 or 0400"):
+        checked(files, section)
+    for key in ("tls_cert_file", "tls_key_file", "client_ca_file"):
+        with pytest.raises(ConfigError, match=f"distributor.{key}: "):
+            checked(files, distributor(files, **{key: "/nonexistent/file.pem"}))
+
+
+def checked(files: dict[str, Path], section: dict[str, Any]) -> None:
+    """What `gateway-control distributor` does before it starts: parse, then check the files."""
+    settings = parse_settings(config(files, distributor=section)).distributor
+    assert settings is not None
+    check_distributor_files(settings)
+
+
+def test_parsing_leaves_the_distributor_files_to_the_distributor(files: dict[str, Path], tmp_path: Path) -> None:
+    """Spec §7.1: `serve` ignores the section, so parsing (every command) never opens its files."""
+    junk = tmp_path / "junk.pem"
+    junk.write_text("not a certificate")
+    for change in (
+        {"tls_key_file": str(files["other_key"])},
+        {"client_ca_file": "/nonexistent/ca.pem"},
+        {"client_ca_file": str(junk)},
+        {"tls_cert_file": "/nonexistent/cert.pem"},
+    ):
+        section = distributor(files, **change)
+        files["key"].chmod(0o644)
+        parsed = parse_settings(config(files, distributor=section)).distributor
+        assert parsed is not None and parsed.tls_key_file == Path(section["tls_key_file"])
+        with pytest.raises(ConfigError):
+            check_distributor_files(parsed)
+    checked(files, distributor(files))
+
+
+def test_the_distributor_files_must_be_usable_pem(files: dict[str, Path], tmp_path: Path) -> None:
+    """Exit 2 before the distributor starts, not a failed bind later (a mismatched pair, a non-PEM CA bundle)."""
+    mismatched = distributor(files, tls_key_file=str(files["other_key"]))
+    files["other_key"].chmod(0o600)
+    with pytest.raises(ConfigError, match="distributor.tls_cert_file and distributor.tls_key_file: must be a PEM certificate and its private key"):
+        checked(files, mismatched)
+    junk = tmp_path / "junk.pem"
+    junk.write_text("not a certificate")
+    with pytest.raises(ConfigError, match="distributor.client_ca_file: must be a PEM certificate bundle"):
+        checked(files, distributor(files, client_ca_file=str(junk)))

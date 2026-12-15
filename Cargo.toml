@@ -5,7 +5,9 @@ members = [
     "crates/gateway-lua",
     "crates/gateway-policy",
     "crates/gateway-runtime",
+    "crates/gateway-distribution",
     "crates/gateway-telemetry",
+    "tools/proto-gen",
 ]
 resolver = "3"
 
@@ -23,6 +25,7 @@ base64 = "0.22"
 bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
 gateway-config = { path = "crates/gateway-config" }
+gateway-distribution = { path = "crates/gateway-distribution" }
 gateway-lua = { path = "crates/gateway-lua" }
 gateway-policy = { path = "crates/gateway-policy" }
 gateway-runtime = { path = "crates/gateway-runtime" }

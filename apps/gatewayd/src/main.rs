@@ -1,3 +1,26 @@
+/// Re-exec child tests run with the gateway's panic hook installed, which
+/// logs a panic without its message (and may exit 3). A failed check in a
+/// child therefore prints its message to stdout first; the parent test shows
+/// the child's stdout when it fails.
+#[cfg(test)]
+macro_rules! child_fail {
+    ($($msg:tt)+) => {{
+        let message = format!($($msg)+);
+        println!("CHILD CHECK FAILED: {message}");
+        panic!("{message}")
+    }};
+}
+
+/// `assert!` for re-exec child tests (see `child_fail`).
+#[cfg(test)]
+macro_rules! child_check {
+    ($cond:expr, $($msg:tt)+) => {
+        if !$cond {
+            child_fail!($($msg)+)
+        }
+    };
+}
+
 mod admin;
 mod admin_client;
 mod check;
@@ -5,6 +28,7 @@ mod cli;
 mod config_file;
 mod exit;
 mod explain;
+mod managed;
 mod output;
 mod sd_notify;
 mod serve;
@@ -19,9 +43,17 @@ use crate::cli::{Cli, Command};
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let code = match cli.command {
-        Command::Check(args) => check::run(&args),
+        Command::Check(args) => match (&args.config, &args.managed) {
+            (Some(config), None) => check::run(&args, config),
+            (None, Some(bootstrap)) => managed::check(bootstrap, args.output),
+            _ => exit::USAGE,
+        },
         Command::Explain(args) => explain::run(&args),
-        Command::Serve(args) => serve::run(&args),
+        Command::Serve(args) => match (&args.config, &args.managed) {
+            (Some(config), None) => serve::run(&args, config),
+            (None, Some(bootstrap)) => managed::run(&args, bootstrap),
+            _ => exit::USAGE,
+        },
         Command::Reload(args) => admin_client::run(&args, "POST", "/v1/reload"),
         Command::Status(args) => admin_client::run(&args, "GET", "/v1/status"),
     };

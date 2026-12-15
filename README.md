@@ -96,8 +96,8 @@ with bounded Lua plugins, atomic hot reload, a web console and optional Python m
 </td>
 <td valign="top">
 
-**⬡ Control plane (C1)**<br>
-<sub><code>gateway-control</code>: OIDC sign-in with roles, drafts per deployment set, validation with <code>gatewayd check</code>, published revisions, an audit log and an outbox in PostgreSQL 17. Distribution to nodes is C2, in progress.</sub>
+**⬡ Control plane (C1, C2)**<br>
+<sub><code>gateway-control</code>: OIDC sign-in with roles, drafts per deployment set, validation with <code>gatewayd check</code>, published revisions, an audit log and an outbox in PostgreSQL 17. Its distributor sends each revision to <code>gatewayd serve --managed</code> nodes over mTLS gRPC (C2).</sub>
 
 </td>
 </tr>
@@ -152,12 +152,12 @@ target/release/gatewayd serve --config examples/standalone/gateway-minimal.json
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/architecture-light.svg">
-  <img alt="Architecture: clients reach gatewayd, the Rust data plane on Pingora 0.9.1, which runs listener, route match, JWT and rate-limit policies, Lua plugins and weighted upstream selection before the backends. Each node exposes an admin socket, Prometheus metrics and a JSON access log, and reloads atomically. The web console and zaaf-console manage one gateway through gatewayd check, explain, the admin socket and the metrics. gateway-control (C1, on main) keeps drafts, validation, revisions, audit and an outbox in PostgreSQL 17. Distribution to nodes (C2) is in progress and upstream health checks (E3) are in review" src="docs/assets/readme/architecture-dark.svg" width="100%">
+  <img alt="Architecture: clients reach gatewayd, the Rust data plane on Pingora 0.9.1, which runs listener, route match, JWT and rate-limit policies, Lua plugins and weighted upstream selection before the backends. Each node exposes an admin socket, Prometheus metrics and a JSON access log, and reloads atomically. The web console and zaaf-console manage one gateway through gatewayd check, explain, the admin socket and the metrics. Backends get active and passive upstream health checks (E3). gateway-control (C1) keeps drafts, validation, revisions, audit and an outbox in PostgreSQL 17, and its distributor (C2) sends the newest published revision to managed nodes over an mTLS gRPC stream, which answer ACK or NACK" src="docs/assets/readme/architecture-dark.svg" width="100%">
 </picture>
 
 - **Data plane.** `gatewayd` is one Rust process on Pingora 0.9.1 that reads one native JSON configuration (`contracts/config/native-v1alpha1.schema.json`). Every request runs on the configuration generation that was current when it started.
 - **One node, managed locally.** `zaaf-console` keeps a versioned draft, validates and explains it with the real `gatewayd`, applies it through the admin socket and reads live traffic from the loopback `/metrics`.
-- **Many nodes, managed centrally.** `gateway-control` (C1) stores drafts, validation results, revisions and the audit log in PostgreSQL. Sending revisions to nodes is C2, which is in progress and not on `main`.
+- **Many nodes, managed centrally.** `gateway-control` (C1) stores drafts, validation results, revisions and the audit log in PostgreSQL. Its distributor (C2) sends the newest published revision to the registered nodes of a deployment set, which run `gatewayd serve --managed` and answer ACK or NACK; see [Managed mode](docs/OPERATIONS.md#managed-mode-c2).
 
 ## Status
 
@@ -187,7 +187,7 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | Control plane C1 (`python/control-plane`, `gateway-control`): Bearer tokens from any OIDC identity provider (RS256, ES256) with four roles (`viewer` < `editor` < `publisher` < `admin`), one draft per deployment set, validation with the real `gatewayd check`, publish to immutable revisions, an audit log and a transactional outbox in PostgreSQL 17. C1 sends nothing to any node and never changes a gateway. See [python/control-plane/README.md](python/control-plane/README.md) | Implemented (C1, merged after v0.1.0) |
 | Upstream health: optional `backends[].health` with active probes (TCP or TLS connect, or HTTP `GET` with an `expected_status` range; healthy and unhealthy thresholds; one `upstream-health` thread, at most 64 probes at once) and passive outlier detection (consecutive real-traffic failures, ejection doubling up to `max_ejection_ms` with ±10 % jitter, a half-open budget), and `max_ejected_percent`. A route skips a backend with no usable endpoint and answers 503 `no_healthy_upstream` only when every backend is down. No retry is added. See [Upstream health](docs/OPERATIONS.md#upstream-health) | Implemented (E3) |
 | Client IP, IP access and CORS: listener `client_ip` (`trusted_proxies`, `X-Forwarded-For` or `Forwarded`, `max_hops`; a malformed or too long chain falls back to the peer and is counted); policy `ip_access` (IPv4 and IPv6 CIDR `allow` and `deny`, deny wins, 403 `ip_denied`); policy `cors` (exact origins or `*`, preflights answered 204 or 403 `cors_preflight_denied` by the gateway and never forwarded, CORS headers and `Vary: Origin` on every response of the route, gateway errors included). Access log `client_ip` is the resolved client, `peer_ip` the TCP peer. See [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors) | Implemented (E1a) |
-| Distribution and node enrollment (C2): `gatewayd serve --managed` receives published revisions from the control plane over one mTLS gRPC stream and answers ACK or NACK | In progress on a branch; not on `main`. Design: [docs/design/specs/2026-12-14-distribution-c2-design.md](docs/design/specs/2026-12-14-distribution-c2-design.md) |
+| Distribution and node enrollment (C2): `gatewayd serve --managed` receives published revisions from the control plane over one mTLS gRPC stream and answers ACK or NACK, with operator-issued node certificates, a node registry, epoch fencing and a nodes view in the Admin API. See [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [python/control-plane/README.md](python/control-plane/README.md#distributor-c2) | [Implemented (C2)](docs/OPERATIONS.md#managed-mode-c2) |
 
 ## Roadmap
 
@@ -198,7 +198,7 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | Control plane | C1 drafts, validate, publish, audit, outbox | **On `main`** since PR #18 |
 | Upstream health | E3 active and passive health checks, ejection, circuit breaker | Implemented (E3): see [Upstream health](docs/OPERATIONS.md#upstream-health) |
 | Edge policies | E1a client IP, IP access and CORS · E1b route filters and version routing | E1a implemented: see [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors); E1b planned |
-| Distribution | C2 mTLS snapshot distribution and node enrollment | **In progress**, not on `main` |
+| Distribution | C2 mTLS snapshot distribution and node enrollment | Implemented (C2): see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) |
 | Next | C3 rollout, rollback, secrets and offline restart · E1b route filters and version routing | Planned in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) |
 
 ## Build
@@ -244,6 +244,7 @@ The operator reference for `serve` is in **[docs/OPERATIONS.md](docs/OPERATIONS.
 - [Upstream health](docs/OPERATIONS.md#upstream-health): the `health` block, active probes, passive ejection, selection, reload behaviour, events and status.
 - [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors): trusted proxies, the resolved client, `ip_access` lists and CORS preflights.
 - [Reload and admin socket](docs/OPERATIONS.md#reload-and-admin-socket): triggers, the pipeline, restart-only changes, generations, state carried over, drain, shutdown and the admin API.
+- [Managed mode (C2)](docs/OPERATIONS.md#managed-mode-c2): `serve --managed`, the bootstrap, node identity and rotation, readiness, ACK and NACK codes, fencing, reconnects and status.
 - [Known limitations](docs/OPERATIONS.md#known-limitations): the full list.
 
 ## Limits
@@ -257,6 +258,7 @@ The main limits of v0.1.0; the full list with the reasons is in [Known limitatio
 - CORS is not authentication: an allowed preflight grants nothing, and the actual request still runs the route's JWT and rate limits. Preflights are not rate-limited.
 - `timeouts.total_ms` is best effort on Pingora 0.9.1, and WebSocket works over HTTP/1.1 `Upgrade` only (no WebSocket over HTTP/2).
 - Certificate rotation, listener changes, `admin.socket_path` and `telemetry.metrics_address` need a restart, and a reload does not follow a swapped symlink (such as a Kubernetes ConfigMap volume).
+- A managed node (C2) holds its active revision in memory only: restarted while the control plane is unreachable, it serves nothing until it connects. A managed node applies a listener change only after a restart, and node certificates have no revocation list (keep them short-lived). Rollout, rollback, secrets and a disk cache are C3.
 
 ## Test
 
@@ -267,7 +269,19 @@ cargo test --workspace --locked
 cargo build --release --locked -p gatewayd
 python3 -m venv .venv-e2e
 .venv-e2e/bin/pip install -r tests/integration/requirements.txt
-.venv-e2e/bin/python -m pytest tests/integration -q
+ZAAF_INTEROP_PYTHON=$PWD/.venv-e2e/bin/python cargo test --locked -p gateway-distribution --test interop -- --ignored
+.venv-e2e/bin/python -m pytest tests/integration -q \
+  --ignore=tests/integration/test_distribution.py --ignore=tests/integration/test_fencing.py
+scripts/check-tls-backend.sh
+cargo run --locked -p proto-gen && git diff --exit-code -- crates/gateway-distribution/src/proto
+```
+
+The two managed-mode end-to-end files need the control plane and PostgreSQL 17 (`initdb` from `PG_BIN` or `PATH`, or a server in `GATEWAY_CONTROL_TEST_DSN`). They run in the control-plane venv, as in `control-plane.yml` (details in [python/control-plane/README.md](python/control-plane/README.md#development-and-tests)):
+
+```sh
+python/control-plane/.venv/bin/python -m pip install -r tests/integration/requirements.txt
+PG_BIN="$(brew --prefix postgresql@17)/bin" GATEWAYD_BIN="$PWD/target/release/gatewayd" \
+  python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py
 ```
 
 `tests/performance/baseline.py` runs the NFR-02/03 profile: a constant request rate (default 1000 requests/s for 900 s over 100 routes) against one local echo upstream through `gatewayd serve`. It needs the release binary, the packages in `tests/integration/requirements.txt` and the load generator [`oha`](https://github.com/hatoo/oha) on `PATH` (or `--oha PATH`):
@@ -289,19 +303,22 @@ Web console: see [apps/web-console/README.md](apps/web-console/README.md) (`pnpm
 | `apps/gatewayd/` | CLI and process lifecycle |
 | `apps/web-console/` | Browser console: U1 example mode alone, U2 local console when served by `zaaf-console` |
 | `python/local-console/` | `zaaf-console`: local console backend (FastAPI, 127.0.0.1 only) |
-| `python/control-plane/` | `gateway-control`: managed-mode control plane C1 (FastAPI, PostgreSQL 17, OIDC) |
+| `python/control-plane/` | `gateway-control`: Admin API (C1: FastAPI, PostgreSQL 17, OIDC) and the snapshot distributor (C2: mTLS gRPC) |
 | `crates/gateway-config/` | Native config parser, compiler and route matcher (no I/O) |
+| `crates/gateway-distribution/` | Managed mode client: bootstrap, node identity, OpenSSL connector for tonic, envelope and fencing checks, backoff (no Pingora) |
 | `crates/gateway-lua/` | Lua plugin bundles, sandbox and bounded executor (no Pingora) |
 | `crates/gateway-policy/` | JWT (RS256) validation, JWKS parsing and freshness, per-node token buckets (no Pingora, no I/O) |
 | `crates/gateway-runtime/` | Snapshots, capability gate, Pingora request path, deadline |
 | `crates/gateway-telemetry/` | Metrics registry and `/metrics` endpoint, access-log line and redaction (no Pingora) |
+| `tools/proto-gen/` | Regenerates the checked-in Rust code for `contracts/proto` (not shipped) |
+| `scripts/` | `check-tls-backend.sh` (one TLS backend for `gatewayd`) |
 | `tests/performance/` | NFR-02/03 baseline load script (not in CI) |
 | `tests/integration/` | End-to-end tests against the release binary |
 | `deploy/` | VM install scripts, systemd unit, container recipe, packaging and install tests |
-| `docs/OPERATIONS.md` | Operator reference for `gatewayd serve`: startup, metrics, access log, deadlines, retries, reload, known limitations |
+| `docs/OPERATIONS.md` | Operator reference for `gatewayd serve`: startup, metrics, access log, deadlines, retries, upstream health, reload, managed mode, known limitations |
 | `docs/runbooks/` | Operator runbooks: VM install, upgrade, rollback, release |
 | `docs/` | PRD, technical design, ADRs, implementation plan, acceptance matrix, UI and brand specs |
-| `contracts/` | Native config JSON Schema, Lua plugin manifest schema, control/plugin proto |
+| `contracts/` | Native config and managed bootstrap JSON Schemas, Lua plugin manifest schema, control/plugin proto |
 | `examples/` | Standalone and Kubernetes example configurations |
 | `plugins/lua/` | Example Lua plugin bundles (`add-header`) |
 | `assets/brand/` | Logo |

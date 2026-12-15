@@ -1,0 +1,12 @@
+[package]
+name = "proto-gen"
+description = "Regenerates the checked-in Rust code for contracts/proto (not shipped)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+protox = { version = "=0.10.0", default-features = false }
+tonic-prost-build = { version = "=0.14.9", default-features = false }
