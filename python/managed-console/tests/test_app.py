@@ -1,0 +1,677 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import httpx2
+import pytest
+from conftest import FakeClock
+from fake_control_plane import FakeControlPlane
+from fake_idp import CLIENT_ID, FakeIdp
+from fastapi.testclient import TestClient
+
+from zaaf_console_managed.app import LOGIN_URL, SIGNIN_ERRORS, create_app
+from zaaf_console_managed.forward import ALLOW_LIST, Route
+from zaaf_console_managed.settings import Settings, parse_settings
+
+ORIGIN = "https://console.example.com"
+SESSION_COOKIE = "__Host-zaaf_session"
+LOGIN_COOKIE = "__Host-zaaf_login"
+SET = "0b0f4a4e-2d63-4c52-9d7e-6a1f0c0e9a11"
+POST_ROUTE = Route("POST", "/sets/{set}/echo", "/deployment-sets/{set}/echo", timeout=20.0)
+
+
+def settings_for(idp: FakeIdp, static_dir: Path, *, origin: str = ORIGIN, **overrides: Any) -> Settings:
+    document: dict[str, Any] = {
+        "public_origin": origin,
+        "control_plane": {"url": "https://control.internal:8470"},
+        "oidc": {"issuer": idp.issuer, "client_id": CLIENT_ID, "ca_file": str(idp.ca_file), "scopes": ["openid", "offline_access"]},
+        "static_dir": str(static_dir),
+    }
+    document.update(overrides)
+    return parse_settings(document)
+
+
+@dataclass
+class Console:
+    client: TestClient
+    idp: FakeIdp
+    cp: FakeControlPlane
+    clock: FakeClock
+    settings: Settings
+
+    def sign_in(self, *, return_path: str | None = None, **claims: Any) -> httpx2.Response:
+        """Plays the whole browser round trip and returns the callback's answer."""
+        url = "/auth/login" + (f"?return={return_path}" if return_path is not None else "")
+        login = self.client.get(url, follow_redirects=False)
+        assert login.status_code == 302, login.text
+        callback = self.idp.authorize(login.headers["location"], **claims)
+        return self.client.get("/auth/callback", params=callback, follow_redirects=False)
+
+    def session(self) -> dict[str, Any]:
+        response = self.client.get("/api/auth/session")
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    @property
+    def services(self) -> Any:
+        return self.client.app.state.services  # type: ignore[attr-defined]
+
+    def stored(self) -> Any:
+        """The one session in the store."""
+        (session,) = self.services.sessions._sessions.values()  # noqa: SLF001
+        return session
+
+    def mutation_headers(self, token: str | None = None) -> dict[str, str]:
+        return {"Origin": ORIGIN, "X-ZAAF-Console": "1", "Content-Type": "application/json",
+                "X-CSRF-Token": token if token is not None else self.session()["csrf_token"]}
+
+
+@contextmanager
+def build(idp: FakeIdp, clock: FakeClock, static_dir: Path, **kwargs: Any) -> Iterator[Console]:
+    settings = kwargs.pop("settings", None) or settings_for(idp, static_dir)
+    cp = FakeControlPlane()
+    app = create_app(settings, clock=clock, plane_transport=httpx2.ASGITransport(app=cp), **kwargs)
+    with TestClient(app, base_url=settings.public_origin) as client:
+        yield Console(client, idp, cp, clock, settings)
+
+
+@pytest.fixture
+def console(idp: FakeIdp, clock: FakeClock, static_dir: Path) -> Iterator[Console]:
+    with build(idp, clock, static_dir, routes=(*ALLOW_LIST, POST_ROUTE)) as running:
+        yield running
+
+
+def cookie_headers(response: httpx2.Response) -> dict[str, str]:
+    """Set-Cookie lines by cookie name."""
+    return {line.split("=", 1)[0]: line for line in response.headers.get_list("set-cookie")}
+
+
+def attributes_of(line: str) -> set[str]:
+    return {part.strip().lower() for part in line.split(";")[1:]}
+
+
+def location_error(response: httpx2.Response) -> str:
+    assert response.status_code == 302
+    parts = urlsplit(response.headers["location"])
+    assert parts.path == "/signin" and not parts.netloc
+    error = parse_qs(parts.query)["error"][0]
+    assert error in SIGNIN_ERRORS
+    assert response.headers["cache-control"] == "no-store"
+    assert "max-age=0" in cookie_headers(response)[LOGIN_COOKIE].lower()  # the login cookie never outlives a failed attempt
+    return error
+
+
+# --- sign-in -----------------------------------------------------------------------------------------
+
+
+def test_login_redirects_to_the_idp_with_pkce_and_binds_the_browser(console: Console) -> None:
+    response = console.client.get("/auth/login?return=/sets/prod/", follow_redirects=False)
+    assert response.status_code == 302
+    query = {k: v[0] for k, v in parse_qs(urlsplit(response.headers["location"]).query).items()}
+    assert query["response_type"] == "code" and query["code_challenge_method"] == "S256"
+    assert query["redirect_uri"] == ORIGIN + "/auth/callback" and query["scope"] == "openid offline_access"
+    assert "prompt" not in query and "max_age" not in query
+    line = cookie_headers(response)[LOGIN_COOKIE]
+    attributes = attributes_of(line)
+    assert {"httponly", "secure", "samesite=lax", "path=/", "max-age=600"} <= attributes
+    assert not any(a.startswith("domain") for a in attributes)
+    assert "no-store" in response.headers["cache-control"]
+
+
+def test_the_login_cookie_value_is_the_pending_logins_binder(console: Console) -> None:
+    response = console.client.get("/auth/login", follow_redirects=False)
+    state = parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
+    pending = console.services.logins._pending[state]  # noqa: SLF001
+    assert console.client.cookies.get(LOGIN_COOKIE) == pending.binder
+    assert pending.return_path == "/" and len(console.services.logins) == 1
+
+
+def test_the_whole_sign_in_sets_a_strict_host_cookie_and_reveals_no_token(console: Console) -> None:
+    response = console.sign_in(return_path="/sets/prod/configuration", sub="alice", preferred_username="Alice A")
+    assert response.status_code == 302 and response.headers["location"] == "/sets/prod/configuration"
+    cookies = cookie_headers(response)
+    attributes = attributes_of(cookies[SESSION_COOKIE])
+    assert {"httponly", "secure", "samesite=strict", "path=/", "max-age=28800"} <= attributes
+    assert not any(a.startswith("domain") for a in attributes)
+    assert "max-age=0" in cookies[LOGIN_COOKIE].lower()
+    assert "no-store" in response.headers["cache-control"]
+    info = console.session()
+    assert (info["subject"], info["display"]) == ("alice", "Alice A")
+    assert set(info) == {"subject", "display", "csrf_token", "expires_at", "idle_expires_at", "step_up_until"}
+    assert info["csrf_token"] and info["csrf_token"] != console.client.cookies.get(SESSION_COOKIE)
+    stored = console.stored()
+    everything = json.dumps(info) + str(response.headers) + console.client.get("/api/auth/session").text
+    for secret in (stored.access_token, stored.refresh_token, stored.id_token):
+        assert secret and secret not in everything
+
+
+def test_the_session_endpoint_reports_the_limits_as_utc_timestamps(console: Console) -> None:
+    console.sign_in()  # the fake clock stands at 2023-11-14T22:13:20Z
+    info = console.session()
+    assert info["expires_at"] == "2023-11-15T06:13:20Z"  # 8 hours
+    assert info["idle_expires_at"] == "2023-11-14T22:43:20Z"  # 30 minutes
+    assert info["step_up_until"] == "2023-11-14T22:23:20Z"  # 10 minutes after sign-in
+    assert "no-store" in console.client.get("/api/auth/session").headers["cache-control"]
+
+
+def test_the_idle_limit_never_reports_a_time_after_the_absolute_one(idp: FakeIdp, clock: FakeClock, static_dir: Path) -> None:
+    settings = settings_for(idp, static_dir, session={"absolute_seconds": 1000, "idle_seconds": 900})
+    with build(idp, clock, static_dir, settings=settings) as console:
+        console.sign_in()
+        clock.advance(500)
+        info = console.session()
+        assert info["idle_expires_at"] == info["expires_at"] == "2023-11-14T22:30:00Z"  # 1000 s after sign-in, not 1400
+
+
+def test_loopback_http_uses_plain_cookie_names_without_secure(idp: FakeIdp, clock: FakeClock, static_dir: Path) -> None:
+    settings = settings_for(idp, static_dir, origin="http://127.0.0.1:8480")
+    with build(idp, clock, static_dir, settings=settings) as console:
+        login = console.client.get("/auth/login", follow_redirects=False)
+        assert set(cookie_headers(login)) == {"zaaf_login"} and "secure" not in attributes_of(cookie_headers(login)["zaaf_login"])
+        response = console.client.get("/auth/callback", params=console.idp.authorize(login.headers["location"]), follow_redirects=False)
+        cookies = cookie_headers(response)
+        assert "zaaf_session" in cookies and "__Host-zaaf_session" not in cookies
+        assert "secure" not in attributes_of(cookies["zaaf_session"]) and "samesite=strict" in attributes_of(cookies["zaaf_session"])
+        assert {"httponly", "path=/"} <= attributes_of(cookies["zaaf_session"])
+        assert "max-age=0" in cookies["zaaf_login"].lower()
+        assert console.session()["subject"] == "alice"
+
+
+def test_session_endpoint_when_signed_out_names_the_mode(console: Console) -> None:
+    response = console.client.get("/api/auth/session")
+    assert response.status_code == 401
+    assert response.json() == {"type": "about:blank", "title": "Sign in to continue.", "status": 401, "code": "unauthenticated",
+                               "request_id": response.headers["x-console-request-id"], "mode": "managed", "login_url": "/auth/login"}
+    assert LOGIN_URL == "/auth/login"
+
+
+def test_a_dead_session_is_session_expired_with_the_same_hints(console: Console) -> None:
+    console.sign_in()
+    console.clock.advance(1800)
+    response = console.client.get("/api/auth/session")
+    assert response.status_code == 401 and response.json()["code"] == "session_expired" and response.json()["mode"] == "managed"
+    assert response.json()["login_url"] == "/auth/login"
+    other = console.client.get("/api/managed/me")
+    assert other.status_code == 401 and other.json()["code"] == "session_expired" and "mode" not in other.json()
+    assert console.cp.calls == []
+
+
+def test_idle_and_absolute_limits_follow_the_clock(console: Console) -> None:
+    console.sign_in()
+    first = console.session()
+    console.clock.advance(1000)
+    second = console.session()
+    assert second["idle_expires_at"] > first["idle_expires_at"] and second["expires_at"] == first["expires_at"]
+
+
+@pytest.mark.parametrize("value", ["//evil.example.com", "https://evil.example.com/", "/\\evil.example.com", "javascript:alert(1)", "/api/managed/me", "x"])
+def test_open_redirect_values_land_on_the_root(console: Console, value: str) -> None:
+    assert console.sign_in(return_path=value).headers["location"] == "/"
+
+
+def test_a_second_sign_in_replaces_the_session_id(console: Console) -> None:
+    console.sign_in()
+    first = console.client.cookies.get(SESSION_COOKIE)
+    console.sign_in(sub="bob")
+    assert console.client.cookies.get(SESSION_COOKIE) != first
+    assert console.session()["subject"] == "bob"
+    assert len(console.services.sessions) == 1  # the old one was removed, not left behind
+
+
+# --- tampering with the callback ----------------------------------------------------------------------
+
+
+def start(console: Console) -> tuple[dict[str, str], str]:
+    login = console.client.get("/auth/login", follow_redirects=False)
+    return console.idp.authorize(login.headers["location"]), console.client.cookies.get(LOGIN_COOKIE) or ""
+
+
+def test_callback_without_the_login_cookie_or_with_a_foreign_one(console: Console) -> None:
+    callback, _ = start(console)
+    console.client.cookies.delete(LOGIN_COOKIE)
+    assert location_error(console.client.get("/auth/callback", params=callback, follow_redirects=False)) == "state_invalid"
+    callback, _ = start(console)
+    console.client.cookies.set(LOGIN_COOKIE, "someone-elses-binder", domain="console.example.com")
+    assert location_error(console.client.get("/auth/callback", params=callback, follow_redirects=False)) == "state_invalid"
+    assert SESSION_COOKIE not in console.client.cookies
+    assert console.idp.token_calls == []  # nothing was exchanged
+
+
+@pytest.mark.parametrize("params", [{"state": "unknown"}, {"state": ""}, {}, {"code": ""}])
+def test_callback_with_a_wrong_or_missing_state_or_code(console: Console, params: dict[str, str]) -> None:
+    callback, _ = start(console)
+    response = console.client.get("/auth/callback", params={**callback, **params} if params != {} else {}, follow_redirects=False)
+    assert location_error(response) == "state_invalid" and SESSION_COOKIE not in console.client.cookies
+    assert console.idp.token_calls == []
+
+
+def test_state_is_single_use_and_a_replayed_code_is_refused(console: Console) -> None:
+    callback, _ = start(console)
+    assert console.client.get("/auth/callback", params=callback, follow_redirects=False).status_code == 302
+    assert SESSION_COOKIE in console.client.cookies
+    console.client.cookies.clear()
+    assert location_error(console.client.get("/auth/callback", params=callback, follow_redirects=False)) == "state_invalid"
+    assert len(console.idp.token_calls) == 1
+
+
+def test_an_iss_parameter_that_is_not_the_issuer_is_refused(console: Console) -> None:
+    callback, _ = start(console)
+    response = console.client.get("/auth/callback", params={**callback, "iss": "https://evil.example.com"}, follow_redirects=False)
+    assert location_error(response) == "state_invalid" and SESSION_COOKIE not in console.client.cookies
+    assert console.idp.token_calls == []
+    callback, _ = start(console)
+    assert console.client.get("/auth/callback", params={**callback, "iss": console.idp.issuer}, follow_redirects=False).status_code == 302
+
+
+def test_idp_errors_become_fixed_codes_and_no_idp_text(console: Console) -> None:
+    start(console)
+    denied = console.client.get("/auth/callback", params={"error": "access_denied", "error_description": "<script>alert(1)</script>"}, follow_redirects=False)
+    assert location_error(denied) == "access_denied" and "script" not in denied.headers["location"]
+    start(console)
+    other = console.client.get("/auth/callback", params={"error": "interaction_required"}, follow_redirects=False)
+    assert location_error(other) == "login_cancelled"
+
+
+def test_an_idp_error_with_a_known_state_uses_the_state_up(console: Console) -> None:
+    callback, _ = start(console)
+    refused = console.client.get("/auth/callback", params={"error": "access_denied", "state": callback["state"]}, follow_redirects=False)
+    assert location_error(refused) == "access_denied" and len(console.services.logins) == 0
+    assert location_error(console.client.get("/auth/callback", params=callback, follow_redirects=False)) == "state_invalid"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"nonce": "other"}, {"iss": "https://evil.example.com"}, {"aud": "someone-else"}, {"exp": 1}, {"sub": None}],
+)
+def test_a_bad_id_token_is_login_failed(console: Console, overrides: dict[str, Any]) -> None:
+    console.idp.id_overrides = overrides
+    assert location_error(console.sign_in()) == "login_failed" and SESSION_COOKIE not in console.client.cookies
+    assert len(console.services.sessions) == 0
+
+
+def test_alg_none_is_login_failed(console: Console) -> None:
+    console.idp.id_header = {"alg": "none"}
+    assert location_error(console.sign_in()) == "login_failed"
+
+
+def test_an_idp_that_refuses_the_code_is_login_failed(console: Console) -> None:
+    callback, _ = start(console)
+    assert location_error(console.client.get("/auth/callback", params={**callback, "code": "forged"}, follow_redirects=False)) == "login_failed"
+
+
+def test_idp_down_at_the_token_call(console: Console) -> None:
+    callback, _ = start(console)
+    console.idp.available = False
+    assert location_error(console.client.get("/auth/callback", params=callback, follow_redirects=False)) == "idp_unavailable"
+    assert SESSION_COOKIE not in console.client.cookies
+
+
+def test_idp_down_before_the_first_login(idp: FakeIdp, clock: FakeClock, static_dir: Path) -> None:
+    idp.available = False
+    with build(idp, clock, static_dir) as console:
+        response = console.client.get("/auth/login", follow_redirects=False)
+        assert location_error(response) == "idp_unavailable"
+        assert "location" in response.headers and not response.headers["location"].startswith("http")
+
+
+def test_a_full_session_store_is_a_fixed_error(idp: FakeIdp, clock: FakeClock, static_dir: Path) -> None:
+    settings = settings_for(idp, static_dir, session={"max_sessions": 1})
+    with build(idp, clock, static_dir, settings=settings) as console:
+        assert console.sign_in().status_code == 302
+        console.client.cookies.clear()
+        assert location_error(console.sign_in(sub="bob")) == "too_many_sessions"
+        assert SESSION_COOKIE not in console.client.cookies
+
+
+# --- sign-out, CSRF and the allow-list ---------------------------------------------------------------
+
+
+def logout(console: Console, token: str | None) -> httpx2.Response:
+    headers = {"Origin": ORIGIN, "X-ZAAF-Console": "1", **({"X-CSRF-Token": token} if token is not None else {})}
+    return console.client.post("/api/auth/logout", headers=headers)
+
+
+def test_logout_needs_the_csrf_token_and_returns_the_idp_logout_url(console: Console) -> None:
+    console.sign_in()
+    token = console.session()["csrf_token"]
+    for bad in (None, "wrong", token[:-1], token + "x", ""):
+        refused = logout(console, bad)
+        assert refused.status_code == 403 and refused.json()["code"] == "csrf_invalid"
+        assert SESSION_COOKIE not in cookie_headers(refused)
+    assert console.client.get("/api/auth/session").status_code == 200
+    response = logout(console, token)
+    assert response.status_code == 200
+    url = urlsplit(response.json()["logout_url"])
+    query = {k: v[0] for k, v in parse_qs(url.query).items()}
+    assert url.path == "/logout" and query["post_logout_redirect_uri"] == ORIGIN + "/" and query["id_token_hint"].count(".") == 2
+    line = cookie_headers(response)[SESSION_COOKIE]
+    assert "max-age=0" in line.lower() and {"httponly", "secure", "samesite=strict", "path=/"} <= attributes_of(line)
+    assert len(console.services.sessions) == 0
+    assert console.client.get("/api/auth/session").json()["code"] == "unauthenticated"
+
+
+def test_logout_hands_over_the_id_token_that_was_verified_at_sign_in(console: Console) -> None:
+    console.sign_in()
+    stored = console.stored()
+    response = logout(console, console.session()["csrf_token"])
+    assert parse_qs(urlsplit(response.json()["logout_url"]).query)["id_token_hint"] == [stored.id_token]
+
+
+def test_logout_is_idempotent_and_the_missing_end_session_endpoint_is_null(console: Console) -> None:
+    again = logout(console, None)
+    assert again.status_code == 200 and again.json() == {"logout_url": None}
+    assert "max-age=0" in cookie_headers(again)[SESSION_COOKIE].lower()
+    console.idp.end_session = False
+    console.services.oidc._discovery = None  # noqa: SLF001
+    console.sign_in()
+    assert logout(console, console.session()["csrf_token"]).json() == {"logout_url": None}
+    assert len(console.services.sessions) == 0, "the session ends even when the IdP has no logout endpoint"
+
+
+def test_logout_ends_the_session_even_when_the_idp_is_down(console: Console) -> None:
+    console.sign_in()
+    token = console.session()["csrf_token"]
+    console.idp.available = False
+    console.services.oidc._discovery = None  # noqa: SLF001
+    response = logout(console, token)
+    assert response.status_code == 200 and response.json() == {"logout_url": None}
+    assert len(console.services.sessions) == 0
+
+
+def test_logout_without_the_custom_headers_never_reaches_the_session(console: Console) -> None:
+    console.sign_in()
+    assert console.client.post("/api/auth/logout").status_code == 403
+    assert console.client.post("/api/auth/logout", headers={"Origin": "https://evil.example.com", "X-ZAAF-Console": "1"}).status_code == 403
+    assert console.client.get("/api/auth/session").status_code == 200
+
+
+def test_managed_calls_need_a_session_before_anything_else(console: Console) -> None:
+    for path in ("/api/managed/me", "/api/managed/nothing", "/api/managed", "/api/managed/"):
+        response = console.client.get(path)
+        assert response.status_code == 401 and response.json()["code"] == "unauthenticated"
+        assert "mode" not in response.json()
+    assert console.cp.calls == []
+
+
+def test_managed_get_forwards_the_users_token_and_unknown_paths_are_404(console: Console) -> None:
+    console.cp.on("GET", "/api/v1/me", 200, {"subject": "alice"})
+    console.sign_in()
+    assert console.client.get("/api/managed/me").json() == {"subject": "alice"}
+    stored = console.stored()
+    assert console.cp.calls[0].headers["authorization"] == f"Bearer {stored.access_token}"
+    assert console.client.get("/api/managed/nothing").status_code == 404
+    assert len(console.cp.calls) == 1
+
+
+def test_a_managed_mutation_needs_the_session_csrf_token(console: Console) -> None:
+    console.cp.on("POST", f"/api/v1/deployment-sets/{SET}/echo", 201, {"ok": True})
+    console.sign_in()
+    url = f"/api/managed/sets/{SET}/echo"
+    base = {"Origin": ORIGIN, "X-ZAAF-Console": "1", "Content-Type": "application/json"}
+    for headers in (base, {**base, "X-CSRF-Token": "wrong"}, {**base, "X-CSRF-Token": ""}):
+        response = console.client.post(url, content=b"{}", headers=headers)
+        assert response.status_code == 403 and response.json()["code"] == "csrf_invalid"
+    assert console.cp.calls == []
+    ok = console.client.post(url, content=b"{}", headers={**base, "X-CSRF-Token": console.session()["csrf_token"]})
+    assert ok.status_code == 201 and len(console.cp.calls) == 1
+    call = console.cp.calls[0]
+    assert (call.method, call.body, call.headers["content-type"]) == ("POST", b"{}", "application/json")
+    assert "x-csrf-token" not in call.headers and "origin" not in call.headers and "cookie" not in call.headers
+
+
+@pytest.mark.parametrize("method", ["HEAD", "DELETE", "PATCH", "TRACE"])
+def test_every_method_reaches_the_forwarder_which_answers_404(console: Console, method: str) -> None:
+    """Not Starlette's 405: the allow-list is the only judge of what exists under /api/managed."""
+    console.sign_in()
+    url = "/api/managed/me"
+    assert console.client.request(method, url).status_code == 403  # no Origin: refused before the app
+    headers = {"Origin": ORIGIN, "X-ZAAF-Console": "1"}
+    assert console.client.request(method, url, headers=headers).status_code == 403  # no CSRF token: refused by the app
+    assert console.client.request(method, url, headers={**headers, "X-CSRF-Token": "wrong"}).status_code == 403
+    answer = console.client.request(method, url, headers={**headers, "X-CSRF-Token": console.session()["csrf_token"]})
+    assert answer.status_code == 404
+    if method != "HEAD":
+        assert answer.json()["code"] == "not_found"
+    assert console.cp.calls == []
+
+
+@pytest.mark.parametrize("method", ["HEAD", "DELETE", "PATCH", "TRACE", "POST", "PUT"])
+def test_every_method_needs_a_session_first(console: Console, method: str) -> None:
+    headers = {"Origin": ORIGIN, "X-ZAAF-Console": "1", "X-CSRF-Token": "anything"}
+    assert console.client.request(method, "/api/managed/me", headers=headers).status_code == 401
+    assert console.client.request(method, "/api/managed", headers=headers).status_code == 401
+    assert console.cp.calls == []
+
+
+def test_the_bare_managed_prefix_is_a_404_for_a_signed_in_user(console: Console) -> None:
+    console.sign_in()
+    assert console.client.get("/api/managed").json()["code"] == "not_found"
+    assert console.client.get("/api/managed/").json()["code"] == "not_found"
+    assert console.client.post("/api/managed", headers=console.mutation_headers(), content=b"{}").status_code == 404
+    assert console.cp.calls == []
+
+
+def test_the_path_reaches_the_forwarder_unchanged(console: Console) -> None:
+    """Starlette's `{path:path}` drops a final newline; the forwarder compares what it is given with the raw path."""
+    console.cp.script_real_shapes(SET, "7c2a64f0-0e1c-4c59-8f55-4f6d1c1f2b33")
+    console.sign_in()
+    assert console.client.get(f"/api/managed/sets/{SET}").status_code == 200
+    console.cp.calls.clear()
+    assert console.client.get(f"/api/managed/sets/{SET}%0a").status_code == 404
+    assert console.client.get(f"/api/managed/sets/{SET}/revisions%0a").status_code == 404
+    assert console.cp.calls == []
+
+
+def test_a_refusal_before_the_control_plane_is_not_a_secret_leak_or_a_session_end(console: Console) -> None:
+    console.sign_in()
+    for path in ("/api/managed/nothing", f"/api/managed/sets/{SET}/revisions?evil=1", "/api/managed/sets/x"):
+        assert console.client.get(path).status_code in (400, 404)
+    assert console.session()["subject"] == "alice"
+
+
+def test_a_refresh_failure_signs_the_user_out_through_the_app(idp: FakeIdp, clock: FakeClock, static_dir: Path) -> None:
+    idp.access_expires_in = 120
+    with build(idp, clock, static_dir) as console:
+        console.cp.on("GET", "/api/v1/me", 200, {"ok": True})
+        console.sign_in()
+        assert console.client.get("/api/managed/me").status_code == 200
+        idp.fail_refresh = True
+        console.clock.advance(70)  # 50 s of access left: a refresh is due
+        response = console.client.get("/api/managed/me")
+        assert response.status_code == 401 and response.json()["code"] == "session_expired"
+        assert len(console.cp.calls) == 1
+        # The forwarder ended the session; the answer takes the cookie away with it (the session is gone,
+        # so nothing the browser keeps is of use, and the next call is "signed out", not "expired").
+        line = cookie_headers(response)[SESSION_COOKIE]
+        assert "max-age=0" in line.lower() and {"httponly", "secure", "samesite=strict", "path=/"} <= attributes_of(line)
+        assert SESSION_COOKIE not in console.client.cookies and len(console.services.sessions) == 0
+        assert console.client.get("/api/auth/session").json()["code"] == "unauthenticated"
+
+
+def test_a_mutation_the_control_plane_refuses_with_401_ends_the_session_and_clears_the_cookie(console: Console) -> None:
+    console.cp.on("POST", f"/api/v1/deployment-sets/{SET}/echo", 201, {"ok": True})
+    console.sign_in()
+    console.cp.accepted_token = "some-other-token"
+    response = console.client.post(f"/api/managed/sets/{SET}/echo", content=b"{}", headers=console.mutation_headers())
+    assert response.status_code == 401 and response.json()["code"] == "session_expired"
+    assert "max-age=0" in cookie_headers(response)[SESSION_COOKIE].lower() and len(console.services.sessions) == 0
+    assert len(console.cp.calls) == 1  # never retried
+
+
+def test_other_failures_leave_the_session_cookie_alone(console: Console) -> None:
+    console.cp.on("GET", "/api/v1/me", 403, {"code": "forbidden", "status": 403, "title": "No."})
+    console.sign_in()
+    for path in ("/api/managed/me", "/api/managed/nothing"):
+        assert SESSION_COOKIE not in cookie_headers(console.client.get(path))
+    assert console.session()["subject"] == "alice"
+
+
+# --- what counts as activity --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("idp_up", [True, False])
+def test_a_503_idp_unavailable_does_not_keep_the_session_alive(idp: FakeIdp, clock: FakeClock, static_dir: Path, idp_up: bool) -> None:
+    """A tab that keeps polling while the IdP is down must not hold a session open past its idle limit."""
+    idp.access_expires_in = 120
+    with build(idp, clock, static_dir) as console:
+        console.cp.on("GET", "/api/v1/me", 200, {"ok": True})
+        console.sign_in()
+        console.clock.advance(1000)  # the access token is long expired, the session is 1000 s idle
+        idp.available = idp_up
+        answer = console.client.get("/api/managed/me")
+        if idp_up:
+            assert answer.status_code == 200
+        else:
+            assert answer.status_code == 503 and answer.json()["code"] == "idp_unavailable" and answer.headers["retry-after"] == "5"
+            assert SESSION_COOKIE not in cookie_headers(answer) and len(console.services.sessions) == 1  # signed in, not ended
+        console.clock.advance(900)  # 1900 s after sign-in: over the 1800 s idle limit unless the call at 1000 counted
+        idp.available = True
+        after = console.client.get("/api/auth/session")
+        assert after.status_code == (200 if idp_up else 401)
+        if not idp_up:
+            assert after.json()["code"] == "session_expired"
+
+
+def test_the_503_does_not_end_the_session_while_there_is_time(idp: FakeIdp, clock: FakeClock, static_dir: Path) -> None:
+    idp.access_expires_in = 120
+    with build(idp, clock, static_dir) as console:
+        console.cp.on("GET", "/api/v1/me", 200, {"ok": True})
+        console.sign_in()
+        console.clock.advance(300)
+        idp.available = False
+        assert console.client.get("/api/managed/me").status_code == 503
+        assert console.client.get("/api/managed/me").status_code == 503
+        idp.available = True
+        console.clock.advance(10)  # past the back-off of 5 s
+        assert console.client.get("/api/managed/me").status_code == 200  # the held refresh token still works
+
+
+def test_a_wrong_csrf_token_does_not_count_as_activity(console: Console) -> None:
+    console.cp.on("POST", f"/api/v1/deployment-sets/{SET}/echo", 201, {"ok": True})
+    console.sign_in()
+    console.clock.advance(1000)
+    wrong = console.client.post(f"/api/managed/sets/{SET}/echo", content=b"{}", headers=console.mutation_headers("wrong"))
+    assert wrong.status_code == 403
+    console.clock.advance(900)
+    assert console.client.get("/api/auth/session").json()["code"] == "session_expired"
+
+
+def test_an_ordinary_call_keeps_the_session_alive(console: Console) -> None:
+    console.cp.on("GET", "/api/v1/me", 200, {"ok": True})
+    console.sign_in()
+    for _ in range(3):
+        console.clock.advance(1000)
+        assert console.client.get("/api/managed/me").status_code == 200
+    assert console.session()["subject"] == "alice"  # 3000 s after sign-in, never idle for 1800 s
+
+
+@pytest.mark.parametrize("status", [404, 502, 504])
+def test_an_answer_that_is_not_the_idp_being_down_counts_as_activity(console: Console, status: int) -> None:
+    console.cp.on("GET", "/api/v1/me", status, {"code": "x", "status": status, "title": "x"})
+    console.sign_in()
+    console.clock.advance(1000)
+    console.client.get("/api/managed/me")
+    console.clock.advance(900)
+    assert console.client.get("/api/auth/session").status_code == 200
+
+
+# --- health and the SPA ------------------------------------------------------------------------------
+
+
+def test_health(console: Console) -> None:
+    probe = TestClient(console.client.app, base_url="https://10.0.0.5:8480")
+    assert probe.get("/health/live").json() == {"status": "live"}
+    console.cp.on("GET", "/health/live", 200, {"status": "live"})
+    ready = probe.get("/health/ready")
+    assert ready.status_code == 200 and ready.json() == {"status": "ready"}
+    assert ready.headers["cache-control"] == "no-store"
+    console.idp.available = False
+    console.services.oidc._keys_at = None  # noqa: SLF001
+    console.services.oidc._last_attempt = None  # noqa: SLF001
+    down = probe.get("/health/ready")
+    assert down.status_code == 503 and down.json() == {"status": "not_ready", "reasons": ["idp_unavailable"]}
+    console.cp.scripted.clear()
+    both = probe.get("/health/ready")
+    assert both.status_code == 503 and both.json()["reasons"] == ["idp_unavailable", "control_plane_unreachable"]
+    console.idp.available = True
+    console.services.oidc._last_attempt = None  # noqa: SLF001
+    console.services.oidc._keys_at = None  # noqa: SLF001
+    only = probe.get("/health/ready")
+    assert only.status_code == 503 and only.json() == {"status": "not_ready", "reasons": ["control_plane_unreachable"]}
+    assert console.cp.calls[-1].headers.get("authorization") is None, "readiness never sends a token"
+
+
+def test_the_spa_is_served_on_the_same_origin_and_the_api_never_falls_back_to_it(console: Console) -> None:
+    page = console.client.get("/sets/prod/")
+    assert page.status_code == 200 and "<title>console</title>" in page.text
+    assert page.headers["content-security-policy"].startswith("default-src 'none'")
+    assert console.client.get("/assets/app.js").text == "console.log('app')"
+    for path in ("/api/nothing", "/auth/nothing", "/health/nothing"):
+        missing = console.client.get(path)
+        assert missing.status_code == 404 and missing.json()["code"] == "not_found"
+    assert console.client.post("/api/auth/session", headers={"Origin": ORIGIN, "X-ZAAF-Console": "1"}).status_code == 405
+
+
+def test_the_request_log_names_the_route_template_the_subject_and_the_set(console: Console, capfd: pytest.CaptureFixture[str]) -> None:
+    console.cp.script_real_shapes(SET, "7c2a64f0-0e1c-4c59-8f55-4f6d1c1f2b33")
+    console.sign_in()
+    capfd.readouterr()
+    assert console.client.get(f"/api/managed/sets/{SET}/policy").status_code == 200
+    (line,) = [json.loads(text) for text in capfd.readouterr().err.strip().splitlines()]
+    assert line["event"] == "request" and line["route"] == "/api/managed/{path:path}" and line["status"] == 200
+    assert (line["subject"], line["set_id"], line["upstream_request_id"]) == ("alice", SET, "cp-req-1")
+
+
+# --- no secret anywhere ------------------------------------------------------------------------------
+
+
+def test_no_secret_value_reaches_a_log_a_response_or_a_problem(idp: FakeIdp, clock: FakeClock, static_dir: Path, tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    secret_file = tmp_path / "client-secret"
+    secret_file.write_text("CANARY-CLIENT-SECRET\n")
+    secret_file.chmod(0o600)
+    idp.secret = "CANARY-CLIENT-SECRET"
+    settings = parse_settings({
+        "public_origin": ORIGIN, "control_plane": {"url": "https://control.internal:8470"}, "static_dir": str(static_dir),
+        "oidc": {"issuer": idp.issuer, "client_id": CLIENT_ID, "ca_file": str(idp.ca_file), "client_secret_file": str(secret_file)},
+    })
+    idp.access_claims = {"canary": "CANARY-IN-ACCESS-TOKEN"}
+    with build(idp, clock, static_dir, settings=settings, routes=(*ALLOW_LIST, POST_ROUTE)) as console:
+        seen: list[str] = []
+
+        def keep(response: httpx2.Response) -> httpx2.Response:
+            seen.append(response.text + "".join(v for k, v in response.headers.items() if k.lower() != "set-cookie"))
+            return response
+
+        login = keep(console.client.get("/auth/login", follow_redirects=False))
+        callback = console.idp.authorize(login.headers["location"])
+        keep(console.client.get("/auth/callback", params=callback, follow_redirects=False))
+        stored = console.stored()
+        cookie = console.client.cookies.get(SESSION_COOKIE)
+        csrf = keep(console.client.get("/api/auth/session")).json()["csrf_token"]
+        console.cp.scripted.clear()
+        keep(console.client.get("/api/managed/me"))  # the control plane answers 404: the problem must not echo anything
+        body = {"Origin": ORIGIN, "X-ZAAF-Console": "1", "Content-Type": "application/json", "X-CSRF-Token": csrf}
+        keep(console.client.post(f"/api/managed/sets/{SET}/echo", content=b'{"canary": "CANARY-REQUEST-BODY"}', headers=body))
+        keep(console.client.get("/api/managed/sets/not-a-uuid"))
+        keep(console.client.get("/auth/callback", params={"state": "CANARY-STATE", "code": "CANARY-CODE"}, follow_redirects=False))
+        # The IdP's logout URL carries the ID token as `id_token_hint` by design (spec §5.2): it is the one
+        # response allowed to hold it, so it is not collected.
+        assert console.client.post("/api/auth/logout", headers={**body}).json()["logout_url"]
+        logs = capfd.readouterr().err
+        canaries = ["CANARY-CLIENT-SECRET", "CANARY-IN-ACCESS-TOKEN", "CANARY-REQUEST-BODY", "CANARY-STATE", "CANARY-CODE",
+                    stored.access_token, stored.refresh_token, stored.id_token, cookie, csrf, callback["code"], callback["state"], "code_verifier"]
+        # The CSRF token and the `state` are meant for the browser (the session body, the IdP redirect).
+        browser_values = {csrf, callback["state"]}
+        for value in canaries:
+            assert value
+            assert value not in logs, f"{value[:12]} reached the log"
+            if value not in browser_values:
+                assert all(value not in text for text in seen), f"{value[:12]} reached a response"
+        assert json.loads(logs.strip().splitlines()[0])["event"] == "request"
+        assert all(json.loads(line)["event"] for line in logs.strip().splitlines())

@@ -1,0 +1,252 @@
+"""The FastAPI application: sign-in and sign-out, the session endpoint, health, the allow-list
+forwarder and the built SPA, all on one origin (spec §5).
+
+What this layer decides, because the pieces below it do not: which session a request belongs to, the
+per-session CSRF token on every non-GET request (the middleware checks `Origin`, `Host` and the
+`X-ZAAF-Console` header), the session cookie after the forwarder ended a session, and what counts as
+activity for the idle timer.
+"""
+
+from __future__ import annotations
+
+import hmac
+import time
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx2
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, RedirectResponse, Response
+
+from zaaf_console_managed.forward import ALLOW_LIST, ControlPlane, Route
+from zaaf_console_managed.oidc import IdpRejected, IdpUnavailable, IdTokenInvalid, OidcClient, pkce_challenge
+from zaaf_console_managed.problems import Problem, install_problem_handlers, problem_response
+from zaaf_console_managed.security import SAFE_METHODS, ConsoleSecurity
+from zaaf_console_managed.sessions import LoginStore, Session, SessionStore, TooManySessions
+from zaaf_console_managed.settings import Settings
+from zaaf_console_managed.static import mount_static
+
+LOGIN_URL = "/auth/login"
+LOGIN_COOKIE_SECONDS = 600
+# U3m-c turns this into `step_up.window_seconds`; until then it is only reported.
+STEP_UP_WINDOW_SECONDS = 600
+# Every method the route layer takes: the allow-list answers 404 for the ones it does not list, so the
+# framework's own 405 never describes what exists under /api/managed. OPTIONS never gets this far (the
+# security middleware refuses it) and CONNECT is an absolute-form target, which it refuses too.
+MANAGED_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "TRACE"]
+MANAGED_PREFIX = "/api/managed"
+# The fixed codes of `/signin?error=` (the SPA has the copy; IdP text is never echoed).
+SIGNIN_ERRORS = ("state_invalid", "idp_unavailable", "login_cancelled", "access_denied", "login_failed", "too_many_sessions")
+
+
+def _iso(seconds: float) -> str:
+    return datetime.fromtimestamp(seconds, UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+class Services:
+    def __init__(self, settings: Settings, oidc: OidcClient, sessions: SessionStore, logins: LoginStore, plane: ControlPlane) -> None:
+        self.settings = settings
+        self.oidc = oidc
+        self.sessions = sessions
+        self.logins = logins
+        self.plane = plane
+        prefix = "__Host-" if settings.secure else ""
+        self.session_cookie = f"{prefix}zaaf_session"
+        self.login_cookie = f"{prefix}zaaf_login"
+
+
+def create_app(
+    settings: Settings,
+    *,
+    clock: Callable[[], float] = time.time,
+    routes: Sequence[Route] = ALLOW_LIST,
+    plane_transport: httpx2.AsyncBaseTransport | None = None,
+) -> FastAPI:
+    oidc = OidcClient(
+        settings.oidc,
+        redirect_uri=settings.redirect_uri,
+        post_logout_redirect_uri=settings.public_origin + "/",
+        client_secret=settings.read_client_secret(),
+        clock=clock,
+    )
+    services = Services(
+        settings, oidc, SessionStore(settings.session, clock), LoginStore(clock),
+        ControlPlane(settings, oidc, routes=routes, transport=plane_transport, clock=clock),
+    )
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        await services.plane.close()
+
+    app = FastAPI(title="ZAAF Gracia managed console", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.services = services
+    install_problem_handlers(app)
+    app.add_middleware(ConsoleSecurity, settings=settings)
+
+    def signed_in(request: Request, *, with_mode: bool = False) -> Session:
+        """The live session for this request, without marking it as used (the caller decides whether
+        the request counts as activity). Every non-GET request must also carry the session's CSRF token."""
+        extras: dict[str, Any] = {"mode": "managed", "login_url": LOGIN_URL} if with_mode else {}
+        cookie = request.cookies.get(services.session_cookie)
+        if cookie is None:
+            raise Problem(401, "unauthenticated", "Sign in to continue.", **extras)
+        session = services.sessions.get(cookie, touch=False)
+        if session is None:
+            raise Problem(401, "session_expired", "Your session ended. Sign in again.", **extras)
+        request.state.subject = session.subject
+        if request.method not in SAFE_METHODS and not hmac.compare_digest(
+            request.headers.get("x-csrf-token", "").encode(), session.csrf_token.encode()
+        ):
+            raise Problem(403, "csrf_invalid", "The CSRF token is missing or wrong. Reload the page.")
+        return session
+
+    def clear(response: Response, name: str, *, samesite: str) -> None:
+        response.delete_cookie(name, path="/", secure=settings.secure, httponly=True, samesite=samesite)  # type: ignore[arg-type]
+
+    def sign_in_failed(code: str) -> Response:
+        response = RedirectResponse(f"/signin?error={code}", status_code=302)
+        clear(response, services.login_cookie, samesite="lax")
+        return response
+
+    # --- sign-in -----------------------------------------------------------------------------------
+
+    @app.get("/auth/login", include_in_schema=False)
+    async def login(request: Request) -> Response:
+        pending = services.logins.create(request.query_params.get("return"))  # the store keeps only a safe path
+        try:
+            url = await oidc.authorization_url(state=pending.state, nonce=pending.nonce, challenge=pkce_challenge(pending.verifier))
+        except IdpUnavailable:
+            return sign_in_failed("idp_unavailable")
+        response = RedirectResponse(url, status_code=302)
+        response.set_cookie(
+            services.login_cookie, pending.binder, max_age=LOGIN_COOKIE_SECONDS, path="/", secure=settings.secure,
+            httponly=True, samesite="lax",
+        )
+        return response
+
+    @app.get("/auth/callback", include_in_schema=False)
+    async def callback(request: Request) -> Response:
+        query = request.query_params
+        binder = request.cookies.get(services.login_cookie)
+        state = query.get("state", "")
+        pending = services.logins.take(state) if state else None  # used up whatever happens next
+        if "error" in query:
+            return sign_in_failed("access_denied" if query["error"] == "access_denied" else "login_cancelled")
+        if (
+            pending is None
+            or binder is None
+            or not hmac.compare_digest(binder.encode(), pending.binder.encode())
+            or ("iss" in query and query["iss"] != settings.oidc.issuer)
+            or not query.get("code")
+        ):
+            return sign_in_failed("state_invalid")
+        try:
+            tokens, identity = await oidc.exchange_code(query["code"], pending.verifier, pending.nonce)
+        except IdpUnavailable:
+            return sign_in_failed("idp_unavailable")
+        except (IdpRejected, IdTokenInvalid):
+            return sign_in_failed("login_failed")
+        previous = request.cookies.get(services.session_cookie)
+        if previous is not None:
+            services.sessions.delete(previous)  # a new sign-in never reuses, or leaves behind, a session id
+        try:
+            session = services.sessions.create(identity, tokens)
+        except TooManySessions:
+            return sign_in_failed("too_many_sessions")
+        response = RedirectResponse(pending.return_path, status_code=302)
+        response.set_cookie(
+            services.session_cookie, session.id, max_age=settings.session.absolute_seconds, path="/", secure=settings.secure,
+            httponly=True, samesite="strict",
+        )
+        clear(response, services.login_cookie, samesite="lax")
+        return response
+
+    # --- the session --------------------------------------------------------------------------------
+
+    @app.get("/api/auth/session", include_in_schema=False)
+    async def get_session(request: Request) -> dict[str, Any]:
+        session = signed_in(request, with_mode=True)
+        services.sessions.touch(session)
+        absolute_end = session.created_at + settings.session.absolute_seconds
+        return {
+            "subject": session.subject,
+            "display": session.display,
+            "csrf_token": session.csrf_token,
+            "expires_at": _iso(absolute_end),
+            "idle_expires_at": _iso(min(session.last_seen + settings.session.idle_seconds, absolute_end)),
+            "step_up_until": _iso(session.authenticated_at + STEP_UP_WINDOW_SECONDS),
+        }
+
+    @app.post("/api/auth/logout", include_in_schema=False)
+    async def logout(request: Request) -> Response:
+        """Idempotent: without a live session there is nothing to end, and no token to compare."""
+        cookie = request.cookies.get(services.session_cookie)
+        found = services.sessions.get(cookie, touch=False) if cookie else None
+        logout_url: str | None = None
+        if found is not None:
+            session = signed_in(request)  # the CSRF token of the session that is about to end
+            services.sessions.delete(session.id)  # first: whatever the IdP does, this session is over
+            logout_url = await oidc.end_session_url(session.id_token)
+        response = JSONResponse({"logout_url": logout_url})
+        clear(response, services.session_cookie, samesite="strict")
+        return response
+
+    # --- health -------------------------------------------------------------------------------------
+
+    @app.get("/health/live", include_in_schema=False)
+    async def health_live() -> dict[str, str]:
+        return {"status": "live"}
+
+    @app.get("/health/ready", include_in_schema=False)
+    async def health_ready() -> JSONResponse:
+        reasons = []
+        if not await oidc.ensure_ready():
+            reasons.append("idp_unavailable")
+        if not await services.plane.reachable():
+            reasons.append("control_plane_unreachable")
+        if reasons:
+            return JSONResponse({"status": "not_ready", "reasons": reasons}, status_code=503)
+        return JSONResponse({"status": "ready"})
+
+    # --- the allow-list -----------------------------------------------------------------------------
+
+    async def forward(request: Request, path: str) -> Response:
+        session = signed_in(request)
+        ended = False
+
+        def on_session_end(ended_session: Session) -> None:
+            nonlocal ended
+            ended = True
+            services.sessions.delete(ended_session.id)
+
+        try:
+            response = await services.plane.handle(request, session, path, on_session_end)
+        except Problem as problem:
+            if ended:
+                # The session is gone: the 401 takes the cookie away with it.
+                answer = problem_response(request.scope.setdefault("state", {}), problem)
+                clear(answer, services.session_cookie, samesite="strict")
+                return answer
+            if not (problem.status == 503 and problem.code == "idp_unavailable"):
+                # An unreachable IdP is the console's trouble, not the user's activity: a tab that keeps
+                # polling through an outage must not hold the session open past its idle limit.
+                services.sessions.touch(session)
+            raise
+        services.sessions.touch(session)
+        return response
+
+    # `path` goes to the forwarder exactly as the router captured it: the forwarder compares it with
+    # the request's own path to catch what the router's pattern drops (a trailing newline).
+    @app.api_route(MANAGED_PREFIX + "/{path:path}", methods=MANAGED_METHODS, include_in_schema=False)
+    async def managed(request: Request, path: str) -> Response:
+        return await forward(request, path)
+
+    @app.api_route(MANAGED_PREFIX, methods=MANAGED_METHODS, include_in_schema=False)
+    async def managed_root(request: Request) -> Response:
+        return await forward(request, "")
+
+    mount_static(app, settings.static_dir)
+    return app
