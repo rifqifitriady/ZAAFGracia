@@ -452,21 +452,7 @@ fn check_cors(c: &mut Checker, p: &str, cors: &CorsPolicy) {
         } else {
             &cors.expose_headers
         };
-        let pointer = format!("{p}/{field}");
-        c.max_items(&pointer, names.len(), 64);
-        for (j, name) in names.iter().enumerate() {
-            if name == "*" {
-                // A token, but a CORS wildcard reads wider than it acts
-                // (spec §3.1).
-                c.problem(
-                    &format!("{pointer}/{j}"),
-                    "* is not supported; list the header names",
-                );
-            } else {
-                c.header_name(&format!("{pointer}/{j}"), name);
-            }
-        }
-        c.unique(&pointer, names);
+        c.header_names(&format!("{p}/{field}"), names, 0, 64);
     }
     c.opt_range(
         &format!("{p}/max_age_seconds"),
@@ -606,7 +592,9 @@ impl Checker {
     }
 
     /// A list of `min` to `max` unique lowercase header names, none of them
-    /// the `*` wildcard (spec C4 section 6.2).
+    /// the `*` wildcard (spec C4 section 6.2). `*` is a token, but a CORS
+    /// wildcard reads wider than it acts (spec section 3.1), so CORS lists
+    /// share this check.
     fn header_names(&mut self, pointer: &str, names: &[String], min: usize, max: usize) {
         self.min_items(pointer, names.len(), min);
         self.max_items(pointer, names.len(), max);

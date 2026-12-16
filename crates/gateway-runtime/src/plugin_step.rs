@@ -74,8 +74,9 @@ impl PluginSet {
     ) -> Result<(Option<Self>, bool), Problem> {
         let spec = &config.native.spec;
         // Lua entries only: a Python entry is served by its plugin server,
-        // never by this set (C4; the runtime refuses one it cannot call in
-        // `unavailable_capabilities` before it gets here).
+        // never by this set (C4). Until `unavailable_capabilities` refuses
+        // Python entries (Task 4), the fail-closed `run` is the safety for a
+        // route that binds one.
         let bound: Vec<(usize, &LuaPlugin)> = spec
             .plugins
             .iter()

@@ -1,8 +1,8 @@
 mod common;
 
 use gateway_config::{
-    AllowedOrigins, CompileContext, ConfigError, ForwardedHeader, PathRule, codes, compile_config,
-    parse_config,
+    AllowedOrigins, CompileContext, CompiledPluginServer, ConfigError, FailureMode,
+    ForwardedHeader, PathRule, codes, compile_config, parse_config,
 };
 use serde_json::{Value, json};
 
@@ -40,6 +40,7 @@ fn compiles_every_shipped_example() {
         "gateway-jwt.json",
         "gateway-lua.json",
         "gateway-edge.json",
+        "gateway-python.json",
     ] {
         let path = format!(
             "{}/../../examples/standalone/{name}",
@@ -912,4 +913,360 @@ fn a_route_binds_at_most_one_cors_policy() {
     ]);
     doc["spec"]["routes"][0]["policy_ids"] = json!(["ip", "a"]);
     compile(&doc).unwrap();
+}
+
+// --- C4a: plugin servers and Python plugins ----------------------------------
+
+fn python_entry(id: &str, owned: &[&str]) -> Value {
+    json!({
+        "id": id,
+        "kind": "python",
+        "server": "enrich",
+        "plugin": id,
+        "config": { "default_tier": "free" },
+        "owned_headers": owned
+    })
+}
+
+fn python_doc(entries: &[Value]) -> Value {
+    let mut doc = common::minimal();
+    doc["spec"]["plugins"] = json!(entries);
+    doc["spec"]["plugin_servers"] =
+        json!([{ "id": "enrich", "socket_path": "/run/gateway-plugin/enrich.sock" }]);
+    doc["spec"]["routes"][0]["plugin_ids"] =
+        json!(entries.iter().map(|e| e["id"].clone()).collect::<Vec<_>>());
+    doc
+}
+
+fn conflict(pointer: &str) -> (&'static str, String, String) {
+    (
+        codes::CONFLICTING_PLUGINS,
+        pointer.to_string(),
+        "another plugin bound to the same route already owns this header".to_string(),
+    )
+}
+
+#[test]
+fn plugin_server_defaults_are_resolved() {
+    let compiled = compile(&python_doc(&[python_entry("tier", &["x-tier"])])).unwrap();
+    assert_eq!(
+        compiled.plugin_servers,
+        [CompiledPluginServer {
+            id: "enrich".into(),
+            socket_path: "/run/gateway-plugin/enrich.sock".into(),
+            max_in_flight: 64,
+            queue_capacity: 128,
+            queue_timeout_ms: 5,
+            max_request_bytes: 32768,
+            max_response_bytes: 16384,
+            connect_timeout_ms: 200,
+            circuit_failure_threshold: 5,
+            circuit_open_ms: 10000,
+            peer_uid: None,
+        }]
+    );
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    doc["spec"]["plugin_servers"][0] = json!({
+        "id": "enrich",
+        "socket_path": "/run/gateway-plugin/enrich.sock",
+        "max_in_flight": 1,
+        "queue_capacity": 0,
+        "queue_timeout_ms": 9,
+        "max_request_bytes": 2048,
+        "max_response_bytes": 512,
+        "connect_timeout_ms": 11,
+        "circuit": { "failure_threshold": 2, "open_ms": 300 },
+        "peer_uid": 996
+    });
+    let server = &compile(&doc).unwrap().plugin_servers[0];
+    assert_eq!(
+        (
+            server.max_in_flight,
+            server.queue_capacity,
+            server.queue_timeout_ms,
+            server.max_request_bytes,
+            server.max_response_bytes,
+            server.connect_timeout_ms,
+            server.circuit_failure_threshold,
+            server.circuit_open_ms,
+            server.peer_uid
+        ),
+        (1, 0, 9, 2048, 512, 11, 2, 300, Some(996))
+    );
+}
+
+#[test]
+fn python_plugin_defaults_and_lookups() {
+    let mut entry = python_entry("tier", &["x-tier", "x-plan"]);
+    entry["input_headers"] = json!(["x-api-key-id"]);
+    let compiled = compile(&python_doc(&[entry])).unwrap();
+    let plugin = compiled.python_plugin("tier").unwrap();
+    assert_eq!(plugin.server, "enrich");
+    assert_eq!(plugin.server_index, 0);
+    assert_eq!(plugin.plugin, "tier");
+    assert_eq!(plugin.config_json, br#"{"default_tier":"free"}"#);
+    assert_eq!(plugin.input_headers, ["x-api-key-id"]);
+    assert_eq!(plugin.owned_headers, ["x-tier", "x-plan"]);
+    assert_eq!(
+        (plugin.deadline_ms, plugin.failure_mode, plugin.allow_reject),
+        (20, FailureMode::Closed, false)
+    );
+    assert_eq!(compiled.plugin_server("enrich").unwrap().id, "enrich");
+    assert!(compiled.python_plugin("nope").is_none());
+    assert!(compiled.plugin_server("nope").is_none());
+    assert_eq!(compiled.routes[0].plugin_ids, ["tier"]);
+}
+
+#[test]
+fn a_lua_only_document_has_no_python_state() {
+    let compiled = compile(&common::minimal()).unwrap();
+    assert!(compiled.plugin_servers.is_empty());
+    assert!(compiled.python_plugins.is_empty());
+}
+
+#[test]
+fn the_worst_case_request_counts_path_config_and_each_input_header() {
+    let mut entry = python_entry("tier", &["x-tier"]);
+    entry["input_headers"] = json!(["x-api-key-id", "x-a"]);
+    let compiled = compile(&python_doc(&[entry])).unwrap();
+    let plugin = compiled.python_plugin("tier").unwrap();
+    assert_eq!(
+        plugin.worst_case_request_bytes(),
+        4096 + plugin.config_json.len() + (12 + 4096) + (3 + 4096)
+    );
+    let bare = compile(&python_doc(&[python_entry("tier", &["x-tier"])])).unwrap();
+    assert_eq!(
+        bare.python_plugin("tier")
+            .unwrap()
+            .worst_case_request_bytes(),
+        4096 + bare.python_plugin("tier").unwrap().config_json.len()
+    );
+}
+
+#[test]
+fn plugin_root_and_executor_are_required_only_when_a_lua_entry_exists() {
+    // Python entries alone need neither.
+    compile(&python_doc(&[python_entry("tier", &["x-tier"])])).unwrap();
+    // One Lua entry brings the requirement back, even beside Python ones.
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    doc["spec"]["plugins"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "id": "lua-one", "bundle": "add-header", "config": {} }));
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [
+            (codes::MISSING_DEPENDENCY, "/spec/plugin_root".to_string()),
+            (codes::MISSING_DEPENDENCY, "/spec/lua_executor".to_string()),
+        ]
+    );
+    assert_eq!(
+        compile_problems(&doc)[0].2,
+        "required when Lua plugins are configured"
+    );
+    doc["spec"]["plugin_root"] = json!("/etc/gateway/plugins");
+    doc["spec"]["lua_executor"] =
+        json!({ "threads": 1, "queue_capacity": 8, "queue_timeout_ms": 5 });
+    compile(&doc).unwrap();
+}
+
+#[test]
+fn references_are_checked() {
+    // A server that does not exist.
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    doc["spec"]["plugins"][0]["server"] = json!("missing");
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [(
+            codes::UNKNOWN_REFERENCE,
+            "/spec/plugins/0/server".to_string()
+        )]
+    );
+    assert_eq!(
+        compile_problems(&doc)[0].2,
+        "refers to a plugin server that does not exist"
+    );
+
+    // Two servers with one id, and with one socket path.
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    let server = doc["spec"]["plugin_servers"][0].clone();
+    doc["spec"]["plugin_servers"]
+        .as_array_mut()
+        .unwrap()
+        .push(server);
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [
+            (codes::DUPLICATE_ID, "/spec/plugin_servers/1/id".to_string()),
+            (
+                codes::ADDRESS_CONFLICT,
+                "/spec/plugin_servers/1/socket_path".to_string()
+            ),
+        ]
+    );
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    doc["spec"]["plugin_servers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": "other", "socket_path": "/run/gateway-plugin/enrich.sock"
+        }));
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [(
+            codes::ADDRESS_CONFLICT,
+            "/spec/plugin_servers/1/socket_path".to_string()
+        )]
+    );
+
+    // One plugin id across the two kinds, and a route that binds one twice.
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    doc["spec"]["plugins"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "id": "tier", "bundle": "add-header", "config": {} }));
+    doc["spec"]["plugin_root"] = json!("/etc/gateway/plugins");
+    doc["spec"]["lua_executor"] =
+        json!({ "threads": 1, "queue_capacity": 8, "queue_timeout_ms": 5 });
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [(codes::DUPLICATE_ID, "/spec/plugins/1/id".to_string())]
+    );
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    doc["spec"]["routes"][0]["plugin_ids"] = json!(["tier", "tier"]);
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [(
+            codes::DUPLICATE_REFERENCE,
+            "/spec/routes/0/plugin_ids/1".to_string()
+        )]
+    );
+}
+
+#[test]
+fn credential_headers_are_never_inputs_and_protected_headers_are_never_owned() {
+    for name in ["authorization", "proxy-authorization", "cookie"] {
+        let mut entry = python_entry("tier", &["x-tier"]);
+        entry["input_headers"] = json!(["x-ok", name]);
+        assert_eq!(
+            compile_problems(&python_doc(&[entry])),
+            [invalid(
+                "/spec/plugins/0/input_headers/1",
+                "credentials are never sent to a plugin"
+            )],
+            "{name}"
+        );
+    }
+    // Other protected names may be read: only credentials are refused as input.
+    let mut entry = python_entry("tier", &["x-tier"]);
+    entry["input_headers"] = json!(["host", "x-forwarded-for", "forwarded"]);
+    compile(&python_doc(&[entry])).unwrap();
+
+    for name in [
+        "host",
+        "content-length",
+        "authorization",
+        "cookie",
+        "forwarded",
+        "x-real-ip",
+        "x-request-id",
+        "x-forwarded-for",
+        "x-forwarded-anything",
+    ] {
+        assert_eq!(
+            compile_problems(&python_doc(&[python_entry("tier", &["x-tier", name])])),
+            [invalid(
+                "/spec/plugins/0/owned_headers/1",
+                "is managed by the gateway and cannot be set by a plugin"
+            )],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn fail_open_is_for_plugins_that_cannot_reject() {
+    let with = |mode: Option<&str>, reject: Option<bool>| {
+        let mut entry = python_entry("tier", &["x-tier"]);
+        if let Some(mode) = mode {
+            entry["failure_mode"] = json!(mode);
+        }
+        if let Some(reject) = reject {
+            entry["allow_reject"] = json!(reject);
+        }
+        python_doc(&[entry])
+    };
+    assert_eq!(
+        compile_problems(&with(Some("open"), Some(true))),
+        [invalid(
+            "/spec/plugins/0/failure_mode",
+            "a plugin that may reject cannot be fail-open; set allow_reject to false"
+        )]
+    );
+    for (mode, reject) in [
+        (Some("closed"), Some(true)),
+        (Some("open"), Some(false)),
+        (Some("open"), None),
+        (None, Some(true)),
+        (None, None),
+    ] {
+        compile(&with(mode, reject)).unwrap_or_else(|e| panic!("{mode:?} {reject:?}: {e}"));
+    }
+    let open = compile(&with(Some("open"), None)).unwrap();
+    assert_eq!(
+        open.python_plugin("tier").unwrap().failure_mode,
+        FailureMode::Open
+    );
+    let rejecting = compile(&with(None, Some(true))).unwrap();
+    assert!(rejecting.python_plugin("tier").unwrap().allow_reject);
+}
+
+#[test]
+fn two_plugins_on_one_route_may_not_own_the_same_header() {
+    let a = python_entry("a", &["x-a", "x-shared"]);
+    let b = python_entry("b", &["x-b", "x-shared"]);
+    // The later binding of the route is the one reported.
+    let doc = python_doc(&[a.clone(), b.clone()]);
+    assert_eq!(
+        compile_problems(&doc),
+        [conflict("/spec/plugins/1/owned_headers/1")]
+    );
+    // Order is the route's, not the document's.
+    let mut reversed = python_doc(&[a.clone(), b.clone()]);
+    reversed["spec"]["routes"][0]["plugin_ids"] = json!(["b", "a"]);
+    assert_eq!(
+        compile_problems(&reversed),
+        [conflict("/spec/plugins/0/owned_headers/1")]
+    );
+    // Two routes reaching the same pair report it once.
+    let mut two_routes = python_doc(&[a.clone(), b.clone()]);
+    let mut second = two_routes["spec"]["routes"][0].clone();
+    second["id"] = json!("second");
+    second["matches"][0]["path"]["value"] = json!("/other");
+    two_routes["spec"]["routes"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    assert_eq!(
+        compile_problems(&two_routes),
+        [conflict("/spec/plugins/1/owned_headers/1")]
+    );
+    // The same pair on different routes is fine.
+    let mut apart = python_doc(&[a.clone(), b.clone()]);
+    apart["spec"]["routes"][0]["plugin_ids"] = json!(["a"]);
+    let mut other = apart["spec"]["routes"][0].clone();
+    other["id"] = json!("other");
+    other["matches"][0]["path"]["value"] = json!("/other");
+    other["plugin_ids"] = json!(["b"]);
+    apart["spec"]["routes"].as_array_mut().unwrap().push(other);
+    compile(&apart).unwrap();
+    // Unbound entries do not conflict, and distinct headers never do.
+    let mut unbound = python_doc(&[a, b]);
+    unbound["spec"]["routes"][0]["plugin_ids"] = json!(["a"]);
+    compile(&unbound).unwrap();
+    compile(&python_doc(&[
+        python_entry("a", &["x-a"]),
+        python_entry("b", &["x-b"]),
+    ]))
+    .unwrap();
 }

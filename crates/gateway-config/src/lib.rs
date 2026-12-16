@@ -10,6 +10,7 @@ mod error;
 mod model;
 mod parse;
 mod protected;
+mod python_plugin;
 mod request;
 mod route;
 mod structure;
@@ -30,5 +31,12 @@ pub use error::{ConfigError, Problem, codes};
 pub use model::*;
 pub use parse::parse_config;
 pub use protected::{PROTECTED_REQUEST_HEADERS, is_protected_request_header};
+pub use python_plugin::{
+    CREDENTIAL_HEADERS, CompiledPluginServer, CompiledPythonPlugin,
+    DEFAULT_CIRCUIT_FAILURE_THRESHOLD, DEFAULT_CIRCUIT_OPEN_MS, DEFAULT_CONNECT_TIMEOUT_MS,
+    DEFAULT_DEADLINE_MS, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_REQUEST_BYTES,
+    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_TIMEOUT_MS,
+    MAX_PLUGIN_HEADER_VALUE_BYTES, MAX_PLUGIN_PATH_BYTES,
+};
 pub use request::{RequestMeta, RequestMetaError};
 pub use route::select_route;
