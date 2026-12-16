@@ -83,9 +83,12 @@ async def page(conn: Connection, set_id: UUID, before: int | None, limit: int) -
     return [Rollout(**row) for row in await cursor.fetchall()]
 
 
-async def open_ids(conn: Connection, states: tuple[str, ...]) -> list[tuple[UUID, UUID]]:
-    """(set id, rollout id) of every rollout in one of `states`."""
-    cursor = await conn.execute("SELECT set_id, id FROM rollouts WHERE state = ANY(%s) ORDER BY set_id", (list(states),))
+async def open_ids(conn: Connection, states: tuple[str, ...], set_id: UUID | None = None) -> list[tuple[UUID, UUID]]:
+    """(set id, rollout id) of every rollout in one of `states`, of one set when `set_id` is given."""
+    cursor = await conn.execute(
+        "SELECT set_id, id FROM rollouts WHERE state = ANY(%s) AND (%s::uuid IS NULL OR set_id = %s) ORDER BY set_id",
+        (list(states), set_id, set_id),
+    )
     return [(row["set_id"], row["id"]) for row in await cursor.fetchall()]
 
 

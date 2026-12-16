@@ -125,7 +125,7 @@ class RolloutMonitor:
 
     async def evaluate_set(self, set_id: UUID) -> None:
         async with self.db.connection() as conn, conn.transaction():
-            ids = [rid for sid, rid in await rollouts_store.open_ids(conn, tuple(plan.EVALUATED_STATES)) if sid == set_id]
+            ids = [rid for _, rid in await rollouts_store.open_ids(conn, tuple(plan.EVALUATED_STATES), set_id)]
         for rollout_id in ids:
             await self.evaluate(set_id, rollout_id)
 

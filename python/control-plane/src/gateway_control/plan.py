@@ -140,7 +140,8 @@ def evaluate(state: str, gate_since: datetime | None, soak_seconds: int, target:
        `missing` for a node that is not connected (spec §2.3(4), plan decision 5; the consumer is
        the Task 10 monitor), because only a node with a live stream has a Hello to be incompatible by.
     2. Otherwise a `blocking` NACK puts it in `blocked`; without one, `blocked` returns to `canary`.
-    3. In `canary` the gate holds when every member is connected and runs the target; `gate_since`
+    3. A `blocked` rollout whose blockers are gone returns to `canary` with the gate as it stands now;
+       it is never promoted in the same step. In `canary` the gate holds when every member is connected and runs the target; `gate_since`
        is when it last became true (kept while it holds, None while it does not). With no member the
        gate holds trivially. The rollout is promoted once the gate has held for `soak_seconds`."""
     if state not in EVALUATED_STATES:
@@ -167,6 +168,10 @@ def evaluate(state: str, gate_since: datetime | None, soak_seconds: int, target:
     if not all(m.connected and m.active == target for m in ordered):
         return Evaluation("canary", None)
     since = gate_since if gate_since is not None else now
+    if state == "blocked":
+        # Back to `canary` first (§4.3: only `canary` is promoted automatically); the soak, even a zero
+        # one, is compared at the next evaluation.
+        return Evaluation("canary", since)
     if (now - since).total_seconds() >= soak_seconds:
         return Evaluation("promoted", since)
     return Evaluation("canary", since)

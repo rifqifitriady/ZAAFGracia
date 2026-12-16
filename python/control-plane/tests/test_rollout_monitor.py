@@ -18,7 +18,7 @@ import pytest
 from conftest import RunningDistributor, execute, insert_set, publish_document, register_node, rows
 from fake_node import FakeNode, apply_result, hello
 
-from gateway_control.distributor import rollout_monitor
+from gateway_control.distributor import outbox_consumer, rollout_monitor
 from gateway_control.distributor.identity import PeerIdentity
 from gateway_control.distributor.plan_cache import SetPlan, SetSnapshot, load_plan
 from gateway_control.distributor.rollout_monitor import RolloutMonitor
@@ -165,6 +165,28 @@ def test_a_disconnect_a_stale_heartbeat_or_a_fence_restarts_the_soak(harness: Ha
     assert rollout(database)[0] == "canary"
     harness.at(580, payments)
     assert rollout(database)[0] == "promoted"
+
+
+def test_a_blocked_rollout_with_no_soak_returns_to_canary_before_it_is_promoted(
+    harness: Harness, database: str, instant: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """§4.3 promotes automatically only from `canary`: blocked -> canary (logged), then canary -> promoted."""
+    status(database, "edge-a", active=1, result="nack", errors=[{"code": "RESTART_REQUIRED", "pointer": "", "message": "m"}])
+    harness.at(0, instant)
+    assert rollout(database)[:3] == ("blocked", None, 2)
+    status(database, "edge-a", active=2, result="ack")  # the restarted node applied it
+    harness.at(1, instant)
+    assert rollout(database)[:3] == ("canary", T0 + dt.timedelta(seconds=1), 3)
+    assert audit(database) == [], "nothing was promoted yet"
+    harness.at(2, instant)
+    assert rollout(database)[0] == "promoted"
+    [(actor, _, action, _, details)] = audit(database)
+    assert (actor, action, details["previous_state"], details["state"]) == ("system:distributor", "rollout.promote", "canary", "promoted")
+    assert [(x["reason"], x["from"], x["to"]) for x in logged(capsys, "rollout_state")] == [
+        ("restart_required", "canary", "blocked"),
+        ("restart_done", "blocked", "canary"),
+        ("soak_elapsed", "canary", "promoted"),
+    ]
 
 
 def test_a_permanent_nack_halts_and_is_audited(harness: Harness, database: str, payments: str) -> None:
@@ -322,7 +344,13 @@ def test_the_monitor_waits_for_a_row_held_by_a_manual_halt_and_then_leaves_it_al
 
         def waiting() -> bool:
             harness.loop.run_until_complete(asyncio.sleep(0.01))
-            return rows(database, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%%FOR UPDATE%%'") == [(1,)]
+            # Backends of this database that wait for a lock on a `FOR UPDATE` query (not this check itself).
+            [(count,)] = rows(
+                database,
+                """SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+                   AND wait_event_type = 'Lock' AND query LIKE '%%FOR UPDATE%%'""",
+            )
+            return int(count) >= 1
 
         wait_until(waiting)
         assert not task.done()
@@ -562,8 +590,13 @@ def wait_until(check: Callable[[], bool], timeout: float = 10.0) -> None:
 
 
 def test_an_ack_from_the_canary_promotes_and_reaches_the_others(
-    start_distributor: Start, connect_node: Connect, database: str
+    start_distributor: Start, connect_node: Connect, database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Neither the monitor's tick nor the consumer's poll can do the work in this test: the promotion can
+    # only come from the poke after the canary's ApplyResult, and its delivery only from the monitor's
+    # wake-up. The outcome is the assertion; no wall-clock bound.
+    monkeypatch.setattr(rollout_monitor, "TICK_SECONDS", 3600.0)
+    monkeypatch.setattr(outbox_consumer, "POLL_SECONDS", 3600.0)
     set_id = insert_set(database, "payments")
     register_node(database, "edge-a", set_id)
     register_node(database, "edge-b", set_id)
@@ -575,9 +608,7 @@ def test_an_ack_from_the_canary_promotes_and_reaches_the_others(
     assert (target.revision.generation, baseline.revision.generation) == (2, 1)
     other.send(apply_result("edge-b", baseline))
     canary.send(apply_result("edge-a", target))
-    started = time.monotonic()
     assert other.snapshot().revision.generation == 2, "promoted after the ACK, then sent to the others"
-    assert time.monotonic() - started < 3
     assert rows(database, "SELECT state, promoted_by FROM rollouts WHERE target_generation = 2") == [("promoted", "system:distributor")]
 
 
@@ -601,12 +632,45 @@ def test_a_permanent_nack_from_the_canary_holds_the_others_on_the_baseline(
     ]
 
 
-def test_a_distributor_restart_restarts_every_soak(start_distributor: Start, database: str) -> None:
+def test_a_distributor_restart_restarts_every_soak(start_distributor: Start, database: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolates the startup reset. A cohort whose only node was deregistered holds the gate trivially, so
+    the monitor would keep a `gate_since` of 200 s ago for ever; only `reset_gates` can restart it (to the
+    time of the monitor's first evaluation after the start)."""
+    monkeypatch.setattr(rollout_monitor, "TICK_SECONDS", 3600.0)
     set_id = insert_set(database, "payments")
     register_node(database, "edge-a", set_id)
     publish_document(database, set_id, doc(1), cohort=("edge-a",))
-    status(database, "edge-a", active=None)
-    execute(database, "UPDATE node_status SET active_epoch = 1, active_generation = 1, active_sha256 = %s", (sha(1),))
+    execute(database, "DELETE FROM node_identities WHERE node_id = 'edge-a'")
     execute(database, "UPDATE rollouts SET gate_since = now() - interval '200 seconds'")
+    [(before,)] = rows(database, "SELECT now()")
     start_distributor()
-    assert rows(database, "SELECT state, gate_since FROM rollouts") == [("canary", None)]
+    wait_until(lambda: rows(database, "SELECT gate_since >= %s FROM rollouts", (before,)) == [(True,)])
+    assert rows(database, "SELECT state FROM rollouts") == [("canary",)]
+
+
+# --- the loop ends only when it is stopped or cancelled --------------------------------------------
+
+
+@pytest.mark.parametrize("while_evaluating", [False, True], ids=["idle", "evaluating"])
+def test_cancelling_the_monitor_task_is_not_swallowed(harness: Harness, monkeypatch: pytest.MonkeyPatch, while_evaluating: bool) -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+
+        async def evaluate_set(set_id: UUID) -> None:
+            started.set()
+            await asyncio.Event().wait()  # never returns on its own
+
+        monkeypatch.setattr(harness.monitor, "evaluate_set", evaluate_set)
+        task = asyncio.ensure_future(harness.monitor.run(asyncio.Event()))
+        if while_evaluating:
+            harness.monitor.poke(UUID(int=5))
+            await asyncio.wait_for(started.wait(), 10)
+        else:
+            for _ in range(3):
+                await asyncio.sleep(0)  # let it reach its wait
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert task.cancelled()
+
+    harness.loop.run_until_complete(scenario())

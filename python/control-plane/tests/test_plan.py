@@ -168,6 +168,21 @@ def test_restart_required_blocks_and_an_ack_returns_to_canary() -> None:
     assert (acked.state, acked.gate_since) == ("canary", T0 + timedelta(seconds=30))
 
 
+@pytest.mark.parametrize("soak", [0, 300])
+def test_a_blocked_rollout_whose_blockers_are_gone_returns_to_canary_and_is_never_promoted_in_that_step(soak: int) -> None:
+    """§4.3 promotes automatically only from `canary`, so even a zero soak (the gate has held for 0 s
+    at once) takes two evaluations: blocked -> canary, then canary -> promoted."""
+    members = [member(), member("c2", result="ack")]
+    returned = plan.evaluate("blocked", None, soak, TARGET, members, T0)
+    assert (returned.state, returned.gate_since) == ("canary", T0)
+    kept = plan.evaluate("blocked", T0 - timedelta(seconds=1000), soak, TARGET, members, T0)
+    assert (kept.state, kept.gate_since) == ("canary", T0 - timedelta(seconds=1000)), "a gate that held keeps its start"
+    closed = plan.evaluate("blocked", None, soak, TARGET, [member(connected=False)], T0)
+    assert (closed.state, closed.gate_since) == ("canary", None)
+    again = plan.evaluate("canary", returned.gate_since, soak, TARGET, members, T0 + timedelta(seconds=soak))
+    assert again.state == "promoted"
+
+
 @pytest.mark.parametrize("state", ["canary", "blocked"])
 def test_a_permanent_nack_halts_with_every_error_and_the_first_offender(state: str) -> None:
     members = [
