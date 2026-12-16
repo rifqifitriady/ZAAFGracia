@@ -152,6 +152,11 @@ describe('createManagedHttpApi', () => {
     expect(await empty.api.logout('tok')).toBeNull();
   });
 
+  it('takes a 204 answer to a logout as no logout URL', async () => {
+    const { api } = recorder(() => new Response(null, { status: 204 }));
+    expect(await api.logout('tok')).toBeNull();
+  });
+
   it('maps problem+json to ApiError with the code, status and body', async () => {
     const { api } = recorder(() =>
       json({ code: 'forbidden', required_role: 'admin', request_id: 'r1' }, { status: 403 }, 'application/problem+json'),
@@ -166,6 +171,15 @@ describe('createManagedHttpApi', () => {
     await expect(date.api.getMe()).rejects.toMatchObject({ code: 'console_busy', retryAfter: null });
     const none = recorder(() => json({ code: 'console_busy' }, { status: 429 }, 'application/problem+json'));
     await expect(none.api.getMe()).rejects.toMatchObject({ retryAfter: null });
+  });
+
+  it('falls back to http_error when the code is missing, empty or not a string', async () => {
+    for (const body of [{}, { code: '' }, { code: 5 }, { code: null }, []]) {
+      const { api } = recorder(() => json(body, { status: 500 }, 'application/problem+json'));
+      await expect(api.getMe()).rejects.toMatchObject({ status: 500, code: 'http_error' });
+    }
+    const nul = recorder(() => json(null, { status: 502 }, 'application/problem+json'));
+    await expect(nul.api.getMe()).rejects.toMatchObject({ status: 502, code: 'http_error', body: {} });
   });
 
   it('uses its own sentence when a problem has no code and never the local console text', async () => {
