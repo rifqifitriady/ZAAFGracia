@@ -21,8 +21,8 @@ pub struct ExecuteRequest {
     pub phase: i32,
     #[prost(string, tag = "6")]
     pub method: ::prost::alloc::string::String,
-    /// Path only, without raw query string; bounded and normalized by gateway.
-    /// The effective path, at most 4096 bytes.
+    /// The effective path, normalized by the gateway, without the query string;
+    /// at most 4096 bytes.
     #[prost(string, tag = "7")]
     pub path: ::prost::alloc::string::String,
     /// Only the binding's `input_headers`: names lowercase, a repeated header
@@ -32,8 +32,8 @@ pub struct ExecuteRequest {
     /// The binding's `config` as compact JSON, at most 8 KiB.
     #[prost(bytes = "vec", tag = "9")]
     pub plugin_config_json: ::prost::alloc::vec::Vec<u8>,
-    /// Remaining local budget; enforce an RPC deadline as well. The RPC deadline
-    /// less 1 ms.
+    /// The remaining local budget: the RPC deadline less 1 ms. The server must
+    /// enforce its own deadline as well.
     #[prost(uint32, tag = "10")]
     pub remaining_timeout_ms: u32,
 }
@@ -140,7 +140,7 @@ pub enum MutationOperation {
     Unspecified = 0,
     Set = 1,
     Remove = 2,
-    /// Adds one value after the existing ones, as Lua's `append`.
+    /// Adds the values after the existing ones, as Lua's `append`.
     Append = 3,
 }
 impl MutationOperation {

@@ -3,6 +3,8 @@ existing moved, and a message survives a round trip."""
 
 from __future__ import annotations
 
+import grpc
+
 from gateway_plugin_server.proto.gateway.plugin.v1 import plugin_pb2 as pb
 from gateway_plugin_server.proto.gateway.plugin.v1 import plugin_pb2_grpc as rpc
 
@@ -27,9 +29,14 @@ def test_the_service_has_execute_and_describe() -> None:
         ("Execute", "ExecuteRequest", "ExecuteResponse"),
         ("Describe", "DescribeRequest", "DescribeResponse"),
     ]
-    # The stub and the servicer the C4c server subclasses.
-    assert hasattr(rpc.PluginServiceStub, "__init__")
-    assert {"Execute", "Describe"} <= set(dir(rpc.PluginServiceServicer))
+    # The stub a client builds (a channel connects lazily, so nothing is dialled here) and the
+    # servicer base class the C4c server subclasses.
+    with grpc.insecure_channel("unix:/nonexistent/plugin.sock") as channel:
+        stub = rpc.PluginServiceStub(channel)
+        assert callable(stub.Execute)
+        assert callable(stub.Describe)
+    for name in ("Execute", "Describe"):
+        assert callable(getattr(rpc.PluginServiceServicer, name))
 
 
 def test_execute_request_fields_are_unchanged() -> None:
