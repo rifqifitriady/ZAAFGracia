@@ -1033,6 +1033,26 @@ fn header_names_are_lowercase_tokens_and_never_protected() {
 }
 
 #[test]
+fn empty_operation_lists_are_not_an_operation() {
+    for kind in [
+        "request_header_modifier",
+        "response_header_modifier",
+        "request_query_modifier",
+    ] {
+        for list in ["set", "add", "remove"] {
+            assert_eq!(
+                first_filter_problems(json!({ "type": kind, list: [] })),
+                [violation(
+                    &format!("{F}/0"),
+                    "must set at least one operation"
+                )],
+                "{kind} {list}"
+            );
+        }
+    }
+}
+
+#[test]
 fn value_and_query_bounds_and_characters_are_schema_violations() {
     let long = "v".repeat(4097);
     assert_eq!(

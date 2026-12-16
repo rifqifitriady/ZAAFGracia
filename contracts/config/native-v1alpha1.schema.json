@@ -1190,17 +1190,35 @@
             {
               "required": [
                 "set"
-              ]
+              ],
+              "properties": {
+                "set": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
             },
             {
               "required": [
                 "add"
-              ]
+              ],
+              "properties": {
+                "add": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
             },
             {
               "required": [
                 "remove"
-              ]
+              ],
+              "properties": {
+                "remove": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
             }
           ]
         },
@@ -1240,17 +1258,35 @@
             {
               "required": [
                 "set"
-              ]
+              ],
+              "properties": {
+                "set": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
             },
             {
               "required": [
                 "add"
-              ]
+              ],
+              "properties": {
+                "add": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
             },
             {
               "required": [
                 "remove"
-              ]
+              ],
+              "properties": {
+                "remove": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
             }
           ]
         },
@@ -1290,17 +1326,35 @@
             {
               "required": [
                 "set"
-              ]
+              ],
+              "properties": {
+                "set": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
             },
             {
               "required": [
                 "add"
-              ]
+              ],
+              "properties": {
+                "add": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
             },
             {
               "required": [
                 "remove"
-              ]
+              ],
+              "properties": {
+                "remove": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
             }
           ]
         }

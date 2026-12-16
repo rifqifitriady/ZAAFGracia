@@ -77,8 +77,8 @@ function relevant(error: ErrorObject, document: unknown): boolean {
   const where = oneOfKind(error.instancePath);
   const def = FILTER_DEF.exec(error.schemaPath);
   if (def && where?.list === 'filter') {
-    const type = (valueAt(document, where.resource) as { type?: string } | undefined)?.type;
-    return !(type! in FILTER_DEFS) || FILTER_DEFS[type as keyof typeof FILTER_DEFS].includes(def[1]!);
+    const type = (valueAt(document, where.resource) as { type?: unknown } | undefined)?.type;
+    return typeof type !== 'string' || !Object.hasOwn(FILTER_DEFS, type) || FILTER_DEFS[type as keyof typeof FILTER_DEFS].includes(def[1]!);
   }
   const branch = ONE_OF_BRANCH.exec(error.schemaPath);
   if (!branch || !where) return true;

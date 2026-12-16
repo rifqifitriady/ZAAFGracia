@@ -77,3 +77,59 @@ fn the_schema_names_exactly_the_protected_lists() {
     assert!(pattern("requestHeaderName").starts_with("^(?!x-forwarded-)"));
     assert!(pattern("responseHeaderName").starts_with("^(?!access-control-)"));
 }
+
+#[test]
+fn the_schema_requires_a_non_empty_list_in_every_something_to_do_clause() {
+    let schema = schema();
+    let branches = schema["$defs"]["routeFilter"]["oneOf"].as_array().unwrap();
+    assert_eq!(branches.len(), 4);
+    for branch in &branches[1..] {
+        let clauses = branch["anyOf"].as_array().unwrap();
+        let lists: Vec<&str> = clauses
+            .iter()
+            .map(|clause| clause["required"][0].as_str().unwrap())
+            .collect();
+        assert_eq!(lists, ["set", "add", "remove"]);
+        for (clause, list) in clauses.iter().zip(lists) {
+            assert_eq!(
+                clause["properties"][list]["minItems"], 1,
+                "{} {list}",
+                branch["properties"]["type"]["const"]
+            );
+        }
+    }
+}
+
+/// The spec §5.4 list, written out so that neither the constant nor the
+/// schema can drift together with its test.
+#[test]
+fn the_protected_response_names_are_the_ones_of_the_spec() {
+    let spec = [
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "upgrade",
+        "x-request-id",
+    ];
+    let mut listed = PROTECTED_RESPONSE_HEADERS.to_vec();
+    listed.sort_unstable();
+    let mut expected = spec.to_vec();
+    expected.sort_unstable();
+    assert_eq!(listed, expected);
+    let schema = schema();
+    let mut in_schema: Vec<&str> = schema["$defs"]["responseHeaderName"]["not"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    in_schema.sort_unstable();
+    assert_eq!(in_schema, expected);
+    for name in spec {
+        assert!(is_protected_response_header(name), "{name}");
+    }
+}

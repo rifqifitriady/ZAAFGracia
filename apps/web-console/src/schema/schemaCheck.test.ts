@@ -255,6 +255,26 @@ describe('checkSchema: E1b route filters', () => {
       { code: 'schema.anyOf', pointer: '/spec/policies/1', message: 'Add at least one range to Allow or Deny.' },
     ]);
   });
+
+  it('never throws for a filter type that is a name on Object.prototype or not a string', () => {
+    for (const type of ['constructor', 'toString', '__proto__', 'valueOf', 'hasOwnProperty', 7, null]) {
+      const config = withFilters({ type, remove: ['Bad Name'] });
+      expect(() => checkSchema(config), String(type)).not.toThrow();
+      expect(checkSchema(config).length, String(type)).toBeGreaterThan(0);
+    }
+  });
+
+  it('asks for a change when every operation list is empty, like the Rust check', () => {
+    const message = 'Add at least one change.';
+    for (const type of ['request_header_modifier', 'response_header_modifier', 'request_query_modifier']) {
+      for (const list of ['set', 'add', 'remove']) {
+        expect(checkSchema(withFilters({ type, [list]: [] })), `${type} ${list}`).toEqual([
+          { code: 'schema.anyOf', pointer: '/spec/routes/0/filters/0', message },
+        ]);
+      }
+      expect(checkSchema(withFilters({ type, set: [], remove: ['x-a'] })), type).toEqual([]);
+    }
+  });
 });
 
 describe('issuesUnder', () => {
