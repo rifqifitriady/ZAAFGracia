@@ -20,7 +20,7 @@ import time
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qs, unquote_plus, urlsplit
+from urllib.parse import parse_qs, unquote_plus, urlencode, urlsplit
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
@@ -79,6 +79,8 @@ class FakeIdp:
         self.id_overrides: dict[str, Any] = {}  # claim -> value for the next ID tokens; None removes the claim
         self.id_header: dict[str, Any] = {}
         self.access_claims: dict[str, Any] = {}
+        self.login_as: str | None = None  # the user a browser's `GET /authorize` signs in (Playwright drives a real browser)
+        self.deny: str | None = None  # an OAuth error code: `GET /authorize` redirects back with it instead of a code
         self.groups: dict[str, list[str]] = {}  # sub -> the `groups` claim of that user's access tokens
         self.discovery_overrides: dict[str, Any] = {}  # field -> value for the discovery document; None removes it
         self.jwks_keys: list[Any] | None = None  # replaces the JWKS `keys` array when set
@@ -122,6 +124,11 @@ class FakeIdp:
                     return self._send(503, {})
                 if self.path in idp.raw:
                     return self._send(idp.raw[self.path][0], idp.raw[self.path][1], idp.raw[self.path][2])
+                parts = urlsplit(self.path)
+                if parts.path in ("/authorize", "/logout"):
+                    query = {k: v[0] for k, v in parse_qs(parts.query, keep_blank_values=True).items()}
+                    status, location = idp.browser_authorize(query) if parts.path == "/authorize" else idp.browser_logout(query)
+                    return self._send(status, b"", {"location": location} if location else {})
                 if self.path == "/.well-known/openid-configuration":
                     doc = {"issuer": idp.issuer, "authorization_endpoint": idp.issuer + "/authorize",
                            "token_endpoint": idp.issuer + "/token", "jwks_uri": idp.issuer + "/jwks"}
@@ -172,15 +179,39 @@ class FakeIdp:
         parts = urlsplit(url)
         assert f"{parts.scheme}://{parts.netloc}{parts.path}" == self.issuer + "/authorize", url
         query = {k: v[0] for k, v in parse_qs(parts.query).items()}
-        assert query["response_type"] == "code" and query["code_challenge_method"] == "S256", query
-        assert query["client_id"] == CLIENT_ID and {"state", "nonce", "code_challenge", "redirect_uri", "scope"} <= query.keys()
+        assert self._request_ok(query), query
+        return {"code": self._grant(query, sub, auth_time, claims), "state": query["state"]}
+
+    @staticmethod
+    def _request_ok(query: dict[str, str]) -> bool:
+        return (
+            query.get("response_type") == "code" and query.get("code_challenge_method") == "S256" and query.get("client_id") == CLIENT_ID
+            and all(query.get(name) for name in ("state", "nonce", "code_challenge", "redirect_uri", "scope"))
+        )
+
+    def _grant(self, query: dict[str, str], sub: str, auth_time: int | None, claims: dict[str, Any]) -> str:
         code = secrets.token_urlsafe(16)
         with self._lock:
             self._codes[code] = {
                 "challenge": query["code_challenge"], "nonce": query["nonce"], "redirect_uri": query["redirect_uri"], "sub": sub,
                 "auth_time": auth_time if auth_time is not None else int(time.time()), "claims": claims, "query": query,
             }
-        return {"code": code, "state": query["state"]}
+        return code
+
+    def browser_authorize(self, query: dict[str, str]) -> tuple[int, str | None]:
+        """`GET /authorize` as a real browser sees it: the status and the `Location`. `login_as` signs that user
+        in, `deny` redirects back with that error instead; with neither set the request is refused (400), like
+        a malformed one, so a test that forgot to choose a user fails loudly."""
+        if not self._request_ok(query) or (self.login_as is None and self.deny is None):
+            return 400, None
+        answer = {"error": self.deny} if self.deny else {"code": self._grant(query, self.login_as or "", None, {})}
+        separator = "&" if "?" in query["redirect_uri"] else "?"
+        return 302, query["redirect_uri"] + separator + urlencode({**answer, "state": query["state"]})
+
+    def browser_logout(self, query: dict[str, str]) -> tuple[int, str | None]:
+        """`GET /logout` (the end-session endpoint): back to `post_logout_redirect_uri` when given, else a plain 200."""
+        target = query.get("post_logout_redirect_uri")
+        return (302, target) if target else (200, None)
 
     def mint_access(self, sub: str) -> str:
         """An access token for `sub` without a sign-in, for tests that call the control plane directly."""
