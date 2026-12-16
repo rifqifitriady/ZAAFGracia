@@ -15,13 +15,14 @@ class NodeIdentity:
     node_id: str
     set_id: UUID
     description: str | None
+    canary: bool
     created_by: str
     created_at: datetime
     updated_by: str
     updated_at: datetime
 
 
-_COLUMNS = "node_id, set_id, description, created_by, created_at, updated_by, updated_at"
+_COLUMNS = "node_id, set_id, description, canary, created_by, created_at, updated_by, updated_at"
 
 
 async def get(conn: Connection, node_id: str) -> NodeIdentity | None:
@@ -30,12 +31,14 @@ async def get(conn: Connection, node_id: str) -> NodeIdentity | None:
     return NodeIdentity(**row) if row else None
 
 
-async def create(conn: Connection, node_id: str, set_id: UUID, description: str | None, actor: str) -> NodeIdentity:
+async def create(
+    conn: Connection, node_id: str, set_id: UUID, description: str | None, actor: str, *, canary: bool = False
+) -> NodeIdentity:
     """Raises psycopg.errors.UniqueViolation when the node id is registered."""
     cursor = await conn.execute(
-        f"""INSERT INTO node_identities (node_id, set_id, description, created_by, updated_by)
-            VALUES (%s, %s, %s, %s, %s) RETURNING {_COLUMNS}""",
-        (node_id, set_id, description, actor, actor),
+        f"""INSERT INTO node_identities (node_id, set_id, description, canary, created_by, updated_by)
+            VALUES (%s, %s, %s, %s, %s, %s) RETURNING {_COLUMNS}""",
+        (node_id, set_id, description, canary, actor, actor),
     )
     row = await cursor.fetchone()
     assert row is not None
@@ -43,14 +46,21 @@ async def create(conn: Connection, node_id: str, set_id: UUID, description: str 
 
 
 async def update(
-    conn: Connection, node_id: str, description: str | None, actor: str, *, set_id: UUID | None = None
+    conn: Connection,
+    node_id: str,
+    description: str | None,
+    actor: str,
+    *,
+    set_id: UUID | None = None,
+    canary: bool | None = None,
 ) -> NodeIdentity | None:
     """With `set_id`, only a registration still in that set is updated (the caller's role was checked
-    on it), so a delete and re-register in another set meanwhile gives None, not a foreign update."""
+    on it), so a delete and re-register in another set meanwhile gives None, not a foreign update.
+    `canary` None keeps the flag; it applies from the next rollout (C3 §4.2)."""
     cursor = await conn.execute(
-        f"""UPDATE node_identities SET description = %s, updated_by = %s, updated_at = now()
+        f"""UPDATE node_identities SET description = %s, canary = coalesce(%s, canary), updated_by = %s, updated_at = now()
             WHERE node_id = %s AND (%s::uuid IS NULL OR set_id = %s) RETURNING {_COLUMNS}""",
-        (description, actor, node_id, set_id, set_id),
+        (description, canary, actor, node_id, set_id, set_id),
     )
     row = await cursor.fetchone()
     return NodeIdentity(**row) if row else None

@@ -120,8 +120,10 @@ async def seen(conn: Connection, node_ids: list[str]) -> None:
 class NodeRow:
     node_id: str
     description: str | None
+    canary: bool
     connected: bool
     connected_at: datetime | None
+    disconnected_at: datetime | None
     last_seen_at: datetime | None
     runtime_version: str | None
     capabilities: list[str]
@@ -132,6 +134,7 @@ class NodeRow:
     active_epoch: int | None
     active_generation: int | None
     active_sha256: bytes | None
+    active_max_stale_seconds: int | None  # the limit stored on the node's active revision (C3 §11)
     last_result: str | None
     last_result_epoch: int | None
     last_result_generation: int | None
@@ -139,15 +142,17 @@ class NodeRow:
     last_errors: list[dict[str, Any]]
 
 
+_CONNECTED = f"coalesce(s.connected AND s.last_seen_at >= now() - interval '{CONNECTED_WITHIN_SECONDS} seconds', false)"
+
 _ROWS = f"""
-SELECT n.node_id, n.description,
-       coalesce(s.connected AND s.last_seen_at >= now() - interval '{CONNECTED_WITHIN_SECONDS} seconds', false) AS connected,
-       s.connected_at, s.last_seen_at, s.runtime_version, coalesce(s.capabilities, '{{}}') AS capabilities,
+SELECT n.node_id, n.description, n.canary, {_CONNECTED} AS connected,
+       s.connected_at, s.disconnected_at, s.last_seen_at, s.runtime_version, coalesce(s.capabilities, '{{}}') AS capabilities,
        coalesce(s.compatibility, 'unknown') AS compatibility,
        coalesce(s.missing_capabilities, '{{}}') AS missing_capabilities, s.cert_serial, s.cert_not_after,
-       s.active_epoch, s.active_generation, s.active_sha256, s.last_result, s.last_result_epoch,
-       s.last_result_generation, s.last_result_at, coalesce(s.last_errors, '[]') AS last_errors
+       s.active_epoch, s.active_generation, s.active_sha256, r.max_stale_seconds AS active_max_stale_seconds,
+       s.last_result, s.last_result_epoch, s.last_result_generation, s.last_result_at, coalesce(s.last_errors, '[]') AS last_errors
 FROM node_identities n LEFT JOIN node_status s ON s.node_id = n.node_id
+LEFT JOIN revisions r ON r.set_id = n.set_id AND r.generation = s.active_generation
 """
 
 
@@ -159,22 +164,47 @@ async def page(conn: Connection, set_id: UUID, after: str | None, limit: int) ->
     return [NodeRow(**row) for row in await cursor.fetchall()]
 
 
-async def summary(conn: Connection, set_id: UUID, desired: Revision) -> dict[str, int]:
+Target = tuple[int | None, bytes | None]
+"""(generation, content sha256) of a desired revision; (None, None) when there is none."""
+
+
+async def summary(
+    conn: Connection, set_id: UUID, epoch: int, *, target: Target, baseline: Target, everyone: bool, cohort: list[str]
+) -> dict[str, Any]:
     """Counts over every registered node of the set: registered, connected, converged (active equals
-    `desired`), nacked (last result was a NACK)."""
-    epoch, generation, sha = desired
+    the node's own desired revision: `target` for every node when `everyone`, else for the nodes in
+    `cohort`, `baseline` for the others), nacked (last result was a NACK), cohort (registered
+    members of `cohort`), and `generations[]` by active revision (C3 §11)."""
     cursor = await conn.execute(
         f"""SELECT count(*) AS registered,
-                   count(*) FILTER (WHERE s.connected AND s.last_seen_at >= now() - interval '{CONNECTED_WITHIN_SECONDS} seconds') AS connected,
-                   count(*) FILTER (WHERE s.active_epoch = %s AND s.active_generation = %s AND s.active_sha256 = %s) AS converged,
-                   count(*) FILTER (WHERE s.last_result = 'nack') AS nacked
+                   count(*) FILTER (WHERE {_CONNECTED}) AS connected,
+                   count(*) FILTER (WHERE s.active_epoch = %(epoch)s AND (
+                       ((%(everyone)s OR n.node_id = ANY(%(cohort)s))
+                            AND s.active_generation = %(t_gen)s AND s.active_sha256 = %(t_sha)s)
+                       OR (NOT (%(everyone)s OR n.node_id = ANY(%(cohort)s))
+                            AND s.active_generation = %(b_gen)s AND s.active_sha256 = %(b_sha)s))) AS converged,
+                   count(*) FILTER (WHERE s.last_result = 'nack') AS nacked,
+                   count(*) FILTER (WHERE n.node_id = ANY(%(cohort)s)) AS cohort
             FROM node_identities n LEFT JOIN node_status s ON s.node_id = n.node_id
-            WHERE n.set_id = %s""",
-        (epoch, generation, sha, set_id),
+            WHERE n.set_id = %(set_id)s""",
+        {"epoch": epoch, "everyone": everyone, "cohort": cohort, "t_gen": target[0], "t_sha": target[1],
+         "b_gen": baseline[0], "b_sha": baseline[1], "set_id": set_id},
     )
     row = await cursor.fetchone()
     assert row is not None
-    return {key: int(row[key]) for key in ("registered", "connected", "converged", "nacked")}
+    counts: dict[str, Any] = {key: int(row[key]) for key in ("registered", "connected", "converged", "nacked", "cohort")}
+    cursor = await conn.execute(
+        """SELECT s.active_epoch AS epoch, s.active_generation AS generation, count(*) AS nodes
+           FROM node_identities n LEFT JOIN node_status s ON s.node_id = n.node_id
+           WHERE n.set_id = %s
+           GROUP BY s.active_epoch, s.active_generation
+           ORDER BY s.active_generation DESC NULLS LAST, s.active_epoch DESC NULLS LAST""",
+        (set_id,),
+    )
+    counts["generations"] = [
+        {"epoch": r["epoch"], "generation": r["generation"], "nodes": int(r["nodes"])} for r in await cursor.fetchall()
+    ]
+    return counts
 
 
 # --- C3: rollout detail (spec §7.3) --------------------------------------------------------------
@@ -199,8 +229,7 @@ class CohortRow:
 
 async def cohort(conn: Connection, set_id: UUID, node_ids: list[str]) -> list[CohortRow]:
     cursor = await conn.execute(
-        f"""SELECT c.node_id, n.node_id IS NOT NULL AS registered,
-                   coalesce(s.connected AND s.last_seen_at >= now() - interval '{CONNECTED_WITHIN_SECONDS} seconds', false) AS connected,
+        f"""SELECT c.node_id, n.node_id IS NOT NULL AS registered, {_CONNECTED} AS connected,
                    s.active_epoch, s.active_generation, s.active_sha256, s.last_result, s.last_result_epoch,
                    s.last_result_generation, s.last_result_at, coalesce(s.last_errors, '[]') AS last_errors
             FROM unnest(%s::text[]) AS c(node_id)
