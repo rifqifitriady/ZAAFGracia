@@ -175,3 +175,56 @@ async def summary(conn: Connection, set_id: UUID, desired: Revision) -> dict[str
     row = await cursor.fetchone()
     assert row is not None
     return {key: int(row[key]) for key in ("registered", "connected", "converged", "nacked")}
+
+
+# --- C3: rollout detail (spec §7.3) --------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CohortRow:
+    """A frozen cohort node, registered in the set or not (a deleted registration drops its status)."""
+
+    node_id: str
+    registered: bool
+    connected: bool
+    active_epoch: int | None
+    active_generation: int | None
+    active_sha256: bytes | None
+    last_result: str | None
+    last_result_epoch: int | None
+    last_result_generation: int | None
+    last_result_at: datetime | None
+    last_errors: list[dict[str, Any]]
+
+
+async def cohort(conn: Connection, set_id: UUID, node_ids: list[str]) -> list[CohortRow]:
+    cursor = await conn.execute(
+        f"""SELECT c.node_id, n.node_id IS NOT NULL AS registered,
+                   coalesce(s.connected AND s.last_seen_at >= now() - interval '{CONNECTED_WITHIN_SECONDS} seconds', false) AS connected,
+                   s.active_epoch, s.active_generation, s.active_sha256, s.last_result, s.last_result_epoch,
+                   s.last_result_generation, s.last_result_at, coalesce(s.last_errors, '[]') AS last_errors
+            FROM unnest(%s::text[]) AS c(node_id)
+            LEFT JOIN node_identities n ON n.node_id = c.node_id AND n.set_id = %s
+            LEFT JOIN node_status s ON s.node_id = n.node_id
+            ORDER BY c.node_id""",
+        (node_ids, set_id),
+    )
+    return [CohortRow(**row) for row in await cursor.fetchall()]
+
+
+async def rollout_counts(conn: Connection, set_id: UUID, target: Revision, baseline: Revision) -> dict[str, int]:
+    """Over the set's registered nodes, by active revision: on the target, on the baseline (both at
+    the current epoch), on another revision, or on none."""
+    cursor = await conn.execute(
+        """SELECT count(*) AS registered,
+                  count(*) FILTER (WHERE s.active_generation IS NULL) AS none,
+                  count(*) FILTER (WHERE s.active_epoch = %s AND s.active_generation = %s AND s.active_sha256 = %s) AS on_target,
+                  count(*) FILTER (WHERE s.active_epoch = %s AND s.active_generation = %s AND s.active_sha256 = %s) AS on_baseline
+           FROM node_identities n LEFT JOIN node_status s ON s.node_id = n.node_id
+           WHERE n.set_id = %s""",
+        (*target, *baseline, set_id),
+    )
+    row = await cursor.fetchone()
+    assert row is not None
+    on_target, on_baseline, none = int(row["on_target"]), int(row["on_baseline"]), int(row["none"])
+    return {"on_target": on_target, "on_baseline": on_baseline, "other": int(row["registered"]) - on_target - on_baseline - none, "none": none}

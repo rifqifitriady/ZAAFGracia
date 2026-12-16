@@ -215,24 +215,29 @@ def _reporters_json(reporters: list[epochs_store.Reporter]) -> list[dict[str, An
     return [{"node_id": r.node_id, "reported_epoch": r.reported_epoch} for r in reporters]
 
 
-def _revision_json(epoch: int | None, generation: int | None, sha: bytes | None) -> dict[str, Any] | None:
+def revision_ref_json(epoch: int | None, generation: int | None, sha: bytes | None) -> dict[str, Any] | None:
     if epoch is None or generation is None or sha is None:
         return None
     return {"epoch": epoch, "generation": generation, "content_sha256": sha.hex()}
 
 
+def last_result_json(row: status_store.NodeRow | status_store.CohortRow) -> dict[str, Any] | None:
+    """C2's `last_result{status, epoch, generation, at, errors[]}`, null before the first result."""
+    if row.last_result is None:
+        return None
+    return {
+        "status": row.last_result,
+        "epoch": row.last_result_epoch,
+        "generation": row.last_result_generation,
+        "at": utc_iso(row.last_result_at) if row.last_result_at else None,
+        "errors": row.last_errors,
+    }
+
+
 def node_json(row: status_store.NodeRow, desired: dict[str, Any]) -> dict[str, Any]:
-    active = _revision_json(row.active_epoch, row.active_generation, row.active_sha256)
+    active = revision_ref_json(row.active_epoch, row.active_generation, row.active_sha256)
     converged = active is not None and active == {k: desired[k] for k in ("epoch", "generation", "content_sha256")}
-    last_result = None
-    if row.last_result is not None:
-        last_result = {
-            "status": row.last_result,
-            "epoch": row.last_result_epoch,
-            "generation": row.last_result_generation,
-            "at": utc_iso(row.last_result_at) if row.last_result_at else None,
-            "errors": row.last_errors,
-        }
+    last_result = last_result_json(row)
     return {
         "node_id": row.node_id,
         "description": row.description,

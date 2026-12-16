@@ -85,3 +85,10 @@ async def get(conn: Connection, set_id: UUID, generation: int) -> Revision | Non
     )
     row = await cursor.fetchone()
     return Revision(**row) if row else None
+
+
+async def meta(conn: Connection, set_id: UUID, generation: int) -> Revision | None:
+    """Revision `generation` without its document."""
+    cursor = await conn.execute(f"SELECT {_META} FROM revisions WHERE set_id = %s AND generation = %s", (set_id, generation))
+    row = await cursor.fetchone()
+    return Revision(**row) if row else None
