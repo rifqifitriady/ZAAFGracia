@@ -40,6 +40,9 @@ API_PREFIX = "/api/v1"
 READ_TIMEOUT_SECONDS = 10.0
 WRITE_TIMEOUT_SECONDS = 20.0
 REACHABLE_TIMEOUT_SECONDS = 3.0
+# The whole request body must arrive within this long: it is read while one of the session's six slots
+# is held, so a client that sends it one byte a minute must not keep the slot.
+BODY_READ_SECONDS = 30.0
 MAX_REQUEST_BYTES = 4_194_304
 MAX_RESPONSE_BYTES = 8_388_608
 PER_SESSION_LIMIT = 6
@@ -282,10 +285,14 @@ class ControlPlane:
         if media_type != "application/json":
             raise Problem(415, "request_invalid", "The request body must be application/json.")
         body = bytearray()
-        async for chunk in request.stream():
-            body += chunk
-            if len(body) > MAX_REQUEST_BYTES:
-                raise Problem(413, "request_invalid", "The request body is larger than 4 MiB.")
+        try:
+            async with asyncio.timeout(BODY_READ_SECONDS):
+                async for chunk in request.stream():
+                    body += chunk
+                    if len(body) > MAX_REQUEST_BYTES:
+                        raise Problem(413, "request_invalid", "The request body is larger than 4 MiB.")
+        except TimeoutError:
+            raise Problem(408, "request_invalid", "The request body did not arrive in time.") from None
         return bytes(body)
 
     # --- tokens --------------------------------------------------------------------------------------

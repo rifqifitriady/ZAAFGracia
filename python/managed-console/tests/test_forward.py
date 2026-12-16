@@ -445,6 +445,45 @@ def test_the_forwarder_caps_the_request_body_on_its_own(bare: Stack) -> None:
     assert bare.session.in_flight == 0 and bare.plane._in_flight == 0, "a refused body gives its slot back"  # noqa: SLF001
 
 
+def test_a_body_that_never_arrives_is_408_and_gives_its_slot_back(bare: Stack, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A slow uploader holds one of its session's slots while the body is read: the read has a deadline."""
+    monkeypatch.setattr(forward, "BODY_READ_SECONDS", 0.05)
+    reads = 0
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "https", "server": ("console.example.com", 443),
+        "path": f"/api/managed/sets/{SET}/echo", "raw_path": f"/api/managed/sets/{SET}/echo".encode(), "query_string": b"", "root_path": "",
+        "headers": [(b"host", b"console.example.com"), (b"content-type", b"application/json")], "state": {},
+    }
+
+    async def receive() -> dict[str, Any]:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return {"type": "http.request", "body": b"{", "more_body": True}
+        await asyncio.Event().wait()  # the client went quiet
+        raise AssertionError("unreachable")
+
+    sent: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    async def run() -> int:
+        task = asyncio.create_task(bare.app(scope, receive, send))
+        await asyncio.sleep(0)
+        while bare.session.in_flight == 0 and not task.done():
+            await asyncio.sleep(0)
+        held = bare.session.in_flight  # while the body is awaited the slot is taken
+        await task
+        return held
+
+    held = asyncio.run(run())
+    assert held == 1
+    assert sent[0]["status"] == 408 and json.loads(sent[1]["body"])["code"] == "request_invalid"
+    assert reads == 2 and bare.cp.calls == []
+    assert bare.session.in_flight == 0 and bare.plane._in_flight == 0  # noqa: SLF001
+
+
 @pytest.mark.parametrize("which", ["session", "global"])
 def test_a_busy_refusal_does_not_read_the_request_body(bare: Stack, monkeypatch: pytest.MonkeyPatch, which: str) -> None:
     if which == "session":
