@@ -33,8 +33,11 @@ pub const DEFAULT_DEADLINE_MS: u32 = 20;
 
 /// The longest effective path the gateway sends to a plugin.
 pub const MAX_PLUGIN_PATH_BYTES: usize = 4096;
-/// The longest header value the gateway accepts from a client for a plugin
-/// (`gateway_lua::input` caps values at the same size).
+/// The header value size that spec C4 section 6.3 budgets for each input
+/// header when it sizes the worst-case request (32 headers at 4096-byte values
+/// plus the 8 KiB config). It is an assumption of that worst case, not a cap
+/// the gateway enforces on client header values: `gateway_lua::input` does not
+/// cap them (the 4096 in `gateway_lua::output` limits mutation output only).
 pub const MAX_PLUGIN_HEADER_VALUE_BYTES: usize = 4096;
 
 /// Request headers that carry credentials. A plugin never receives them.

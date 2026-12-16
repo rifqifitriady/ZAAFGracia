@@ -1,6 +1,7 @@
 use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
 use gateway_runtime::{
-    ENDPOINT_UNRESOLVED, METRICS_EXPOSED, NOT_ENFORCED, Snapshot, SnapshotStore, StaleGeneration,
+    CAPABILITY_UNAVAILABLE, ENDPOINT_UNRESOLVED, METRICS_EXPOSED, NOT_ENFORCED,
+    PLUGIN_PAYLOAD_RISK, PLUGIN_SERVER_CAPACITY, Snapshot, SnapshotStore, StaleGeneration,
     admin_warnings, startup_warnings, telemetry_warnings, unavailable_capabilities,
 };
 use serde_json::{Value, json};
@@ -200,4 +201,208 @@ fn store_only_moves_generations_forward() {
             offered: 2
         }
     );
+}
+
+// --- C4a: Python plugins are refused until the runtime can call them ---------
+
+fn codes_and_pointers(problems: &[gateway_config::Problem]) -> Vec<(&str, &str)> {
+    problems
+        .iter()
+        .map(|p| (p.code, p.pointer.as_str()))
+        .collect()
+}
+
+#[test]
+fn a_bound_python_plugin_is_refused_never_served_unprotected() {
+    // `every_example_is_servable` does not list gateway-python.json: C4b moves it there.
+    let unavailable = unavailable_capabilities(&compile(&example("gateway-python.json")));
+    assert_eq!(
+        codes_and_pointers(&unavailable),
+        [
+            (CAPABILITY_UNAVAILABLE, "/spec/plugins/0"),
+            (CAPABILITY_UNAVAILABLE, "/spec/plugins/1"),
+        ]
+    );
+    // The message never carries a value of the document.
+    for problem in &unavailable {
+        assert_eq!(
+            problem.message,
+            "Python plugins are not available in this build; unbind the plugin from its routes"
+        );
+    }
+}
+
+#[test]
+fn only_the_python_entries_that_a_route_binds_are_refused() {
+    let mut doc = example("gateway-python.json");
+    doc["spec"]["routes"][0]["plugin_ids"] = json!(["tier-enrich"]);
+    let config = compile(&doc);
+    assert_eq!(
+        codes_and_pointers(&unavailable_capabilities(&config)),
+        [(CAPABILITY_UNAVAILABLE, "/spec/plugins/1")]
+    );
+    // The entry no route binds is not loaded, so it only warns.
+    let warnings = startup_warnings(&config);
+    assert_eq!(
+        codes_and_pointers(&warnings)
+            .into_iter()
+            .filter(|(_, pointer)| *pointer == "/spec/plugins/0")
+            .collect::<Vec<_>>(),
+        [(NOT_ENFORCED, "/spec/plugins/0")]
+    );
+
+    doc["spec"]["routes"][0]["plugin_ids"] = json!([]);
+    let unbound = compile(&doc);
+    assert!(unavailable_capabilities(&unbound).is_empty());
+    let warned = startup_warnings(&unbound);
+    assert!(pointers(&warned).contains(&"/spec/plugins/0"));
+    assert!(pointers(&warned).contains(&"/spec/plugins/1"));
+}
+
+#[test]
+fn a_lua_plugin_beside_python_ones_is_still_served() {
+    let mut doc = example("gateway-python.json");
+    let lua = example("gateway-lua.json");
+    let mut lua_entry = lua["spec"]["plugins"][0].clone();
+    lua_entry["id"] = json!("lua-header");
+    // First, so that a Python entry's index in `spec.plugins` differs from its
+    // index among the Python entries.
+    doc["spec"]["plugins"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, lua_entry);
+    doc["spec"]["plugin_root"] = lua["spec"]["plugin_root"].clone();
+    doc["spec"]["lua_executor"] = lua["spec"]["lua_executor"].clone();
+    doc["spec"]["routes"][0]["plugin_ids"] = json!(["lua-header", "tier-enrich"]);
+    let config = compile(&doc);
+    // Only the bound Python entry (index 2) is refused: the Lua entry (index 0)
+    // is still enforced and the unbound Python entry (index 1) only warns.
+    assert_eq!(
+        codes_and_pointers(&unavailable_capabilities(&config)),
+        [(CAPABILITY_UNAVAILABLE, "/spec/plugins/2")]
+    );
+    let warnings = startup_warnings(&config);
+    assert!(pointers(&warnings).contains(&"/spec/plugins/1"));
+    assert!(!pointers(&warnings).contains(&"/spec/plugins/0"));
+
+    // A Lua plugin alone is refused for nothing.
+    doc["spec"]["routes"][0]["plugin_ids"] = json!(["lua-header"]);
+    assert!(unavailable_capabilities(&compile(&doc)).is_empty());
+}
+
+#[test]
+fn a_lua_only_configuration_gets_no_python_warning_and_no_refusal() {
+    for name in [
+        "gateway-minimal.json",
+        "gateway-lua.json",
+        "gateway-edge.json",
+        "gateway-jwt.json",
+        "gateway-health.json",
+        "gateway-dev.json",
+        "gateway.json",
+    ] {
+        let config = compile(&example(name));
+        assert!(unavailable_capabilities(&config).is_empty(), "{name}");
+        for warning in startup_warnings(&config) {
+            assert!(
+                warning.code != PLUGIN_SERVER_CAPACITY
+                    && warning.code != PLUGIN_PAYLOAD_RISK
+                    && !warning.pointer.starts_with("/spec/plugin_servers"),
+                "{name}: {} {}",
+                warning.code,
+                warning.pointer
+            );
+        }
+    }
+    // Pinned exactly for the example that binds a Lua plugin.
+    assert!(startup_warnings(&compile(&example("gateway-lua.json"))).is_empty());
+}
+
+#[test]
+fn a_plugin_server_no_entry_names_is_reported_not_enforced() {
+    let mut doc = example("gateway-python.json");
+    doc["spec"]["plugin_servers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "id": "spare", "socket_path": "/run/gateway-plugin/spare.sock" }));
+    let warnings = startup_warnings(&compile(&doc));
+    let spare: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.pointer == "/spec/plugin_servers/1")
+        .collect();
+    assert_eq!(spare.len(), 1);
+    assert_eq!(spare[0].code, NOT_ENFORCED);
+    assert_eq!(spare[0].message, "plugin server is not used");
+    assert!(!pointers(&warnings).contains(&"/spec/plugin_servers/0"));
+}
+
+#[test]
+fn a_server_that_can_outgrow_the_global_in_flight_limit_is_warned() {
+    let mut doc = example("gateway-python.json");
+    // 64 + 128 = 192 fits under 1024; 192 over a limit of 191 does not.
+    doc["spec"]["limits"]["max_in_flight"] = json!(191);
+    let warnings = startup_warnings(&compile(&doc));
+    let capacity: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.code == PLUGIN_SERVER_CAPACITY)
+        .collect();
+    assert_eq!(capacity.len(), 1);
+    assert_eq!(capacity[0].pointer, "/spec/plugin_servers/0/max_in_flight");
+    doc["spec"]["limits"]["max_in_flight"] = json!(192);
+    assert!(
+        startup_warnings(&compile(&doc))
+            .iter()
+            .all(|w| w.code != PLUGIN_SERVER_CAPACITY)
+    );
+}
+
+#[test]
+fn a_server_too_small_for_the_binding_worst_case_is_warned() {
+    let mut doc = example("gateway-python.json");
+    // tier-enrich reads one header: 4096 + config + (12 + 4096) bytes at worst.
+    doc["spec"]["plugin_servers"][0]["max_request_bytes"] = json!(8000);
+    let warnings = startup_warnings(&compile(&doc));
+    let risk: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.code == PLUGIN_PAYLOAD_RISK)
+        .collect();
+    assert_eq!(pointers_of(&risk), ["/spec/plugins/1"]);
+    doc["spec"]["plugin_servers"][0]["max_request_bytes"] = json!(8300);
+    assert!(
+        startup_warnings(&compile(&doc))
+            .iter()
+            .all(|w| w.code != PLUGIN_PAYLOAD_RISK)
+    );
+    // The boundary: the exact worst case fits, one byte less does not.
+    let worst = compile(&doc)
+        .python_plugin("tier-enrich")
+        .unwrap()
+        .worst_case_request_bytes();
+    assert_eq!(worst, 4096 + 23 + (12 + 4096));
+    doc["spec"]["plugin_servers"][0]["max_request_bytes"] = json!(worst);
+    assert!(
+        startup_warnings(&compile(&doc))
+            .iter()
+            .all(|w| w.code != PLUGIN_PAYLOAD_RISK)
+    );
+    doc["spec"]["plugin_servers"][0]["max_request_bytes"] = json!(worst - 1);
+    assert_eq!(
+        startup_warnings(&compile(&doc))
+            .iter()
+            .filter(|w| w.code == PLUGIN_PAYLOAD_RISK)
+            .count(),
+        1
+    );
+    // The risk is for a binding: an unbound entry is not loaded, so no risk.
+    doc["spec"]["plugin_servers"][0]["max_request_bytes"] = json!(8000);
+    doc["spec"]["routes"][0]["plugin_ids"] = json!([]);
+    assert!(
+        startup_warnings(&compile(&doc))
+            .iter()
+            .all(|w| w.code != PLUGIN_PAYLOAD_RISK)
+    );
+}
+
+fn pointers_of<'a>(problems: &[&'a gateway_config::Problem]) -> Vec<&'a str> {
+    problems.iter().map(|p| p.pointer.as_str()).collect()
 }

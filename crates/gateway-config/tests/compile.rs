@@ -1185,6 +1185,54 @@ fn credential_headers_are_never_inputs_and_protected_headers_are_never_owned() {
 }
 
 #[test]
+fn every_problem_pointer_uses_the_index_in_spec_plugins_not_a_python_only_index() {
+    // A Lua entry first: each Python entry sits one place after its
+    // Python-only index.
+    let lua = json!({ "id": "lua-first", "bundle": "add-header", "config": {} });
+    let mut shared_a = python_entry("a", &["x-a", "x-shared"]);
+    shared_a["input_headers"] = json!(["cookie"]);
+    let shared_b = python_entry("b", &["x-b", "x-shared"]);
+    let mut missing = python_entry("missing", &["x-m"]);
+    missing["server"] = json!("nope");
+    let mut bad_mode = python_entry("bad-mode", &["x-bad"]);
+    bad_mode["failure_mode"] = json!("open");
+    bad_mode["allow_reject"] = json!(true);
+    let mut bad_name = python_entry("bad-name", &["x-d"]);
+    bad_name["input_headers"] = json!(["*"]);
+
+    let mut doc = python_doc(&[lua.clone(), shared_a, shared_b, missing]);
+    doc["spec"]["plugin_root"] = json!("/etc/gateway/plugins");
+    doc["spec"]["lua_executor"] =
+        json!({ "threads": 1, "queue_capacity": 8, "queue_timeout_ms": 5 });
+    let pointers: Vec<String> = compile_problems(&doc).into_iter().map(|p| p.1).collect();
+    assert_eq!(
+        pointers,
+        [
+            // Python-only indexes would read 0, 1 and 2.
+            "/spec/plugins/1/input_headers/0",
+            "/spec/plugins/3/server",
+            "/spec/plugins/2/owned_headers/1",
+        ]
+    );
+
+    // A fail-open plugin that may reject, and a structure problem (a stage of
+    // its own), use the same index.
+    let mut doc = python_doc(&[lua.clone(), python_entry("ok", &["x-ok"]), bad_mode]);
+    doc["spec"]["plugin_root"] = json!("/etc/gateway/plugins");
+    doc["spec"]["lua_executor"] =
+        json!({ "threads": 1, "queue_capacity": 8, "queue_timeout_ms": 5 });
+    let pointers: Vec<String> = compile_problems(&doc).into_iter().map(|p| p.1).collect();
+    assert_eq!(pointers, ["/spec/plugins/2/failure_mode"]);
+    let mut doc = python_doc(&[lua, python_entry("ok", &["x-ok"]), bad_name]);
+    doc["spec"]["plugin_root"] = json!("/etc/gateway/plugins");
+    doc["spec"]["lua_executor"] =
+        json!({ "threads": 1, "queue_capacity": 8, "queue_timeout_ms": 5 });
+    let error = parse_config(&common::bytes(&doc)).unwrap_err();
+    let pointers: Vec<String> = error.problems.into_iter().map(|p| p.pointer).collect();
+    assert_eq!(pointers, ["/spec/plugins/2/input_headers/0"]);
+}
+
+#[test]
 fn fail_open_is_for_plugins_that_cannot_reject() {
     let with = |mode: Option<&str>, reject: Option<bool>| {
         let mut entry = python_entry("tier", &["x-tier"]);

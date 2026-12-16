@@ -123,6 +123,29 @@ fn serve_checks_plugin_config_against_the_bundle_schema() {
 }
 
 #[test]
+fn serve_refuses_a_python_plugin_before_binding_anything() {
+    let out = gatewayd_with_timeout(&[
+        "serve",
+        "--config",
+        &example("gateway-python.json"),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let errors = stdout_json(&out)["errors"].clone();
+    assert_eq!(errors[0]["code"], "CAPABILITY_UNAVAILABLE");
+    assert_eq!(errors[0]["pointer"], "/spec/plugins/0");
+    assert_eq!(errors[1]["code"], "CAPABILITY_UNAVAILABLE");
+    assert_eq!(errors[1]["pointer"], "/spec/plugins/1");
+    // Nothing was started: the refusal comes before any listener or socket.
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("\"event\":\"starting\""),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn serve_reports_busy_listener_address() {
     let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut doc: Value =

@@ -592,9 +592,11 @@ impl Checker {
     }
 
     /// A list of `min` to `max` unique lowercase header names, none of them
-    /// the `*` wildcard (spec C4 section 6.2). `*` is a token, but a CORS
-    /// wildcard reads wider than it acts (spec section 3.1), so CORS lists
-    /// share this check.
+    /// the `*` wildcard (section 6.2 of
+    /// `docs/design/specs/2026-12-16-python-plugin-c4-design.md`). `*` is
+    /// a token, but a CORS wildcard reads wider than it acts (section 3.1 of
+    /// `docs/design/specs/2026-12-15-edge-policies-e1-design.md`), so
+    /// CORS lists share this check.
     fn header_names(&mut self, pointer: &str, names: &[String], min: usize, max: usize) {
         self.min_items(pointer, names.len(), min);
         self.max_items(pointer, names.len(), max);

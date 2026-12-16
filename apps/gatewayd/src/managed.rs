@@ -646,6 +646,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_first_snapshot_that_binds_a_python_plugin_is_nacked_and_keeps_waiting() {
+        let (tx, rx) = mpsc::channel();
+        let apply = ManagedApply {
+            bootstrap: bootstrap(),
+            load: load_snapshot,
+            reloader: OnceLock::new(),
+            first: Mutex::new(Some(tx)),
+        };
+        let snapshot = verified(include_bytes!(
+            "../../../examples/standalone/gateway-python.json"
+        ));
+        let ApplyOutcome::Rejected(errors) = apply.apply(&snapshot) else {
+            panic!("a bound Python plugin must be NACKed")
+        };
+        let seen: Vec<(&str, &str)> = errors
+            .iter()
+            .map(|e| (e.code.as_str(), e.pointer.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("CAPABILITY_UNAVAILABLE", "/spec/plugins/0"),
+                ("CAPABILITY_UNAVAILABLE", "/spec/plugins/1"),
+            ]
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(
+            apply.first.lock().unwrap().is_some(),
+            "still waiting for a first snapshot"
+        );
+    }
+
     fn verified(payload: &[u8]) -> VerifiedSnapshot {
         VerifiedSnapshot {
             deployment_set_id: String::new(),
