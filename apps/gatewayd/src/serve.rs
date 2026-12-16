@@ -31,7 +31,7 @@ const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced (and a managed node sends in
 /// `Hello`).
-pub(crate) const CAPABILITIES: [&str; 16] = [
+pub(crate) const CAPABILITIES: [&str; 17] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -48,6 +48,7 @@ pub(crate) const CAPABILITIES: [&str; 16] = [
     "client_ip",
     "ip_access",
     "cors",
+    "route_filters",
 ];
 
 /// Access log queue length; entries beyond it are dropped and counted.
