@@ -40,6 +40,8 @@ API_PREFIX = "/api/v1"
 READ_TIMEOUT_SECONDS = 10.0
 WRITE_TIMEOUT_SECONDS = 20.0
 REACHABLE_TIMEOUT_SECONDS = 3.0
+# `/health/ready` is public: the control plane's answer is shared by everyone who asks within this long.
+REACHABLE_CACHE_SECONDS = 3.0
 # The whole request body must arrive within this long: it is read while one of the session's six slots
 # is held, so a client that sends it one byte a minute must not keep the slot.
 BODY_READ_SECONDS = 30.0
@@ -228,6 +230,9 @@ class ControlPlane:
             timeout=httpx2.Timeout(WRITE_TIMEOUT_SECONDS), limits=httpx2.Limits(max_connections=GLOBAL_LIMIT),
         )
         self._in_flight = 0
+        self._probe: asyncio.Future[bool] | None = None
+        self._reached = False
+        self._reached_at: float | None = None
         self._idp_down_until: weakref.WeakKeyDictionary[Session, float] = weakref.WeakKeyDictionary()
 
     async def close(self) -> None:
@@ -235,13 +240,26 @@ class ControlPlane:
 
     async def reachable(self) -> bool:
         """True when the control plane answers its own `/health/live`. Never raises; not counted against
-        the in-flight limits (a health probe must not be starved by users, nor starve them)."""
+        the in-flight limits. The readiness URL is public, so the answer (either way) is kept for 3 s and
+        callers that arrive while a probe runs share it: a flood of probes costs one call, not a pool."""
+        now = self._clock()
+        if self._reached_at is not None and 0 <= now - self._reached_at < REACHABLE_CACHE_SECONDS:
+            return self._reached
+        if self._probe is None:
+            self._probe = asyncio.ensure_future(self._probe_once())
+        return await asyncio.shield(self._probe)  # a waiter that is cancelled leaves the probe to the others
+
+    async def _probe_once(self) -> bool:
         try:
             async with asyncio.timeout(REACHABLE_TIMEOUT_SECONDS):
                 async with self._http.stream("GET", self._base + "/health/live", headers={"Accept": "application/json"}) as response:
-                    return response.status_code == 200
+                    reached = response.status_code == 200
         except Exception:  # noqa: BLE001 - refused, TLS failure, timeout, reset: all "not reachable"
-            return False
+            reached = False
+        finally:
+            self._probe = None
+        self._reached, self._reached_at = reached, self._clock()
+        return reached
 
     # --- the one entry point -----------------------------------------------------------------------
 

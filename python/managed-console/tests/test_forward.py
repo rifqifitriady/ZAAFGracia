@@ -995,6 +995,59 @@ def test_a_control_plane_that_does_not_answer_live_is_not_reachable(stack: Stack
     assert asyncio.run(stack.plane.reachable()) is False
 
 
+def test_a_burst_of_probes_makes_one_call(stack: Stack) -> None:
+    """The readiness URL is public: however many ask at once, the control plane (and the shared pool) sees one probe."""
+    stack.cp.on("GET", "/health/live", 200, {"status": "live"})
+
+    async def run() -> list[bool]:
+        stack.cp.gate = asyncio.Event()
+        tasks = [asyncio.create_task(stack.plane.reachable()) for _ in range(20)]
+        for _ in range(200_000):
+            if stack.cp.entered >= 1:
+                break
+            await asyncio.sleep(0)
+        else:
+            raise AssertionError("the probe never started")
+        for _ in range(100):  # a second probe, if one were started, would have arrived by now
+            await asyncio.sleep(0)
+        stack.cp.gate.set()
+        return list(await asyncio.gather(*tasks))
+
+    assert asyncio.run(run()) == [True] * 20
+    assert len(stack.cp.calls) == 1
+
+
+def test_the_probe_result_is_kept_for_three_seconds_failures_included(stack: Stack) -> None:
+    stack.cp.on("GET", "/health/live", 500, {})
+    assert asyncio.run(stack.plane.reachable()) is False
+    stack.cp.on("GET", "/health/live", 200, {"status": "live"})
+    stack.clock.advance(2.9)
+    assert asyncio.run(stack.plane.reachable()) is False and len(stack.cp.calls) == 1  # still the old answer, no new call
+    stack.clock.advance(0.1)
+    assert asyncio.run(stack.plane.reachable()) is True and len(stack.cp.calls) == 2
+    stack.clock.advance(-10)  # a clock that steps back never serves a stale answer for long
+    assert asyncio.run(stack.plane.reachable()) is True and len(stack.cp.calls) == 3
+
+
+def test_a_waiter_that_gives_up_does_not_stop_the_probe_for_the_others(stack: Stack) -> None:
+    stack.cp.on("GET", "/health/live", 200, {"status": "live"})
+
+    async def run() -> tuple[bool, bool]:
+        stack.cp.gate = asyncio.Event()
+        first = asyncio.create_task(stack.plane.reachable())
+        second = asyncio.create_task(stack.plane.reachable())
+        while stack.cp.entered < 1:
+            await asyncio.sleep(0)
+        first.cancel()
+        await asyncio.sleep(0)
+        assert first.cancelled()
+        stack.cp.gate.set()
+        return await second, first.cancelled()
+
+    assert asyncio.run(run()) == (True, True)
+    assert len(stack.cp.calls) == 1
+
+
 def test_reachable_is_false_when_the_connection_fails_or_hangs(idp: FakeIdp, clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ConnectError("refused")

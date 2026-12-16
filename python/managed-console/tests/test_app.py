@@ -688,14 +688,26 @@ def test_health(console: Console) -> None:
     down = probe.get("/health/ready")
     assert down.status_code == 503 and down.json() == {"status": "not_ready", "reasons": ["idp_unavailable"]}
     console.cp.scripted.clear()
+    console.clock.advance(3)  # the control plane's answer is kept for 3 s
     both = probe.get("/health/ready")
     assert both.status_code == 503 and both.json()["reasons"] == ["idp_unavailable", "control_plane_unreachable"]
     console.idp.available = True
     console.services.oidc._last_attempt = None  # noqa: SLF001
     console.services.oidc._keys_at = None  # noqa: SLF001
+    console.clock.advance(3)
     only = probe.get("/health/ready")
     assert only.status_code == 503 and only.json() == {"status": "not_ready", "reasons": ["control_plane_unreachable"]}
     assert console.cp.calls[-1].headers.get("authorization") is None, "readiness never sends a token"
+
+
+def test_readiness_asks_the_control_plane_once_in_three_seconds(console: Console) -> None:
+    probe = TestClient(console.client.app, base_url="https://10.0.0.5:8480")
+    console.cp.on("GET", "/health/live", 200, {"status": "live"})
+    for _ in range(10):
+        assert probe.get("/health/ready").status_code == 200
+    assert len(console.cp.calls) == 1
+    console.clock.advance(3)
+    assert probe.get("/health/ready").status_code == 200 and len(console.cp.calls) == 2
 
 
 def test_the_spa_is_served_on_the_same_origin_and_the_api_never_falls_back_to_it(console: Console) -> None:
