@@ -43,6 +43,17 @@ def test_check_reports_rust_errors_with_pointers(gatewayd_bin: Path, example: di
     ][0].items()
 
 
+def test_check_reports_a_protected_filter_header_at_its_pointer(gatewayd_bin: Path, example: dict) -> None:
+    """E1b: the Rust pointer into `filters` is what the console shows on the table row."""
+    example["spec"]["routes"][0]["filters"] = [
+        {"type": "request_header_modifier", "set": [{"name": "host", "value": "evil.example"}]}
+    ]
+    result = run(GatewaydRunner(gatewayd_bin).check(example))
+    assert result.exit_code == 1
+    assert result.payload["errors"][0]["pointer"] == "/spec/routes/0/filters/0/set/0/name"
+    assert "managed by the gateway" in result.payload["errors"][0]["message"]
+
+
 def test_explain_matches_the_example_route(gatewayd_bin: Path, example: dict) -> None:
     result = run(GatewaydRunner(gatewayd_bin).explain(example, ECHO_REQUEST))
     assert result.exit_code == 0
