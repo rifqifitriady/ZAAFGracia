@@ -27,7 +27,7 @@ from urllib.parse import quote, urlencode
 from uuid import UUID
 
 import httpx2
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 
 from zaaf_console_managed.logs import log
@@ -293,6 +293,8 @@ class ControlPlane:
                         raise Problem(413, "request_invalid", "The request body is larger than 4 MiB.")
         except TimeoutError:
             raise Problem(408, "request_invalid", "The request body did not arrive in time.") from None
+        except ClientDisconnect:  # nobody is left to read the answer; end it as an ordinary refusal
+            raise Problem(400, "request_invalid", "The request body was not completed.") from None
         return bytes(body)
 
     # --- tokens --------------------------------------------------------------------------------------

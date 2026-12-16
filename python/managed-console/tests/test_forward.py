@@ -445,6 +445,43 @@ def test_the_forwarder_caps_the_request_body_on_its_own(bare: Stack) -> None:
     assert bare.session.in_flight == 0 and bare.plane._in_flight == 0, "a refused body gives its slot back"  # noqa: SLF001
 
 
+@pytest.mark.parametrize("through_middleware", [False, True])
+def test_a_client_that_leaves_during_the_body_is_not_a_server_error(
+    stack: Stack, bare: Stack, through_middleware: bool, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The reader is gone, so the answer goes nowhere; what matters is no 500, no `unhandled_exception`, no leaked slot."""
+    target = stack if through_middleware else bare
+    reads = 0
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "https", "server": ("console.example.com", 443),
+        "path": f"/api/managed/sets/{SET}/echo", "raw_path": f"/api/managed/sets/{SET}/echo".encode(), "query_string": b"", "root_path": "",
+        "headers": [(b"host", b"console.example.com"), (b"content-type", b"application/json"), (b"origin", ORIGIN.encode()),
+                    (b"x-zaaf-console", b"1")], "state": {},
+    }
+
+    async def receive() -> dict[str, Any]:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return {"type": "http.request", "body": b"{", "more_body": True}
+        return {"type": "http.disconnect"}
+
+    sent: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    capfd.readouterr()
+    asyncio.run(target.app(scope, receive, send))
+    assert sent[0]["status"] == 400 and json.loads(sent[1]["body"])["code"] == "request_invalid"
+    assert target.cp.calls == [] and target.session.in_flight == 0 and target.plane._in_flight == 0  # noqa: SLF001
+    logs = capfd.readouterr().err
+    assert "unhandled_exception" not in logs
+    if through_middleware:
+        (line,) = [json.loads(text) for text in logs.strip().splitlines()]
+        assert line["event"] == "request" and line["status"] == 400
+
+
 def test_a_body_that_never_arrives_is_408_and_gives_its_slot_back(bare: Stack, monkeypatch: pytest.MonkeyPatch) -> None:
     """A slow uploader holds one of its session's slots while the body is read: the read has a deadline."""
     monkeypatch.setattr(forward, "BODY_READ_SECONDS", 0.05)
