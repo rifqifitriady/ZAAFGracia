@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import itertools
+import json
 import stat
 import threading
 import time
@@ -17,7 +18,7 @@ import httpx2
 import psycopg
 import psycopg.sql
 import pytest
-from conftest import create_set, example_document, execute, publish, put_draft, rows, run_app, validate
+from conftest import create_set, example_document, execute, publish, put_draft, register_node, rows, run_app, validate
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -78,8 +79,9 @@ def test_publish_creates_generation_1(client: TestClient, roles: dict[str, dict[
     assert revision["document"] == variant(1) and revision["generation"] == 1
     assert rows(database, "SELECT document FROM revisions") == [(canonical_bytes(variant(1)),)]
     assert rows(database, "SELECT set_id::text, generation, delivered_at FROM outbox") == [(set_id, 1, None)]
+    [(rollout_id,)] = rows(database, "SELECT id::text FROM rollouts")
     assert rows(database, "SELECT result, details FROM audit_log WHERE action = 'revision.publish'") == [
-        ("ok", {"draft_version": version, "content_sha256": sha, "generation": 1})
+        ("ok", {"draft_version": version, "content_sha256": sha, "generation": 1, "rollout_id": rollout_id, "rollout_mode": "immediate"})
     ]
     assert client.get(f"/api/v1/deployment-sets/{set_id}", headers=roles["editor"]).json()["generation"] == 1
 
@@ -231,10 +233,11 @@ def test_refusals_are_audited_with_their_code(client: TestClient, roles: dict[st
     assert publish(client, roles["publisher"], set_id, 0, version + 1).status_code == 412
     assert publish(client, roles["publisher"], set_id, 0, version).status_code == 201
     assert publish(client, roles["publisher"], set_id, 1, version).status_code == 409
+    [(rollout_id,)] = rows(database, "SELECT id::text FROM rollouts")
     assert rows(database, "SELECT result, details FROM audit_log WHERE action = 'revision.publish' ORDER BY id") == [
         ("conflict", {"draft_version": version, "problem_code": "generation_conflict"}),
         ("conflict", {"draft_version": version + 1, "problem_code": "version_conflict"}),
-        ("ok", {"draft_version": version, "content_sha256": sha, "generation": 1}),
+        ("ok", {"draft_version": version, "content_sha256": sha, "generation": 1, "rollout_id": rollout_id, "rollout_mode": "immediate"}),
         ("conflict", {"draft_version": version, "content_sha256": sha, "problem_code": "no_changes"}),
     ]
 
@@ -255,7 +258,8 @@ def test_a_revision_is_the_exact_published_bytes(client: TestClient, roles: dict
     set_id = create_set(client, roles["admin"])
     version = ready_draft(client, roles, set_id, variant(1), 0)
     body = publish(client, roles["publisher"], set_id, 0, version).json()
-    assert set(body) == {"set_id", "generation", "content_sha256", "draft_version", "published_by", "published_at"}
+    assert set(body) == {"set_id", "generation", "content_sha256", "draft_version", "published_by", "published_at", "kind", "rollback_of",
+                         "max_stale_seconds", "rollout"}
     assert body["published_at"].endswith("Z")
     [(document, sha)] = rows(database, "SELECT document, content_sha256 FROM revisions")
     assert sha.hex() == body["content_sha256"] == sha256_hex(document)
@@ -466,8 +470,9 @@ def hold_the_set_row(dsn: str, set_id: str, strength: str = "NO KEY UPDATE") -> 
 
 def nothing_was_published(database: str) -> bool:
     counts = rows(database, """SELECT (SELECT count(*) FROM revisions), (SELECT count(*) FROM outbox),
-                                      (SELECT count(*) FROM audit_log WHERE action = 'revision.publish' AND result = 'ok')""")
-    return counts == [(0, 0, 0)]
+                                      (SELECT count(*) FROM audit_log WHERE action = 'revision.publish' AND result = 'ok'),
+                                      (SELECT count(*) FROM rollouts)""")
+    return counts == [(0, 0, 0, 0)]
 
 
 def test_a_set_locked_for_5_seconds_is_set_busy(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
@@ -766,3 +771,129 @@ def test_the_outbox_keeps_its_rows(client: TestClient, roles: dict[str, dict[str
         with pytest.raises(psycopg.errors.RestrictViolation):
             rows(database, statement)
     assert rows(database, "SELECT count(*) FROM outbox") == [(1,)]
+
+
+# --- C3: every publish creates a rollout (C3 spec §4.2, §7.2) ------------------------------------
+
+
+def publish_with(client: TestClient, headers: dict[str, str], set_id: str, generation: int, version: int, mode: str) -> httpx2.Response:
+    return client.post(
+        f"/api/v1/deployment-sets/{set_id}/publish",
+        json={"draft_version": version, "rollout": {"mode": mode}},
+        headers={**headers, "If-Match": f'"{generation}"'},
+    )
+
+
+def canaries(database: str, set_id: str, *node_ids: str) -> None:
+    for node_id in node_ids:
+        register_node(database, node_id, set_id)
+    execute(database, "UPDATE node_identities SET canary = true WHERE node_id = ANY(%s)", (list(node_ids),))
+
+
+def rollout_rows(database: str) -> list[tuple[Any, ...]]:
+    return rows(database, """SELECT target_generation, baseline_generation, mode, state, cohort, soak_seconds, created_by, promoted_by,
+                                    promoted_at IS NOT NULL, ended_at IS NOT NULL, version FROM rollouts ORDER BY target_generation""")
+
+
+def test_a_set_with_no_canary_node_rolls_out_at_once(
+    client: TestClient, roles: dict[str, dict[str, str]], database: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    set_id = create_set(client, roles["admin"])
+    register_node(database, "edge-1", set_id)
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    response = publish(client, roles["publisher"], set_id, 0, version)
+    assert response.status_code == 201, response.text
+    body = response.json()
+    [(rollout_id,)] = rows(database, "SELECT id::text FROM rollouts")
+    assert body["rollout"] == {"id": rollout_id, "mode": "immediate", "state": "promoted", "cohort_size": 0, "soak_seconds": 300}
+    assert (body["kind"], body["rollback_of"], body["max_stale_seconds"]) == ("publish", None, None)
+    assert rollout_rows(database) == [(1, None, "immediate", "promoted", [], 300, "pub", "pub", True, True, 1)]
+    [created] = [json.loads(line) for line in capsys.readouterr().err.splitlines() if '"rollout_created"' in line]
+    assert {k: created[k] for k in ("set_id", "rollout_id", "mode", "state", "target_generation", "cohort_size")} == {
+        "set_id": set_id, "rollout_id": rollout_id, "mode": "immediate", "state": "promoted", "target_generation": 1, "cohort_size": 0,
+    }
+
+
+def test_canary_nodes_open_a_canary_rollout_with_the_policy_soak_and_limit(
+    client: TestClient, roles: dict[str, dict[str, str]], database: str
+) -> None:
+    set_id = create_set(client, roles["admin"])
+    canaries(database, set_id, "edge-c")
+    register_node(database, "edge-1", set_id)
+    policy = client.put(f"/api/v1/deployment-sets/{set_id}/policy", json={"canary_soak_seconds": 5, "max_stale_seconds": 1800},
+                        headers={**roles["admin"], "If-Match": '"0"'})
+    assert policy.status_code == 200, policy.text
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    body = publish(client, roles["publisher"], set_id, 0, version).json()
+    assert {k: body["rollout"][k] for k in ("mode", "state", "cohort_size", "soak_seconds")} == {
+        "mode": "canary", "state": "canary", "cohort_size": 1, "soak_seconds": 5,
+    }
+    assert body["max_stale_seconds"] == 1800
+    assert rollout_rows(database) == [(1, None, "canary", "canary", ["edge-c"], 5, "pub", None, False, False, 1)]
+    listed = client.get(f"/api/v1/deployment-sets/{set_id}/revisions", headers=roles["editor"]).json()["items"]
+    assert [(r["kind"], r["rollback_of"], r["max_stale_seconds"]) for r in listed] == [("publish", None, 1800)]
+    one = client.get(f"/api/v1/deployment-sets/{set_id}/revisions/1", headers=roles["editor"]).json()
+    assert (one["kind"], one["rollback_of"], one["max_stale_seconds"]) == ("publish", None, 1800)
+
+
+def test_a_newer_publish_supersedes_the_open_rollout_and_keeps_its_cohort(
+    client: TestClient, roles: dict[str, dict[str, str]], database: str
+) -> None:
+    set_id = create_set(client, roles["admin"])
+    canaries(database, set_id, "edge-c")
+    register_node(database, "edge-1", set_id)
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    first = publish(client, roles["publisher"], set_id, 0, version).json()["rollout"]
+    # Unflagged during the open rollout: still in the next cohort, so it is never sent a lower revision.
+    execute(database, "UPDATE node_identities SET canary = false WHERE node_id = 'edge-c'")
+    version = ready_draft(client, roles, set_id, variant(2), version)
+    second = publish(client, roles["publisher"], set_id, 1, version).json()["rollout"]
+    assert (second["mode"], second["state"], second["cohort_size"]) == ("canary", "canary", 1)
+    version = ready_draft(client, roles, set_id, variant(3), version)
+    third = publish_with(client, roles["admin"], set_id, 2, version, "immediate").json()["rollout"]
+    assert (third["mode"], third["state"]) == ("immediate", "promoted")
+    canaries(database, set_id, "edge-d")
+    version = ready_draft(client, roles, set_id, variant(4), version)
+    fourth = publish(client, roles["publisher"], set_id, 3, version).json()["rollout"]
+    assert (fourth["state"], fourth["cohort_size"]) == ("canary", 1)
+    assert rows(database, "SELECT target_generation, baseline_generation, state, cohort, version, ended_at IS NOT NULL FROM rollouts ORDER BY 1") == [
+        (1, None, "superseded", ["edge-c"], 2, True),
+        (2, None, "superseded", ["edge-c"], 2, True),
+        (3, None, "promoted", [], 1, True),
+        (4, 3, "canary", ["edge-d"], 1, False),
+    ]
+    details = [d for (d,) in rows(database, "SELECT details FROM audit_log WHERE action = 'revision.publish' AND result = 'ok' ORDER BY id")]
+    assert [d.get("superseded_rollout_id") for d in details] == [None, first["id"], second["id"], None]
+    assert [d["rollout_id"] for d in details] == [first["id"], second["id"], third["id"], fourth["id"]]
+    assert [d["rollout_mode"] for d in details] == ["canary", "canary", "immediate", "canary"]
+
+
+def test_immediate_needs_admin(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
+    set_id = create_set(client, roles["admin"])
+    canaries(database, set_id, "edge-c")
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    denied = publish_with(client, roles["publisher"], set_id, 0, version, "immediate")
+    assert (denied.status_code, denied.json()["code"], denied.json()["required_role"]) == (403, "forbidden", "admin")
+    assert rows(database, "SELECT actor, role, result, details FROM audit_log WHERE action = 'revision.publish'") == [
+        ("pub", "publisher", "denied", {"draft_version": version, "rollout_mode": "immediate", "problem_code": "forbidden"})
+    ]
+    assert nothing_was_published(database)
+    explicit_canary = publish_with(client, roles["publisher"], set_id, 0, version, "canary")
+    assert (explicit_canary.status_code, explicit_canary.json()["rollout"]["mode"]) == (201, "canary")
+    version = ready_draft(client, roles, set_id, variant(2), version)
+    allowed = publish_with(client, roles["admin"], set_id, 1, version, "immediate")
+    assert (allowed.status_code, allowed.json()["rollout"]["mode"], allowed.json()["rollout"]["state"]) == (201, "immediate", "promoted")
+    assert rows(database, "SELECT target_generation, state FROM rollouts ORDER BY 1") == [(1, "superseded"), (2, "promoted")]
+
+
+@pytest.mark.parametrize(
+    ("rollout", "pointer"),
+    [({"mode": "fast"}, "/rollout/mode"), ({"mode": "canary", "percent": 10}, "/rollout/percent"), ("immediate", "/rollout")],
+)
+def test_the_rollout_option_is_strict(client: TestClient, roles: dict[str, dict[str, str]], rollout: Any, pointer: str) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = ready_draft(client, roles, set_id, variant(1), 0)
+    response = client.post(f"/api/v1/deployment-sets/{set_id}/publish", json={"draft_version": version, "rollout": rollout},
+                           headers={**roles["admin"], "If-Match": '"0"'})
+    assert (response.status_code, response.json()["code"]) == (422, "request_invalid")
+    assert [e["pointer"] for e in response.json()["errors"]] == [pointer]

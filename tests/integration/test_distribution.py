@@ -228,7 +228,8 @@ def test_mixed_capabilities(
     node = start_node()
     lacking = fake_nodes("edge-2", capabilities=("routing", "managed", "reload"))
     wait_for(lambda: cp.nodes(set_id)["summary"]["connected"] == 2, 15, "two connected nodes")
-    assert set(NAMES) <= set(node.status()["capabilities"])
+    # `managed_staleness` comes with the node side of C3 (C3b); until then gatewayd does not list it.
+    assert set(NAMES) - {"managed_staleness"} <= set(node.status()["capabilities"])
     port = free_port()
     lua = json.loads((REPO / "examples" / "standalone" / "gateway-lua.json").read_text())
     config = document(port, node.socket, [backend("echo-a", echo("echo-a").address)])

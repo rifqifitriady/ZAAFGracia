@@ -122,7 +122,8 @@ jobs:
           ZAAF_E2E_LOGS: ${{ runner.temp }}/e2e-logs
         run: |
           python/control-plane/.venv/bin/python -m pip install --disable-pip-version-check -r tests/integration/requirements.txt
-          python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py
+          python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py \
+            tests/integration/test_rollout.py
       - name: Upload end-to-end logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

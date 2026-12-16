@@ -1,5 +1,6 @@
 """`node_status` writes (C2 spec §7.4): on accept, on send, on ApplyResult, on close, and one
-`last_seen_at` statement for every open stream every 30 s.
+`last_seen_at` statement for every open stream every 30 s. C3 (§9): accept writes only while the
+node is still registered to the stream's set (review L1) and resets the compatibility (review N-6).
 
 `SEEN_FLUSH_SECONDS` is read at use time, so tests can shorten it."""
 
@@ -8,7 +9,7 @@ from __future__ import annotations
 import psycopg
 
 from gateway_control.distributor.sessions import Session, errors_of, revision_of
-from gateway_control.distributor.snapshots import SetSnapshot
+from gateway_control.distributor.plan_cache import SetSnapshot
 from gateway_control.problems import storable_text
 from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.store import node_status as status_store
@@ -22,14 +23,16 @@ class StatusWriter:
         self.db = db
 
     async def accepted(self, session: Session) -> bool:
-        """False when the registration was deleted meanwhile (the row's foreign key). Records the
-        row's `connected_at` on the session, so `closed` never marks a newer stream disconnected."""
+        """False when the node is no longer registered to the stream's set: deleted, or moved to
+        another set, meanwhile. Records the row's `connected_at` on the session, so `closed` never
+        marks a newer stream disconnected."""
         hello = session.hello
         try:
             async with self.db.connection() as conn, conn.transaction():
-                session.connected_at = await status_store.accepted(
+                connected_at = await status_store.accepted(
                     conn,
                     session.node_id,
+                    session.set_id,
                     runtime_version=storable_text(hello.runtime_version[:64]),
                     capabilities=[storable_text(name[:64]) for name in list(hello.capabilities)[:64]],
                     payload_formats=[storable_text(name[:128]) for name in list(hello.supported_payload_formats)[:16]],
@@ -39,6 +42,9 @@ class StatusWriter:
                 )
         except psycopg.errors.ForeignKeyViolation:
             return False
+        if connected_at is None:
+            return False
+        session.connected_at = connected_at
         return True
 
     async def sent(self, session: Session, snapshot: SetSnapshot) -> None:
