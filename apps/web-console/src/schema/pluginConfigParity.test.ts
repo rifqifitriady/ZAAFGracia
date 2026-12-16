@@ -8,7 +8,7 @@ import { checkSchema } from './schemaCheck';
 // crates/gateway-config/tests/plugin_config_parity.rs, which holds `parse_config` to the `rust`
 // verdicts; this file holds the JSON Schema, through the console's own schema check, to the `schema`
 // verdicts. A case whose two verdicts differ carries the reason (JSON Schema cannot count bytes or
-// measure a serialized object, and the gateway reads an explicit null as absent).
+// measure a serialized object, and the gateway reads an explicit null as absent; the `*_null` cases pin it).
 
 type Verdict = { verdict: 'accept' } | { verdict: 'refuse'; code: string; pointer: string };
 interface Case {
@@ -49,7 +49,7 @@ const validate = ajv.compile(schema);
 describe('plugin configuration parity cases', () => {
   it('is a version 1 file with enough cases and unique ids', () => {
     expect(cases.version).toBe(1);
-    expect(all.length).toBeGreaterThanOrEqual(100);
+    expect(all.length).toBeGreaterThanOrEqual(118);
     expect(new Set(all.map((entry) => entry.id)).size).toBe(all.length);
   });
 
@@ -73,8 +73,8 @@ describe('plugin configuration parity cases', () => {
     }
     // Every case ran: the two counts add up to the file, and neither side is empty.
     expect(accepted + refused).toBe(all.length);
-    expect(accepted).toBeGreaterThanOrEqual(25);
-    expect(refused).toBeGreaterThanOrEqual(75);
+    expect(accepted).toBeGreaterThanOrEqual(32);
+    expect(refused).toBeGreaterThanOrEqual(86);
   });
 
   it('agrees with the bare Ajv verdict, so the console filter hides no refusal', () => {
@@ -90,7 +90,7 @@ describe('plugin configuration parity cases', () => {
       const differ = entry.schema.verdict !== entry.rust.verdict;
       expect(differ, `${entry.id}: divergence and verdicts disagree`).toBe(Boolean(entry.divergence));
     }
-    expect(divergent.length).toBeGreaterThanOrEqual(10);
+    expect(divergent.length).toBeGreaterThanOrEqual(13);
     const side = (id: string) => {
       const entry = all.find((candidate) => candidate.id === id);
       if (!entry) throw new Error(`case ${id} is missing`);
@@ -105,7 +105,7 @@ describe('plugin configuration parity cases', () => {
     ]) {
       expect(side(id), id).toEqual(['accept', 'refuse']);
     }
-    // ... and the stricter side where the gateway has always read an explicit null as absent.
+    // ... and the stricter side where the gateway reads an explicit null as absent.
     for (const id of ['circuit_null', 'deadline_ms_null', 'peer_uid_null']) {
       expect(side(id), id).toEqual(['refuse', 'accept']);
     }

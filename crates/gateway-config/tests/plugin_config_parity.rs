@@ -4,7 +4,7 @@
 //! JSON Schema must give and the verdict `parse_config` must give. The console reads the same file
 //! (`apps/web-console/src/schema/pluginConfigParity.test.ts`). Where the two verdicts differ the
 //! case says why: JSON Schema cannot count bytes or measure a serialized object, and the gateway
-//! has always read an explicit `null` on an optional field as absent.
+//! reads an explicit `null` on an optional field as absent (the `*_null` cases pin it).
 
 use gateway_config::parse_config;
 use serde_json::Value;
@@ -51,7 +51,7 @@ fn parse_config_gives_every_case_its_verdict() {
     let file = cases_file();
     assert_eq!(file["version"], 1);
     let cases = file["cases"].as_array().unwrap();
-    assert!(cases.len() >= 100, "only {} cases", cases.len());
+    assert!(cases.len() >= 118, "only {} cases", cases.len());
     let mut seen = HashSet::new();
     let (mut accepted, mut refused) = (0, 0);
     for case in cases {
@@ -82,8 +82,8 @@ fn parse_config_gives_every_case_its_verdict() {
     }
     // Every case ran: the two counts add up to the file, and neither side is empty.
     assert_eq!(accepted + refused, cases.len());
-    assert!(accepted >= 25, "only {accepted} accepted cases");
-    assert!(refused >= 75, "only {refused} refused cases");
+    assert!(accepted >= 33, "only {accepted} accepted cases");
+    assert!(refused >= 85, "only {refused} refused cases");
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn a_case_differs_between_schema_and_rust_only_with_a_reason() {
         }
     }
     assert!(
-        divergent.len() >= 10,
+        divergent.len() >= 13,
         "only {} divergent cases",
         divergent.len()
     );
