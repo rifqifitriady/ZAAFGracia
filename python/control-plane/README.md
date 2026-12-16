@@ -495,7 +495,7 @@ set, `If-Match`) takes both fields, audited as `deployment_set.policy_update`:
 - `max_stale_seconds`: `null` (default, no limit) or 1800 to 31536000. The limit is copied onto each
   new revision and sent with its snapshots (`Snapshot.max_stale_seconds`, with the
   `managed_staleness` capability required); a node that has heard nothing from the control plane for
-  that long stops serving the revision (C3b).
+  that long refuses new requests with 503 `config_stale` (see [the managed runbook](../../docs/runbooks/managed.md)).
 
 A change applies from the next publish or rollback. The limit is stored on each revision outside its
 content hash, so a publish or rollback succeeds when only the limit changed: after `PUT policy` with
@@ -506,11 +506,11 @@ the limit both equal the newest revision's. The new generation is an ordinary on
 cannot honour (the rollout halted `CAPABILITY_MISSING`), `PUT` the policy with `null` and publish
 again.
 
-**Between C3a and C3b.** A real `gatewayd` does not list `managed_staleness` until C3b's node work
-is merged. Setting a `max_stale_seconds` limit before then makes every real node `incompatible`
-with the next revision (it is shown with `missing_capabilities` and receives nothing; the node keeps
-serving its active config). Leave the limit `null` until the nodes run C3b. The same holds for the
-rollout gate: an `incompatible` cohort node halts the rollout.
+**Nodes without `managed_staleness`.** `gatewayd` lists `managed_staleness` since C3b (17 capability
+names). A node that does not (a C2 or older `gatewayd`) is shown `incompatible` with
+`missing_capabilities: ["managed_staleness"]` for a revision with a limit and receives nothing; it keeps
+serving its active config. An `incompatible` cohort node halts the rollout (`CAPABILITY_MISSING`): set
+the limit to `null` and publish again, or upgrade the node.
 
 ## Upgrading from C2
 
@@ -545,8 +545,9 @@ re-fans it on every pass. Do not run old and new API instances side by side.
 During a canary a node on the baseline is converged; `converged == registered` only after promotion.
 A `RESTART_REQUIRED` error means the node must be restarted to apply a listener change.
 
-The C3a end-to-end tests use fake canary nodes only. A real `gatewayd` as canary (its real
-missing-`ca_file` NACK, `RESTART_REQUIRED`, a SIGHUP reload) is not covered end to end.
+The end-to-end tests use fake canary nodes only. A real `gatewayd` as canary (its real
+missing-`ca_file` NACK, `RESTART_REQUIRED`, a SIGHUP reload) is not covered end to end; a real node runs
+the default role (readiness and promotion are, in `test_rollout.py`).
 
 ## Development and tests
 
@@ -569,8 +570,11 @@ Generated gRPC code lives in `src/gateway_control/proto/` and is checked in; aft
 end-to-end tests run a real `gatewayd --managed`, `gateway-control serve` and `distributor`:
 
 ```sh
-.venv/bin/python -m pip install -r ../../tests/integration/requirements.txt
+.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r ../../tests/integration/requirements.lock
 cd ../.. && GATEWAYD_BIN=$PWD/target/release/gatewayd \
   python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py \
-    tests/integration/test_rollout.py
+    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py
 ```
+
+`tests/integration/test_cp_outage_30min.py` runs a 30-minute outage on a schedule (`nightly.yml`); run it
+alone when you need it.

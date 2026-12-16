@@ -96,8 +96,8 @@ with bounded Lua plugins, atomic hot reload, a web console and optional Python m
 </td>
 <td valign="top">
 
-**⬡ Control plane (C1, C2)**<br>
-<sub><code>gateway-control</code>: OIDC sign-in with roles, drafts per deployment set, validation with <code>gatewayd check</code>, published revisions, an audit log and an outbox in PostgreSQL 17. Its distributor sends each revision to <code>gatewayd serve --managed</code> nodes over mTLS gRPC (C2).</sub>
+**⬡ Control plane (C1 to C3)**<br>
+<sub><code>gateway-control</code>: OIDC sign-in with roles, drafts per deployment set, validation with <code>gatewayd check</code>, published revisions, an audit log and an outbox in PostgreSQL 17. Its distributor sends each revision to <code>gatewayd serve --managed</code> nodes over mTLS gRPC (C2), canary nodes first, with rollback and an optional staleness limit (C3). A node keeps a disk cache and restarts without the control plane.</sub>
 
 </td>
 </tr>
@@ -157,7 +157,7 @@ target/release/gatewayd serve --config examples/standalone/gateway-minimal.json
 
 - **Data plane.** `gatewayd` is one Rust process on Pingora 0.9.1 that reads one native JSON configuration (`contracts/config/native-v1alpha1.schema.json`). Every request runs on the configuration generation that was current when it started.
 - **One node, managed locally.** `zaaf-console` keeps a versioned draft, validates and explains it with the real `gatewayd`, applies it through the admin socket and reads live traffic from the loopback `/metrics`.
-- **Many nodes, managed centrally.** `gateway-control` (C1) stores drafts, validation results, revisions and the audit log in PostgreSQL. Its distributor (C2) sends the newest published revision to the registered nodes of a deployment set, which run `gatewayd serve --managed` and answer ACK or NACK; see [Managed mode](docs/OPERATIONS.md#managed-mode-c2).
+- **Many nodes, managed centrally.** `gateway-control` (C1) stores drafts, validation results, revisions and the audit log in PostgreSQL. Its distributor (C2) sends the newest published revision to the registered nodes of a deployment set, canary nodes first and the others after the soak time (C3), which run `gatewayd serve --managed` and answer ACK or NACK; see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md).
 
 ## Status
 
@@ -188,6 +188,7 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | Upstream health: optional `backends[].health` with active probes (TCP or TLS connect, or HTTP `GET` with an `expected_status` range; healthy and unhealthy thresholds; one `upstream-health` thread, at most 64 probes at once) and passive outlier detection (consecutive real-traffic failures, ejection doubling up to `max_ejection_ms` with ±10 % jitter, a half-open budget), and `max_ejected_percent`. A route skips a backend with no usable endpoint and answers 503 `no_healthy_upstream` only when every backend is down. No retry is added. See [Upstream health](docs/OPERATIONS.md#upstream-health) | Implemented (E3) |
 | Client IP, IP access and CORS: listener `client_ip` (`trusted_proxies`, `X-Forwarded-For` or `Forwarded`, `max_hops`; a malformed or too long chain falls back to the peer and is counted); policy `ip_access` (IPv4 and IPv6 CIDR `allow` and `deny`, deny wins, 403 `ip_denied`); policy `cors` (exact origins or `*`, preflights answered 204 or 403 `cors_preflight_denied` by the gateway and never forwarded, CORS headers and `Vary: Origin` on every response of the route, gateway errors included). Access log `client_ip` is the resolved client, `peer_ip` the TCP peer. See [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors) | Implemented (E1a) |
 | Distribution and node enrollment (C2): `gatewayd serve --managed` receives published revisions from the control plane over one mTLS gRPC stream and answers ACK or NACK, with operator-issued node certificates, a node registry, epoch fencing and a nodes view in the Admin API. See [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [python/control-plane/README.md](python/control-plane/README.md#distributor-c2) | [Implemented (C2)](docs/OPERATIONS.md#managed-mode-c2) |
+| Rollout and offline behavior (C3): a publish reaches the canary nodes first and the other nodes after a soak (promoted automatically, halted by a NACK or by hand), rollback republishes old content as a new generation (admin), a set policy sets the soak and an optional staleness limit (503 `config_stale` and readiness `snapshot_stale` once a node has heard nothing for that long), and a node writes its last ACKed snapshot and fencing state to a private cache directory, restarts from it while the control plane is down, confines the paths a document names to `files.allowed_roots`, and serves a plain-HTTP readiness endpoint (`health.address`). See [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md) | [Implemented (C3)](docs/runbooks/managed.md) |
 
 ## Roadmap
 
@@ -199,7 +200,8 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | Upstream health | E3 active and passive health checks, ejection, circuit breaker | Implemented (E3): see [Upstream health](docs/OPERATIONS.md#upstream-health) |
 | Edge policies | E1a client IP, IP access and CORS · E1b route filters and version routing | E1a implemented: see [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors); E1b planned |
 | Distribution | C2 mTLS snapshot distribution and node enrollment | Implemented (C2): see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) |
-| Next | C3 rollout, rollback, secrets and offline restart · E1b route filters and version routing | Planned in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) |
+| Rollout and offline | C3 canary rollout, rollback, control-plane outage, offline restart from the disk cache, staleness limit | Implemented (C3): see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md) |
+| Next | E1b route filters and version routing · E2 secrets | Planned in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) |
 
 ## Build
 
@@ -277,13 +279,16 @@ scripts/check-tls-backend.sh
 cargo run --locked -p proto-gen && git diff --exit-code -- crates/gateway-distribution/src/proto
 ```
 
-The two managed-mode end-to-end files need the control plane and PostgreSQL 17 (`initdb` from `PG_BIN` or `PATH`, or a server in `GATEWAY_CONTROL_TEST_DSN`). They run in the control-plane venv, as in `control-plane.yml` (details in [python/control-plane/README.md](python/control-plane/README.md#development-and-tests)):
+The managed-mode end-to-end files (`test_distribution.py`, `test_fencing.py`, `test_rollout.py`, `test_cp_outage.py`, `test_secret_bootstrap.py`) need the control plane and PostgreSQL 17 (`initdb` from `PG_BIN` or `PATH`, or a server in `GATEWAY_CONTROL_TEST_DSN`). They run in the control-plane venv, as in `control-plane.yml` (details in [python/control-plane/README.md](python/control-plane/README.md#development-and-tests)):
 
 ```sh
-python/control-plane/.venv/bin/python -m pip install -r tests/integration/requirements.txt
+python/control-plane/.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r tests/integration/requirements.lock
 PG_BIN="$(brew --prefix postgresql@17)/bin" GATEWAYD_BIN="$PWD/target/release/gatewayd" \
-  python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py
+  python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py \
+    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py
 ```
+
+`tests/integration/test_cp_outage_30min.py` (a 30-minute control-plane outage, also run by the nightly workflow) is not part of that list: run it alone, or any bare `pytest tests/integration` takes more than 35 minutes longer.
 
 `tests/performance/baseline.py` runs the NFR-02/03 profile: a constant request rate (default 1000 requests/s for 900 s over 100 routes) against one local echo upstream through `gatewayd serve`. It needs the release binary, the packages in `tests/integration/requirements.txt` and the load generator [`oha`](https://github.com/hatoo/oha) on `PATH` (or `--oha PATH`):
 

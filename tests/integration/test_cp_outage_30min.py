@@ -101,6 +101,9 @@ def test_a_thirty_minute_outage(cp: ControlPlane, ca: TestCa, echo: Any) -> None
             finally:
                 jwks.stop()
     samples = [s for s in timeline if "a_static" in s]
+    # Checked first: a host that went to sleep (a laptop on battery) cannot prove the limit, and
+    # the failures below would only look like a node bug. Run it under `caffeinate -i` on macOS.
+    assert all(s["slept"] < 5 for s in samples), "the host slept during the outage; keep it awake and run again"
     assert all(s["a_static"] == 200 and s["a_jwt"] == 200 and s["a_ready"] == 200 for s in samples)
     before = [s for s in samples if s["b_since_contact"] < LIMIT - 10]
     after = [s for s in samples if s["b_since_contact"] >= LIMIT + 15]
@@ -146,13 +149,19 @@ def run_outage(
     cp.publish(set_a, doc_a)
     cp.publish(set_b, document(port_b, b.socket, [backend("echo-b", echo("echo-b").address)]))
     wait_for(lambda: a.ready()[0] == 200 and b.ready()[0] == 200, 60, "both nodes ready")
-    assert b.managed()["staleness"]["max_stale_seconds"] == LIMIT
+    # The limit is set by the client thread right after the apply, a moment after the listener
+    # serves: wait for it instead of reading it at the first ready.
+    wait_for(lambda: b.managed()["staleness"]["max_stale_seconds"] == LIMIT, 10, "the staleness limit")
     token = key.token(exp=int(time.time()) + OUTAGE_SECONDS + 600)
     contact_b = b.managed()["staleness"]["last_contact_at_ms"] / 1000
     cp.halt()
     down_at = time.time()
+    down_mono = time.monotonic()
     while time.time() - down_at < OUTAGE_SECONDS:
         now = time.time()
+        # The node counts the limit on the monotonic clock, which does not run while the host
+        # sleeps; a host that slept makes wall time and node time disagree. `slept` is the
+        # difference (about 0 on a host that stayed awake).
         timeline.append({
             "t": round(now - down_at, 1),
             "a_static": sample(port_a, "/api/x"),
@@ -161,6 +170,7 @@ def run_outage(
             "b_static": sample(port_b, "/api/x"),
             "b_ready": b.ready()[0],
             "b_since_contact": round(now - contact_b, 1),
+            "slept": round((now - down_at) - (time.monotonic() - down_mono), 1),
             "b_body_ok": stale_body_ok(port_b) if now - contact_b >= LIMIT else None,
         })
         time.sleep(max(0.0, SAMPLE_SECONDS - (time.time() - now)))

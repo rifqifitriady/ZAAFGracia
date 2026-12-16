@@ -489,3 +489,35 @@ def test_a_rollback_reaches_every_node_at_once_and_no_secret_leaks(
     for place, text in places.items():
         assert secret not in text, place
         assert key_pem not in text and "PRIVATE KEY" not in text, place
+
+
+def test_default_nodes_are_unready_on_the_readiness_endpoint_until_promotion(
+    cp: ControlPlane, start_node: Callable[..., ManagedNode], fake_nodes: Callable[..., FakeNode], echo: Any
+) -> None:
+    """C3 spec §16.1, §10.7: first publish on a fresh set with a canary. A default node binds no
+    traffic listener, and its admin socket and the plain-HTTP readiness endpoint (`health.address`)
+    both answer 503 `no_snapshot`, while `/health/live` stays 200; after the promotion both turn
+    ready and the listener serves."""
+    set_id = cp.create_set("first-canary")
+    register(cp, "edge-1", set_id)
+    register(cp, "edge-c", set_id, canary=True)
+    set_policy(cp, set_id, 3)
+    node = start_node()
+    canary = fake_nodes("edge-c")
+    wait_for(lambda: cp.nodes(set_id)["summary"]["connected"] == 2, 15, "both nodes connected")
+    port = free_port()
+    published(cp, set_id, document(port, node.socket, [backend("echo-a", echo("echo-a").address)]))
+    target = canary.snapshot(timeout=5)
+    time.sleep(1.0)  # a window for a wrong offer to arrive, not a synchronization
+    unready = (503, {"ready": False, "reasons": ["no_snapshot"]})
+    assert node.ready() == unready
+    assert node.request("GET", "/health/ready") == unready
+    live = httpx.get(f"http://{node.health_address}/health/live", timeout=5)
+    assert (live.status_code, live.json()) == (200, {"live": True})
+    assert refuses(port), "no listener before the promotion"
+    canary.send(apply_result("edge-c", target))
+    # Soak 3 s, the monitor's 5 s tick, delivery, then the first prepare and listener readiness.
+    wait_for(lambda: node.ready()[0] == 200, 3 + 5 + 7 + 35, "promoted and ready")
+    assert node.ready() == (200, {"ready": True})
+    assert node.request("GET", "/health/ready")[0] == 200
+    assert upstream(port) == "echo-a"

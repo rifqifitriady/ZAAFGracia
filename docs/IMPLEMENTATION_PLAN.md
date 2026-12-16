@@ -211,10 +211,10 @@ fn path_prefix_obeys_segment_boundary() {
 
 **Consumes:** C2. **Produces:** canary rollout, node generation inventory, rollback generation baru dan policy staleness.
 
-- [ ] Uji canary NACK tidak lanjut ke semua node; node yang belum siap tidak masuk trafik.
-- [ ] Matikan CP 30 menit; uji static route dan credential freshness secara terpisah dengan clock-controlled tests.
-- [ ] Restart DP ketika CP putus, dengan dan tanpa mounted secret bootstrap (identity dan file TLS); readiness harus sesuai kontrak, tidak menyajikan listener TLS palsu.
-- [ ] Uji rollback konten lama memakai generation baru; jalankan E2E dan breakpoint `feat: harden managed rollout and offline behavior`.
+- [x] Uji canary NACK tidak lanjut ke semua node; node yang belum siap tidak masuk trafik.
+- [x] Matikan CP 30 menit; uji static route dan credential freshness secara terpisah dengan clock-controlled tests.
+- [x] Restart DP ketika CP putus, dengan dan tanpa mounted secret bootstrap (identity dan file TLS); readiness harus sesuai kontrak, tidak menyajikan listener TLS palsu.
+- [x] Uji rollback konten lama memakai generation baru; jalankan E2E dan breakpoint `feat: harden managed rollout and offline behavior`.
 
 ### C4 — Python external plugin opt-in
 

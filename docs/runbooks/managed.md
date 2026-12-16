@@ -7,7 +7,7 @@ A managed node runs `gatewayd serve --managed BOOTSTRAP` and takes its routes an
 - **Control plane.** The Admin API (`gateway-control serve`) and the distributor (`gateway-control distributor`) of the same release, on PostgreSQL 17, with the schema at the latest migration (`gateway-control migrate --config FILE --check` exits 0).
 - **Two CAs.** One CA issues node certificates (the distributor's `client_ca_file`), another issues the distributor's server certificate (each node's `identity.ca_file`). A node certificate must never be usable as a server certificate for the distributor, and the reverse; separate CAs guarantee that while the code does not check extended key usage (review I3, deferred to E9).
 - **Node certificates of at most 30 days**, with exactly one URI SAN `zaaf://node/<node-id>` (`^[a-z0-9][a-z0-9-]{0,62}$`). There is no revocation list: deleting a registration closes the node's stream, and a stolen certificate works until it expires.
-- **Roles.** Registering a node needs a global admin; marking canaries, the set policy, forced promotion and `immediate` publishes need an admin of the set; publish, rollback and halt need a publisher; reads need a viewer, except the node-identity reads, which need an admin of the node's set.
+- **Roles.** Registering a node needs a global admin; marking canaries, the set policy, rollback, forced promotion and `immediate` publishes need an admin of the set (rollback skips the canary, as `immediate` does); publish and halt need a publisher; draft edits need an editor; reads need a viewer, except the node-identity reads, which need an admin of the node's set.
 - The examples below use:
 
   ```bash
@@ -97,7 +97,7 @@ Choose one canary node per failure domain (rack, zone), each carrying representa
 
 ## 4. Publish and watch a rollout
 
-The set policy holds the soak time (0–86,400 s, default 300) and the optional staleness limit (`null`, or 1800–31,536,000 s). Both are copied at the next publish or rollback.
+The set policy holds the soak time (0–86,400 s, default 300) and the optional staleness limit (`null`, or 1800–31,536,000 s). Both are copied at the next publish or rollback. A change of the limit alone is enough for a publish: when the draft equals the newest revision but the policy's `max_stale_seconds` differs from that revision's, the publish succeeds as a new generation with the new limit (409 `no_changes` only when both are equal). This is also how to apply a limit to nodes already running the content, or to remove one a cohort node cannot honour.
 
 ```bash
 etag=$(curl -sS "${auth[@]}" "$API/deployment-sets/$SET/policy" | jq -r .version)
@@ -140,7 +140,7 @@ curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/publish" -H "If-Match: 
 
 ## 5. Handle a halted or blocked rollout
 
-- **`halted`**: a cohort node NACKed the target permanently, a cohort node is `incompatible`, or someone halted it. `halt_reason` lists `{node_id, code, pointer}`; the node's `last_result.errors` in `/nodes` has the messages. Nothing is reverted: cohort nodes that ACKed keep the target, the others keep the baseline. Then either fix the draft and publish again (the new rollout supersedes the halted one), roll back (section 6), or, when the NACK was specific to that node, force the promotion (admin):
+- **`halted`**: a cohort node NACKed the target permanently, a cohort node is `incompatible` (`CAPABILITY_MISSING`), no registered member of the cohort is left (`COHORT_LOST`, `node_id` null: every canary was deleted or replaced under a new id, so none ran the target), or someone halted it (`MANUAL_HALT`, `node_id` null). `halt_reason` lists `{node_id, code, pointer}`; the node's `last_result.errors` in `/nodes` has the messages. Nothing is reverted: cohort nodes that ACKed keep the target, the others keep the baseline. Then either fix the draft and publish again (the new rollout supersedes the halted one), roll back (section 6), or, when the NACK was specific to that node, force the promotion (admin):
 
   ```bash
   version=$(curl -sS "${auth[@]}" "$API/deployment-sets/$SET/rollouts/$ROLLOUT" | jq -r .version)
@@ -152,7 +152,7 @@ curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/publish" -H "If-Match: 
 
 ## 6. Roll back
 
-Rollback republishes the content of an earlier generation as a new generation, to every node at once (no canary):
+Rollback (admin) republishes the content of an earlier generation as a new generation, to every node at once (no canary):
 
 ```bash
 curl -sS "${auth[@]}" "$API/deployment-sets/$SET/revisions" | jq '.items[] | {generation, kind, rollback_of, published_at}'
@@ -166,12 +166,12 @@ curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/rollback" -H "If-Match:
   -H 'Content-Type: application/json' -d '{"generation": 12, "reset_draft": true, "draft_version": 31}'
 ```
 
-The old content is validated again with the `gatewayd` the control plane runs now. A 422 `revision_invalid` lists the errors: choose another generation, or fix the draft and publish. 409 `no_changes` means that content is already current; 412 means someone published meanwhile (read the generation again), or, with `reset_draft`, edited the draft (`version_conflict`: read the draft again). The new revision takes the current policy's staleness limit, not the old one's.
+The old content is validated again with the `gatewayd` the control plane runs now. A 422 `revision_invalid` lists the errors: choose another generation, or fix the draft and publish. 409 `no_changes` means that content is already current and the policy's limit equals the current revision's (a rollback to the current content succeeds when the limit differs); a 403 `forbidden` with `required_role: "admin"` means the caller is a publisher; 412 means someone published meanwhile (read the generation again), or, with `reset_draft`, edited the draft (`version_conflict`: read the draft again). The new revision takes the current policy's staleness limit, not the old one's. With a limit set, a node without `managed_staleness` gets nothing from the rollback (it is shown `incompatible` and keeps what it runs): set the limit to `null` first.
 
 ## 7. Control-plane outage
 
 - **What keeps working.** Every node keeps serving its active configuration and stays ready. JWT policies keep fetching their JWKS from the identity provider directly, so a control-plane outage alone does not age them; each policy's own `max_stale_seconds` still applies to its JWKS. Listener and upstream certificates are files and keep working until they expire. Publishes, rollouts and rollbacks wait for the control plane.
-- **Staleness limit.** Without a limit (the default) a disconnected node serves its configuration indefinitely. A set that sets `max_stale_seconds` (at least 1800) makes its nodes answer 503 `{"code":"config_stale",…}` to every new request, and report not ready with `snapshot_stale`, once that many seconds passed since the last message from the control plane. The next message makes them fresh again. Running streams (WebSocket, gRPC) are not cut. Use a limit for sets whose route removals are security decisions.
+- **Staleness limit.** Without a limit (the default) a disconnected node serves its configuration indefinitely. A set that sets `max_stale_seconds` (at least 1800) makes its nodes answer 503 `{"code":"config_stale",…}` to every new request, and report not ready with `snapshot_stale`, once that many seconds passed since the last message from the control plane. The next message makes them fresh again. Running streams (WebSocket, gRPC) are not cut. A stale node refuses every new request before it looks at the route, so a request that `ip_access` would deny and a CORS preflight get the same 503 `config_stale`, without CORS headers (a browser then reports a CORS failure). Use a limit for sets whose route removals are security decisions.
 - **Clocks.** The limit is measured on the monotonic clock while the process runs. Across a restart it is measured from the wall-clock time persisted in `contact.v1` (written at most every 60 s and at clean shutdown), read once at startup: a host that boots with its clock behind that time (no real-time clock, a lagging NTP) is given the full limit again, because a time in the future is clamped to now (logged `cache_clock_skew`). The shipped unit orders the node after `time-sync.target` for that reason; keep the host's time synchronised. The monotonic clock does not count time while the host is suspended or a VM is paused (live migration, snapshot): a node can serve for that pause on top of the limit, until its next message from the control plane.
 - **Alerts** (Prometheus, from each node's `/metrics`):
 

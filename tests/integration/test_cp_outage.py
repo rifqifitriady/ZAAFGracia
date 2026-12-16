@@ -22,6 +22,7 @@ import managed_cache
 from conftest import backend
 from control_plane import ControlPlane, ManagedNode, document, keep_logs_on_failure, wait_for
 from fake_control_plane import pb
+from fake_node import GATEWAYD_CAPABILITIES, FakeNode, hello
 from jwks_server import AUDIENCE, ISSUER, JwksServer, SigningKey
 from pgcluster import PgServer, postgres_17
 from managed_cache import Plane, accepts, apply, nodes, plane, served_and_cached
@@ -310,3 +311,29 @@ def test_an_identity_expiring_during_the_outage_does_not_stop_traffic(
     wait_for(lambda: node.managed()["control_plane"]["connected"], 30, "reconnected")
     assert get(port).status_code == 200
 
+
+def test_a_node_without_managed_staleness_is_incompatible_for_a_limit(
+    cp: ControlPlane, ca: TestCa, echo: Any
+) -> None:
+    """Spec §16.2: a C2 node (no `managed_staleness`) would ignore the limit, so the control plane
+    shows it `incompatible` and sends it nothing."""
+    set_id = cp.create_set("limited")
+    policy = cp.call("GET", f"/deployment-sets/{set_id}/policy").json()
+    updated = cp.call(
+        "PUT", f"/deployment-sets/{set_id}/policy",
+        json={"canary_soak_seconds": policy["canary_soak_seconds"], "max_stale_seconds": LIMIT},
+        headers={"If-Match": f'"{policy["version"]}"'},
+    )
+    assert updated.status_code == 200, updated.text
+    cp.register("edge-1", set_id)
+    c2 = tuple(name for name in GATEWAYD_CAPABILITIES if name != "managed_staleness")
+    cert = ca.issue_client(f"edge-1-{time.monotonic_ns()}", ["zaaf://node/edge-1"])
+    fake = FakeNode(cp.port, ca.ca_file, cert.cert_file, cert.key_file, hello("edge-1", capabilities=c2))
+    try:
+        wait_for(lambda: cp.nodes(set_id)["summary"]["connected"] == 1, 15, "the C2 node connected")
+        cp.publish(set_id, document(free_port(), "/run/gateway/admin.sock", [backend("echo-a", echo("echo-a").address)]))
+        fake.no_snapshot(3.0)
+        node = cp.node(set_id, "edge-1")
+        assert (node["compatibility"], node["missing_capabilities"]) == ("incompatible", ["managed_staleness"])
+    finally:
+        fake.close()
