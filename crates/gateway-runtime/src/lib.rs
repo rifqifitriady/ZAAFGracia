@@ -18,6 +18,8 @@ mod policy_step;
 mod proxy;
 mod reload;
 mod restart;
+mod rewrite;
+mod serve_gate;
 mod server;
 mod snapshot;
 mod telemetry;
@@ -55,6 +57,7 @@ pub use reload::{
     ReloadOutcome, ReloadReport, Reloader, ReloaderParts, RestartCheck, Trigger,
 };
 pub use restart::{RESTART_REQUIRED, restart_required, restart_required_managed};
+pub use serve_gate::{CONFIG_STALE, ServeGate, serve_gate};
 pub use server::{
     GRACE_PERIOD_SECONDS, NoUpgradeShutdown, SHUTDOWN_TIMEOUT_SECONDS, ServerHooks, build_server,
     run_args,
@@ -63,5 +66,7 @@ pub use snapshot::{
     ENDPOINT_UNRESOLVED, NoHealthyUpstream, Snapshot, SnapshotStore, StaleGeneration, Upstream,
 };
 pub use telemetry::GatewayTelemetry;
-pub use tls::{CaBundle, TLS_INVALID, TLS_UNAVAILABLE, listener_tls};
+pub use tls::{
+    CaBundle, TLS_INVALID, TLS_UNAVAILABLE, listener_certificate_not_after, listener_tls,
+};
 pub use weighted::WeightedCursor;

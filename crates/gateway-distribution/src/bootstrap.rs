@@ -1,14 +1,19 @@
 //! The managed bootstrap file (spec §3.1,
 //! `contracts/config/managed-bootstrap-v1alpha1.schema.json`): where the
 //! control plane is, which identity files to use, and the two sockets the
-//! node owns. Routes and listeners never come from here.
+//! node owns. Routes and listeners never come from here. C3 adds the disk
+//! cache, `files.allowed_roots` and the optional readiness endpoint.
 
 use std::io::Read;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gateway_config::Problem;
 use serde_json::{Map, Value};
+
+use crate::paths::{AllowedRoot, normalize};
 
 pub const BOOTSTRAP_INVALID: &str = "BOOTSTRAP_INVALID";
 /// Same code `gatewayd` uses for an unreadable configuration file.
@@ -17,8 +22,24 @@ pub const MAX_BOOTSTRAP_BYTES: u64 = 64 * 1024;
 pub const API_VERSION: &str = "gateway.example.org/v1alpha1";
 pub const KIND: &str = "ManagedBootstrap";
 
+pub const DEFAULT_CACHE_DIRECTORY: &str = "/var/lib/gateway/managed";
+pub const DEFAULT_STARTUP_WAIT_SECONDS: u64 = 15;
+pub const MAX_STARTUP_WAIT_SECONDS: u64 = 120;
+pub const MAX_ALLOWED_ROOTS: usize = 16;
+
 /// Top-level keys and the keys of each section, exactly as the schema lists them.
-pub const TOP_KEYS: [&str; 6] = [
+pub const TOP_KEYS: [&str; 9] = [
+    "apiVersion",
+    "kind",
+    "control_plane",
+    "identity",
+    "admin",
+    "telemetry",
+    "cache",
+    "files",
+    "health",
+];
+pub const REQUIRED_KEYS: [&str; 6] = [
     "apiVersion",
     "kind",
     "control_plane",
@@ -30,6 +51,20 @@ pub const CONTROL_PLANE_KEYS: [&str; 2] = ["endpoint", "server_name"];
 pub const IDENTITY_KEYS: [&str; 3] = ["certificate_file", "private_key_file", "ca_file"];
 pub const ADMIN_KEYS: [&str; 1] = ["socket_path"];
 pub const TELEMETRY_KEYS: [&str; 1] = ["metrics_address"];
+pub const CACHE_KEYS: [&str; 3] = ["enabled", "directory", "startup_wait_seconds"];
+pub const FILES_KEYS: [&str; 1] = ["allowed_roots"];
+pub const HEALTH_KEYS: [&str; 1] = ["address"];
+
+/// The disk cache (C3 §10.1–§10.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheSettings {
+    /// False: no cache files, no persisted fencing state (C2's behaviour).
+    pub enabled: bool,
+    pub directory: PathBuf,
+    /// How long startup waits for a control-plane snapshot before it
+    /// serves the cache.
+    pub startup_wait: Duration,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bootstrap {
@@ -47,6 +82,12 @@ pub struct Bootstrap {
     pub ca_file: PathBuf,
     pub admin_socket: PathBuf,
     pub metrics_address: SocketAddr,
+    pub cache: CacheSettings,
+    /// Where snapshot paths may point (C3 §10.8). Default: the bootstrap
+    /// file's directory.
+    pub allowed_roots: Vec<AllowedRoot>,
+    /// The plain-HTTP readiness endpoint; `None`: not served.
+    pub health_address: Option<SocketAddr>,
 }
 
 impl Bootstrap {
@@ -76,7 +117,10 @@ impl BootstrapError {
     }
 }
 
-/// Reads (64 KiB cap), parses and validates the bootstrap file.
+/// Reads (64 KiB cap), parses and validates the bootstrap file, then
+/// checks what needs the disk: the file mode (no group or world write bit)
+/// and each allowed root (an existing directory, stored with its canonical
+/// form).
 pub fn load(path: &Path) -> Result<Bootstrap, BootstrapError> {
     let unreadable = |error: std::io::Error| {
         BootstrapError::Unreadable(Problem::new(
@@ -87,6 +131,13 @@ pub fn load(path: &Path) -> Result<Bootstrap, BootstrapError> {
     };
     let canonical = std::fs::canonicalize(path).map_err(unreadable)?;
     let file = std::fs::File::open(&canonical).map_err(unreadable)?;
+    let mode = file.metadata().map_err(unreadable)?.permissions().mode();
+    if mode & 0o022 != 0 {
+        return Err(BootstrapError::Invalid(vec![invalid(
+            "",
+            "the bootstrap file must not be writable by group or other users",
+        )]));
+    }
     let mut bytes = Vec::new();
     file.take(MAX_BOOTSTRAP_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -97,7 +148,36 @@ pub fn load(path: &Path) -> Result<Bootstrap, BootstrapError> {
             "the bootstrap file is larger than 64 KiB",
         )]));
     }
-    parse(&bytes, canonical).map_err(BootstrapError::Invalid)
+    let (mut bootstrap, explicit_roots) =
+        parse_inner(&bytes, canonical.clone()).map_err(BootstrapError::Invalid)?;
+    if explicit_roots {
+        let mut problems = Vec::new();
+        for (i, root) in bootstrap.allowed_roots.iter_mut().enumerate() {
+            match std::fs::metadata(&root.written) {
+                Ok(meta) if meta.is_dir() => {
+                    root.canonical = std::fs::canonicalize(&root.written).ok();
+                }
+                _ => problems.push(invalid(
+                    &format!("/files/allowed_roots/{i}"),
+                    "must name an existing directory",
+                )),
+            }
+        }
+        if !problems.is_empty() {
+            return Err(BootstrapError::Invalid(problems));
+        }
+    } else {
+        // The directory as the operator wrote the path, and as resolved.
+        let written = std::path::absolute(path)
+            .ok()
+            .and_then(|p| p.parent().map(normalize))
+            .unwrap_or_else(|| bootstrap.directory().to_path_buf());
+        bootstrap.allowed_roots = vec![AllowedRoot {
+            written,
+            canonical: Some(bootstrap.directory().to_path_buf()),
+        }];
+    }
+    Ok(bootstrap)
 }
 
 fn invalid(pointer: &str, message: &str) -> Problem {
@@ -105,8 +185,14 @@ fn invalid(pointer: &str, message: &str) -> Problem {
 }
 
 /// Validates the document. Every problem names a pointer; messages never
-/// echo a value from the file.
+/// echo a value from the file. Nothing here touches the disk: allowed
+/// roots have no canonical form yet (`load` adds it).
 pub fn parse(bytes: &[u8], path: PathBuf) -> Result<Bootstrap, Vec<Problem>> {
+    parse_inner(bytes, path).map(|(bootstrap, _)| bootstrap)
+}
+
+/// `parse`, and whether `files.allowed_roots` was given.
+fn parse_inner(bytes: &[u8], path: PathBuf) -> Result<(Bootstrap, bool), Vec<Problem>> {
     let document: Value = serde_json::from_slice(bytes)
         .map_err(|_| vec![invalid("", "the bootstrap file is not valid JSON")])?;
     // As in the native config: every reader must see the same document.
@@ -114,7 +200,7 @@ pub fn parse(bytes: &[u8], path: PathBuf) -> Result<Bootstrap, Vec<Problem>> {
         return Err(vec![invalid(&pointer, "duplicate key")]);
     }
     let mut problems = Vec::new();
-    let top = object(&document, "", &TOP_KEYS, &TOP_KEYS, &mut problems);
+    let top = object(&document, "", &TOP_KEYS, &REQUIRED_KEYS, &mut problems);
     let Some(top) = top else {
         return Err(problems);
     };
@@ -188,22 +274,124 @@ pub fn parse(bytes: &[u8], path: PathBuf) -> Result<Bootstrap, Vec<Problem>> {
                 None
             }
         });
+    let cache = top
+        .get("cache")
+        .and_then(|v| object(v, "/cache", &CACHE_KEYS, &[], &mut problems))
+        .map(|c| cache_settings(c, &mut problems))
+        .unwrap_or_else(default_cache);
+    let roots = top
+        .get("files")
+        .and_then(|v| object(v, "/files", &FILES_KEYS, &[], &mut problems))
+        .and_then(|f| f.get("allowed_roots"))
+        .map(|v| allowed_roots(v, &mut problems));
+    let health_address = top
+        .get("health")
+        .and_then(|v| object(v, "/health", &HEALTH_KEYS, &HEALTH_KEYS, &mut problems))
+        .and_then(|h| h.get("address"))
+        .and_then(|v| socket_address(v, "/health/address", &mut problems));
     if !problems.is_empty() {
         return Err(problems);
     }
     let (endpoint, host, port) = endpoint.expect("checked above");
-    Ok(Bootstrap {
-        path,
-        server_name: server_name.unwrap_or_else(|| host.clone()),
-        endpoint,
-        host,
-        port,
-        certificate_file: certificate_file.expect("checked above"),
-        private_key_file: private_key_file.expect("checked above"),
-        ca_file: ca_file.expect("checked above"),
-        admin_socket: PathBuf::from(admin_socket.expect("checked above")),
-        metrics_address: metrics_address.expect("checked above"),
-    })
+    let explicit = roots.is_some();
+    let directory = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("/"))
+        .to_path_buf();
+    let allowed_roots = roots.flatten().unwrap_or_else(|| {
+        vec![AllowedRoot {
+            written: directory,
+            canonical: None,
+        }]
+    });
+    Ok((
+        Bootstrap {
+            path,
+            server_name: server_name.unwrap_or_else(|| host.clone()),
+            endpoint,
+            host,
+            port,
+            certificate_file: certificate_file.expect("checked above"),
+            private_key_file: private_key_file.expect("checked above"),
+            ca_file: ca_file.expect("checked above"),
+            admin_socket: PathBuf::from(admin_socket.expect("checked above")),
+            metrics_address: metrics_address.expect("checked above"),
+            cache,
+            allowed_roots,
+            health_address,
+        },
+        explicit,
+    ))
+}
+
+fn default_cache() -> CacheSettings {
+    CacheSettings {
+        enabled: true,
+        directory: PathBuf::from(DEFAULT_CACHE_DIRECTORY),
+        startup_wait: Duration::from_secs(DEFAULT_STARTUP_WAIT_SECONDS),
+    }
+}
+
+fn cache_settings(section: &Map<String, Value>, problems: &mut Vec<Problem>) -> CacheSettings {
+    let mut cache = default_cache();
+    if let Some(value) = section.get("enabled") {
+        match value.as_bool() {
+            Some(enabled) => cache.enabled = enabled,
+            None => problems.push(invalid("/cache/enabled", "must be a boolean")),
+        }
+    }
+    if let Some(value) = section.get("directory")
+        && let Some(directory) = absolute_path(value, "/cache/directory", problems)
+    {
+        cache.directory = directory;
+    }
+    if let Some(value) = section.get("startup_wait_seconds") {
+        match value.as_u64().filter(|s| *s <= MAX_STARTUP_WAIT_SECONDS) {
+            Some(seconds) => cache.startup_wait = Duration::from_secs(seconds),
+            None => problems.push(invalid(
+                "/cache/startup_wait_seconds",
+                "must be an integer from 0 to 120",
+            )),
+        }
+    }
+    cache
+}
+
+/// 1 to 16 absolute paths, each at most 4096 characters, normalised.
+/// `None` inside when any entry is invalid (the problems say which).
+fn allowed_roots(value: &Value, problems: &mut Vec<Problem>) -> Option<Vec<AllowedRoot>> {
+    const POINTER: &str = "/files/allowed_roots";
+    let Some(items) = value.as_array() else {
+        problems.push(invalid(POINTER, "must be an array"));
+        return None;
+    };
+    if items.is_empty() || items.len() > MAX_ALLOWED_ROOTS {
+        problems.push(invalid(POINTER, "must hold 1 to 16 directories"));
+        return None;
+    }
+    let before = problems.len();
+    let roots: Vec<AllowedRoot> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| absolute_path(item, &format!("{POINTER}/{i}"), problems))
+        .map(|path| AllowedRoot {
+            written: normalize(&path),
+            canonical: None,
+        })
+        .collect();
+    (problems.len() == before).then_some(roots)
+}
+
+fn socket_address(value: &Value, pointer: &str, problems: &mut Vec<Problem>) -> Option<SocketAddr> {
+    let text = string(value, pointer, 1, 512, problems)?;
+    match text.parse::<SocketAddr>() {
+        Ok(address) => Some(address),
+        Err(_) => {
+            problems.push(invalid(pointer, "must be an IP address and port"));
+            None
+        }
+    }
 }
 
 /// An object with only `allowed` keys and every `required` key.
@@ -627,7 +815,20 @@ mod tests {
             keys(&schema["properties"]["telemetry"]),
             sorted(&TELEMETRY_KEYS)
         );
-        for section in ["", "control_plane", "identity", "admin", "telemetry"] {
+        assert_eq!(keys(&schema["properties"]["cache"]), sorted(&CACHE_KEYS));
+        assert_eq!(keys(&schema["properties"]["files"]), sorted(&FILES_KEYS));
+        assert_eq!(keys(&schema["properties"]["health"]), sorted(&HEALTH_KEYS));
+        assert_eq!(schema["required"], json!(REQUIRED_KEYS));
+        for section in [
+            "",
+            "control_plane",
+            "identity",
+            "admin",
+            "telemetry",
+            "cache",
+            "files",
+            "health",
+        ] {
             let node = if section.is_empty() {
                 &schema
             } else {
@@ -639,5 +840,141 @@ mod tests {
             schema["properties"]["control_plane"]["required"],
             json!(["endpoint"])
         );
+    }
+
+    // ---- C3: cache, allowed roots, readiness endpoint, file modes ----
+
+    #[test]
+    fn the_c3_sections_default_when_absent() {
+        let bootstrap = parse_doc(&doc()).unwrap();
+        assert_eq!(
+            bootstrap.cache,
+            CacheSettings {
+                enabled: true,
+                directory: PathBuf::from("/var/lib/gateway/managed"),
+                startup_wait: Duration::from_secs(15),
+            }
+        );
+        assert_eq!(
+            bootstrap.allowed_roots,
+            [AllowedRoot {
+                written: PathBuf::from("/etc/gateway"),
+                canonical: None
+            }]
+        );
+        assert_eq!(bootstrap.health_address, None);
+    }
+
+    #[test]
+    fn the_c3_sections_parse() {
+        let mut d = doc();
+        d["cache"] =
+            json!({ "enabled": false, "directory": "/srv/cache", "startup_wait_seconds": 0 });
+        d["files"] = json!({ "allowed_roots": ["/etc/gateway/tls/", "/srv/./plugins/../lua"] });
+        d["health"] = json!({ "address": "0.0.0.0:8081" });
+        let bootstrap = parse_doc(&d).unwrap();
+        assert!(!bootstrap.cache.enabled);
+        assert_eq!(bootstrap.cache.directory, PathBuf::from("/srv/cache"));
+        assert_eq!(bootstrap.cache.startup_wait, Duration::ZERO);
+        let written: Vec<_> = bootstrap
+            .allowed_roots
+            .iter()
+            .map(|r| r.written.clone())
+            .collect();
+        assert_eq!(
+            written,
+            [PathBuf::from("/etc/gateway/tls"), PathBuf::from("/srv/lua")]
+        );
+        assert_eq!(
+            bootstrap.health_address,
+            Some("0.0.0.0:8081".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn the_c3_sections_are_checked_with_pointers() {
+        let mut d = doc();
+        d["cache"] =
+            json!({ "enabled": "yes", "directory": "cache", "startup_wait_seconds": 121, "x": 1 });
+        d["files"] = json!({ "allowed_roots": ["/ok", "relative"] });
+        d["health"] = json!({ "address": "localhost:8081" });
+        assert_eq!(
+            pointers(&d),
+            [
+                "/cache/x",
+                "/cache/enabled",
+                "/cache/directory",
+                "/cache/startup_wait_seconds",
+                "/files/allowed_roots/1",
+                "/health/address"
+            ]
+        );
+        for bad in [json!([]), json!("/etc"), json!(vec!["/r"; 17])] {
+            let mut d = doc();
+            d["files"] = json!({ "allowed_roots": bad });
+            assert_eq!(pointers(&d), ["/files/allowed_roots"]);
+        }
+        let mut d = doc();
+        d["cache"] = json!({ "startup_wait_seconds": 1.5 });
+        d["health"] = json!({});
+        assert_eq!(
+            pointers(&d),
+            ["/cache/startup_wait_seconds", "/health/address"]
+        );
+    }
+
+    fn write_private(dir: &Path, name: &str, doc: &Value, mode: u32) -> PathBuf {
+        let file = dir.join(name);
+        std::fs::write(&file, serde_json::to_vec(doc).unwrap()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        file
+    }
+
+    #[test]
+    fn load_checks_the_file_mode_and_each_root_on_disk() {
+        let dir = std::env::temp_dir().join(format!("zaaf-bootstrap-c3-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tls")).unwrap();
+        let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+
+        let plain = write_private(&dir, "plain.json", &doc(), 0o644);
+        let bootstrap = load(&plain).unwrap();
+        assert_eq!(bootstrap.allowed_roots.len(), 1);
+        assert_eq!(bootstrap.allowed_roots[0].written, dir);
+        assert_eq!(
+            bootstrap.allowed_roots[0].canonical,
+            Some(canonical_dir.clone())
+        );
+
+        for mode in [0o664, 0o646] {
+            let writable = write_private(&dir, "writable.json", &doc(), mode);
+            let Err(BootstrapError::Invalid(problems)) = load(&writable) else {
+                panic!("mode {mode:o} must be refused")
+            };
+            assert_eq!(problems[0].pointer, "", "{mode:o}");
+        }
+
+        let mut d = doc();
+        d["files"] = json!({ "allowed_roots": [dir.join("tls"), dir.join("missing"), dir.join("plain.json")] });
+        let rooted = write_private(&dir, "rooted.json", &d, 0o600);
+        let Err(BootstrapError::Invalid(problems)) = load(&rooted) else {
+            panic!("missing roots must be refused")
+        };
+        let pointers: Vec<_> = problems.iter().map(|p| p.pointer.as_str()).collect();
+        assert_eq!(
+            pointers,
+            ["/files/allowed_roots/1", "/files/allowed_roots/2"]
+        );
+
+        d["files"] = json!({ "allowed_roots": [dir.join("tls")] });
+        let rooted = write_private(&dir, "rooted.json", &d, 0o600);
+        let bootstrap = load(&rooted).unwrap();
+        assert_eq!(
+            bootstrap.allowed_roots,
+            [AllowedRoot {
+                written: dir.join("tls"),
+                canonical: Some(canonical_dir.join("tls")),
+            }]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

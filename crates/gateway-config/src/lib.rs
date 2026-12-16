@@ -7,8 +7,10 @@ mod compile;
 mod cors;
 mod duplicate;
 mod error;
+mod filters;
 mod model;
 mod parse;
+mod path;
 mod protected;
 mod python_plugin;
 mod request;
@@ -28,9 +30,17 @@ pub use cors::{
 };
 pub use duplicate::find_duplicate_key;
 pub use error::{ConfigError, Problem, codes};
+pub use filters::{
+    CompiledFilters, CompiledPathRewrite, CompiledRewrite, Effective, MAX_MODIFIER_BYTES,
+    Operations,
+};
 pub use model::*;
 pub use parse::parse_config;
-pub use protected::{PROTECTED_REQUEST_HEADERS, is_protected_request_header};
+pub use path::has_dot_segment;
+pub use protected::{
+    PROTECTED_REQUEST_HEADERS, PROTECTED_RESPONSE_HEADERS, is_protected_request_header,
+    is_protected_response_header,
+};
 pub use python_plugin::{
     CREDENTIAL_HEADERS, CompiledPluginServer, CompiledPythonPlugin,
     DEFAULT_CIRCUIT_FAILURE_THRESHOLD, DEFAULT_CIRCUIT_OPEN_MS, DEFAULT_CONNECT_TIMEOUT_MS,
@@ -39,4 +49,4 @@ pub use python_plugin::{
     MAX_PLUGIN_HEADER_VALUE_BYTES, MAX_PLUGIN_PATH_BYTES,
 };
 pub use request::{RequestMeta, RequestMetaError};
-pub use route::select_route;
+pub use route::{select_route, select_route_match};

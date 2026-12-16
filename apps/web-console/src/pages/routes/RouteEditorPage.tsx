@@ -13,6 +13,8 @@ import { PageHeader } from '../../ui/PageHeader';
 import { UnsavedChangesGuard } from '../../ui/UnsavedChangesGuard';
 import { useBlockedSubmit } from '../../ui/useBlockedSubmit';
 import { policyKindLabel } from '../policies/policyKind';
+import { FiltersFieldset, type PlacedIssue } from './FiltersFieldset';
+import { fieldForFilterPointer } from './filtersForm';
 import {
   ALL_METHODS,
   draftWithRoute,
@@ -103,6 +105,14 @@ function RouteEditor() {
     return [...own, ...schema];
   };
   const visible = (field: keyof RouteForm) => submitted || !isNew || touched.has(field);
+  const placedFilterIssues: PlacedIssue[] = visible('filters')
+    ? issues.flatMap((issue) => {
+        const target = fieldForFilterPointer(routePointer, issue.pointer, candidate.filters, form.filters);
+        return target ? [{ target, issue }] : [];
+      })
+    : [];
+  const anyExact = candidate.matches.some((m) => m.path.type === 'Exact');
+  const firstPath = candidate.matches[0]?.path ?? { type: 'PathPrefix' as const, value: '/' };
   const fieldIssues = (field: keyof RouteForm): SchemaIssue[] => (visible(field) ? allFieldIssues(field) : []);
   const describedBy = (field: keyof RouteForm, help?: string) =>
     [help, fieldIssues(field).length > 0 ? `${field}-issues` : undefined].filter(Boolean).join(' ') || undefined;
@@ -333,6 +343,20 @@ function RouteEditor() {
               ))}
             </fieldset>
           )}
+        </fieldset>
+
+        <fieldset className={f.fieldset}>
+          <legend className={f.legend}>
+            <span className={f.step}>5</span>
+            {t.filters}
+          </legend>
+          <FiltersFieldset
+            form={form.filters}
+            onChange={(next) => update('filters', next)}
+            match={firstPath}
+            anyExact={anyExact}
+            placed={placedFilterIssues}
+          />
         </fieldset>
 
         <div className={f.formActions}>

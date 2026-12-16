@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 use crate::error::{Problem, codes};
 use crate::model::*;
+use crate::protected::{is_protected_request_header, is_protected_response_header};
 
 pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
     let mut c = Checker::default();
@@ -182,6 +183,7 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
         if let Some(v) = r.max_body_bytes {
             c.range(&format!("{p}/max_body_bytes"), v, 0, 1_073_741_824);
         }
+        check_filters(&mut c, &format!("{p}/filters"), &r.filters);
     }
 
     for (i, policy) in spec.policies.iter().enumerate() {
@@ -460,6 +462,112 @@ fn check_cors(c: &mut Checker, p: &str, cors: &CorsPolicy) {
         0,
         86_400,
     );
+}
+
+/// Route `filters` (E1b): counts, lengths, patterns, protected names and
+/// the "something to do" rules. Value bytes and path rules are semantic
+/// (`filters.rs`).
+fn check_filters(c: &mut Checker, p: &str, filters: &[RouteFilter]) {
+    c.max_items(p, filters.len(), 4);
+    for (k, filter) in filters.iter().enumerate() {
+        let fp = format!("{p}/{k}");
+        match filter {
+            RouteFilter::UrlRewrite(rewrite) => {
+                if rewrite.hostname.is_none() && rewrite.path.is_none() {
+                    c.problem(&fp, "must set hostname, path or both");
+                }
+                if let Some(host) = &rewrite.hostname {
+                    c.length(&format!("{fp}/hostname"), host, 1, 255);
+                }
+                if let Some(path) = &rewrite.path {
+                    c.length(&format!("{fp}/path/value"), &path.value, 1, 1024);
+                }
+            }
+            RouteFilter::RequestHeaderModifier(m) => {
+                check_operation_count(c, &fp, m.set.len() + m.add.len() + m.remove.len());
+                check_header_operations(c, &fp, m, is_protected_request_header);
+            }
+            RouteFilter::ResponseHeaderModifier(m) => {
+                check_operation_count(c, &fp, m.set.len() + m.add.len() + m.remove.len());
+                check_header_operations(c, &fp, m, is_protected_response_header);
+            }
+            RouteFilter::RequestQueryModifier(m) => {
+                check_operation_count(c, &fp, m.set.len() + m.add.len() + m.remove.len());
+                for (op, list) in [("set", &m.set), ("add", &m.add)] {
+                    for (j, entry) in list.iter().enumerate() {
+                        check_query_name(c, &format!("{fp}/{op}/{j}/name"), &entry.name);
+                        c.length(&format!("{fp}/{op}/{j}/value"), &entry.value, 0, 1024);
+                        if !query_value_ok(&entry.value) {
+                            c.problem(
+                                &format!("{fp}/{op}/{j}/value"),
+                                "must be a percent-encoded query value: visible ASCII without &, #, \", < or >",
+                            );
+                        }
+                    }
+                }
+                for (j, name) in m.remove.iter().enumerate() {
+                    check_query_name(c, &format!("{fp}/remove/{j}"), name);
+                }
+            }
+        }
+    }
+}
+
+fn check_operation_count(c: &mut Checker, fp: &str, count: usize) {
+    if count == 0 {
+        c.problem(fp, "must set at least one operation");
+    } else if count > 16 {
+        c.problem(fp, "must contain at most 16 operations");
+    }
+}
+
+/// Names: lowercase tokens that the gateway does not own; values: at most
+/// 4096 characters (the byte rules are semantic).
+fn check_header_operations(
+    c: &mut Checker,
+    fp: &str,
+    modifier: &HeaderModifier,
+    protected: fn(&str) -> bool,
+) {
+    let name = |c: &mut Checker, pointer: String, name: &str| {
+        if !header_name_ok(name) {
+            c.problem(&pointer, "must be a lowercase HTTP header name");
+        } else if protected(name) {
+            c.problem(&pointer, "is managed by the gateway and cannot be modified");
+        }
+    };
+    for (op, list) in [("set", &modifier.set), ("add", &modifier.add)] {
+        for (j, entry) in list.iter().enumerate() {
+            name(c, format!("{fp}/{op}/{j}/name"), &entry.name);
+            c.length(&format!("{fp}/{op}/{j}/value"), &entry.value, 0, 4096);
+        }
+    }
+    for (j, n) in modifier.remove.iter().enumerate() {
+        name(c, format!("{fp}/remove/{j}"), n);
+    }
+}
+
+fn check_query_name(c: &mut Checker, pointer: &str, name: &str) {
+    c.length(pointer, name, 1, 128);
+    if !query_name_ok(name) {
+        c.problem(
+            pointer,
+            "must be a percent-encoded query name: visible ASCII without &, =, #, \", < or >",
+        );
+    }
+}
+
+/// Visible ASCII; `&`, `=`, `#`, `"`, `<` and `>` would split or end the
+/// pair, or be refused by the `http` crate's URI parser.
+fn query_name_ok(name: &str) -> bool {
+    name.bytes()
+        .all(|b| (0x21..=0x7e).contains(&b) && !b"&=#\"<>".contains(&b))
+}
+
+fn query_value_ok(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| (0x21..=0x7e).contains(&b) && !b"&#\"<>".contains(&b))
 }
 
 /// `$defs/cidr`: `^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$`, 2 to 49 characters.

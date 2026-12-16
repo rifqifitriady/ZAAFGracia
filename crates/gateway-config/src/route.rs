@@ -10,13 +10,23 @@ pub fn select_route<'a>(
     config: &'a CompiledConfig,
     request: &RequestMeta,
 ) -> Option<&'a CompiledRoute> {
+    select_route_match(config, request).map(|(route, _)| route)
+}
+
+/// Like `select_route`, and also returns the index in `route.matches` of the
+/// match that selected the request. Route filters need it: a prefix rewrite
+/// replaces the prefix of that match.
+pub fn select_route_match<'a>(
+    config: &'a CompiledConfig,
+    request: &RequestMeta,
+) -> Option<(&'a CompiledRoute, usize)> {
     config.order.iter().find_map(|&(r, m)| {
         let route = &config.routes[r];
         let listener_ok = request
             .listener_id()
             .is_none_or(|id| id == route.listener_id);
         let host_ok = route.hostnames.iter().any(|h| h == request.host());
-        (listener_ok && host_ok && matches(&route.matches[m], request)).then_some(route)
+        (listener_ok && host_ok && matches(&route.matches[m], request)).then_some((route, m))
     })
 }
 

@@ -6,11 +6,11 @@ import { renderApp } from '../../test/renderApp';
 const formStatus = () => within(document.querySelector('form')!).getByRole('status');
 
 describe('route editor', () => {
-  it('creates a route through the four steps and shows it in the inspector', async () => {
+  it('creates a route through the five steps and shows it in the inspector', async () => {
     const { user, router } = renderApp('/routes/new');
     await screen.findByRole('heading', { level: 1, name: 'New route' });
     const steps = Array.from(document.querySelectorAll('form > fieldset > legend')).map((l) => l.textContent);
-    expect(steps).toEqual(['1Identity', '2Match', '3Upstream', '4Policy']);
+    expect(steps).toEqual(['1Identity', '2Match', '3Upstream', '4Policy', '5Filters']);
 
     await user.type(screen.getByLabelText('Route ID'), 'orders');
     await user.type(screen.getByLabelText('Hostnames'), 'shop.localhost');
@@ -131,5 +131,102 @@ describe('route editor', () => {
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
     await user.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Discard changes' }));
     expect(router.state.location.pathname).toBe('/routes/echo-route');
+  });
+  describe('step 5, filters', () => {
+    const filtersStep = async () => (await screen.findByRole('group', { name: /Filters$/ })) as HTMLElement;
+
+    it('starts empty and saves a route without a filters key', async () => {
+      const { user } = renderApp('/routes/echo-route/edit');
+      const step = await filtersStep();
+      expect(within(step).getByText('No changes. Headers are forwarded as received.')).toBeInTheDocument();
+      expect(within(step).getByText('No changes. Response headers are returned as the upstream sent them.')).toBeInTheDocument();
+      expect(within(step).getByText('No changes. The query is forwarded as received.')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+      const inspector = await screen.findByRole('complementary', { name: 'echo-route' });
+      expect(within(inspector).queryByText('Filters')).not.toBeInTheDocument();
+    });
+
+    it('shows a live preview of the prefix rewrite and saves it', async () => {
+      const { user } = renderApp('/routes/echo-route/edit');
+      const step = await filtersStep();
+      await user.click(within(step).getByRole('checkbox', { name: 'Rewrite the URL sent upstream' }));
+      await user.selectOptions(within(step).getByLabelText('Path'), 'prefix');
+      await user.type(within(step).getByLabelText('With'), '/orders');
+      expect(within(step).getByText('GET /api/example → /orders/example')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+      const inspector = await screen.findByRole('complementary', { name: 'echo-route' });
+      expect(within(inspector).getByText('Filters')).toBeInTheDocument();
+      expect(within(inspector).getByText('Rewrites /api → /orders')).toBeInTheDocument();
+    });
+
+    it('turns the prefix rewrite off when a match is Exact', async () => {
+      const { user } = renderApp('/routes/echo-route/edit');
+      await user.selectOptions(await screen.findByLabelText('Path match type'), 'Exact');
+      const step = await filtersStep();
+      await user.click(within(step).getByRole('checkbox', { name: 'Rewrite the URL sent upstream' }));
+      expect(within(step).getByRole('option', { name: 'Replace matched prefix' })).toBeDisabled();
+      expect(within(step).getByText('Available only when every match of this route is PathPrefix.')).toBeInTheDocument();
+    });
+
+    it('flags a prefix rewrite that is still selected after a match becomes Exact', async () => {
+      const { user } = renderApp('/routes/echo-route/edit');
+      const step = await filtersStep();
+      await user.click(within(step).getByRole('checkbox', { name: 'Rewrite the URL sent upstream' }));
+      await user.selectOptions(within(step).getByLabelText('Path'), 'prefix');
+      expect(within(step).queryByText(/needs every match of this route to be PathPrefix/)).not.toBeInTheDocument();
+      await user.selectOptions(screen.getByLabelText('Path match type'), 'Exact');
+      expect(within(step).getByLabelText('Path')).toBeInvalid();
+      expect(
+        within(step).getByText(
+          'Replace matched prefix needs every match of this route to be PathPrefix. Choose another path option or change the match type.',
+        ),
+      ).toBeInTheDocument();
+      // Choosing another option clears it.
+      await user.selectOptions(within(step).getByLabelText('Path'), 'full');
+      expect(within(step).getByLabelText('Path')).toBeValid();
+    });
+
+    it('keeps the preview empty until the replacement is a path', async () => {
+      const { user } = renderApp('/routes/echo-route/edit');
+      const step = await filtersStep();
+      await user.click(within(step).getByRole('checkbox', { name: 'Rewrite the URL sent upstream' }));
+      await user.selectOptions(within(step).getByLabelText('Path'), 'full');
+      expect(within(step).queryByText(/→/)).not.toBeInTheDocument();
+      await user.type(within(step).getByLabelText('With'), '/health');
+      expect(within(step).getByText('GET /api/example → /health')).toBeInTheDocument();
+    });
+
+    it('adds and removes rows, refuses protected names and stops at 16 changes', async () => {
+      const { user } = renderApp('/routes/echo-route/edit');
+      const step = await filtersStep();
+      const table = within(within(step).getByRole('group', { name: 'Request headers' }));
+      await user.click(table.getByRole('button', { name: 'Add change' }));
+      await user.type(table.getByLabelText('Request headers change 1 name'), 'Host');
+      expect(table.getByText('This header is managed by the gateway and cannot be changed here.')).toBeInTheDocument();
+      await user.clear(table.getByLabelText('Request headers change 1 name'));
+      await user.type(table.getByLabelText('Request headers change 1 name'), 'X-Api-Version');
+      await user.selectOptions(table.getByLabelText('Request headers change 1 operation'), 'remove');
+      expect(table.getByLabelText('Request headers change 1 value')).toBeDisabled();
+      await user.click(table.getByRole('button', { name: 'Remove request headers change 1' }));
+      expect(table.queryByLabelText('Request headers change 1 name')).not.toBeInTheDocument();
+
+      for (let i = 0; i < 16; i += 1) await user.click(table.getByRole('button', { name: 'Add change' }));
+      expect(table.getByRole('button', { name: 'Add change' })).toBeDisabled();
+      expect(table.getByText('At most 16 changes.')).toBeInTheDocument();
+    });
+
+    it('shows a schema issue on the row it belongs to, whatever the row order', async () => {
+      const { user } = renderApp('/routes/echo-route/edit');
+      const step = await filtersStep();
+      const table = within(within(step).getByRole('group', { name: 'Request headers' }));
+      await user.click(table.getByRole('button', { name: 'Add change' }));
+      await user.selectOptions(table.getByLabelText('Request headers change 1 operation'), 'add');
+      await user.type(table.getByLabelText('Request headers change 1 name'), 'x-ok');
+      await user.click(table.getByRole('button', { name: 'Add change' }));
+      await user.type(table.getByLabelText('Request headers change 2 name'), 'bad name');
+      // The invalid name is the first `set` of the saved modifier, but the second row of the table.
+      expect(table.getByLabelText('Request headers change 2 name')).toBeInvalid();
+      expect(table.getByLabelText('Request headers change 1 name')).toBeValid();
+    });
   });
 });

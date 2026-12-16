@@ -35,9 +35,13 @@ def snapshot(
     sha256: bytes | None = None,
     required: tuple[str, ...] = ("routing", "managed"),
     secrets: tuple[pb.SecretMaterial, ...] = (),
+    max_stale_seconds: int = 0,
 ) -> pb.Snapshot:
     """A snapshot of `document` that passes every envelope check unless an
-    argument says otherwise."""
+    argument says otherwise. A staleness limit also requires
+    `managed_staleness`, as the C3 distributor sends it."""
+    if max_stale_seconds and "managed_staleness" not in required:
+        required = (*required, "managed_staleness")
     revision = pb.Revision(
         source_id=source_id or f"control-plane:{set_id}",
         epoch=str(epoch),
@@ -52,6 +56,7 @@ def snapshot(
         runtime_config_json=document,
         required_capabilities=list(required),
         secrets=list(secrets),
+        max_stale_seconds=max_stale_seconds,
     )
 
 
@@ -88,9 +93,12 @@ class _Servicer(rpc.ConfigurationServiceServicer):
 
 
 class FakeControlPlane:
-    """Listens on 127.0.0.1:`port`; trusts client certificates from `ca`."""
+    """Listens on 127.0.0.1:`port` (a free one when 0, so a stopped fake can be
+    started again on the port its nodes know); trusts client certificates
+    from `ca`."""
 
-    def __init__(self, ca: TestCa, server: Issued) -> None:
+    def __init__(self, ca: TestCa, server: Issued, port: int = 0) -> None:
+        self._port = port
         self.hellos: queue.Queue[pb.Hello] = queue.Queue()
         self.results: queue.Queue[pb.ApplyResult] = queue.Queue()
         self._outbound: asyncio.Queue | None = None
@@ -116,7 +124,7 @@ class FakeControlPlane:
             root_certificates=ca.ca_file.read_bytes(),
             require_client_auth=True,
         )
-        self.port = self._server.add_secure_port("127.0.0.1:0", credentials)
+        self.port = self._server.add_secure_port(f"127.0.0.1:{self._port}", credentials)
         await self._server.start()
 
     def _call(self, coroutine, timeout: float = 10):
@@ -138,3 +146,5 @@ class FakeControlPlane:
         self._call(self._server.stop(0))
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join(10)
+        if not self._thread.is_alive():
+            self._loop.close()

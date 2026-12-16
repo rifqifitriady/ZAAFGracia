@@ -64,3 +64,11 @@ Endpoint yang tidak menjawab `/healthz` dengan status 200–399 dianggap tidak s
 - rate limit `ip-limit` memakai IP client hasil resolusi.
 
 Coba `gatewayd explain --config examples/standalone/gateway-edge.json --host api.localhost --method OPTIONS --path /api/orders --header "Origin: https://app.example.com" --header "Access-Control-Request-Method: DELETE" --output json`: hasilnya memuat `cors_preflight` dengan `status` 204. Lihat bagian "Client IP, IP access and CORS" di [OPERATIONS](../../docs/OPERATIONS.md).
+
+## gateway-versioning.json — filter route dan routing versi (E1b)
+
+`gateway-versioning.json` memakai host `api.example.com` dan policy JWT `orders-jwt`:
+- `orders-v1` dan `orders-v2` memilih versi dari path (`/v1/orders`, `/v2/orders`); masing-masing punya backend dan policy sendiri, dan `url_rewrite` (`replace_prefix_match`) mengubah path ke `/orders`, sehingga upstream tidak melihat versi;
+- `orders-v2-header` memilih `/orders` dengan header `api-version: 2` (satu predikat lebih banyak, jadi menang atas rute default pada path yang sama) dan menghapus header itu sebelum diteruskan (`request_header_modifier`); `orders-default` menerima `/orders` tanpa header atau dengan versi yang tidak dikenal.
+
+Rewrite tidak pernah memicu pencocokan rute kedua: policy yang berjalan selalu milik rute yang cocok. Coba `gatewayd explain --config examples/standalone/gateway-versioning.json --host api.example.com --method GET --path '/v2/orders/7?x=1' --output json`: blok `rewrite` memuat `original_target` `/v2/orders/7?x=1` dan `effective_target` `/orders/7?x=1`. Lihat bagian "Route filters and version routing" di [OPERATIONS](../../docs/OPERATIONS.md).

@@ -113,7 +113,7 @@ Snapshot dipublish atomik per node; request pin Arc hingga selesai. Maksimal 3 g
 
 Native file di-reload hanya dari path yang ditetapkan saat startup. Admin API tidak menerima path filesystem arbitrer. Plugin bundle wajib berada di plugin root; resolve/canonicalize dan tolak symlink/path yang keluar dari root.
 
-Metadata snapshot disk mencakup schema/generation/hash. Secret lokal memakai file credential yang dibatasi. Managed secret bundle dikirim melalui mTLS, disimpan in-memory secara default; disk cache konfigurasi tidak menyimpan private key plaintext. Cold restart tanpa secret bootstrap atau CP yang tersedia tidak ready untuk listener TLS. Mode offline restart dengan secret memerlukan mount credential persisten yang diprovisikan operator; itu dicatat eksplisit dan diuji, bukan dijanjikan otomatis.
+Metadata snapshot disk mencakup schema/generation/hash. Secret lokal memakai file credential yang dibatasi. Managed mode v0.2 (C3) tidak mengirim secret lewat control plane: listener dan upstream TLS memakai file yang di-mount operator, dan path-nya harus berada di `files.allowed_roots` bootstrap; secret bundle dari CP adalah E2. Disk cache node menyimpan snapshot terakhir yang di-ACK beserta state fencing, tanpa private key, untuk offline restart. Cold restart tanpa file TLS yang di-mount tidak ready dan tidak membuka listener apa pun.
 
 ## 9. CLI dan admin lokal
 
@@ -137,11 +137,12 @@ Admin authentication memakai IdP OIDC eksternal: token diverifikasi sesuai issue
 
 API target:
 
-- `POST /v1/sets/{set_id}/drafts` menyimpan candidate config, returns 201 + draft_id.
-- `POST /v1/drafts/{draft_id}/validate` menjalankan validator Rust yang sama melalui proses helper JSON stdin/stdout dengan ukuran/deadline terbatas.
-- `POST /v1/drafts/{draft_id}/publish` membutuhkan publisher, validation hash cocok dan `If-Match` active revision; returns 202 + rollout_id.
-- `GET /v1/sets/{set_id}/nodes` melaporkan desired/active generation dan staleness.
-- `POST /v1/sets/{set_id}/rollback` memilih konten revision terdahulu dan menerbitkannya sebagai generation baru.
+- `PUT /api/v1/deployment-sets/{id}/draft` menyimpan candidate config (draft per deployment set, `If-Match` versi draft), returns 200 + versi draft.
+- `POST /api/v1/deployment-sets/{id}/draft/validate` menjalankan validator Rust yang sama melalui proses helper JSON stdin/stdout dengan ukuran/deadline terbatas.
+- `POST /api/v1/deployment-sets/{id}/publish` membutuhkan publisher (mode rollout `immediate` membutuhkan admin), validation hash cocok dan `If-Match` active revision; returns 201 + revision dan objek rollout.
+- `GET /api/v1/deployment-sets/{id}/nodes` melaporkan desired/active generation per node, cohort rollout dan staleness.
+- `POST /api/v1/deployment-sets/{id}/rollback` membutuhkan admin dan `If-Match` active revision; memilih konten revision terdahulu dan menerbitkannya sebagai generation baru ke semua node sekaligus.
+- `POST /api/v1/deployment-sets/{id}/rollouts/{rollout_id}/halt` membutuhkan publisher; `POST …/rollouts/{rollout_id}/promote` (forced) membutuhkan admin.
 
 Entity tag dan If-Match memakai precondition HTTP: kegagalan If-Match menghasilkan 412. Error 409 untuk konflik domain generation/source ownership yang bukan failed HTTP precondition, 422 untuk config invalid secara semantik, 400 untuk malformed input, 403 untuk role/scope salah. Audit publish dan rollback wajib transaksional; log analytics tidak menggantikan audit.
 
@@ -149,9 +150,9 @@ Entity tag dan If-Match memakai precondition HTTP: kegagalan If-Match menghasilk
 
 `control.proto` mendefinisikan bidirectional stream. DP mengirim Hello dengan node identity, deployment set, schema/capability dan active generation. CP mengirim satu full snapshot aktif terbaru; reconnect tidak memerlukan replay seluruh history.
 
-Envelope memuat `source_id`, `epoch`, `generation`, `snapshot_id`, format payload, SHA-256 payload, secret bundle dan expiry. Runtime payload mengikat setiap secret reference pada versi dan SHA-256 material; secret ID/version tidak boleh dipakai ulang untuk konten berbeda. Gateway memverifikasi digest bundle sebelum aktivasi, sehingga perubahan secret tidak tersembunyi di balik hash config yang sama. Generation monoton di dalam epoch; epoch baru hanya diterima lewat enrollment/administrative fencing, bukan karena string epoch berbeda. Rollback tidak menurunkan generation. Pengiriman duplikat generation+hash di-ACK idempotent setelah konsistensi envelope diperiksa; generation sama dengan hash berbeda ditolak.
+Envelope memuat `source_id`, `epoch`, `generation`, `snapshot_id`, format payload, SHA-256 payload, secret bundle (dicadangkan untuk E2; node C3 menolak bundle tidak kosong dengan `SECRETS_UNSUPPORTED`) dan batas staleness `max_stale_seconds`. Runtime payload mengikat setiap secret reference pada versi dan SHA-256 material; secret ID/version tidak boleh dipakai ulang untuk konten berbeda. Gateway memverifikasi digest bundle sebelum aktivasi, sehingga perubahan secret tidak tersembunyi di balik hash config yang sama. Generation monoton di dalam epoch; epoch baru hanya diterima lewat enrollment/administrative fencing, bukan karena string epoch berbeda. Rollback tidak menurunkan generation. Pengiriman duplikat generation+hash di-ACK idempotent setelah konsistensi envelope diperiksa; generation sama dengan hash berbeda ditolak.
 
-DP mempersiapkan lalu mengaktifkan candidate sebelum ACK. NACK tetap melaporkan revision aktif terdahulu. Tidak ada klaim all-node atomicity. Canary rollout mengaktifkan subset node dahulu; node baru tidak menerima trafik sampai snapshot dan secret tersedia. CP outage default memperbolehkan static route maksimal 24 jam sejak snapshot received; operator dapat memperketat atau menonaktifkan TTL route secara eksplisit. Freshness JWT/secret tetap lebih ketat dan terpisah.
+DP mempersiapkan lalu mengaktifkan candidate sebelum ACK. NACK tetap melaporkan revision aktif terdahulu. Tidak ada klaim all-node atomicity. Canary rollout mengaktifkan subset node dahulu; node baru tidak menerima trafik sampai snapshot dan secret tersedia. CP outage secara default tidak membatasi static route: node tetap menyajikan config aktif tanpa batas waktu. Deployment set dapat memilih batas staleness minimal 1800 detik yang disimpan pada revision; jamnya dihitung sejak pesan terakhir yang diterima dari CP, dan sesudah batas node menjawab 503 `config_stale` dan tidak ready. Freshness JWT/secret tetap terpisah.
 
 ## 12. Plugin Python eksternal
 
@@ -313,7 +314,7 @@ Shared consumer bucket E8 disimpan bersama authority transaction/ledger; refill 
 
 ## 22. HA dan autoscaling — E9
 
-Data plane HA: minimal dua instance di failure domain yang tersedia dan external LB/service. Invariant readiness: bootstrapped identity, prepared+active snapshot, secret valid, source lease freshness dan quota-policy availability bila diperlukan. New instance warm-up dahulu; LB baru memasukkan ready instance. Deregister/unready mendahului drain bounded 60 detik; termination grace mencakup margin. Existing WebSocket/SSE/gRPC bisa terputus pada failure/deadline dan tidak dimigrasikan otomatis. Health probes, retry client dan reconnect contract diuji; gateway tidak replay POST atau menjamin zero lost connection.
+Data plane HA: minimal dua instance di failure domain yang tersedia dan external LB/service. Invariant readiness: bootstrapped identity, prepared+active snapshot, secret valid, freshness snapshot bila deployment set memilih batas staleness dan quota-policy availability bila diperlukan. New instance warm-up dahulu; LB baru memasukkan ready instance. Deregister/unready mendahului drain bounded 60 detik; termination grace mencakup margin. Existing WebSocket/SSE/gRPC bisa terputus pada failure/deadline dan tidak dimigrasikan otomatis. Health probes, retry client dan reconnect contract diuji; gateway tidak replay POST atau menjamin zero lost connection.
 
 CP API dapat active-active, tetapi generation/audit/outbox tetap transaksi dan satu authority per deployment set. Distributor leader memperoleh lease+fencing token/epoch yang dipersisten; old owner tidak boleh publish setelah lease/epoch berganti. Controller K8s-native memakai K8s leader/source fencing dan tidak membutuhkan CP PostgreSQL. K8s-native yang memilih cluster quota secara eksplisit tetap memerlukan quota store terpisah; optional quota tidak mengubah kebutuhan dasar controller menjadi database wajib.
 

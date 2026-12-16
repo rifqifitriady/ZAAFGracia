@@ -31,7 +31,7 @@ const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced (and a managed node sends in
 /// `Hello`).
-pub(crate) const CAPABILITIES: [&str; 16] = [
+pub(crate) const CAPABILITIES: [&str; 18] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -48,6 +48,8 @@ pub(crate) const CAPABILITIES: [&str; 16] = [
     "client_ip",
     "ip_access",
     "cors",
+    "route_filters",
+    "managed_staleness",
 ];
 
 /// Access log queue length; entries beyond it are dropped and counted.
@@ -88,7 +90,7 @@ fn probe_listeners(listeners: &[CompiledListener]) -> Result<Vec<TcpListener>, P
 static FATAL: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    /// Set on the `managed-apply` thread while it prepares a first snapshot
+    /// Set on the `first-prepare` thread while it prepares a first snapshot
     /// (see `contained`): a panic there is a NACK even while `FATAL` is set.
     static CONTAINED: Cell<bool> = const { Cell::new(false) };
 }
@@ -540,6 +542,16 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
         "generation",
         "Configuration generation serving new requests.",
         move || generation.load().generation() as f64,
+    );
+    // Listener TLS changes need a restart, so the first generation's files
+    // stay the active ones: read once here (C3 spec §10.6).
+    let not_after =
+        gateway_runtime::listener_certificate_not_after(&store.load().config().listeners);
+    metrics.register_labelled_gauge(
+        "listener_certificate_not_after_seconds",
+        "Expiry of each HTTPS listener's certificate, in Unix seconds.",
+        "listener",
+        move || not_after.clone(),
     );
     // Read from the store at scrape time, so a reload that publishes a new
     // snapshot is followed without re-registering.

@@ -93,6 +93,10 @@ pub struct VerifiedSnapshot {
     pub revision: RevisionKey,
     pub required_capabilities: Vec<String>,
     pub payload: Vec<u8>,
+    /// The revision's staleness limit in seconds; 0 means none (C3 §10.6).
+    pub max_stale_seconds: u64,
+    /// Kept for the disk cache, which rebuilds and re-verifies the envelope.
+    pub minimum_runtime_version: String,
 }
 
 /// Decimal `1 ≤ epoch ≤ 2^63−1` with no leading zeros.
@@ -249,6 +253,8 @@ pub fn verify(
         },
         required_capabilities: snapshot.required_capabilities,
         payload: snapshot.runtime_config_json,
+        max_stale_seconds: snapshot.max_stale_seconds,
+        minimum_runtime_version: snapshot.minimum_runtime_version,
     })
 }
 

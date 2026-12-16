@@ -271,7 +271,13 @@ impl Reloader {
 
     /// Runs one reload. With `wait` false (admin) a running reload makes this
     /// one `Busy`; with `wait` true (SIGHUP) it runs after the running one.
+    /// `Internal` on a managed reloader, which has no file to read (C3
+    /// §10.9, review A20): its configuration comes only through
+    /// `apply_bytes`.
     pub fn reload(&self, trigger: Trigger, wait: bool) -> ReloadOutcome {
+        if self.bytes_loader.is_some() {
+            return self.finish(trigger, ReloadOutcome::Internal);
+        }
         self.reload_with(trigger, wait, &|| (self.loader)(&self.path))
     }
 
@@ -641,6 +647,17 @@ mod tests {
             reloader.apply_bytes(Trigger::Managed, &bytes(&other)),
             ReloadOutcome::Applied { .. }
         ));
+    }
+
+    #[test]
+    fn a_managed_reloader_refuses_a_file_reload() {
+        let reloader = Reloader::new_managed(parts(), Box::new(compile));
+        assert!(matches!(
+            reloader.reload(Trigger::Signal, true),
+            ReloadOutcome::Internal
+        ));
+        assert_eq!(reloader.active().generation, 1);
+        assert_eq!(reloader.last().unwrap().result, "internal");
     }
 
     #[test]

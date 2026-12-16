@@ -276,6 +276,10 @@ pub struct Route {
     pub total_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_body_bytes: Option<u64>,
+    /// Bounded request and response rewriting (E1b): at most four, each
+    /// `type` once. Never written when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<RouteFilter>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -377,6 +381,136 @@ pub enum ActionType {
 pub struct BackendRef {
     pub backend_id: String,
     pub weight: u64,
+}
+
+/// `routes[].filters[]` (E1b), internally tagged by `type`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type")]
+pub enum RouteFilter {
+    #[serde(rename = "url_rewrite")]
+    UrlRewrite(UrlRewrite),
+    #[serde(rename = "request_header_modifier")]
+    RequestHeaderModifier(HeaderModifier),
+    #[serde(rename = "response_header_modifier")]
+    ResponseHeaderModifier(HeaderModifier),
+    #[serde(rename = "request_query_modifier")]
+    RequestQueryModifier(QueryModifier),
+}
+
+impl RouteFilter {
+    /// The `type` tag as written in the document.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            RouteFilter::UrlRewrite(_) => "url_rewrite",
+            RouteFilter::RequestHeaderModifier(_) => "request_header_modifier",
+            RouteFilter::ResponseHeaderModifier(_) => "response_header_modifier",
+            RouteFilter::RequestQueryModifier(_) => "request_query_modifier",
+        }
+    }
+}
+
+/// Reads `type` first and deserializes the matching struct on its own, like
+/// `Policy`, so the error path below `/spec/routes/N/filters/K` survives.
+impl<'de> Deserialize<'de> for RouteFilter {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        use serde_json::Value;
+
+        const TYPES: &[&str] = &[
+            "url_rewrite",
+            "request_header_modifier",
+            "response_header_modifier",
+            "request_query_modifier",
+        ];
+
+        let Value::Object(mut object) = Value::deserialize(deserializer)? else {
+            return Err(D::Error::custom("invalid value, expected a filter object"));
+        };
+        let kind = match object.remove("type") {
+            None => return Err(D::Error::missing_field("type")),
+            Some(Value::String(kind)) => kind,
+            Some(_) => {
+                return Err(D::Error::custom(nested(
+                    "/type",
+                    "invalid value, expected a string",
+                )));
+            }
+        };
+        let value = Value::Object(object);
+        match kind.as_str() {
+            "url_rewrite" => from_value(value).map(RouteFilter::UrlRewrite),
+            "request_header_modifier" => from_value(value).map(RouteFilter::RequestHeaderModifier),
+            "response_header_modifier" => {
+                from_value(value).map(RouteFilter::ResponseHeaderModifier)
+            }
+            "request_query_modifier" => from_value(value).map(RouteFilter::RequestQueryModifier),
+            other => Err(nested(
+                "/type",
+                &D::Error::unknown_variant(other, TYPES).to_string(),
+            )),
+        }
+        .map_err(D::Error::custom)
+    }
+}
+
+/// `type: url_rewrite`: the host and/or path sent upstream. `structure.rs`
+/// requires at least one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UrlRewrite {
+    /// The `Host` (or `:authority`) sent upstream; never changes backend
+    /// selection, SNI or the verified name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathRewrite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathRewrite {
+    #[serde(rename = "type")]
+    pub kind: PathRewriteType,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum PathRewriteType {
+    /// Replaces the matched prefix; only with `PathPrefix` matches.
+    #[serde(rename = "replace_prefix_match")]
+    ReplacePrefixMatch,
+    /// Replaces the whole path.
+    #[serde(rename = "replace_full_path")]
+    ReplaceFullPath,
+}
+
+/// `request_header_modifier` and `response_header_modifier`: at most 16
+/// operations in all, and a name appears once (`compile.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderModifier {
+    /// Replaces every value of the name, or adds it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set: Vec<NameValue>,
+    /// Appends one value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add: Vec<NameValue>,
+    /// Removes every value of the name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<String>,
+}
+
+/// `request_query_modifier`: the same operations on raw, percent-encoded
+/// query parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryModifier {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set: Vec<NameValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add: Vec<NameValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

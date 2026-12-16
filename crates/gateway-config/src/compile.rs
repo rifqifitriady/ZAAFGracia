@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::cidr::{Cidr, CidrSet};
 use crate::cors::{CompiledCors, compile_cors};
 use crate::error::{ConfigError, Problem, codes};
+use crate::filters::{CompiledFilters, compile_filters};
 use crate::model::*;
 use crate::python_plugin::{
     CompiledPluginServer, CompiledPythonPlugin, check_owned_conflicts, compile_python_plugin,
@@ -199,6 +200,8 @@ pub struct CompiledRoute {
     pub ip_access: Vec<Arc<CompiledIpAccess>>,
     /// The route's `cors` policy (at most one).
     pub cors: Option<Arc<CompiledCors>>,
+    /// `None` when the route has no `filters` (E1b).
+    pub filters: Option<CompiledFilters>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -495,6 +498,7 @@ pub fn compile_config(
                 .filter_map(|id| ip_policies.get(id).cloned())
                 .collect(),
             cors: dedup_ids(&r.policy_ids).find_map(|id| cors_policies.get(id).cloned()),
+            filters: compile_filters(r, &p, &mut problems),
         });
     }
 

@@ -199,6 +199,39 @@ def test_explain_passes_the_cors_preflight_through(client) -> None:
     assert "cors_preflight" not in plain
 
 
+FILTERS = [
+    {"type": "url_rewrite", "hostname": "orders.internal", "path": {"type": "replace_prefix_match", "value": "/orders"}},
+    {"type": "request_header_modifier", "set": [{"name": "x-api-version", "value": "1"}], "remove": ["x-debug"]},
+    {"type": "response_header_modifier", "add": [{"name": "cache-control", "value": "no-store"}]},
+    {"type": "request_query_modifier", "set": [{"name": "via", "value": "gateway"}]},
+]
+
+
+def test_explain_passes_the_rewrite_block_through(client) -> None:
+    document = copy.deepcopy(EXAMPLE)
+    document["spec"]["routes"][0]["filters"] = FILTERS
+    put_draft(client, document, 1)
+    response = client.post(
+        "/api/console/explain",
+        json={"host": "api.localhost", "method": "GET", "path": "/api/items?id=7"},
+        headers=CSRF,
+    )
+    assert response.status_code == 200
+    assert response.json()["rewrite"] == {
+        "original_target": "/api/items?id=7",
+        "effective_target": "/orders/items?id=7&via=gateway",
+        "effective_host": "orders.internal",
+        "request_headers": {"set": [{"name": "x-api-version", "value": "1"}], "add": [], "remove": ["x-debug"]},
+        "response_headers": {"set": [], "add": [{"name": "cache-control", "value": "no-store"}], "remove": []},
+    }
+    # A route without filters has no rewrite block.
+    put_draft(client, EXAMPLE, 2)
+    plain = client.post(
+        "/api/console/explain", json={"host": "api.localhost", "method": "GET", "path": "/api/orders"}, headers=CSRF
+    ).json()
+    assert "rewrite" not in plain
+
+
 def test_explain_on_an_invalid_draft_returns_the_validation_errors(client) -> None:
     put_draft(client, broken_example(), 1)
     body = client.post(

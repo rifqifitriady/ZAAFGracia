@@ -17,6 +17,7 @@ fn all_shipped_examples_parse() {
         "gateway-lua.json",
         "gateway-health.json",
         "gateway-edge.json",
+        "gateway-versioning.json",
         "gateway-python.json",
     ] {
         let path = format!(
@@ -824,6 +825,330 @@ fn cors_bounds_are_schema_violations() {
         (code.as_str(), pointer.as_str()),
         (codes::INVALID_VALUE, "/spec/policies/0/allow_methods/0")
     );
+}
+
+// --- E1b: route filters --------------------------------------------------------
+
+fn with_filters(filters: Value) -> Value {
+    let mut doc = common::minimal();
+    doc["spec"]["routes"][0]["filters"] = filters;
+    doc
+}
+
+fn first_filter_problems(filter: Value) -> Vec<(String, String, String)> {
+    problems(&with_filters(json!([filter])))
+}
+
+const F: &str = "/spec/routes/0/filters";
+
+#[test]
+fn filters_are_optional_and_every_shape_round_trips() {
+    let config = parse_config(&common::bytes(&common::minimal())).unwrap();
+    assert!(config.spec.routes[0].filters.is_empty());
+    assert!(
+        serde_json::to_value(&config.spec.routes[0])
+            .unwrap()
+            .get("filters")
+            .is_none(),
+        "an empty filters list is never written"
+    );
+    let filters = json!([
+        { "type": "url_rewrite", "hostname": "orders.internal",
+          "path": { "type": "replace_prefix_match", "value": "/orders" } },
+        { "type": "request_header_modifier", "set": [{ "name": "x-api-version", "value": "1" }],
+          "remove": ["x-debug"] },
+        { "type": "response_header_modifier", "set": [{ "name": "cache-control", "value": "private" }],
+          "add": [{ "name": "vary", "value": "accept" }], "remove": ["server"] },
+        { "type": "request_query_modifier", "set": [{ "name": "format", "value": "json" }],
+          "remove": ["debug"] }
+    ]);
+    let config = parse_config(&common::bytes(&with_filters(filters.clone()))).unwrap();
+    assert_eq!(config.spec.routes[0].filters.len(), 4);
+    assert_eq!(
+        serde_json::to_value(&config.spec.routes[0].filters).unwrap(),
+        filters
+    );
+}
+
+#[test]
+fn unknown_types_keys_and_json_types_keep_their_pointers() {
+    let cases = [
+        (
+            json!({ "type": "redirect" }),
+            codes::INVALID_VALUE,
+            format!("{F}/0/type"),
+        ),
+        (
+            json!({ "type": 7 }),
+            codes::INVALID_VALUE,
+            format!("{F}/0/type"),
+        ),
+        (
+            json!({ "type": "url_rewrite", "hostname": "a.internal", "extra": 1 }),
+            codes::UNKNOWN_FIELD,
+            format!("{F}/0/extra"),
+        ),
+        (
+            json!({ "type": "request_header_modifier", "set": "x" }),
+            codes::INVALID_VALUE,
+            format!("{F}/0/set"),
+        ),
+        (
+            json!({ "type": "request_query_modifier", "set": [{ "name": "a", "value": 1 }] }),
+            codes::INVALID_VALUE,
+            format!("{F}/0/set/0/value"),
+        ),
+        (
+            json!({ "type": "url_rewrite", "path": { "type": "rewrite_all", "value": "/x" } }),
+            codes::INVALID_VALUE,
+            format!("{F}/0/path/type"),
+        ),
+    ];
+    for (filter, code, pointer) in cases {
+        let found = problems(&with_filters(json!([filter.clone()])));
+        assert_eq!(found.len(), 1, "{filter}: {found:?}");
+        assert_eq!(
+            (found[0].0.as_str(), found[0].1.as_str()),
+            (code, pointer.as_str()),
+            "{filter}"
+        );
+    }
+    let kinds = &problems(&with_filters(json!([{ "type": "redirect" }])))[0].2;
+    assert!(
+        kinds.contains("url_rewrite") && !kinds.contains("redirect"),
+        "{kinds}"
+    );
+}
+
+#[test]
+fn filter_counts_and_operation_bounds_are_schema_violations() {
+    let five = json!([
+        { "type": "url_rewrite", "hostname": "a.internal" },
+        { "type": "request_header_modifier", "remove": ["x-a"] },
+        { "type": "response_header_modifier", "remove": ["x-a"] },
+        { "type": "request_query_modifier", "remove": ["a"] },
+        { "type": "url_rewrite", "hostname": "b.internal" },
+    ]);
+    assert_eq!(
+        problems(&with_filters(five)),
+        [violation(F, "must contain at most 4 item(s)")]
+    );
+    assert_eq!(
+        first_filter_problems(json!({ "type": "url_rewrite" })),
+        [violation(
+            &format!("{F}/0"),
+            "must set hostname, path or both"
+        )]
+    );
+    for kind in [
+        "request_header_modifier",
+        "response_header_modifier",
+        "request_query_modifier",
+    ] {
+        assert_eq!(
+            first_filter_problems(json!({ "type": kind })),
+            [violation(
+                &format!("{F}/0"),
+                "must set at least one operation"
+            )],
+            "{kind}"
+        );
+        let many: Vec<String> = (0..17).map(|i| format!("x-n{i}")).collect();
+        assert_eq!(
+            first_filter_problems(json!({ "type": kind, "remove": many })),
+            [violation(
+                &format!("{F}/0"),
+                "must contain at most 16 operations"
+            )],
+            "{kind}"
+        );
+        // 16 operations spread over the three lists are the limit.
+        let sixteen = json!({
+            "type": kind,
+            "set": (0..6).map(|i| json!({ "name": format!("x-s{i}"), "value": "v" })).collect::<Vec<_>>(),
+            "add": (0..5).map(|i| json!({ "name": format!("x-a{i}"), "value": "v" })).collect::<Vec<_>>(),
+            "remove": (0..5).map(|i| format!("x-r{i}")).collect::<Vec<_>>(),
+        });
+        parse_config(&common::bytes(&with_filters(json!([sixteen])))).unwrap();
+    }
+}
+
+#[test]
+fn header_names_are_lowercase_tokens_and_never_protected() {
+    let managed = "is managed by the gateway and cannot be modified";
+    let lowercase = "must be a lowercase HTTP header name";
+    for name in gateway_config::PROTECTED_REQUEST_HEADERS
+        .into_iter()
+        .chain(["x-forwarded-for", "x-forwarded-whatever"])
+    {
+        assert_eq!(
+            first_filter_problems(json!({
+                "type": "request_header_modifier",
+                "set": [{ "name": name, "value": "v" }]
+            })),
+            [violation(&format!("{F}/0/set/0/name"), managed)],
+            "{name}"
+        );
+    }
+    assert_eq!(
+        first_filter_problems(
+            json!({ "type": "request_header_modifier", "remove": ["x-ok", "cookie"] })
+        ),
+        [violation(&format!("{F}/0/remove/1"), managed)]
+    );
+    assert_eq!(
+        first_filter_problems(json!({
+            "type": "request_header_modifier",
+            "add": [{ "name": "X-Api-Version", "value": "1" }, { "name": "", "value": "1" }]
+        })),
+        [
+            violation(&format!("{F}/0/add/0/name"), lowercase),
+            violation(&format!("{F}/0/add/1/name"), lowercase),
+        ]
+    );
+    for name in gateway_config::PROTECTED_RESPONSE_HEADERS
+        .into_iter()
+        .chain(["access-control-allow-origin", "access-control-x"])
+    {
+        assert_eq!(
+            first_filter_problems(json!({ "type": "response_header_modifier", "remove": [name] })),
+            [violation(&format!("{F}/0/remove/0"), managed)],
+            "{name}"
+        );
+    }
+    // Direction matters: credentials are the gateway's on requests only, CORS on responses only.
+    for (kind, name) in [
+        ("response_header_modifier", "authorization"),
+        ("response_header_modifier", "set-cookie"),
+        ("response_header_modifier", "vary"),
+        ("response_header_modifier", "cache-control"),
+        ("response_header_modifier", "server"),
+        ("request_header_modifier", "access-control-request-method"),
+        ("request_header_modifier", "x-api-version"),
+    ] {
+        parse_config(&common::bytes(&with_filters(json!([
+            { "type": kind, "set": [{ "name": name, "value": "v" }] }
+        ]))))
+        .unwrap_or_else(|e| panic!("{kind} {name}: {e}"));
+    }
+}
+
+#[test]
+fn empty_operation_lists_are_not_an_operation() {
+    for kind in [
+        "request_header_modifier",
+        "response_header_modifier",
+        "request_query_modifier",
+    ] {
+        for list in ["set", "add", "remove"] {
+            assert_eq!(
+                first_filter_problems(json!({ "type": kind, list: [] })),
+                [violation(
+                    &format!("{F}/0"),
+                    "must set at least one operation"
+                )],
+                "{kind} {list}"
+            );
+        }
+    }
+}
+
+#[test]
+fn value_and_query_bounds_and_characters_are_schema_violations() {
+    let long = "v".repeat(4097);
+    assert_eq!(
+        first_filter_problems(json!({
+            "type": "response_header_modifier", "set": [{ "name": "x-a", "value": long }]
+        })),
+        [violation(
+            &format!("{F}/0/set/0/value"),
+            "length must be between 0 and 4096"
+        )]
+    );
+    let name = "n".repeat(129);
+    let value = "v".repeat(1025);
+    assert_eq!(
+        first_filter_problems(json!({
+            "type": "request_query_modifier",
+            "set": [{ "name": name, "value": value }],
+            "remove": [""]
+        })),
+        [
+            violation(
+                &format!("{F}/0/set/0/name"),
+                "length must be between 1 and 128"
+            ),
+            violation(
+                &format!("{F}/0/set/0/value"),
+                "length must be between 0 and 1024"
+            ),
+            violation(
+                &format!("{F}/0/remove/0"),
+                "length must be between 1 and 128"
+            ),
+        ]
+    );
+    let bad_name =
+        "must be a percent-encoded query name: visible ASCII without &, =, #, \", < or >";
+    let bad_value = "must be a percent-encoded query value: visible ASCII without &, #, \", < or >";
+    for bad in [
+        "a&b", "a=b", "a b", "a#b", "a\"b", "a<b", "a>b", "ünï", "a\tb",
+    ] {
+        assert_eq!(
+            first_filter_problems(json!({
+                "type": "request_query_modifier", "add": [{ "name": bad, "value": "v" }]
+            })),
+            [violation(&format!("{F}/0/add/0/name"), bad_name)],
+            "{bad:?}"
+        );
+    }
+    for bad in ["a&b", "a b", "a#b", "a\"b", "a<b", "a>b", "ünï", "a\nb"] {
+        assert_eq!(
+            first_filter_problems(json!({
+                "type": "request_query_modifier", "set": [{ "name": "q", "value": bad }]
+            })),
+            [violation(&format!("{F}/0/set/0/value"), bad_value)],
+            "{bad:?}"
+        );
+    }
+    // `=`, `%`, `?`, `[` and the other query characters of RFC 3986 are fine in a value.
+    parse_config(&common::bytes(&with_filters(json!([{
+        "type": "request_query_modifier",
+        "set": [{ "name": "a%62", "value": "x=1%2Fy?z[0]" }],
+        "add": [{ "name": "empty", "value": "" }]
+    }]))))
+    .unwrap();
+}
+
+#[test]
+fn url_rewrite_lengths_are_schema_violations() {
+    let path = |value: String| json!({ "type": "url_rewrite", "path": { "type": "replace_full_path", "value": value } });
+    assert_eq!(
+        first_filter_problems(path(String::new())),
+        [violation(
+            &format!("{F}/0/path/value"),
+            "length must be between 1 and 1024"
+        )]
+    );
+    assert_eq!(
+        first_filter_problems(path(format!("/{}", "a".repeat(1024)))),
+        [violation(
+            &format!("{F}/0/path/value"),
+            "length must be between 1 and 1024"
+        )]
+    );
+    assert_eq!(
+        first_filter_problems(json!({ "type": "url_rewrite", "hostname": "h".repeat(256) })),
+        [violation(
+            &format!("{F}/0/hostname"),
+            "length must be between 1 and 255"
+        )]
+    );
+    parse_config(&common::bytes(&with_filters(json!([path(format!(
+        "/{}",
+        "a".repeat(1023)
+    ))]))))
+    .unwrap();
 }
 
 // --- C4a: plugin_servers and the Python plugin form --------------------------

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://gateway.example.org/schemas/managed-bootstrap-v1alpha1.schema.json",
   "title": "ManagedBootstrap v1alpha1: what gatewayd serve --managed reads before its first snapshot",
-  "description": "At most 65536 bytes. Routes and listeners come only from the control plane. The node id is taken from the certificate's single zaaf://node/<node-id> URI SAN, never from this file. gatewayd also checks what JSON Schema cannot: the document has no duplicate keys, a bracketed endpoint host parses as an IPv6 address, the private key file mode has no world bits, and metrics_address parses as an IP address and port.",
+  "description": "At most 65536 bytes. Routes and listeners come only from the control plane. The node id is taken from the certificate's single zaaf://node/<node-id> URI SAN, never from this file. gatewayd also checks what JSON Schema cannot: the document has no duplicate keys, a bracketed endpoint host parses as an IPv6 address, the private key file mode has no world bits, the bootstrap, certificate and CA files have no group or world write bit, metrics_address and health.address parse as an IP address and port, each allowed root is an existing directory, and the cache directory is owned by the gatewayd user with no group or world bits.",
   "type": "object",
   "properties": {
     "apiVersion": { "const": "gateway.example.org/v1alpha1" },
@@ -50,6 +50,37 @@
         "metrics_address": { "type": "string", "minLength": 1, "maxLength": 512 }
       },
       "required": ["metrics_address"],
+      "additionalProperties": false
+    },
+    "cache": {
+      "type": "object",
+      "description": "The disk copy of the last ACKed snapshot and the fencing state, for a restart while the control plane is down.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true, "description": "false: no cache files and no persisted fencing state." },
+        "directory": { "type": "string", "maxLength": 4096, "pattern": "^/", "default": "/var/lib/gateway/managed", "description": "Created with mode 0700 when missing and its parent exists; must be owned by the gatewayd user with mode & 0o077 == 0." },
+        "startup_wait_seconds": { "type": "integer", "minimum": 0, "maximum": 120, "default": 15, "description": "How long startup waits for a control-plane snapshot before it serves the cache." }
+      },
+      "additionalProperties": false
+    },
+    "files": {
+      "type": "object",
+      "properties": {
+        "allowed_roots": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": { "type": "string", "maxLength": 4096, "pattern": "^/" },
+          "description": "Directories that snapshot paths (listener and upstream TLS files, plugin_root) must lie in, as written and after resolving symlinks. Default: the bootstrap file's directory. The identity files, the bootstrap file and the cache directory are refused even inside a root."
+        }
+      },
+      "additionalProperties": false
+    },
+    "health": {
+      "type": "object",
+      "properties": {
+        "address": { "type": "string", "minLength": 1, "maxLength": 512, "description": "IP address and port of a plain-HTTP GET /health/ready and GET /health/live endpoint for load balancers." }
+      },
+      "required": ["address"],
       "additionalProperties": false
     }
   },

@@ -57,7 +57,7 @@ with bounded Lua plugins, atomic hot reload, a web console and optional Python m
 <td width="33%" valign="top">
 
 **⊘ Policies**<br>
-<sub>JWT (RS256) against the policy's JWKS, failing closed with 503 once the keys are stale. Per-node token-bucket rate limits by client IP or JWT subject, answering 429 with <code>Retry-After</code>. IP allow and deny lists, and CORS with preflights answered by the gateway.</sub>
+<sub>JWT (RS256) against the policy's JWKS, failing closed with 503 once the keys are stale. Per-node token-bucket rate limits by client IP or JWT subject, answering 429 with <code>Retry-After</code>. IP allow and deny lists, and CORS with preflights answered by the gateway. Route filters rewrite the upstream path and host and edit request headers, response headers and the query; with version routing they send `/v1` and `/v2` to different upstreams.</sub>
 
 </td>
 </tr>
@@ -96,8 +96,8 @@ with bounded Lua plugins, atomic hot reload, a web console and optional Python m
 </td>
 <td valign="top">
 
-**⬡ Control plane (C1, C2)**<br>
-<sub><code>gateway-control</code>: OIDC sign-in with roles, drafts per deployment set, validation with <code>gatewayd check</code>, published revisions, an audit log and an outbox in PostgreSQL 17. Its distributor sends each revision to <code>gatewayd serve --managed</code> nodes over mTLS gRPC (C2).</sub>
+**⬡ Control plane (C1 to C3)**<br>
+<sub><code>gateway-control</code>: OIDC sign-in with roles, drafts per deployment set, validation with <code>gatewayd check</code>, published revisions, an audit log and an outbox in PostgreSQL 17. Its distributor sends each revision to <code>gatewayd serve --managed</code> nodes over mTLS gRPC (C2), canary nodes first, with rollback and an optional staleness limit (C3). A node keeps a disk cache and restarts without the control plane.</sub>
 
 </td>
 </tr>
@@ -157,7 +157,7 @@ target/release/gatewayd serve --config examples/standalone/gateway-minimal.json
 
 - **Data plane.** `gatewayd` is one Rust process on Pingora 0.9.1 that reads one native JSON configuration (`contracts/config/native-v1alpha1.schema.json`). Every request runs on the configuration generation that was current when it started.
 - **One node, managed locally.** `zaaf-console` keeps a versioned draft, validates and explains it with the real `gatewayd`, applies it through the admin socket and reads live traffic from the loopback `/metrics`.
-- **Many nodes, managed centrally.** `gateway-control` (C1) stores drafts, validation results, revisions and the audit log in PostgreSQL. Its distributor (C2) sends the newest published revision to the registered nodes of a deployment set, which run `gatewayd serve --managed` and answer ACK or NACK; see [Managed mode](docs/OPERATIONS.md#managed-mode-c2).
+- **Many nodes, managed centrally.** `gateway-control` (C1) stores drafts, validation results, revisions and the audit log in PostgreSQL. Its distributor (C2) sends the newest published revision to the registered nodes of a deployment set, canary nodes first and the others after the soak time (C3), which run `gatewayd serve --managed` and answer ACK or NACK; see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md).
 
 ## Status
 
@@ -168,7 +168,7 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | `gatewayd check`: strict parse, schema constraints, semantic compile, JSON pointer errors | Implemented (V1) |
 | `gatewayd explain`: static route selection (host, method, Exact/PathPrefix, headers, query) | Implemented (V1) |
 | `gatewayd serve`: HTTP/1.1 and h2c downstream, HTTP/1.1 and h2c upstream, weighted round-robin, connection reuse | Implemented (V2) |
-| Gateway errors 400 `bad_request`, 403 `ip_denied` and `cors_preflight_denied` (E1a), 404 `no_route`, 413, 431, 502 (`upstream_unavailable`, `upstream_invalid`, `upstream_tls`), 503 `overloaded` and `no_healthy_upstream` (E3), 504; JSON access log on stderr (including `jwt_policy`: the id of the JWT policy that validated the request's token, otherwise null; null when the JWT policy or a rate limit refused the request (401, 429, 503 `jwks_unavailable`), even when the token was valid, and set on plugin failures (500 `plugin_failed`, 503 `plugin_overloaded`) after an accepted token; never the subject) | Implemented (V2, `upstream_tls` V3) |
+| Gateway errors 400 `bad_request`, 403 `ip_denied` and `cors_preflight_denied` (E1a), 404 `no_route`, 413, 431, 502 (`upstream_unavailable`, `upstream_invalid`, `upstream_tls`), 503 `overloaded`, `config_stale` (a managed node past its staleness limit, before any route is chosen) and `no_healthy_upstream` (E3), 504; JSON access log on stderr (including `jwt_policy`: the id of the JWT policy that validated the request's token, otherwise null; null when the JWT policy or a rate limit refused the request (401, 429, 503 `jwks_unavailable`), even when the token was valid, and set on plugin failures (500 `plugin_failed`, 503 `plugin_overloaded`) after an accepted token; never the subject) | Implemented (V2, `upstream_tls` V3) |
 | Request hygiene: dot-segment paths (`.`, `..`, `%2e` forms, also before a `;` or `%3b` parameter such as `..;`) rejected with 400; client `X-Forwarded-For`/`Forwarded` stripped and one `X-Forwarded-For` set: the peer IP, or the chain resolved through the listener's trusted proxies (`client_ip`, E1a) | Implemented (V2, `;` forms V3, trusted proxies E1a) |
 | Upstream retries: off, with one exception: a `GET`, `HEAD` or `OPTIONS` that declares no body is sent once more, on a new try, when the reused pooled upstream connection it went out on was closed before any byte of a response arrived. See [Upstream retries](docs/OPERATIONS.md#upstream-retries) | Implemented (v0.1.0) |
 | HTTPS listeners: certificate chain and key loaded and checked at startup (`TLS_UNAVAILABLE` exit 3, `TLS_INVALID` exit 1, before binding); ALPN `h2` + `http/1.1` when `http2` is true | Implemented (V3) |
@@ -186,8 +186,10 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | Local console U2, U3a, U3b and U3c (`python/local-console`) | Implemented: `zaaf-console` serves the console on 127.0.0.1 with an `admin` sign-in (default `admin123`, must be changed at first sign-in), keeps one versioned draft of a `--config` file, and validates and explains it with the real `gatewayd check`/`explain` (static only). U3 (local mode, needs gatewayd V6a or newer, which `main` has): with `--admin-socket`, Apply, Rollback, Adopt live file, runtime status and an audit log are implemented in the backend (U3a) and tested against the real gatewayd, and the web console has the Review & apply, History, Gateways and Activity pages, with re-authentication and no success shown before the gateway confirms it (U3b); both are tested end to end against a real gatewayd (`ZAAF_E2E_APPLY=1 pnpm test:e2e:apply`). The V8 installer option for `/etc/gateway/managed/` is a follow-up. Live traffic (U3c): when the `telemetry.metrics_address` of the configuration gatewayd runs is a loopback IP with a fixed port, the console reads gatewayd's `/metrics` every 5 s while someone looks and shows req/s, p95, 4xx and 5xx share per route and per upstream, plus upstream failures (no answer from the upstream) apart from 5xx, as charts with data tables on the Overview and route detail and as numbers on the Traffic map. Rates come from real scrapes only: gaps stay gaps, and otherwise it says why there are no numbers. See [python/local-console/README.md](python/local-console/README.md). |
 | Control plane C1 (`python/control-plane`, `gateway-control`): Bearer tokens from any OIDC identity provider (RS256, ES256) with four roles (`viewer` < `editor` < `publisher` < `admin`), one draft per deployment set, validation with the real `gatewayd check`, publish to immutable revisions, an audit log and a transactional outbox in PostgreSQL 17. C1 sends nothing to any node and never changes a gateway. See [python/control-plane/README.md](python/control-plane/README.md) | Implemented (C1, merged after v0.1.0) |
 | Upstream health: optional `backends[].health` with active probes (TCP or TLS connect, or HTTP `GET` with an `expected_status` range; healthy and unhealthy thresholds; one `upstream-health` thread, at most 64 probes at once) and passive outlier detection (consecutive real-traffic failures, ejection doubling up to `max_ejection_ms` with ±10 % jitter, a half-open budget), and `max_ejected_percent`. A route skips a backend with no usable endpoint and answers 503 `no_healthy_upstream` only when every backend is down. No retry is added. See [Upstream health](docs/OPERATIONS.md#upstream-health) | Implemented (E3) |
+| Route filters and version routing: route `filters` (`url_rewrite` of the upstream path by prefix or full path and of the upstream host; request and response header modifiers; request query modifier; at most 16 operations per modifier, protected names refused), computed once and applied to the upstream request, the matched route's policies always running on the original request; access log `original_path`, `effective_path` and `effective_host`; `gatewayd explain` shows the rewrite. See [Route filters and version routing](docs/OPERATIONS.md#route-filters-and-version-routing) and `examples/standalone/gateway-versioning.json` | Implemented (E1b) |
 | Client IP, IP access and CORS: listener `client_ip` (`trusted_proxies`, `X-Forwarded-For` or `Forwarded`, `max_hops`; a malformed or too long chain falls back to the peer and is counted); policy `ip_access` (IPv4 and IPv6 CIDR `allow` and `deny`, deny wins, 403 `ip_denied`); policy `cors` (exact origins or `*`, preflights answered 204 or 403 `cors_preflight_denied` by the gateway and never forwarded, CORS headers and `Vary: Origin` on every response of the route, gateway errors included). Access log `client_ip` is the resolved client, `peer_ip` the TCP peer. See [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors) | Implemented (E1a) |
 | Distribution and node enrollment (C2): `gatewayd serve --managed` receives published revisions from the control plane over one mTLS gRPC stream and answers ACK or NACK, with operator-issued node certificates, a node registry, epoch fencing and a nodes view in the Admin API. See [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [python/control-plane/README.md](python/control-plane/README.md#distributor-c2) | [Implemented (C2)](docs/OPERATIONS.md#managed-mode-c2) |
+| Rollout and offline behavior (C3): a publish reaches the canary nodes first and the other nodes after a soak (promoted automatically, halted by a NACK or by hand), rollback republishes old content as a new generation (admin), a set policy sets the soak and an optional staleness limit (503 `config_stale` and readiness `snapshot_stale` once a node has heard nothing for that long), and a node writes its last ACKed snapshot and fencing state to a private cache directory, restarts from it while the control plane is down, confines the paths a document names to `files.allowed_roots`, and serves a plain-HTTP readiness endpoint (`health.address`). See [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md) | [Implemented (C3)](docs/runbooks/managed.md) |
 
 ## Roadmap
 
@@ -197,9 +199,10 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | Console | U1 example mode · U2 local console · U3 apply, rollback and live traffic | Released in **v0.1.0** (source only; the tarballs hold the gateway) |
 | Control plane | C1 drafts, validate, publish, audit, outbox | **On `main`** since PR #18 |
 | Upstream health | E3 active and passive health checks, ejection, circuit breaker | Implemented (E3): see [Upstream health](docs/OPERATIONS.md#upstream-health) |
-| Edge policies | E1a client IP, IP access and CORS · E1b route filters and version routing | E1a implemented: see [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors); E1b planned |
+| Edge policies | E1a client IP, IP access and CORS · E1b route filters and version routing | Implemented: see [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors) (E1a) and [Route filters and version routing](docs/OPERATIONS.md#route-filters-and-version-routing) (E1b) |
 | Distribution | C2 mTLS snapshot distribution and node enrollment | Implemented (C2): see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) |
-| Next | C3 rollout, rollback, secrets and offline restart · E1b route filters and version routing | Planned in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) |
+| Rollout and offline | C3 canary rollout, rollback, control-plane outage, offline restart from the disk cache, staleness limit | Implemented (C3): see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md) |
+| Next | E2 control-plane secrets | Planned in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) |
 
 ## Build
 
@@ -243,8 +246,10 @@ The operator reference for `serve` is in **[docs/OPERATIONS.md](docs/OPERATIONS.
 - [Upstream retries](docs/OPERATIONS.md#upstream-retries): the one stale-connection retry and everything that is never retried.
 - [Upstream health](docs/OPERATIONS.md#upstream-health): the `health` block, active probes, passive ejection, selection, reload behaviour, events and status.
 - [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors): trusted proxies, the resolved client, `ip_access` lists and CORS preflights.
+- [Route filters and version routing](docs/OPERATIONS.md#route-filters-and-version-routing): the four filters, protected headers, rewrite semantics and version routing by path or header.
 - [Reload and admin socket](docs/OPERATIONS.md#reload-and-admin-socket): triggers, the pipeline, restart-only changes, generations, state carried over, drain, shutdown and the admin API.
-- [Managed mode (C2)](docs/OPERATIONS.md#managed-mode-c2): `serve --managed`, the bootstrap, node identity and rotation, readiness, ACK and NACK codes, fencing, reconnects and status.
+- [Managed mode (C2)](docs/OPERATIONS.md#managed-mode-c2): `serve --managed`, the bootstrap, node identity and rotation, readiness, ACK and NACK codes, fencing, reconnects and status; the disk cache, staleness limit, allowed roots and readiness endpoint (C3b).
+- [Managed runbook](docs/runbooks/managed.md): installing a managed node, rollouts and rollback, control-plane outages, restarts without the control plane, certificates and troubleshooting.
 - [Known limitations](docs/OPERATIONS.md#known-limitations): the full list.
 
 ## Limits
@@ -255,10 +260,11 @@ The main limits of v0.1.0; the full list with the reasons is in [Known limitatio
 - Rate limits are per node, not a cluster quota: N gateway nodes allow up to N times the configured rate.
 - `/metrics` has no authentication: keep `metrics_address` on loopback or behind a network boundary.
 - The access log records `client_ip` and `peer_ip`, which are personal data, and paths as sent (without the query): set log retention and access accordingly.
+- Route filters cannot set credentials, framing or forwarding headers, and nothing is routed again after a rewrite; upstream credential injection belongs to E2.
 - CORS is not authentication: an allowed preflight grants nothing, and the actual request still runs the route's JWT and rate limits. Preflights are not rate-limited.
 - `timeouts.total_ms` is best effort on Pingora 0.9.1, and WebSocket works over HTTP/1.1 `Upgrade` only (no WebSocket over HTTP/2).
 - Certificate rotation, listener changes, `admin.socket_path` and `telemetry.metrics_address` need a restart, and a reload does not follow a swapped symlink (such as a Kubernetes ConfigMap volume).
-- A managed node (C2) holds its active revision in memory only: restarted while the control plane is unreachable, it serves nothing until it connects. A managed node applies a listener change only after a restart, and node certificates have no revocation list (keep them short-lived). Rollout, rollback, secrets and a disk cache are C3.
+- A managed node restarted while the control plane is unreachable serves its disk cache after a 15 s wait, and only when the TLS files the cached document names are mounted (snapshots carry no secrets). A managed node applies a listener change only after a restart, and node certificates have no revocation list (keep them short-lived).
 
 ## Test
 
@@ -276,13 +282,16 @@ scripts/check-tls-backend.sh
 cargo run --locked -p proto-gen && git diff --exit-code -- crates/gateway-distribution/src/proto
 ```
 
-The two managed-mode end-to-end files need the control plane and PostgreSQL 17 (`initdb` from `PG_BIN` or `PATH`, or a server in `GATEWAY_CONTROL_TEST_DSN`). They run in the control-plane venv, as in `control-plane.yml` (details in [python/control-plane/README.md](python/control-plane/README.md#development-and-tests)):
+The managed-mode end-to-end files (`test_distribution.py`, `test_fencing.py`, `test_rollout.py`, `test_cp_outage.py`, `test_secret_bootstrap.py`) need the control plane and PostgreSQL 17 (`initdb` from `PG_BIN` or `PATH`, or a server in `GATEWAY_CONTROL_TEST_DSN`). They run in the control-plane venv, as in `control-plane.yml` (details in [python/control-plane/README.md](python/control-plane/README.md#development-and-tests)):
 
 ```sh
-python/control-plane/.venv/bin/python -m pip install -r tests/integration/requirements.txt
+python/control-plane/.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r tests/integration/requirements.lock
 PG_BIN="$(brew --prefix postgresql@17)/bin" GATEWAYD_BIN="$PWD/target/release/gatewayd" \
-  python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py
+  python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py \
+    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py
 ```
+
+`tests/integration/test_cp_outage_30min.py` (a 30-minute control-plane outage, also run by the nightly workflow) is not part of that list and is skipped unless `ZAAF_RUN_30MIN=1` is set (the nightly workflow sets it), so a bare `pytest tests/integration` does not spend 35 minutes on it; run it alone with that variable, under `caffeinate -i` on a laptop.
 
 `tests/performance/baseline.py` runs the NFR-02/03 profile: a constant request rate (default 1000 requests/s for 900 s over 100 routes) against one local echo upstream through `gatewayd serve`. It needs the release binary, the packages in `tests/integration/requirements.txt` and the load generator [`oha`](https://github.com/hatoo/oha) on `PATH` (or `--oha PATH`):
 

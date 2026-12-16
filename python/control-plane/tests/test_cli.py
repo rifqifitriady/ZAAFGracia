@@ -16,12 +16,14 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
 from conftest import FakeIssuer, execute, rows, write_config
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from gateway_control import cli
+from gateway_control.store.migrate import load_migrations, migrate
 
 
 @pytest.fixture
@@ -35,9 +37,9 @@ def config_for(tmp_path: Path, issuer: FakeIssuer, gatewayd_bin: Path) -> Any:
 def test_migrate_then_check(empty_database: str, config_for: Any, capsys: pytest.CaptureFixture[str]) -> None:
     config = config_for(empty_database)
     assert cli.main(["migrate", "--config", config, "--check"]) == 1
-    assert "pending migrations: 0001, 0002" in capsys.readouterr().out
+    assert "pending migrations: 0001, 0002, 0003" in capsys.readouterr().out
     assert cli.main(["migrate", "--config", config]) == 0
-    assert "applied migrations: 0001, 0002" in capsys.readouterr().out
+    assert "applied migrations: 0001, 0002, 0003" in capsys.readouterr().out
     assert cli.main(["migrate", "--config", config]) == 0
     assert "schema is up to date" in capsys.readouterr().out
     assert cli.main(["migrate", "--config", config, "--check"]) == 0
@@ -50,6 +52,22 @@ def test_serve_refuses_a_schema_that_is_behind_and_never_migrates(
     assert cli.main(["serve", "--config", config_for(empty_database)]) == 3
     assert "schema_outdated" in capsys.readouterr().err
     assert rows(empty_database, "SELECT to_regclass('schema_migrations')") == [(None,)]
+
+
+def test_serve_and_the_distributor_need_schema_version_3(
+    empty_database: str, config_for: Any, distributor_section: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """C3 spec §6: a database migrated to 0002 (C2) is behind until `migrate` applies 0003."""
+    monkeypatch.setattr("uvicorn.run", lambda *a, **k: pytest.fail("serve must not start"))
+    monkeypatch.setattr("gateway_control.distributor.server.serve", lambda settings: pytest.fail("must not start"))
+    with psycopg.connect(empty_database, autocommit=True) as conn:
+        assert migrate(conn, load_migrations()[:2]) == [1, 2]
+    assert cli.main(["serve", "--config", config_for(empty_database)]) == 3
+    assert cli.main(["distributor", "--config", config_for(empty_database, distributor=distributor_section)]) == 3
+    assert capsys.readouterr().err.count("schema_outdated") == 2
+    assert cli.main(["migrate", "--config", config_for(empty_database)]) == 0
+    assert "applied migrations: 0003" in capsys.readouterr().out
 
 
 def test_a_changed_migration_stops_migrate_and_serve(
