@@ -30,12 +30,15 @@ FIELDS = (
     "code",
     "reason",
 )
+MAX_VALUE_CHARS = 256
 
 
 def log(event: str, *, level: str = "info", **fields: Any) -> None:
     unknown = sorted(set(fields) - set(FIELDS))
     if unknown:
         raise TypeError(f"log field not allowed: {unknown[0]}")
+    if "?" in str(fields.get("route") or ""):
+        raise TypeError("log field route must be a route template, not a path with a query")
     record: dict[str, Any] = {
         "ts": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         "level": level,
@@ -44,7 +47,7 @@ def log(event: str, *, level: str = "info", **fields: Any) -> None:
     for name in FIELDS:
         value = fields.get(name)
         if value is not None:
-            record[name] = value if isinstance(value, (bool, int, float)) else str(value)
+            record[name] = value if isinstance(value, (bool, int, float)) else str(value)[:MAX_VALUE_CHARS]
     sys.stderr.write(json.dumps(record, separators=(",", ":")) + "\n")
     sys.stderr.flush()
 

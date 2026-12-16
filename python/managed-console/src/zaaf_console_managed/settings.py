@@ -23,7 +23,8 @@ ALGORITHMS = ("RS256", "ES256")
 # Parameters the console server sets itself; `oidc.extra_authorize_params` may not override them.
 RESERVED_AUTHORIZE_PARAMS = frozenset(
     {"response_type", "client_id", "redirect_uri", "scope", "state", "nonce", "code_challenge",
-     "code_challenge_method", "prompt", "max_age", "login_hint", "id_token_hint", "response_mode"}
+     "code_challenge_method", "prompt", "max_age", "login_hint", "id_token_hint", "response_mode",
+     "request", "request_uri"}
 )
 
 
@@ -89,7 +90,7 @@ class Settings:
             return None
         try:
             secret = self.oidc.client_secret_file.read_text("utf-8").strip()
-        except (OSError, UnicodeDecodeError) as error:
+        except (OSError, ValueError) as error:  # ValueError: a NUL byte in the path, or undecodable text
             raise FileUnusable("oidc.client_secret_file: cannot be read") from error
         if not secret:
             raise FileUnusable("oidc.client_secret_file: is empty")
@@ -103,12 +104,21 @@ def load_settings(path: Path) -> Settings:
     except OSError as error:
         raise ConfigError("config file cannot be read") from error
     try:
-        document = json.loads(raw)
+        document = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
     except (ValueError, RecursionError) as error:
         raise ConfigError("config file is not valid JSON") from error
     settings = parse_settings(document)
     check_files(settings)
     return settings
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in result:
+            raise ConfigError("config contains a duplicate key")
+        result[name] = value
+    return result
 
 
 def parse_settings(document: Any) -> Settings:
@@ -168,7 +178,7 @@ def _oidc(value: Any) -> OidcSettings:
         raise ConfigError('oidc.scopes: must be a list of scope names that includes "openid"')
     extra = _object(oidc.get("extra_authorize_params", {}), "oidc.extra_authorize_params", None)
     for name, param in extra.items():
-        if name in RESERVED_AUTHORIZE_PARAMS:
+        if name.lower() in RESERVED_AUTHORIZE_PARAMS:
             raise ConfigError("oidc.extra_authorize_params: a parameter the console sets itself cannot be overridden")
         if not isinstance(param, str) or _has_control(name) or _has_control(param) or not name:
             raise ConfigError("oidc.extra_authorize_params: names and values must be clean strings")
@@ -226,7 +236,7 @@ def check_files(settings: Settings) -> None:
     if secret_file is not None:
         try:
             info = secret_file.stat()
-        except OSError as error:
+        except (OSError, ValueError) as error:
             raise FileUnusable("oidc.client_secret_file: cannot be read") from error
         if not stat.S_ISREG(info.st_mode):
             raise FileUnusable("oidc.client_secret_file: must be a regular file")

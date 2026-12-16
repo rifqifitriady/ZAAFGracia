@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 from zaaf_console_managed.settings import ConfigError, FileUnusable, load_settings, parse_settings
 
@@ -82,6 +87,9 @@ def test_bad_values_are_exit_2(bad: dict[str, Any]) -> None:
         {"issuer": "https://idp.example.com", "client_id": "c", "algorithms": ["HS256"]},
         {"issuer": "https://idp.example.com", "client_id": "c", "algorithms": []},
         {"issuer": "https://idp.example.com", "client_id": "c", "extra_authorize_params": {"state": "x"}},
+        {"issuer": "https://idp.example.com", "client_id": "c", "extra_authorize_params": {"Prompt": "none"}},
+        {"issuer": "https://idp.example.com", "client_id": "c", "extra_authorize_params": {"REQUEST_URI": "https://x"}},
+        {"issuer": "https://idp.example.com", "client_id": "c", "extra_authorize_params": {"request": "eyJ"}},
         {"issuer": "https://idp.example.com", "client_id": "c", "extra_authorize_params": {"audience": 1}},
         {"issuer": "https://idp.example.com", "client_id": "c", "extra_authorize_params": {"audience": "a\nb"}},
         {"issuer": "https://idp.example.com", "client_id": "c", "surprise": True},
@@ -148,7 +156,8 @@ def test_client_secret_file_rules(tmp_path: Path) -> None:
     secret.chmod(0o600)
     settings = load_settings(write_config(tmp_path, oidc=oidc))
     assert settings.read_client_secret() == "s3cret"
-    assert "s3cret" not in repr(settings)
+    assert "s3cret" not in repr(settings) and "s3cret" not in repr(settings.oidc)
+    assert settings.oidc.client_secret_file == secret
     secret.write_text("   \n")
     with pytest.raises(FileUnusable, match="is empty"):
         load_settings(write_config(tmp_path, oidc=oidc))
@@ -168,3 +177,74 @@ def test_bad_ca_and_tls_files_are_exit_3(tmp_path: Path) -> None:
         load_settings(write_config(tmp_path, listen={"address": "0.0.0.0:8480", "tls_cert_file": str(junk), "tls_key_file": str(junk)}))
     with pytest.raises(FileUnusable, match="control_plane.ca_file"):
         load_settings(write_config(tmp_path, control_plane={"url": "https://c.internal", "ca_file": str(tmp_path / "absent.pem")}))
+
+
+def test_duplicate_keys_in_the_config_are_exit_2(tmp_path: Path) -> None:
+    path = write_config(tmp_path)
+    text = path.read_text()
+    path.write_text(text.replace('{"public_origin"', '{"public_origin": "https://other.example.com", "public_origin"', 1))
+    with pytest.raises(ConfigError, match="duplicate key"):
+        load_settings(path)
+    nested = tmp_path / "nested.json"
+    nested.write_text('{"public_origin": "https://c.example.com", "control_plane": {"url": "https://c.internal", "url": "https://d.internal"},'
+                      ' "oidc": {"issuer": "https://idp.example.com", "client_id": "c"}}')
+    with pytest.raises(ConfigError, match="duplicate key"):
+        load_settings(nested)
+
+
+def test_a_nul_byte_in_the_secret_path_is_exit_3_not_a_traceback(tmp_path: Path) -> None:
+    oidc = {"issuer": "https://idp.example.com", "client_id": "c", "client_secret_file": str(tmp_path / "s\x00ecret")}
+    with pytest.raises(FileUnusable, match="client_secret_file"):
+        load_settings(write_config(tmp_path, oidc=oidc))
+    with pytest.raises(FileUnusable, match="client_secret_file"):
+        parse_settings(document(oidc=oidc)).read_client_secret()
+
+
+def test_a_0400_secret_file_is_accepted(tmp_path: Path) -> None:
+    secret = tmp_path / "secret"
+    secret.write_text("s3cret")
+    secret.chmod(0o400)
+    oidc = {"issuer": "https://idp.example.com", "client_id": "c", "client_secret_file": str(secret)}
+    assert load_settings(write_config(tmp_path, oidc=oidc)).read_client_secret() == "s3cret"
+
+
+def test_ipv6_loopback_listener_and_origins() -> None:
+    settings = parse_settings(document(listen={"address": "[::1]:8480"}, public_origin="http://[::1]:8480",
+                                       control_plane={"url": "http://[::1]:8470"}))
+    assert (settings.host, settings.port) == ("::1", 8480)
+    assert settings.public_origin == "http://[::1]:8480" and settings.public_host == "[::1]:8480"
+    assert settings.control_plane_url == "http://[::1]:8470" and settings.secure is False
+    with pytest.raises(ConfigError):
+        parse_settings(document(listen={"address": "[::]:8480"}))
+
+
+def make_cert(tmp_path: Path) -> tuple[Path, Path]:
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "console.example.com")])
+    now = datetime.now(UTC)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=1)).sign(key, hashes.SHA256()))
+    cert_file, key_file = tmp_path / "tls.pem", tmp_path / "tls.key"
+    cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+    return cert_file, key_file
+
+
+def test_a_non_loopback_listener_with_a_valid_certificate_and_key_is_accepted(tmp_path: Path) -> None:
+    cert_file, key_file = make_cert(tmp_path)
+    listen = {"address": "0.0.0.0:8480", "tls_cert_file": str(cert_file), "tls_key_file": str(key_file)}
+    settings = load_settings(write_config(tmp_path, listen=listen, control_plane={"url": "https://c.internal", "ca_file": str(cert_file)}))
+    assert (settings.host, settings.port, settings.tls_cert_file, settings.tls_key_file) == ("0.0.0.0", 8480, cert_file, key_file)
+    assert settings.control_plane_ca == cert_file
+    (tmp_path / "other").mkdir()
+    other_key = make_cert(tmp_path / "other")[1]
+    with pytest.raises(FileUnusable, match="listen.tls_cert_file"):
+        load_settings(write_config(tmp_path, listen={**listen, "tls_key_file": str(other_key)}))
+
+
+def test_a_certificate_without_a_key_is_exit_2(tmp_path: Path) -> None:
+    cert_file, _ = make_cert(tmp_path)
+    with pytest.raises(ConfigError):
+        parse_settings(document(listen={"address": "127.0.0.1:8480", "tls_cert_file": str(cert_file)}))
