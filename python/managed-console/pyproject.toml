@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zaaf-console-managed"
+version = "0.1.0"
+description = "ZAAF Gracia managed console server: OIDC sign-in, sessions and an allow-list forwarder to the control plane"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "GPL-3.0-only"
+dependencies = [
+  "cryptography==50.0.2",
+  "fastapi==0.165.0",
+  "httpx2==2.16.2",
+  "PyJWT==2.15.1",
+  "uvicorn==0.55.0",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest==9.2.0",
+]
+
+[project.scripts]
+zaaf-console-managed = "zaaf_console_managed.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error"]
