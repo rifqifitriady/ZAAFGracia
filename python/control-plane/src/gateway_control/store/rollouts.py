@@ -8,6 +8,7 @@ distributor lock only the rollout row (`lock`).
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -128,33 +129,53 @@ async def create(
     return Rollout(**inserted), open_rollout.id if open_rollout is not None else None
 
 
-async def promote(conn: Connection, rollout_id: UUID, actor: str) -> Rollout:
+class RolloutNotUpdated(RuntimeError):
+    """A guarded update matched no row: the caller broke the lock protocol (it must hold the rollout row
+    lock and have checked the state first). Never an expected outcome, so it surfaces as a server error
+    and rolls the transaction back instead of silently skipping or double-applying a transition."""
+
+
+def _states(expected: Collection[str]) -> list[str]:
+    return sorted(expected)
+
+
+async def promote(conn: Connection, set_id: UUID, rollout_id: UUID, actor: str, expected: Collection[str]) -> Rollout:
+    """`expected` (the states the caller just checked under the row lock) -> `promoted`."""
     cursor = await conn.execute(
         f"""UPDATE rollouts SET state = 'promoted', version = version + 1, promoted_by = %s, promoted_at = now(), ended_at = now()
-            WHERE id = %s RETURNING {_COLUMNS}""",
-        (actor, rollout_id),
+            WHERE id = %s AND set_id = %s AND state = ANY(%s) RETURNING {_COLUMNS}""",
+        (actor, rollout_id, set_id, _states(expected)),
     )
     row = await cursor.fetchone()
-    assert row is not None
+    if row is None:
+        raise RolloutNotUpdated(f"promote: rollout {rollout_id} of set {set_id} is not in {_states(expected)}")
     return Rollout(**row)
 
 
-async def halt(conn: Connection, rollout_id: UUID, actor: str, reasons: list[dict[str, Any]]) -> Rollout:
+async def halt(
+    conn: Connection, set_id: UUID, rollout_id: UUID, actor: str, reasons: list[dict[str, Any]], expected: Collection[str]
+) -> Rollout:
+    """`expected` -> `halted`, with the reasons (capped) and the gate closed."""
     cursor = await conn.execute(
         f"""UPDATE rollouts SET state = 'halted', version = version + 1, halted_by = %s, halt_reason = %s, gate_since = NULL
-            WHERE id = %s RETURNING {_COLUMNS}""",
-        (actor, Jsonb(reasons[: plan.MAX_HALT_REASONS]), rollout_id),
+            WHERE id = %s AND set_id = %s AND state = ANY(%s) RETURNING {_COLUMNS}""",
+        (actor, Jsonb(reasons[: plan.MAX_HALT_REASONS]), rollout_id, set_id, _states(expected)),
     )
     row = await cursor.fetchone()
-    assert row is not None
+    if row is None:
+        raise RolloutNotUpdated(f"halt: rollout {rollout_id} of set {set_id} is not in {_states(expected)}")
     return Rollout(**row)
 
 
-async def set_state(conn: Connection, rollout_id: UUID, state: str) -> None:
+async def set_state(conn: Connection, set_id: UUID, rollout_id: UUID, state: str, expected: Collection[str]) -> None:
     """`canary` <-> `blocked`; the gate restarts from closed."""
-    await conn.execute(
-        "UPDATE rollouts SET state = %s, version = version + 1, gate_since = NULL WHERE id = %s", (state, rollout_id)
+    cursor = await conn.execute(
+        """UPDATE rollouts SET state = %s, version = version + 1, gate_since = NULL
+           WHERE id = %s AND set_id = %s AND state = ANY(%s)""",
+        (state, rollout_id, set_id, _states(expected)),
     )
+    if cursor.rowcount != 1:
+        raise RolloutNotUpdated(f"set_state: rollout {rollout_id} of set {set_id} is not in {_states(expected)}")
 
 
 async def set_gate(conn: Connection, rollout_id: UUID, gate_since: datetime | None) -> None:

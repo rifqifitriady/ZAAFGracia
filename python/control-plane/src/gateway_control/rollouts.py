@@ -9,6 +9,7 @@ node its new desired revision.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 from uuid import UUID
@@ -127,10 +128,12 @@ async def list_rollouts(
     limit: int = Query(PAGE_DEFAULT, ge=1, le=PAGE_MAX),
 ) -> dict[str, Any]:
     async with get_services(request).db.connection() as conn, conn.transaction():
-        rollouts = await rollouts_store.page(conn, access.deployment_set.id, before, limit)
+        # One row more than asked, to know whether an older page exists.
+        fetched = await rollouts_store.page(conn, access.deployment_set.id, before, limit + 1)
+    rollouts = fetched[:limit]
     return {
         "items": [summary_json(r) for r in rollouts],
-        "next_before": rollouts[-1].target_generation if len(rollouts) == limit else None,
+        "next_before": rollouts[-1].target_generation if len(fetched) > limit else None,
     }
 
 
@@ -173,17 +176,21 @@ async def _transition(request: Request, access: SetAccess, rollout_id: str, acti
                 raise Problem(409, "rollout_not_open", f"A {rollout.state} rollout cannot be changed this way.",
                               state=rollout.state)
             previous = rollout.state
+            committed = dict(entry.details)
             if action == "rollout.promote":
-                rollout = await rollouts_store.promote(conn, rollout.id, access.caller.subject)
-                entry.details["forced"] = True
+                rollout = await rollouts_store.promote(conn, set_id, rollout.id, access.caller.subject, allowed)
+                committed["forced"] = True
             else:
                 reason = {"node_id": None, "code": plan.MANUAL_HALT, "pointer": ""}
-                rollout = await rollouts_store.halt(conn, rollout.id, access.caller.subject, [reason])
-            entry.details.update(generation=rollout.target_generation, previous_state=previous, state=rollout.state)
-            await write(conn, entry, "ok")
+                rollout = await rollouts_store.halt(conn, set_id, rollout.id, access.caller.subject, [reason], allowed)
+            # The state change is recorded on a copy: if anything below raises, the transaction rolls back and the
+            # error row (written from `entry`) must not claim a state that was never committed.
+            committed.update(generation=rollout.target_generation, previous_state=previous, state=rollout.state)
+            await write(conn, replace(entry, details=committed), "ok")
             await conn.execute("SELECT pg_notify(%s, %s)", (outbox_store.CHANNEL, str(set_id)))
             body = await detail_json(conn, rollout)
-    log("rollout_state", set_id=set_id, rollout_id=rollout.id, **{"from": previous, "to": rollout.state})
+    log("rollout_state", set_id=set_id, rollout_id=rollout.id, reason="forced" if action == "rollout.promote" else "manual",
+        **{"from": previous, "to": rollout.state})
     return JSONResponse(body, headers={"ETag": f'"{rollout.version}"'})
 
 

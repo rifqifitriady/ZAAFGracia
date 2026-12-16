@@ -3,16 +3,22 @@ manual halt (publisher) with If-Match on the rollout version, audit and NOTIFY."
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from collections.abc import Callable
 from typing import Any
+from uuid import UUID
 
 import psycopg
 import pytest
 from conftest import create_set, example_document, execute, publish, put_draft, register_node, rows, validate
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from psycopg.rows import dict_row
+from test_rollback import race
 
+from gateway_control.store import rollouts as rollouts_store
 from gateway_control.store.drafts import canonical_bytes
 
 Headers = Callable[..., dict[str, str]]
@@ -102,6 +108,10 @@ def test_the_list_is_newest_first_with_paging(client: TestClient, roles: dict[st
     assert ([i["target_generation"] for i in page["items"]], page["next_before"]) == ([3, 2], 2)
     rest = client.get(url, params={"limit": 2, "before": 2}, headers=roles["viewer"]).json()
     assert ([i["target_generation"] for i in rest["items"]], rest["next_before"]) == ([1], None)
+    exact = client.get(url, params={"limit": 3}, headers=roles["viewer"]).json()
+    assert ([i["target_generation"] for i in exact["items"]], exact["next_before"]) == ([3, 2, 1], None)
+    last = client.get(url, params={"limit": 1, "before": 2}, headers=roles["viewer"]).json()
+    assert ([i["target_generation"] for i in last["items"]], last["next_before"]) == ([1], None)
     assert client.get(url, params={"limit": 201}, headers=roles["viewer"]).status_code == 422
     assert client.get(url, params={"before": 0}, headers=roles["viewer"]).status_code == 422
     assert client.get(url, headers=roles["editor"]).status_code == 200
@@ -178,7 +188,11 @@ def test_a_forced_promotion_by_an_admin(client: TestClient, roles: dict[str, dic
         ("root", "admin", "conflict", {"rollout_id": rollout_id, "problem_code": "rollout_not_open"}),
     ]
     [line] = [json.loads(x) for x in capsys.readouterr().err.splitlines() if '"rollout_state"' in x]
-    assert {k: line[k] for k in ("set_id", "rollout_id", "from", "to")} == {"set_id": payments, "rollout_id": rollout_id, "from": "canary", "to": "promoted"}
+    assert {k: line[k] for k in ("set_id", "rollout_id", "from", "to", "reason")} == {
+        "set_id": payments, "rollout_id": rollout_id, "from": "canary", "to": "promoted", "reason": "forced",
+    }
+    assert rows(database, "SELECT state, version, promoted_by, promoted_at IS NOT NULL, ended_at IS NOT NULL, halted_by FROM rollouts WHERE id = %s",
+                (rollout_id,)) == [("promoted", 2, "root", True, True, None)]
 
 
 @pytest.mark.parametrize("state", ["blocked", "halted"])
@@ -189,7 +203,9 @@ def test_promote_works_from_every_open_state(client: TestClient, roles: dict[str
     assert (response.status_code, response.json()["state"], response.json()["version"]) == (200, "promoted", 3)
 
 
-def test_a_manual_halt_by_a_publisher(client: TestClient, roles: dict[str, dict[str, str]], payments: str, database: str) -> None:
+def test_a_manual_halt_by_a_publisher(
+    client: TestClient, roles: dict[str, dict[str, str]], payments: str, database: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     rollout_id = open_rollout(database, payments)
     execute(database, "UPDATE rollouts SET gate_since = now() WHERE id = %s", (rollout_id,))
     editor = client.post(rollout_url(payments, rollout_id, "halt"), headers={**roles["editor"], "If-Match": '"1"'})
@@ -199,6 +215,12 @@ def test_a_manual_halt_by_a_publisher(client: TestClient, roles: dict[str, dict[
     body = response.json()
     assert (body["state"], body["version"], body["halted_by"], body["gate_since"], body["ended_at"]) == ("halted", 2, "pub", None, None)
     assert body["halt_reason"] == [{"node_id": None, "code": "MANUAL_HALT", "pointer": ""}]
+    assert rows(database, "SELECT state, version, halted_by, halt_reason, gate_since, ended_at, promoted_by, promoted_at FROM rollouts WHERE id = %s",
+                (rollout_id,)) == [("halted", 2, "pub", [{"node_id": None, "code": "MANUAL_HALT", "pointer": ""}], None, None, None, None)]
+    [line] = [json.loads(x) for x in capsys.readouterr().err.splitlines() if '"rollout_state"' in x]
+    assert {k: line[k] for k in ("set_id", "rollout_id", "from", "to", "reason")} == {
+        "set_id": payments, "rollout_id": rollout_id, "from": "canary", "to": "halted", "reason": "manual",
+    }
     again = client.post(rollout_url(payments, rollout_id, "halt"), headers={**roles["publisher"], "If-Match": '"2"'})
     assert (again.status_code, again.json()["code"]) == (409, "rollout_not_open")
     assert rows(database, "SELECT actor, result, details FROM audit_log WHERE action = 'rollout.halt' AND result = 'ok'") == [
@@ -219,3 +241,131 @@ def test_promote_and_halt_answer_set_busy_while_the_rollout_row_is_locked(
         holder.rollback()
     assert (response.status_code, response.json()["code"], response.headers["Retry-After"]) == (503, "set_busy", "1")
     assert rows(database, "SELECT state FROM rollouts WHERE id = %s", (rollout_id,)) == [("canary",)]
+
+
+@pytest.mark.parametrize("action,role", [("promote", "admin"), ("halt", "publisher")])
+def test_set_busy_precedes_the_version_check(
+    client: TestClient, roles: dict[str, dict[str, str]], payments: str, database: str, action: str, role: str
+) -> None:
+    rollout_id = open_rollout(database, payments)
+    with psycopg.connect(database) as holder:
+        holder.execute("SELECT 1 FROM rollouts WHERE id = %s FOR UPDATE", (rollout_id,))
+        response = client.post(rollout_url(payments, rollout_id, action), headers={**roles[role], "If-Match": '"0"'})  # stale on purpose
+        holder.rollback()
+    assert (response.status_code, response.json()["code"], response.headers["Retry-After"]) == (503, "set_busy", "1")
+    assert rows(database, "SELECT state, version FROM rollouts WHERE id = %s", (rollout_id,)) == [("canary", 1)]
+
+
+def test_a_missing_if_match_is_428_even_for_a_malformed_or_unknown_id(
+    client: TestClient, roles: dict[str, dict[str, str]], payments: str, database: str
+) -> None:
+    rollout_id = open_rollout(database, payments)
+    for action, role in (("promote", "admin"), ("halt", "publisher")):
+        for rid in ("not-a-uuid", "00000000-0000-0000-0000-000000000000", rollout_id):
+            response = client.post(rollout_url(payments, rid, action), headers=roles[role])
+            assert (response.status_code, response.json()["code"]) == (428, "precondition_required")
+    assert rows(database, "SELECT state, version FROM rollouts WHERE id = %s", (rollout_id,)) == [("canary", 1)]
+
+
+def test_an_admin_of_one_set_cannot_see_or_change_another_sets_rollout(
+    client: TestClient, roles: dict[str, dict[str, str]], payments: str, database: str, token_for: Headers
+) -> None:
+    other = create_set(client, roles["admin"], "other")
+    register_node(database, "o-a", other)
+    execute(database, "UPDATE node_identities SET canary = true WHERE node_id = 'o-a'")
+    publish_variants(client, roles, other, range(1, 2))
+    [(foreign,)] = rows(database, "SELECT id::text FROM rollouts WHERE set_id = %s", (other,))
+    padmin = token_for("padmin", "pay-admins")  # admin of `payments` only
+    on_other = client.post(rollout_url(other, foreign, "promote"), headers={**padmin, "If-Match": '"1"'})
+    assert (on_other.status_code, on_other.json()["code"]) == (403, "forbidden")
+    assert client.get(rollout_url(other, foreign), headers=padmin).status_code == 403
+    for action in ("promote", "halt"):
+        response = client.post(rollout_url(payments, foreign, action), headers={**padmin, "If-Match": '"1"'})
+        assert (response.status_code, response.json()["code"]) == (404, "rollout_not_found")
+    assert client.get(rollout_url(payments, foreign), headers=padmin).status_code == 404
+    assert rows(database, "SELECT state, version, promoted_by, halted_by, ended_at FROM rollouts WHERE id = %s", (foreign,)) == [
+        ("canary", 1, None, None, None)
+    ]
+    assert rows(database, "SELECT state, version FROM rollouts WHERE id = %s", (open_rollout(database, payments),)) == [("canary", 1)]
+
+
+def test_the_store_updates_only_the_named_set_and_expected_states(
+    client: TestClient, roles: dict[str, dict[str, str]], payments: str, database: str
+) -> None:
+    other = create_set(client, roles["admin"], "other")
+    rollout_id = open_rollout(database, payments)
+    [(superseded,)] = rows(database, "SELECT id::text FROM rollouts WHERE set_id = %s AND state = 'promoted'", (payments,))
+    publish_variants(client, roles, other, range(1, 2))
+    [(foreign,)] = rows(database, "SELECT id::text FROM rollouts WHERE set_id = %s", (other,))
+    execute(database, "UPDATE node_identities SET canary = false")
+    sets = {"payments": UUID(payments), "other": UUID(other)}
+
+    async def scenario() -> None:
+        async with await psycopg.AsyncConnection.connect(database, row_factory=dict_row) as conn:
+            expected = ("canary", "blocked")
+            for call in (
+                rollouts_store.promote(conn, sets["other"], UUID(rollout_id), "x", expected),  # another set's id
+                rollouts_store.halt(conn, sets["other"], UUID(rollout_id), "x", [], expected),
+                rollouts_store.promote(conn, sets["payments"], UUID(superseded), "x", expected),  # a state not expected
+                rollouts_store.halt(conn, sets["payments"], UUID(superseded), "x", [], expected),
+                rollouts_store.set_state(conn, sets["payments"], UUID(rollout_id), "blocked", ("blocked",)),
+                rollouts_store.set_state(conn, sets["other"], UUID(rollout_id), "blocked", ("canary",)),
+            ):
+                with pytest.raises(rollouts_store.RolloutNotUpdated):
+                    await call
+                await conn.rollback()
+            await rollouts_store.set_state(conn, sets["payments"], UUID(rollout_id), "blocked", ("canary",))
+            await conn.commit()
+
+    asyncio.run(scenario())
+    assert rows(database, "SELECT state, version FROM rollouts WHERE id = %s", (rollout_id,)) == [("blocked", 2)]
+    assert rows(database, "SELECT state, version FROM rollouts WHERE id = %s", (superseded,)) == [("promoted", 1)]
+    assert rows(database, "SELECT state, version FROM rollouts WHERE id = %s", (foreign,)) == [("promoted", 1)]
+
+
+def test_promote_and_halt_race_has_exactly_one_winner(
+    client: TestClient, make_app: Callable[..., FastAPI], roles: dict[str, dict[str, str]], payments: str, database: str
+) -> None:
+    """Eight rounds, each on a fresh canary rollout: promote and halt with the same If-Match from two threads (two apps),
+    released together by a barrier. The row lock decides: one 200, one 412, one `ok` audit row, one version step."""
+    outcomes = set()
+    for round_number in range(8):
+        publish_variants(client, roles, payments, range(3 + round_number, 4 + round_number))
+        rollout_id = open_rollout(database, payments)
+        requests = [
+            ("POST", rollout_url(payments, rollout_id, "promote"), roles["admin"], {}, '"1"'),
+            ("POST", rollout_url(payments, rollout_id, "halt"), roles["publisher"], {}, '"1"'),
+        ]
+        if round_number % 2:
+            requests.reverse()
+        responses = race(make_app, requests)
+        codes = sorted(r.status_code for r in responses)
+        assert codes == [200, 412], [r.text for r in responses]
+        [loser] = [r for r in responses if r.status_code == 412]
+        assert (loser.json()["code"], loser.headers["ETag"]) == ("version_conflict", '"2"')
+        [(state, version)] = rows(database, "SELECT state, version FROM rollouts WHERE id = %s", (rollout_id,))
+        assert (state in ("promoted", "halted"), version) == (True, 2)
+        assert rows(database, "SELECT count(*) FROM audit_log WHERE result = 'ok' AND action IN ('rollout.promote', 'rollout.halt') "
+                              "AND details->>'rollout_id' = %s", (rollout_id,)) == [(1,)]
+        outcomes.add(state)
+    assert outcomes  # either order is legitimate; the lock, not timing, decides
+
+
+def test_an_error_row_does_not_claim_a_state_that_rolled_back(
+    make_client: Callable[..., TestClient], roles: dict[str, dict[str, str]], payments: str, database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gateway_control import rollouts as rollouts_module
+
+    async def failing(*_: Any) -> dict[str, Any]:
+        raise RuntimeError("boom")
+
+    rollout_id = open_rollout(database, payments)
+    monkeypatch.setattr(rollouts_module, "detail_json", failing)
+    response = make_client(raise_server_exceptions=False).post(
+        rollout_url(payments, rollout_id, "halt"), headers={**roles["publisher"], "If-Match": '"1"'}
+    )
+    assert response.status_code == 500
+    assert rows(database, "SELECT state, version FROM rollouts WHERE id = %s", (rollout_id,)) == [("canary", 1)]
+    assert rows(database, "SELECT result, details FROM audit_log WHERE action = 'rollout.halt'") == [
+        ("error", {"rollout_id": rollout_id, "problem_code": "internal"}),
+    ]
