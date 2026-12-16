@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import hashlib
 import json
@@ -895,7 +896,7 @@ def test_a_restore_cancels_a_pending_retry_of_a_lost_revision(
 
     def reconciled() -> bool:
         cached = consumer.cache.get(UUID(payments))
-        return (cached.key if cached is not None else None) == expected
+        return (cached.target.key if cached is not None else None) == expected
 
     wait_until(reconciled)
     node.no_snapshot(3.5)  # past the retry's due time: the lost generation 3 is never sent again
@@ -1124,3 +1125,138 @@ def test_the_rpc_cap_and_the_connection_age_apply(
     assert time.monotonic() - started < 4
     connect_node(running, "edge-1")
     running.wait_open("edge-1")
+
+
+# --- C3: per-node desired revision (spec §4.5, §9) and the accept fixes (review L1, N-6) ----------
+
+
+def transition(database: str, set_id: str, generation: int, state: str) -> None:
+    """A rollout state change as the Admin API or the monitor commits it (version + 1, NOTIFY)."""
+    promoted = state == "promoted"
+    execute(
+        database,
+        """UPDATE rollouts SET state = %s, version = version + 1, promoted_by = CASE WHEN %s THEN 't' END,
+                              promoted_at = CASE WHEN %s THEN now() END, ended_at = CASE WHEN %s THEN now() END
+           WHERE set_id = %s AND target_generation = %s""",
+        (state, promoted, promoted, promoted, set_id, generation),
+    )
+    execute(database, "SELECT pg_notify('gateway_control_outbox', %s)", (set_id,))
+
+
+def test_a_canary_sends_the_target_to_the_cohort_and_the_baseline_to_the_others(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    register_node(database, "edge-2", payments)
+    publish_document(database, payments, doc(1))
+    publish_document(database, payments, doc(2), cohort=("edge-1",))
+    running = start_distributor()
+    canary, other = connect_node(running), connect_node(running, "edge-2")
+
+    def applied(node: FakeNode, node_id: str) -> tuple[int, int]:
+        """The next snapshot, ACKed (one is in flight at a time); returns (epoch, generation)."""
+        snapshot = node.snapshot()
+        node.send(apply_result(node_id, snapshot))
+        return (int(snapshot.revision.epoch), snapshot.revision.generation)
+
+    assert (applied(canary, "edge-1"), applied(other, "edge-2")) == ((1, 2), (1, 1))
+    rows_sent = rows(database, "SELECT node_id, last_sent_generation FROM node_status ORDER BY node_id")
+    assert rows_sent == [("edge-1", 2), ("edge-2", 1)], "last_sent_* records each node's own desired revision"
+
+    transition(database, payments, 2, "halted")
+    other.no_snapshot(1.0)  # a halt holds: the others stay on the baseline
+    canary.no_snapshot(0.1)
+    transition(database, payments, 2, "promoted")
+    assert applied(other, "edge-2") == (1, 2)
+    canary.no_snapshot(1.0)  # it already runs the target
+
+    publish_document(database, payments, doc(3), cohort=("edge-1",))
+    assert applied(canary, "edge-1") == (1, 3)
+    other.no_snapshot(1.0)
+    execute(database, "UPDATE set_epochs SET epoch = 2 WHERE set_id = %s", (payments,))
+    execute(database, "SELECT pg_notify('gateway_control_outbox', %s)", (payments,))
+    assert (applied(canary, "edge-1"), applied(other, "edge-2")) == ((2, 3), (2, 2)), "a fence resends each node its own revision"
+
+
+def test_a_first_publish_with_canaries_sends_nothing_to_the_others(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    register_node(database, "edge-2", payments)
+    publish_document(database, payments, doc(1), cohort=("edge-1",))
+    running = start_distributor()
+    canary, other = connect_node(running), connect_node(running, "edge-2")
+    assert canary.snapshot().revision.generation == 1
+    other.no_snapshot(1.0)
+    assert rows(database, "SELECT compatibility FROM node_status WHERE node_id = 'edge-2'") == [("unknown",)]
+    transition(database, payments, 1, "promoted")
+    assert other.snapshot().revision.generation == 1
+
+
+def test_a_rollback_reaches_every_node_at_once_even_with_a_halted_canary(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    register_node(database, "edge-2", payments)
+    publish_document(database, payments, doc(1))
+    publish_document(database, payments, doc(2), cohort=("edge-1",))
+    transition(database, payments, 2, "halted")
+    running = start_distributor()
+    canary, other = connect_node(running), connect_node(running, "edge-2")
+    first = (canary.snapshot(), other.snapshot())
+    assert [s.revision.generation for s in first] == [2, 1]
+    canary.send(nack("edge-1", first[0], "ROUTE_INVALID"))
+    other.send(apply_result("edge-2", first[1]))
+    publish_document(database, payments, doc(1))  # what a rollback to 1 commits: generation 3, immediate
+    assert (canary.snapshot().revision.generation, other.snapshot().revision.generation) == (3, 3)
+    assert rows(database, "SELECT target_generation, state FROM rollouts ORDER BY 1") == [(1, "promoted"), (2, "superseded"), (3, "promoted")]
+
+
+def test_accept_writes_only_for_a_node_still_registered_to_the_set_and_resets_compatibility(
+    start_distributor: Start, database: str, payments: str
+) -> None:
+    from gateway_control.store import node_status as status_store
+
+    running = start_distributor()
+    other = UUID(insert_set(database, "orders"))
+    execute(database, "INSERT INTO node_status (node_id, compatibility, missing_capabilities) VALUES ('edge-1', 'incompatible', '{lua_plugins}')")
+    now = dt.datetime.now(dt.UTC)
+    fields: dict[str, Any] = {
+        "runtime_version": "0.2.0", "capabilities": ["routing"], "payload_formats": [], "cert_serial": "ab",
+        "cert_not_after": now, "reported": (None, None, None),
+    }
+
+    async def accept(set_id: UUID) -> dt.datetime | None:
+        async with running.distributor.db.connection() as conn, conn.transaction():
+            result: dt.datetime | None = await status_store.accepted(conn, "edge-1", set_id, **fields)
+            return result
+
+    assert running.call(accept(other)) is None, "registered to another set: nothing is written"
+    assert rows(database, "SELECT connected, compatibility FROM node_status WHERE node_id = 'edge-1'") == [(False, "incompatible")]
+    assert running.call(accept(UUID(payments))) is not None
+    assert rows(database, "SELECT connected, compatibility, missing_capabilities FROM node_status WHERE node_id = 'edge-1'") == [
+        (True, "unknown", [])
+    ]
+    execute(database, "DELETE FROM node_identities WHERE node_id = 'edge-1'")
+    assert running.call(accept(UUID(payments))) is None
+    assert rows(database, "SELECT count(*) FROM node_status") == [(0,)]
+
+
+def test_a_node_moved_to_another_set_between_lookup_and_accept_is_refused(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review L1: the registration is read before Hello; a move committed before the accept write
+    refuses the stream instead of writing a status row for the old set."""
+    from gateway_control.distributor import server
+
+    running = start_distributor()
+    other = insert_set(database, "orders")
+    real = server.Distributor.registered_set
+
+    async def then_moved(self: Any, node_id: str) -> UUID | None:
+        found = await real(self, node_id)
+        await asyncio.to_thread(execute, database, "DELETE FROM node_identities WHERE node_id = %s", (node_id,))
+        await asyncio.to_thread(register_node, database, node_id, other)
+        return found
+
+    monkeypatch.setattr(server.Distributor, "registered_set", then_moved)
+    node = connect_node(running)
+    assert node.ended() == (grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")
+    assert rows(database, "SELECT count(*) FROM node_status") == [(0,)]

@@ -25,6 +25,7 @@ from fake_node import FakeNode, hello
 from oidc_issuer import AUDIENCE, FakeIssuer, SigningKey
 from pgcluster import PgServer, create_database, drop_database, postgres_17
 from pki import TestCa
+from psycopg import sql
 
 from gateway_control.app import create_app
 from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
@@ -294,9 +295,36 @@ def register_node(dsn: str, node_id: str, set_id: str, description: str | None =
     )
 
 
-def publish_document(dsn: str, set_id: str, document: dict[str, Any], *, max_stale_seconds: int | None = None) -> int:
-    """What C1's publish commits for `document` (revision, outbox row, NOTIFY), without the API and
-    without `gatewayd check`, so distributor tests can publish anything. Returns the generation."""
+def add_rollout(conn: psycopg.Connection[Any], set_id: str, generation: int, *, cohort: tuple[str, ...] = (), soak_seconds: int = 300) -> str:
+    """The rollout C3's publish creates for `generation` (C3 spec §4.2): it supersedes the open one;
+    with a `cohort` it is a canary in state `canary`, without one an immediate, promoted rollout.
+    Returns its id."""
+    conn.execute(
+        """UPDATE rollouts SET state = 'superseded', ended_at = now(), version = version + 1
+           WHERE set_id = %s AND state IN ('canary', 'blocked', 'halted')""",
+        (set_id,),
+    )
+    promoted = not cohort
+    row = conn.execute(
+        """INSERT INTO rollouts (set_id, target_generation, baseline_generation, mode, state, cohort, soak_seconds, created_by,
+                                 promoted_by, promoted_at, ended_at)
+           SELECT %s, %s, (SELECT max(target_generation) FROM rollouts WHERE set_id = %s AND state = 'promoted'), %s, %s, %s, %s, 'test',
+                  CASE WHEN %s THEN 'test' END, CASE WHEN %s THEN now() END, CASE WHEN %s THEN now() END
+           RETURNING id""",
+        (set_id, generation, set_id, "immediate" if promoted else "canary", "promoted" if promoted else "canary", list(cohort),
+         soak_seconds, promoted, promoted, promoted),
+    ).fetchone()
+    assert row is not None
+    return str(row[0])
+
+
+def publish_document(
+    dsn: str, set_id: str, document: dict[str, Any], *, max_stale_seconds: int | None = None, cohort: tuple[str, ...] = (),
+    soak_seconds: int = 300,
+) -> int:
+    """What publish commits for `document` (revision, its rollout, outbox row, NOTIFY), without the
+    API and without `gatewayd check`, so distributor tests can publish anything. Returns the
+    generation."""
     from gateway_control.store.drafts import canonical_bytes
 
     data = canonical_bytes(document)
@@ -310,18 +338,43 @@ def publish_document(dsn: str, set_id: str, document: dict[str, Any], *, max_sta
                VALUES (%s, %s, %s, %s, 'test', 0, %s)""",
             (set_id, generation, hashlib.sha256(data).digest(), data, max_stale_seconds),
         )
+        add_rollout(conn, set_id, generation, cohort=cohort, soak_seconds=soak_seconds)
         conn.execute("INSERT INTO outbox (set_id, generation) VALUES (%s, %s)", (set_id, generation))
         conn.execute("SELECT pg_notify('gateway_control_outbox', %s)", (set_id,))
     return generation
 
 
 def restore_losing(dsn: str, set_id: str, from_generation: int) -> None:
-    """A database restore that lost the set's revisions (and outbox rows) from `from_generation` on,
-    while the distributor keeps running. As superuser, with the append-only triggers off."""
+    """A database restore that lost the set's revisions (with their rollouts and outbox rows) from
+    `from_generation` on, while the distributor keeps running; what is left is what a restore of
+    an earlier backup holds.
+
+    As superuser, in one transaction. Only the append-only triggers that would reject these deletes
+    are switched off (and back on before the commit); the foreign keys stay enforced, so a rollout
+    or outbox row that would outlive its revision fails the restore instead of hiding. The rows go
+    children first: outbox, rollouts, revisions. A rollout the lost ones had superseded was open in
+    that backup, so the newest rollout left is reopened (`canary`, its cohort frozen) rather than
+    left `superseded`, which is never a set's newest rollout (spec §4.5)."""
+    switched = (
+        ("outbox", "outbox_no_delete"),
+        ("rollouts", "rollouts_no_delete"),
+        ("rollouts", "rollouts_guard"),
+        ("revisions", "revisions_append_only"),
+    )
     with psycopg.connect(dsn, autocommit=True) as conn, conn.transaction():
-        conn.execute("SET LOCAL session_replication_role = replica")
+        for table, trigger in switched:
+            conn.execute(sql.SQL("ALTER TABLE {} DISABLE TRIGGER {}").format(sql.Identifier(table), sql.Identifier(trigger)))
         conn.execute("DELETE FROM outbox WHERE set_id = %s AND generation >= %s", (set_id, from_generation))
+        conn.execute("DELETE FROM rollouts WHERE set_id = %s AND target_generation >= %s", (set_id, from_generation))
         conn.execute("DELETE FROM revisions WHERE set_id = %s AND generation >= %s", (set_id, from_generation))
+        conn.execute(
+            """UPDATE rollouts SET state = 'canary', version = version + 1, ended_at = NULL, gate_since = NULL
+               WHERE set_id = %s AND state = 'superseded'
+                 AND target_generation = (SELECT max(target_generation) FROM rollouts WHERE set_id = %s)""",
+            (set_id, set_id),
+        )
+        for table, trigger in switched:
+            conn.execute(sql.SQL("ALTER TABLE {} ENABLE TRIGGER {}").format(sql.Identifier(table), sql.Identifier(trigger)))
 
 
 class RunningDistributor:

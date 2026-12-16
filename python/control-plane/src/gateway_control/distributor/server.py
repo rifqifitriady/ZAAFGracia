@@ -26,7 +26,7 @@ from gateway_control.distributor.health import start as start_health
 from gateway_control.distributor.identity import IdentityInvalid, PeerIdentity, peer_identity
 from gateway_control.distributor.outbox_consumer import OutboxConsumer
 from gateway_control.distributor.sessions import Close, Session, SessionRegistry, missing_for
-from gateway_control.distributor.snapshots import SetSnapshot
+from gateway_control.distributor.plan_cache import SetSnapshot
 from gateway_control.distributor.status import StatusWriter
 from gateway_control.logs import log
 from gateway_control.problems import Problem
@@ -460,7 +460,9 @@ async def _run(d: Distributor, session: Session, messages: AsyncIterator[pb.Node
     waiting: asyncio.Task[tuple[str, Any]] | None = None
     try:
         apply_deadline: float | None = None
-        snapshot = await d.consumer.snapshot_for(session.set_id)
+        # The node's own desired snapshot from the set's plan (C3 §9); none offers nothing.
+        current = await d.consumer.plan_for(session.set_id)
+        snapshot = current.desired(session.node_id) if current is not None else None
         if snapshot is not None:
             apply_deadline = await _offer(d, session, snapshot, context)
         now = loop.time()

@@ -1,0 +1,181 @@
+"""A set's rollout plan, built from `rollouts`, `revisions` and `set_epochs` (C3 spec §9; replaces
+C2's `snapshots.py`).
+
+A `SetPlan` holds the set's epoch, its newest rollout (id, version, state, cohort) and that rollout's
+target and baseline snapshots, each read from `revisions` and digest-checked as in C2: at most two
+documents per set. `SetPlan.desired(node_id)` is the snapshot that node should run (`plan.py`
+§4.5). The plan key `(epoch, rollout id, rollout version, target generation, target sha256)` changes
+on a publish, a rollback, a fence, a restore and every rollout state change, never on a gate update.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
+
+from gateway_control import plan
+from gateway_control.distributor import PAYLOAD_FORMAT
+from gateway_control.distributor.capabilities import required_capabilities
+from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_control.store.pool import Connection
+
+PlanKey = tuple[int, UUID, int, int, bytes]
+
+
+class DigestMismatch(Exception):
+    def __init__(self, set_id: UUID, generation: int) -> None:
+        super().__init__(f"revision {generation} of {set_id} does not match its content_sha256")
+        self.set_id = set_id
+        self.generation = generation
+
+
+@dataclass(frozen=True)
+class SetSnapshot:
+    set_id: UUID
+    epoch: int
+    generation: int
+    sha256: bytes
+    document: bytes
+    required: tuple[str, ...]
+    max_stale_seconds: int | None = None
+
+    @property
+    def snapshot_id(self) -> str:
+        return f"{self.set_id}/{self.epoch}/{self.generation}"
+
+    @property
+    def key(self) -> tuple[int, int, bytes]:
+        """What identifies the snapshot in the database: (epoch, generation, content sha256)."""
+        return (self.epoch, self.generation, self.sha256)
+
+    def message(self) -> pb.ControlMessage:
+        """The C1 canonical bytes, byte for byte. No secrets and no minimum version (C3 §8)."""
+        revision = pb.Revision(
+            source_id=f"control-plane:{self.set_id}",
+            epoch=str(self.epoch),
+            generation=self.generation,
+            snapshot_id=self.snapshot_id,
+            payload_sha256=self.sha256,
+        )
+        return pb.ControlMessage(
+            snapshot=pb.Snapshot(
+                deployment_set_id=str(self.set_id),
+                revision=revision,
+                payload_format=PAYLOAD_FORMAT,
+                runtime_config_json=self.document,
+                required_capabilities=list(self.required),
+                max_stale_seconds=self.max_stale_seconds or 0,
+            )
+        )
+
+
+@dataclass(frozen=True)
+class SetPlan:
+    set_id: UUID
+    epoch: int
+    rollout_id: UUID
+    rollout_version: int
+    state: str
+    cohort: frozenset[str]
+    target: SetSnapshot
+    baseline: SetSnapshot | None
+
+    @property
+    def key(self) -> PlanKey:
+        return (self.epoch, self.rollout_id, self.rollout_version, self.target.generation, self.target.sha256)
+
+    def view(self) -> plan.RolloutView:
+        baseline = self.baseline.generation if self.baseline is not None else None
+        return plan.RolloutView(self.state, self.target.generation, baseline, self.cohort)
+
+    def desired(self, node_id: str) -> SetSnapshot | None:
+        generation = plan.desired_generation(self.view(), node_id)
+        if generation == self.target.generation:
+            return self.target
+        if self.baseline is not None and generation == self.baseline.generation:
+            return self.baseline
+        return None
+
+
+def _snapshot(set_id: UUID, epoch: int, row: dict[str, Any]) -> SetSnapshot:
+    document = bytes(row["document"])
+    sha = bytes(row["content_sha256"])
+    if hashlib.sha256(document).digest() != sha:
+        raise DigestMismatch(set_id, int(row["generation"]))
+    try:
+        parsed = json.loads(document)
+    except (ValueError, RecursionError):
+        # C1 stores canonical JSON; bytes that are not are still sent as published, and the node's
+        # own checks NACK them. Raising here would stop every pass at this set.
+        parsed = None
+    return SetSnapshot(
+        set_id=set_id,
+        epoch=epoch,
+        generation=int(row["generation"]),
+        sha256=sha,
+        document=document,
+        required=tuple(required_capabilities(parsed, max_stale_seconds=row["max_stale_seconds"])),
+        max_stale_seconds=row["max_stale_seconds"],
+    )
+
+
+async def load_plan(conn: Connection, set_id: UUID) -> SetPlan | None:
+    """The plan of the set's newest rollout; None before the first publish (or when a restore left
+    no rollout). Raises DigestMismatch when the target or the baseline document does not hash to its
+    `content_sha256`."""
+    cursor = await conn.execute(
+        """SELECT e.epoch, r.id, r.version, r.state, r.cohort, r.target_generation, r.baseline_generation
+           FROM set_epochs e
+           JOIN LATERAL (SELECT id, version, state, cohort, target_generation, baseline_generation FROM rollouts
+                         WHERE set_id = e.set_id ORDER BY target_generation DESC LIMIT 1) r ON true
+           WHERE e.set_id = %s""",
+        (set_id,),
+    )
+    head = await cursor.fetchone()
+    if head is None:
+        return None
+    generations = [head["target_generation"]]
+    if head["baseline_generation"] is not None:
+        generations.append(head["baseline_generation"])
+    cursor = await conn.execute(
+        """SELECT generation, content_sha256, document, max_stale_seconds FROM revisions
+           WHERE set_id = %s AND generation = ANY(%s)""",
+        (set_id, generations),
+    )
+    revisions = {int(row["generation"]): row for row in await cursor.fetchall()}
+    epoch = int(head["epoch"])
+    target = _snapshot(set_id, epoch, revisions[head["target_generation"]])
+    baseline = None
+    if head["baseline_generation"] is not None:
+        baseline = _snapshot(set_id, epoch, revisions[head["baseline_generation"]])
+    return SetPlan(
+        set_id=set_id,
+        epoch=epoch,
+        rollout_id=head["id"],
+        rollout_version=int(head["version"]),
+        state=head["state"],
+        cohort=frozenset(head["cohort"]),
+        target=target,
+        baseline=baseline,
+    )
+
+
+async def plan_keys(conn: Connection, set_ids: list[UUID]) -> dict[UUID, PlanKey]:
+    """The plan key of each set, read without the documents. A set with no rollout (never
+    published, or a restore removed them all) is absent."""
+    cursor = await conn.execute(
+        """SELECT e.set_id, e.epoch, r.id, r.version, r.target_generation, v.content_sha256
+           FROM set_epochs e
+           JOIN LATERAL (SELECT id, version, target_generation FROM rollouts
+                         WHERE set_id = e.set_id ORDER BY target_generation DESC LIMIT 1) r ON true
+           JOIN revisions v ON v.set_id = e.set_id AND v.generation = r.target_generation
+           WHERE e.set_id = ANY(%s)""",
+        (set_ids,),
+    )
+    return {
+        row["set_id"]: (int(row["epoch"]), row["id"], int(row["version"]), int(row["target_generation"]), bytes(row["content_sha256"]))
+        for row in await cursor.fetchall()
+    }

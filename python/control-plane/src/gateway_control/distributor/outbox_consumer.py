@@ -1,23 +1,26 @@
-"""Outbox consumer and wake-up (C2 spec §7.3).
+"""Outbox consumer and wake-up (C2 spec §7.3, C3 spec §9).
 
-Wakes on `NOTIFY gateway_control_outbox` (sent by publish and by fence) and every 5 s; a poll also
-runs right after every (re)connect of the LISTEN connection, so a notification lost while it was down
-costs at most one reconnect. Each pass claims undelivered rows in transactions of up to
-`CLAIM_LIMIT`; per set it builds and verifies the newest snapshot, installs it in memory, stamps
+Wakes on `NOTIFY gateway_control_outbox` (sent by publish, rollback, fence and every rollout
+transition) and every 5 s; a poll also runs right after every (re)connect of the LISTEN connection,
+so a notification lost while it was down costs at most one reconnect. Each pass claims undelivered
+rows in transactions of up to `CLAIM_LIMIT`; per set it builds and verifies the set's plan (the
+newest rollout with its target and baseline snapshots), installs it in memory, stamps
 `delivered_at` and commits; only then does fan-out of that transaction's sets start. `delivered_at`
 means the distributor took responsibility, not that a node acknowledged. Rows it cannot deliver
 (digest mismatch) stay undelivered; `claim(after=...)` steps past them so they never hide other sets.
 
-The database, not `cache`, decides what is sent (spec §6, §7.3). A pass installs the snapshot it
-just read from `revisions` whatever the cache held, and every pass reconciles each cached set against
-`(epoch, newest generation, sha)` in the database: a fence, and a restore that removed revisions,
-both reach the cache and are fanned out. A new stream always gets a snapshot read from the database.
-So after a restore the restored history is what nodes are offered, and a fence makes it win.
-At the end of every pass, each set whose cached snapshot the pass replaced or dropped is reported
-through `retract`, so a stream's pending D3 retry of any other revision is cancelled: a retry
-never resends a revision a restore removed (review N1).
+The database, not `cache`, decides what is sent (spec §6, §7.3). A pass installs the plan it just
+read whatever the cache held, and every pass reconciles each cached set against its plan key
+`(epoch, rollout id, rollout version, target generation, target sha)` in the database: a fence, a
+rollout state change (NOTIFY without an outbox row) and a restore that removed revisions all reach
+the cache and are fanned out. A new stream always gets a plan read from the database. So after a
+restore the restored history is what nodes are offered, and a fence makes it win. At the end of
+every pass, each set whose cached plan the pass replaced or dropped is reported through `retract`,
+so a stream's pending D3 retry of any revision other than its node's desired one is cancelled: a
+retry never resends a revision a restore removed (review N1).
 
-Memory: `cache` holds one snapshot per deployment set, nothing else grows with the outbox.
+Memory: `cache` holds one plan (at most two documents) per deployment set, nothing else grows with
+the outbox.
 """
 
 from __future__ import annotations
@@ -28,8 +31,8 @@ from uuid import UUID
 
 import psycopg
 
-from gateway_control.distributor import snapshots
-from gateway_control.distributor.snapshots import DigestMismatch, SetSnapshot, load_current
+from gateway_control.distributor import plan_cache
+from gateway_control.distributor.plan_cache import DigestMismatch, SetPlan, load_plan
 from gateway_control.logs import log
 from gateway_control.store import outbox as outbox_store
 from gateway_control.store.pool import Database
@@ -42,18 +45,19 @@ LISTEN_CONNECT_TIMEOUT_SECONDS = 10
 
 
 class OutboxConsumer:
-    """`publish(snapshot)` fans a new snapshot out to the set's streams. `retract(set_id, current)`
-    reports, once per pass, a set whose cached snapshot the pass replaced or dropped, with what the
-    cache now holds (None: dropped). `on_registry(node_id)` hears registry changes. `listen=False`
-    (a test hook) drops the LISTEN connection, leaving the poll."""
+    """`publish(plan)` fans a new plan out to the set's streams (each gets its node's desired
+    snapshot). `retract(set_id, current)` reports, once per pass, a set whose cached plan the pass
+    replaced or dropped, with what the cache now holds (None: dropped). `on_registry(node_id)` hears
+    registry changes.
+    `listen=False` (a test hook) drops the LISTEN connection, leaving the poll."""
 
     def __init__(
         self,
         db: Database,
         dsn: str,
-        publish: Callable[[SetSnapshot], None],
+        publish: Callable[[SetPlan], None],
         *,
-        retract: Callable[[UUID, SetSnapshot | None], None] = lambda _set_id, _current: None,
+        retract: Callable[[UUID, SetPlan | None], None] = lambda _set_id, _current: None,
         on_registry: Callable[[str], None] = lambda _node_id: None,
         listen: bool = True,
     ) -> None:
@@ -63,54 +67,54 @@ class OutboxConsumer:
         self.retract = retract
         self.on_registry = on_registry
         self.listen = listen
-        self.cache: dict[UUID, SetSnapshot] = {}
+        self.cache: dict[UUID, SetPlan] = {}
         self.listening = False
         self._wake = asyncio.Event()
 
     def wake(self) -> None:
         self._wake.set()
 
-    def _fan_out(self, built: Iterable[SetSnapshot]) -> None:
-        """Offers each set's snapshot just read from the database. One failing set does not stop the others."""
-        for snapshot in built:
+    def _fan_out(self, built: Iterable[SetPlan]) -> None:
+        """Offers each set's plan just read from the database. One failing set does not stop the others."""
+        for built_plan in built:
             try:
-                self.publish(snapshot)
+                self.publish(built_plan)
             except Exception as error:  # noqa: BLE001 - its rows are delivered; the next change resends
-                log("fanout_failed", level="error", set_id=snapshot.set_id, reason=type(error).__name__)
+                log("fanout_failed", level="error", set_id=built_plan.set_id, reason=type(error).__name__)
 
-    async def snapshot_for(self, set_id: UUID) -> SetSnapshot | None:
-        """The set's newest snapshot for a new stream, as the database holds it now (spec §7.3), so
-        a restore is seen at once. It first reads only (epoch, generation, sha) and returns the
-        cached snapshot when that matches; only a miss reads, hashes and parses the document (review
-        N2: a reconnect storm must not do that once per Hello). It fills the cache only for a set not
-        cached yet: replacing an entry is the pass's job, so a lookup that read before a pass can
-        never put its older read back."""
+    async def plan_for(self, set_id: UUID) -> SetPlan | None:
+        """The set's plan for a new stream, as the database holds it now (spec §7.3), so a restore
+        is seen at once. It first reads only the plan key and returns the cached plan when that
+        matches; only a miss reads, hashes and parses the documents (review N2: a reconnect storm
+        must not do that once per Hello). It fills the cache only for a set not cached yet:
+        replacing an entry is the pass's job, so a lookup that read before a pass can never put its
+        older read back."""
         cached = self.cache.get(set_id)
         try:
             async with self.db.connection() as conn, conn.transaction():
-                key = (await snapshots.current_keys(conn, [set_id])).get(set_id)
+                key = (await plan_cache.plan_keys(conn, [set_id])).get(set_id)
                 if key is None:
                     return None
                 if cached is not None and cached.key == key:
                     return cached
-                snapshot = await load_current(conn, set_id)
+                loaded = await load_plan(conn, set_id)
         except DigestMismatch as error:
             log("revision_digest_mismatch", level="error", set_id=error.set_id, generation=error.generation)
             return None
-        if snapshot is not None:
-            self.cache.setdefault(set_id, snapshot)
-        return snapshot
+        if loaded is not None:
+            self.cache.setdefault(set_id, loaded)
+        return loaded
 
     async def run_pass(self) -> None:
-        # Sets whose cached snapshot this pass replaced or dropped. They are reported once, at the end,
+        # Sets whose cached plan this pass replaced or dropped. They are reported once, at the end,
         # against what the cache then holds: a claim that read before a stream's own lookup can put an
-        # older snapshot in the cache, and the reconcile below puts the newer one back before then.
+        # older plan in the cache, and the reconcile below puts the newer one back before then.
         changed: set[UUID] = set()
         try:
             await self._claim_all(changed)
-            # A fence changes no outbox row, and a restore can remove revisions: reconcile every
-            # cached set against the database. The cache already holds this pass's snapshots, so a
-            # fence committed meanwhile keeps the newest generation.
+            # A fence and a rollout transition change no outbox row, and a restore can remove
+            # revisions: reconcile every cached set against the database. The cache already holds
+            # this pass's plans, so a fence committed meanwhile keeps the newest generation.
             await self._reconcile(changed)
         finally:
             self._retract(changed)
@@ -122,66 +126,66 @@ class OutboxConsumer:
             except Exception as error:  # noqa: BLE001 - one set must not stop the others
                 log("retract_failed", level="error", set_id=set_id, reason=type(error).__name__)
 
-    def _install(self, set_id: UUID, snapshot: SetSnapshot | None, changed: set[UUID]) -> None:
+    def _install(self, set_id: UUID, new: SetPlan | None, changed: set[UUID]) -> None:
         previous = self.cache.get(set_id)
-        if snapshot is None:
+        if new is None:
             self.cache.pop(set_id, None)
         else:
-            self.cache[set_id] = snapshot
-        if (previous.key if previous is not None else None) != (snapshot.key if snapshot is not None else None):
+            self.cache[set_id] = new
+        if (previous.key if previous is not None else None) != (new.key if new is not None else None):
             changed.add(set_id)
 
     async def _claim_all(self, changed: set[UUID]) -> None:
         after = 0
         while True:
             # Every set built in this transaction is fanned out, even when a stream lookup already
-            # cached the same snapshot: a stream that opened before it existed still needs it.
-            built: list[SetSnapshot] = []
+            # cached the same plan: a stream that opened before it existed still needs it.
+            built: list[SetPlan] = []
             async with self.db.connection() as conn, conn.transaction():
                 items = await outbox_store.claim(conn, CLAIM_LIMIT, after=after)
                 if not items:
                     break
                 after = items[-1].id
-                # The newest revision of each set covers every claimed generation of it.
+                # The plan of the newest rollout covers every claimed generation of the set.
                 for set_id in dict.fromkeys(item.set_id for item in items):
                     try:
-                        snapshot = await load_current(conn, set_id)
+                        loaded = await load_plan(conn, set_id)
                     except DigestMismatch as error:
                         # The rows stay undelivered; nothing is sent for this set.
                         log("revision_digest_mismatch", level="error", set_id=error.set_id, generation=error.generation)
                         continue
-                    if snapshot is None:
+                    if loaded is None:
                         continue
                     # The database wins, even over a cached higher generation (a restore).
-                    self._install(set_id, snapshot, changed)
-                    count = await outbox_store.mark_delivered(conn, set_id, snapshot.generation)
-                    log("outbox_processed", set_id=set_id, generation=snapshot.generation, count=count)
-                    built.append(snapshot)
+                    self._install(set_id, loaded, changed)
+                    count = await outbox_store.mark_delivered(conn, set_id, loaded.target.generation)
+                    log("outbox_processed", set_id=set_id, generation=loaded.target.generation, count=count)
+                    built.append(loaded)
             # Committed: these rows are delivered, so fan out now, before a later transaction can fail.
             self._fan_out(built)
 
     async def _reconcile(self, changed: set[UUID]) -> None:
-        """Replaces each cached snapshot whose (epoch, generation, sha) is no longer the database's,
-        and fans the replacement out; drops a set with no revision left, or whose newest fails the
-        digest check (nothing is sent for it)."""
+        """Replaces each cached plan whose key is no longer the database's, and fans the replacement
+        out; drops a set with no rollout left, or whose target or baseline fails the digest check
+        (nothing is sent for it)."""
         cached = list(self.cache)
         if not cached:
             return
-        replaced: list[SetSnapshot] = []
+        replaced: list[SetPlan] = []
         async with self.db.connection() as conn, conn.transaction():
-            keys = await snapshots.current_keys(conn, cached)
+            keys = await plan_cache.plan_keys(conn, cached)
             for set_id in cached:
                 key = keys.get(set_id)
                 if key is not None and key == self.cache[set_id].key:
                     continue
                 try:
-                    snapshot = None if key is None else await load_current(conn, set_id)
+                    loaded = None if key is None else await load_plan(conn, set_id)
                 except DigestMismatch as error:
                     log("revision_digest_mismatch", level="error", set_id=error.set_id, generation=error.generation)
-                    snapshot = None
-                self._install(set_id, snapshot, changed)
-                if snapshot is not None:
-                    replaced.append(snapshot)
+                    loaded = None
+                self._install(set_id, loaded, changed)
+                if loaded is not None:
+                    replaced.append(loaded)
         self._fan_out(replaced)
 
     async def _idle(self, stop: asyncio.Event) -> None:

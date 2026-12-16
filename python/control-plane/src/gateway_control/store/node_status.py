@@ -30,6 +30,7 @@ async def disconnect_all(conn: Connection) -> None:
 async def accepted(
     conn: Connection,
     node_id: str,
+    set_id: UUID,
     *,
     runtime_version: str,
     capabilities: list[str],
@@ -37,16 +38,20 @@ async def accepted(
     cert_serial: str,
     cert_not_after: datetime,
     reported: Revision,
-) -> datetime:
-    """Returns the row's new `connected_at`, which identifies this stream to `closed`.
+) -> datetime | None:
+    """Returns the row's new `connected_at`, which identifies this stream to `closed`; None when
+    `node_id` is no longer registered to `set_id` (deleted or moved meanwhile, C3 review L1), and
+    then nothing is written.
 
-    `active_*` restarts from what the Hello reports as active: a node that restarted (no disk cache
-    in C2) runs nothing until its next ApplyResult, so the revision from before is no longer active."""
+    `active_*` restarts from what the Hello reports as active: a node that restarted runs nothing
+    from before until it reports it. `compatibility` restarts at `unknown` (C3 review N-6): it is
+    written again on the stream's first offer, against the capabilities of this Hello."""
     cursor = await conn.execute(
         """INSERT INTO node_status (node_id, connected, connected_at, last_seen_at, runtime_version, capabilities,
                                     payload_formats, cert_serial, cert_not_after, reported_epoch, reported_generation,
                                     reported_sha256, active_epoch, active_generation, active_sha256)
-           VALUES (%s, true, now(), now(), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+           SELECT %s, true, now(), now(), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+           WHERE EXISTS (SELECT 1 FROM node_identities WHERE node_id = %s AND set_id = %s)
            ON CONFLICT (node_id) DO UPDATE SET
                connected = true, connected_at = now(), last_seen_at = now(),
                runtime_version = EXCLUDED.runtime_version, capabilities = EXCLUDED.capabilities,
@@ -54,12 +59,14 @@ async def accepted(
                cert_not_after = EXCLUDED.cert_not_after, reported_epoch = EXCLUDED.reported_epoch,
                reported_generation = EXCLUDED.reported_generation, reported_sha256 = EXCLUDED.reported_sha256,
                active_epoch = EXCLUDED.active_epoch, active_generation = EXCLUDED.active_generation,
-               active_sha256 = EXCLUDED.active_sha256
+               active_sha256 = EXCLUDED.active_sha256, compatibility = 'unknown', missing_capabilities = '{}'
            RETURNING connected_at""",
-        (node_id, runtime_version, capabilities, payload_formats, cert_serial, cert_not_after, *reported, *reported),
+        (node_id, runtime_version, capabilities, payload_formats, cert_serial, cert_not_after, *reported, *reported,
+         node_id, set_id),
     )
     row = await cursor.fetchone()
-    assert row is not None
+    if row is None:
+        return None
     connected_at: datetime = row["connected_at"]
     return connected_at
 
