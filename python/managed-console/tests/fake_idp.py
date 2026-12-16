@@ -79,6 +79,7 @@ class FakeIdp:
         self.id_overrides: dict[str, Any] = {}  # claim -> value for the next ID tokens; None removes the claim
         self.id_header: dict[str, Any] = {}
         self.access_claims: dict[str, Any] = {}
+        self.groups: dict[str, list[str]] = {}  # sub -> the `groups` claim of that user's access tokens
         self.discovery_overrides: dict[str, Any] = {}  # field -> value for the discovery document; None removes it
         self.jwks_keys: list[Any] | None = None  # replaces the JWKS `keys` array when set
         self.token_overrides: dict[str, Any] = {}  # field -> value for the token response; None removes it
@@ -181,6 +182,10 @@ class FakeIdp:
             }
         return {"code": code, "state": query["state"]}
 
+    def mint_access(self, sub: str) -> str:
+        """An access token for `sub` without a sign-in, for tests that call the control plane directly."""
+        return self._mint("access", sub, None, int(time.time()), {})
+
     # --- the token endpoint -------------------------------------------------------------------------
 
     def _client_ok(self, form: dict[str, str], authorization: str | None) -> bool:
@@ -199,7 +204,7 @@ class FakeIdp:
                                     "nonce": nonce, "auth_time": auth_time, **claims, **self.id_overrides}
         else:
             body = {"iss": self.issuer, "aud": AUDIENCE, "sub": sub, "iat": now, "exp": now + self.access_expires_in,
-                    "jti": secrets.token_hex(8), **self.access_claims}
+                    "jti": secrets.token_hex(8), "groups": self.groups.get(sub, []), **self.access_claims}
         header = {"alg": self.key.alg, "typ": "JWT", "kid": self.key.kid, **(self.id_header if kind == "id" else {})}
         return sign_token({k: v for k, v in header.items() if v is not None}, {k: v for k, v in body.items() if v is not None}, self.key)
 
