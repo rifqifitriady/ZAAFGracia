@@ -1,4 +1,5 @@
 import type { GatewayConfig, Route, RouteMatch } from '../../contract/native-config';
+import { filtersFromForm, filtersToForm, type FiltersForm } from './filtersForm';
 
 export type Method = RouteMatch['methods'][number];
 export const ALL_METHODS: Method[] = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'CONNECT', 'TRACE'];
@@ -14,6 +15,7 @@ export interface RouteForm {
   backendId: string;
   weight: string;
   policyIds: string[];
+  filters: FiltersForm;
 }
 
 export function newRoute(config: GatewayConfig): Route {
@@ -41,6 +43,7 @@ export function toForm(route: Route): RouteForm {
     backendId: ref?.backend_id ?? '',
     weight: String(ref?.weight ?? 1),
     policyIds: [...route.policy_ids],
+    filters: filtersToForm(route.filters),
   };
 }
 
@@ -64,7 +67,8 @@ export function fromForm(form: RouteForm, original: Route): Route {
     path: { type: form.pathType, value: form.pathValue },
     methods: ALL_METHODS.filter((m) => form.methods.includes(m)),
   };
-  return {
+  const filters = filtersFromForm(form.filters, original.filters);
+  const next: Route = {
     ...original,
     id: form.id.trim(),
     listener_id: form.listenerId,
@@ -79,6 +83,10 @@ export function fromForm(form: RouteForm, original: Route): Route {
     },
     policy_ids: form.policyIds,
   };
+  // A route without a filter has no `filters` key: it is never written as an empty array.
+  if (filters) next.filters = filters;
+  else delete next.filters;
+  return next;
 }
 
 /** The draft as it would look with `route` saved; used to run the schema check before saving. */
@@ -101,5 +109,6 @@ export function fieldForPointer(routePointer: string, pointer: string): keyof Ro
   if (rest.startsWith('/action/backend_refs/0/weight')) return 'weight';
   if (rest.startsWith('/action/backend_refs/0')) return 'backendId';
   if (rest.startsWith('/policy_ids')) return 'policyIds';
+  if (rest.startsWith('/filters')) return 'filters';
   return 'form';
 }

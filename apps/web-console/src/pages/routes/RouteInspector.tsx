@@ -28,6 +28,25 @@ function Step({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+/** One short line per active filter; a prefix rewrite names the prefixes it swaps. */
+function filterFacts(route: Route): string[] {
+  const s = strings.routes;
+  return (route.filters ?? []).flatMap((filter) => {
+    if (filter.type === 'request_header_modifier') return [s.filterRequestHeaders];
+    if (filter.type === 'response_header_modifier') return [s.filterResponseHeaders];
+    if (filter.type === 'request_query_modifier') return [s.filterQuery];
+    const facts: string[] = [];
+    const path = filter.path;
+    if (path?.type === 'replace_prefix_match') {
+      facts.push(s.filterRewritesPrefix(route.matches[0]?.path.value ?? '/', path.value));
+    } else if (path) {
+      facts.push(s.filterRewritesPath(path.value));
+    }
+    if (filter.hostname) facts.push(s.filterRewritesHost(filter.hostname));
+    return facts;
+  });
+}
+
 export function RouteInspector({ route }: { route: Route | undefined }) {
   const { draft, issues, dispatch } = useDraft();
   const rustIssues = useRustIssues();
@@ -99,6 +118,13 @@ export function RouteInspector({ route }: { route: Route | undefined }) {
             })
           )}
         </Step>
+        {route.filters && route.filters.length > 0 && (
+          <Step label={strings.routes.filters}>
+            {filterFacts(route).map((fact) => (
+              <span key={fact}>{fact}</span>
+            ))}
+          </Step>
+        )}
         <Step label={strings.routes.upstream}>
           {route.action.backend_refs.map((ref) => {
             const backend = draft.spec.backends.find((b) => b.id === ref.backend_id);
