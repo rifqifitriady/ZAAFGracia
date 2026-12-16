@@ -632,6 +632,7 @@ impl ProxyHttp for GatewayProxy {
             policy: ctx.policy_outcome,
             plugin: ctx.plugin_outcome,
             retried: ctx.retried,
+            rewrite: None,
         };
         self.telemetry.observe(&obs);
         if let Some(line) = access_line(events::level().into(), &obs) {

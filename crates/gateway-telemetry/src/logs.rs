@@ -78,6 +78,21 @@ pub fn access_line(level: LogLevel, obs: &Observation<'_>) -> Option<Value> {
     if let Some(cors) = obs.cors {
         map.insert("cors".into(), Value::from(cors.as_str()));
     }
+    if let Some(rewrite) = obs.rewrite {
+        for (key, value) in [
+            ("original_path", rewrite.original_path),
+            ("effective_path", rewrite.effective_path),
+        ] {
+            let (logged, cut) = log_path(value);
+            map.insert(key.into(), Value::from(logged));
+            if cut {
+                map.insert(format!("{key}_truncated"), Value::Bool(true));
+            }
+        }
+        if let Some(host) = rewrite.effective_host {
+            map.insert("effective_host".into(), Value::from(host));
+        }
+    }
     if level == LogLevel::Debug {
         map.insert("stream".into(), Value::Bool(obs.stream));
     }
@@ -87,6 +102,7 @@ pub fn access_line(level: LogLevel, obs: &Observation<'_>) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observation::RewriteObservation;
 
     fn obs(status: Option<u16>, error: Option<&'static str>) -> Observation<'static> {
         Observation {
@@ -177,6 +193,76 @@ mod tests {
         assert_eq!(line["client_ip_fallback"], "too_many_hops");
         assert_eq!(line["cors"], "preflight_denied");
         assert_eq!(line["policy"], "ip_denied");
+    }
+
+    #[test]
+    fn rewrite_fields_are_written_only_when_the_route_rewrites() {
+        let plain = access_line(LogLevel::Info, &obs(Some(200), None)).unwrap();
+        for key in ["original_path", "effective_path", "effective_host"] {
+            assert!(plain.get(key).is_none(), "{key}");
+        }
+        let rewritten = Observation {
+            path: "/v1/orders/7",
+            rewrite: Some(RewriteObservation {
+                original_path: "/v1/orders/7",
+                effective_path: "/orders/7",
+                effective_host: None,
+            }),
+            ..obs(Some(200), None)
+        };
+        let line = access_line(LogLevel::Info, &rewritten).unwrap();
+        assert_eq!(line["path"], "/v1/orders/7");
+        assert_eq!(line["original_path"], "/v1/orders/7");
+        assert_eq!(line["effective_path"], "/orders/7");
+        assert!(line.get("effective_host").is_none());
+        assert!(line.get("original_path_truncated").is_none());
+        assert!(line.get("effective_path_truncated").is_none());
+
+        let hosted = Observation {
+            rewrite: Some(RewriteObservation {
+                original_path: "/a",
+                effective_path: "/a",
+                effective_host: Some("orders.internal"),
+            }),
+            ..obs(Some(200), None)
+        };
+        let line = access_line(LogLevel::Info, &hosted).unwrap();
+        assert_eq!(line["effective_host"], "orders.internal");
+        assert_eq!(line["effective_path"], "/a");
+    }
+
+    #[test]
+    fn rewritten_paths_are_cut_and_marked_on_their_own() {
+        let long = format!("/api/{}", "x".repeat(600));
+        let long: &'static str = Box::leak(long.into_boxed_str());
+        let o = Observation {
+            path: long,
+            rewrite: Some(RewriteObservation {
+                original_path: long,
+                effective_path: "/short",
+                effective_host: None,
+            }),
+            ..obs(Some(200), None)
+        };
+        let line = access_line(LogLevel::Info, &o).unwrap();
+        assert_eq!(line["path_truncated"], true);
+        assert_eq!(line["original_path_truncated"], true);
+        assert_eq!(line["original_path"].as_str().unwrap().len(), 512);
+        assert!(line.get("effective_path_truncated").is_none());
+        assert_eq!(line["effective_path"], "/short");
+
+        let o = Observation {
+            rewrite: Some(RewriteObservation {
+                original_path: "/short",
+                effective_path: long,
+                effective_host: None,
+            }),
+            ..obs(Some(200), None)
+        };
+        let line = access_line(LogLevel::Info, &o).unwrap();
+        assert!(line.get("original_path_truncated").is_none());
+        assert_eq!(line["effective_path_truncated"], true);
+        assert_eq!(line["effective_path"].as_str().unwrap().len(), 512);
     }
 
     #[test]

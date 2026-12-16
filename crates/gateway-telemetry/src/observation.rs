@@ -52,6 +52,17 @@ pub struct Observation<'a> {
     /// pooled upstream connection closed before answering (the gateway's
     /// only retry). The fields above describe the final try.
     pub retried: bool,
+    /// Set when the matched route has a `url_rewrite` filter (E1b).
+    pub rewrite: Option<RewriteObservation<'a>>,
+}
+
+/// What a `url_rewrite` did to this request: raw paths without the query,
+/// and the rewritten host when `hostname` is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RewriteObservation<'a> {
+    pub original_path: &'a str,
+    pub effective_path: &'a str,
+    pub effective_host: Option<&'a str>,
 }
 
 /// Result of the route's native policies (V4). Reasons are a closed set.
