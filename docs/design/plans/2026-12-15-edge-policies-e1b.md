@@ -76,10 +76,10 @@ Because a name may appear in only one operation, the order of `set`, `add` and `
 
 ##### 5.3 Path rewrite semantics
 
-The path is the raw on-the-wire path, never percent-decoded, before or after the rewrite. `select_route` gains a sibling `select_route_match(config, request) -> Option<(&CompiledRoute, usize)>` returning the index of the match that selected the request; `select_route` stays for `explain`.
+The path is the raw on-the-wire path, never percent-decoded, before or after the rewrite. `select_route` gains a sibling `select_route_match(config, request) -> Option<(&CompiledRoute, usize)>` returning the index of the match that selected the request; `select_route` stays for callers that need only the route (the CORS preflight selection), and `explain` uses `select_route_match` because it prints the rewrite.
 
 - `replace_full_path`: the effective path is `value`.
-- `replace_prefix_match`: `prefix` is the selecting match's compiled prefix (trailing slash removed, `/` for the root). `rest` is the path after `prefix` (empty or starting with `/`); for the root prefix, `rest` is the whole path unless it is `/`, then empty. `head` is `value` with trailing `/` removed. Effective path = `head + rest`, or `/` if that is empty.
+- `replace_prefix_match`: `prefix` is the selecting match's compiled prefix (all trailing `/` removed, `/` for the root). `rest` is the path after `prefix` (empty or starting with `/`); for the root prefix, `rest` is the whole path unless it is `/`, then empty. `head` is `value` with all trailing `/` removed (decision 10). Effective path = `head + rest`, or `/` if that is empty.
 - The query is unchanged by `url_rewrite`; `request_query_modifier` edits it (§5.5).
 - The effective path has no dot segment: `value` has none (check time) and `rest` comes from a path that passed `has_dot_segment` and starts at a segment boundary. A unit test asserts it over the rewrite vectors.
 
@@ -183,7 +183,7 @@ Every E1 field is hot. `client_ip` is read per request from the listener entry o
 
 ##### 8.3 Capabilities and C2 managed mode
 
-`CAPABILITIES` in `apps/gatewayd/src/serve.rs` (12 names on `main`; 13 with `managed` on `feat/distribution-c2`) gains `client_ip`, `ip_access`, `cors` in E1a and `route_filters` in E1b. `/v1/status` lists them; `capability::unavailable_capabilities` stays empty (all enforced).
+`CAPABILITIES` in `apps/gatewayd/src/serve.rs` (13 names on `main`: the 12 of E3, with `upstream_health`, and C2's `managed`) gains `client_ip`, `ip_access` and `cors` in E1a (16 names) and `route_filters` in E1b (17 names, the count on the E1b branch). `/v1/status` lists them; `capability::unavailable_capabilities` stays empty (all enforced).
 
 On `feat/distribution-c2`, `distributor/capabilities.py` derives `Snapshot.required_capabilities` from the document. Its rules extend as follows (same tolerant style, never raising):
 
@@ -194,7 +194,7 @@ On `feat/distribution-c2`, `distributor/capabilities.py` derives `Snapshot.requi
 | `cors` | any `/spec/policies/*/kind` is `cors` |
 | `route_filters` | any `/spec/routes/*` has a `filters` key whose value is a list (even empty: an older node rejects the key itself) |
 
-`NAMES` gains the four; `tests/fake_node.py` `GATEWAYD_CAPABILITIES` gains them; the existing subset test (names ⊆ a real node's list) covers drift. **Merge dependency:** C2 is not merged. Whichever lands second carries the Python change: an E1 PR that merges after C2 updates `capabilities.py`, `fake_node.py` and their tests for its own capabilities; if C2 merges after an E1 PR, its rebase adds the rules for every E1 capability already on `main`. Either way C2's spec and README sentence "13 in total" must be updated to the new count. The node's own check stays the final authority.
+`NAMES` gains the four; `tests/fake_node.py` `GATEWAYD_CAPABILITIES` gains them; the existing subset test (names ⊆ a real node's list) covers drift. **Merge dependency:** C2 was merged into `main` (`2b80e4f`) before E1b started; while it was unmerged, whichever landed second carried the Python change: an E1 PR that merges after C2 updates `capabilities.py`, `fake_node.py` and their tests for its own capabilities; if C2 merges after an E1 PR, its rebase adds the rules for every E1 capability already on `main`. Either way C2's spec and README sentence "13 in total" must be updated to the new count (17 in total on the E1b branch). The node's own check stays the final authority.
 
 ##### 9.2 Access log (schema 1)
 

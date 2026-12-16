@@ -217,10 +217,10 @@ Because a name may appear in only one operation, the order of `set`, `add` and `
 
 ### 5.3 Path rewrite semantics
 
-The path is the raw on-the-wire path, never percent-decoded, before or after the rewrite. `select_route` gains a sibling `select_route_match(config, request) -> Option<(&CompiledRoute, usize)>` returning the index of the match that selected the request; `select_route` stays for `explain`.
+The path is the raw on-the-wire path, never percent-decoded, before or after the rewrite. `select_route` gains a sibling `select_route_match(config, request) -> Option<(&CompiledRoute, usize)>` returning the index of the match that selected the request; `select_route` stays for callers that need only the route (the CORS preflight selection), and `explain` uses `select_route_match` because it prints the rewrite.
 
 - `replace_full_path`: the effective path is `value`.
-- `replace_prefix_match`: `prefix` is the selecting match's compiled prefix (trailing slash removed, `/` for the root). `rest` is the path after `prefix` (empty or starting with `/`); for the root prefix, `rest` is the whole path unless it is `/`, then empty. `head` is `value` with trailing `/` removed. Effective path = `head + rest`, or `/` if that is empty.
+- `replace_prefix_match`: `prefix` is the selecting match's compiled prefix (all trailing `/` removed, `/` for the root). `rest` is the path after `prefix` (empty or starting with `/`); for the root prefix, `rest` is the whole path unless it is `/`, then empty. `head` is `value` with all trailing `/` removed (plan decision 10). Effective path = `head + rest`, or `/` if that is empty.
 - The query is unchanged by `url_rewrite`; `request_query_modifier` edits it (§5.5).
 - The effective path has no dot segment: `value` has none (check time) and `rest` comes from a path that passed `has_dot_segment` and starts at a segment boundary. A unit test asserts it over the rewrite vectors.
 
@@ -324,7 +324,7 @@ Every E1 field is hot. `client_ip` is read per request from the listener entry o
 
 ### 8.3 Capabilities and C2 managed mode
 
-`CAPABILITIES` in `apps/gatewayd/src/serve.rs` (12 names on `main`; 13 with `managed` on `feat/distribution-c2`) gains `client_ip`, `ip_access`, `cors` in E1a and `route_filters` in E1b. `/v1/status` lists them; `capability::unavailable_capabilities` stays empty (all enforced).
+`CAPABILITIES` in `apps/gatewayd/src/serve.rs` (13 names on `main`: the 12 of E3, with `upstream_health`, and C2's `managed`) gains `client_ip`, `ip_access` and `cors` in E1a (16 names) and `route_filters` in E1b (17 names, the count on the E1b branch). `/v1/status` lists them; `capability::unavailable_capabilities` stays empty (all enforced).
 
 On `feat/distribution-c2`, `distributor/capabilities.py` derives `Snapshot.required_capabilities` from the document. Its rules extend as follows (same tolerant style, never raising):
 
@@ -335,7 +335,7 @@ On `feat/distribution-c2`, `distributor/capabilities.py` derives `Snapshot.requi
 | `cors` | any `/spec/policies/*/kind` is `cors` |
 | `route_filters` | any `/spec/routes/*` has a `filters` key whose value is a list (even empty: an older node rejects the key itself) |
 
-`NAMES` gains the four; `tests/fake_node.py` `GATEWAYD_CAPABILITIES` gains them; the existing subset test (names ⊆ a real node's list) covers drift. **Merge dependency:** C2 is not merged. Whichever lands second carries the Python change: an E1 PR that merges after C2 updates `capabilities.py`, `fake_node.py` and their tests for its own capabilities; if C2 merges after an E1 PR, its rebase adds the rules for every E1 capability already on `main`. Either way C2's spec and README sentence "13 in total" must be updated to the new count. The node's own check stays the final authority.
+`NAMES` gains the four; `tests/fake_node.py` `GATEWAYD_CAPABILITIES` gains them; the existing subset test (names ⊆ a real node's list) covers drift. **Merge dependency:** C2 was merged into `main` (`2b80e4f`) before E1b started; while it was unmerged, whichever landed second carried the Python change: an E1 PR that merges after C2 updates `capabilities.py`, `fake_node.py` and their tests for its own capabilities; if C2 merges after an E1 PR, its rebase adds the rules for every E1 capability already on `main`. Either way C2's spec and README sentence "13 in total" must be updated to the new count (17 in total on the E1b branch). The node's own check stays the final authority.
 
 ### 8.4 Conflicts with existing documents and code
 
@@ -347,7 +347,7 @@ Recorded for the owner; the spec takes the stated position. Items 1, 2, 3, 6 and
 4. **Policy before rewrite.** `IMPLEMENTATION_PLAN.md` E1 orders "route match → bounded rewrite → auth resource context → policy → upstream"; the owner's order evaluates `ip_access` and the CORS preflight before the rewrite. No semantic conflict (neither reads the path, §7); the plan line is reworded when its box is ticked.
 5. **"Client-supplied forwarding headers are never trusted."** The doc comment of `sanitize_forwarding_headers` (`proxy.rs`) and README/OPERATIONS say so; with `client_ip`, headers from trusted peers are used. Reworded.
 6. **Protected headers and native config.** `TECHNICAL_DESIGN.md` says protected auth/identity/Host/SNI/framing headers are decided by native config, not script output. E1 protects `authorization`, `proxy-authorization` and `cookie` from native filters too (§5.4); `host` changes only through `url_rewrite.hostname`, SNI never. **Resolved (owner, 2026-12-15):** the *(spec)* position of §5.4 is approved.
-7. **Capability count.** C2's spec and README say the list has 13 names; E1 makes it 16 (E1a) and 17 (E1b) with `managed`.
+7. **Capability count.** C2's spec and README said the list has 13 names; with E1 it is 16 names (E1a) and 17 names (E1b), `managed` included.
 8. **Listener trust before R1.** The console's planned "EntryPoints & Listeners" item lists R1, R4 and FR-59 as prerequisites, and FR-59 puts trusted `Forwarded`/PROXY peers in R1. E1a ships `client_ip` and a client-IP-only listener editor first; R1 must extend `client_ip` (PROXY protocol, outbound `Forwarded`) rather than add a second trust model. **Resolved (owner, 2026-12-15):** the *(spec)* Listeners page of §10.1 is approved, with this constraint on R1.
 9. **Forced fallback through `Forwarded`.** The E1a Task 4 review found that an end client behind a trusted proxy could send `Forwarded: for="x` (an unterminated quote). The spec tokenised the whole `Forwarded` value, so the chain became `malformed` and the client fell back to the proxy. A deny-only `ip_access` policy then admitted it, and its real IP was lost from the rate-limit key and the log. `X-Forwarded-For` mode was not affected. **Resolved (owner, 2026-12-15): do both A and B.** **A:** a fallback client, for either reason, is refused with 403 `ip_denied` by every `ip_access` policy, deny-only included (§2.5, §2.6). This matches the rule for a non-IP socket. **B:** `Forwarded` is tokenised one line at a time, right to left, and a line left of the stopping point is never tokenised (§2.5 step 3). A client's broken line no longer matters when the proxy appends on a new line. The same-line append stays `malformed`, and A covers it.
 
