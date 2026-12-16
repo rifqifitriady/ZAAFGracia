@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_idp import CLIENT_ID, FakeIdp, SigningKey, sign_token
-from oidc_support import REDIRECT, VERIFIER, make, run, sign_in
+from oidc_support import REDIRECT, VERIFIER, hand_clocked, make, run, sign_in
 
 from zaaf_console_managed.oidc import IdpRejected, IdpUnavailable, IdTokenInvalid, pkce_challenge
 from zaaf_console_managed.settings import OidcSettings
@@ -156,6 +156,7 @@ def test_refresh_rotates_and_rejection_is_reported(idp: FakeIdp) -> None:
 
 def test_unavailable_idp_is_reported_not_rejected(idp: FakeIdp) -> None:
     client = make(idp)
+    ticker = hand_clocked(client)
     idp.available = False
     with pytest.raises(IdpUnavailable):
         run(client.authorization_url(state="s", nonce="n", challenge="c"))
@@ -164,7 +165,7 @@ def test_unavailable_idp_is_reported_not_rejected(idp: FakeIdp) -> None:
     idp.available = True
     assert run(client.ensure_ready()) is False  # at most one fetch per 30 s
     assert idp.requests["/.well-known/openid-configuration"] == fetched
-    client._last_attempt = None  # noqa: SLF001 - skip the 30 s wait
+    ticker.advance(31)  # the 30 s limit applies to the keys and to discovery alike
     assert run(client.ensure_ready()) is True
 
 

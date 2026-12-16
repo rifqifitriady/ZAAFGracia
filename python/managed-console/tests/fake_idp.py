@@ -84,6 +84,7 @@ class FakeIdp:
         self.token_overrides: dict[str, Any] = {}  # field -> value for the token response; None removes it
         self.raw: dict[str, tuple[int, bytes, dict[str, str]]] = {}  # path -> (status, body, headers), any method
         self.requests: Counter[str] = Counter()
+        self.request_headers: dict[str, dict[str, str]] = {}  # path -> headers of the latest request, lower-cased names
         self.token_calls: list[dict[str, str]] = []
         self._codes: dict[str, dict[str, Any]] = {}
         self._refresh: dict[str, dict[str, Any]] = {}
@@ -113,6 +114,7 @@ class FakeIdp:
 
             def do_GET(self) -> None:
                 idp.requests[self.path] += 1
+                idp.request_headers[self.path] = {k.lower(): v for k, v in self.headers.items()}
                 if idp.delay:
                     time.sleep(idp.delay)
                 if not idp.available:
@@ -132,6 +134,7 @@ class FakeIdp:
 
             def do_POST(self) -> None:
                 idp.requests[self.path] += 1
+                idp.request_headers[self.path] = {k.lower(): v for k, v in self.headers.items()}
                 if idp.delay:
                     time.sleep(idp.delay)
                 length = int(self.headers.get("content-length", "0"))

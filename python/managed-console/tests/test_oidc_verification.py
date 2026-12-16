@@ -46,6 +46,10 @@ def test_pkce_challenge_matches_the_rfc_7636_vector() -> None:
         ("a\x85b\x9bc", "a�b�c"),  # C1 controls (NEL, CSI)
         ("a‪b‫c‬d‮e", "a�b�c�d�e"),  # bidi embeddings and overrides
         ("a⁦b⁧c⁨d⁩e", "a�b�c�d�e"),  # bidi isolates
+        ("a\u200eb\u200fc\u061cd", "a\ufffdb\ufffdc\ufffdd"),  # directional marks
+        ("a\u2028b\u2029c", "a\ufffdb\ufffdc"),  # line and paragraph separators
+        ("\ufeffa", "\ufffda"),  # byte order mark
+        ("a\ud800b\udfffc", "a\ufffdb\ufffdc"),  # lone surrogates cannot be written as UTF-8
     ],
 )
 def test_clean_display_replaces_control_and_bidi_characters(text: str, expected: str) -> None:
@@ -56,6 +60,11 @@ def test_clean_display_cuts_at_128_characters() -> None:
     assert clean_display("x" * 128) == "x" * 128
     assert clean_display("x" * 129) == "x" * 128
     assert clean_display("‮" * 200) == "�" * 128
+
+
+def test_clean_display_always_encodes_as_utf8() -> None:
+    hostile = "".join(chr(c) for c in (0xD800, 0xDBFF, 0xDC00, 0xDFFF, 0x41, 0xFFFE, 0x10FFFF))
+    assert clean_display(hostile).encode("utf-8")
 
 
 # --- what the display and auth_time are made of -----------------------------------------------------
@@ -88,6 +97,11 @@ def test_auth_time_that_is_not_an_integer_is_dropped(idp: FakeIdp, auth_time: An
         ({"aud": ["other", "another"], "azp": CLIENT_ID}, "InvalidAudienceError"),
         ({"aud": [CLIENT_ID, "other"], "azp": "other"}, "azp_mismatch"),
         ({"aud": [CLIENT_ID, "other"], "azp": None}, "azp_mismatch"),
+        ({"azp": "other-client"}, "azp_mismatch"),  # one audience, but another party was authorized
+        ({"azp": ""}, "azp_mismatch"),
+        ({"azp": 7}, "azp_mismatch"),
+        ({"azp": [CLIENT_ID]}, "azp_mismatch"),
+        ({"sub": "a\ud800"}, "missing_claim"),  # cannot be written as UTF-8
         ({"iss": "https://evil.example.com"}, "InvalidIssuerError"),
         ({"nonce": 7}, "nonce_mismatch"),
         ({"nonce": ""}, "nonce_mismatch"),
@@ -109,10 +123,24 @@ def test_the_untampered_token_and_the_limits_of_sub_and_azp_are_accepted(idp: Fa
     assert run(client.verify_id_token(signed(idp, id_claims(idp, sub="s" * 255)), "nn")).subject == "s" * 255
     two = id_claims(idp, aud=[CLIENT_ID, "other"], azp=CLIENT_ID)
     assert run(client.verify_id_token(signed(idp, two), "nn")).subject == "alice"
+    one = id_claims(idp, azp=CLIENT_ID)
+    assert run(client.verify_id_token(signed(idp, one), "nn")).subject == "alice"
 
 
 def test_the_expected_nonce_is_what_the_caller_holds_not_what_the_token_says(idp: FakeIdp) -> None:
     assert refused(idp, signed(idp), nonce="something-else") == "nonce_mismatch"
+
+
+def test_an_empty_expected_nonce_fails_closed(idp: FakeIdp) -> None:
+    assert refused(idp, signed(idp, id_claims(idp, nonce="")), nonce="") == "nonce_mismatch"
+    assert refused(idp, signed(idp), nonce="") == "nonce_mismatch"
+    assert refused(idp, signed(idp, id_claims(idp, nonce=None)), nonce="") == "nonce_mismatch"
+
+
+@pytest.mark.parametrize("claim", ["a\ud800", "\udfff", "é\ud83d"])
+def test_a_nonce_that_is_not_valid_unicode_is_an_invalid_token_not_a_crash(idp: FakeIdp, claim: str) -> None:
+    assert refused(idp, signed(idp, id_claims(idp, nonce=claim))) == "nonce_mismatch"
+    assert refused(idp, signed(idp), nonce=claim) == "nonce_mismatch"
 
 
 @pytest.mark.parametrize(
@@ -150,7 +178,7 @@ def test_a_damaged_signature_is_refused(idp: FakeIdp) -> None:
     assert refused(idp, f"{header}.{payload}.") in ("InvalidSignatureError", "malformed", "DecodeError")
 
 
-@pytest.mark.parametrize("token", ["", "a", "a.b", "a.b.c", "....", "é.é.é", "eyJhbGciOiJSUzI1NiJ9.e30.", "x" * 5000])
+@pytest.mark.parametrize("token", ["", "a", "a.b", "a.b.c", "....", "é.é.é", "a\ud800.b.c", "eyJhbGciOiJSUzI1NiJ9.e30.", "x" * 5000])
 def test_malformed_tokens_are_refused(idp: FakeIdp, token: str) -> None:
     refused(idp, token)
 
