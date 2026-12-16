@@ -55,7 +55,7 @@ def test_a_global_admin_registers_and_a_set_admin_reads_updates_and_deletes_a_no
     assert client.delete("/api/v1/node-identities/edge-1", headers=pam).status_code == 204
     missing = client.get("/api/v1/node-identities/edge-1", headers=pam)
     assert (missing.status_code, missing.json()["code"]) == (404, "node_identity_not_found")
-    assert audit(database, "node_identity.create") == [("root", "admin", "ok", {"node_id": "edge-1"})]
+    assert audit(database, "node_identity.create") == [("root", "admin", "ok", {"node_id": "edge-1", "canary": False})]
     for action in ("node_identity.update", "node_identity.delete"):
         assert audit(database, action) == [("pam", "admin", "ok", {"node_id": "edge-1"})]
 
@@ -71,7 +71,7 @@ def test_a_set_admin_cannot_register_a_node_even_in_its_own_set(
         refused = register(client, pam, "edge-7", target)
         assert (refused.status_code, refused.json()["code"], refused.json()["required_role"]) == (403, "forbidden", "admin")
     assert audit(database, "node_identity.create") == [
-        ("pam", None, "denied", {"node_id": "edge-7", "problem_code": "forbidden"}),
+        ("pam", None, "denied", {"node_id": "edge-7", "canary": False, "problem_code": "forbidden"}),
     ] * 2
     assert rows(database, "SELECT count(*) FROM node_identities") == [(0,)]
     # A global admin's role on a set comes from the global claim, so the same call goes through.
@@ -274,11 +274,14 @@ def test_nodes_before_any_publish_and_for_a_node_that_never_connected(client: Te
     register_node(database, "edge-1", payments, "rack 4")
     body = client.get(f"/api/v1/deployment-sets/{payments}/nodes", headers=token_for("v", "pay-viewers")).json()
     assert body["desired"] == {"set_id": payments, "epoch": 1, "generation": 0, "content_sha256": None}
-    assert body["summary"] == {"registered": 1, "connected": 0, "converged": 0, "nacked": 0}
+    assert body["rollout"] is None
+    assert body["summary"] == {"registered": 1, "connected": 0, "converged": 0, "nacked": 0, "cohort": 0,
+                               "generations": [{"epoch": None, "generation": None, "nodes": 1}]}
     [item] = body["items"]
-    assert {k: item[k] for k in ("node_id", "description", "connected", "active", "converged", "last_result", "compatibility")} == {
+    assert {k: item[k] for k in ("node_id", "description", "connected", "active", "converged", "last_result", "compatibility",
+                                  "canary", "cohort", "desired", "stale_after")} == {
         "node_id": "edge-1", "description": "rack 4", "connected": False, "active": None, "converged": False,
-        "last_result": None, "compatibility": "unknown",
+        "last_result": None, "compatibility": "unknown", "canary": False, "cohort": False, "desired": None, "stale_after": None,
     }
     assert client.get(f"/api/v1/deployment-sets/{payments}/nodes", headers=token_for("n")).status_code == 403
 
@@ -303,7 +306,9 @@ def test_nodes_show_convergence_results_and_the_90_second_connected_rule(
     )
     execute(database, """UPDATE node_status SET last_errors = '[{"code": "RESTART_REQUIRED", "pointer": "/spec/listeners/0/address", "message": "m"}]' WHERE node_id = 'edge-2'""")
     body = client.get(f"/api/v1/deployment-sets/{payments}/nodes", params={"limit": 2}, headers=admin).json()
-    assert body["summary"] == {"registered": 3, "connected": 1, "converged": 1, "nacked": 1}
+    assert body["summary"] == {"registered": 3, "connected": 1, "converged": 1, "nacked": 1, "cohort": 0, "generations": [
+        {"epoch": 1, "generation": 1, "nodes": 1}, {"epoch": None, "generation": None, "nodes": 2},
+    ]}
     one, two = body["items"]
     assert (one["connected"], one["converged"], one["active"], one["certificate"]["serial"]) == (
         True, True, {"epoch": 1, "generation": 1, "content_sha256": sha.hex()}, "ab12",
@@ -403,3 +408,118 @@ def test_nodes_paging_limits_and_unknown_sets(client: TestClient, database: str,
     other = create_set(client, admin, "orders")
     register_node(database, "edge-1", other)
     assert client.get(f"/api/v1/deployment-sets/{payments}/nodes", headers=admin).json()["items"] == []
+
+
+# --- C3: canary flag and the rollout view (spec §7.1, §11) ---------------------------------------
+
+
+def test_the_canary_flag_on_a_registration(client: TestClient, database: str, payments: str, admin: dict[str, str], token_for: Headers) -> None:
+    created = register(client, admin, "edge-1", payments, canary=True)
+    assert (created.status_code, created.json()["canary"]) == (201, True)
+    assert register(client, admin, "edge-2", payments).json()["canary"] is False
+    pam = token_for("pam", "pay-admins")
+    kept = client.put("/api/v1/node-identities/edge-1", json={"set_id": payments, "description": "rack 4"}, headers=pam)
+    assert (kept.status_code, kept.json()["canary"]) == (200, True)
+    cleared = client.put("/api/v1/node-identities/edge-1", json={"set_id": payments, "description": None, "canary": False}, headers=pam)
+    assert (cleared.status_code, cleared.json()["canary"]) == (200, False)
+    for bad in (None, "true", 1):
+        refused = client.put("/api/v1/node-identities/edge-1", json={"set_id": payments, "description": None, "canary": bad}, headers=pam)
+        assert (refused.status_code, [e["pointer"] for e in refused.json()["errors"]]) == (422, ["/canary"])
+    assert register(client, admin, "edge-3", payments, canary="yes").status_code == 422
+    listed = client.get("/api/v1/node-identities", params={"set_id": payments}, headers=pam).json()["items"]
+    assert [(i["node_id"], i["canary"]) for i in listed] == [("edge-1", False), ("edge-2", False)]
+    assert client.get("/api/v1/node-identities/edge-1", headers=pam).json()["canary"] is False
+    assert audit(database, "node_identity.create") == [
+        ("root", "admin", "ok", {"node_id": "edge-1", "canary": True}),
+        ("root", "admin", "ok", {"node_id": "edge-2", "canary": False}),
+    ]
+    assert audit(database, "node_identity.update") == [
+        ("pam", "admin", "ok", {"node_id": "edge-1"}),
+        ("pam", "admin", "ok", {"node_id": "edge-1", "canary": False}),
+    ]
+
+
+def publish_variant(client: TestClient, headers: dict[str, str], set_id: str, n: int) -> dict[str, Any]:
+    document = example_document()
+    document["metadata"]["name"] = f"variant-{n}"
+    draft = client.get(f"/api/v1/deployment-sets/{set_id}/draft", headers=headers).json()["version"]
+    version = put_draft(client, headers, set_id, document, draft).json()["version"]
+    assert validate(client, headers, set_id).json()["valid"] is True
+    response = publish(client, headers, set_id, n - 1, version)
+    assert response.status_code == 201, response.text
+    body: dict[str, Any] = response.json()
+    return body
+
+
+def status_row(database: str, node_id: str, *, connected: bool, active: tuple[int, int, bytes] | None,
+               last_seen: str = "now()", disconnected: str = "NULL") -> None:
+    epoch, generation, sha = active if active else (None, None, None)
+    execute(
+        database,
+        f"""INSERT INTO node_status (node_id, connected, last_seen_at, disconnected_at, active_epoch, active_generation, active_sha256)
+            VALUES (%s, %s, {last_seen}, {disconnected}, %s, %s, %s)""",
+        (node_id, connected, epoch, generation, sha),
+    )
+
+
+def test_nodes_during_a_canary_and_after_promotion(client: TestClient, database: str, payments: str, admin: dict[str, str], token_for: Headers) -> None:
+    publisher = token_for("pub", "gc-publishers", "gc-editors")
+    for node_id in ("edge-a", "edge-b", "edge-c"):
+        register_node(database, node_id, payments)
+    one = publish_variant(client, publisher, payments, 1)
+    execute(database, "UPDATE node_identities SET canary = true WHERE node_id = 'edge-a'")
+    two = publish_variant(client, publisher, payments, 2)
+    sha1, sha2 = bytes.fromhex(one["content_sha256"]), bytes.fromhex(two["content_sha256"])
+    status_row(database, "edge-a", connected=True, active=(1, 2, sha2))
+    status_row(database, "edge-b", connected=True, active=(1, 1, sha1))
+    url = f"/api/v1/deployment-sets/{payments}/nodes"
+    body = client.get(url, headers=token_for("v", "pay-viewers")).json()
+    assert body["desired"]["generation"] == 2
+    assert body["rollout"] == {"id": two["rollout"]["id"], "state": "canary", "mode": "canary", "target_generation": 2, "baseline_generation": 1}
+    assert body["summary"] == {"registered": 3, "connected": 2, "converged": 2, "nacked": 0, "cohort": 1, "generations": [
+        {"epoch": 1, "generation": 2, "nodes": 1}, {"epoch": 1, "generation": 1, "nodes": 1}, {"epoch": None, "generation": None, "nodes": 1},
+    ]}
+    view = {i["node_id"]: (i["canary"], i["cohort"], i["desired"], i["converged"]) for i in body["items"]}
+    ref1 = {"epoch": 1, "generation": 1, "content_sha256": sha1.hex()}
+    ref2 = {"epoch": 1, "generation": 2, "content_sha256": sha2.hex()}
+    assert view == {"edge-a": (True, True, ref2, True), "edge-b": (False, False, ref1, True), "edge-c": (False, False, ref1, False)}
+
+    promoted = client.post(f"/api/v1/deployment-sets/{payments}/rollouts/{two['rollout']['id']}/promote", headers={**admin, "If-Match": '"1"'})
+    assert promoted.status_code == 200, promoted.text
+    body = client.get(url, headers=admin).json()
+    assert (body["rollout"]["state"], body["summary"]["converged"], body["summary"]["cohort"]) == ("promoted", 1, 0)
+    view = {i["node_id"]: (i["cohort"], i["desired"], i["converged"]) for i in body["items"]}
+    assert view == {"edge-a": (False, ref2, True), "edge-b": (False, ref2, False), "edge-c": (False, ref2, False)}
+
+
+def test_a_first_publish_with_canaries_leaves_the_other_nodes_without_a_desired_revision(
+    client: TestClient, database: str, payments: str, admin: dict[str, str], token_for: Headers
+) -> None:
+    register_node(database, "edge-a", payments)
+    register_node(database, "edge-b", payments)
+    execute(database, "UPDATE node_identities SET canary = true WHERE node_id = 'edge-a'")
+    publish_variant(client, token_for("pub", "gc-publishers", "gc-editors"), payments, 1)
+    body = client.get(f"/api/v1/deployment-sets/{payments}/nodes", headers=admin).json()
+    assert body["rollout"]["baseline_generation"] is None
+    assert [(i["node_id"], i["desired"] is not None) for i in body["items"]] == [("edge-a", True), ("edge-b", False)]
+
+
+def test_stale_after_estimates_when_a_disconnected_node_runs_out(
+    client: TestClient, database: str, payments: str, admin: dict[str, str], token_for: Headers
+) -> None:
+    policy = client.put(f"/api/v1/deployment-sets/{payments}/policy", json={"canary_soak_seconds": 300, "max_stale_seconds": 1800},
+                        headers={**admin, "If-Match": '"0"'})
+    assert policy.status_code == 200, policy.text
+    for node_id in ("edge-1", "edge-2", "edge-3"):
+        register_node(database, node_id, payments)
+    sha = bytes.fromhex(publish_variant(client, token_for("pub", "gc-publishers", "gc-editors"), payments, 1)["content_sha256"])
+    status_row(database, "edge-1", connected=False, active=(1, 1, sha),
+               last_seen="'2026-01-01T10:00:00Z'", disconnected="'2026-01-01T10:01:00Z'")
+    status_row(database, "edge-2", connected=True, active=(1, 1, sha))
+    status_row(database, "edge-3", connected=False, active=None, last_seen="'2026-01-01T10:00:00Z'")
+    items = client.get(f"/api/v1/deployment-sets/{payments}/nodes", headers=admin).json()["items"]
+    assert [(i["node_id"], i["stale_after"]) for i in items] == [("edge-1", "2026-01-01T10:31:00Z"), ("edge-2", None), ("edge-3", None)]
+    # A connected flag whose heartbeat is older than 90 s counts as disconnected.
+    execute(database, "UPDATE node_status SET last_seen_at = '2026-01-01T11:00:00Z', disconnected_at = NULL WHERE node_id = 'edge-2'")
+    items = client.get(f"/api/v1/deployment-sets/{payments}/nodes", headers=admin).json()["items"]
+    assert items[1]["stale_after"] == "2026-01-01T11:30:00Z"

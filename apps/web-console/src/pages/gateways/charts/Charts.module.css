@@ -1,0 +1,272 @@
+/*
+ * Sample dashboard charts, in plain CSS and SVG with the console's tokens. Every chart prints its numbers as
+ * text (list items, a legend or a data table), so colour is never the only way to read a value.
+ */
+.s0 { --series: var(--color-primary); }
+.s1 { --series: var(--color-kpi-teal); }
+.s2 { --series: var(--color-kpi-blue); }
+.s3 { --series: var(--color-kpi-lime); }
+.s4 { --series: var(--color-warning); }
+.s5 { --series: var(--color-danger); }
+
+.figure {
+  margin: 0;
+  display: grid;
+  align-content: start;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+/* Horizontal bars: label, track, value. */
+.barList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-3);
+}
+.barRow {
+  display: grid;
+  grid-template-columns: minmax(70px, 1fr) minmax(0, 3fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: 14px;
+}
+.barLabel {
+  overflow-wrap: anywhere;
+}
+.track {
+  display: block;
+  height: 14px;
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-subtle);
+  overflow: hidden;
+}
+.bar {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--series);
+}
+.value {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+/* Vertical columns, plain and stacked. */
+.columns {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(48px, 1fr);
+  align-items: end;
+  gap: var(--space-4);
+  min-height: 190px;
+  padding-bottom: var(--space-1);
+  min-width: min-content;
+}
+.column {
+  display: grid;
+  grid-template-rows: auto 140px auto;
+  justify-items: center;
+  align-items: end;
+  gap: var(--space-1);
+  font-size: 13px;
+  min-width: 0;
+}
+.columnValue {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.stackBox {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: flex-start;
+  width: 100%;
+  max-width: 64px;
+  height: 140px;
+  align-self: end;
+  justify-content: flex-start;
+}
+.columnBar {
+  display: block;
+  width: 100%;
+  max-width: 64px;
+  min-height: 2px;
+  background: var(--series);
+  border-radius: 6px 6px 0 0;
+  align-self: end;
+}
+.segment {
+  display: block;
+  width: 100%;
+  background: var(--series);
+}
+.columnLabel {
+  max-width: 100%;
+  text-align: center;
+  overflow-wrap: anywhere;
+  color: var(--color-muted);
+}
+.scroll {
+  position: relative;
+  overflow-x: auto;
+  min-width: 0;
+}
+.scroll:focus-visible {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+  border-radius: var(--radius-control);
+}
+
+/* Legends. */
+.legend {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-5);
+  font-size: 13px;
+}
+.legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.swatch {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  background: var(--series);
+}
+
+/* Donut: segments are circle strokes; the legend carries the numbers. */
+.donutWrap {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  flex-wrap: wrap;
+}
+.donut {
+  flex: none;
+  width: 170px;
+  height: 170px;
+}
+.donutTrack {
+  fill: none;
+  stroke: var(--color-surface-subtle);
+  stroke-width: 6;
+}
+.donutSegment {
+  fill: none;
+  stroke: var(--series);
+  stroke-width: 6;
+}
+.donutTotal {
+  font-size: 7px;
+  font-weight: 600;
+  fill: var(--color-ink);
+  text-anchor: middle;
+}
+.donutLegend {
+  display: grid;
+  gap: var(--space-2);
+  font-size: 14px;
+}
+
+/* Line chart: y labels left, plot, start and end times under it. Same layout as the live traffic charts. */
+.plot {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: 180px auto;
+  column-gap: var(--space-2);
+  row-gap: var(--space-1);
+  padding-top: var(--space-2);
+}
+.yAxis {
+  position: relative;
+  min-width: 44px;
+  color: var(--color-muted);
+  font-size: 12px;
+  text-align: right;
+}
+.yAxis span {
+  position: absolute;
+  right: 0;
+  transform: translateY(-50%);
+  white-space: nowrap;
+  line-height: 1;
+}
+.canvas {
+  min-width: 0;
+}
+.svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.grid {
+  stroke: var(--color-border);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.axis {
+  stroke: var(--color-control-border);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.line {
+  fill: none;
+  stroke: var(--series);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+/* Series are told apart by dash pattern as well as colour. */
+.dash1 { stroke-dasharray: 8 4; }
+.dash2 { stroke-dasharray: 2 4; }
+.xAxis {
+  grid-column: 2;
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  color: var(--color-muted);
+  font-size: 12px;
+}
+.legendLine {
+  flex: none;
+  width: 22px;
+  height: 0;
+  border-top: 3px solid var(--series);
+}
+.legendDash1 { border-top-style: dashed; }
+.legendDash2 { border-top-style: dotted; }
+.toggle {
+  justify-self: start;
+}
+.tableBox {
+  position: relative;
+  max-height: 260px;
+  overflow: auto;
+}
+.empty {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 14px;
+}
+
+@media (max-width: 599px) {
+  .barRow {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .barRow .track {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}

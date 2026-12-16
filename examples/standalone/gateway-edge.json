@@ -1,0 +1,142 @@
+{
+  "apiVersion": "gateway.example.org/v1alpha1",
+  "kind": "GatewayConfig",
+  "metadata": {
+    "name": "standalone-edge"
+  },
+  "spec": {
+    "listeners": [
+      {
+        "id": "http",
+        "address": "127.0.0.1:8080",
+        "protocol": "HTTP",
+        "http2": false,
+        "client_ip": {
+          "trusted_proxies": [
+            "10.0.0.0/8",
+            "2001:db8:10::/48"
+          ],
+          "header": "x_forwarded_for",
+          "max_hops": 2
+        }
+      }
+    ],
+    "admin": {
+      "socket_path": "/run/gateway/admin.sock"
+    },
+    "telemetry": {
+      "metrics_address": "127.0.0.1:9090",
+      "log_level": "info"
+    },
+    "limits": {
+      "max_in_flight": 1024,
+      "max_header_bytes": 32768,
+      "max_body_bytes": 16777216
+    },
+    "timeouts": {
+      "connect_ms": 1000,
+      "upstream_header_ms": 5000,
+      "idle_ms": 60000,
+      "total_ms": 30000
+    },
+    "backends": [
+      {
+        "id": "echo",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "127.0.0.1:9000",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        }
+      }
+    ],
+    "routes": [
+      {
+        "id": "echo-route",
+        "listener_id": "http",
+        "hostnames": [
+          "api.localhost"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/api"
+            },
+            "methods": [
+              "GET",
+              "POST",
+              "DELETE"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "echo",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "office-only",
+          "web-app",
+          "ip-limit"
+        ],
+        "plugin_ids": []
+      }
+    ],
+    "policies": [
+      {
+        "id": "office-only",
+        "kind": "ip_access",
+        "allow": [
+          "127.0.0.0/8",
+          "::1",
+          "203.0.113.0/24",
+          "2001:db8:ff::/48"
+        ],
+        "deny": [
+          "203.0.113.66"
+        ]
+      },
+      {
+        "id": "web-app",
+        "kind": "cors",
+        "allow_origins": [
+          "https://app.example.com",
+          "http://localhost:5173"
+        ],
+        "allow_methods": [
+          "GET",
+          "POST",
+          "DELETE"
+        ],
+        "allow_headers": [
+          "authorization",
+          "content-type",
+          "x-api-version"
+        ],
+        "expose_headers": [
+          "x-request-id"
+        ],
+        "allow_credentials": true,
+        "max_age_seconds": 600
+      },
+      {
+        "id": "ip-limit",
+        "kind": "local_rate_limit",
+        "rate_per_second": 100,
+        "burst": 200,
+        "key": "client_ip"
+      }
+    ],
+    "plugins": []
+  }
+}

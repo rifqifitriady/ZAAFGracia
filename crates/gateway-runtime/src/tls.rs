@@ -233,6 +233,7 @@ mod tests {
                 certificate_file,
                 private_key_file: "/unused.key".into(),
             }),
+            client_ip: None,
         }
     }
 

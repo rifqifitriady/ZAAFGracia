@@ -1,8 +1,8 @@
 mod common;
 
 use gateway_config::{
-    CompileContext, CompiledConfig, RequestMeta, RequestMetaError, compile_config, parse_config,
-    select_route,
+    CompileContext, CompiledConfig, PreflightDecision, PreflightDenial, RequestMeta,
+    RequestMetaError, compile_config, parse_config, select_preflight, select_route,
 };
 use serde_json::{Value, json};
 
@@ -236,5 +236,108 @@ fn global_order_is_filtered_by_listener_and_host() {
     assert_eq!(
         selected(&config, &get("other.localhost", "/api")),
         Some("other-exact")
+    );
+}
+
+// --- E1a: CORS preflight route selection --------------------------------------
+
+/// Two routes on `/api`: `reads` (GET, with CORS) and `writes` (POST, no CORS).
+fn cors_config() -> CompiledConfig {
+    let mut doc = common::minimal();
+    let mut reads = route("reads", "PathPrefix", "/api");
+    reads["policy_ids"] = json!(["web"]);
+    let mut writes = route("writes", "PathPrefix", "/api");
+    writes["matches"][0]["methods"] = json!(["POST", "OPTIONS"]);
+    doc["spec"]["routes"] = json!([reads, writes]);
+    doc["spec"]["policies"] = json!([{
+        "id": "web", "kind": "cors", "allow_origins": ["https://app.example.com"],
+        "allow_methods": ["GET"], "allow_headers": ["x-api-version"]
+    }]);
+    compile(&doc)
+}
+
+fn options(headers: &[(&str, &str)]) -> RequestMeta {
+    headers.iter().fold(
+        RequestMeta::new("api.localhost", "OPTIONS", "/api/orders").unwrap(),
+        |meta, (name, value)| meta.with_header(name, value),
+    )
+}
+
+#[test]
+fn a_preflight_is_routed_with_its_requested_method() {
+    let config = cors_config();
+    let preflight = select_preflight(
+        &config,
+        &options(&[
+            ("Origin", "https://app.example.com"),
+            ("Access-Control-Request-Method", "GET"),
+            ("Access-Control-Request-Headers", "X-Api-Version"),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(preflight.route.id, "reads");
+    assert_eq!(preflight.cors.policy_id, "web");
+    assert_eq!(
+        preflight.decision,
+        PreflightDecision::Allowed {
+            allow_origin: "https://app.example.com".into()
+        }
+    );
+    let denied = select_preflight(
+        &config,
+        &options(&[
+            ("Origin", "https://evil.example"),
+            ("Access-Control-Request-Method", "GET"),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        denied.decision,
+        PreflightDecision::Denied(PreflightDenial::OriginNotAllowed)
+    );
+    let two_origins = select_preflight(
+        &config,
+        &options(&[
+            ("Origin", "https://app.example.com"),
+            ("Origin", "https://app.example.com"),
+            ("Access-Control-Request-Method", "GET"),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        two_origins.decision,
+        PreflightDecision::Denied(PreflightDenial::OriginNotAllowed)
+    );
+}
+
+#[test]
+fn anything_else_is_an_ordinary_options_request() {
+    let config = cors_config();
+    let acrm = ("Access-Control-Request-Method", "GET");
+    let origin = ("Origin", "https://app.example.com");
+    // No Origin, no or a repeated or unknown ACRM.
+    assert!(select_preflight(&config, &options(&[acrm])).is_none());
+    assert!(select_preflight(&config, &options(&[origin])).is_none());
+    assert!(select_preflight(&config, &options(&[origin, acrm, acrm])).is_none());
+    assert!(
+        select_preflight(
+            &config,
+            &options(&[origin, ("Access-Control-Request-Method", "get")])
+        )
+        .is_none()
+    );
+    // The requested method's route binds no CORS policy: ordinary OPTIONS,
+    // which here selects `writes` (it lists OPTIONS).
+    let post = options(&[origin, ("Access-Control-Request-Method", "POST")]);
+    assert!(select_preflight(&config, &post).is_none());
+    assert_eq!(selected(&config, &post), Some("writes"));
+    // Not OPTIONS.
+    let get = get("api.localhost", "/api/x").with_header("origin", "https://app.example.com");
+    assert!(
+        select_preflight(
+            &config,
+            &get.with_header("access-control-request-method", "GET")
+        )
+        .is_none()
     );
 }

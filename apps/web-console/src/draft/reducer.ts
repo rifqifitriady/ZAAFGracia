@@ -1,4 +1,4 @@
-import type { Backend, GatewayConfig, Policy, Route } from '../contract/native-config';
+import type { Backend, ClientIp, GatewayConfig, Policy, Route } from '../contract/native-config';
 import { idInUse, referencingRoutes } from './references';
 
 export interface DraftState {
@@ -19,6 +19,8 @@ export type DraftAction =
   | { type: 'deleteBackend'; id: string }
   | { type: 'upsertPolicy'; previousId: string | null; policy: Policy }
   | { type: 'deletePolicy'; id: string }
+  /** Sets a listener's `client_ip`, or removes the key with `null`. Bind settings are never edited. */
+  | { type: 'setListenerClientIp'; listenerId: string; clientIp: ClientIp | null }
   | { type: 'reset' }
   /** Replace the whole draft, e.g. with the server copy after a save conflict. */
   | { type: 'replace'; draft: GatewayConfig }
@@ -115,6 +117,19 @@ export function draftReducer(state: DraftState, action: DraftAction): DraftState
           }))
         : draft.spec.routes;
       return commit(state, { ...draft, spec: { ...draft.spec, policies, routes } });
+    }
+
+    case 'setListenerClientIp': {
+      const { listenerId, clientIp } = action;
+      if (!draft.spec.listeners.some((l) => l.id === listenerId)) return state;
+      const listeners = draft.spec.listeners.map((listener) => {
+        if (listener.id !== listenerId) return listener;
+        const next = { ...listener };
+        if (clientIp === null) delete next.client_ip;
+        else next.client_ip = structuredClone(clientIp);
+        return next;
+      });
+      return commit(state, { ...draft, spec: { ...draft.spec, listeners } });
     }
 
     case 'deletePolicy': {

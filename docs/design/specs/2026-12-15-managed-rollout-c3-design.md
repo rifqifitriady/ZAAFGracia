@@ -56,7 +56,7 @@ The draft lists these conflicts in its §7 (eleven entries; the brief counted ni
 ### 2.3 Decisions made in this spec, beyond the owner's list (to confirm)
 
 1. **Cohort is frozen at creation and inherits.** A rollout's cohort is the set's canary nodes plus the cohort of the open rollout it supersedes, limited to nodes registered in the set at that moment. Without inheritance, a node unflagged mid-rollout would be sent the baseline below what it runs and NACK `GENERATION_STALE` (§4.2).
-2. **`rollout.mode = "immediate"` on publish requires admin.** Otherwise any publisher could skip every canary. Rollback stays publisher, as the owner's rollback always skips the canary.
+2. **`rollout.mode = "immediate"` on publish requires admin.** Otherwise any publisher could skip every canary. Rollback needs admin too: like `immediate`, it skips the canary, so it is an admin's power (owner decision, 2026-12-16).
 3. **Manual halt.** `POST …/rollouts/{id}/halt` (publisher) stops an automatic promotion during the soak, for a problem the ACK cannot see (§4.3).
 4. **An incompatible cohort node halts the rollout** (`CAPABILITY_MISSING`): it is the control plane's early form of a permanent NACK.
 5. **Soak and limit bounds.** Soak 0–86,400 s, stored on the rollout at creation. The gate clock restarts after a distributor restart.
@@ -117,7 +117,7 @@ In the publish or rollback transaction, after the set lock (§7.2):
 5. **Supersede.** The open rollout, if any, becomes `superseded` (`ended_at = now()`, version + 1). Its id goes into the new audit row as `superseded_rollout_id`.
 6. Insert the rollout with the set policy's `canary_soak_seconds` as its `soak_seconds`.
 
-The cohort never changes after creation. A `canary` flag changed during an open rollout applies to the next rollout. A cohort node whose registration is deleted leaves the gate (§4.4).
+The cohort never changes after creation. A `canary` flag changed during an open rollout applies to the next rollout. A cohort node whose registration is deleted leaves the gate (§4.4); when none is left, the rollout halts (`COHORT_LOST`, §4.3).
 
 ### 4.3 Transitions
 
@@ -126,6 +126,7 @@ The cohort never changes after creation. A `canary` flag changed during an open 
 | `canary` | `blocked` | A cohort node's result for the target is a NACK whose codes are all in {`RESTART_REQUIRED`, `RELOAD_BUSY`, `PREPARE_TIMEOUT`, `NOT_READY`} and include `RESTART_REQUIRED`. | `system:distributor`; log `rollout_state` only. |
 | `blocked` | `canary` | No cohort node's latest result for the target is such a NACK (the restarted node ACKed it). | `system:distributor`; log only. |
 | `canary`, `blocked` | `halted` | A cohort node's result for the target is a NACK with any code outside that set (a permanent NACK; `RESTART_REQUIRED` together with any other permanent code counts as permanent), or a cohort node is `incompatible` for the target. | `system:distributor`; audit `rollout.halt` (`automatic: true`, `node_id`, `error_codes`). |
+| `canary`, `blocked` | `halted` | The cohort was not empty at creation and no member is registered any more (every cohort node was deleted or replaced): halt reason `COHORT_LOST`. | `system:distributor`; audit `rollout.halt` (`automatic: true`, `error_codes: ["COHORT_LOST"]`, no `node_id`). |
 | `canary`, `blocked` | `halted` | `POST …/halt`. | The publisher; audit `rollout.halt`. |
 | `canary` | `promoted` | The gate (§4.4) has held for `soak_seconds`. | `system:distributor`; audit `rollout.promote` (`automatic: true`). |
 | `canary`, `blocked`, `halted` | `promoted` | `POST …/promote` (forced). | The admin; audit `rollout.promote` (`forced: true`). |
@@ -135,7 +136,7 @@ A NACK whose codes are all temporary changes no state: C2's D3 retry runs. `halt
 
 ### 4.4 Gate and soak
 
-**Cohort members** are the frozen cohort ∩ nodes currently registered in the set. **The gate holds** when every member is connected (C2's rule: `node_status.connected` and `last_seen_at` within 90 s) and its active revision equals `(current epoch, target generation, target content_sha256)`. With no member left the gate holds trivially.
+**Cohort members** are the frozen cohort ∩ nodes currently registered in the set. **The gate holds** when every member is connected (C2's rule: `node_status.connected` and `last_seen_at` within 90 s) and its active revision equals `(current epoch, target generation, target content_sha256)`. A rollout whose cohort was empty at creation is never evaluated (it is created `promoted`, §4.2). A rollout whose cohort was not empty but has **no member left** (all deleted or replaced under new ids, which are not in the frozen cohort) does not hold the gate trivially: no canary ever ran the target, so the monitor halts it with reason `COHORT_LOST` (an automatic halt by `system:distributor`, audited like the other automatic halts) instead of promoting it after the soak. An operator can force-promote it (§4.3) or publish again. The decision is in `plan.evaluate` (pure: it takes the frozen cohort's size).
 
 `rollouts.gate_since` is the time the gate last became true, `NULL` while it is false. A cohort node that disconnects, NACKs, or changes its active revision (a fence's new epoch included) sets it back to `NULL`; its next ACK of the target restarts the soak. The distributor promotes when `now − gate_since ≥ soak_seconds`. The distributor's own startup sets `gate_since = NULL` on every open rollout, because it marks every node disconnected (C2 §7.1), so the soak restarts after a distributor restart.
 
@@ -156,7 +157,7 @@ The monitor takes the time from an injected clock (`time.time` in production), s
 
 ## 5. Rollback
 
-`POST /api/v1/deployment-sets/{id}/rollback`, role publisher, `If-Match: "<current generation>"`. Body (strict JSON integers, `extra="forbid"`):
+`POST /api/v1/deployment-sets/{id}/rollback`, role admin (it skips the canary, as `immediate` does), `If-Match: "<current generation>"`. Body (strict JSON integers, `extra="forbid"`):
 
 | Field | Rule |
 |---|---|
@@ -167,7 +168,7 @@ The monitor takes the time from an injected clock (`time.time` in production), s
 **Steps.**
 1. Read revision g (404 `revision_not_found`).
 2. **Re-validate.** Look up `validations(set, g's content_sha256, running gatewayd version)`. When there is no row, run C1's validator on g's document (the same 4-slot limit and 5 s deadline; 503 `validator_busy`, 502/504 `gatewayd_*` as in `validate.py`) and upsert the row. When the row, found or new, is invalid, answer 422 `revision_invalid` with its `errors[]` (≤ 200) and write an audit row with result `invalid`.
-3. One transaction, as publish: `READ COMMITTED`, `lock_timeout` 5 s (503 `set_busy`), set lock; `If-Match` against the current generation (412 `generation_conflict`); the validation row must still be valid for the running version (409 `not_validated` otherwise, a race with a re-validation); g's content equal to the newest revision's gives 409 `no_changes`.
+3. One transaction, as publish: `READ COMMITTED`, `lock_timeout` 5 s (503 `set_busy`), set lock; `If-Match` against the current generation (412 `generation_conflict`); the validation row must still be valid for the running version (409 `not_validated` otherwise, a race with a re-validation); g's content equal to the newest revision's **and** the current set policy's `max_stale_seconds` equal to the newest revision's stored limit gives 409 `no_changes`. The limit lives on the revision outside `content_sha256`, so a changed limit makes the republish a change (owner decision 2026-12-16): the new generation carries the new limit, for rollback exactly as for publish.
 4. With `reset_draft`: compare-and-set the draft to g's bytes at `draft_version` (412 `version_conflict` with the draft's ETag when it moved).
 5. Insert revision g′ = current + 1 with g's document and sha, `kind = 'rollback'`, `rollback_of = g`, `draft_version` copied from revision g, `max_stale_seconds` from the current set policy (not from g).
 6. Create its rollout: mode `immediate`, state `promoted`, empty cohort, superseding any open rollout (§4.2). Every node's desired revision becomes g′ at once; the canary is not used.
@@ -198,14 +199,14 @@ C3 adds tables and columns; no C1 or C2 column changes meaning. The C1 runner an
 | Method and path | Role | Notes |
 |---|---|---|
 | `POST /deployment-sets/{id}/publish` | publisher; `rollout.mode = "immediate"` needs admin | Body gains optional `rollout: {mode: "canary" \| "immediate"}` (default `canary`). §7.2. |
-| `POST /deployment-sets/{id}/rollback` | publisher | §5. |
+| `POST /deployment-sets/{id}/rollback` | admin | §5. A publisher or editor gets 403 `forbidden` with `required_role: "admin"`, audited. |
 | `GET /deployment-sets/{id}/revisions[/{generation}]` | viewer | Items gain `kind`, `rollback_of`, `max_stale_seconds`. |
 | `GET /deployment-sets/{id}/rollouts?before=&limit=` | viewer | Newest first by `target_generation`; `limit` default 50, max 200; `next_before`. Items: `id, state, mode, target_generation, baseline_generation, cohort_size, created_by, created_at, promoted_at, ended_at`. |
 | `GET /deployment-sets/{id}/rollouts/{rollout_id}` | viewer | §7.3. `ETag: "<version>"`. Unknown id, or a rollout of another set, 404 `rollout_not_found`. |
 | `POST /deployment-sets/{id}/rollouts/{rollout_id}/promote` | admin | Forced promotion. `If-Match` rollout version (412 `version_conflict`, 428 when absent). From `canary`, `blocked` or `halted`; otherwise 409 `rollout_not_open`. 200 with the rollout. |
 | `POST /deployment-sets/{id}/rollouts/{rollout_id}/halt` | publisher | `If-Match` rollout version. From `canary` or `blocked`; otherwise 409 `rollout_not_open`. 200 with the rollout. |
 | `GET /deployment-sets/{id}/policy` | viewer | `{set_id, canary_soak_seconds, max_stale_seconds, version, updated_by, updated_at}`; `ETag: "<version>"`. |
-| `PUT /deployment-sets/{id}/policy` | admin on the set | `If-Match` policy version. Body `{canary_soak_seconds, max_stale_seconds}`, both required (`null` = no limit). Out-of-range values 422 `request_invalid` with a pointer. Takes effect at the next publish or rollback. |
+| `PUT /deployment-sets/{id}/policy` | admin on the set | `If-Match` policy version. Body `{canary_soak_seconds, max_stale_seconds}`, both required (`null` = no limit). Out-of-range values 422 `request_invalid` with a pointer. Takes effect at the next publish or rollback, which succeeds even when the content equals the newest revision's, as long as the limit differs from that revision's (§5 step 3, §7.2). |
 | `POST /node-identities` | global admin (C2 OD1) | Body gains optional `canary` (default `false`). |
 | `PUT /node-identities/{node_id}` | admin on its set | Body gains optional `canary`; omitted means unchanged. |
 | `GET /node-identities[/{node_id}]` | as C2 | Items gain `canary`. |
@@ -214,6 +215,8 @@ C3 adds tables and columns; no C1 or C2 column changes meaning. The C1 runner an
 Promote and halt lock only the rollout row (`SELECT … FOR UPDATE`, `lock_timeout` 5 s, 503 `set_busy` on timeout); publish and rollback lock the set row, then the open rollout row; the distributor locks only the rollout row. The lock order is fixed, so these never deadlock. Each transition writes `pg_notify('gateway_control_outbox', set_id)` in its transaction.
 
 ### 7.2 Publish response
+
+**`no_changes`.** A publish of content equal to the newest revision's is refused with 409 `no_changes` only when the policy's `max_stale_seconds` also equals that revision's stored limit. When the limit differs (set, changed or cleared with `PUT …/policy`), the publish succeeds: a new generation with the same content and the new limit, with the normal rollout, draft and outbox behaviour (owner decision 2026-12-16). This is how an operator applies a limit change, or removes a limit that a cohort node cannot honour (`CAPABILITY_MISSING`), without editing content.
 
 Still 201 with C1's `Location`, `ETag` and `revision_json` (K7). The body adds `kind`, `rollback_of` (`null`), `max_stale_seconds` and `rollout: {id, mode, state, cohort_size, soak_seconds}`. A non-admin asking `immediate` gets 403 `forbidden` with `required_role: "admin"`, audited.
 
@@ -225,7 +228,7 @@ Still 201 with C1's `Location`, `ETag` and `revision_json` (K7). The body adds `
 
 ### 7.4 Audit
 
-New actions: `revision.rollback`, `rollout.promote`, `rollout.halt`, `deployment_set.policy_update`. `revision.publish`, `node_identity.create` and `node_identity.update` gain details. `DETAIL_KEYS` in `audit.py` gains `rollout_id`, `rollout_mode`, `superseded_rollout_id`, `rollback_of`, `reset_draft`, `forced`, `automatic`, `state`, `previous_state`, `canary`, `canary_soak_seconds`, `max_stale_seconds`. Rows written by the distributor use actor `system:distributor`, role `NULL`, a fresh `request_id` (uuid4) and result `ok`. `rollout.halt` written by the distributor carries the first offending `node_id` (in id order) and up to 20 `error_codes`. `blocked` and its return to `canary` are logged, not audited.
+New actions: `revision.rollback`, `rollout.promote`, `rollout.halt`, `deployment_set.policy_update`. `revision.publish`, `node_identity.create` and `node_identity.update` gain details. `DETAIL_KEYS` in `audit.py` gains `rollout_id`, `rollout_mode`, `superseded_rollout_id`, `rollback_of`, `reset_draft`, `forced`, `automatic`, `state`, `previous_state`, `canary`, `canary_soak_seconds`, `max_stale_seconds`. Rows written by the distributor use actor `system:distributor`, role `NULL`, a fresh `request_id` (uuid4) and result `ok`. `rollout.halt` written by the distributor carries the first offending `node_id` (in id order) and up to 20 `error_codes`; for `COHORT_LOST` there is no node, so `node_id` is absent and `error_codes` is `["COHORT_LOST"]`. `blocked` and its return to `canary` are logged, not audited.
 
 ## 8. Protocol and proto changes
 
@@ -242,9 +245,9 @@ New actions: `revision.rollback`, `rollout.promote`, `rollout.halt`, `deployment
 
 ## 9. Distributor
 
-**Plan instead of newest snapshot (K6).** `distributor/plan_cache.py` loads a `SetPlan` per set: `epoch`, the newest rollout (`id`, `version`, `state`, `cohort`), its target `SetSnapshot` and its baseline `SetSnapshot` (or none), each read from `revisions` and digest-checked as in C2. At most two documents per set are held. The plan key is `(epoch, rollout_id, rollout_version, target_generation, target_sha256)`; C2's `current_keys` and `_reconcile` compare this key instead of `(epoch, newest generation, sha)`. `SetSnapshot.message()` sets `max_stale_seconds` from the revision.
+**Plan instead of newest snapshot (K6).** `distributor/plan_cache.py` loads a `SetPlan` per set: `epoch`, the newest rollout (`id`, `version`, `state`, `cohort`), its target `SetSnapshot` and its baseline `SetSnapshot` (or none), each read from `revisions` and digest-checked as in C2. At most two documents per set are held. The plan key is `(epoch, rollout_id, rollout_version, target_generation, target_sha256)`; C2's `current_keys` (now `plan_cache.plan_keys`, returning `PlanKey`s; `load_current` is now `load_plan`) and `_reconcile` compare this key instead of `(epoch, newest generation, sha)`. `SetSnapshot.message()` sets `max_stale_seconds` from the revision.
 
-**Per-node offers.** `SessionRegistry.offer(plan)` offers each stream `plan.desired(node_id)`; none offers nothing. Hello uses `snapshot_for` → plan → desired. C2's rules stay: one in flight, newest waiting only, `is_new` on `(epoch, generation)`. `retract(plan)` cancels a stream's pending D3 retry when the retry's key differs from that node's new desired key.
+**Per-node offers.** `SessionRegistry.offer(plan)` offers each stream `plan.desired(node_id)`; none offers nothing. Hello uses `plan_for` (C2's `snapshot_for`) → plan → desired. C2's rules stay: one in flight, newest waiting only, `is_new` on `(epoch, generation)`. `retract(plan)` cancels a stream's pending D3 retry when the retry's key differs from that node's new desired key.
 
 **Rollout monitor** (`distributor/rollout_monitor.py`). Runs the evaluation of §4.3–§4.4 in one transaction per rollout (row lock, `plan.py` functions, state write, audit row, NOTIFY). It is called by `server.py` after each `StatusWriter.result`, `accepted` and `closed` for a cohort node, by the consumer after each pass, and by a 5 s ticker. Startup adds `UPDATE rollouts SET gate_since = NULL WHERE state IN ('canary','blocked')` after C2's `disconnect_all`.
 
@@ -374,7 +377,7 @@ A failure NACKs `PATH_NOT_ALLOWED` with the field's pointer (one error per path)
 - `startup{wait_seconds, source: "control_plane" | "cache" | null}`;
 - `health_address` (`null` when unset).
 
-The capability list gains `managed_staleness` (14 names).
+The capability list gains `managed_staleness` (17 names: the 16 of E1a, namely C2's 13 plus `client_ip`, `ip_access` and `cors`, plus `managed_staleness`; the order is `…, managed, client_ip, ip_access, cors, managed_staleness`).
 
 **Metrics** (new):
 - `gatewayd_managed_stale` (0/1)
@@ -423,14 +426,14 @@ None carries a payload, a path inside the payload, a key or a certificate.
 | Traffic response | 503 `config_stale`. |
 | Readiness reason | `snapshot_stale`. |
 | Startup | exit 1 `CACHE_DIRECTORY_INVALID`; exit 3 `HEALTH_ENDPOINT_UNAVAILABLE`; exit 1 `BOOTSTRAP_INVALID` for new bootstrap fields. |
-| Rollout `halt_reason` | Node NACK codes, `CAPABILITY_MISSING` for an incompatible cohort node, `MANUAL_HALT` (with `node_id` null). |
+| Rollout `halt_reason` | Node NACK codes, `CAPABILITY_MISSING` for an incompatible cohort node, `COHORT_LOST` and `MANUAL_HALT` (both with `node_id` null). |
 
 ## 13. Threat model
 
 | Threat | Control in C3 | Residual |
 |---|---|---|
 | A publisher points node-local paths at arbitrary files, including Lua under `plugin_root` (L3). | `files.allowed_roots`, denied identity, bootstrap and cache paths, symlink-aware check (§10.8). | A publisher can still choose any file inside the roots; the operator decides what the roots hold. |
-| A publisher skips the canary. | `immediate` needs admin; forced promotion needs admin; both audited. Rollback (publisher) only republishes content that was published before and passes current validation. | Rollback to old content with a since-fixed flaw is a publisher's power, audited. |
+| A publisher skips the canary. | `immediate` needs admin; forced promotion needs admin; both audited. Rollback (admin) only republishes content that was published before and passes current validation. | Rollback to old content with a since-fixed flaw is an admin's power, audited. |
 | A compromised or faulty canary node ACKs a bad config so that it auto-promotes, or NACKs to stall rollouts. | The canary is a safety net against mistakes, not a security boundary: ACKs are node-asserted (as in C2). Manual halt, forced promotion and unflagging bound the damage; every transition is audited. | Accepted and documented. |
 | A partitioned node serves a route that was removed for security reasons. | Opt-in staleness limit per set (floor 30 min); inventory `stale_after`; runbook guidance. | Default is unbounded by owner decision; running streams are not cut. |
 | Cache tampering or corruption. | Files 0600 in a 0700 directory owned by the process user, `O_NOFOLLOW`, ownership and mode checks, SHA-256 integrity, payload digest, envelope re-verification, corrupt files set aside. | The SHA-256 detects accidents, not forgery: anyone who can write the cache directory already controls the node. No snapshot signature (review I1, deferred). |
@@ -476,7 +479,7 @@ None carries a payload, a path inside the payload, a key or a certificate.
 | Readiness closed set (C2 §3.6) | Adds `snapshot_stale` (§10.7). |
 | `max_stale_seconds` always 0 (C2 §5.1) | The revision's value; enforced (§10.6). |
 | Bootstrap schema (C2 §3.1) | `cache`, `files`, `health` (§10.1); stricter file modes (L4). |
-| Capability list, 13 names | 14 with `managed_staleness`. |
+| Capability list, 13 names | 17 with `client_ip`, `ip_access` and `cors` (E1a) and `managed_staleness`. |
 | `node_status.accepted` | Resets compatibility; conditional on registration. |
 | Distributor startup (C2 §7.1) | Also clears `gate_since`. |
 | `audit.py` `DETAIL_KEYS` | New keys (§7.4). |
@@ -507,7 +510,7 @@ Three real nodes (one canary, two default), set soak 3 s unless stated.
 Unit and API tests (`python/control-plane/tests/test_plan.py`, `test_rollouts.py`, `test_set_policy.py`, extended `test_nodes.py`, `test_publication.py`, `test_distributor.py`, `test_outbox_consumer.py`, `test_migrations.py`):
 - the resolver and cohort table, including inheritance and registration changes;
 - every legal and illegal transition (Python and the trigger);
-- gate and soak with an injected clock at 299 s and 300 s, and the reset on disconnect, fence and distributor restart;
+- gate and soak with an injected clock at 299 s and 300 s, and the reset on disconnect, fence and distributor restart; a cohort with no registered member left halts `COHORT_LOST` instead of promoting (pure `plan.evaluate` test and a monitor test), while a set without canary nodes is unaffected;
 - NACK classification (temporary, `RESTART_REQUIRED`-only, mixed, permanent, incompatible);
 - RBAC for each endpoint and role; audit rows and the detail allow-list; ETag and 412/428 on promote, halt and policy;
 - migration 0003 fresh and over 0002 data (backfill, triggers);
@@ -557,7 +560,8 @@ Rust unit tests: every fencing row including 2a/2b/6a/6b and multi-fault precede
 - Publish g1, g2, g3 (soak 0), roll back to 1: g4 with g1's `content_sha256`, `kind: rollback`, `rollback_of: 1`; every node applies g4 at once, even with a halted canary open (it becomes `superseded`); generations stay gapless.
 - Audit `revision.rollback` with `rollback_of: 1`, `rollout_id` and `superseded_rollout_id`.
 - The draft is untouched and `draft_differs` is true; with `reset_draft` and the right `draft_version` the draft holds g1's content; a stale `draft_version` gives 412 and nothing changes.
-- Rollback to content equal to the current: 409 `no_changes`. Stale `If-Match`: 412. Editor: 403. Unknown generation: 404.
+- Rollback or publish of content equal to the current: 409 `no_changes` when the policy limit equals the newest revision's; with a different limit (set, changed, cleared with `PUT policy null`) it succeeds as a new generation with the new limit (a rollback revision with `rollback_of` set; a publish with the normal rollout, draft and outbox behaviour).
+- Stale `If-Match`: 412. Publisher and editor: 403 with `required_role: "admin"`, nothing changed. Unknown generation: 404.
 - Content that the running validator rejects (a fake validator in the API test): 422 `revision_invalid` with errors and an `invalid` audit row; a rollback whose content was never validated with the running version runs the validator once and records the row.
 - The new revision carries the current policy's limit, not g1's.
 - Then the full E2E run and the breakpoint commit `feat: harden managed rollout and offline behavior`.
@@ -633,6 +637,14 @@ The scope is too large for one plan: a migration, five new API surfaces, a distr
 | **C3b: offline and staleness** (node) | Bootstrap additions; `cache.rs`, `clock.rs`, `staleness.rs`, `paths.rs`, `serve_gate.rs`; persisted fencing; startup wait and cache fallback; first-prepare deadline; readiness endpoint; metrics, status and events; C2 fixes L3, L4, N-7, A20; managed unit; nightly workflow; requirements lock. | Rust units; `test_cp_outage.py`, `test_cp_outage_30min.py`, `test_secret_bootstrap.py`; the readiness-endpoint assertions added to `test_rollout.py`. | `docs/runbooks/managed.md`, OPERATIONS, TD §8/§11/§22, the breakpoint `feat: harden managed rollout and offline behavior`. |
 
 C3b's node work can start in parallel with C3a against `fake_control_plane.py`; its real-control-plane staleness tests need C3a's revision limit, so C3b merges second. Between the two merges a set that turns on a limit shows every node `incompatible` (no `managed_staleness` yet), which is the safe outcome.
+
+**C3a definition-of-done notes (recorded at the C3a breakpoint, 2026-12-16).**
+- Verification of C3a is local: GitHub Actions is blocked by billing and nothing is pushed.
+- The C3a end-to-end tests (`tests/integration/test_rollout.py`) use fake canary nodes only; a real `gatewayd` is always a default node. A real `gatewayd` as canary (its real missing-`ca_file` NACK, `RESTART_REQUIRED`, a SIGHUP reload) is not covered end to end.
+- C3b owns the health endpoint and its test assertions, `snapshot_stale`, the cache-directory check (§16.5), `test_cp_outage.py`, `test_secret_bootstrap.py` and the nightly workflow.
+- The exclusion of `managed_staleness` in `tests/integration/test_distribution.py` (the `set(NAMES) - {"managed_staleness"}` assertion, near line 231) was removed in C3b Task 15, once `gatewayd` lists the capability.
+- Between the two merges, setting a policy `max_stale_seconds` made every real `gatewayd` node `incompatible` with the next revision (a C2 node does not list `managed_staleness`). With C3b merged every node lists it, and only a C2 (or older) node is `incompatible` for a revision with a limit.
+- Rolling upgrade order: apply migration 0003, then restart all API instances before relying on rollouts; an old API instance writing a revision without a rollout row leaves its outbox row undelivered and re-fanned on every pass.
 
 ## 21. Out of scope and risks
 

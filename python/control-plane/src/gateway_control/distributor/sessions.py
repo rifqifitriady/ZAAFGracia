@@ -1,12 +1,16 @@
 """One `Connect` stream (C2 spec §5.2, §5.3, §7.4).
 
-The handler runs one loop per stream: messages from the node, new snapshots for the set, close
+The handler runs one loop per stream: messages from the node, new snapshots for the node, close
 requests (superseded, unregistered, shutdown) and timers (heartbeat every 10 s, 30 s idle, 120 s
 per unacknowledged snapshot, certificate `notAfter`). At most one snapshot is unacknowledged; a
 newer one waits, and only the newest waiting one is sent. An offer that is not newer than what the
 stream already sent or holds is dropped, so a repeated fan-out never resends a snapshot. The one
 exception is owner decision D3: a snapshot NACKed only for temporary reasons is sent again on the
 same stream with a doubling backoff, driven by the same loop (no task, no sleep in the handler).
+
+C3 (§9): a stream is offered its own node's desired snapshot from the set's plan (`SetPlan.desired`),
+not the set's newest revision; a node with none (outside the cohort of a first canary) is offered
+nothing.
 
 The constants are module attributes read at use time, so tests can shorten them.
 """
@@ -21,9 +25,10 @@ from uuid import UUID
 
 import grpc
 
+from gateway_control import plan
 from gateway_control.distributor import PAYLOAD_FORMAT
 from gateway_control.distributor.identity import PeerIdentity
-from gateway_control.distributor.snapshots import SetSnapshot
+from gateway_control.distributor.plan_cache import SetPlan, SetSnapshot
 from gateway_control.problems import storable_text
 from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
 
@@ -48,7 +53,8 @@ MAX_ERRORS = 200
 # `INTERNAL` and `SHUTTING_DOWN` included.
 RETRY_FIRST_SECONDS = 1.0
 RETRY_MAX_SECONDS = 60.0
-TEMPORARY_NACK_CODES = frozenset({"RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"})
+# The same set decides "do not halt" in `plan.classify`, so there is one definition.
+TEMPORARY_NACK_CODES = plan.TEMPORARY_CODES
 
 
 class Close(Exception):
@@ -139,8 +145,8 @@ class Session:
         self.retry, self.retry_delay = None, None
 
     def retract(self, current: SetSnapshot | None) -> None:
-        """A pass replaced or dropped the set's cached snapshot; `current` is the database's now. A
-        pending retry of any other revision is cancelled (review N1): after a restore, the lost
+        """A pass replaced or dropped the set's cached plan; `current` is this node's desired snapshot
+        now. A pending retry of any other revision is cancelled (review N1): after a restore, the lost
         revision is never sent again. A newer `current` reaches the stream as an offer."""
         if self.retry is not None and (current is None or self.retry.key != current.key):
             self.reset_retry()
@@ -197,15 +203,18 @@ class SessionRegistry:
         if self.by_node.get(session.node_id) is session:
             del self.by_node[session.node_id]
 
-    def offer(self, snapshot: SetSnapshot) -> None:
+    def offer(self, plan: SetPlan) -> None:
+        """Each stream of the set gets its node's desired snapshot; a node with none gets nothing."""
         for session in list(self.by_node.values()):
-            if session.set_id == snapshot.set_id:
-                session.offer(snapshot)
+            if session.set_id == plan.set_id:
+                desired = plan.desired(session.node_id)
+                if desired is not None:
+                    session.offer(desired)
 
-    def retract(self, set_id: UUID, current: SetSnapshot | None) -> None:
+    def retract(self, set_id: UUID, current: SetPlan | None) -> None:
         for session in list(self.by_node.values()):
             if session.set_id == set_id:
-                session.retract(current)
+                session.retract(current.desired(session.node_id) if current is not None else None)
 
     def close_all(self, code: grpc.StatusCode, details: str) -> None:
         for session in list(self.by_node.values()):

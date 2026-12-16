@@ -101,5 +101,5 @@ jobs:
           # the 30-minute outage runs in nightly.yml.
           .venv-e2e/bin/python -m pytest tests/integration -q \
             --ignore=tests/integration/test_distribution.py --ignore=tests/integration/test_fencing.py \
-            --ignore=tests/integration/test_cp_outage.py --ignore=tests/integration/test_cp_outage_30min.py \
+            --ignore=tests/integration/test_rollout.py --ignore=tests/integration/test_cp_outage.py --ignore=tests/integration/test_cp_outage_30min.py \
             --ignore=tests/integration/test_secret_bootstrap.py

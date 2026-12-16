@@ -207,7 +207,7 @@ fn path_prefix_obeys_segment_boundary() {
 
 ### C3 — rollout, outage, rollback dan secrets
 
-**Files:** `python/control-plane/src/gateway_control/publication.py`, `tests/integration/{test_rollout,test_cp_outage,test_secret_bootstrap}.py`, `docs/runbooks/managed.md`.
+**Files:** `python/control-plane/src/gateway_control/publish.py`, `tests/integration/{test_rollout,test_cp_outage,test_secret_bootstrap}.py`, `docs/runbooks/managed.md`.
 
 **Consumes:** C2. **Produces:** canary rollout, node generation inventory, rollback generation baru dan policy staleness.
 
@@ -338,9 +338,9 @@ Semua task berikut **planned**, terpisah dari scope M1. Capability flags membuat
 **Target:** M1.1. **Depends:** V2/V3/V4/V6/V7. **Files target:** config model/schema/IR, native policy/runtime adapters, integration CORS/transform/IP tests dan form UI bila tersedia.
 
 - [ ] Definisikan typed rules/order: route match→bounded rewrite→auth resource context→policy→upstream; simpan original/effective metadata untuk diagnosis aman. Ambiguous auth/rewrite configuration ditolak.
-- [ ] Uji credentialed CORS tanpa wildcard, Vary Origin, allowed/disallowed preflight dan CORS pada reject responses; tidak menganggap preflight auth bypass untuk request aktual.
+- [x] Uji credentialed CORS tanpa wildcard, Vary Origin, allowed/disallowed preflight dan CORS pada reject responses; tidak menganggap preflight auth bypass untuk request aktual. **Bukti E1a:** unit `crates/gateway-config/src/cors.rs`, `crates/gateway-runtime/src/cors.rs`, `crates/gateway-config/tests/{parse,compile,routing}.rs`; E2E `tests/integration/test_cors.py`; CLI `apps/gatewayd/tests/config_cli.rs` (`explain_answers_a_cors_preflight_like_the_runtime`). Urutan: `ip_access` dan preflight CORS dijalankan sesudah route match dan sebelum auth; keduanya tidak mengubah path, jadi konteks auth tidak berubah (spec E1 §7).
 - [ ] Uji version header/path selection, duplicate header/query, encoding, protected-header/CRLF, response header limits dan backward compatibility.
-- [ ] Uji IPv4/IPv6, deny precedence dan spoofed forwarding chain; hanya trusted peers boleh memengaruhi client IP.
+- [x] Uji IPv4/IPv6, deny precedence dan spoofed forwarding chain; hanya trusted peers boleh memengaruhi client IP. **Bukti E1a:** unit `crates/gateway-config/src/cidr.rs`, `crates/gateway-runtime/src/client_ip.rs`; E2E `tests/integration/test_client_ip.py`, `tests/integration/test_ip_access.py`, kasus reload di `tests/integration/test_reload.py`.
 
 ### E2 — API credential lifecycle dan identity integrations
 
@@ -415,7 +415,7 @@ Task baru menambahkan source/kontrak hanya saat implementasi, tanpa melonggarkan
 
 ### E9 — HA, safe rollout dan autoscaling VM/Kubernetes
 
-**Target:** Operations+; VM sesudah C2/C3, K8s sesudah K3. **Depends:** V3/V6/V7+C1–C3; E8 untuk strict-quota profile. **Files target:** HA runbooks, LB health config, K8s HPA/PDB/topology/termination manifests, leader/fencing code dan chaos/load suites.
+**Target:** Operations+; VM sesudah C2/C3, K8s sesudah K3. **Depends:** V3/V6/V7+C1–C3; E8 untuk strict-quota profile. **Safe rollout di E9** adalah rolling update binary di belakang LB; config canary adalah C3. **Files target:** HA runbooks, LB health config, K8s HPA/PDB/topology/termination manifests, leader/fencing code dan chaos/load suites.
 
 - [ ] Minimal dua DP lintas available failure domains, survivor capacity headroom, external LB/service, bootstrap/prepare/warm-up/readiness; remove-from-LB lalu drain bounded; WebSocket/SSE/gRPC tidak diasumsikan bermigrasi.
 - [ ] CP API replica, publisher transaksi/outbox dan distributor single lease per set/epoch; controller Lease election, DB failover/recovery, secret bootstrap dan revocation fencing. DB/lease split-brain tidak memublikasikan state stale.

@@ -65,7 +65,7 @@ Every task's requirements include this section. Values are exact.
 **Allowed roots (spec §10.8)** — in managed mode, after compiling a snapshot (control plane or cache) and before prepare: `/spec/plugin_root` (resolved against the bootstrap directory when relative), `/spec/listeners/*/tls/certificate_file`, `/spec/listeners/*/tls/private_key_file`, `/spec/backends/*/tls/ca_file`. Lexical check (normalise `.` and `..`, component-wise prefix of a root), then the canonical path when the file exists; always denied: the identity certificate, key and CA files, the bootstrap file, and anything inside the cache directory. NACK `PATH_NOT_ALLOWED` with the field's pointer, one error per path. A missing path passes here. Standalone mode is unchanged.
 
 **Status, metrics, logs (spec §10.9)**
-- `/v1/status` `managed` gains `state` (`waiting_for_snapshot`, `active`, `active_from_cache`), `staleness{max_stale_seconds, last_contact_at_ms, stale_at_ms | null, stale}`, `cache{enabled, directory, stored{generation, stored_at_ms} | null, last_write_at_ms, last_write_error, last_load{at_ms, result: "servable" | "intact" | "rejected" | "absent", reason}}`, `startup{wait_seconds, source: "control_plane" | "cache" | null}`, `health_address` (`null` when unset). Capabilities: 14 names with `managed_staleness`.
+- `/v1/status` `managed` gains `state` (`waiting_for_snapshot`, `active`, `active_from_cache`), `staleness{max_stale_seconds, last_contact_at_ms, stale_at_ms | null, stale}`, `cache{enabled, directory, stored{generation, stored_at_ms} | null, last_write_at_ms, last_write_error, last_load{at_ms, result: "servable" | "intact" | "rejected" | "absent", reason}}`, `startup{wait_seconds, source: "control_plane" | "cache" | null}`, `health_address` (`null` when unset). Capabilities: 17 names with `managed_staleness` (E1a's `client_ip`, `ip_access` and `cors` are in the list since the Task 15 merge).
 - Metrics: `gatewayd_managed_stale` (0/1), `gatewayd_managed_last_contact_age_seconds`, `gatewayd_managed_max_stale_seconds` (0 = none), `gatewayd_managed_serving_from_cache` (0/1), `gatewayd_managed_cache_writes_total{result="ok|error"}`, `gatewayd_listener_certificate_not_after_seconds{listener}`, `gatewayd_managed_identity_not_after_seconds`.
 - Events: `cache_written` (`debug`), `cache_write_failed`, `cache_loaded{generation, stored_at_ms}`, `cache_rejected{file, reason}`, `cache_applied`, `cache_apply_failed{error_codes}`, `cache_clock_skew`, `startup_wait_expired`, `source_changed`, `config_stale`, `config_fresh`, `health_listening{address}`.
 - Bundled C2 fixes: A11/N-7 (`attempted_snapshot_id` cut to 128 characters; trailing NACK errors dropped until the encoded `ApplyResult` fits the 256 KiB cap); A20 (`Reloader::reload()` on a managed reloader returns `Internal`).
@@ -5974,7 +5974,7 @@ git commit -m "fix(gatewayd): bound the first managed prepare to 30 s; refuse fi
 
 ### Task 11: Wire it into `gatewayd`: cache, monitor, readiness endpoint, metrics, capabilities
 
-`managed::run` opens the cache (exit 1 `CACHE_DIRECTORY_INVALID`), loads it, publishes the staleness deadline to the serve gate, starts the `managed-contact` monitor and the readiness endpoint (exit 3 `HEALTH_ENDPOINT_UNAVAILABLE`, event `health_listening`), passes the startup state to the client, and stops the monitor on both exits. `check --managed` checks the cache directory without creating it. `admin.rs` adds `snapshot_stale` and serves the same readiness through `health()`. The capability list gains `managed_staleness` (14). New metrics, and the listener certificate gauge (standalone too).
+`managed::run` opens the cache (exit 1 `CACHE_DIRECTORY_INVALID`), loads it, publishes the staleness deadline to the serve gate, starts the `managed-contact` monitor and the readiness endpoint (exit 3 `HEALTH_ENDPOINT_UNAVAILABLE`, event `health_listening`), passes the startup state to the client, and stops the monitor on both exits. `check --managed` checks the cache directory without creating it. `admin.rs` adds `snapshot_stale` and serves the same readiness through `health()`. The capability list gains `managed_staleness` (17 names after the Task 15 merge with E1a). New metrics, and the listener certificate gauge (standalone too).
 
 **Files:**
 - Modify: `apps/gatewayd/src/managed.rs`, `apps/gatewayd/src/admin.rs`, `apps/gatewayd/src/serve.rs`, `apps/gatewayd/tests/managed_cli.rs`, `crates/gateway-distribution/src/status.rs`, `crates/gateway-runtime/src/tls.rs`, `crates/gateway-runtime/src/lib.rs`
@@ -5991,7 +5991,7 @@ git commit -m "fix(gatewayd): bound the first managed prepare to 30 s; refuse fi
 
 - [ ] **Step 1: Write the failing tests**
 
-`managed_cli.rs`: the bootstrap of `Node::new` gains a private cache directory; the capability count becomes 14 and the status asserts the new fields; an open (0755) cache directory exits 1 in `check` and `serve`; the readiness endpoint serves readiness and a busy address exits 3. `admin.rs`: a stale managed node reports `snapshot_stale` until a message arrives. `tls.rs`: certificate expiry is read per HTTPS listener.
+`managed_cli.rs`: the bootstrap of `Node::new` gains a private cache directory; the capability count becomes 17 (after the Task 15 merge; 14 when this task was written) and the status asserts the new fields; an open (0755) cache directory exits 1 in `check` and `serve`; the readiness endpoint serves readiness and a busy address exits 3. `admin.rs`: a stale managed node reports `snapshot_stale` until a message arrives. `tls.rs`: certificate expiry is read per HTTPS listener.
 
 Patch for `apps/gatewayd/tests/managed_cli.rs` (apply with `git apply`):
 
@@ -8949,7 +8949,7 @@ grep -n "canary" python/control-plane/src/gateway_control/nodes.py | head -3
 
 Expected: `managed_staleness` in `NAMES`; the snapshot builder sets `max_stale_seconds`; the policy route exists; registrations take `canary`. If one is missing, stop and report BLOCKED: C3a does not provide what C3b's last cases need.
 
-- [ ] **Step 3: The Python fake node lists 14 capabilities**
+- [ ] **Step 3: The Python fake node lists 17 capabilities**
 
 In `python/control-plane/tests/fake_node.py`, unless C3a already did it, make the tuple match `apps/gatewayd/src/serve.rs` `CAPABILITIES`:
 
@@ -8958,7 +8958,7 @@ In `python/control-plane/tests/fake_node.py`, unless C3a already did it, make th
 GATEWAYD_CAPABILITIES = (
     "routing", "https_listeners", "upstream_tls", "streams", "jwt", "local_rate_limit",
     "lua_plugins", "reload", "metrics", "log_level", "total_deadline", "upstream_health", "managed",
-    "managed_staleness",
+    "client_ip", "ip_access", "cors", "managed_staleness",
 )
 ```
 

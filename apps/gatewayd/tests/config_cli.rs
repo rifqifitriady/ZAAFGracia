@@ -211,6 +211,105 @@ fn explain_text_states_scope() {
 }
 
 #[test]
+fn check_accepts_the_edge_example() {
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        &example("gateway-edge.json"),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(stdout_json(&out)["name"], "standalone-edge");
+}
+
+fn explain_edge(method: &str, headers: &[&str]) -> Value {
+    let config = example("gateway-edge.json");
+    let mut args = vec![
+        "explain",
+        "--config",
+        &config,
+        "--host",
+        "api.localhost",
+        "--method",
+        method,
+        "--path",
+        "/api/orders",
+        "--output",
+        "json",
+    ];
+    for header in headers {
+        args.extend(["--header", header]);
+    }
+    let out = gatewayd(&args);
+    assert_eq!(out.status.code(), Some(0));
+    stdout_json(&out)
+}
+
+#[test]
+fn explain_answers_a_cors_preflight_like_the_runtime() {
+    let allowed = explain_edge(
+        "OPTIONS",
+        &[
+            "Origin: https://app.example.com",
+            "Access-Control-Request-Method: DELETE",
+            "Access-Control-Request-Headers: Content-Type, Authorization",
+        ],
+    );
+    assert_eq!(allowed["route_id"], "echo-route");
+    assert_eq!(
+        allowed["cors_preflight"],
+        json!({ "policy_id": "web-app", "status": 204, "reason": null })
+    );
+    assert_eq!(allowed["evaluation_scope"], "static-routing-only");
+    for (headers, reason) in [
+        (
+            [
+                "Origin: https://evil.example",
+                "Access-Control-Request-Method: GET",
+            ],
+            "origin_not_allowed",
+        ),
+        (
+            [
+                "Origin: https://app.example.com",
+                "Access-Control-Request-Headers: x-other",
+            ],
+            "headers_not_allowed",
+        ),
+    ] {
+        let mut all = headers.to_vec();
+        if !all
+            .iter()
+            .any(|h| h.starts_with("Access-Control-Request-Method"))
+        {
+            all.push("Access-Control-Request-Method: POST");
+        }
+        let denied = explain_edge("OPTIONS", &all);
+        assert_eq!(denied["cors_preflight"]["status"], 403, "{headers:?}");
+        assert_eq!(denied["cors_preflight"]["reason"], reason, "{headers:?}");
+    }
+    // ACRM routes the preflight: PATCH matches no route, so the request is
+    // an ordinary OPTIONS request, which matches none either.
+    let unrouted = explain_edge(
+        "OPTIONS",
+        &[
+            "Origin: https://app.example.com",
+            "Access-Control-Request-Method: PATCH",
+        ],
+    );
+    assert_eq!(unrouted["matched"], false);
+    assert!(unrouted.get("cors_preflight").is_none());
+    // Not a preflight: no key.
+    assert!(explain_edge("GET", &[]).get("cors_preflight").is_none());
+}
+
+#[test]
 fn explain_rejects_bad_request_description() {
     let config = example("gateway.json");
     for extra in [

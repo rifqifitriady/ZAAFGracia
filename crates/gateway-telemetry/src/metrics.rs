@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::observation::{Observation, PluginOutcome, PolicyOutcome};
+use crate::observation::{CorsOutcome, Observation, PluginOutcome, PolicyOutcome};
 use crate::redaction::label_value;
 
 /// Most labelled series kept across all families, a hard bound. New label
@@ -120,6 +120,9 @@ struct Inner {
     retained_generations: Option<u64>,
     auth_rejections: BTreeMap<(String, &'static str), u64>,
     rate_limited: BTreeMap<String, u64>,
+    ip_denied: BTreeMap<String, u64>,
+    cors_preflights: BTreeMap<(String, &'static str), u64>,
+    client_ip_fallbacks: BTreeMap<(String, &'static str), u64>,
     plugin_failures: BTreeMap<(String, &'static str), u64>,
     upstream_ejections: BTreeMap<(String, &'static str), u64>,
     upstream_probes: BTreeMap<(String, &'static str), u64>,
@@ -154,7 +157,7 @@ impl HealthBackends {
 }
 
 /// Family names `render` writes itself (without `PREFIX`).
-const BUILT_IN: [&str; 18] = [
+const BUILT_IN: [&str; 21] = [
     "build_info",
     "requests_total",
     "request_duration_seconds",
@@ -172,6 +175,9 @@ const BUILT_IN: [&str; 18] = [
     "retained_generations",
     "auth_rejections_total",
     "rate_limited_total",
+    "ip_denied_total",
+    "cors_preflights_total",
+    "client_ip_fallbacks_total",
     "plugin_failures_total",
 ];
 
@@ -269,6 +275,14 @@ impl Metrics {
         let backend = backend.map(|(b, time)| (b.to_string(), time));
         let class = status_class(obs.status);
         let error = obs.error.unwrap_or("none");
+        let preflight = match obs.cors {
+            Some(CorsOutcome::Preflight) => Some("allowed"),
+            Some(CorsOutcome::PreflightDenied) => Some("denied"),
+            _ => None,
+        };
+        let fallback = obs
+            .client_ip_fallback
+            .map(|reason| (obs.listener_id.to_string(), reason));
         let other = || OTHER.to_string();
         let mut inner = self.lock();
         let Inner {
@@ -282,6 +296,9 @@ impl Metrics {
             overload,
             auth_rejections,
             rate_limited,
+            ip_denied,
+            cors_preflights,
+            client_ip_fallbacks,
             plugin_failures,
             ..
         } = &mut *inner;
@@ -342,9 +359,32 @@ impl Metrics {
             Some(PolicyOutcome::RateLimited) => {
                 slot(rate_limited, route.clone(), other, series, || 0)
             }
+            Some(PolicyOutcome::IpDenied) => slot(ip_denied, route.clone(), other, series, || 0),
             _ => None,
         };
         if let Some(count) = count {
+            *count += 1;
+        }
+        if let Some(result) = preflight
+            && let Some(count) = slot(
+                cors_preflights,
+                (route.clone(), result),
+                || (other(), result),
+                series,
+                || 0,
+            )
+        {
+            *count += 1;
+        }
+        if let Some((listener, reason)) = fallback
+            && let Some(count) = slot(
+                client_ip_fallbacks,
+                (listener, reason),
+                || (other(), reason),
+                series,
+                || 0,
+            )
+        {
             *count += 1;
         }
         let failure = match obs.plugin {
@@ -394,16 +434,22 @@ impl Metrics {
             + inner.request_duration.len()
             + inner.auth_rejections.len()
             + inner.rate_limited.len()
+            + inner.ip_denied.len()
+            + inner.cors_preflights.len()
             + inner.plugin_failures.len();
         inner.requests.retain(|(r, _, _), _| kept(r));
         inner.request_duration.retain(|r, _| kept(r));
         inner.auth_rejections.retain(|(r, _), _| kept(r));
         inner.rate_limited.retain(|r, _| kept(r));
+        inner.ip_denied.retain(|r, _| kept(r));
+        inner.cors_preflights.retain(|(r, _), _| kept(r));
         inner.plugin_failures.retain(|(r, _), _| kept(r));
         let after = inner.requests.len()
             + inner.request_duration.len()
             + inner.auth_rejections.len()
             + inner.rate_limited.len()
+            + inner.ip_denied.len()
+            + inner.cors_preflights.len()
             + inner.plugin_failures.len();
         inner.series -= before - after;
     }
@@ -826,6 +872,46 @@ impl Metrics {
         );
         labelled_counters(
             &mut out,
+            "ip_denied_total",
+            "Requests refused by an ip_access policy, by route.",
+            &inner
+                .ip_denied
+                .iter()
+                .map(|(r, v)| (format!("route=\"{}\"", label_value(r)), *v))
+                .collect::<Vec<_>>(),
+        );
+        labelled_counters(
+            &mut out,
+            "cors_preflights_total",
+            "CORS preflights answered by the gateway, by route and result.",
+            &inner
+                .cors_preflights
+                .iter()
+                .map(|((r, result), v)| {
+                    (
+                        format!("route=\"{}\",result=\"{result}\"", label_value(r)),
+                        *v,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        labelled_counters(
+            &mut out,
+            "client_ip_fallbacks_total",
+            "Requests whose forwarded client chain was not used, by listener and reason.",
+            &inner
+                .client_ip_fallbacks
+                .iter()
+                .map(|((l, reason), v)| {
+                    (
+                        format!("listener=\"{}\",reason=\"{reason}\"", label_value(l)),
+                        *v,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        labelled_counters(
+            &mut out,
             "plugin_failures_total",
             "Lua plugin failures by route and code.",
             &inner
@@ -1187,6 +1273,57 @@ mod tests {
         assert!(text.contains(
             "gatewayd_plugin_failures_total{route=\"api\",code=\"plugin_overloaded\"} 1"
         ));
+    }
+
+    #[test]
+    fn edge_outcomes_have_their_own_families() {
+        let m = Metrics::new("t");
+        m.observe(&Observation {
+            policy: Some(PolicyOutcome::IpDenied),
+            error: Some("ip_denied"),
+            ..obs(Some("api"), 403)
+        });
+        m.observe(&Observation {
+            cors: Some(CorsOutcome::Preflight),
+            ..obs(Some("api"), 204)
+        });
+        m.observe(&Observation {
+            cors: Some(CorsOutcome::PreflightDenied),
+            error: Some("cors_preflight_denied"),
+            ..obs(Some("api"), 403)
+        });
+        // An actual request's CORS result is not a preflight.
+        m.observe(&Observation {
+            cors: Some(CorsOutcome::Allowed),
+            ..obs(Some("api"), 200)
+        });
+        m.observe(&Observation {
+            listener_id: "public",
+            client_ip_fallback: Some("malformed"),
+            ..obs(Some("api"), 200)
+        });
+        let text = m.render();
+        assert!(text.contains("gatewayd_ip_denied_total{route=\"api\"} 1\n"));
+        assert!(
+            text.contains("gatewayd_cors_preflights_total{route=\"api\",result=\"allowed\"} 1\n")
+        );
+        assert!(
+            text.contains("gatewayd_cors_preflights_total{route=\"api\",result=\"denied\"} 1\n")
+        );
+        assert_eq!(text.matches("gatewayd_cors_preflights_total{").count(), 2);
+        assert!(text.contains(
+            "gatewayd_client_ip_fallbacks_total{listener=\"public\",reason=\"malformed\"} 1\n"
+        ));
+        assert!(text.contains(
+            "gatewayd_requests_total{route=\"api\",status_class=\"4xx\",error=\"ip_denied\"} 1"
+        ));
+        // Route families are pruned with the route; listener ids change only
+        // with a restart, so their family is kept.
+        m.retain_routes(&|_| false);
+        let text = m.render();
+        assert!(!text.contains("gatewayd_ip_denied_total{"));
+        assert!(!text.contains("gatewayd_cors_preflights_total{"));
+        assert!(text.contains("gatewayd_client_ip_fallbacks_total{listener=\"public\""));
     }
 
     #[test]

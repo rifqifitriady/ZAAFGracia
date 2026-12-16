@@ -11,7 +11,18 @@ pub struct Observation<'a> {
     /// `http/1.0`, `http/1.1` or `h2`.
     pub protocol: &'static str,
     pub tls: bool,
+    /// The resolved client (E1a): the TCP peer, or the client a trusted
+    /// proxy reported when the listener configures `client_ip`. Canonical
+    /// (IPv4-mapped addresses written as IPv4).
     pub client_ip: Option<IpAddr>,
+    /// The TCP peer, canonical; `None` for non-IP sockets.
+    pub peer_ip: Option<IpAddr>,
+    /// Why the forwarded chain was not used (`malformed`, `too_many_hops`);
+    /// `client_ip` is then the peer.
+    pub client_ip_fallback: Option<&'static str>,
+    /// CORS result on a route with a `cors` policy, for a request that sent
+    /// an `Origin`.
+    pub cors: Option<CorsOutcome>,
     pub method: &'a str,
     /// The request path without the query (`Uri::path`).
     pub path: &'a str,
@@ -53,6 +64,8 @@ pub enum PolicyOutcome {
         reason: &'static str,
     },
     RateLimited,
+    /// An `ip_access` policy refused the client (403 `ip_denied`).
+    IpDenied,
     /// The policy could not decide (for example JWKS unavailable).
     Unavailable,
 }
@@ -63,6 +76,7 @@ impl PolicyOutcome {
             PolicyOutcome::Allowed => "allowed",
             PolicyOutcome::AuthRejected { .. } => "auth_rejected",
             PolicyOutcome::RateLimited => "rate_limited",
+            PolicyOutcome::IpDenied => "ip_denied",
             PolicyOutcome::Unavailable => "unavailable",
         }
     }
@@ -85,6 +99,30 @@ impl PluginOutcome {
             PluginOutcome::Applied => "applied",
             PluginOutcome::Failed { .. } => "failed",
             PluginOutcome::Overloaded => "overloaded",
+        }
+    }
+}
+
+/// CORS result of one request on a route that binds a `cors` policy (E1a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorsOutcome {
+    /// Preflight answered 204.
+    Preflight,
+    /// Preflight answered 403 `cors_preflight_denied`.
+    PreflightDenied,
+    /// Actual request whose origin is allowed: CORS headers were sent.
+    Allowed,
+    /// Actual request whose origin is not allowed: no CORS headers.
+    OriginNotAllowed,
+}
+
+impl CorsOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CorsOutcome::Preflight => "preflight",
+            CorsOutcome::PreflightDenied => "preflight_denied",
+            CorsOutcome::Allowed => "allowed",
+            CorsOutcome::OriginNotAllowed => "origin_not_allowed",
         }
     }
 }

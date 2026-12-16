@@ -40,6 +40,19 @@ DETAIL_KEYS = frozenset(
         "epoch",
         "previous_epoch",
         "reported_epochs",  # fence: [{node_id, reported_epoch}] of the nodes above the current epoch
+        # C3
+        "rollout_id",
+        "rollout_mode",
+        "superseded_rollout_id",
+        "rollback_of",
+        "reset_draft",
+        "forced",
+        "automatic",
+        "state",
+        "previous_state",
+        "canary",
+        "canary_soak_seconds",
+        "max_stale_seconds",
     }
 )
 MAX_ERROR_CODES = 20

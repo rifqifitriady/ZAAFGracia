@@ -21,6 +21,7 @@ PAYLOAD_FORMAT = "gateway.example.org/v1alpha1+json"
 GATEWAYD_CAPABILITIES = (
     "routing", "https_listeners", "upstream_tls", "streams", "jwt", "local_rate_limit",
     "lua_plugins", "reload", "metrics", "log_level", "total_deadline", "upstream_health", "managed",
+    "client_ip", "ip_access", "cors", "managed_staleness",
 )
 
 

@@ -2,8 +2,11 @@
 //! predicates, and precomputes the deterministic route precedence order.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
+use crate::cidr::{Cidr, CidrSet};
+use crate::cors::{CompiledCors, compile_cors};
 use crate::error::{ConfigError, Problem, codes};
 use crate::model::*;
 
@@ -42,6 +45,43 @@ pub struct CompiledListener {
     pub http2: bool,
     /// Certificate and key file paths; `Some` exactly when `protocol` is HTTPS.
     pub tls: Option<ListenerTls>,
+    /// `client_ip` with its defaults resolved (E1a); `None`: the TCP peer
+    /// is the client.
+    pub client_ip: Option<CompiledClientIp>,
+}
+
+/// Resolved `listeners[].client_ip` (E1a).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledClientIp {
+    pub trusted: CidrSet,
+    pub header: ForwardedHeader,
+    /// 1 to 10.
+    pub max_hops: u8,
+}
+
+/// A compiled `ip_access` policy (E1a).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledIpAccess {
+    pub id: String,
+    pub allow: CidrSet,
+    pub deny: CidrSet,
+}
+
+impl CompiledIpAccess {
+    /// Whether the policy admits `client` (spec §2.6): deny wins, then a
+    /// non-empty `allow` must hold the client. `fallback` marks a client
+    /// that is the trusted peer itself because its forwarding chain could
+    /// not be used; like a request without a client IP (non-IP socket), it
+    /// is refused by every policy, deny-only included.
+    pub fn admits(&self, client: Option<IpAddr>, fallback: bool) -> bool {
+        match client {
+            Some(client) if !fallback => {
+                !self.deny.contains(client)
+                    && (self.allow.is_empty() || self.allow.contains(client))
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +172,10 @@ pub struct CompiledRoute {
     pub plugin_ids: Vec<String>,
     pub total_timeout_ms: Option<u64>,
     pub max_body_bytes: Option<u64>,
+    /// The `ip_access` policies the route binds, in `policy_ids` order.
+    pub ip_access: Vec<Arc<CompiledIpAccess>>,
+    /// The route's `cors` policy (at most one).
+    pub cors: Option<Arc<CompiledCors>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,6 +273,13 @@ pub fn compile_config(
                         ListenerProtocol::Https => l.tls.clone(),
                         ListenerProtocol::Http => None,
                     },
+                    client_ip: l.client_ip.as_ref().map(|c| {
+                        compile_client_ip(
+                            c,
+                            &format!("/spec/listeners/{i}/client_ip"),
+                            &mut problems,
+                        )
+                    }),
                 });
             }
             Err(_) => problems.push(Problem::new(
@@ -286,6 +337,28 @@ pub fn compile_config(
             endpoints,
             health,
         });
+    }
+
+    // `ip_access` and `cors` policies compile once and are shared by the
+    // routes that bind them.
+    let mut ip_policies: HashMap<&str, Arc<CompiledIpAccess>> = HashMap::new();
+    let mut cors_policies: HashMap<&str, Arc<CompiledCors>> = HashMap::new();
+    for (i, policy) in spec.policies.iter().enumerate() {
+        let p = format!("/spec/policies/{i}");
+        match policy {
+            Policy::IpAccess(a) => {
+                let compiled = CompiledIpAccess {
+                    id: a.id.clone(),
+                    allow: cidr_set(&a.allow, &format!("{p}/allow"), &mut problems),
+                    deny: cidr_set(&a.deny, &format!("{p}/deny"), &mut problems),
+                };
+                ip_policies.insert(&a.id, Arc::new(compiled));
+            }
+            Policy::Cors(c) => {
+                cors_policies.insert(&c.id, Arc::new(compile_cors(c, &p, &mut problems)));
+            }
+            Policy::LocalRateLimit(_) | Policy::Jwt(_) => {}
+        }
     }
 
     let mut routes = Vec::new();
@@ -358,6 +431,10 @@ pub fn compile_config(
             plugin_ids: r.plugin_ids.clone(),
             total_timeout_ms: r.total_timeout_ms,
             max_body_bytes: r.max_body_bytes,
+            ip_access: dedup_ids(&r.policy_ids)
+                .filter_map(|id| ip_policies.get(id).cloned())
+                .collect(),
+            cors: dedup_ids(&r.policy_ids).find_map(|id| cors_policies.get(id).cloned()),
         });
     }
 
@@ -417,6 +494,56 @@ pub fn compile_config(
         routes,
         order,
     })
+}
+
+/// `ids` without repeats, first occurrence first (a repeat is reported as
+/// `DUPLICATE_REFERENCE`).
+fn dedup_ids(ids: &[String]) -> impl Iterator<Item = &str> {
+    let mut seen = HashSet::new();
+    ids.iter()
+        .map(String::as_str)
+        .filter(move |id| seen.insert(*id))
+}
+
+/// Compiles an address list; every bad entry is an `INVALID_VALUE` at
+/// `{pointer}/{index}`. Entries failing the `$defs/cidr` shape were already
+/// refused by `parse_config`.
+fn cidr_set(entries: &[String], pointer: &str, problems: &mut Vec<Problem>) -> CidrSet {
+    CidrSet::parse(entries).unwrap_or_else(|errors| {
+        for (j, message) in errors {
+            problems.push(Problem::new(
+                codes::INVALID_VALUE,
+                format!("{pointer}/{j}"),
+                message,
+            ));
+        }
+        CidrSet::default()
+    })
+}
+
+/// Resolves `client_ip` defaults (spec §2.1) and refuses a `/0` trusted
+/// range (spec §2.2).
+fn compile_client_ip(
+    client_ip: &ClientIp,
+    pointer: &str,
+    problems: &mut Vec<Problem>,
+) -> CompiledClientIp {
+    let list = format!("{pointer}/trusted_proxies");
+    for (j, entry) in client_ip.trusted_proxies.iter().enumerate() {
+        if Cidr::parse(entry).is_ok_and(|cidr| cidr.prefix() == 0) {
+            problems.push(Problem::new(
+                codes::INVALID_VALUE,
+                format!("{list}/{j}"),
+                "trusting every address would let any client choose its IP; list the proxies' ranges",
+            ));
+        }
+    }
+    CompiledClientIp {
+        trusted: cidr_set(&client_ip.trusted_proxies, &list, problems),
+        header: client_ip.header.unwrap_or(ForwardedHeader::XForwardedFor),
+        // 1 to 10, checked by `parse_config`.
+        max_hops: client_ip.max_hops.unwrap_or(1) as u8,
+    }
 }
 
 fn unique_ids<'a>(
@@ -577,6 +704,17 @@ fn check_policy_binding(
             "a route can bind at most one JWT policy",
         ));
     }
+    let cors_count = bound
+        .iter()
+        .filter(|(_, p)| matches!(p, Policy::Cors(_)))
+        .count();
+    if cors_count > 1 {
+        problems.push(Problem::new(
+            codes::CONFLICTING_POLICIES,
+            pointer.clone(),
+            "a route can bind at most one CORS policy",
+        ));
+    }
     for (j, policy) in &bound {
         if let Policy::LocalRateLimit(limit) = policy
             && limit.key == RateLimitKey::JwtSubject
@@ -715,7 +853,7 @@ fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-fn normalise_route_hostname(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn normalise_route_hostname(raw: &str) -> Result<String, &'static str> {
     let host = raw.to_ascii_lowercase();
     if host.contains('*') {
         return Err("wildcard hostnames are not supported");

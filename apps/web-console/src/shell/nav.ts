@@ -25,6 +25,8 @@ export interface NavItem {
   path: string;
   icon?: LucideIcon;
   planned?: PlannedInfo;
+  /** The page shows sample data only: it has no backend in this product yet (marked "Sample" in the sidebar). */
+  sample?: boolean;
 }
 
 export interface NavGroup {
@@ -72,14 +74,8 @@ export const navigation: NavEntry[] = [
           prerequisites: 'R8; FR-58, FR-81.',
         },
       },
-      {
-        label: 'EntryPoints & Listeners',
-        path: rp('entrypoints'),
-        planned: {
-          description: 'Bind address, protocol, trusted proxies, limits and TLS defaults, showing which changes need a restart.',
-          prerequisites: 'R1, R4; FR-59.',
-        },
-      },
+      // E1a: listeners and their client IP settings. Bind settings stay read-only (restart).
+      { label: 'EntryPoints & Listeners', path: rp('entrypoints') },
       {
         label: 'HTTP Routers',
         path: rp('http-routers'),
@@ -164,8 +160,14 @@ export const navigation: NavEntry[] = [
   },
   {
     label: 'Gateways',
-    path: '/gateways',
     icon: Waypoints,
+    basePath: '/gateways',
+    children: [
+      { label: 'API Gateway', path: '/gateways/api-gateway' },
+      { label: 'Event Gateway', path: '/gateways/event-gateway', sample: true },
+      { label: 'AI Gateway', path: '/gateways/ai-gateway', sample: true },
+      { label: 'Networks', path: '/gateways/networks', sample: true },
+    ],
   },
   {
     label: 'Configuration',

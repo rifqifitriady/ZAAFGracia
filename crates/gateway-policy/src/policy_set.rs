@@ -44,6 +44,10 @@ enum PolicyState {
         key: RateLimitKey,
         limiter: RateLimiter,
     },
+    /// `ip_access` and `cors` (E1a): stateless and evaluated by the
+    /// runtime's own steps, so `evaluate` skips them. Present so a bound
+    /// policy id is known (an unknown id fails closed).
+    Native,
 }
 
 /// Facts about one request that policies may read.
@@ -51,7 +55,9 @@ enum PolicyState {
 pub struct RequestFacts<'a> {
     /// Every `Authorization` header value, in order.
     pub authorization: &'a [&'a str],
-    /// The downstream peer's IP; `None` only for non-IP sockets.
+    /// The resolved client IP (E1a): the TCP peer, or the client a trusted
+    /// proxy reported through the listener's `client_ip` header. `None`
+    /// only for non-IP sockets.
     pub client_ip: Option<IpAddr>,
 }
 
@@ -121,6 +127,7 @@ fn build_state(policy: &Policy) -> Option<PolicyState> {
             key: limit.key,
             limiter: RateLimiter::new(limit.rate_per_second, limit.burst),
         },
+        Policy::IpAccess(_) | Policy::Cors(_) => PolicyState::Native,
     })
 }
 
@@ -156,13 +163,18 @@ impl PolicySet {
                     );
                     continue;
                 }
-                resets.push(StateReset {
-                    kind: match policy {
-                        Policy::Jwt(_) => "jwks",
-                        Policy::LocalRateLimit(_) => "rate_limit",
-                    },
-                    policy_id: id.clone(),
-                });
+                // A stateless policy has nothing to reset.
+                let kind = match policy {
+                    Policy::Jwt(_) => Some("jwks"),
+                    Policy::LocalRateLimit(_) => Some("rate_limit"),
+                    Policy::IpAccess(_) | Policy::Cors(_) => None,
+                };
+                if let Some(kind) = kind {
+                    resets.push(StateReset {
+                        kind,
+                        policy_id: id.clone(),
+                    });
+                }
             }
             if let Some(state) = build_state(policy) {
                 by_id.insert(
@@ -183,7 +195,7 @@ impl PolicySet {
             .values()
             .filter_map(|prepared| match prepared.state.as_ref() {
                 PolicyState::Jwt { source, .. } => Some(source.clone()),
-                PolicyState::RateLimit { .. } => None,
+                PolicyState::RateLimit { .. } | PolicyState::Native => None,
             })
             .collect()
     }

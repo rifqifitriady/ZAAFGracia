@@ -162,6 +162,57 @@ def test_a_limit_counts_from_the_last_contact_across_a_restart(
     assert fake.hello().active_revision.generation == 3
 
 
+def test_a_stale_node_refuses_ip_access_and_cors_preflights_with_config_stale(
+    ca: TestCa, plane: Plane, nodes: list[ManagedNode], echo: Any
+) -> None:
+    """E1 spec §7 row 1a: the staleness gate sits right after client IP resolution, before route
+    match, `ip_access` and the CORS preflight answer. While fresh, the node answers 403 `ip_denied`,
+    a 204 preflight and a 404; once stale every one of them is 503 `config_stale`, with no CORS
+    headers on it."""
+    node = ManagedNode(ca, "edge-1", plane.port)
+    nodes.append(node)
+    port = free_port()
+    config = document(port, node.socket, [backend("echo-a", echo("echo-a").address)])
+    config["spec"]["policies"] = [
+        {"id": "lan", "kind": "ip_access", "allow": ["192.0.2.0/24"]},
+        {"id": "web", "kind": "cors", "allow_origins": ["https://app.example.com"], "allow_methods": ["GET", "PUT"]},
+    ]
+    config["spec"]["routes"][0]["policy_ids"] = ["lan"]
+    cors_route = copy.deepcopy(config["spec"]["routes"][0])
+    cors_route.update(id="web", policy_ids=["web"])
+    cors_route["matches"][0]["path"]["value"] = "/web"
+    config["spec"]["routes"].append(cors_route)
+    served_and_cached(node, plane, json.dumps(config).encode(), max_stale_seconds=LIMIT)
+    node.stop()
+    plane.down()
+    managed_cache.set_contact(node.cache_dir, LIMIT - 10)
+    node.start()
+    wait_for(lambda: node.ready()[0] == 200, 20, "ready from the cache")
+    preflight = {
+        "host": "api.localhost", "origin": "https://app.example.com", "access-control-request-method": "PUT",
+    }
+
+    def probe() -> dict[str, httpx.Response]:
+        base = f"http://127.0.0.1:{port}"
+        return {
+            "ip_denied": httpx.get(f"{base}/api/x", headers=HOST, timeout=5),
+            "preflight": httpx.options(f"{base}/web/x", headers=preflight, timeout=5),
+            "no_route": httpx.get(f"{base}/nothing", headers=HOST, timeout=5),
+        }
+
+    fresh = probe()
+    assert (fresh["ip_denied"].status_code, fresh["ip_denied"].json()["code"]) == (403, "ip_denied")
+    assert fresh["preflight"].status_code == 204
+    assert fresh["preflight"].headers["access-control-allow-origin"] == "https://app.example.com"
+    assert (fresh["no_route"].status_code, fresh["no_route"].json()["code"]) == (404, "no_route")
+    wait_for(lambda: get(port).status_code == 503, 25, "503 config_stale")
+    for name, response in probe().items():
+        assert_config_stale(response)
+        assert not [h for h in response.headers if h.startswith("access-control-")], (name, dict(response.headers))
+    line = [e for e in node.lines() if e.get("path") == "/api/x" and e.get("status") == 503]
+    assert line and line[-1]["error"] == "config_stale" and line[-1]["client_ip"] == "127.0.0.1", line
+
+
 def test_a_cache_past_its_limit_does_not_serve_but_still_fences(
     ca: TestCa, plane: Plane, nodes: list[ManagedNode], echo: Any
 ) -> None:
@@ -258,3 +309,4 @@ def test_an_identity_expiring_during_the_outage_does_not_stop_traffic(
     assert fake.hello(timeout=30).node_id == "edge-1"
     wait_for(lambda: node.managed()["control_plane"]["connected"], 30, "reconnected")
     assert get(port).status_code == 200
+

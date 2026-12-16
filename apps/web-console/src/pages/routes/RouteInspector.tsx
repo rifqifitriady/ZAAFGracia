@@ -11,6 +11,7 @@ import { Badge } from '../../ui/Badge';
 import { Button } from '../../ui/Button';
 import buttonStyles from '../../ui/Button.module.css';
 import { ConfirmDialog } from '../../ui/ConfirmDialog';
+import { policyKindLabel } from '../policies/policyKind';
 import { matchSummary, routeIndex, routeMethods } from './routeView';
 import styles from './RouteInspector.module.css';
 
@@ -90,7 +91,7 @@ export function RouteInspector({ route }: { route: Route | undefined }) {
                   {policy && (
                     <span className={styles.meta}>
                       {' '}
-                      · {policy.kind === 'jwt' ? strings.policies.kindJwt : strings.policies.kindRateLimit}
+                      · {policyKindLabel(policy.kind)}
                     </span>
                   )}
                 </span>

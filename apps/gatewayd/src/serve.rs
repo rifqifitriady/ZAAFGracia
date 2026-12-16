@@ -31,7 +31,7 @@ const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced (and a managed node sends in
 /// `Hello`).
-pub(crate) const CAPABILITIES: [&str; 14] = [
+pub(crate) const CAPABILITIES: [&str; 17] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -45,6 +45,9 @@ pub(crate) const CAPABILITIES: [&str; 14] = [
     "total_deadline",
     "upstream_health",
     "managed",
+    "client_ip",
+    "ip_access",
+    "cors",
     "managed_staleness",
 ];
 

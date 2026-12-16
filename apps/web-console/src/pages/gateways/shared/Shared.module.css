@@ -1,0 +1,671 @@
+/* Controls and markers shared by the Gateways menu pages. Existing tokens only. */
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-4);
+}
+.search {
+  flex: 1 1 240px;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height);
+  padding: 0 var(--space-5);
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+}
+.search svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--color-muted);
+}
+.search input {
+  flex: 1;
+  border: 0;
+  outline: none;
+  min-width: 0;
+  background: transparent;
+}
+.search input::placeholder {
+  color: var(--color-muted);
+  opacity: 1;
+}
+.search:focus-within {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+}
+.select {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 500;
+  font-size: 14px;
+}
+.select select {
+  min-height: var(--control-height);
+  padding: 0 var(--space-4);
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  max-width: 100%;
+}
+.count {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.empty {
+  margin: var(--space-4) 0 0;
+  color: var(--color-muted);
+}
+
+/* A table region that scrolls sideways inside its card; focusable so the keyboard can scroll it. */
+.tableWrap {
+  /* Positioned, so the visually-hidden text inside it (absolute) is clipped with it and cannot widen the page. */
+  position: relative;
+  overflow-x: auto;
+  min-width: 0;
+}
+.tableWrap:focus-visible {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+  border-radius: var(--radius-control);
+}
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.table th,
+.table td {
+  text-align: left;
+  vertical-align: middle;
+  padding: var(--space-3) var(--space-4) var(--space-3) 0;
+  border-top: 1px solid var(--color-border);
+}
+.table thead th {
+  border-top: 0;
+  padding-top: 0;
+  color: var(--color-muted);
+  font-weight: 500;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.table tbody th {
+  font-weight: 600;
+}
+.table td.number,
+.table th.number {
+  font-variant-numeric: tabular-nums;
+}
+.rowEnd {
+  width: 1%;
+  text-align: right;
+  padding-right: 0;
+}
+.sortButton {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.sortButton svg {
+  width: 14px;
+  height: 14px;
+}
+.sortButton:hover {
+  color: var(--color-ink);
+}
+.link {
+  color: var(--color-primary-hover);
+  font-weight: 600;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.link:hover {
+  text-decoration: underline;
+}
+.identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.identityIcon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-tile);
+  background: var(--color-selection);
+  color: var(--color-primary-hover);
+}
+.identityIcon svg {
+  width: 18px;
+  height: 18px;
+}
+.identityText {
+  display: grid;
+  min-width: 0;
+}
+.description {
+  color: var(--color-muted);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.chips {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+}
+.chip {
+  display: inline-block;
+  max-width: 24ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-subtle);
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.8;
+}
+.more {
+  color: var(--color-primary-hover);
+  font-size: 12px;
+  font-weight: 600;
+}
+.quiet {
+  color: var(--color-muted);
+}
+
+/* Sample data note and "what this page will do" card. */
+.notice {
+  margin: 0 0 var(--space-5);
+  padding: var(--space-3) var(--space-5);
+  border-radius: var(--radius-control);
+  background: var(--color-warning-tint);
+  color: var(--color-warning);
+  font-size: 14px;
+  font-weight: 500;
+}
+.willDo {
+  margin-top: var(--space-6);
+  display: grid;
+  gap: var(--space-2);
+}
+.willDo p {
+  margin: 0;
+}
+.willDo h2 {
+  margin-top: var(--space-2);
+}
+
+.reason {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 13px;
+  max-width: 48ch;
+}
+.actionWithReason {
+  display: grid;
+  gap: var(--space-1);
+  justify-items: end;
+}
+
+.copy {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 100%;
+}
+.copy code {
+  overflow-wrap: anywhere;
+}
+
+/* Menus reuse the account menu's popover look (UserMenu.module.css); only the checked marks and danger tone are here. */
+.menuCheck {
+  margin-left: auto;
+  width: 16px;
+  height: 16px;
+}
+.danger {
+  color: var(--color-danger);
+}
+
+/* Breadcrumb trail above a detail page's title. */
+.breadcrumbs {
+  margin-bottom: var(--space-2);
+  font-size: 14px;
+}
+.breadcrumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.breadcrumbs li:not(:last-child)::after {
+  content: '/';
+  margin-left: var(--space-2);
+  color: var(--color-muted);
+}
+.breadcrumbs li[aria-current] {
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+.tabs {
+  margin-top: var(--space-6);
+}
+
+/* Health counters: a label above a large number. */
+.counters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: var(--space-4) var(--space-6);
+  margin: 0;
+}
+.counters div {
+  display: grid;
+  gap: var(--space-1);
+}
+.counters dt {
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.counters dd {
+  margin: 0;
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 1.1;
+}
+.sectionHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-4);
+}
+.pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-5);
+  align-items: start;
+}
+.stackGap {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+  min-width: 0;
+}
+.kv {
+  display: grid;
+  margin: 0;
+}
+.kv > div {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(0, 3fr);
+  gap: var(--space-4);
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--color-border);
+}
+.kv dt {
+  font-weight: 500;
+}
+.kv dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.json {
+  margin: 0;
+  padding: var(--space-4);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-subtle);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  overflow-x: auto;
+}
+@media (max-width: 1023px) {
+  .pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 599px) {
+  .kv > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
+  }
+}
+.advanced {
+  margin-top: var(--space-6);
+}
+
+/* AI Gateway: the view links (Models / Dashboard / Consumption), styled as the segmented pill. */
+.viewNav {
+  composes: segmented from '../../../ui/Segmented.module.css';
+  margin-bottom: var(--space-5);
+}
+.viewLink {
+  composes: option from '../../../ui/Segmented.module.css';
+  text-decoration: none;
+}
+.viewLink[aria-current='page'] {
+  background: var(--color-primary);
+  color: var(--color-on-dark);
+}
+.viewLink:focus-visible {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+/* AI model cards. */
+.modelGrid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+  gap: var(--space-5);
+}
+.modelCard {
+  display: grid;
+  align-content: start;
+  gap: var(--space-3);
+  padding: var(--space-5);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+  min-width: 0;
+}
+.modelHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.modelCard h2 {
+  font-size: 18px;
+  overflow-wrap: anywhere;
+}
+.modelChip {
+  justify-self: start;
+  max-width: 100%;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--color-selection);
+  color: var(--color-primary-hover);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.9;
+  overflow-wrap: anywhere;
+}
+.modelStats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 90px), 1fr));
+  gap: var(--space-3);
+  margin: 0;
+}
+.modelStats div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.modelStats dt {
+  color: var(--color-muted);
+  font-size: 13px;
+}
+.modelStats dd {
+  margin: 0;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.modelFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  flex-wrap: wrap;
+  margin: 0;
+  font-size: 13px;
+}
+.modelFoot .gatewayName {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--color-primary-hover);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.modelFoot svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* New gateway dialog. */
+.bigOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+  background: var(--color-scrim);
+}
+.bigModal {
+  width: min(880px, 100%);
+  max-height: 100%;
+  display: flex;
+}
+.bigDialog {
+  width: 100%;
+  max-height: calc(100dvh - 2 * var(--space-4));
+  overflow-y: auto;
+  background: var(--color-surface);
+  border-radius: var(--radius-card);
+  padding: var(--space-6);
+  box-shadow: var(--shadow-card);
+  outline: none;
+}
+.formSection {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2.2fr);
+  gap: var(--space-4) var(--space-8);
+  padding: var(--space-5) 0;
+  border-top: 1px solid var(--color-border);
+}
+.formSection h3 {
+  font-size: 16px;
+}
+.formHint {
+  margin: var(--space-1) 0 0;
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.typeGroups {
+  display: grid;
+  gap: var(--space-4);
+}
+.typeGroup {
+  display: grid;
+  gap: var(--space-2);
+}
+.typeGroupHint {
+  margin: 0;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-subtle);
+  color: var(--color-muted);
+  font-size: 13px;
+}
+.typeCards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: var(--space-3);
+}
+.typeCard {
+  display: grid;
+  align-content: start;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  cursor: pointer;
+  min-width: 0;
+}
+.typeCard:has(input:checked) {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 2px var(--color-primary);
+  background: var(--color-selection);
+}
+.typeCard:has(input:focus-visible) {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+}
+.typeName {
+  font-weight: 600;
+  font-size: 14px;
+}
+.typeDescription {
+  color: var(--color-muted);
+  font-size: 13px;
+}
+.field {
+  display: grid;
+  gap: var(--space-1);
+  margin-bottom: var(--space-4);
+}
+.field label {
+  font-weight: 500;
+  font-size: 14px;
+}
+.field input,
+.field textarea {
+  min-height: var(--control-height);
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  width: 100%;
+}
+.field textarea {
+  min-height: 92px;
+  resize: vertical;
+}
+.dialogFooter {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--color-border);
+}
+.dialogFooter .reason {
+  flex: 1 1 260px;
+}
+.dialogButtons {
+  display: flex;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+/* Dashboard tiles and the consumption flow. */
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: var(--space-5);
+}
+.tileWide {
+  grid-column: 1 / -1;
+}
+.tile {
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  gap: var(--space-4);
+}
+.flowHeader {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-3);
+}
+.flowScroll {
+  position: relative;
+  overflow-x: auto;
+  min-width: 0;
+}
+.flowScroll:focus-visible {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+  border-radius: var(--radius-control);
+}
+.flowSvg {
+  display: block;
+  width: 100%;
+  min-width: 700px;
+  height: auto;
+}
+.flowBox {
+  fill: var(--color-surface);
+  stroke: var(--color-border);
+}
+.flowName {
+  font-size: 14px;
+  font-weight: 600;
+  fill: var(--color-ink);
+}
+.flowStat {
+  font-size: 12px;
+  fill: var(--color-muted);
+}
+.flowLink {
+  fill: none;
+  stroke: var(--color-control-border);
+  stroke-opacity: 0.7;
+  stroke-linecap: round;
+}
+.flowDot {
+  fill: var(--color-primary);
+}
+
+@media (max-width: 767px) {
+  .formSection {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .bigDialog {
+    padding: var(--space-4);
+  }
+}
+
+/* A column of cards that may shrink: the single grid column must not grow to the widest table inside. */
+.pageStack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+}
+
+/* The name column of a table keeps room for its icon, name and badge when the table scrolls. */
+.nameCell {
+  min-width: 15rem;
+}
