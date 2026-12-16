@@ -1,4 +1,7 @@
-"""A set's newest snapshot, built from `revisions` and `set_epochs` (C2 spec §5.1, §7.3)."""
+"""A set's newest snapshot, built from `revisions` and `set_epochs` (C2 spec §5.1, §7.3).
+
+C3 (§8): `Snapshot.max_stale_seconds` is the revision's limit (0 when it has none), and a limit adds
+`managed_staleness` to `required_capabilities`."""
 
 from __future__ import annotations
 
@@ -28,6 +31,7 @@ class SetSnapshot:
     sha256: bytes
     document: bytes
     required: tuple[str, ...]
+    max_stale_seconds: int | None = None
 
     @property
     def snapshot_id(self) -> str:
@@ -39,7 +43,7 @@ class SetSnapshot:
         return (self.epoch, self.generation, self.sha256)
 
     def message(self) -> pb.ControlMessage:
-        """The C1 canonical bytes, byte for byte. No secrets, no TTL, no minimum version in C2."""
+        """The C1 canonical bytes, byte for byte. No secrets and no minimum version (C3 §8)."""
         revision = pb.Revision(
             source_id=f"control-plane:{self.set_id}",
             epoch=str(self.epoch),
@@ -54,6 +58,7 @@ class SetSnapshot:
                 payload_format=PAYLOAD_FORMAT,
                 runtime_config_json=self.document,
                 required_capabilities=list(self.required),
+                max_stale_seconds=self.max_stale_seconds or 0,
             )
         )
 
@@ -62,9 +67,9 @@ async def load_current(conn: Connection, set_id: UUID) -> SetSnapshot | None:
     """The newest revision with the current epoch; None before the first publish. Raises
     DigestMismatch when the stored document does not hash to `content_sha256`."""
     cursor = await conn.execute(
-        """SELECT e.epoch, r.generation, r.content_sha256, r.document
+        """SELECT e.epoch, r.generation, r.content_sha256, r.document, r.max_stale_seconds
            FROM set_epochs e
-           LEFT JOIN LATERAL (SELECT generation, content_sha256, document FROM revisions
+           LEFT JOIN LATERAL (SELECT generation, content_sha256, document, max_stale_seconds FROM revisions
                               WHERE set_id = e.set_id ORDER BY generation DESC LIMIT 1) r ON true
            WHERE e.set_id = %s""",
         (set_id,),
@@ -88,7 +93,8 @@ async def load_current(conn: Connection, set_id: UUID) -> SetSnapshot | None:
         generation=int(row["generation"]),
         sha256=sha,
         document=document,
-        required=tuple(required_capabilities(parsed)),
+        required=tuple(required_capabilities(parsed, max_stale_seconds=row["max_stale_seconds"])),
+        max_stale_seconds=row["max_stale_seconds"],
     )
 
 

@@ -56,7 +56,9 @@ def test_required_capabilities_follow_the_document() -> None:
             "plugins": [{"id": "p"}],
         }
     }
-    assert capabilities.required_capabilities(full) == list(capabilities.NAMES)
+    assert capabilities.required_capabilities(full, max_stale_seconds=1800) == list(capabilities.NAMES)
+    assert "managed_staleness" not in capabilities.required_capabilities(full, max_stale_seconds=None)
+    assert capabilities.required_capabilities(DOCUMENT, max_stale_seconds=0) == ["routing", "managed"]
 
 
 def test_a_backend_health_block_requires_upstream_health() -> None:

@@ -300,6 +300,24 @@ def test_a_node_without_upstream_health_is_incompatible_with_a_backend_health_bl
     ]
 
 
+def test_a_staleness_limit_is_sent_and_requires_managed_staleness(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    """C3 §8: `max_stale_seconds` is the revision's limit; a node without `managed_staleness` is
+    shown incompatible instead of being sent a limit it would ignore."""
+    publish_document(database, payments, doc(1), max_stale_seconds=1800)
+    register_node(database, "edge-2", payments)
+    running = start_distributor()
+    node = connect_node(running, capabilities=(*fake_gatewayd_capabilities(), "managed_staleness"))
+    snapshot = node.snapshot()
+    assert (snapshot.max_stale_seconds, list(snapshot.required_capabilities)) == (1800, ["routing", "managed", "managed_staleness"])
+    older = connect_node(running, "edge-2", capabilities=fake_gatewayd_capabilities())
+    older.no_snapshot(1.0)
+    assert rows(database, "SELECT compatibility, missing_capabilities FROM node_status WHERE node_id = 'edge-2'") == [
+        ("incompatible", ["managed_staleness"])
+    ]
+
+
 def test_health_reports_live_and_ready(start_distributor: Start) -> None:
     running = start_distributor()
 

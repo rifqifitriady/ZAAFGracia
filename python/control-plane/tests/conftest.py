@@ -294,7 +294,7 @@ def register_node(dsn: str, node_id: str, set_id: str, description: str | None =
     )
 
 
-def publish_document(dsn: str, set_id: str, document: dict[str, Any]) -> int:
+def publish_document(dsn: str, set_id: str, document: dict[str, Any], *, max_stale_seconds: int | None = None) -> int:
     """What C1's publish commits for `document` (revision, outbox row, NOTIFY), without the API and
     without `gatewayd check`, so distributor tests can publish anything. Returns the generation."""
     from gateway_control.store.drafts import canonical_bytes
@@ -306,9 +306,9 @@ def publish_document(dsn: str, set_id: str, document: dict[str, Any]) -> int:
         assert row is not None
         generation = int(row[0])
         conn.execute(
-            """INSERT INTO revisions (set_id, generation, content_sha256, document, published_by, draft_version)
-               VALUES (%s, %s, %s, %s, 'test', 0)""",
-            (set_id, generation, hashlib.sha256(data).digest(), data),
+            """INSERT INTO revisions (set_id, generation, content_sha256, document, published_by, draft_version, max_stale_seconds)
+               VALUES (%s, %s, %s, %s, 'test', 0, %s)""",
+            (set_id, generation, hashlib.sha256(data).digest(), data, max_stale_seconds),
         )
         conn.execute("INSERT INTO outbox (set_id, generation) VALUES (%s, %s)", (set_id, generation))
         conn.execute("SELECT pg_notify('gateway_control_outbox', %s)", (set_id,))
