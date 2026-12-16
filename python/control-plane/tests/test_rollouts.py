@@ -326,29 +326,34 @@ def test_the_store_updates_only_the_named_set_and_expected_states(
 def test_promote_and_halt_race_has_exactly_one_winner(
     client: TestClient, make_app: Callable[..., FastAPI], roles: dict[str, dict[str, str]], payments: str, database: str
 ) -> None:
-    """Eight rounds, each on a fresh canary rollout: promote and halt with the same If-Match from two threads (two apps),
+    """Eight rounds, each on a fresh canary rollout: promote and halt with the same If-Match from one event loop (two apps),
     released together by a barrier. The row lock decides: one 200, one 412, one `ok` audit row, one version step."""
-    outcomes = set()
+    winners = []
     for round_number in range(8):
         publish_variants(client, roles, payments, range(3 + round_number, 4 + round_number))
         rollout_id = open_rollout(database, payments)
         requests = [
-            ("POST", rollout_url(payments, rollout_id, "promote"), roles["admin"], {}, '"1"'),
-            ("POST", rollout_url(payments, rollout_id, "halt"), roles["publisher"], {}, '"1"'),
+            ("promote", "POST", rollout_url(payments, rollout_id, "promote"), roles["admin"], {}, '"1"'),
+            ("halt", "POST", rollout_url(payments, rollout_id, "halt"), roles["publisher"], {}, '"1"'),
         ]
         if round_number % 2:
             requests.reverse()
-        responses = race(make_app, requests)
-        codes = sorted(r.status_code for r in responses)
-        assert codes == [200, 412], [r.text for r in responses]
-        [loser] = [r for r in responses if r.status_code == 412]
-        assert (loser.json()["code"], loser.headers["ETag"]) == ("version_conflict", '"2"')
-        [(state, version)] = rows(database, "SELECT state, version FROM rollouts WHERE id = %s", (rollout_id,))
-        assert (state in ("promoted", "halted"), version) == (True, 2)
-        assert rows(database, "SELECT count(*) FROM audit_log WHERE result = 'ok' AND action IN ('rollout.promote', 'rollout.halt') "
+        responses = race(make_app, [request[1:] for request in requests])
+        by_action = {request[0]: response for request, response in zip(requests, responses, strict=True)}
+        statuses = {action: response.status_code for action, response in by_action.items()}
+        assert sorted(statuses.values()) == [200, 412], (round_number, [r.text for r in responses])
+        [winner] = [action for action, status in statuses.items() if status == 200]
+        [loser] = [action for action, status in statuses.items() if status == 412]
+        assert (by_action[loser].json()["code"], by_action[loser].headers["ETag"]) == ("version_conflict", '"2"')
+        assert by_action[winner].headers["ETag"] == '"2"'
+        expected_state = {"promote": "promoted", "halt": "halted"}[winner]
+        assert rows(database, "SELECT state, version FROM rollouts WHERE id = %s", (rollout_id,)) == [(expected_state, 2)]
+        assert rows(database, "SELECT action FROM audit_log WHERE result = 'ok' AND action IN ('rollout.promote', 'rollout.halt') "
+                              "AND details->>'rollout_id' = %s", (rollout_id,)) == [(f"rollout.{winner}",)]
+        assert rows(database, "SELECT count(*) FROM audit_log WHERE result <> 'ok' AND action IN ('rollout.promote', 'rollout.halt') "
                               "AND details->>'rollout_id' = %s", (rollout_id,)) == [(1,)]
-        outcomes.add(state)
-    assert outcomes  # either order is legitimate; the lock, not timing, decides
+        winners.append(winner)
+    assert len(winners) == 8  # either order is legitimate; the lock, not timing, decides which one wins each round
 
 
 def test_an_error_row_does_not_claim_a_state_that_rolled_back(

@@ -4,15 +4,15 @@ running gatewayd, to every node at once; the draft untouched unless `reset_draft
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
-import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import httpx2
 import pytest
-from conftest import create_set, example_document, execute, publish, put_draft, register_node, rows, run_app, validate
+from conftest import BASE_URL, create_set, example_document, execute, publish, put_draft, register_node, rows, validate
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -417,34 +417,31 @@ def fresh_roles(token_for: Callable[..., dict[str, str]]) -> dict[str, dict[str,
 
 
 def race(make_app: Callable[..., FastAPI], requests: list[tuple[str, str, dict[str, str], dict[str, Any], str]]) -> list[httpx2.Response]:
-    """Sends the requests from as many threads, each with its own app (pool and event loop), released together by
-    a barrier once every app has started; no sleeps. Returns the responses in request order."""
-    barrier = threading.Barrier(len(requests))
-    results: list[Any] = [None] * len(requests)
+    """Sends the requests concurrently from ONE event loop, each through its own app (own pool and lifespan), released
+    together by an `asyncio.Barrier` once every app has started; no sleeps, no threads. One loop on one thread keeps
+    `warnings.catch_warnings()` (which FastAPI and pydantic use per request, and which is not thread-safe) away from
+    the `filterwarnings = error` setting; the requests still overlap at the database round trips, so the row lock
+    decides. Returns the responses in request order."""
     apps = [make_app() for _ in requests]
 
-    def worker(index: int) -> None:
-        method, path, headers, body, if_match = requests[index]
+    async def scenario() -> list[httpx2.Response]:
+        barrier = asyncio.Barrier(len(requests))
 
-        async def scenario(http: httpx2.AsyncClient) -> httpx2.Response:
-            await asyncio.get_running_loop().run_in_executor(None, barrier.wait, 120)
+        async def send(http: httpx2.AsyncClient, request: tuple[str, str, dict[str, str], dict[str, Any], str]) -> httpx2.Response:
+            method, path, headers, body, if_match = request
+            await barrier.wait()
             return await http.request(method, path, json=body, headers={**headers, "If-Match": if_match})
 
-        try:
-            results[index] = asyncio.run(run_app(apps[index], scenario))
-        except BaseException as error:  # noqa: BLE001 - reported by the caller's thread
-            results[index] = error
+        async with contextlib.AsyncExitStack() as stack:
+            clients = []
+            for app in apps:
+                await stack.enter_async_context(app.router.lifespan_context(app))
+                clients.append(await stack.enter_async_context(
+                    httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url=BASE_URL)))
+            async with asyncio.timeout(120):
+                return list(await asyncio.gather(*(send(http, request) for http, request in zip(clients, requests, strict=True))))
 
-    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(len(requests))]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(300)
-    assert not any(thread.is_alive() for thread in threads), "a racing request did not finish"
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
-    return results
+    return asyncio.run(scenario())
 
 
 def assert_set_invariants(database: str, set_id: str) -> None:
