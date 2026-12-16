@@ -8,7 +8,7 @@ Monorepo dipilih agar perubahan kontrak Rust, Lua, Python, dan contoh dapat dire
 api-gateway-mvp/
 ├── README.md
 ├── Cargo.toml / Cargo.lock / rust-toolchain.toml
-├── .github/workflows/rust.yml
+├── .github/workflows/{rust,control-plane,package,nightly}.yml  # nightly.yml: outage CP 30 menit (C3)
 ├── .editorconfig
 ├── .gitignore
 ├── apps/
@@ -24,7 +24,7 @@ api-gateway-mvp/
 ├── python/
 │   ├── control-plane/{pyproject.toml,requirements.lock,src/gateway_control/,tests/,README.md}  # C1, C2
 │   ├── controller/README.md
-│   └── plugin-server/README.md
+│   └── plugin-server/{pyproject.toml,src/gateway_plugin_server/proto/,scripts/gen_proto.sh,tests/,README.md}  # C4a: kontrak; server pada C4c
 ├── experiments/pingora-spike/{Cargo.toml,src/,README.md}
 ├── contracts/
 │   ├── config/native-v1alpha1.schema.json
@@ -35,8 +35,10 @@ api-gateway-mvp/
 ├── examples/
 │   ├── standalone/{gateway.json,gateway-lua.json,gateway-jwt.json}
 │   └── kubernetes/gateway-api-demo.json
-├── deploy/{vm,kubernetes}/
+├── deploy/vm/{gatewayd.service,gatewayd-managed.service,install.sh,uninstall.sh}  # gatewayd-managed.service: C3
+├── deploy/kubernetes/
 ├── tests/{contract,integration,protocol,kubernetes}/README.md
+├── tests/integration/{managed_cache.py,fake_control_plane.py,requirements.lock,test_cp_outage*.py,test_secret_bootstrap.py}  # C3b
 ├── tools/{check_blueprint.py,proto-gen/}
 ├── scripts/check-tls-backend.sh
 ├── artifacts/README.md
@@ -54,6 +56,7 @@ api-gateway-mvp/
     ├── IMPLEMENTATION_PLAN.md
     ├── ACCEPTANCE_MATRIX.md
     ├── PROJECT_STRUCTURE.md
+    ├── runbooks/managed.md  # C3
     ├── REFERENCES.md
     └── adr/DECISIONS.md
 ```
@@ -72,6 +75,7 @@ Semua path berikut relatif terhadap root project. Path ini adalah peta target ke
 | Policy | `crates/gateway-policy/Cargo.toml`, `crates/gateway-policy/src/{lib,identity,jwt,jwks,rate_limit,decision}.rs` | Native policy dan state; JWT fetcher terpisah dari pure evaluation |
 | Runtime | `crates/gateway-runtime/Cargo.toml`, `crates/gateway-runtime/src/{lib,proxy,context,snapshot,upstream,tls,distribution,python_plugin}.rs` | Adapter Pingora, resource registry dan bounded I/O |
 | Distribution | `crates/gateway-distribution/src/{bootstrap,identity,connector,client,envelope,fence,backoff,status}.rs`, `apps/gatewayd/src/managed.rs` | C2: managed node; tonic over the OpenSSL connector, no Pingora; applies snapshots through the `Apply` trait |
+| Offline and staleness | `crates/gateway-distribution/src/{cache,clock,staleness,paths}.rs`, `crates/gateway-runtime/src/serve_gate.rs`, `crates/gateway-telemetry/src/server.rs` | C3b: disk cache and persisted fencing, startup wait and cache fallback, staleness limit and 503 `config_stale`, allowed roots, readiness endpoint on the metrics server's handler |
 | Lua | `crates/gateway-lua/Cargo.toml`, `crates/gateway-lua/src/{lib,manifest,executor,capability,output}.rs` | Executor, budget, SDK output; tanpa route mutation |
 | Telemetry | `crates/gateway-telemetry/Cargo.toml`, `crates/gateway-telemetry/src/{lib,metrics,logs,redaction}.rs` | Observability dan redaction; tidak menyimpan credential |
 | Web console | `apps/web-console/{package.json,src/,tests/}` | U1–U4; browser UI, design tokens/DT Flow mapping, forms, diff dan capability-aware state; source belum dibuat |
@@ -86,11 +90,11 @@ Semua path berikut relatif terhadap root project. Path ini adalah peta target ke
 | CP schema | `python/control-plane/src/gateway_control/migrations/{0001_initial,0002_distribution}.sql` | C1: deployment set, draft, validasi, revision, audit, outbox dan role override; C2: set_epochs, node_identities, node_status |
 | Controller | `python/controller/pyproject.toml`, `python/controller/src/gateway_controller/{main,watch,queue,leader,reconcile,translate,permissions,status,distribution}.py` | Adapter Kubernetes, tanpa PostgreSQL wajib |
 | Plugin server | `python/plugin-server/pyproject.toml`, `python/plugin-server/src/gateway_plugin_server/{main,server,limits,loader}.py` | Runtime plugin terpisah, tanpa DB/admin credential |
-| Generated contracts | `crates/gateway-distribution/src/proto/gateway.control.v1.rs` (`cargo run -p proto-gen`), `python/control-plane/src/gateway_control/proto/` (`scripts/gen_proto.sh`) | Dihasilkan dari `contracts/proto`, di-commit, diperiksa drift di CI |
-| Linux packaging | `deploy/vm/{gatewayd.service,install.sh,uninstall.sh}` | User, directories, permissions, lifecycle; uninstall tidak menghapus config tanpa opsi eksplisit |
+| Generated contracts | `crates/gateway-distribution/src/proto/gateway.control.v1.rs` dan `crates/gateway-runtime/src/proto/gateway.plugin.v1.rs` (`cargo run -p proto-gen`), `python/control-plane/src/gateway_control/proto/` dan `python/plugin-server/src/gateway_plugin_server/proto/` (`scripts/gen_proto.sh` pada masing-masing) | Dihasilkan dari `contracts/proto`, di-commit, diperiksa drift di CI. Menaikkan `grpcio-tools` berarti membangkitkan ulang kedua pohon Python |
+| Linux packaging | `deploy/vm/{gatewayd.service,gatewayd-managed.service,install.sh,uninstall.sh}` | User, directories, permissions, lifecycle; uninstall tidak menghapus config tanpa opsi eksplisit; `gatewayd-managed.service` untuk node managed (C3, `docs/runbooks/managed.md`) |
 | Container | `deploy/Dockerfile.gatewayd`, `deploy/Dockerfile.control-plane`, `deploy/Dockerfile.controller` | Non-root multi-stage build dengan base image terpin |
 | Kubernetes | `deploy/kubernetes/base/{deployment,service,rbac,controller}.yaml`, `deploy/helm/` | Preview pre-provisioned, kemudian packaging setelah uji |
-| CI | `.github/workflows/{rust,python,contracts,protocol,kubernetes,release}.yml` | Pemeriksaan sesuai scope, tidak melewati gate konformansi |
+| CI | `.github/workflows/{rust,python,contracts,protocol,kubernetes,release,nightly}.yml` (`nightly.yml`: outage CP 30 menit dengan timeline sebagai artifact, C3) | Pemeriksaan sesuai scope, tidak melewati gate konformansi |
 
 ## Kepemilikan dan interface
 

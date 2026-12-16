@@ -8,7 +8,12 @@ use std::sync::Arc;
 use crate::cidr::{Cidr, CidrSet};
 use crate::cors::{CompiledCors, compile_cors};
 use crate::error::{ConfigError, Problem, codes};
+use crate::filters::{CompiledFilters, compile_filters};
 use crate::model::*;
+use crate::python_plugin::{
+    CompiledPluginServer, CompiledPythonPlugin, check_owned_conflicts, compile_python_plugin,
+    compile_server,
+};
 
 /// Inputs that change how a configuration compiles. Standalone file mode is
 /// the only context in V2; managed and Kubernetes contexts come later.
@@ -35,6 +40,25 @@ pub struct CompiledConfig {
     /// Exact before PathPrefix, then longer path, then more header and
     /// query predicates, then configuration order. `select_route` walks it.
     pub order: Vec<(usize, usize)>,
+    /// `spec.plugin_servers`, defaults resolved, in document order (C4).
+    pub plugin_servers: Vec<CompiledPluginServer>,
+    /// The Python entries of `spec.plugins`, defaults resolved, in document
+    /// order (C4). A route's `plugin_ids` mixes Lua and Python ids: look an
+    /// id up with `python_plugin`.
+    pub python_plugins: Vec<CompiledPythonPlugin>,
+}
+
+impl CompiledConfig {
+    /// The Python entry with this plugin id; `None` for a Lua entry or an
+    /// unknown id.
+    pub fn python_plugin(&self, id: &str) -> Option<&CompiledPythonPlugin> {
+        self.python_plugins.iter().find(|p| p.id == id)
+    }
+
+    /// The plugin server with this id.
+    pub fn plugin_server(&self, id: &str) -> Option<&CompiledPluginServer> {
+        self.plugin_servers.iter().find(|s| s.id == id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +200,8 @@ pub struct CompiledRoute {
     pub ip_access: Vec<Arc<CompiledIpAccess>>,
     /// The route's `cors` policy (at most one).
     pub cors: Option<Arc<CompiledCors>>,
+    /// `None` when the route has no `filters` (E1b).
+    pub filters: Option<CompiledFilters>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,8 +267,13 @@ pub fn compile_config(
         &mut problems,
     );
     let plugin_ids = unique_ids(
-        spec.plugins.iter().map(|p| p.id.as_str()),
+        spec.plugins.iter().map(Plugin::id),
         "/spec/plugins",
+        &mut problems,
+    );
+    let server_ids = unique_ids(
+        spec.plugin_servers.iter().map(|s| s.id.as_str()),
+        "/spec/plugin_servers",
         &mut problems,
     );
 
@@ -361,6 +392,45 @@ pub fn compile_config(
         }
     }
 
+    // Plugin servers and the Python entries that use them (C4).
+    let mut plugin_servers = Vec::new();
+    let mut sockets: HashSet<&str> = HashSet::new();
+    for (i, server) in spec.plugin_servers.iter().enumerate() {
+        if !sockets.insert(server.socket_path.as_str()) {
+            problems.push(Problem::new(
+                codes::ADDRESS_CONFLICT,
+                format!("/spec/plugin_servers/{i}/socket_path"),
+                "another plugin server already uses this socket path",
+            ));
+        } else if server.socket_path == spec.admin.socket_path {
+            // The gateway would otherwise dial its own admin socket as a plugin server.
+            problems.push(Problem::new(
+                codes::ADDRESS_CONFLICT,
+                format!("/spec/plugin_servers/{i}/socket_path"),
+                "the admin API already uses this socket path",
+            ));
+        }
+        plugin_servers.push(compile_server(server));
+    }
+    let mut python_plugins = Vec::new();
+    for (i, plugin) in spec.plugins.iter().enumerate() {
+        let Plugin::Python(python) = plugin else {
+            continue;
+        };
+        let p = format!("/spec/plugins/{i}");
+        match server_ids.get(python.server.as_str()) {
+            Some(&server_index) => {
+                python_plugins.push(compile_python_plugin(
+                    python,
+                    server_index,
+                    &p,
+                    &mut problems,
+                ));
+            }
+            None => problems.push(unknown_reference(format!("{p}/server"), "plugin server")),
+        }
+    }
+
     let mut routes = Vec::new();
     for (i, r) in spec.routes.iter().enumerate() {
         let p = format!("/spec/routes/{i}");
@@ -435,6 +505,7 @@ pub fn compile_config(
                 .filter_map(|id| ip_policies.get(id).cloned())
                 .collect(),
             cors: dedup_ids(&r.policy_ids).find_map(|id| cors_policies.get(id).cloned()),
+            filters: compile_filters(r, &p, &mut problems),
         });
     }
 
@@ -453,21 +524,34 @@ pub fn compile_config(
         check_policy_binding(r, i, spec, &policy_ids, &mut problems);
     }
 
-    if !spec.plugins.is_empty() {
+    // `plugin_root` and `lua_executor` serve Lua bundles only; a document
+    // whose plugins are all Python needs neither (C4).
+    if spec.plugins.iter().any(|p| p.as_lua().is_some()) {
         if spec.plugin_root.is_none() {
             problems.push(Problem::new(
                 codes::MISSING_DEPENDENCY,
                 "/spec/plugin_root",
-                "required when plugins are configured",
+                "required when Lua plugins are configured",
             ));
         }
         if spec.lua_executor.is_none() {
             problems.push(Problem::new(
                 codes::MISSING_DEPENDENCY,
                 "/spec/lua_executor",
-                "required when plugins are configured",
+                "required when Lua plugins are configured",
             ));
         }
+    }
+    // Two Python plugins on one route may not own the same header.
+    let mut reported = HashSet::new();
+    for route in &spec.routes {
+        let bound: Vec<(usize, &PythonPlugin)> = dedup_ids(&route.plugin_ids)
+            .filter_map(|id| {
+                let &index = plugin_ids.get(id)?;
+                Some((index, spec.plugins[index].as_python()?))
+            })
+            .collect();
+        check_owned_conflicts(&bound, &mut reported, &mut problems);
     }
 
     ConfigError::from_problems(problems)?;
@@ -493,6 +577,8 @@ pub fn compile_config(
         backends,
         routes,
         order,
+        plugin_servers,
+        python_plugins,
     })
 }
 

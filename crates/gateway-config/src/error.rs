@@ -19,6 +19,7 @@ pub mod codes {
     pub const INVALID_MATCH: &str = "INVALID_MATCH";
     pub const MISSING_DEPENDENCY: &str = "MISSING_DEPENDENCY";
     pub const CONFLICTING_POLICIES: &str = "CONFLICTING_POLICIES";
+    pub const CONFLICTING_PLUGINS: &str = "CONFLICTING_PLUGINS";
 }
 
 /// One problem found in a configuration document.

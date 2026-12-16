@@ -629,9 +629,15 @@ class H2cServer:
 
     def _respond(self, h2conn, stream_id: int, headers: dict) -> None:
         body = json.dumps({"upstream": self.name, "protocol": "h2", "path": headers.get(":path")}).encode()
+        # The authority is a header, not a body field, so `test_h2c_upstream` still sees the same JSON.
         h2conn.send_headers(
             stream_id,
-            [(":status", "200"), ("content-type", "application/json"), ("content-length", str(len(body)))],
+            [
+                (":status", "200"),
+                ("content-type", "application/json"),
+                ("content-length", str(len(body))),
+                ("x-upstream-authority", headers.get(":authority") or ""),
+            ],
         )
         h2conn.send_data(stream_id, body, end_stream=True)
 

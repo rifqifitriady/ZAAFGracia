@@ -1,0 +1,241 @@
+{
+  "apiVersion": "gateway.example.org/v1alpha1",
+  "kind": "GatewayConfig",
+  "metadata": {
+    "name": "standalone-versioning"
+  },
+  "spec": {
+    "listeners": [
+      {
+        "id": "http",
+        "address": "127.0.0.1:8080",
+        "protocol": "HTTP",
+        "http2": false
+      }
+    ],
+    "admin": {
+      "socket_path": "/run/gateway/admin.sock"
+    },
+    "telemetry": {
+      "metrics_address": "127.0.0.1:9090",
+      "log_level": "info"
+    },
+    "limits": {
+      "max_in_flight": 1024,
+      "max_header_bytes": 32768,
+      "max_body_bytes": 16777216
+    },
+    "timeouts": {
+      "connect_ms": 1000,
+      "upstream_header_ms": 5000,
+      "idle_ms": 60000,
+      "total_ms": 30000
+    },
+    "backends": [
+      {
+        "id": "orders-v1",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "127.0.0.1:9000",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        }
+      },
+      {
+        "id": "orders-v2",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "127.0.0.1:9001",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        }
+      }
+    ],
+    "routes": [
+      {
+        "id": "orders-v1",
+        "listener_id": "http",
+        "hostnames": [
+          "api.example.com"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/v1/orders"
+            },
+            "methods": [
+              "GET",
+              "POST"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "orders-v1",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "orders-jwt"
+        ],
+        "plugin_ids": [],
+        "filters": [
+          {
+            "type": "url_rewrite",
+            "path": {
+              "type": "replace_prefix_match",
+              "value": "/orders"
+            }
+          }
+        ]
+      },
+      {
+        "id": "orders-v2",
+        "listener_id": "http",
+        "hostnames": [
+          "api.example.com"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/v2/orders"
+            },
+            "methods": [
+              "GET",
+              "POST"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "orders-v2",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "orders-jwt"
+        ],
+        "plugin_ids": [],
+        "filters": [
+          {
+            "type": "url_rewrite",
+            "path": {
+              "type": "replace_prefix_match",
+              "value": "/orders"
+            }
+          }
+        ]
+      },
+      {
+        "id": "orders-v2-header",
+        "listener_id": "http",
+        "hostnames": [
+          "api.example.com"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/orders"
+            },
+            "methods": [
+              "GET",
+              "POST"
+            ],
+            "headers": [
+              {
+                "name": "api-version",
+                "value": "2"
+              }
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "orders-v2",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "orders-jwt"
+        ],
+        "plugin_ids": [],
+        "filters": [
+          {
+            "type": "request_header_modifier",
+            "remove": [
+              "api-version"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "orders-default",
+        "listener_id": "http",
+        "hostnames": [
+          "api.example.com"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/orders"
+            },
+            "methods": [
+              "GET",
+              "POST"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "orders-v1",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "orders-jwt"
+        ],
+        "plugin_ids": []
+      }
+    ],
+    "policies": [
+      {
+        "id": "orders-jwt",
+        "kind": "jwt",
+        "algorithm": "RS256",
+        "issuer": "https://issuer.example.test",
+        "audience": "orders-api",
+        "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+        "refresh_seconds": 300,
+        "max_stale_seconds": 900,
+        "clock_skew_seconds": 30
+      }
+    ],
+    "plugins": []
+  }
+}

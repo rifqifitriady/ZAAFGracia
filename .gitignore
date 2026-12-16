@@ -11,6 +11,9 @@ api-gateway-mvp-documentation-v0.4.zip
 # Rust build output
 /target/
 
+# Default output of tests/integration/test_cp_outage_30min.py when ZAAF_E2E_TIMELINE is unset
+outage-timeline.json
+
 # Python
 .venv*/
 __pycache__/

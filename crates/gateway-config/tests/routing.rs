@@ -3,6 +3,7 @@ mod common;
 use gateway_config::{
     CompileContext, CompiledConfig, PreflightDecision, PreflightDenial, RequestMeta,
     RequestMetaError, compile_config, parse_config, select_preflight, select_route,
+    select_route_match,
 };
 use serde_json::{Value, json};
 
@@ -340,4 +341,27 @@ fn anything_else_is_an_ordinary_options_request() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn select_route_match_returns_the_index_of_the_selecting_match() {
+    let mut doc = common::minimal();
+    doc["spec"]["routes"][0]["hostnames"] = json!(["api.localhost"]);
+    doc["spec"]["routes"][0]["matches"] = json!([
+        { "path": { "type": "PathPrefix", "value": "/a" }, "methods": ["GET"] },
+        { "path": { "type": "Exact", "value": "/b" }, "methods": ["GET"] },
+        { "path": { "type": "PathPrefix", "value": "/c" }, "methods": ["POST"] },
+    ]);
+    let config = compile(&doc);
+    let found = |method: &str, target: &str| {
+        let request = RequestMeta::new("api.localhost", method, target).unwrap();
+        select_route_match(&config, &request).map(|(route, index)| (route.id.clone(), index))
+    };
+    assert_eq!(found("GET", "/a/x"), Some(("echo-route".to_string(), 0)));
+    assert_eq!(found("GET", "/b"), Some(("echo-route".to_string(), 1)));
+    assert_eq!(found("POST", "/c"), Some(("echo-route".to_string(), 2)));
+    assert_eq!(found("GET", "/c"), None);
+    // `select_route` agrees on the route.
+    let request = RequestMeta::new("api.localhost", "GET", "/b").unwrap();
+    assert_eq!(selected(&config, &request), Some("echo-route"));
 }

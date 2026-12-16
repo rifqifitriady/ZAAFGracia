@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 use crate::error::{Problem, codes};
 use crate::model::*;
+use crate::protected::{is_protected_request_header, is_protected_response_header};
 
 pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
     let mut c = Checker::default();
@@ -182,6 +183,7 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
         if let Some(v) = r.max_body_bytes {
             c.range(&format!("{p}/max_body_bytes"), v, 0, 1_073_741_824);
         }
+        check_filters(&mut c, &format!("{p}/filters"), &r.filters);
     }
 
     for (i, policy) in spec.policies.iter().enumerate() {
@@ -231,8 +233,14 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
 
     for (i, plugin) in spec.plugins.iter().enumerate() {
         let p = format!("/spec/plugins/{i}");
-        c.identifier(&format!("{p}/id"), &plugin.id);
-        c.identifier(&format!("{p}/bundle"), &plugin.bundle);
+        c.identifier(&format!("{p}/id"), plugin.id());
+        match plugin {
+            Plugin::Lua(lua) => c.identifier(&format!("{p}/bundle"), &lua.bundle),
+            Plugin::Python(python) => check_python_plugin(&mut c, &p, python),
+        }
+    }
+    for (i, server) in spec.plugin_servers.iter().enumerate() {
+        check_plugin_server(&mut c, &format!("/spec/plugin_servers/{i}"), server);
     }
     if let Some(root) = &spec.plugin_root {
         c.length("/spec/plugin_root", root, 1, 512);
@@ -342,6 +350,93 @@ fn check_client_ip(c: &mut Checker, p: &str, client_ip: &ClientIp) {
     c.opt_range(&format!("{p}/max_hops"), client_ip.max_hops, 1, 10);
 }
 
+/// The serialized `config` of a Python plugin is sent on every call.
+pub(crate) const MAX_PLUGIN_CONFIG_BYTES: usize = 8192;
+/// Longest `socket_path` (the Unix socket address limit).
+pub(crate) const MAX_SOCKET_PATH_BYTES: usize = 100;
+
+/// A Python `plugins[]` entry (C4): references, bounds and header lists. What
+/// needs other entries (the server exists, owned headers are not protected,
+/// the fail-open conditions) lives in `compile.rs`.
+fn check_python_plugin(c: &mut Checker, p: &str, plugin: &PythonPlugin) {
+    c.identifier(&format!("{p}/server"), &plugin.server);
+    c.identifier(&format!("{p}/plugin"), &plugin.plugin);
+    let config_bytes = serde_json::to_vec(&plugin.config).map_or(0, |bytes| bytes.len());
+    if config_bytes > MAX_PLUGIN_CONFIG_BYTES {
+        c.problem(
+            &format!("{p}/config"),
+            &format!("must be at most {MAX_PLUGIN_CONFIG_BYTES} bytes when serialized"),
+        );
+    }
+    c.header_names(&format!("{p}/input_headers"), &plugin.input_headers, 0, 32);
+    c.header_names(&format!("{p}/owned_headers"), &plugin.owned_headers, 1, 32);
+    c.opt_range(&format!("{p}/deadline_ms"), plugin.deadline_ms, 1, 1000);
+}
+
+/// A `plugin_servers[]` entry (C4): the socket path shape and every bound.
+fn check_plugin_server(c: &mut Checker, p: &str, server: &PluginServer) {
+    c.identifier(&format!("{p}/id"), &server.id);
+    let path = format!("{p}/socket_path");
+    if !server.socket_path.starts_with('/') {
+        c.problem(&path, "must be an absolute path");
+    }
+    if server.socket_path.contains('\0') {
+        c.problem(&path, "must not contain a NUL character");
+    }
+    if server.socket_path.is_empty() || server.socket_path.len() > MAX_SOCKET_PATH_BYTES {
+        c.problem(
+            &path,
+            &format!("length must be between 1 and {MAX_SOCKET_PATH_BYTES} bytes"),
+        );
+    }
+    c.opt_range(&format!("{p}/max_in_flight"), server.max_in_flight, 1, 1024);
+    c.opt_range(
+        &format!("{p}/queue_capacity"),
+        server.queue_capacity,
+        0,
+        4096,
+    );
+    c.opt_range(
+        &format!("{p}/queue_timeout_ms"),
+        server.queue_timeout_ms,
+        1,
+        1000,
+    );
+    c.opt_range(
+        &format!("{p}/max_request_bytes"),
+        server.max_request_bytes,
+        1024,
+        1_048_576,
+    );
+    c.opt_range(
+        &format!("{p}/max_response_bytes"),
+        server.max_response_bytes,
+        256,
+        1_048_576,
+    );
+    c.opt_range(
+        &format!("{p}/connect_timeout_ms"),
+        server.connect_timeout_ms,
+        10,
+        5000,
+    );
+    if let Some(circuit) = &server.circuit {
+        c.opt_range(
+            &format!("{p}/circuit/failure_threshold"),
+            circuit.failure_threshold,
+            1,
+            1000,
+        );
+        c.opt_range(
+            &format!("{p}/circuit/open_ms"),
+            circuit.open_ms,
+            100,
+            600_000,
+        );
+    }
+    c.opt_range(&format!("{p}/peer_uid"), server.peer_uid, 0, 4_294_967_294);
+}
+
 /// `kind: cors` (E1a). Origin grammar and the `*` rules live in `compile.rs`.
 fn check_cors(c: &mut Checker, p: &str, cors: &CorsPolicy) {
     let origins = format!("{p}/allow_origins");
@@ -359,21 +454,7 @@ fn check_cors(c: &mut Checker, p: &str, cors: &CorsPolicy) {
         } else {
             &cors.expose_headers
         };
-        let pointer = format!("{p}/{field}");
-        c.max_items(&pointer, names.len(), 64);
-        for (j, name) in names.iter().enumerate() {
-            if name == "*" {
-                // A token, but a CORS wildcard reads wider than it acts
-                // (spec §3.1).
-                c.problem(
-                    &format!("{pointer}/{j}"),
-                    "* is not supported; list the header names",
-                );
-            } else {
-                c.header_name(&format!("{pointer}/{j}"), name);
-            }
-        }
-        c.unique(&pointer, names);
+        c.header_names(&format!("{p}/{field}"), names, 0, 64);
     }
     c.opt_range(
         &format!("{p}/max_age_seconds"),
@@ -381,6 +462,112 @@ fn check_cors(c: &mut Checker, p: &str, cors: &CorsPolicy) {
         0,
         86_400,
     );
+}
+
+/// Route `filters` (E1b): counts, lengths, patterns, protected names and
+/// the "something to do" rules. Value bytes and path rules are semantic
+/// (`filters.rs`).
+fn check_filters(c: &mut Checker, p: &str, filters: &[RouteFilter]) {
+    c.max_items(p, filters.len(), 4);
+    for (k, filter) in filters.iter().enumerate() {
+        let fp = format!("{p}/{k}");
+        match filter {
+            RouteFilter::UrlRewrite(rewrite) => {
+                if rewrite.hostname.is_none() && rewrite.path.is_none() {
+                    c.problem(&fp, "must set hostname, path or both");
+                }
+                if let Some(host) = &rewrite.hostname {
+                    c.length(&format!("{fp}/hostname"), host, 1, 255);
+                }
+                if let Some(path) = &rewrite.path {
+                    c.length(&format!("{fp}/path/value"), &path.value, 1, 1024);
+                }
+            }
+            RouteFilter::RequestHeaderModifier(m) => {
+                check_operation_count(c, &fp, m.set.len() + m.add.len() + m.remove.len());
+                check_header_operations(c, &fp, m, is_protected_request_header);
+            }
+            RouteFilter::ResponseHeaderModifier(m) => {
+                check_operation_count(c, &fp, m.set.len() + m.add.len() + m.remove.len());
+                check_header_operations(c, &fp, m, is_protected_response_header);
+            }
+            RouteFilter::RequestQueryModifier(m) => {
+                check_operation_count(c, &fp, m.set.len() + m.add.len() + m.remove.len());
+                for (op, list) in [("set", &m.set), ("add", &m.add)] {
+                    for (j, entry) in list.iter().enumerate() {
+                        check_query_name(c, &format!("{fp}/{op}/{j}/name"), &entry.name);
+                        c.length(&format!("{fp}/{op}/{j}/value"), &entry.value, 0, 1024);
+                        if !query_value_ok(&entry.value) {
+                            c.problem(
+                                &format!("{fp}/{op}/{j}/value"),
+                                "must be a percent-encoded query value: visible ASCII without &, #, \", < or >",
+                            );
+                        }
+                    }
+                }
+                for (j, name) in m.remove.iter().enumerate() {
+                    check_query_name(c, &format!("{fp}/remove/{j}"), name);
+                }
+            }
+        }
+    }
+}
+
+fn check_operation_count(c: &mut Checker, fp: &str, count: usize) {
+    if count == 0 {
+        c.problem(fp, "must set at least one operation");
+    } else if count > 16 {
+        c.problem(fp, "must contain at most 16 operations");
+    }
+}
+
+/// Names: lowercase tokens that the gateway does not own; values: at most
+/// 4096 characters (the byte rules are semantic).
+fn check_header_operations(
+    c: &mut Checker,
+    fp: &str,
+    modifier: &HeaderModifier,
+    protected: fn(&str) -> bool,
+) {
+    let name = |c: &mut Checker, pointer: String, name: &str| {
+        if !header_name_ok(name) {
+            c.problem(&pointer, "must be a lowercase HTTP header name");
+        } else if protected(name) {
+            c.problem(&pointer, "is managed by the gateway and cannot be modified");
+        }
+    };
+    for (op, list) in [("set", &modifier.set), ("add", &modifier.add)] {
+        for (j, entry) in list.iter().enumerate() {
+            name(c, format!("{fp}/{op}/{j}/name"), &entry.name);
+            c.length(&format!("{fp}/{op}/{j}/value"), &entry.value, 0, 4096);
+        }
+    }
+    for (j, n) in modifier.remove.iter().enumerate() {
+        name(c, format!("{fp}/remove/{j}"), n);
+    }
+}
+
+fn check_query_name(c: &mut Checker, pointer: &str, name: &str) {
+    c.length(pointer, name, 1, 128);
+    if !query_name_ok(name) {
+        c.problem(
+            pointer,
+            "must be a percent-encoded query name: visible ASCII without &, =, #, \", < or >",
+        );
+    }
+}
+
+/// Visible ASCII; `&`, `=`, `#`, `"`, `<` and `>` would split or end the
+/// pair, or be refused by the `http` crate's URI parser.
+fn query_name_ok(name: &str) -> bool {
+    name.bytes()
+        .all(|b| (0x21..=0x7e).contains(&b) && !b"&=#\"<>".contains(&b))
+}
+
+fn query_value_ok(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| (0x21..=0x7e).contains(&b) && !b"&#\"<>".contains(&b))
 }
 
 /// `$defs/cidr`: `^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$`, 2 to 49 characters.
@@ -510,6 +697,28 @@ impl Checker {
                 self.problem(&format!("{pointer}/{j}"), crate::cidr::NOT_A_RANGE);
             }
         }
+    }
+
+    /// A list of `min` to `max` unique lowercase header names, none of them
+    /// the `*` wildcard (section 6.2 of
+    /// `docs/design/specs/2026-12-16-python-plugin-c4-design.md`). `*` is
+    /// a token, but a CORS wildcard reads wider than it acts (section 3.1 of
+    /// `docs/design/specs/2026-12-15-edge-policies-e1-design.md`), so
+    /// CORS lists share this check.
+    fn header_names(&mut self, pointer: &str, names: &[String], min: usize, max: usize) {
+        self.min_items(pointer, names.len(), min);
+        self.max_items(pointer, names.len(), max);
+        for (j, name) in names.iter().enumerate() {
+            if name == "*" {
+                self.problem(
+                    &format!("{pointer}/{j}"),
+                    "* is not supported; list the header names",
+                );
+            } else {
+                self.header_name(&format!("{pointer}/{j}"), name);
+            }
+        }
+        self.unique(pointer, names);
     }
 
     fn header_name(&mut self, pointer: &str, name: &str) {

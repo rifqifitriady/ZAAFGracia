@@ -1,0 +1,102 @@
+name: nightly
+
+# The real-time part of C3's outage proof (spec §16.2, NFR-13): a 30-minute control-plane outage
+# against a real gatewayd --managed, Admin API and distributor. Too long for every pull request; it
+# runs once a day and by hand, and uploads the raw timeline as its evidence. A pull request that
+# changes this workflow or the test runs it too: GitHub offers workflow_dispatch only for workflows
+# already on the default branch, so this is how the first green run happens before the merge.
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/nightly.yml"
+      - "tests/integration/test_cp_outage_30min.py"
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  # A newer push to a pull request cancels the older 60-minute run; scheduled and manual runs are
+  # never cancelled.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  OPENSSL_NO_VENDOR: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  outage-30min:
+    name: 30-minute control-plane outage (Linux amd64, PostgreSQL 17)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        # Same image as control-plane.yml: postgres:17 (17.12), digest of the multi-arch index.
+        image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+        env:
+          POSTGRES_PASSWORD: CI_DB_PASSWORD
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake libssl-dev pkg-config python3-venv
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustc "+$RUST_TOOLCHAIN" -Vv
+      # The same key as control-plane.yml: a scheduled run on main restores the release build that
+      # control-plane.yml cached on main, so the 60 minutes go to the test, not to a cold build.
+      - name: Cache cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: control-plane-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            control-plane-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Build gatewayd
+        run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
+      - name: Install the control plane and the test dependencies (hash-checked)
+        working-directory: python/control-plane
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements.lock
+          .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+          .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r ../../tests/integration/requirements.lock
+      - name: 30-minute control-plane outage
+        env:
+          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres password=CI_DB_PASSWORD dbname=postgres"
+          GATEWAYD_BIN: ${{ github.workspace }}/target/release/gatewayd
+          # A failed test copies its node, Admin API and distributor logs here (control_plane.py).
+          ZAAF_E2E_LOGS: ${{ runner.temp }}/e2e-logs
+          ZAAF_E2E_TIMELINE: ${{ runner.temp }}/e2e-logs/outage-timeline.json
+          # The opt-in the test file requires (a bare `pytest tests/integration` skips it).
+          ZAAF_RUN_30MIN: "1"
+        run: |
+          mkdir -p "$ZAAF_E2E_LOGS"
+          python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_cp_outage_30min.py
+      - name: Upload the timeline and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-outage-timeline
+          path: ${{ runner.temp }}/e2e-logs/
+          if-no-files-found: warn
+          retention-days: 30

@@ -1,0 +1,60 @@
+name: plugin-server
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "python/plugin-server/**"
+      - "python/control-plane/requirements.lock"
+      - "contracts/proto/**"
+      - ".github/workflows/plugin-server.yml"
+  pull_request:
+    paths:
+      - "python/plugin-server/**"
+      - "python/control-plane/requirements.lock"
+      - "contracts/proto/**"
+      - ".github/workflows/plugin-server.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: plugin-server-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  plugin-server:
+    name: Plugin server (Linux amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install python3-venv
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y python3-venv
+      # C4a has no lock file of its own: the control plane's hash-checked lock pins the same
+      # grpcio, protobuf, grpcio-tools and pytest versions. C4c adds python/plugin-server/requirements.lock.
+      - name: Install the pinned toolchain (hash-checked)
+        run: |
+          python3 -m venv python/plugin-server/.venv
+          python/plugin-server/.venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r python/control-plane/requirements.lock
+          python/plugin-server/.venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e python/plugin-server
+      - name: Generated Python proto code is current
+        working-directory: python/plugin-server
+        run: |
+          scripts/gen_proto.sh .venv/bin/python
+          git diff --exit-code -- src/gateway_plugin_server/proto
+          # `git diff` ignores untracked files: a regeneration that adds a file must fail too.
+          drift="$(git status --porcelain --untracked-files=all -- src/gateway_plugin_server/proto)"
+          if [ -n "$drift" ]; then
+            echo "$drift"
+            echo "::error::src/gateway_plugin_server/proto differs from a fresh regeneration"
+            exit 1
+          fi
+      - name: Tests
+        working-directory: python/plugin-server
+        run: .venv/bin/python -m pytest -q

@@ -7,12 +7,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gateway_config::{CompiledConfig, CompiledRoute, Problem};
+use gateway_config::{CompiledConfig, CompiledRoute, LuaPlugin, Problem};
 use gateway_lua::{
     Bundle, BundleError, BundleErrorKind, ExecutorConfig, HeaderMutation, LuaExecutor, MutationOp,
     PluginFailure, PluginInput, check_config, load_bundle, resolve_root,
 };
 use pingora::http::RequestHeader;
+
+use crate::rewrite::{self, Rewrite};
 
 /// A bundle or plugin config is not acceptable (exit 1).
 pub const PLUGIN_INVALID: &str = "PLUGIN_INVALID";
@@ -73,12 +75,16 @@ impl PluginSet {
         previous: Option<&PluginSet>,
     ) -> Result<(Option<Self>, bool), Problem> {
         let spec = &config.native.spec;
-        let bound: Vec<usize> = spec
+        // Lua entries only: a Python entry is served by its plugin server,
+        // never by this set (C4). `unavailable_capabilities` refuses a bound
+        // Python entry before a set is prepared, and the fail-closed `run`
+        // stays as the safety net for a route that binds one anyway.
+        let bound: Vec<(usize, &LuaPlugin)> = spec
             .plugins
             .iter()
             .enumerate()
+            .filter_map(|(i, p)| Some((i, p.as_lua()?)))
             .filter(|(_, p)| config.routes.iter().any(|r| r.plugin_ids.contains(&p.id)))
-            .map(|(i, _)| i)
             .collect();
         if bound.is_empty() {
             return Ok((None, previous.is_some()));
@@ -96,8 +102,7 @@ impl PluginSet {
         let mut bundles: Vec<Bundle> = Vec::new();
         let mut by_name: HashMap<String, usize> = HashMap::new();
         let mut plugins = HashMap::new();
-        for i in bound {
-            let plugin = &spec.plugins[i];
+        for (i, plugin) in bound {
             let index = match by_name.get(&plugin.bundle) {
                 Some(&index) => index,
                 None => {
@@ -205,21 +210,24 @@ pub(crate) async fn run(
     route: &CompiledRoute,
     request: &RequestHeader,
     request_id: &str,
+    rewrite: Option<&Rewrite>,
 ) -> Result<Vec<HeaderMutation>, (u16, &'static str)> {
     if route.plugin_ids.is_empty() {
         return Ok(Vec::new());
     }
     let failed = (500, "plugin_failed");
     let set = plugins.ok_or(failed)?;
+    // The effective path and the headers after the route's request header
+    // modifier (E1b); the request as received when the route has no filters.
+    let (path, headers) = rewrite::plugin_view(route, rewrite, request);
     let input = PluginInput::new(
         request.method.as_str(),
-        request.uri.path(),
+        &path,
         &route.id,
         request_id,
-        request
-            .headers
+        headers
             .iter()
-            .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))),
+            .map(|(name, value)| (name.as_str(), value.as_str())),
     );
     let mut mutations = Vec::new();
     for id in &route.plugin_ids {

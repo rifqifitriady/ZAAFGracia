@@ -24,6 +24,37 @@ export type BackendTls = {
 };
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "routeFilter".
+ */
+export type RouteFilter =
+  UrlRewriteFilter | RequestHeaderModifier | ResponseHeaderModifier | QueryModifier;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "requestHeaderName".
+ */
+export type RequestHeaderName = string;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "headerValue".
+ */
+export type HeaderValue = string;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "responseHeaderName".
+ */
+export type ResponseHeaderName = string;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "queryName".
+ */
+export type QueryName = string;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "queryValue".
+ */
+export type QueryValue = string;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
  * via the `definition` "policy".
  */
 export type Policy = LocalRateLimitPolicy | JwtPolicy | IpAccessPolicy | CorsPolicy;
@@ -32,6 +63,11 @@ export type Policy = LocalRateLimitPolicy | JwtPolicy | IpAccessPolicy | CorsPol
  * via the `definition` "headerName".
  */
 export type HeaderName = string;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "plugin".
+ */
+export type Plugin = LuaPlugin | PythonPlugin;
 
 export interface GatewayConfig {
   apiVersion: 'gateway.example.org/v1alpha1';
@@ -70,6 +106,7 @@ export interface GatewayConfig {
       queue_capacity: number;
       queue_timeout_ms: number;
     };
+    plugin_servers?: PluginServer[];
   };
 }
 export interface ListenerTls {
@@ -138,6 +175,7 @@ export interface Route {
   plugin_ids: string[];
   total_timeout_ms?: number;
   max_body_bytes?: number;
+  filters?: RouteFilter[];
 }
 export interface RouteMatch {
   path: PathMatch;
@@ -166,6 +204,57 @@ export interface ForwardAction {
 export interface BackendRef {
   backend_id: string;
   weight: number;
+}
+export interface UrlRewriteFilter {
+  type: 'url_rewrite';
+  hostname?: string;
+  path?: PathRewrite;
+}
+export interface PathRewrite {
+  type: 'replace_prefix_match' | 'replace_full_path';
+  value: string;
+}
+export interface RequestHeaderModifier {
+  type: 'request_header_modifier';
+  set?: RequestHeaderChange[];
+  add?: RequestHeaderChange[];
+  remove?: RequestHeaderName[];
+}
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "requestHeaderChange".
+ */
+export interface RequestHeaderChange {
+  name: RequestHeaderName;
+  value: HeaderValue;
+}
+export interface ResponseHeaderModifier {
+  type: 'response_header_modifier';
+  set?: ResponseHeaderChange[];
+  add?: ResponseHeaderChange[];
+  remove?: ResponseHeaderName[];
+}
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "responseHeaderChange".
+ */
+export interface ResponseHeaderChange {
+  name: ResponseHeaderName;
+  value: HeaderValue;
+}
+export interface QueryModifier {
+  type: 'request_query_modifier';
+  set?: QueryChange[];
+  add?: QueryChange[];
+  remove?: QueryName[];
+}
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "queryChange".
+ */
+export interface QueryChange {
+  name: QueryName;
+  value: QueryValue;
 }
 export interface LocalRateLimitPolicy {
   id: string;
@@ -218,12 +307,50 @@ export interface CorsPolicy {
   allow_credentials?: boolean;
   max_age_seconds?: number;
 }
-/**
- * This interface was referenced by `GatewayConfig`'s JSON-Schema
- * via the `definition` "plugin".
- */
-export interface Plugin {
+export interface LuaPlugin {
   id: string;
+  kind?: 'lua';
   bundle: string;
   config: {};
+}
+export interface PythonPlugin {
+  id: string;
+  kind: 'python';
+  server: string;
+  plugin: string;
+  config: {};
+  /**
+   * @maxItems 32
+   */
+  input_headers?: HeaderName[];
+  /**
+   * @maxItems 32
+   */
+  owned_headers: HeaderName[];
+  deadline_ms?: number;
+  failure_mode?: 'closed' | 'open';
+  allow_reject?: boolean;
+}
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "pluginServer".
+ */
+export interface PluginServer {
+  id: string;
+  /**
+   * Absolute path of the plugin server's Unix socket. maxLength counts characters; the gateway enforces 100 bytes, so a path with multibyte characters can pass this schema and still be refused by gatewayd.
+   */
+  socket_path: string;
+  max_in_flight?: number;
+  queue_capacity?: number;
+  queue_timeout_ms?: number;
+  max_request_bytes?: number;
+  max_response_bytes?: number;
+  connect_timeout_ms?: number;
+  circuit?: PluginCircuit;
+  peer_uid?: number;
+}
+export interface PluginCircuit {
+  failure_threshold?: number;
+  open_ms?: number;
 }

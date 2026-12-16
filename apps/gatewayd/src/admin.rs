@@ -365,30 +365,55 @@ fn route(request: &Request, state: &AdminState) -> Response {
             response
         }
         Some(_) => match request.path.as_str() {
-            "/health/live" => Response::json(200, json!({ "live": true })),
-            "/health/ready" => ready(state),
+            "/health/live" | "/health/ready" => {
+                let (status, body) = health(state, &request.path).unwrap_or_default();
+                Response::json(status, body)
+            }
             "/v1/status" => Response::json(200, status(state)),
             _ => reload(state),
         },
     }
 }
 
-/// Closed set of reasons: `no_snapshot`, `listeners_not_accepting`,
-/// `shutting_down`.
-fn ready(state: &AdminState) -> Response {
+/// Closed set of reasons, in this order: `no_snapshot` or
+/// `listeners_not_accepting`, `snapshot_stale` (a managed set's staleness
+/// limit passed, C3 spec §10.7), `shutting_down`.
+fn reasons(state: &AdminState) -> Vec<&'static str> {
     let mut reasons = Vec::new();
     if state.reloader.get().is_none() {
         reasons.push("no_snapshot");
     } else if !state.ready.load(Ordering::SeqCst) {
         reasons.push("listeners_not_accepting");
     }
+    let stale = state
+        .managed
+        .as_ref()
+        .and_then(|m| m.staleness())
+        .is_some_and(|s| s.is_stale());
+    if stale {
+        reasons.push("snapshot_stale");
+    }
     if state.shutting_down.load(Ordering::SeqCst) {
         reasons.push("shutting_down");
     }
-    if reasons.is_empty() {
-        Response::json(200, json!({ "ready": true }))
-    } else {
-        Response::json(503, json!({ "ready": false, "reasons": reasons }))
+    reasons
+}
+
+/// `GET /health/ready` and `GET /health/live`: status and body, shared by
+/// the admin socket and the readiness endpoint (C3 spec §10.7); `None` for
+/// any other path.
+pub fn health(state: &AdminState, path: &str) -> Option<(u16, Value)> {
+    match path {
+        "/health/live" => Some((200, json!({ "live": true }))),
+        "/health/ready" => {
+            let reasons = reasons(state);
+            Some(if reasons.is_empty() {
+                (200, json!({ "ready": true }))
+            } else {
+                (503, json!({ "ready": false, "reasons": reasons }))
+            })
+        }
+        _ => None,
     }
 }
 
@@ -445,7 +470,7 @@ fn status(state: &AdminState) -> Value {
         body["generation"] = json!(active.generation);
         body["config_sha256"] = json!(active.config_sha256);
         body["activated_at_ms"] = json!(active.activated_at_ms);
-        body["ready"] = json!(state.ready.load(Ordering::SeqCst) && !shutting_down);
+        body["ready"] = json!(reasons(state).is_empty());
         body["retained_generations"] = json!(retained);
         body["last_reload"] = json!(last);
         body["upstream_health"] = json!(upstream_health);
@@ -866,6 +891,56 @@ mod tests {
             get(&socket, "/health/ready").body["reasons"],
             json!(["no_snapshot", "shutting_down"])
         );
+    }
+
+    #[test]
+    fn a_stale_managed_node_reports_snapshot_stale_until_a_message_arrives() {
+        use gateway_distribution::clock::{Clock, TestClock};
+        use gateway_distribution::staleness::Staleness;
+        use gateway_distribution::status::Settings;
+
+        let (rig, state) = managed_rig();
+        let clock = TestClock::new(1_000_000);
+        let staleness = Arc::new(Staleness::new(
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Box::new(|_| {}),
+        ));
+        state.managed.as_ref().unwrap().configure(
+            Settings {
+                cache_enabled: true,
+                cache_directory: "/var/lib/gateway/managed".into(),
+                wait_seconds: 15,
+                health_address: None,
+            },
+            Arc::clone(&staleness),
+        );
+        let _ = state
+            .reloader
+            .set(Arc::clone(rig.state.reloader.get().unwrap()));
+        state.ready.store(true, Ordering::SeqCst);
+        staleness.contact();
+        staleness.set_limit(1800);
+        assert_eq!(health(&state, "/health/ready").unwrap().0, 200);
+        clock.advance(Duration::from_millis(1_799_999));
+        assert_eq!(health(&state, "/health/ready").unwrap().0, 200);
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(
+            health(&state, "/health/ready").unwrap(),
+            (
+                503,
+                json!({ "ready": false, "reasons": ["snapshot_stale"] })
+            )
+        );
+        state.shutting_down.store(true, Ordering::SeqCst);
+        assert_eq!(
+            health(&state, "/health/ready").unwrap().1["reasons"],
+            json!(["snapshot_stale", "shutting_down"])
+        );
+        state.shutting_down.store(false, Ordering::SeqCst);
+        staleness.contact();
+        assert_eq!(health(&state, "/health/ready").unwrap().0, 200);
+        assert_eq!(health(&state, "/health/live").unwrap().0, 200);
+        assert_eq!(health(&state, "/v1/status"), None);
     }
 
     #[test]

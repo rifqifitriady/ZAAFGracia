@@ -78,14 +78,22 @@ pub struct Snapshot {
     pub runtime_config_json: ::prost::alloc::vec::Vec<u8>,
     #[prost(string, repeated, tag = "5")]
     pub required_capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Unused until E2 (control-plane secret bundles). Nodes NACK a non-empty
+    /// list with SECRETS_UNSUPPORTED. Listener and upstream TLS material is
+    /// operator-mounted files named in the payload.
     #[prost(message, repeated, tag = "6")]
     pub secrets: ::prost::alloc::vec::Vec<SecretMaterial>,
-    /// Zero means no route-snapshot TTL only if an operator explicitly allows it.
+    /// Staleness limit of this revision, stored with it at publish time and
+    /// outside payload_sha256. 0 (the default): no limit, a disconnected node
+    /// keeps serving its active config. N > 0 (at least 1800): N seconds after
+    /// the last message the node received from the control plane, it answers
+    /// 503 config_stale and reports not ready, until a message arrives.
     #[prost(uint64, tag = "7")]
     pub max_stale_seconds: u64,
     #[prost(string, tag = "8")]
     pub minimum_runtime_version: ::prost::alloc::string::String,
 }
+/// Reserved for E2; never sent before it.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SecretMaterial {
     #[prost(string, tag = "1")]

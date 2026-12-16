@@ -50,6 +50,9 @@ pub struct Spec {
     pub plugin_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lua_executor: Option<LuaExecutor>,
+    /// External plugin servers (C4). Never written when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_servers: Vec<PluginServer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -273,6 +276,10 @@ pub struct Route {
     pub total_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_body_bytes: Option<u64>,
+    /// Bounded request and response rewriting (E1b): at most four, each
+    /// `type` once. Never written when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<RouteFilter>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -374,6 +381,136 @@ pub enum ActionType {
 pub struct BackendRef {
     pub backend_id: String,
     pub weight: u64,
+}
+
+/// `routes[].filters[]` (E1b), internally tagged by `type`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type")]
+pub enum RouteFilter {
+    #[serde(rename = "url_rewrite")]
+    UrlRewrite(UrlRewrite),
+    #[serde(rename = "request_header_modifier")]
+    RequestHeaderModifier(HeaderModifier),
+    #[serde(rename = "response_header_modifier")]
+    ResponseHeaderModifier(HeaderModifier),
+    #[serde(rename = "request_query_modifier")]
+    RequestQueryModifier(QueryModifier),
+}
+
+impl RouteFilter {
+    /// The `type` tag as written in the document.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            RouteFilter::UrlRewrite(_) => "url_rewrite",
+            RouteFilter::RequestHeaderModifier(_) => "request_header_modifier",
+            RouteFilter::ResponseHeaderModifier(_) => "response_header_modifier",
+            RouteFilter::RequestQueryModifier(_) => "request_query_modifier",
+        }
+    }
+}
+
+/// Reads `type` first and deserializes the matching struct on its own, like
+/// `Policy`, so the error path below `/spec/routes/N/filters/K` survives.
+impl<'de> Deserialize<'de> for RouteFilter {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        use serde_json::Value;
+
+        const TYPES: &[&str] = &[
+            "url_rewrite",
+            "request_header_modifier",
+            "response_header_modifier",
+            "request_query_modifier",
+        ];
+
+        let Value::Object(mut object) = Value::deserialize(deserializer)? else {
+            return Err(D::Error::custom("invalid value, expected a filter object"));
+        };
+        let kind = match object.remove("type") {
+            None => return Err(D::Error::missing_field("type")),
+            Some(Value::String(kind)) => kind,
+            Some(_) => {
+                return Err(D::Error::custom(nested(
+                    "/type",
+                    "invalid value, expected a string",
+                )));
+            }
+        };
+        let value = Value::Object(object);
+        match kind.as_str() {
+            "url_rewrite" => from_value(value).map(RouteFilter::UrlRewrite),
+            "request_header_modifier" => from_value(value).map(RouteFilter::RequestHeaderModifier),
+            "response_header_modifier" => {
+                from_value(value).map(RouteFilter::ResponseHeaderModifier)
+            }
+            "request_query_modifier" => from_value(value).map(RouteFilter::RequestQueryModifier),
+            other => Err(nested(
+                "/type",
+                &D::Error::unknown_variant(other, TYPES).to_string(),
+            )),
+        }
+        .map_err(D::Error::custom)
+    }
+}
+
+/// `type: url_rewrite`: the host and/or path sent upstream. `structure.rs`
+/// requires at least one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UrlRewrite {
+    /// The `Host` (or `:authority`) sent upstream; never changes backend
+    /// selection, SNI or the verified name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathRewrite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathRewrite {
+    #[serde(rename = "type")]
+    pub kind: PathRewriteType,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum PathRewriteType {
+    /// Replaces the matched prefix; only with `PathPrefix` matches.
+    #[serde(rename = "replace_prefix_match")]
+    ReplacePrefixMatch,
+    /// Replaces the whole path.
+    #[serde(rename = "replace_full_path")]
+    ReplaceFullPath,
+}
+
+/// `request_header_modifier` and `response_header_modifier`: at most 16
+/// operations in all, and a name appears once (`compile.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderModifier {
+    /// Replaces every value of the name, or adds it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set: Vec<NameValue>,
+    /// Appends one value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add: Vec<NameValue>,
+    /// Removes every value of the name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<String>,
+}
+
+/// `request_query_modifier`: the same operations on raw, percent-encoded
+/// query parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryModifier {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set: Vec<NameValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add: Vec<NameValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -515,12 +652,175 @@ pub struct CorsPolicy {
     pub max_age_seconds: Option<u64>,
 }
 
+/// One `spec.plugins[]` entry: a Lua bundle (the original form, `kind` absent
+/// or `"lua"`) or a Python plugin served by a `plugin_servers` entry (C4).
+///
+/// The kind is read first and the matching struct deserialized on its own,
+/// so an unknown or misplaced field is reported at its own pointer, like
+/// `Policy` (see `crate::error::nested`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Plugin {
+    Lua(LuaPlugin),
+    Python(PythonPlugin),
+}
+
+impl<'de> Deserialize<'de> for Plugin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        use serde_json::Value;
+
+        const KINDS: &[&str] = &["lua", "python"];
+
+        let value = Value::deserialize(deserializer)?;
+        let Value::Object(object) = &value else {
+            return Err(D::Error::custom("invalid value, expected a plugin object"));
+        };
+        match object.get("kind") {
+            None => from_value(value).map(Plugin::Lua),
+            Some(Value::String(kind)) if kind == "lua" => from_value(value).map(Plugin::Lua),
+            Some(Value::String(kind)) if kind == "python" => from_value(value).map(Plugin::Python),
+            Some(Value::String(other)) => Err(nested(
+                "/kind",
+                &D::Error::unknown_variant(other, KINDS).to_string(),
+            )),
+            Some(_) => Err(nested("/kind", "invalid value, expected a string")),
+        }
+        .map_err(D::Error::custom)
+    }
+}
+
+impl Plugin {
+    pub fn id(&self) -> &str {
+        match self {
+            Plugin::Lua(p) => &p.id,
+            Plugin::Python(p) => &p.id,
+        }
+    }
+
+    pub fn as_lua(&self) -> Option<&LuaPlugin> {
+        match self {
+            Plugin::Lua(p) => Some(p),
+            Plugin::Python(_) => None,
+        }
+    }
+
+    pub fn as_python(&self) -> Option<&PythonPlugin> {
+        match self {
+            Plugin::Python(p) => Some(p),
+            Plugin::Lua(_) => None,
+        }
+    }
+}
+
+/// `kind: "lua"`, the only value of the Lua form's optional `kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum LuaKind {
+    #[serde(rename = "lua")]
+    Lua,
+}
+
+/// A Lua bundle plugin (V5). `kind` is written back only when the document
+/// had it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Plugin {
+pub struct LuaPlugin {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<LuaKind>,
     pub bundle: String,
     pub config: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `kind: "python"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum PythonKind {
+    #[serde(rename = "python")]
+    Python,
+}
+
+/// Whether a plugin failure stops the request or lets it continue without
+/// the plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureMode {
+    Closed,
+    Open,
+}
+
+/// A Python plugin binding (C4). `compile_config` resolves the defaults
+/// (`CompiledPythonPlugin`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PythonPlugin {
+    pub id: String,
+    pub kind: PythonKind,
+    /// The `plugin_servers` entry that serves the plugin.
+    pub server: String,
+    /// The plugin's name inside that server.
+    pub plugin: String,
+    /// Sent on every call; at most 8 KiB serialized, never a secret.
+    pub config: serde_json::Map<String, serde_json::Value>,
+    /// The only request headers the plugin receives. Default: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_headers: Vec<String>,
+    /// The only request headers the plugin may set, append or remove.
+    pub owned_headers: Vec<String>,
+    /// Default 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+    /// Default `closed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_mode: Option<FailureMode>,
+    /// Default `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_reject: Option<bool>,
+}
+
+/// `spec.plugin_servers[]` (C4): a plugin server that `gatewayd` connects to
+/// over a Unix domain socket. The gateway never starts it. Every number has
+/// a default that `compile_config` resolves (`CompiledPluginServer`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginServer {
+    pub id: String,
+    pub socket_path: String,
+    /// Default 64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_in_flight: Option<u64>,
+    /// Default 128.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_capacity: Option<u64>,
+    /// Default 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_timeout_ms: Option<u64>,
+    /// Default 32768.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_bytes: Option<u64>,
+    /// Default 16384.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<u64>,
+    /// Default 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit: Option<PluginCircuit>,
+    /// The user id the socket's peer must have. Absent: the socket file's
+    /// owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_uid: Option<u64>,
+}
+
+/// `plugin_servers[].circuit`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginCircuit {
+    /// Consecutive counted failures that open the circuit. Default 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_threshold: Option<u64>,
+    /// Default 10000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]

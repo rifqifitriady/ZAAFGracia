@@ -271,7 +271,13 @@ impl Reloader {
 
     /// Runs one reload. With `wait` false (admin) a running reload makes this
     /// one `Busy`; with `wait` true (SIGHUP) it runs after the running one.
+    /// `Internal` on a managed reloader, which has no file to read (C3
+    /// §10.9, review A20): its configuration comes only through
+    /// `apply_bytes`.
     pub fn reload(&self, trigger: Trigger, wait: bool) -> ReloadOutcome {
+        if self.bytes_loader.is_some() {
+            return self.finish(trigger, ReloadOutcome::Internal);
+        }
         self.reload_with(trigger, wait, &|| (self.loader)(&self.path))
     }
 
@@ -588,6 +594,32 @@ mod tests {
     }
 
     #[test]
+    fn a_managed_snapshot_that_binds_a_python_plugin_is_refused() {
+        // Same `run_loaded` path as a file reload: nothing calls a plugin
+        // server yet, so a bound Python plugin must not be served.
+        let reloader = Reloader::new_managed(parts(), Box::new(compile));
+        let python = include_bytes!("../../../examples/standalone/gateway-python.json");
+        let ReloadOutcome::Invalid(problems) = reloader.apply_bytes(Trigger::Managed, python)
+        else {
+            panic!("a bound Python plugin must be refused")
+        };
+        let seen: Vec<(&str, &str)> = problems
+            .iter()
+            .map(|p| (p.code, p.pointer.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("CAPABILITY_UNAVAILABLE", "/spec/plugins/0"),
+                ("CAPABILITY_UNAVAILABLE", "/spec/plugins/1"),
+            ]
+        );
+        assert_eq!(reloader.active().generation, 1, "the active one is kept");
+        let last = reloader.last().unwrap();
+        assert_eq!((last.trigger.as_str(), last.result), ("managed", "invalid"));
+    }
+
+    #[test]
     fn invalid_bytes_and_listener_changes_keep_the_active_generation() {
         let reloader = Reloader::new_managed(parts(), Box::new(compile));
         assert!(matches!(
@@ -615,6 +647,17 @@ mod tests {
             reloader.apply_bytes(Trigger::Managed, &bytes(&other)),
             ReloadOutcome::Applied { .. }
         ));
+    }
+
+    #[test]
+    fn a_managed_reloader_refuses_a_file_reload() {
+        let reloader = Reloader::new_managed(parts(), Box::new(compile));
+        assert!(matches!(
+            reloader.reload(Trigger::Signal, true),
+            ReloadOutcome::Internal
+        ));
+        assert_eq!(reloader.active().generation, 1);
+        assert_eq!(reloader.last().unwrap().result, "internal");
     }
 
     #[test]

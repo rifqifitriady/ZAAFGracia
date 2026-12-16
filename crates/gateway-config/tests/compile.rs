@@ -1,8 +1,8 @@
 mod common;
 
 use gateway_config::{
-    AllowedOrigins, CompileContext, ConfigError, ForwardedHeader, PathRule, codes, compile_config,
-    parse_config,
+    AllowedOrigins, CompileContext, CompiledPathRewrite, CompiledPluginServer, ConfigError,
+    FailureMode, ForwardedHeader, PathRule, codes, compile_config, parse_config,
 };
 use serde_json::{Value, json};
 
@@ -40,6 +40,8 @@ fn compiles_every_shipped_example() {
         "gateway-jwt.json",
         "gateway-lua.json",
         "gateway-edge.json",
+        "gateway-versioning.json",
+        "gateway-python.json",
     ] {
         let path = format!(
             "{}/../../examples/standalone/{name}",
@@ -912,4 +914,720 @@ fn a_route_binds_at_most_one_cors_policy() {
     ]);
     doc["spec"]["routes"][0]["policy_ids"] = json!(["ip", "a"]);
     compile(&doc).unwrap();
+}
+
+// --- E1b: route filters --------------------------------------------------------
+
+fn with_filters(filters: Value) -> Value {
+    let mut doc = common::minimal();
+    doc["spec"]["routes"][0]["filters"] = filters;
+    doc
+}
+
+const F: &str = "/spec/routes/0/filters";
+const PATH_MESSAGE: &str = "must start with / and contain no ?, #, backslash, <, >, backtick, invalid percent-encoding or dot segment";
+const VALUE_MESSAGE: &str =
+    "header value must be visible ASCII, space or tab, without leading or trailing whitespace";
+const ONCE: &str = "a name may appear in only one operation of a modifier";
+
+#[test]
+fn filters_compile_onto_the_route_and_none_means_no_filters() {
+    assert!(
+        compile(&common::minimal()).unwrap().routes[0]
+            .filters
+            .is_none()
+    );
+    let doc = with_filters(json!([
+        { "type": "url_rewrite", "hostname": "Orders.Internal.",
+          "path": { "type": "replace_prefix_match", "value": "/orders/" } },
+        { "type": "request_header_modifier", "set": [{ "name": "x-a", "value": "1" }],
+          "add": [{ "name": "x-b", "value": "2" }], "remove": ["x-c"] },
+        { "type": "response_header_modifier", "remove": ["server"] },
+        { "type": "request_query_modifier", "set": [{ "name": "format", "value": "json" }],
+          "add": [{ "name": "v", "value": "2" }], "remove": ["debug"] },
+    ]));
+    let compiled = compile(&doc).unwrap();
+    let filters = compiled.routes[0].filters.as_ref().unwrap();
+    let rewrite = filters.rewrite.as_ref().unwrap();
+    assert_eq!(rewrite.hostname.as_deref(), Some("orders.internal"));
+    assert_eq!(
+        rewrite.path,
+        Some(CompiledPathRewrite::Prefix("/orders".into()))
+    );
+    let request = filters.request_headers.as_ref().unwrap();
+    assert_eq!(request.set, [("x-a".to_string(), "1".to_string())]);
+    assert_eq!(request.add, [("x-b".to_string(), "2".to_string())]);
+    assert_eq!(request.remove, ["x-c"]);
+    assert_eq!(
+        filters.response_headers.as_ref().unwrap().remove,
+        ["server"]
+    );
+    let query = filters.query.as_ref().unwrap();
+    assert_eq!(
+        (query.set.len(), query.add.len(), query.remove.len()),
+        (1, 1, 1)
+    );
+
+    let doc = with_filters(json!([
+        { "type": "url_rewrite", "path": { "type": "replace_full_path", "value": "/health" } }
+    ]));
+    let rewrite = compile(&doc).unwrap().routes[0]
+        .filters
+        .clone()
+        .unwrap()
+        .rewrite
+        .unwrap();
+    assert_eq!(rewrite.hostname, None);
+    assert_eq!(
+        rewrite.path,
+        Some(CompiledPathRewrite::FullPath("/health".into()))
+    );
+}
+
+#[test]
+fn a_filter_type_may_appear_once_per_route() {
+    let doc = with_filters(json!([
+        { "type": "request_header_modifier", "remove": ["x-a"] },
+        { "type": "url_rewrite", "hostname": "a.internal" },
+        { "type": "request_header_modifier", "remove": ["x-b"] },
+        { "type": "url_rewrite", "hostname": "b.internal" },
+    ]));
+    let once = "each filter type may appear once per route";
+    assert_eq!(
+        compile_problems(&doc),
+        [
+            invalid(&format!("{F}/2"), once),
+            invalid(&format!("{F}/3"), once)
+        ]
+    );
+}
+
+#[test]
+fn a_name_may_appear_in_one_operation_only() {
+    let doc = with_filters(json!([
+        { "type": "request_header_modifier",
+          "set": [{ "name": "x-a", "value": "1" }, { "name": "x-b", "value": "1" }],
+          "add": [{ "name": "x-a", "value": "2" }, { "name": "x-c", "value": "2" }],
+          "remove": ["x-b", "x-c", "x-d", "x-d"] },
+        { "type": "response_header_modifier",
+          "set": [{ "name": "x-a", "value": "1" }, { "name": "x-a", "value": "2" }] },
+        { "type": "request_query_modifier",
+          "add": [{ "name": "q", "value": "1" }], "remove": ["q"] },
+    ]));
+    assert_eq!(
+        compile_problems(&doc),
+        [
+            invalid(&format!("{F}/0/add/0/name"), ONCE),
+            invalid(&format!("{F}/0/remove/0"), ONCE),
+            invalid(&format!("{F}/0/remove/1"), ONCE),
+            invalid(&format!("{F}/0/remove/3"), ONCE),
+            invalid(&format!("{F}/1/set/1/name"), ONCE),
+            invalid(&format!("{F}/2/remove/0"), ONCE),
+        ]
+    );
+}
+
+#[test]
+fn header_values_are_visible_ascii_without_edge_whitespace() {
+    for good in [
+        "",
+        "a",
+        "a b",
+        "a\tb",
+        "text/html; charset=utf-8",
+        "\"quoted\"",
+        "~!@#$%^&*()",
+    ] {
+        let doc = with_filters(json!([
+            { "type": "response_header_modifier", "set": [{ "name": "x-a", "value": good }] }
+        ]));
+        compile(&doc).unwrap_or_else(|e| panic!("{good:?}: {e}"));
+    }
+    let bad = [
+        "a\r\nx-injected: 1",
+        "a\nb",
+        "a\rb",
+        "a\u{0}b",
+        "a\u{1}b",
+        "a\u{7f}b",
+        "é",
+        "a€b",
+        " lead",
+        "trail ",
+        "tab\t",
+        "\tlead",
+        " ",
+    ];
+    for value in bad {
+        for (kind, op) in [
+            ("request_header_modifier", "set"),
+            ("request_header_modifier", "add"),
+            ("response_header_modifier", "set"),
+            ("response_header_modifier", "add"),
+        ] {
+            let doc =
+                with_filters(json!([{ "type": kind, op: [{ "name": "x-a", "value": value }] }]));
+            assert_eq!(
+                compile_problems(&doc),
+                [invalid(&format!("{F}/0/{op}/0/value"), VALUE_MESSAGE)],
+                "{kind} {op} {value:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rewrite_path_and_hostname_rules() {
+    for good in [
+        "/",
+        "/orders",
+        "/api/v1/",
+        "/a%2Fb%3f",
+        "/a;b",
+        "/a.b/c..d",
+        "/~user/%7E",
+        "/a{b}|c^d[e]",
+    ] {
+        let doc = with_filters(json!([
+            { "type": "url_rewrite", "path": { "type": "replace_full_path", "value": good } }
+        ]));
+        compile(&doc).unwrap_or_else(|e| panic!("{good:?}: {e}"));
+    }
+    for bad in [
+        "orders",
+        "/a?b",
+        "/a#b",
+        "/a\\b",
+        "/a%zz",
+        "/a%2",
+        "/a%",
+        "/a/../b",
+        "/a/./b",
+        "/a/%2e%2E/b",
+        "/a/..;x/b",
+        "/a/..%3b/b",
+        "/a<b",
+        "/a>b",
+        "/a`b",
+        "/a b",
+        "/a\nb",
+        "/é",
+    ] {
+        let doc = with_filters(json!([
+            { "type": "url_rewrite", "path": { "type": "replace_full_path", "value": bad } }
+        ]));
+        assert_eq!(
+            compile_problems(&doc),
+            [invalid(&format!("{F}/0/path/value"), PATH_MESSAGE)],
+            "{bad:?}"
+        );
+    }
+    for (host, message) in [
+        (
+            "a.internal:8080",
+            "hostname must not include a port or be an IPv6 literal",
+        ),
+        ("*.internal", "wildcard hostnames are not supported"),
+        (
+            "bad host",
+            "hostname must be DNS labels of letters, digits and hyphens",
+        ),
+        (
+            "-a.internal",
+            "hostname must be DNS labels of letters, digits and hyphens",
+        ),
+    ] {
+        let doc = with_filters(json!([{ "type": "url_rewrite", "hostname": host }]));
+        assert_eq!(
+            compile_problems(&doc),
+            [invalid(&format!("{F}/0/hostname"), message)],
+            "{host}"
+        );
+    }
+}
+
+#[test]
+fn replace_prefix_match_needs_every_match_to_be_a_prefix() {
+    let mut doc = with_filters(json!([
+        { "type": "url_rewrite", "path": { "type": "replace_prefix_match", "value": "/orders" } }
+    ]));
+    compile(&doc).unwrap();
+    doc["spec"]["routes"][0]["matches"] = json!([
+        { "path": { "type": "PathPrefix", "value": "/api" }, "methods": ["GET"] },
+        { "path": { "type": "Exact", "value": "/api/health" }, "methods": ["GET"] },
+    ]);
+    assert_eq!(
+        compile_problems(&doc),
+        [invalid(
+            &format!("{F}/0/path/type"),
+            "replace_prefix_match needs every match of the route to be a PathPrefix match"
+        )]
+    );
+    doc["spec"]["routes"][0]["filters"][0]["path"]["type"] = json!("replace_full_path");
+    compile(&doc).unwrap();
+}
+
+#[test]
+fn a_modifier_may_change_at_most_16_kib() {
+    let op = |name: &str, len: usize| json!({ "name": name, "value": "v".repeat(len) });
+    // 4 x (3 + 4093) bytes is exactly 16384.
+    let at_limit = json!({
+        "type": "request_header_modifier",
+        "set": [op("x-a", 4093), op("x-b", 4093), op("x-c", 4093), op("x-d", 4093)]
+    });
+    compile(&with_filters(json!([at_limit]))).unwrap();
+    // Names of `remove` count too: the same four operations plus one byte more.
+    assert_eq!(
+        compile_problems(&with_filters(json!([{
+            "type": "response_header_modifier",
+            "set": [op("x-a", 4093), op("x-b", 4093), op("x-c", 4093), op("x-d", 4092)],
+            "remove": ["x-ee"]
+        }]))),
+        [invalid(
+            &format!("{F}/0"),
+            "header changes are too large in total"
+        )]
+    );
+    // 16 query changes of 1147 bytes are 18352 bytes.
+    let changes: Vec<Value> = (0..16)
+        .map(
+            |i| json!({ "name": format!("q{i:02}{}", "n".repeat(120)), "value": "v".repeat(1024) }),
+        )
+        .collect();
+    assert_eq!(
+        compile_problems(&with_filters(
+            json!([{ "type": "request_query_modifier", "add": changes }])
+        )),
+        [invalid(
+            &format!("{F}/0"),
+            "query changes are too large in total"
+        )]
+    );
+}
+
+// --- C4a: plugin servers and Python plugins ----------------------------------
+
+fn python_entry(id: &str, owned: &[&str]) -> Value {
+    json!({
+        "id": id,
+        "kind": "python",
+        "server": "enrich",
+        "plugin": id,
+        "config": { "default_tier": "free" },
+        "owned_headers": owned
+    })
+}
+
+fn python_doc(entries: &[Value]) -> Value {
+    let mut doc = common::minimal();
+    doc["spec"]["plugins"] = json!(entries);
+    doc["spec"]["plugin_servers"] =
+        json!([{ "id": "enrich", "socket_path": "/run/gateway-plugin/enrich.sock" }]);
+    doc["spec"]["routes"][0]["plugin_ids"] =
+        json!(entries.iter().map(|e| e["id"].clone()).collect::<Vec<_>>());
+    doc
+}
+
+fn conflict(pointer: &str) -> (&'static str, String, String) {
+    (
+        codes::CONFLICTING_PLUGINS,
+        pointer.to_string(),
+        "another plugin bound to the same route already owns this header".to_string(),
+    )
+}
+
+#[test]
+fn plugin_server_defaults_are_resolved() {
+    let compiled = compile(&python_doc(&[python_entry("tier", &["x-tier"])])).unwrap();
+    assert_eq!(
+        compiled.plugin_servers,
+        [CompiledPluginServer {
+            id: "enrich".into(),
+            socket_path: "/run/gateway-plugin/enrich.sock".into(),
+            max_in_flight: 64,
+            queue_capacity: 128,
+            queue_timeout_ms: 5,
+            max_request_bytes: 32768,
+            max_response_bytes: 16384,
+            connect_timeout_ms: 200,
+            circuit_failure_threshold: 5,
+            circuit_open_ms: 10000,
+            peer_uid: None,
+        }]
+    );
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    doc["spec"]["plugin_servers"][0] = json!({
+        "id": "enrich",
+        "socket_path": "/run/gateway-plugin/enrich.sock",
+        "max_in_flight": 1,
+        "queue_capacity": 0,
+        "queue_timeout_ms": 9,
+        "max_request_bytes": 2048,
+        "max_response_bytes": 512,
+        "connect_timeout_ms": 11,
+        "circuit": { "failure_threshold": 2, "open_ms": 300 },
+        "peer_uid": 996
+    });
+    let server = &compile(&doc).unwrap().plugin_servers[0];
+    assert_eq!(
+        (
+            server.max_in_flight,
+            server.queue_capacity,
+            server.queue_timeout_ms,
+            server.max_request_bytes,
+            server.max_response_bytes,
+            server.connect_timeout_ms,
+            server.circuit_failure_threshold,
+            server.circuit_open_ms,
+            server.peer_uid
+        ),
+        (1, 0, 9, 2048, 512, 11, 2, 300, Some(996))
+    );
+}
+
+#[test]
+fn python_plugin_defaults_and_lookups() {
+    let mut entry = python_entry("tier", &["x-tier", "x-plan"]);
+    entry["input_headers"] = json!(["x-api-key-id"]);
+    let compiled = compile(&python_doc(&[entry])).unwrap();
+    let plugin = compiled.python_plugin("tier").unwrap();
+    assert_eq!(plugin.server, "enrich");
+    assert_eq!(plugin.server_index, 0);
+    assert_eq!(plugin.plugin, "tier");
+    assert_eq!(plugin.config_json, br#"{"default_tier":"free"}"#);
+    assert_eq!(plugin.input_headers, ["x-api-key-id"]);
+    assert_eq!(plugin.owned_headers, ["x-tier", "x-plan"]);
+    assert_eq!(
+        (plugin.deadline_ms, plugin.failure_mode, plugin.allow_reject),
+        (20, FailureMode::Closed, false)
+    );
+    assert_eq!(compiled.plugin_server("enrich").unwrap().id, "enrich");
+    assert!(compiled.python_plugin("nope").is_none());
+    assert!(compiled.plugin_server("nope").is_none());
+    assert_eq!(compiled.routes[0].plugin_ids, ["tier"]);
+}
+
+#[test]
+fn a_lua_only_document_has_no_python_state() {
+    let compiled = compile(&common::minimal()).unwrap();
+    assert!(compiled.plugin_servers.is_empty());
+    assert!(compiled.python_plugins.is_empty());
+}
+
+#[test]
+fn the_worst_case_request_counts_path_config_and_each_input_header() {
+    let mut entry = python_entry("tier", &["x-tier"]);
+    entry["input_headers"] = json!(["x-api-key-id", "x-a"]);
+    let compiled = compile(&python_doc(&[entry])).unwrap();
+    let plugin = compiled.python_plugin("tier").unwrap();
+    assert_eq!(
+        plugin.worst_case_request_bytes(),
+        4096 + plugin.config_json.len() + (12 + 4096) + (3 + 4096)
+    );
+    let bare = compile(&python_doc(&[python_entry("tier", &["x-tier"])])).unwrap();
+    assert_eq!(
+        bare.python_plugin("tier")
+            .unwrap()
+            .worst_case_request_bytes(),
+        4096 + bare.python_plugin("tier").unwrap().config_json.len()
+    );
+}
+
+#[test]
+fn plugin_root_and_executor_are_required_only_when_a_lua_entry_exists() {
+    // Python entries alone need neither.
+    compile(&python_doc(&[python_entry("tier", &["x-tier"])])).unwrap();
+    // One Lua entry brings the requirement back, even beside Python ones.
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    doc["spec"]["plugins"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "id": "lua-one", "bundle": "add-header", "config": {} }));
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [
+            (codes::MISSING_DEPENDENCY, "/spec/plugin_root".to_string()),
+            (codes::MISSING_DEPENDENCY, "/spec/lua_executor".to_string()),
+        ]
+    );
+    assert_eq!(
+        compile_problems(&doc)[0].2,
+        "required when Lua plugins are configured"
+    );
+    doc["spec"]["plugin_root"] = json!("/etc/gateway/plugins");
+    doc["spec"]["lua_executor"] =
+        json!({ "threads": 1, "queue_capacity": 8, "queue_timeout_ms": 5 });
+    compile(&doc).unwrap();
+}
+
+#[test]
+fn references_are_checked() {
+    // A server that does not exist.
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    doc["spec"]["plugins"][0]["server"] = json!("missing");
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [(
+            codes::UNKNOWN_REFERENCE,
+            "/spec/plugins/0/server".to_string()
+        )]
+    );
+    assert_eq!(
+        compile_problems(&doc)[0].2,
+        "refers to a plugin server that does not exist"
+    );
+
+    // Two servers with one id, and with one socket path.
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    let server = doc["spec"]["plugin_servers"][0].clone();
+    doc["spec"]["plugin_servers"]
+        .as_array_mut()
+        .unwrap()
+        .push(server);
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [
+            (codes::DUPLICATE_ID, "/spec/plugin_servers/1/id".to_string()),
+            (
+                codes::ADDRESS_CONFLICT,
+                "/spec/plugin_servers/1/socket_path".to_string()
+            ),
+        ]
+    );
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    doc["spec"]["plugin_servers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": "other", "socket_path": "/run/gateway-plugin/enrich.sock"
+        }));
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [(
+            codes::ADDRESS_CONFLICT,
+            "/spec/plugin_servers/1/socket_path".to_string()
+        )]
+    );
+
+    // One plugin id across the two kinds, and a route that binds one twice.
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    doc["spec"]["plugins"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "id": "tier", "bundle": "add-header", "config": {} }));
+    doc["spec"]["plugin_root"] = json!("/etc/gateway/plugins");
+    doc["spec"]["lua_executor"] =
+        json!({ "threads": 1, "queue_capacity": 8, "queue_timeout_ms": 5 });
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [(codes::DUPLICATE_ID, "/spec/plugins/1/id".to_string())]
+    );
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    doc["spec"]["routes"][0]["plugin_ids"] = json!(["tier", "tier"]);
+    assert_eq!(
+        codes_and_pointers(compile(&doc).unwrap_err()),
+        [(
+            codes::DUPLICATE_REFERENCE,
+            "/spec/routes/0/plugin_ids/1".to_string()
+        )]
+    );
+}
+
+#[test]
+fn a_plugin_server_cannot_use_the_admin_socket() {
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    let admin = doc["spec"]["admin"]["socket_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    doc["spec"]["plugin_servers"][0]["socket_path"] = json!(admin);
+    let problems = compile(&doc).unwrap_err().problems;
+    assert_eq!(
+        problems
+            .iter()
+            .map(|p| (p.code, p.pointer.as_str(), p.message.as_str()))
+            .collect::<Vec<_>>(),
+        [(
+            codes::ADDRESS_CONFLICT,
+            "/spec/plugin_servers/0/socket_path",
+            "the admin API already uses this socket path"
+        )]
+    );
+    // The message names the rule, not the path.
+    assert!(problems.iter().all(|p| !p.message.contains(&admin)));
+}
+#[test]
+fn credential_headers_are_never_inputs_and_protected_headers_are_never_owned() {
+    for name in ["authorization", "proxy-authorization", "cookie"] {
+        let mut entry = python_entry("tier", &["x-tier"]);
+        entry["input_headers"] = json!(["x-ok", name]);
+        assert_eq!(
+            compile_problems(&python_doc(&[entry])),
+            [invalid(
+                "/spec/plugins/0/input_headers/1",
+                "credentials are never sent to a plugin"
+            )],
+            "{name}"
+        );
+    }
+    // Other protected names may be read: only credentials are refused as input.
+    let mut entry = python_entry("tier", &["x-tier"]);
+    entry["input_headers"] = json!(["host", "x-forwarded-for", "forwarded"]);
+    compile(&python_doc(&[entry])).unwrap();
+
+    for name in [
+        "host",
+        "content-length",
+        "authorization",
+        "cookie",
+        "forwarded",
+        "x-real-ip",
+        "x-request-id",
+        "x-forwarded-for",
+        "x-forwarded-anything",
+    ] {
+        assert_eq!(
+            compile_problems(&python_doc(&[python_entry("tier", &["x-tier", name])])),
+            [invalid(
+                "/spec/plugins/0/owned_headers/1",
+                "is managed by the gateway and cannot be set by a plugin"
+            )],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn every_problem_pointer_uses_the_index_in_spec_plugins_not_a_python_only_index() {
+    // A Lua entry first: each Python entry sits one place after its
+    // Python-only index.
+    let lua = json!({ "id": "lua-first", "bundle": "add-header", "config": {} });
+    let mut shared_a = python_entry("a", &["x-a", "x-shared"]);
+    shared_a["input_headers"] = json!(["cookie"]);
+    let shared_b = python_entry("b", &["x-b", "x-shared"]);
+    let mut missing = python_entry("missing", &["x-m"]);
+    missing["server"] = json!("nope");
+    let mut bad_mode = python_entry("bad-mode", &["x-bad"]);
+    bad_mode["failure_mode"] = json!("open");
+    bad_mode["allow_reject"] = json!(true);
+    let mut bad_name = python_entry("bad-name", &["x-d"]);
+    bad_name["input_headers"] = json!(["*"]);
+
+    let mut doc = python_doc(&[lua.clone(), shared_a, shared_b, missing]);
+    doc["spec"]["plugin_root"] = json!("/etc/gateway/plugins");
+    doc["spec"]["lua_executor"] =
+        json!({ "threads": 1, "queue_capacity": 8, "queue_timeout_ms": 5 });
+    let pointers: Vec<String> = compile_problems(&doc).into_iter().map(|p| p.1).collect();
+    assert_eq!(
+        pointers,
+        [
+            // Python-only indexes would read 0, 1 and 2.
+            "/spec/plugins/1/input_headers/0",
+            "/spec/plugins/3/server",
+            "/spec/plugins/2/owned_headers/1",
+        ]
+    );
+
+    // A fail-open plugin that may reject, and a structure problem (a stage of
+    // its own), use the same index.
+    let mut doc = python_doc(&[lua.clone(), python_entry("ok", &["x-ok"]), bad_mode]);
+    doc["spec"]["plugin_root"] = json!("/etc/gateway/plugins");
+    doc["spec"]["lua_executor"] =
+        json!({ "threads": 1, "queue_capacity": 8, "queue_timeout_ms": 5 });
+    let pointers: Vec<String> = compile_problems(&doc).into_iter().map(|p| p.1).collect();
+    assert_eq!(pointers, ["/spec/plugins/2/failure_mode"]);
+    let mut doc = python_doc(&[lua, python_entry("ok", &["x-ok"]), bad_name]);
+    doc["spec"]["plugin_root"] = json!("/etc/gateway/plugins");
+    doc["spec"]["lua_executor"] =
+        json!({ "threads": 1, "queue_capacity": 8, "queue_timeout_ms": 5 });
+    let error = parse_config(&common::bytes(&doc)).unwrap_err();
+    let pointers: Vec<String> = error.problems.into_iter().map(|p| p.pointer).collect();
+    assert_eq!(pointers, ["/spec/plugins/2/input_headers/0"]);
+}
+
+#[test]
+fn fail_open_is_for_plugins_that_cannot_reject() {
+    let with = |mode: Option<&str>, reject: Option<bool>| {
+        let mut entry = python_entry("tier", &["x-tier"]);
+        if let Some(mode) = mode {
+            entry["failure_mode"] = json!(mode);
+        }
+        if let Some(reject) = reject {
+            entry["allow_reject"] = json!(reject);
+        }
+        python_doc(&[entry])
+    };
+    assert_eq!(
+        compile_problems(&with(Some("open"), Some(true))),
+        [invalid(
+            "/spec/plugins/0/failure_mode",
+            "a plugin that may reject cannot be fail-open; set allow_reject to false"
+        )]
+    );
+    for (mode, reject) in [
+        (Some("closed"), Some(true)),
+        (Some("open"), Some(false)),
+        (Some("open"), None),
+        (None, Some(true)),
+        (None, None),
+    ] {
+        compile(&with(mode, reject)).unwrap_or_else(|e| panic!("{mode:?} {reject:?}: {e}"));
+    }
+    let open = compile(&with(Some("open"), None)).unwrap();
+    assert_eq!(
+        open.python_plugin("tier").unwrap().failure_mode,
+        FailureMode::Open
+    );
+    let rejecting = compile(&with(None, Some(true))).unwrap();
+    assert!(rejecting.python_plugin("tier").unwrap().allow_reject);
+}
+
+#[test]
+fn two_plugins_on_one_route_may_not_own_the_same_header() {
+    let a = python_entry("a", &["x-a", "x-shared"]);
+    let b = python_entry("b", &["x-b", "x-shared"]);
+    // The later binding of the route is the one reported.
+    let doc = python_doc(&[a.clone(), b.clone()]);
+    assert_eq!(
+        compile_problems(&doc),
+        [conflict("/spec/plugins/1/owned_headers/1")]
+    );
+    // Order is the route's, not the document's.
+    let mut reversed = python_doc(&[a.clone(), b.clone()]);
+    reversed["spec"]["routes"][0]["plugin_ids"] = json!(["b", "a"]);
+    assert_eq!(
+        compile_problems(&reversed),
+        [conflict("/spec/plugins/0/owned_headers/1")]
+    );
+    // Two routes reaching the same pair report it once.
+    let mut two_routes = python_doc(&[a.clone(), b.clone()]);
+    let mut second = two_routes["spec"]["routes"][0].clone();
+    second["id"] = json!("second");
+    second["matches"][0]["path"]["value"] = json!("/other");
+    two_routes["spec"]["routes"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    assert_eq!(
+        compile_problems(&two_routes),
+        [conflict("/spec/plugins/1/owned_headers/1")]
+    );
+    // The same pair on different routes is fine.
+    let mut apart = python_doc(&[a.clone(), b.clone()]);
+    apart["spec"]["routes"][0]["plugin_ids"] = json!(["a"]);
+    let mut other = apart["spec"]["routes"][0].clone();
+    other["id"] = json!("other");
+    other["matches"][0]["path"]["value"] = json!("/other");
+    other["plugin_ids"] = json!(["b"]);
+    apart["spec"]["routes"].as_array_mut().unwrap().push(other);
+    compile(&apart).unwrap();
+    // Unbound entries do not conflict, and distinct headers never do.
+    let mut unbound = python_doc(&[a, b]);
+    unbound["spec"]["routes"][0]["plugin_ids"] = json!(["a"]);
+    compile(&unbound).unwrap();
+    compile(&python_doc(&[
+        python_entry("a", &["x-a"]),
+        python_entry("b", &["x-b"]),
+    ]))
+    .unwrap();
 }

@@ -228,7 +228,9 @@ def test_mixed_capabilities(
     node = start_node()
     lacking = fake_nodes("edge-2", capabilities=("routing", "managed", "reload"))
     wait_for(lambda: cp.nodes(set_id)["summary"]["connected"] == 2, 15, "two connected nodes")
-    assert set(NAMES) <= set(node.status()["capabilities"])
+    # gatewayd lists `python_plugins` from C4b on (the runtime client); C4b deletes this subtraction and the next assertion.
+    assert set(NAMES) - {"python_plugins"} <= set(node.status()["capabilities"])
+    assert "python_plugins" not in node.status()["capabilities"]
     port = free_port()
     lua = json.loads((REPO / "examples" / "standalone" / "gateway-lua.json").read_text())
     config = document(port, node.socket, [backend("echo-a", echo("echo-a").address)])

@@ -3,10 +3,14 @@
 /// Longest path written to the access log, in bytes.
 pub const MAX_LOGGED_PATH_BYTES: usize = 512;
 
-/// The path as logged: never the query (callers pass `Uri::path`), cut at
-/// `MAX_LOGGED_PATH_BYTES` on a character boundary. Returns the logged text
-/// and whether it was cut.
+/// The path as logged: never the query, cut at `MAX_LOGGED_PATH_BYTES` on a
+/// character boundary. Returns the logged text and whether it was cut.
+///
+/// Callers pass `Uri::path`, which never holds a `?` (an encoded one is
+/// `%3F`), so the cut at the first `?` changes nothing for them; it is the
+/// guard that keeps a path-and-query passed by mistake out of the log.
 pub fn log_path(path: &str) -> (&str, bool) {
+    let path = path.split('?').next().unwrap_or(path);
     if path.len() <= MAX_LOGGED_PATH_BYTES {
         return (path, false);
     }

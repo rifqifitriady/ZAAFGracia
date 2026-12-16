@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Route } from '../../contract/native-config';
 import { loadExampleConfig } from '../../draft/example';
 import { checkSchema } from '../../schema/schemaCheck';
+import { blankFiltersForm } from './filtersForm';
 import { draftWithRoute, fieldForPointer, fromForm, isWholeNumber, newRoute, toForm, type RouteForm } from './routeForm';
 
 const config = loadExampleConfig();
@@ -63,5 +64,31 @@ describe('routeForm', () => {
     expect(fromForm({ ...toForm(echo), weight: '1.5' }, echo).action.backend_refs[0]!.weight).toBe(
       echo.action.backend_refs[0]!.weight,
     );
+  });
+  it('never writes a filters key for a route without filters, and drops it when the last change is removed', () => {
+    expect('filters' in fromForm(toForm(echo), echo)).toBe(false);
+    const withFilters: Route = {
+      ...echo,
+      filters: [{ type: 'url_rewrite', hostname: 'orders.internal' }],
+    };
+    const form = toForm(withFilters);
+    expect(form.filters.hostname).toBe('orders.internal');
+    expect(fromForm(form, withFilters)).toEqual(withFilters);
+    const cleared = fromForm({ ...form, filters: blankFiltersForm() }, withFilters);
+    expect('filters' in cleared).toBe(false);
+  });
+
+  it('writes the filters the form describes', () => {
+    const form: RouteForm = {
+      ...toForm(echo),
+      filters: { ...blankFiltersForm(), rewrite: true, pathMode: 'prefix', pathValue: '/orders' },
+    };
+    expect(fromForm(form, echo).filters).toEqual([
+      { type: 'url_rewrite', path: { type: 'replace_prefix_match', value: '/orders' } },
+    ]);
+  });
+
+  it('maps a pointer under filters to the filters field', () => {
+    expect(fieldForPointer('/spec/routes/0', '/spec/routes/0/filters/1/set/0/name')).toBe('filters');
   });
 });

@@ -23,6 +23,10 @@ defs.policy.oneOf[3].title = 'CorsPolicy';
 // "allow, deny or both" is an anyOf, like health's below: enforced by Ajv and Rust,
 // left out of the generated type so IpAccessPolicy stays a plain interface.
 delete defs.policy.oneOf[2].anyOf;
+// A plugin is a Lua bundle or a Python plugin server entry, told apart by `kind`.
+defs.plugin.oneOf[0].title = 'LuaPlugin';
+defs.plugin.oneOf[1].title = 'PythonPlugin';
+defs.pluginServer.properties.circuit.title = 'PluginCircuit';
 defs.backend.properties.endpoints.items.title = 'Endpoint';
 defs.backend.properties.tls.title = 'BackendTls';
 defs.backend.properties.health.title = 'BackendHealth';
@@ -39,6 +43,27 @@ defs.route.properties.matches.items.title = 'RouteMatch';
 defs.route.properties.matches.items.properties.path.title = 'PathMatch';
 defs.route.properties.matches.items.properties.headers.items.title = 'HeaderMatch';
 defs.route.properties.matches.items.properties.query_params.items.title = 'QueryParamMatch';
+defs.routeFilter.title = 'RouteFilter';
+// A filter is a oneOf; each branch needs a name of its own. "Some operation is present" is an
+// anyOf of required clauses, enforced by Ajv and Rust and left out of the generated types, like
+// the health and ip_access ones above.
+const filterBranches = defs.routeFilter.oneOf;
+filterBranches[0].title = 'UrlRewriteFilter';
+filterBranches[0].properties.path.title = 'PathRewrite';
+filterBranches[1].title = 'RequestHeaderModifier';
+filterBranches[2].title = 'ResponseHeaderModifier';
+filterBranches[3].title = 'QueryModifier';
+for (const branch of filterBranches) delete branch.anyOf;
+// maxItems would make json-schema-to-typescript write every length from 0 to 16 as a tuple.
+// Ajv (schemaCheck.ts) and Rust enforce the bounds; the types use plain arrays.
+delete defs.route.properties.filters.maxItems;
+for (const branch of filterBranches.slice(1)) {
+  for (const list of ['set', 'add', 'remove']) delete branch.properties[list].maxItems;
+}
+defs.requestHeaderChange.title = 'RequestHeaderChange';
+defs.responseHeaderChange.title = 'ResponseHeaderChange';
+defs.queryChange.title = 'QueryChange';
+defs.headerValue.title = 'HeaderValue';
 defs.route.properties.action.title = 'ForwardAction';
 defs.route.properties.action.properties.backend_refs.items.title = 'BackendRef';
 

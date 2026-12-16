@@ -1,4 +1,7 @@
-use gateway_config::{PreflightDecision, Problem, RequestMeta, select_preflight, select_route};
+use gateway_config::{
+    CompiledConfig, CompiledRoute, FailureMode, Operations, PreflightDecision, Problem,
+    RequestMeta, has_dot_segment, select_preflight, select_route_match,
+};
 use serde_json::{Value, json};
 
 use crate::cli::{ExplainArgs, Output};
@@ -33,9 +36,16 @@ pub fn run(args: &ExplainArgs) -> u8 {
     // A CORS preflight is routed with its Access-Control-Request-Method,
     // exactly as at runtime (E1 spec §3.4); anything else as given.
     let preflight = select_preflight(&config, &request);
-    let route = match &preflight {
-        Some(preflight) => Some(preflight.route),
-        None => select_route(&config, &request),
+    let selected = match &preflight {
+        Some(preflight) => Some((preflight.route, 0)),
+        None => select_route_match(&config, &request),
+    };
+    let route = selected.map(|(route, _)| route);
+    // What the route's filters do to the request (E1b); a preflight is
+    // answered by the gateway and never forwarded, so it has none.
+    let rewrite = match (&preflight, selected) {
+        (None, Some((route, index))) => rewrite_block(route, index, &request),
+        _ => None,
     };
     let cors_preflight = preflight.as_ref().map(|p| match &p.decision {
         PreflightDecision::Allowed { .. } => json!({
@@ -62,9 +72,13 @@ pub fn run(args: &ExplainArgs) -> u8 {
                 },
                 "policy_ids": route.policy_ids,
                 "plugin_ids": route.plugin_ids,
+                "plugins": plugins_json(&config, route),
                 });
                 if let Some(cors_preflight) = cors_preflight {
                     body["cors_preflight"] = cors_preflight;
+                }
+                if let Some(rewrite) = &rewrite {
+                    body["rewrite"] = rewrite.json();
                 }
                 body
             }
@@ -102,6 +116,20 @@ pub fn run(args: &ExplainArgs) -> u8 {
                         ),
                     }
                 }
+                if let Some(rewrite) = &rewrite {
+                    println!(
+                        "rewrite: {} -> {}",
+                        rewrite.original_target, rewrite.effective_target
+                    );
+                    if let Some(host) = &rewrite.effective_host {
+                        println!("rewrite host: {host}");
+                    }
+                }
+                for plugin in &route.plugin_ids {
+                    if let Some(line) = plugin_line(&config, plugin) {
+                        println!("{line}");
+                    }
+                }
                 println!("static routing only: policies and plugins were not evaluated");
             }
             None => println!(
@@ -111,6 +139,136 @@ pub fn run(args: &ExplainArgs) -> u8 {
         },
     }
     exit::OK
+}
+
+/// One entry per plugin the route binds, in `plugin_ids` order. Python
+/// entries show their defaults resolved; nothing here calls a plugin.
+fn plugins_json(config: &CompiledConfig, route: &CompiledRoute) -> Vec<Value> {
+    route
+        .plugin_ids
+        .iter()
+        .filter_map(|id| {
+            if let Some(plugin) = config.python_plugin(id) {
+                return Some(json!({
+                    "id": plugin.id,
+                    "kind": "python",
+                    "server": plugin.server,
+                    "plugin": plugin.plugin,
+                    "failure_mode": failure_mode_name(plugin.failure_mode),
+                    "deadline_ms": plugin.deadline_ms,
+                    "allow_reject": plugin.allow_reject,
+                }));
+            }
+            let lua = config
+                .native
+                .spec
+                .plugins
+                .iter()
+                .find(|p| p.id() == id)
+                .and_then(|p| p.as_lua());
+            // Compilation guarantees a bound id is a Python or a Lua plugin; never drop one silently.
+            debug_assert!(
+                lua.is_some(),
+                "route binds plugin `{id}`, which is neither Python nor Lua"
+            );
+            let lua = lua?;
+            Some(json!({ "id": lua.id, "kind": "lua", "bundle": lua.bundle }))
+        })
+        .collect()
+}
+
+fn plugin_line(config: &CompiledConfig, id: &str) -> Option<String> {
+    let plugin = config.python_plugin(id)?;
+    Some(format!(
+        "plugin `{}`: Python `{}` on server `{}` (fail {}, deadline {} ms)",
+        plugin.id,
+        plugin.plugin,
+        plugin.server,
+        failure_mode_name(plugin.failure_mode),
+        plugin.deadline_ms
+    ))
+}
+
+fn failure_mode_name(mode: FailureMode) -> &'static str {
+    match mode {
+        FailureMode::Closed => "closed",
+        FailureMode::Open => "open",
+    }
+}
+
+/// The `rewrite` block of the explain output (E1 spec §10.2): targets
+/// include the query, so the query modifier is visible.
+struct Rewrite {
+    original_target: String,
+    effective_target: String,
+    effective_host: Option<String>,
+    request_headers: Option<Value>,
+    response_headers: Option<Value>,
+}
+
+impl Rewrite {
+    fn json(&self) -> Value {
+        json!({
+            "original_target": self.original_target,
+            "effective_target": self.effective_target,
+            "effective_host": self.effective_host,
+            "request_headers": self.request_headers,
+            "response_headers": self.response_headers,
+        })
+    }
+}
+
+fn rewrite_block(
+    route: &CompiledRoute,
+    match_index: usize,
+    request: &RequestMeta,
+) -> Option<Rewrite> {
+    let filters = route.filters.as_ref()?;
+    // The proxy refuses a dot segment (400) and a target it cannot parse
+    // before it routes; describing a rewrite of one would show a request
+    // that is never forwarded, with an effective path that has a dot segment.
+    if has_dot_segment(request.path()) || !forwardable(request) {
+        return None;
+    }
+    let effective = filters.effective(
+        &route.matches[match_index].path,
+        request.path(),
+        request.query(),
+    );
+    let original_target = match request.query() {
+        Some(query) => format!("{}?{query}", request.path()),
+        None => request.path().to_string(),
+    };
+    Some(Rewrite {
+        original_target,
+        effective_target: effective.target(),
+        effective_host: effective.host,
+        request_headers: filters.request_headers.as_ref().map(operations_json),
+        response_headers: filters.response_headers.as_ref().map(operations_json),
+    })
+}
+
+/// Whether the path and query are visible ASCII without `#`: what the proxy
+/// can put in a request target.
+fn forwardable(request: &RequestMeta) -> bool {
+    let visible = |text: &str| {
+        text.bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && b != b'#')
+    };
+    visible(request.path()) && request.query().is_none_or(visible)
+}
+
+fn operations_json(operations: &Operations) -> Value {
+    let pairs = |list: &[(String, String)]| -> Vec<Value> {
+        list.iter()
+            .map(|(name, value)| json!({ "name": name, "value": value }))
+            .collect()
+    };
+    json!({
+        "set": pairs(&operations.set),
+        "add": pairs(&operations.add),
+        "remove": operations.remove,
+    })
 }
 
 fn build_request(args: &ExplainArgs) -> Result<RequestMeta, Problem> {

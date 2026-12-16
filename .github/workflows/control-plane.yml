@@ -15,6 +15,7 @@ on:
       - "contracts/config/**"
       - "examples/standalone/**"
       - "tests/integration/**"
+      - "deploy/vm/**"
       - ".github/workflows/control-plane.yml"
   pull_request:
     paths:
@@ -29,6 +30,7 @@ on:
       - "contracts/config/**"
       - "examples/standalone/**"
       - "tests/integration/**"
+      - "deploy/vm/**"
       - ".github/workflows/control-plane.yml"
   workflow_dispatch:
 
@@ -114,15 +116,16 @@ jobs:
           GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres password=CI_DB_PASSWORD dbname=postgres"
           ZAAF_GATEWAYD: ${{ github.workspace }}/target/release/gatewayd
         run: .venv/bin/python -m pytest -q
-      - name: End-to-end distribution tests (real gatewayd --managed, Admin API, distributor)
+      - name: End-to-end managed-mode tests (real gatewayd --managed, Admin API, distributor)
         env:
           GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres password=CI_DB_PASSWORD dbname=postgres"
           GATEWAYD_BIN: ${{ github.workspace }}/target/release/gatewayd
           # A failed test copies its node, Admin API and distributor logs here (control_plane.py).
           ZAAF_E2E_LOGS: ${{ runner.temp }}/e2e-logs
         run: |
-          python/control-plane/.venv/bin/python -m pip install --disable-pip-version-check -r tests/integration/requirements.txt
-          python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py
+          python/control-plane/.venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r tests/integration/requirements.lock
+          python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py \
+            tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py
       - name: Upload end-to-end logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

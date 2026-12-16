@@ -57,12 +57,20 @@ message Snapshot {
   string payload_format = 3;
   bytes runtime_config_json = 4;
   repeated string required_capabilities = 5;
+  // Unused until E2 (control-plane secret bundles). Nodes NACK a non-empty
+  // list with SECRETS_UNSUPPORTED. Listener and upstream TLS material is
+  // operator-mounted files named in the payload.
   repeated SecretMaterial secrets = 6;
-  // Zero means no route-snapshot TTL only if an operator explicitly allows it.
+  // Staleness limit of this revision, stored with it at publish time and
+  // outside payload_sha256. 0 (the default): no limit, a disconnected node
+  // keeps serving its active config. N > 0 (at least 1800): N seconds after
+  // the last message the node received from the control plane, it answers
+  // 503 config_stale and reports not ready, until a message arrives.
   uint64 max_stale_seconds = 7;
   string minimum_runtime_version = 8;
 }
 
+// Reserved for E2; never sent before it.
 message SecretMaterial {
   string secret_id = 1;
   string version = 2;

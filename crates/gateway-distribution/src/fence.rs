@@ -1,5 +1,6 @@
-//! Fencing (spec §6): what a node does with a verified snapshot given its
-//! active revision. The active revision lives in memory only (C3 persists it).
+//! Fencing (C2 spec §6, C3 spec §10.3): what a node does with a verified
+//! snapshot given its floor F (the active revision, or after a restart the
+//! intact cache's revision) and whether a revision of this process serves.
 
 use crate::envelope::RevisionKey;
 
@@ -12,30 +13,41 @@ pub const GENERATION_CONFLICT: &str = "GENERATION_CONFLICT";
 pub enum Fence {
     /// Go on to the capability check and the pipeline.
     Accept,
-    /// Same revision as the active one: ACK it without re-applying.
+    /// Row 2a: accept a snapshot from another source while nothing serves
+    /// (a moved node); log `source_changed`, the cache can no longer serve.
+    Moved,
+    /// Same revision as the serving one: ACK it without re-applying.
     Duplicate,
-    /// NACK with this code; the active revision stays.
+    /// NACK with this code; the floor stays.
     Reject(&'static str),
 }
 
-/// The §6 table, row by row.
-pub fn decide(active: Option<&RevisionKey>, incoming: &RevisionKey) -> Fence {
-    let Some(active) = active else {
+/// The §10.3 table, row by row.
+pub fn decide(floor: Option<&RevisionKey>, serving: bool, incoming: &RevisionKey) -> Fence {
+    let Some(floor) = floor else {
         return Fence::Accept; // 1
     };
-    if incoming.source_id != active.source_id {
-        return Fence::Reject(SOURCE_CHANGED); // 2
+    if incoming.source_id != floor.source_id {
+        return if serving {
+            Fence::Reject(SOURCE_CHANGED) // 2b
+        } else {
+            Fence::Moved // 2a
+        };
     }
-    if incoming.epoch < active.epoch {
+    if incoming.epoch < floor.epoch {
         return Fence::Reject(EPOCH_STALE); // 3
     }
-    if incoming.epoch > active.epoch {
+    if incoming.epoch > floor.epoch {
         return Fence::Accept; // 4
     }
-    match incoming.generation.cmp(&active.generation) {
+    match incoming.generation.cmp(&floor.generation) {
         std::cmp::Ordering::Less => Fence::Reject(GENERATION_STALE), // 5
-        std::cmp::Ordering::Equal if incoming.payload_sha256 == active.payload_sha256 => {
-            Fence::Duplicate // 6
+        std::cmp::Ordering::Equal if incoming.payload_sha256 == floor.payload_sha256 => {
+            if serving {
+                Fence::Duplicate // 6a
+            } else {
+                Fence::Accept // 6b
+            }
         }
         std::cmp::Ordering::Equal => Fence::Reject(GENERATION_CONFLICT), // 7
         std::cmp::Ordering::Greater => Fence::Accept,                    // 8
@@ -60,33 +72,112 @@ mod tests {
     fn every_row_of_the_fencing_table() {
         let a = key("control-plane:a", 2, 10, 1);
         let rows = [
-            (None, key("control-plane:a", 1, 1, 9), Fence::Accept),
             (
+                "1",
+                None,
+                true,
+                key("control-plane:a", 1, 1, 9),
+                Fence::Accept,
+            ),
+            (
+                "2a",
                 Some(&a),
+                false,
+                key("control-plane:b", 1, 1, 1),
+                Fence::Moved,
+            ),
+            (
+                "2b",
+                Some(&a),
+                true,
                 key("control-plane:b", 2, 11, 1),
                 Fence::Reject(SOURCE_CHANGED),
             ),
             (
+                "3",
                 Some(&a),
+                false,
                 key("control-plane:a", 1, 99, 1),
                 Fence::Reject(EPOCH_STALE),
             ),
-            (Some(&a), key("control-plane:a", 3, 1, 5), Fence::Accept),
             (
+                "4",
                 Some(&a),
+                true,
+                key("control-plane:a", 3, 1, 5),
+                Fence::Accept,
+            ),
+            (
+                "5",
+                Some(&a),
+                false,
                 key("control-plane:a", 2, 9, 1),
                 Fence::Reject(GENERATION_STALE),
             ),
-            (Some(&a), key("control-plane:a", 2, 10, 1), Fence::Duplicate),
             (
+                "6a",
                 Some(&a),
+                true,
+                key("control-plane:a", 2, 10, 1),
+                Fence::Duplicate,
+            ),
+            (
+                "6b",
+                Some(&a),
+                false,
+                key("control-plane:a", 2, 10, 1),
+                Fence::Accept,
+            ),
+            (
+                "7",
+                Some(&a),
+                false,
                 key("control-plane:a", 2, 10, 2),
                 Fence::Reject(GENERATION_CONFLICT),
             ),
-            (Some(&a), key("control-plane:a", 2, 11, 3), Fence::Accept),
+            (
+                "8",
+                Some(&a),
+                true,
+                key("control-plane:a", 2, 11, 3),
+                Fence::Accept,
+            ),
         ];
-        for (i, (active, incoming, expected)) in rows.into_iter().enumerate() {
-            assert_eq!(decide(active, &incoming), expected, "row {}", i + 1);
+        for (row, floor, serving, incoming, expected) in rows {
+            assert_eq!(decide(floor, serving, &incoming), expected, "row {row}");
+        }
+    }
+
+    /// Review A23: when several rows could apply, the first in table order
+    /// decides.
+    #[test]
+    fn the_first_matching_row_wins_when_several_faults_combine() {
+        let a = key("control-plane:a", 2, 10, 1);
+        let cases = [
+            // Other source and a lower epoch: the source row decides.
+            (
+                true,
+                key("control-plane:b", 1, 1, 9),
+                Fence::Reject(SOURCE_CHANGED),
+            ),
+            (false, key("control-plane:b", 1, 1, 9), Fence::Moved),
+            // Lower epoch with a higher generation: the epoch decides.
+            (
+                true,
+                key("control-plane:a", 1, 99, 9),
+                Fence::Reject(EPOCH_STALE),
+            ),
+            // Higher epoch with a lower generation and another sha: accepted.
+            (true, key("control-plane:a", 3, 1, 9), Fence::Accept),
+            // Same generation, other sha, not serving: still a conflict.
+            (
+                false,
+                key("control-plane:a", 2, 10, 9),
+                Fence::Reject(GENERATION_CONFLICT),
+            ),
+        ];
+        for (i, (serving, incoming, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(decide(Some(&a), serving, &incoming), expected, "case {i}");
         }
     }
 }

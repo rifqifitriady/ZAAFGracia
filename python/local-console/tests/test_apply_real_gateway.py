@@ -465,6 +465,27 @@ def test_apply_edge_policies_against_real_gatewayd(console, real_gateway: Gatewa
     assert "access-control-allow-origin: https://app.example.com" in head
 
 
+def _filters(document: dict) -> None:
+    """E1b: a bounded rewrite and header and query changes on the example route."""
+    document["spec"]["routes"][0]["filters"] = [
+        {"type": "url_rewrite", "path": {"type": "replace_prefix_match", "value": "/orders"}},
+        {"type": "request_header_modifier", "set": [{"name": "x-api-version", "value": "1"}]},
+        {"type": "request_query_modifier", "set": [{"name": "via", "value": "gateway"}]},
+    ]
+
+
+def test_apply_route_filters_against_real_gatewayd(console, real_gateway: Gateway) -> None:
+    client, live = console
+    before = real_gateway.status()
+    assert "route_filters" in before["capabilities"]
+    result = _apply(client, _filters).json()
+    assert result["state"] == "active" and result["file_reverted"] is False
+    after = real_gateway.status()
+    assert after["generation"] == before["generation"] + 1
+    assert after["config_sha256"] == result["sha256"]
+    assert json.loads(live.read_bytes())["spec"]["routes"][0]["filters"][0]["type"] == "url_rewrite"
+
+
 def test_prepare_rejection_restores_the_file(console, real_gateway: Gateway, tmp_path: Path) -> None:
     client, live = console
     before = live.read_bytes()

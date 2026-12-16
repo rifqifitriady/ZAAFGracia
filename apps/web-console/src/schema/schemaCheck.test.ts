@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { loadExampleConfig } from '../draft/example';
 import schema from '../../../../contracts/config/native-v1alpha1.schema.json';
-import { checkSchema, issuesUnder, POLICY_KINDS, unchangedIssues } from './schemaCheck';
+import { checkSchema, FILTER_TYPES, issuesUnder, POLICY_KINDS, unchangedIssues } from './schemaCheck';
+import type { RouteFilter } from '../contract/native-config';
 
 describe('checkSchema', () => {
   it('accepts the bundled example', () => {
@@ -175,6 +176,107 @@ describe('checkSchema: E1a messages', () => {
   });
 });
 
+describe('checkSchema: E1b route filters', () => {
+  function withFilters(...filters: unknown[]) {
+    const config = loadExampleConfig();
+    config.spec.routes[0]!.filters = filters as RouteFilter[];
+    return config;
+  }
+
+  it('accepts every filter shape', () => {
+    expect(
+      checkSchema(
+        withFilters(
+          { type: 'url_rewrite', hostname: 'orders.internal', path: { type: 'replace_prefix_match', value: '/orders' } },
+          { type: 'request_header_modifier', set: [{ name: 'x-api-version', value: '1' }], add: [], remove: ['x-debug'] },
+          { type: 'response_header_modifier', set: [{ name: 'cache-control', value: 'private' }], remove: ['server'] },
+          { type: 'request_query_modifier', set: [{ name: 'a%62', value: 'x=1%2Fy?z[0]' }], remove: ['debug'] },
+        ),
+      ),
+    ).toEqual([]);
+  });
+
+  it('filters on exactly the four filter types, in the order of the schema branches', () => {
+    const branches = schema.$defs.routeFilter.oneOf.map((branch) => branch.properties.type.const);
+    expect([...FILTER_TYPES]).toEqual(branches);
+    expect(FILTER_TYPES).toHaveLength(4);
+  });
+
+  it('reports only the branch of the filter type, below the filter', () => {
+    const config = withFilters(
+      { type: 'request_header_modifier', set: [{ name: 'x-a', value: 'v', colour: 1 }] },
+      { type: 'request_query_modifier', remove: [''] },
+    );
+    expect(checkSchema(config)).toEqual([
+      { code: 'schema.unknown_field', pointer: '/spec/routes/0/filters/0/set/0/colour', message: 'Unknown field "colour".' },
+      { code: 'schema.minLength', pointer: '/spec/routes/0/filters/1/remove/0', message: 'Value must NOT have fewer than 1 characters.' },
+    ]);
+  });
+
+  it('explains protected names, value bytes, query characters and sizes', () => {
+    const managed = 'This header is managed by the gateway and cannot be changed here.';
+    const config = withFilters(
+      {
+        type: 'request_header_modifier',
+        set: [{ name: 'authorization', value: 'v' }, { name: 'x-forwarded-for', value: 'v' }, { name: 'X-Mixed', value: 'v' }],
+        add: [{ name: 'x-ok', value: ' edge' }, { name: 'x-ok2', value: 'a\r\nb' }],
+      },
+      { type: 'response_header_modifier', remove: ['access-control-allow-origin', 'x-request-id', 'authorization', 'set-cookie'] },
+      { type: 'request_query_modifier', add: [{ name: 'a&b', value: 'c#d' }] },
+    );
+    expect(checkSchema(config)).toEqual([
+      { code: 'schema.not', pointer: '/spec/routes/0/filters/0/set/0/name', message: managed },
+      { code: 'schema.pattern', pointer: '/spec/routes/0/filters/0/set/1/name', message: managed },
+      { code: 'schema.pattern', pointer: '/spec/routes/0/filters/0/set/2/name', message: 'Must be a lowercase HTTP header name.' },
+      { code: 'schema.pattern', pointer: '/spec/routes/0/filters/0/add/0/value', message: 'Must be visible ASCII, space or tab, without spaces at either end.' },
+      { code: 'schema.pattern', pointer: '/spec/routes/0/filters/0/add/1/value', message: 'Must be visible ASCII, space or tab, without spaces at either end.' },
+      { code: 'schema.pattern', pointer: '/spec/routes/0/filters/1/remove/0', message: managed },
+      { code: 'schema.not', pointer: '/spec/routes/0/filters/1/remove/1', message: managed },
+      { code: 'schema.pattern', pointer: '/spec/routes/0/filters/2/add/0/name', message: 'Must be visible ASCII without &, =, #, ", < or >.' },
+      { code: 'schema.pattern', pointer: '/spec/routes/0/filters/2/add/0/value', message: 'Must be visible ASCII without &, #, ", < or >.' },
+    ]);
+  });
+
+  it('limits the filters and the operations, and asks for something to do', () => {
+    const many = Array.from({ length: 17 }, (_, i) => `x-n${i}`);
+    const config = withFilters(
+      { type: 'url_rewrite' },
+      { type: 'response_header_modifier' },
+      { type: 'request_header_modifier', remove: many },
+      { type: 'request_query_modifier', remove: ['a'] },
+      { type: 'url_rewrite', hostname: 'a.internal' },
+    );
+    config.spec.policies.push({ id: 'nobody', kind: 'ip_access', allow: [], deny: [] });
+    expect(checkSchema(config)).toEqual([
+      { code: 'schema.max_items', pointer: '/spec/routes/0/filters', message: 'Remove items: at most 4.' },
+      { code: 'schema.anyOf', pointer: '/spec/routes/0/filters/0', message: 'Set the upstream host, the path or both.' },
+      { code: 'schema.anyOf', pointer: '/spec/routes/0/filters/1', message: 'Add at least one change.' },
+      { code: 'schema.max_items', pointer: '/spec/routes/0/filters/2/remove', message: 'Remove items: at most 16.' },
+      { code: 'schema.anyOf', pointer: '/spec/policies/1', message: 'Add at least one range to Allow or Deny.' },
+    ]);
+  });
+
+  it('never throws for a filter type that is a name on Object.prototype or not a string', () => {
+    for (const type of ['constructor', 'toString', '__proto__', 'valueOf', 'hasOwnProperty', 7, null]) {
+      const config = withFilters({ type, remove: ['Bad Name'] });
+      expect(() => checkSchema(config), String(type)).not.toThrow();
+      expect(checkSchema(config).length, String(type)).toBeGreaterThan(0);
+    }
+  });
+
+  it('asks for a change when every operation list is empty, like the Rust check', () => {
+    const message = 'Add at least one change.';
+    for (const type of ['request_header_modifier', 'response_header_modifier', 'request_query_modifier']) {
+      for (const list of ['set', 'add', 'remove']) {
+        expect(checkSchema(withFilters({ type, [list]: [] })), `${type} ${list}`).toEqual([
+          { code: 'schema.anyOf', pointer: '/spec/routes/0/filters/0', message },
+        ]);
+      }
+      expect(checkSchema(withFilters({ type, set: [], remove: ['x-a'] })), type).toEqual([]);
+    }
+  });
+});
+
 describe('issuesUnder', () => {
   it('selects issues for one resource without matching sibling prefixes', () => {
     const issues = [
@@ -195,5 +297,61 @@ describe('unchangedIssues', () => {
     const missing = { code: 'Y', pointer: '/spec/routes/1', message: 'gone', source: 'rust' as const };
     expect(unchangedIssues([path, id, missing], checked, edited)).toEqual([id, missing]);
     expect(unchangedIssues([path], checked, checked)).toEqual([path]);
+  });
+});
+
+describe('checkSchema: C4a Python plugins', () => {
+  function withPlugins(plugins: unknown[], servers?: unknown[]) {
+    const config = loadExampleConfig() as unknown as { spec: Record<string, unknown> };
+    config.spec.plugins = plugins;
+    if (servers) config.spec.plugin_servers = servers;
+    return config;
+  }
+  const python = { id: 'p', kind: 'python', server: 's', plugin: 'x', config: {}, owned_headers: ['x-a'] };
+  const server = { id: 's', socket_path: '/run/gateway-plugin/s.sock' };
+
+  it('accepts a Lua entry with or without kind and a Python entry with its server', () => {
+    const lua = { id: 'l', bundle: 'add-header', config: {} };
+    expect(checkSchema(withPlugins([lua, { ...lua, id: 'm', kind: 'lua' }, python], [server]))).toEqual([]);
+  });
+
+  it('keeps the order of the schema branches: Lua first, Python second', () => {
+    const kinds = schema.$defs.plugin.oneOf.map((branch) => branch.properties.kind.const);
+    expect(kinds).toEqual(['lua', 'python']);
+  });
+
+  it('reports only the branch of the entry\'s kind', () => {
+    expect(checkSchema(withPlugins([{ ...python, colour: 'red' }], [server]))).toEqual([
+      { code: 'schema.unknown_field', pointer: '/spec/plugins/0/colour', message: 'Unknown field "colour".' },
+    ]);
+    const missing: Record<string, unknown> = { ...python };
+    delete missing.owned_headers;
+    expect(checkSchema(withPlugins([missing], [server]))).toEqual([
+      { code: 'schema.required', pointer: '/spec/plugins/0/owned_headers', message: 'This field is required.' },
+    ]);
+    expect(checkSchema(withPlugins([{ id: 'l', config: {} }]))).toEqual([
+      { code: 'schema.required', pointer: '/spec/plugins/0/bundle', message: 'This field is required.' },
+    ]);
+  });
+
+  it('explains header-name lists of a Python entry like the policy lists', () => {
+    const found = checkSchema(withPlugins([{ ...python, input_headers: ['X-Api-Key'], owned_headers: ['*'] }], [server]));
+    expect(found).toContainEqual({
+      code: 'schema.pattern',
+      pointer: '/spec/plugins/0/input_headers/0',
+      message: 'Must be a lowercase HTTP header name.',
+    });
+    expect(found).toContainEqual({
+      code: 'schema.not',
+      pointer: '/spec/plugins/0/owned_headers/0',
+      message: '* is not supported. List the header names.',
+    });
+  });
+
+  it('reports a plugin server with a relative socket path and an empty owned list', () => {
+    const found = checkSchema(withPlugins([{ ...python, owned_headers: [] }], [{ id: 's', socket_path: 'rel.sock' }]));
+    const keys = found.map((issue) => `${issue.code} ${issue.pointer}`);
+    expect(keys).toContain('schema.min_items /spec/plugins/0/owned_headers');
+    expect(keys).toContain('schema.pattern /spec/plugin_servers/0/socket_path');
   });
 });

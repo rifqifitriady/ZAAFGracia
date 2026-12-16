@@ -207,16 +207,18 @@ fn path_prefix_obeys_segment_boundary() {
 
 ### C3 — rollout, outage, rollback dan secrets
 
-**Files:** `python/control-plane/src/gateway_control/publication.py`, `tests/integration/{test_rollout,test_cp_outage,test_secret_bootstrap}.py`, `docs/runbooks/managed.md`.
+**Files:** `python/control-plane/src/gateway_control/publish.py`, `tests/integration/{test_rollout,test_cp_outage,test_secret_bootstrap}.py`, `docs/runbooks/managed.md`.
 
 **Consumes:** C2. **Produces:** canary rollout, node generation inventory, rollback generation baru dan policy staleness.
 
-- [ ] Uji canary NACK tidak lanjut ke semua node; node yang belum siap tidak masuk trafik.
-- [ ] Matikan CP 30 menit; uji static route dan credential freshness secara terpisah dengan clock-controlled tests.
-- [ ] Restart DP ketika CP putus, dengan dan tanpa mounted secret bootstrap; readiness harus sesuai kontrak, tidak menyajikan listener TLS palsu.
-- [ ] Uji rollback konten lama memakai generation baru; jalankan E2E dan breakpoint `feat: harden managed rollout and offline behavior`.
+- [x] Uji canary NACK tidak lanjut ke semua node; node yang belum siap tidak masuk trafik.
+- [x] Matikan CP 30 menit; uji static route dan credential freshness secara terpisah dengan clock-controlled tests.
+- [x] Restart DP ketika CP putus, dengan dan tanpa mounted secret bootstrap (identity dan file TLS); readiness harus sesuai kontrak, tidak menyajikan listener TLS palsu.
+- [x] Uji rollback konten lama memakai generation baru; jalankan E2E dan breakpoint `feat: harden managed rollout and offline behavior`.
 
 ### C4 — Python external plugin opt-in
+
+**Dekomposisi (spec `docs/design/specs/2026-12-16-python-plugin-c4-design.md` §18):** C4a kontrak, konfigurasi dan tooling statis (plugin.proto + `proto-gen`, schema `plugin_servers`, compile, `check`/`explain`, capability `python_plugins` di control plane; `serve` menolak plugin Python dengan `CAPABILITY_UNAVAILABLE`); C4b klien runtime Rust; C4c plugin server, SDK dan packaging; C4d integrasi managed dan profil. Rencana C4a: `docs/design/plans/2026-12-16-python-plugin-c4a.md`.
 
 **Files:** `python/plugin-server/pyproject.toml`, source plugin server sesuai PROJECT_STRUCTURE, `crates/gateway-runtime/src/python_plugin.rs`, `tests/integration/test_python_plugin.py`.
 
@@ -325,6 +327,7 @@ Semua checkbox di sini belum selesai. Acuan wajib: [spesifikasi UI/UX](ui/WEB_CO
 **Depends:** U3+C2/C3; view K8s memerlukan K2/K3. **Produces:** node inventory, source provenance dan telemetry yang nyata.
 
 - [ ] Tampilkan observed/active revision, ACK/NACK, source owner, freshness, granularity telemetry dan no-data.
+- [ ] View node lintas deployment set (fleet-wide `/nodes`); C3 hanya menyediakan `GET /deployment-sets/{id}/nodes` per set.
 - [ ] Resource Kubernetes read-only; jangan mengubah source of truth melalui form CP. Tampilkan namespace/name/UID/generation dan conditions yang benar.
 - [ ] Uji no permission, deleted resource, stale event, multi-node partial apply, telemetry outage dan responsive/a11y pada view tersebut.
 
@@ -336,9 +339,9 @@ Semua task berikut **planned**, terpisah dari scope M1. Capability flags membuat
 
 **Target:** M1.1. **Depends:** V2/V3/V4/V6/V7. **Files target:** config model/schema/IR, native policy/runtime adapters, integration CORS/transform/IP tests dan form UI bila tersedia.
 
-- [ ] Definisikan typed rules/order: route match→bounded rewrite→auth resource context→policy→upstream; simpan original/effective metadata untuk diagnosis aman. Ambiguous auth/rewrite configuration ditolak.
+- [x] Definisikan typed rules/order: route match→bounded rewrite→auth resource context→policy→upstream; simpan original/effective metadata untuk diagnosis aman. Ambiguous auth/rewrite configuration ditolak. **Bukti E1b:** unit `crates/gateway-config/tests/{parse,compile,effective,routing,path,protected}.rs` (model `filters`, satu `url_rewrite` per rute, `replace_prefix_match` hanya dengan PathPrefix, nama header terlindungi ditolak), `crates/gateway-runtime/src/rewrite.rs`, `crates/gateway-telemetry/src/logs.rs` (`original_path`, `effective_path`, `effective_host`); E2E `tests/integration/test_route_filters.py::test_rewrite_is_not_rerouted_and_keeps_the_matched_routes_auth`; CLI `apps/gatewayd/tests/config_cli.rs` (`explain_shows_the_rewrite_of_a_route_with_filters`). Urutan: rewrite dihitung sebelum JWT dan rate limit tetapi tidak ada routing ulang, sehingga policy yang berjalan selalu milik rute yang cocok (spec E1 §5.6, §7).
 - [x] Uji credentialed CORS tanpa wildcard, Vary Origin, allowed/disallowed preflight dan CORS pada reject responses; tidak menganggap preflight auth bypass untuk request aktual. **Bukti E1a:** unit `crates/gateway-config/src/cors.rs`, `crates/gateway-runtime/src/cors.rs`, `crates/gateway-config/tests/{parse,compile,routing}.rs`; E2E `tests/integration/test_cors.py`; CLI `apps/gatewayd/tests/config_cli.rs` (`explain_answers_a_cors_preflight_like_the_runtime`). Urutan: `ip_access` dan preflight CORS dijalankan sesudah route match dan sebelum auth; keduanya tidak mengubah path, jadi konteks auth tidak berubah (spec E1 §7).
-- [ ] Uji version header/path selection, duplicate header/query, encoding, protected-header/CRLF, response header limits dan backward compatibility.
+- [x] Uji version header/path selection, duplicate header/query, encoding, protected-header/CRLF, response header limits dan backward compatibility. **Bukti E1b:** E2E `tests/integration/test_version_routing.py` (setiap baris spec E1 §6), `tests/integration/test_route_filters.py` (`test_duplicate_query_and_header_values_are_deterministic`, `test_encoded_path_bytes_are_kept_and_never_decoded`, `test_protected_and_framing_headers_reach_upstream_unchanged`, `test_response_header_modifier`, `test_response_modifier_keeps_sse_and_chunked_streaming`, `test_routes_without_filters_are_unchanged`); unit `crates/gateway-config/tests/parse.rs` (16 operasi) dan `crates/gateway-config/tests/compile.rs` (16 KiB) dan vektor bersama `contracts/config/test-vectors/url-rewrite-v1.json`; `test_proxy.py`, `test_policy.py` dan `test_upstream_retry.py` tidak berubah. **Verifikasi lokal 2026-12-16 (bukan CI):** `cargo test --workspace` 725 lulus, `tests/integration` 231 lulus, vitest 770 lulus, local-console 723, control-plane 706, Playwright console 271 lulus (9 dilewati) dan local-console 9 lulus.
 - [x] Uji IPv4/IPv6, deny precedence dan spoofed forwarding chain; hanya trusted peers boleh memengaruhi client IP. **Bukti E1a:** unit `crates/gateway-config/src/cidr.rs`, `crates/gateway-runtime/src/client_ip.rs`; E2E `tests/integration/test_client_ip.py`, `tests/integration/test_ip_access.py`, kasus reload di `tests/integration/test_reload.py`.
 
 ### E2 — API credential lifecycle dan identity integrations
@@ -346,6 +349,7 @@ Semua task berikut **planned**, terpisah dari scope M1. Capability flags membuat
 **Target:** M2-extension. **Depends:** V3/V4/V6+ C1–C3 untuk managed lifecycle. **Files target:** gateway-policy credential/introspection/authz, runtime client-TLS, CP credential metadata/secret provider dan tests.
 
 - [ ] Threat model dan kontrak secret terpisah dari config publik; raw API key hanya creation response, verifier/storage aman, scope/expiry/overlap rotate/revoke dengan propagasi terukur.
+- [ ] CP secret bundle (dipindah dari C3): `Snapshot.secrets` terisi, digest per secret, tanpa secret di disk cache node; sampai saat itu node menolak bundle tidak kosong dengan `SECRETS_UNSUPPORTED`.
 - [ ] JWT access-token verification tetap V4; opaque token introspection memakai TLS/trusted endpoint, credentials terpisah, bounded cache+deadline/singleflight dan fail-closed. Uji inactive/expired/outage/cache eviction serta ID/refresh token rejection.
 - [ ] Coarse scopes/claims/roles berasal identity tervalidasi; buang identity header client dan uji cross-tenant deny. Admin role bukan role pengguna API.
 - [ ] Uji client mTLS chain/expiry/wrong CA, mapping identity, cert rotation dan revocation/freshness; long-lived connection handling eksplisit.
@@ -413,7 +417,7 @@ Task baru menambahkan source/kontrak hanya saat implementasi, tanpa melonggarkan
 
 ### E9 — HA, safe rollout dan autoscaling VM/Kubernetes
 
-**Target:** Operations+; VM sesudah C2/C3, K8s sesudah K3. **Depends:** V3/V6/V7+C1–C3; E8 untuk strict-quota profile. **Files target:** HA runbooks, LB health config, K8s HPA/PDB/topology/termination manifests, leader/fencing code dan chaos/load suites.
+**Target:** Operations+; VM sesudah C2/C3, K8s sesudah K3. **Depends:** V3/V6/V7+C1–C3; E8 untuk strict-quota profile. **Safe rollout di E9** adalah rolling update binary di belakang LB; config canary adalah C3. **Files target:** HA runbooks, LB health config, K8s HPA/PDB/topology/termination manifests, leader/fencing code dan chaos/load suites.
 
 - [ ] Minimal dua DP lintas available failure domains, survivor capacity headroom, external LB/service, bootstrap/prepare/warm-up/readiness; remove-from-LB lalu drain bounded; WebSocket/SSE/gRPC tidak diasumsikan bermigrasi.
 - [ ] CP API replica, publisher transaksi/outbox dan distributor single lease per set/epoch; controller Lease election, DB failover/recovery, secret bootstrap dan revocation fencing. DB/lease split-brain tidak memublikasikan state stale.

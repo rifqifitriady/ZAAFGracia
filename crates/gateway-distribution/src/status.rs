@@ -1,13 +1,48 @@
 //! What the node reports about managed mode: the `managed` object of
-//! `/v1/status` (spec §3.6) and the `managed_*` metrics. Written by the
-//! client thread, read by the admin and metrics threads.
+//! `/v1/status` (C2 spec §3.6, C3 spec §10.9) and the `managed_*` metrics.
+//! Written by the client and apply threads, read by the admin and metrics
+//! threads.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
 
+use crate::cache::{CacheLoad, LoadResult};
 use crate::envelope::{ApplyFailure, RevisionKey};
+use crate::staleness::Staleness;
+
+/// Where the serving revision came from at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    ControlPlane,
+    Cache,
+}
+
+impl Source {
+    fn as_str(self) -> &'static str {
+        match self {
+            Source::ControlPlane => "control_plane",
+            Source::Cache => "cache",
+        }
+    }
+}
+
+/// The bootstrap settings `/v1/status` shows (C3 spec §10.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub cache_enabled: bool,
+    pub cache_directory: String,
+    pub wait_seconds: u64,
+    pub health_address: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LastLoad {
+    at_ms: i64,
+    result: &'static str,
+    reason: Option<&'static str>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LastApply {
@@ -29,15 +64,28 @@ struct Inner {
     serial: String,
     not_after_ms: i64,
     loaded_at_ms: u64,
+    settings: Option<Settings>,
+    /// The active revision was applied from the cache and the control plane
+    /// has not confirmed it yet.
+    from_cache: bool,
+    source: Option<Source>,
+    /// `(generation, stored_at_ms)` of `snapshot.v1` as last written or loaded.
+    stored: Option<(u64, i64)>,
+    last_write_at_ms: Option<i64>,
+    last_write_error: Option<String>,
+    last_load: Option<LastLoad>,
 }
 
 pub struct ManagedStatus {
     node_id: String,
     endpoint: String,
     inner: Mutex<Inner>,
+    staleness: OnceLock<Arc<Staleness>>,
     pub apply_ack: AtomicU64,
     pub apply_nack: AtomicU64,
     pub reconnects: AtomicU64,
+    pub cache_writes_ok: AtomicU64,
+    pub cache_writes_error: AtomicU64,
 }
 
 impl ManagedStatus {
@@ -46,10 +94,92 @@ impl ManagedStatus {
             node_id: node_id.to_string(),
             endpoint: endpoint.to_string(),
             inner: Mutex::new(Inner::default()),
+            staleness: OnceLock::new(),
             apply_ack: AtomicU64::new(0),
             apply_nack: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
+            cache_writes_ok: AtomicU64::new(0),
+            cache_writes_error: AtomicU64::new(0),
         }
+    }
+
+    /// The bootstrap settings and the staleness tracker, once at startup.
+    pub fn configure(&self, settings: Settings, staleness: Arc<Staleness>) {
+        self.lock().settings = Some(settings);
+        let _ = self.staleness.set(staleness);
+    }
+
+    pub fn staleness(&self) -> Option<&Arc<Staleness>> {
+        self.staleness.get()
+    }
+
+    /// `snapshot.v1` was written.
+    pub fn cache_written(&self, generation: u64, stored_at_ms: i64) {
+        self.cache_writes_ok.fetch_add(1, Ordering::Relaxed);
+        let mut inner = self.lock();
+        inner.stored = Some((generation, stored_at_ms));
+        inner.last_write_at_ms = Some(stored_at_ms);
+        inner.last_write_error = None;
+    }
+
+    /// Writing `snapshot.v1` failed with this `io` kind.
+    pub fn cache_write_failed(&self, at_ms: i64, kind: &str) {
+        self.cache_writes_error.fetch_add(1, Ordering::Relaxed);
+        let mut inner = self.lock();
+        inner.last_write_at_ms = Some(at_ms);
+        inner.last_write_error = Some(kind.to_string());
+    }
+
+    /// What startup found in the cache.
+    pub fn cache_loaded(&self, load: &CacheLoad) {
+        let mut inner = self.lock();
+        inner.last_load = Some(LastLoad {
+            at_ms: load.at_ms,
+            result: load.result.as_str(),
+            reason: load.reason,
+        });
+        inner.stored = load
+            .revision
+            .as_ref()
+            .zip(load.stored_at_ms)
+            .map(|(r, at)| (r.generation, at));
+    }
+
+    /// Applying the servable cache failed: `last_load.reason` names it.
+    pub fn cache_apply_failed(&self, at_ms: i64) {
+        let mut inner = self.lock();
+        if let Some(load) = inner.last_load.as_mut() {
+            load.at_ms = at_ms;
+            load.reason = Some("apply_failed");
+        }
+    }
+
+    /// The servable cache turned stale before it was applied (at the end of
+    /// the startup wait or on a SIGHUP retry): it is now only intact, shown
+    /// as if check 8 had failed at load (C3 spec §10.2, §10.4 step 4).
+    pub fn cache_turned_stale(&self, at_ms: i64) {
+        let mut inner = self.lock();
+        if let Some(load) = inner.last_load.as_mut() {
+            load.at_ms = at_ms;
+            load.result = LoadResult::Intact.as_str();
+            load.reason = Some("stale");
+        }
+    }
+
+    /// The serving revision's source: `contact.v1` is written for it.
+    pub fn active_source(&self) -> Option<String> {
+        self.lock().active.as_ref().map(|a| a.source_id.clone())
+    }
+
+    /// The node certificate's expiry, for
+    /// `gatewayd_managed_identity_not_after_seconds`.
+    pub fn identity_not_after_ms(&self) -> i64 {
+        self.lock().not_after_ms
+    }
+
+    /// 1 while the active revision came from the cache and is unconfirmed.
+    pub fn serving_from_cache(&self) -> bool {
+        self.lock().from_cache
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -111,10 +241,29 @@ impl ManagedStatus {
         });
     }
 
+    /// A revision from the control plane is active (applied, or a
+    /// duplicate ACK confirming the cached one): `state` is `active`.
     pub fn set_active(&self, deployment_set_id: &str, revision: &RevisionKey) {
+        self.activate(deployment_set_id, revision, Source::ControlPlane);
+    }
+
+    /// The control plane ACKed the serving revision as a duplicate:
+    /// `active_from_cache` becomes `active`.
+    pub fn confirm_active(&self) {
+        self.lock().from_cache = false;
+    }
+
+    /// The cached revision is active, unconfirmed: `active_from_cache`.
+    pub fn set_active_from_cache(&self, deployment_set_id: &str, revision: &RevisionKey) {
+        self.activate(deployment_set_id, revision, Source::Cache);
+    }
+
+    fn activate(&self, deployment_set_id: &str, revision: &RevisionKey, source: Source) {
         let mut inner = self.lock();
         inner.deployment_set_id = Some(deployment_set_id.to_string());
         inner.active = Some(revision.clone());
+        inner.from_cache = source == Source::Cache;
+        inner.source.get_or_insert(source);
     }
 
     /// `(epoch, generation)` of the active revision, `(0, 0)` before one.
@@ -144,10 +293,34 @@ impl ManagedStatus {
                 "errors": l.errors.iter().map(|e| json!({ "code": e.code, "pointer": e.pointer, "message": e.message })).collect::<Vec<_>>(),
             })
         });
+        let state = match (&inner.active, inner.from_cache) {
+            (None, _) => "waiting_for_snapshot",
+            (Some(_), true) => "active_from_cache",
+            (Some(_), false) => "active",
+        };
+        let settings = inner.settings.clone();
+        let cache = settings.as_ref().map(|s| {
+            json!({
+                "enabled": s.cache_enabled,
+                "directory": s.cache_directory,
+                "stored": inner.stored.map(|(generation, stored_at_ms)| json!({ "generation": generation, "stored_at_ms": stored_at_ms })),
+                "last_write_at_ms": inner.last_write_at_ms,
+                "last_write_error": inner.last_write_error,
+                "last_load": inner.last_load.as_ref().map(|l| json!({ "at_ms": l.at_ms, "result": l.result, "reason": l.reason })),
+            })
+        });
+        let staleness = self.staleness.get().map(|s| s.to_json());
         json!({
             "node_id": self.node_id,
             "deployment_set_id": inner.deployment_set_id,
-            "state": if inner.active.is_some() { "active" } else { "waiting_for_snapshot" },
+            "state": state,
+            "staleness": staleness,
+            "cache": cache,
+            "startup": {
+                "wait_seconds": settings.as_ref().map_or(0, |s| s.wait_seconds),
+                "source": inner.source.map(Source::as_str),
+            },
+            "health_address": settings.as_ref().and_then(|s| s.health_address.clone()),
             "control_plane": {
                 "endpoint": self.endpoint,
                 "connected": inner.connected,
@@ -209,5 +382,102 @@ mod tests {
             "UNAVAILABLE heartbeat_timeout"
         );
         assert_eq!(lost["control_plane"]["next_attempt_at_ms"], 99);
+    }
+
+    #[test]
+    fn the_c3_fields_follow_the_cache_and_the_source() {
+        use crate::cache::{CacheLoad, LoadResult};
+        use crate::clock::{Clock, TestClock};
+
+        let clock = TestClock::new(1_000_000);
+        let status = ManagedStatus::new("edge-1", "https://cp:8471");
+        let staleness = Arc::new(Staleness::new(
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Box::new(|_| {}),
+        ));
+        status.configure(
+            Settings {
+                cache_enabled: true,
+                cache_directory: "/var/lib/gateway/managed".into(),
+                wait_seconds: 15,
+                health_address: Some("127.0.0.1:9091".into()),
+            },
+            Arc::clone(&staleness),
+        );
+        let key = RevisionKey {
+            source_id: "control-plane:s".into(),
+            epoch: 2,
+            generation: 7,
+            snapshot_id: "s/2/7".into(),
+            payload_sha256: [0xab; 32],
+        };
+        status.cache_loaded(&CacheLoad {
+            at_ms: 1_000_000,
+            result: LoadResult::Servable,
+            reason: None,
+            revision: Some(key.clone()),
+            stored_at_ms: Some(900_000),
+            snapshot: None,
+            last_contact_ms: Some(950_000),
+        });
+        staleness.restore(950_000);
+        staleness.set_limit(1800);
+        status.set_active_from_cache("s", &key);
+        let cached = status.to_json();
+        assert_eq!(cached["state"], "active_from_cache");
+        assert_eq!(
+            cached["startup"],
+            json!({ "wait_seconds": 15, "source": "cache" })
+        );
+        assert_eq!(cached["health_address"], "127.0.0.1:9091");
+        assert_eq!(
+            cached["cache"],
+            json!({
+                "enabled": true,
+                "directory": "/var/lib/gateway/managed",
+                "stored": { "generation": 7, "stored_at_ms": 900_000 },
+                "last_write_at_ms": null,
+                "last_write_error": null,
+                "last_load": { "at_ms": 1_000_000, "result": "servable", "reason": null },
+            })
+        );
+        assert_eq!(
+            cached["staleness"],
+            json!({
+                "max_stale_seconds": 1800,
+                "last_contact_at_ms": 950_000,
+                "stale_at_ms": 950_000 + 1_800_000,
+                "stale": false,
+            })
+        );
+        assert!(status.serving_from_cache());
+
+        // The control plane's duplicate ACK confirms it; the source stays.
+        status.set_active("s", &key);
+        status.cache_write_failed(1_100_000, "permission denied");
+        let confirmed = status.to_json();
+        assert_eq!(confirmed["state"], "active");
+        assert_eq!(confirmed["startup"]["source"], "cache");
+        assert_eq!(confirmed["cache"]["last_write_error"], "permission denied");
+        assert!(!status.serving_from_cache());
+        status.cache_written(8, 1_200_000);
+        let written = status.to_json();
+        assert_eq!(written["cache"]["stored"]["generation"], 8);
+        assert_eq!(written["cache"]["last_write_error"], Value::Null);
+        assert_eq!(status.cache_writes_ok.load(Ordering::Relaxed), 1);
+        assert_eq!(status.cache_writes_error.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn without_c3_settings_the_new_fields_are_null() {
+        let status = ManagedStatus::new("edge-1", "https://cp:8471");
+        let json = status.to_json();
+        assert_eq!(json["staleness"], Value::Null);
+        assert_eq!(json["cache"], Value::Null);
+        assert_eq!(
+            json["startup"],
+            json!({ "wait_seconds": 0, "source": null })
+        );
+        assert_eq!(json["health_address"], Value::Null);
     }
 }

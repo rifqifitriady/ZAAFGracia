@@ -1,6 +1,6 @@
 mod common;
 
-use gateway_config::{ConfigError, Policy, codes, parse_config};
+use gateway_config::{ConfigError, FailureMode, LuaKind, Plugin, Policy, codes, parse_config};
 use serde_json::{Value, json};
 
 fn only_problem(err: ConfigError) -> (String, String, String) {
@@ -17,6 +17,8 @@ fn all_shipped_examples_parse() {
         "gateway-lua.json",
         "gateway-health.json",
         "gateway-edge.json",
+        "gateway-versioning.json",
+        "gateway-python.json",
     ] {
         let path = format!(
             "{}/../../examples/standalone/{name}",
@@ -822,5 +824,868 @@ fn cors_bounds_are_schema_violations() {
     assert_eq!(
         (code.as_str(), pointer.as_str()),
         (codes::INVALID_VALUE, "/spec/policies/0/allow_methods/0")
+    );
+}
+
+// --- E1b: route filters --------------------------------------------------------
+
+fn with_filters(filters: Value) -> Value {
+    let mut doc = common::minimal();
+    doc["spec"]["routes"][0]["filters"] = filters;
+    doc
+}
+
+fn first_filter_problems(filter: Value) -> Vec<(String, String, String)> {
+    problems(&with_filters(json!([filter])))
+}
+
+const F: &str = "/spec/routes/0/filters";
+
+#[test]
+fn filters_are_optional_and_every_shape_round_trips() {
+    let config = parse_config(&common::bytes(&common::minimal())).unwrap();
+    assert!(config.spec.routes[0].filters.is_empty());
+    assert!(
+        serde_json::to_value(&config.spec.routes[0])
+            .unwrap()
+            .get("filters")
+            .is_none(),
+        "an empty filters list is never written"
+    );
+    let filters = json!([
+        { "type": "url_rewrite", "hostname": "orders.internal",
+          "path": { "type": "replace_prefix_match", "value": "/orders" } },
+        { "type": "request_header_modifier", "set": [{ "name": "x-api-version", "value": "1" }],
+          "remove": ["x-debug"] },
+        { "type": "response_header_modifier", "set": [{ "name": "cache-control", "value": "private" }],
+          "add": [{ "name": "vary", "value": "accept" }], "remove": ["server"] },
+        { "type": "request_query_modifier", "set": [{ "name": "format", "value": "json" }],
+          "remove": ["debug"] }
+    ]);
+    let config = parse_config(&common::bytes(&with_filters(filters.clone()))).unwrap();
+    assert_eq!(config.spec.routes[0].filters.len(), 4);
+    assert_eq!(
+        serde_json::to_value(&config.spec.routes[0].filters).unwrap(),
+        filters
+    );
+}
+
+#[test]
+fn unknown_types_keys_and_json_types_keep_their_pointers() {
+    let cases = [
+        (
+            json!({ "type": "redirect" }),
+            codes::INVALID_VALUE,
+            format!("{F}/0/type"),
+        ),
+        (
+            json!({ "type": 7 }),
+            codes::INVALID_VALUE,
+            format!("{F}/0/type"),
+        ),
+        (
+            json!({ "type": "url_rewrite", "hostname": "a.internal", "extra": 1 }),
+            codes::UNKNOWN_FIELD,
+            format!("{F}/0/extra"),
+        ),
+        (
+            json!({ "type": "request_header_modifier", "set": "x" }),
+            codes::INVALID_VALUE,
+            format!("{F}/0/set"),
+        ),
+        (
+            json!({ "type": "request_query_modifier", "set": [{ "name": "a", "value": 1 }] }),
+            codes::INVALID_VALUE,
+            format!("{F}/0/set/0/value"),
+        ),
+        (
+            json!({ "type": "url_rewrite", "path": { "type": "rewrite_all", "value": "/x" } }),
+            codes::INVALID_VALUE,
+            format!("{F}/0/path/type"),
+        ),
+    ];
+    for (filter, code, pointer) in cases {
+        let found = problems(&with_filters(json!([filter.clone()])));
+        assert_eq!(found.len(), 1, "{filter}: {found:?}");
+        assert_eq!(
+            (found[0].0.as_str(), found[0].1.as_str()),
+            (code, pointer.as_str()),
+            "{filter}"
+        );
+    }
+    let kinds = &problems(&with_filters(json!([{ "type": "redirect" }])))[0].2;
+    assert!(
+        kinds.contains("url_rewrite") && !kinds.contains("redirect"),
+        "{kinds}"
+    );
+}
+
+#[test]
+fn filter_counts_and_operation_bounds_are_schema_violations() {
+    let five = json!([
+        { "type": "url_rewrite", "hostname": "a.internal" },
+        { "type": "request_header_modifier", "remove": ["x-a"] },
+        { "type": "response_header_modifier", "remove": ["x-a"] },
+        { "type": "request_query_modifier", "remove": ["a"] },
+        { "type": "url_rewrite", "hostname": "b.internal" },
+    ]);
+    assert_eq!(
+        problems(&with_filters(five)),
+        [violation(F, "must contain at most 4 item(s)")]
+    );
+    assert_eq!(
+        first_filter_problems(json!({ "type": "url_rewrite" })),
+        [violation(
+            &format!("{F}/0"),
+            "must set hostname, path or both"
+        )]
+    );
+    for kind in [
+        "request_header_modifier",
+        "response_header_modifier",
+        "request_query_modifier",
+    ] {
+        assert_eq!(
+            first_filter_problems(json!({ "type": kind })),
+            [violation(
+                &format!("{F}/0"),
+                "must set at least one operation"
+            )],
+            "{kind}"
+        );
+        let many: Vec<String> = (0..17).map(|i| format!("x-n{i}")).collect();
+        assert_eq!(
+            first_filter_problems(json!({ "type": kind, "remove": many })),
+            [violation(
+                &format!("{F}/0"),
+                "must contain at most 16 operations"
+            )],
+            "{kind}"
+        );
+        // 16 operations spread over the three lists are the limit.
+        let sixteen = json!({
+            "type": kind,
+            "set": (0..6).map(|i| json!({ "name": format!("x-s{i}"), "value": "v" })).collect::<Vec<_>>(),
+            "add": (0..5).map(|i| json!({ "name": format!("x-a{i}"), "value": "v" })).collect::<Vec<_>>(),
+            "remove": (0..5).map(|i| format!("x-r{i}")).collect::<Vec<_>>(),
+        });
+        parse_config(&common::bytes(&with_filters(json!([sixteen])))).unwrap();
+    }
+}
+
+#[test]
+fn header_names_are_lowercase_tokens_and_never_protected() {
+    let managed = "is managed by the gateway and cannot be modified";
+    let lowercase = "must be a lowercase HTTP header name";
+    for name in gateway_config::PROTECTED_REQUEST_HEADERS
+        .into_iter()
+        .chain(["x-forwarded-for", "x-forwarded-whatever"])
+    {
+        assert_eq!(
+            first_filter_problems(json!({
+                "type": "request_header_modifier",
+                "set": [{ "name": name, "value": "v" }]
+            })),
+            [violation(&format!("{F}/0/set/0/name"), managed)],
+            "{name}"
+        );
+    }
+    assert_eq!(
+        first_filter_problems(
+            json!({ "type": "request_header_modifier", "remove": ["x-ok", "cookie"] })
+        ),
+        [violation(&format!("{F}/0/remove/1"), managed)]
+    );
+    assert_eq!(
+        first_filter_problems(json!({
+            "type": "request_header_modifier",
+            "add": [{ "name": "X-Api-Version", "value": "1" }, { "name": "", "value": "1" }]
+        })),
+        [
+            violation(&format!("{F}/0/add/0/name"), lowercase),
+            violation(&format!("{F}/0/add/1/name"), lowercase),
+        ]
+    );
+    for name in gateway_config::PROTECTED_RESPONSE_HEADERS
+        .into_iter()
+        .chain(["access-control-allow-origin", "access-control-x"])
+    {
+        assert_eq!(
+            first_filter_problems(json!({ "type": "response_header_modifier", "remove": [name] })),
+            [violation(&format!("{F}/0/remove/0"), managed)],
+            "{name}"
+        );
+    }
+    // Direction matters: credentials are the gateway's on requests only, CORS on responses only.
+    for (kind, name) in [
+        ("response_header_modifier", "authorization"),
+        ("response_header_modifier", "set-cookie"),
+        ("response_header_modifier", "vary"),
+        ("response_header_modifier", "cache-control"),
+        ("response_header_modifier", "server"),
+        ("request_header_modifier", "access-control-request-method"),
+        ("request_header_modifier", "x-api-version"),
+    ] {
+        parse_config(&common::bytes(&with_filters(json!([
+            { "type": kind, "set": [{ "name": name, "value": "v" }] }
+        ]))))
+        .unwrap_or_else(|e| panic!("{kind} {name}: {e}"));
+    }
+}
+
+#[test]
+fn empty_operation_lists_are_not_an_operation() {
+    for kind in [
+        "request_header_modifier",
+        "response_header_modifier",
+        "request_query_modifier",
+    ] {
+        for list in ["set", "add", "remove"] {
+            assert_eq!(
+                first_filter_problems(json!({ "type": kind, list: [] })),
+                [violation(
+                    &format!("{F}/0"),
+                    "must set at least one operation"
+                )],
+                "{kind} {list}"
+            );
+        }
+    }
+}
+
+#[test]
+fn value_and_query_bounds_and_characters_are_schema_violations() {
+    let long = "v".repeat(4097);
+    assert_eq!(
+        first_filter_problems(json!({
+            "type": "response_header_modifier", "set": [{ "name": "x-a", "value": long }]
+        })),
+        [violation(
+            &format!("{F}/0/set/0/value"),
+            "length must be between 0 and 4096"
+        )]
+    );
+    let name = "n".repeat(129);
+    let value = "v".repeat(1025);
+    assert_eq!(
+        first_filter_problems(json!({
+            "type": "request_query_modifier",
+            "set": [{ "name": name, "value": value }],
+            "remove": [""]
+        })),
+        [
+            violation(
+                &format!("{F}/0/set/0/name"),
+                "length must be between 1 and 128"
+            ),
+            violation(
+                &format!("{F}/0/set/0/value"),
+                "length must be between 0 and 1024"
+            ),
+            violation(
+                &format!("{F}/0/remove/0"),
+                "length must be between 1 and 128"
+            ),
+        ]
+    );
+    let bad_name =
+        "must be a percent-encoded query name: visible ASCII without &, =, #, \", < or >";
+    let bad_value = "must be a percent-encoded query value: visible ASCII without &, #, \", < or >";
+    for bad in [
+        "a&b", "a=b", "a b", "a#b", "a\"b", "a<b", "a>b", "ünï", "a\tb",
+    ] {
+        assert_eq!(
+            first_filter_problems(json!({
+                "type": "request_query_modifier", "add": [{ "name": bad, "value": "v" }]
+            })),
+            [violation(&format!("{F}/0/add/0/name"), bad_name)],
+            "{bad:?}"
+        );
+    }
+    for bad in ["a&b", "a b", "a#b", "a\"b", "a<b", "a>b", "ünï", "a\nb"] {
+        assert_eq!(
+            first_filter_problems(json!({
+                "type": "request_query_modifier", "set": [{ "name": "q", "value": bad }]
+            })),
+            [violation(&format!("{F}/0/set/0/value"), bad_value)],
+            "{bad:?}"
+        );
+    }
+    // `=`, `%`, `?`, `[` and the other query characters of RFC 3986 are fine in a value.
+    parse_config(&common::bytes(&with_filters(json!([{
+        "type": "request_query_modifier",
+        "set": [{ "name": "a%62", "value": "x=1%2Fy?z[0]" }],
+        "add": [{ "name": "empty", "value": "" }]
+    }]))))
+    .unwrap();
+}
+
+#[test]
+fn url_rewrite_lengths_are_schema_violations() {
+    let path = |value: String| json!({ "type": "url_rewrite", "path": { "type": "replace_full_path", "value": value } });
+    assert_eq!(
+        first_filter_problems(path(String::new())),
+        [violation(
+            &format!("{F}/0/path/value"),
+            "length must be between 1 and 1024"
+        )]
+    );
+    assert_eq!(
+        first_filter_problems(path(format!("/{}", "a".repeat(1024)))),
+        [violation(
+            &format!("{F}/0/path/value"),
+            "length must be between 1 and 1024"
+        )]
+    );
+    assert_eq!(
+        first_filter_problems(json!({ "type": "url_rewrite", "hostname": "h".repeat(256) })),
+        [violation(
+            &format!("{F}/0/hostname"),
+            "length must be between 1 and 255"
+        )]
+    );
+    parse_config(&common::bytes(&with_filters(json!([path(format!(
+        "/{}",
+        "a".repeat(1023)
+    ))]))))
+    .unwrap();
+}
+
+// --- C4a: plugin_servers and the Python plugin form --------------------------
+
+fn python_entry() -> Value {
+    json!({
+        "id": "tier-enrich",
+        "kind": "python",
+        "server": "enrich",
+        "plugin": "tier",
+        "config": { "default_tier": "free" },
+        "input_headers": ["x-api-key-id"],
+        "owned_headers": ["x-tier"],
+        "deadline_ms": 20,
+        "failure_mode": "open",
+        "allow_reject": false
+    })
+}
+
+fn plugin_server() -> Value {
+    json!({ "id": "enrich", "socket_path": "/run/gateway-plugin/enrich.sock" })
+}
+
+fn python_doc() -> Value {
+    let mut doc = common::minimal();
+    doc["spec"]["plugins"] = json!([python_entry()]);
+    doc["spec"]["plugin_servers"] = json!([plugin_server()]);
+    doc
+}
+
+fn with_entry(entry: Value) -> Value {
+    let mut doc = python_doc();
+    doc["spec"]["plugins"] = json!([entry]);
+    doc
+}
+
+fn with_server(server: Value) -> Value {
+    let mut doc = python_doc();
+    doc["spec"]["plugin_servers"] = json!([server]);
+    doc
+}
+
+fn with_entry_field(field: &str, value: Value) -> Value {
+    let mut entry = python_entry();
+    entry[field] = value;
+    with_entry(entry)
+}
+
+fn with_server_field(field: &str, value: Value) -> Value {
+    let mut server = plugin_server();
+    server[field] = value;
+    with_server(server)
+}
+
+#[test]
+fn a_python_plugin_and_its_server_parse_with_every_field() {
+    let mut doc = python_doc();
+    doc["spec"]["plugin_servers"] = json!([{
+        "id": "enrich",
+        "socket_path": "/run/gateway-plugin/enrich.sock",
+        "max_in_flight": 64,
+        "queue_capacity": 128,
+        "queue_timeout_ms": 5,
+        "max_request_bytes": 32768,
+        "max_response_bytes": 16384,
+        "connect_timeout_ms": 200,
+        "circuit": { "failure_threshold": 5, "open_ms": 10000 },
+        "peer_uid": 996
+    }]);
+    let config = parse_config(&common::bytes(&doc)).unwrap();
+    let python = config.spec.plugins[0].as_python().unwrap();
+    assert_eq!(config.spec.plugins[0].id(), "tier-enrich");
+    assert!(config.spec.plugins[0].as_lua().is_none());
+    assert_eq!(python.server, "enrich");
+    assert_eq!(python.plugin, "tier");
+    assert_eq!(python.config["default_tier"], "free");
+    assert_eq!(python.input_headers, ["x-api-key-id"]);
+    assert_eq!(python.owned_headers, ["x-tier"]);
+    assert_eq!(python.deadline_ms, Some(20));
+    assert_eq!(python.failure_mode, Some(FailureMode::Open));
+    assert_eq!(python.allow_reject, Some(false));
+    let server = &config.spec.plugin_servers[0];
+    assert_eq!(server.socket_path, "/run/gateway-plugin/enrich.sock");
+    assert_eq!(server.max_in_flight, Some(64));
+    assert_eq!(server.circuit.as_ref().unwrap().open_ms, Some(10000));
+    assert_eq!(server.peer_uid, Some(996));
+}
+
+#[test]
+fn only_id_server_plugin_config_and_owned_headers_are_required() {
+    let mut doc = common::minimal();
+    doc["spec"]["plugins"] = json!([{
+        "id": "stamp", "kind": "python", "server": "enrich", "plugin": "stamp",
+        "config": {}, "owned_headers": ["x-stamp"]
+    }]);
+    doc["spec"]["plugin_servers"] = json!([plugin_server()]);
+    let config = parse_config(&common::bytes(&doc)).unwrap();
+    let python = config.spec.plugins[0].as_python().unwrap();
+    assert!(python.input_headers.is_empty());
+    assert_eq!(python.deadline_ms, None);
+    assert_eq!(python.failure_mode, None);
+    assert_eq!(python.allow_reject, None);
+    assert_eq!(config.spec.plugin_servers[0].max_in_flight, None);
+    assert_eq!(config.spec.plugin_servers[0].circuit, None);
+    // What was not written is not written back (the console never adds defaults).
+    let written = serde_json::to_value(&config).unwrap();
+    assert!(written["spec"]["plugins"][0].get("deadline_ms").is_none());
+    assert!(written["spec"]["plugins"][0].get("input_headers").is_none());
+    assert!(
+        written["spec"]["plugin_servers"][0]
+            .get("circuit")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_python_document_round_trips_through_the_model() {
+    let doc = python_doc();
+    let config = parse_config(&common::bytes(&doc)).unwrap();
+    assert_eq!(serde_json::to_value(&config).unwrap(), doc);
+}
+
+#[test]
+fn lua_entries_with_and_without_kind_keep_working() {
+    let mut doc = common::minimal();
+    doc["spec"]["plugins"] = json!([
+        { "id": "a", "bundle": "add-header", "config": {} },
+        { "id": "b", "kind": "lua", "bundle": "add-header", "config": {} }
+    ]);
+    doc["spec"]["plugin_root"] = json!("/etc/gateway/plugins");
+    doc["spec"]["lua_executor"] =
+        json!({ "threads": 1, "queue_capacity": 8, "queue_timeout_ms": 5 });
+    let config = parse_config(&common::bytes(&doc)).unwrap();
+    let Plugin::Lua(a) = &config.spec.plugins[0] else {
+        panic!("a is not Lua")
+    };
+    let Plugin::Lua(b) = &config.spec.plugins[1] else {
+        panic!("b is not Lua")
+    };
+    assert_eq!((a.kind, b.kind), (None, Some(LuaKind::Lua)));
+    assert_eq!(a.bundle, "add-header");
+    // `kind` is written back exactly when the document had it.
+    assert_eq!(serde_json::to_value(&config).unwrap(), doc);
+    assert!(config.spec.plugin_servers.is_empty());
+    assert!(
+        serde_json::to_value(&config).unwrap()["spec"]
+            .get("plugin_servers")
+            .is_none()
+    );
+}
+
+#[test]
+fn an_unknown_plugin_kind_is_refused_at_kind_without_echoing_it() {
+    let (code, pointer, message) = only_problem(
+        parse_config(&common::bytes(&with_entry_field("kind", json!("ruby")))).unwrap_err(),
+    );
+    assert_eq!(
+        (code.as_str(), pointer.as_str()),
+        (codes::INVALID_VALUE, "/spec/plugins/0/kind")
+    );
+    assert!(!message.contains("ruby"), "{message}");
+    assert!(
+        message.contains("lua") && message.contains("python"),
+        "{message}"
+    );
+    let (code, pointer, _) = only_problem(
+        parse_config(&common::bytes(&with_entry_field("kind", json!(7)))).unwrap_err(),
+    );
+    assert_eq!(
+        (code.as_str(), pointer.as_str()),
+        (codes::INVALID_VALUE, "/spec/plugins/0/kind")
+    );
+}
+
+#[test]
+fn lua_and_python_fields_do_not_mix() {
+    let mut lua_with_server = json!({ "id": "a", "bundle": "add-header", "config": {} });
+    lua_with_server["server"] = json!("enrich");
+    let (code, pointer, _) =
+        only_problem(parse_config(&common::bytes(&with_entry(lua_with_server))).unwrap_err());
+    assert_eq!(
+        (code.as_str(), pointer.as_str()),
+        (codes::UNKNOWN_FIELD, "/spec/plugins/0/server")
+    );
+
+    let (code, pointer, _) = only_problem(
+        parse_config(&common::bytes(&with_entry_field(
+            "bundle",
+            json!("add-header"),
+        )))
+        .unwrap_err(),
+    );
+    assert_eq!(
+        (code.as_str(), pointer.as_str()),
+        (codes::UNKNOWN_FIELD, "/spec/plugins/0/bundle")
+    );
+
+    let mut lua_kind_python_fields =
+        json!({ "id": "a", "kind": "lua", "bundle": "add-header", "config": {} });
+    lua_kind_python_fields["owned_headers"] = json!(["x-a"]);
+    let (code, pointer, _) = only_problem(
+        parse_config(&common::bytes(&with_entry(lua_kind_python_fields))).unwrap_err(),
+    );
+    assert_eq!(
+        (code.as_str(), pointer.as_str()),
+        (codes::UNKNOWN_FIELD, "/spec/plugins/0/owned_headers")
+    );
+}
+
+#[test]
+fn the_required_fields_of_a_python_plugin_are_reported_by_name() {
+    for field in ["id", "server", "plugin", "config", "owned_headers"] {
+        let mut entry = python_entry();
+        entry.as_object_mut().unwrap().remove(field);
+        let (code, pointer, _) =
+            only_problem(parse_config(&common::bytes(&with_entry(entry))).unwrap_err());
+        assert_eq!(
+            (code.as_str(), pointer.as_str()),
+            (
+                codes::MISSING_FIELD,
+                format!("/spec/plugins/0/{field}").as_str()
+            ),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn a_plugin_that_is_not_an_object_is_refused() {
+    let mut doc = python_doc();
+    doc["spec"]["plugins"] = json!(["tier-enrich"]);
+    let (code, pointer, message) = only_problem(parse_config(&common::bytes(&doc)).unwrap_err());
+    assert_eq!(
+        (code.as_str(), pointer.as_str()),
+        (codes::INVALID_VALUE, "/spec/plugins/0")
+    );
+    assert_eq!(message, "invalid value, expected a plugin object");
+}
+
+#[test]
+fn plugin_server_bounds_are_schema_violations() {
+    let p = "/spec/plugin_servers/0";
+    let between = |field: &str, min: u64, max: u64| {
+        violation(
+            &format!("{p}/{field}"),
+            &format!("must be between {min} and {max}"),
+        )
+    };
+    let cases = [
+        (
+            with_server_field("id", json!("Enrich")),
+            violation(
+                &format!("{p}/id"),
+                "must match ^[a-z][a-z0-9-]{0,62}$ (lowercase letter, then up to 62 lowercase letters, digits or hyphens)",
+            ),
+        ),
+        (
+            with_server_field("max_in_flight", json!(0)),
+            between("max_in_flight", 1, 1024),
+        ),
+        (
+            with_server_field("max_in_flight", json!(1025)),
+            between("max_in_flight", 1, 1024),
+        ),
+        (
+            with_server_field("queue_capacity", json!(4097)),
+            between("queue_capacity", 0, 4096),
+        ),
+        (
+            with_server_field("queue_timeout_ms", json!(0)),
+            between("queue_timeout_ms", 1, 1000),
+        ),
+        (
+            with_server_field("queue_timeout_ms", json!(1001)),
+            between("queue_timeout_ms", 1, 1000),
+        ),
+        (
+            with_server_field("max_request_bytes", json!(1023)),
+            between("max_request_bytes", 1024, 1_048_576),
+        ),
+        (
+            with_server_field("max_request_bytes", json!(1_048_577)),
+            between("max_request_bytes", 1024, 1_048_576),
+        ),
+        (
+            with_server_field("max_response_bytes", json!(255)),
+            between("max_response_bytes", 256, 1_048_576),
+        ),
+        (
+            with_server_field("connect_timeout_ms", json!(9)),
+            between("connect_timeout_ms", 10, 5000),
+        ),
+        (
+            with_server_field("connect_timeout_ms", json!(5001)),
+            between("connect_timeout_ms", 10, 5000),
+        ),
+        (
+            with_server_field("circuit", json!({ "failure_threshold": 0 })),
+            between("circuit/failure_threshold", 1, 1000),
+        ),
+        (
+            with_server_field("circuit", json!({ "failure_threshold": 1001 })),
+            between("circuit/failure_threshold", 1, 1000),
+        ),
+        (
+            with_server_field("circuit", json!({ "open_ms": 99 })),
+            between("circuit/open_ms", 100, 600_000),
+        ),
+        (
+            with_server_field("circuit", json!({ "open_ms": 600_001 })),
+            between("circuit/open_ms", 100, 600_000),
+        ),
+        (
+            with_server_field("peer_uid", json!(4_294_967_295u64)),
+            between("peer_uid", 0, 4_294_967_294),
+        ),
+    ];
+    for (doc, expected) in cases {
+        assert_eq!(
+            problems(&doc),
+            std::slice::from_ref(&expected),
+            "{expected:?}"
+        );
+    }
+    // The extremes themselves are valid.
+    for (field, value) in [
+        ("max_in_flight", json!(1)),
+        ("max_in_flight", json!(1024)),
+        ("queue_capacity", json!(0)),
+        ("queue_timeout_ms", json!(1000)),
+        ("max_request_bytes", json!(1024)),
+        ("max_response_bytes", json!(1_048_576)),
+        ("connect_timeout_ms", json!(10)),
+        (
+            "circuit",
+            json!({ "failure_threshold": 1000, "open_ms": 100 }),
+        ),
+        ("peer_uid", json!(0)),
+        ("peer_uid", json!(4_294_967_294u64)),
+    ] {
+        parse_config(&common::bytes(&with_server_field(field, value.clone())))
+            .unwrap_or_else(|e| panic!("{field} {value}: {e}"));
+    }
+}
+
+#[test]
+fn a_socket_path_must_be_absolute_short_and_free_of_nul() {
+    let path = "/spec/plugin_servers/0/socket_path";
+    let too_long = format!("/{}", "a".repeat(100));
+    let wide = format!("/{}", "é".repeat(50)); // 51 characters, 101 bytes
+    let cases = [
+        (
+            "run/gateway-plugin/enrich.sock".to_string(),
+            vec![violation(path, "must be an absolute path")],
+        ),
+        (
+            String::new(),
+            vec![
+                violation(path, "must be an absolute path"),
+                violation(path, "length must be between 1 and 100 bytes"),
+            ],
+        ),
+        (
+            "/run/gateway\0plugin.sock".to_string(),
+            vec![violation(path, "must not contain a NUL character")],
+        ),
+        (
+            too_long,
+            vec![violation(path, "length must be between 1 and 100 bytes")],
+        ),
+        (
+            wide,
+            vec![violation(path, "length must be between 1 and 100 bytes")],
+        ),
+    ];
+    for (socket_path, expected) in cases {
+        assert_eq!(
+            problems(&with_server_field("socket_path", json!(socket_path))),
+            expected,
+            "{socket_path:?}"
+        );
+    }
+    let exactly_100 = format!("/{}", "a".repeat(99));
+    parse_config(&common::bytes(&with_server_field(
+        "socket_path",
+        json!(exactly_100),
+    )))
+    .unwrap();
+}
+
+#[test]
+fn python_plugin_bounds_are_schema_violations() {
+    let p = "/spec/plugins/0";
+    let names = |n: usize| -> Vec<String> { (0..n).map(|i| format!("x-h{i}")).collect() };
+    let cases = [
+        (
+            with_entry_field("server", json!("Enrich")),
+            violation(
+                &format!("{p}/server"),
+                "must match ^[a-z][a-z0-9-]{0,62}$ (lowercase letter, then up to 62 lowercase letters, digits or hyphens)",
+            ),
+        ),
+        (
+            with_entry_field("plugin", json!("1tier")),
+            violation(
+                &format!("{p}/plugin"),
+                "must match ^[a-z][a-z0-9-]{0,62}$ (lowercase letter, then up to 62 lowercase letters, digits or hyphens)",
+            ),
+        ),
+        (
+            with_entry_field("deadline_ms", json!(0)),
+            violation(&format!("{p}/deadline_ms"), "must be between 1 and 1000"),
+        ),
+        (
+            with_entry_field("deadline_ms", json!(1001)),
+            violation(&format!("{p}/deadline_ms"), "must be between 1 and 1000"),
+        ),
+        (
+            with_entry_field("owned_headers", json!([])),
+            violation(
+                &format!("{p}/owned_headers"),
+                "must contain at least 1 item(s)",
+            ),
+        ),
+        (
+            with_entry_field("owned_headers", json!(names(33))),
+            violation(
+                &format!("{p}/owned_headers"),
+                "must contain at most 32 item(s)",
+            ),
+        ),
+        (
+            with_entry_field("input_headers", json!(names(33))),
+            violation(
+                &format!("{p}/input_headers"),
+                "must contain at most 32 item(s)",
+            ),
+        ),
+        (
+            with_entry_field("owned_headers", json!(["X-Tier"])),
+            violation(
+                &format!("{p}/owned_headers/0"),
+                "must be a lowercase HTTP header name",
+            ),
+        ),
+        (
+            with_entry_field("input_headers", json!(["bad name"])),
+            violation(
+                &format!("{p}/input_headers/0"),
+                "must be a lowercase HTTP header name",
+            ),
+        ),
+        (
+            with_entry_field("input_headers", json!(["*"])),
+            violation(
+                &format!("{p}/input_headers/0"),
+                "* is not supported; list the header names",
+            ),
+        ),
+        (
+            with_entry_field("owned_headers", json!(["x-tier", "x-tier"])),
+            violation(&format!("{p}/owned_headers/1"), "items must be unique"),
+        ),
+    ];
+    for (doc, expected) in cases {
+        assert_eq!(
+            problems(&doc),
+            std::slice::from_ref(&expected),
+            "{expected:?}"
+        );
+    }
+    parse_config(&common::bytes(&with_entry_field(
+        "owned_headers",
+        json!(names(32)),
+    )))
+    .unwrap();
+    parse_config(&common::bytes(&with_entry_field(
+        "deadline_ms",
+        json!(1000),
+    )))
+    .unwrap();
+}
+
+#[test]
+fn a_python_plugin_config_is_capped_at_8_kib_serialized() {
+    // {"v":"..."} is 8 bytes of structure around the value.
+    let fits = "a".repeat(8192 - 8);
+    parse_config(&common::bytes(&with_entry_field(
+        "config",
+        json!({ "v": fits }),
+    )))
+    .unwrap();
+    let over = "a".repeat(8192 - 8 + 1);
+    assert_eq!(
+        problems(&with_entry_field("config", json!({ "v": over }))),
+        [violation(
+            "/spec/plugins/0/config",
+            "must be at most 8192 bytes when serialized"
+        )]
+    );
+}
+
+#[test]
+fn plugin_server_and_circuit_unknown_fields_point_at_the_field() {
+    let (code, pointer, _) = only_problem(
+        parse_config(&common::bytes(&with_server_field(
+            "tcp",
+            json!("127.0.0.1:1"),
+        )))
+        .unwrap_err(),
+    );
+    assert_eq!(
+        (code.as_str(), pointer.as_str()),
+        (codes::UNKNOWN_FIELD, "/spec/plugin_servers/0/tcp")
+    );
+    let (code, pointer, _) = only_problem(
+        parse_config(&common::bytes(&with_server_field(
+            "circuit",
+            json!({ "threshold": 3 }),
+        )))
+        .unwrap_err(),
+    );
+    assert_eq!(
+        (code.as_str(), pointer.as_str()),
+        (
+            codes::UNKNOWN_FIELD,
+            "/spec/plugin_servers/0/circuit/threshold"
+        )
+    );
+    let mut doc = python_doc();
+    doc["spec"]["plugin_servers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("socket_path");
+    let (code, pointer, _) = only_problem(parse_config(&common::bytes(&doc)).unwrap_err());
+    assert_eq!(
+        (code.as_str(), pointer.as_str()),
+        (codes::MISSING_FIELD, "/spec/plugin_servers/0/socket_path")
     );
 }

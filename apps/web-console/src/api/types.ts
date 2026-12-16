@@ -59,6 +59,29 @@ export interface ExplainRequest {
   listener?: string;
 }
 
+/**
+ * One plugin the matched route binds, in `plugin_ids` order (`gatewayd explain`, C4a). A Python plugin
+ * is shown with its defaults resolved; nothing here calls a plugin.
+ */
+export type ExplainPlugin =
+  | { id: string; kind: 'lua'; bundle: string }
+  | {
+      id: string;
+      kind: 'python';
+      server: string;
+      plugin: string;
+      failure_mode: 'closed' | 'open';
+      deadline_ms: number;
+      allow_reject: boolean;
+    };
+
+/** The header changes of a route, as gatewayd resolved them (names are lowercase). */
+export interface ExplainOperations {
+  set: ExplainHeader[];
+  add: ExplainHeader[];
+  remove: string[];
+}
+
 /** POST /api/console/explain on a valid draft: gatewayd's static routing answer. */
 export interface ExplainMatch {
   version: number;
@@ -70,14 +93,29 @@ export interface ExplainMatch {
   action: { type: 'forward'; backend_refs: Array<{ backend_id: string; weight: number }> } | null;
   policy_ids?: string[];
   plugin_ids?: string[];
+  /** One entry per bound plugin (always present from gatewayd C4a on; absent in older answers). */
+  plugins?: ExplainPlugin[];
   /**
    * Present when the request is a CORS preflight for a route that binds a `cors` policy (E1a): the
    * route was selected with Access-Control-Request-Method, and the gateway answers it locally.
    */
-  cors_preflight?: {
-    policy_id: string;
-    status: 204 | 403;
-    reason: null | 'origin_not_allowed' | 'method_not_allowed' | 'headers_not_allowed';
+  cors_preflight?:
+    | { policy_id: string; status: 204; reason: null }
+    | {
+        policy_id: string;
+        status: 403;
+        reason: 'origin_not_allowed' | 'method_not_allowed' | 'headers_not_allowed';
+      };
+  /**
+   * Present when the route has `filters` (E1b), the request is not a CORS preflight and the proxy
+   * would not refuse it (a dot segment, or a target it cannot forward): what the upstream would receive. Targets include the query; `effective_host` is null when the Host is kept.
+   */
+  rewrite?: {
+    original_target: string;
+    effective_target: string;
+    effective_host: string | null;
+    request_headers: ExplainOperations | null;
+    response_headers: ExplainOperations | null;
   };
 }
 

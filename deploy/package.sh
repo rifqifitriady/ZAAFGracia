@@ -25,7 +25,7 @@ mkdir -p "$dir/bin" "$dir/deploy/vm" "$dir/examples" "$dir/docs"
 
 install -m 0755 "$binary" "$dir/bin/gatewayd"
 install -m 0755 "$repo/deploy/vm/install.sh" "$repo/deploy/vm/uninstall.sh" "$dir/deploy/vm/"
-install -m 0644 "$repo/deploy/vm/gatewayd.service" "$dir/deploy/vm/"
+install -m 0644 "$repo/deploy/vm/gatewayd.service" "$repo/deploy/vm/gatewayd-managed.service" "$dir/deploy/vm/"
 cp -R "$repo/examples/standalone" "$dir/examples/standalone"
 cp -R "$repo/docs/runbooks" "$dir/docs/runbooks"
 [[ -d "$repo/plugins/lua/add-header" ]] || { echo "missing plugins/lua/add-header (V5)" >&2; exit 2; }

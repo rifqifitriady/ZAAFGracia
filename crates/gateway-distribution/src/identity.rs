@@ -95,10 +95,6 @@ fn read_open(file: &File, pointer: &str) -> Result<Vec<u8>, IdentityError> {
     Ok(bytes)
 }
 
-fn read(path: &Path, pointer: &str) -> Result<Vec<u8>, IdentityError> {
-    read_open(&File::open(path).map_err(unavailable(pointer))?, pointer)
-}
-
 /// True when `path` (following symlinks) still names the file `file` was
 /// opened from.
 fn unchanged(path: &Path, file: &File) -> bool {
@@ -122,6 +118,7 @@ fn read_pair(
     loop {
         attempt += 1;
         let cert = File::open(certificate_file).map_err(unavailable(CERT))?;
+        not_writable_by_others(&cert, CERT)?;
         let key = File::open(private_key_file).map_err(unavailable(KEY))?;
         let mode = key
             .metadata()
@@ -141,6 +138,23 @@ fn read_pair(
             return Ok((cert_pem, key_pem));
         }
     }
+}
+
+/// C3 (review L4): the certificate and CA files must have no group or
+/// world write bit, checked on the open descriptor like the key's mode.
+fn not_writable_by_others(file: &File, pointer: &str) -> Result<(), IdentityError> {
+    let mode = file
+        .metadata()
+        .map_err(unavailable(pointer))?
+        .permissions()
+        .mode();
+    if mode & 0o022 != 0 {
+        return Err(invalid(
+            pointer,
+            "the file must not be writable by group or other users",
+        ));
+    }
+    Ok(())
 }
 
 /// Parses a PEM private key. Never prompts: an encrypted key makes OpenSSL
@@ -281,7 +295,9 @@ pub fn reload(
 /// The CA bundle trusted for the distributor's certificate.
 pub fn load_trust(ca_file: &Path) -> Result<Vec<X509>, IdentityError> {
     const CA: &str = "/identity/ca_file";
-    let pem = read(ca_file, CA)?;
+    let file = File::open(ca_file).map_err(unavailable(CA))?;
+    not_writable_by_others(&file, CA)?;
+    let pem = read_open(&file, CA)?;
     X509::stack_from_pem(&pem)
         .ok()
         .filter(|c| !c.is_empty())
@@ -718,6 +734,38 @@ mod tests {
         assert_eq!(
             load_trust(&ca_file).err().unwrap().problem().pointer,
             "/identity/ca_file"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_certificate_or_ca_file_writable_by_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let ca = ca();
+        let key = key();
+        let cert_leaf = leaf(&ca, &["zaaf://node/edge-1"], 3, (0, 1), &key);
+        let dir = dir("writable");
+        let (cert, key_file) = write(&dir, &cert_leaf, &[], &key, 0o600);
+        for (mode, ok) in [(0o644, true), (0o640, true), (0o664, false), (0o646, false)] {
+            std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(mode)).unwrap();
+            let result = load(&cert, &key_file);
+            if ok {
+                assert!(result.is_ok(), "{mode:o}");
+            } else {
+                assert_eq!(
+                    code(result),
+                    (IDENTITY_INVALID, "/identity/certificate_file".into(), false),
+                    "{mode:o}"
+                );
+            }
+        }
+        let ca_file = dir.join("ca.pem");
+        std::fs::write(&ca_file, ca.cert.to_pem().unwrap()).unwrap();
+        std::fs::set_permissions(&ca_file, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let problem = load_trust(&ca_file).err().unwrap();
+        assert_eq!(
+            (problem.problem().code, problem.problem().pointer.as_str()),
+            (IDENTITY_INVALID, "/identity/ca_file")
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

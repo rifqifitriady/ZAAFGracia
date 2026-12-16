@@ -80,9 +80,9 @@ jobs:
       - name: Generated Rust proto code is current
         run: |
           cargo "+$RUST_TOOLCHAIN" run --locked -p proto-gen
-          git diff --exit-code -- crates/gateway-distribution/src/proto
+          git diff --exit-code -- crates/gateway-distribution/src/proto crates/gateway-runtime/src/proto
           # New files are invisible to git diff.
-          untracked="$(git status --porcelain --untracked-files=all -- crates/gateway-distribution/src/proto)"
+          untracked="$(git status --porcelain --untracked-files=all -- crates/gateway-distribution/src/proto crates/gateway-runtime/src/proto)"
           if [ -n "$untracked" ]; then
             echo "proto-gen wrote files that are not checked in:" >&2
             echo "$untracked" >&2
@@ -95,8 +95,11 @@ jobs:
       - name: End-to-end proxy tests
         run: |
           python3 -m venv .venv-e2e
-          .venv-e2e/bin/pip install -r tests/integration/requirements.txt
+          .venv-e2e/bin/pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r tests/integration/requirements.lock
           ZAAF_INTEROP_PYTHON="$PWD/.venv-e2e/bin/python" cargo "+$RUST_TOOLCHAIN" test --locked -p gateway-distribution --test interop -- --ignored
-          # The two distribution files need PostgreSQL and run in control-plane.yml.
+          # The managed-mode files need PostgreSQL or the control plane and run in control-plane.yml;
+          # the 30-minute outage runs in nightly.yml.
           .venv-e2e/bin/python -m pytest tests/integration -q \
-            --ignore=tests/integration/test_distribution.py --ignore=tests/integration/test_fencing.py
+            --ignore=tests/integration/test_distribution.py --ignore=tests/integration/test_fencing.py \
+            --ignore=tests/integration/test_rollout.py --ignore=tests/integration/test_cp_outage.py --ignore=tests/integration/test_cp_outage_30min.py \
+            --ignore=tests/integration/test_secret_bootstrap.py

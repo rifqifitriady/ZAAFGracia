@@ -161,7 +161,7 @@ fn reload_and_status_report_generations_and_exit_codes() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    for name in ["client_ip", "ip_access", "cors"] {
+    for name in ["client_ip", "ip_access", "cors", "route_filters"] {
         assert!(capabilities.contains(&name), "{name} in {capabilities:?}");
     }
     assert_eq!(body["last_reload"]["result"], "invalid");

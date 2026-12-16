@@ -1,5 +1,18 @@
 # Changelog dokumentasi
 
+## C4a — 16 Desember 2026
+
+- Kontrak plugin Python (C4a): `plugin.proto` menambah `MUTATION_OPERATION_APPEND` dan RPC `Describe`; `proto-gen` kini menghasilkan pohon Rust plugin dan `python/plugin-server` menghasilkan pohon Python (keduanya di-commit, drift diperiksa CI).
+- Schema `native-v1alpha1` menambah `plugin_servers` dan bentuk plugin `kind: "python"`; `check`/`explain` menampilkan server dan plugin Python secara statis; `serve` menolak plugin Python dengan `CAPABILITY_UNAVAILABLE` sampai runtime klien (C4b). Contoh `examples/standalone/gateway-python.json`.
+- Kasus paritas konfigurasi plugin (`contracts/config/test-vectors/plugin-config-parity-v1.json`) dipakai bersama oleh schema JSON dan parser Rust; kasus yang vonisnya berbeda wajib menuliskan alasannya.
+
+## C3b — 15 Desember 2026
+
+- Node managed (C3b): disk cache snapshot terakhir yang di-ACK beserta state fencing, tunggu CP 15 detik saat start lalu cache, batas staleness opsional per deployment set (503 `config_stale`, readiness `snapshot_stale`), `files.allowed_roots` (`PATH_NOT_ALLOWED`), endpoint readiness HTTP opsional dan unit `deploy/vm/gatewayd-managed.service`.
+- Runbook baru `docs/runbooks/managed.md` (instalasi node, rollout dan rollback, outage CP, restart tanpa CP, rotasi sertifikat, pindah set, restore dan fence, cache, health check LB, troubleshooting, contoh curl).
+- `docs/OPERATIONS.md` §Managed mode dan Known limitations; TECHNICAL_DESIGN §8/§11/§22: tanpa TTL route default, secret hanya file yang di-mount (bundle CP pindah ke E2); IMPLEMENTATION_PLAN C3 checkbox 3, E2 dan U4.
+- CI: `nightly.yml` (outage CP 30 menit, timeline sebagai artifact); dependency E2E terkunci dengan hash di `tests/integration/requirements.lock`.
+
 ## v0.4 — 12 Desember 2026
 
 - Review empat vendor Kong/Tyk/Apigee/Traefik menggunakan primary docs, membedakan product families/OSS/commercial/add-ons; tidak mengklaim benchmark atau feature parity.

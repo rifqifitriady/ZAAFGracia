@@ -475,6 +475,48 @@ test('E1a: create a CORS policy, bind it to a route and trust a proxy on a liste
   });
 });
 
+interface ExportedFilters {
+  spec: { routes: Array<{ id: string; filters?: unknown[] }> };
+}
+
+test('E1b: add a prefix rewrite and header and query changes to a route, then export them', async ({ page }) => {
+  await page.goto('/routes/echo-route/edit');
+  await expect(page.getByRole('heading', { level: 1, name: 'Edit route echo-route' })).toBeVisible();
+  const step = page.getByRole('group', { name: /Filters$/ });
+  await expect(step.getByText('No changes. Headers are forwarded as received.')).toBeVisible();
+
+  await step.getByRole('checkbox', { name: 'Rewrite the URL sent upstream' }).check();
+  await step.getByLabel('Path', { exact: true }).selectOption('prefix');
+  await step.getByLabel('With', { exact: true }).fill('/orders');
+  await expect(step.getByText('GET /api/example → /orders/example')).toBeVisible();
+
+  const request = step.getByRole('group', { name: 'Request headers' });
+  await request.getByRole('button', { name: 'Add change' }).click();
+  await request.getByLabel('Request headers change 1 name').fill('Host');
+  await expect(request.getByText('This header is managed by the gateway and cannot be changed here.')).toBeVisible();
+  await request.getByLabel('Request headers change 1 name').fill('X-Api-Version');
+  await request.getByLabel('Request headers change 1 value').fill('2');
+
+  const query = step.getByRole('group', { name: 'Query parameters' });
+  await query.getByRole('button', { name: 'Add change' }).click();
+  await query.getByLabel('Query parameters change 1 name').fill('via');
+  await query.getByLabel('Query parameters change 1 value').fill('gateway');
+  await expectNoAxeViolations(page);
+  await page.getByRole('button', { name: 'Save to draft' }).click();
+  await expect(page.getByRole('complementary', { name: 'echo-route' }).getByText('Rewrites /api → /orders')).toBeVisible();
+
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Export JSON' }).click(),
+  ]);
+  const draft = JSON.parse(readFileSync(await download.path(), 'utf8')) as ExportedFilters;
+  expect(draft.spec.routes.find((r) => r.id === 'echo-route')!.filters).toEqual([
+    { type: 'url_rewrite', path: { type: 'replace_prefix_match', value: '/orders' } },
+    { type: 'request_header_modifier', set: [{ name: 'x-api-version', value: '2' }] },
+    { type: 'request_query_modifier', set: [{ name: 'via', value: 'gateway' }] },
+  ]);
+});
+
 // ---- Gateways menu group -------------------------------------------------------------------------------------
 
 const SAMPLE_PATHS = [
