@@ -114,20 +114,50 @@ def member(node_id: str = "c1", **fields: object) -> Member:
     return Member(node_id, **values)  # type: ignore[arg-type]
 
 
+def evaluate(
+    state: str, gate_since: datetime | None, soak: int, target: plan.Key, members: list[Member], now: datetime, *, cohort_size: int | None = None
+) -> plan.Evaluation:
+    """`plan.evaluate` with the frozen cohort defaulting to the members given (none lost)."""
+    return plan.evaluate(state, gate_since, soak, target, members, now, cohort_size=len(members) if cohort_size is None else cohort_size)
+
+
 def test_the_gate_opens_and_the_soak_promotes_at_300_seconds_not_299() -> None:
-    opened = plan.evaluate("canary", None, 300, TARGET, [member()], T0)
+    opened = evaluate("canary", None, 300, TARGET, [member()], T0)
     assert (opened.state, opened.gate_since) == ("canary", T0)
-    at_299 = plan.evaluate("canary", T0, 300, TARGET, [member()], T0 + timedelta(seconds=299))
+    at_299 = evaluate("canary", T0, 300, TARGET, [member()], T0 + timedelta(seconds=299))
     assert (at_299.state, at_299.gate_since) == ("canary", T0)
-    at_300 = plan.evaluate("canary", T0, 300, TARGET, [member()], T0 + timedelta(seconds=300))
+    at_300 = evaluate("canary", T0, 300, TARGET, [member()], T0 + timedelta(seconds=300))
     assert (at_300.state, at_300.gate_since) == ("promoted", T0)
 
 
-def test_a_soak_of_zero_promotes_at_the_first_evaluation_and_no_member_holds_trivially() -> None:
-    assert plan.evaluate("canary", None, 0, TARGET, [member()], T0).state == "promoted"
-    empty = plan.evaluate("canary", None, 300, TARGET, [], T0)
+def test_a_soak_of_zero_promotes_at_the_first_evaluation_and_a_rollout_without_a_cohort_holds_trivially() -> None:
+    assert evaluate("canary", None, 0, TARGET, [member()], T0).state == "promoted"
+    # The cohort was empty at creation (not a state a rollout is in: such a rollout is created promoted).
+    empty = evaluate("canary", None, 300, TARGET, [], T0, cohort_size=0)
     assert (empty.state, empty.gate_since) == ("canary", T0)
-    assert plan.evaluate("canary", T0, 300, TARGET, [], T0 + timedelta(seconds=300)).state == "promoted"
+    assert evaluate("canary", T0, 300, TARGET, [], T0 + timedelta(seconds=300), cohort_size=0).state == "promoted"
+
+
+@pytest.mark.parametrize("state", ["canary", "blocked"])
+@pytest.mark.parametrize("gate_since", [None, T0])
+def test_a_cohort_with_no_registered_member_left_halts_instead_of_promoting(state: str, gate_since: datetime | None) -> None:
+    """I3: the cohort was not empty at creation and every node in it was deleted or replaced. Nothing
+    ran the target, so even a soak that has long elapsed halts (a clock-free decision: `now` is far past)."""
+    lost = evaluate(state, gate_since, 300, TARGET, [], T0 + timedelta(days=1), cohort_size=2)
+    assert (lost.state, lost.gate_since) == ("halted", None)
+    assert lost.halt_reason == ({"node_id": None, "code": "cohort_lost", "pointer": ""},)
+    assert (lost.offender, lost.error_codes) == (None, ("cohort_lost",))
+    assert plan.COHORT_LOST == "cohort_lost"
+    # One member left (the other was deleted): the gate is that member's alone.
+    survivor = evaluate(state, gate_since, 300, TARGET, [member()], T0 + timedelta(days=1), cohort_size=2)
+    assert survivor.state != "halted"
+
+
+def test_the_two_sets_of_temporary_codes_are_one() -> None:
+    """`plan.classify` (do not halt) and the distributor's resend decision must agree (m1)."""
+    from gateway_control.distributor import sessions
+
+    assert sessions.TEMPORARY_NACK_CODES == plan.TEMPORARY_CODES == {"RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"}
 
 
 @pytest.mark.parametrize(
@@ -141,9 +171,9 @@ def test_a_soak_of_zero_promotes_at_the_first_evaluation_and_no_member_holds_tri
     ],
 )
 def test_the_gate_closes_and_the_soak_restarts(fields: dict[str, object]) -> None:
-    closed = plan.evaluate("canary", T0, 300, TARGET, [member(), member("c2", **fields)], T0 + timedelta(seconds=400))
+    closed = evaluate("canary", T0, 300, TARGET, [member(), member("c2", **fields)], T0 + timedelta(seconds=400))
     assert (closed.state, closed.gate_since) == ("canary", None)
-    reopened = plan.evaluate("canary", None, 300, TARGET, [member(), member("c2")], T0 + timedelta(seconds=500))
+    reopened = evaluate("canary", None, 300, TARGET, [member(), member("c2")], T0 + timedelta(seconds=500))
     assert (reopened.state, reopened.gate_since) == ("canary", T0 + timedelta(seconds=500))
 
 
@@ -152,19 +182,19 @@ def test_a_temporary_nack_changes_no_state_and_does_not_hold_a_gate_that_active_
     # not `result`, for the gate. Spec-consistent because the combination cannot occur in the C2/C3
     # flow (`is_new` never resends the key a node runs; a fence's new epoch makes `active` differ).
     fields: dict[str, object] = {"result": "nack", "errors": (("RELOAD_BUSY", ""),), "active": TARGET}
-    held = plan.evaluate("canary", T0, 300, TARGET, [member(), member("c2", **fields)], T0 + timedelta(seconds=299))
+    held = evaluate("canary", T0, 300, TARGET, [member(), member("c2", **fields)], T0 + timedelta(seconds=299))
     assert (held.state, held.gate_since, held.halt_reason) == ("canary", T0, ())
-    promoted = plan.evaluate("canary", T0, 300, TARGET, [member(), member("c2", **fields)], T0 + timedelta(seconds=300))
+    promoted = evaluate("canary", T0, 300, TARGET, [member(), member("c2", **fields)], T0 + timedelta(seconds=300))
     assert (promoted.state, promoted.gate_since) == ("promoted", T0)
 
 
 def test_restart_required_blocks_and_an_ack_returns_to_canary() -> None:
     restart = member("c2", active=BASELINE, result="nack", errors=(("RESTART_REQUIRED", "/spec/listeners/0/address"),))
-    blocked = plan.evaluate("canary", T0, 300, TARGET, [member(), restart], T0 + timedelta(seconds=10))
+    blocked = evaluate("canary", T0, 300, TARGET, [member(), restart], T0 + timedelta(seconds=10))
     assert (blocked.state, blocked.gate_since, blocked.halt_reason) == ("blocked", None, ())
-    still = plan.evaluate("blocked", None, 300, TARGET, [member(), restart], T0 + timedelta(seconds=20))
+    still = evaluate("blocked", None, 300, TARGET, [member(), restart], T0 + timedelta(seconds=20))
     assert still.state == "blocked"
-    acked = plan.evaluate("blocked", None, 300, TARGET, [member(), member("c2", result="ack")], T0 + timedelta(seconds=30))
+    acked = evaluate("blocked", None, 300, TARGET, [member(), member("c2", result="ack")], T0 + timedelta(seconds=30))
     assert (acked.state, acked.gate_since) == ("canary", T0 + timedelta(seconds=30))
 
 
@@ -173,13 +203,13 @@ def test_a_blocked_rollout_whose_blockers_are_gone_returns_to_canary_and_is_neve
     """§4.3 promotes automatically only from `canary`, so even a zero soak (the gate has held for 0 s
     at once) takes two evaluations: blocked -> canary, then canary -> promoted."""
     members = [member(), member("c2", result="ack")]
-    returned = plan.evaluate("blocked", None, soak, TARGET, members, T0)
+    returned = evaluate("blocked", None, soak, TARGET, members, T0)
     assert (returned.state, returned.gate_since) == ("canary", T0)
-    kept = plan.evaluate("blocked", T0 - timedelta(seconds=1000), soak, TARGET, members, T0)
+    kept = evaluate("blocked", T0 - timedelta(seconds=1000), soak, TARGET, members, T0)
     assert (kept.state, kept.gate_since) == ("canary", T0 - timedelta(seconds=1000)), "a gate that held keeps its start"
-    closed = plan.evaluate("blocked", None, soak, TARGET, [member(connected=False)], T0)
+    closed = evaluate("blocked", None, soak, TARGET, [member(connected=False)], T0)
     assert (closed.state, closed.gate_since) == ("canary", None)
-    again = plan.evaluate("canary", returned.gate_since, soak, TARGET, members, T0 + timedelta(seconds=soak))
+    again = evaluate("canary", returned.gate_since, soak, TARGET, members, T0 + timedelta(seconds=soak))
     assert again.state == "promoted"
 
 
@@ -190,7 +220,7 @@ def test_a_permanent_nack_halts_with_every_error_and_the_first_offender(state: s
         member("c1", active=BASELINE, result="nack", errors=(("GENERATION_STALE", ""),)),
         member("c2", active=BASELINE, result="nack", errors=(("RESTART_REQUIRED", ""),)),
     ]
-    halted = plan.evaluate(state, None, 300, TARGET, members, T0)
+    halted = evaluate(state, None, 300, TARGET, members, T0)
     assert halted.state == "halted" and halted.gate_since is None
     assert halted.halt_reason == (
         {"node_id": "c1", "code": "GENERATION_STALE", "pointer": ""},
@@ -201,7 +231,7 @@ def test_a_permanent_nack_halts_with_every_error_and_the_first_offender(state: s
 
 
 def test_an_incompatible_cohort_node_halts_with_capability_missing() -> None:
-    halted = plan.evaluate("canary", T0, 300, TARGET, [member(), member("c2", active=None, missing=("managed_staleness",))], T0)
+    halted = evaluate("canary", T0, 300, TARGET, [member(), member("c2", active=None, missing=("managed_staleness",))], T0)
     assert halted.state == "halted"
     assert halted.halt_reason == ({"node_id": "c2", "code": "CAPABILITY_MISSING", "pointer": ""},)
     assert (halted.offender, halted.error_codes) == ("c2", ("CAPABILITY_MISSING",))
@@ -209,13 +239,13 @@ def test_an_incompatible_cohort_node_halts_with_capability_missing() -> None:
 
 def test_halt_reasons_are_capped_and_a_nack_without_codes_is_permanent() -> None:
     many = tuple((f"CODE_{n}", f"/p/{n}") for n in range(250))
-    halted = plan.evaluate("canary", None, 300, TARGET, [member(result="nack", errors=many, active=None)], T0)
+    halted = evaluate("canary", None, 300, TARGET, [member(result="nack", errors=many, active=None)], T0)
     assert len(halted.halt_reason) == plan.MAX_HALT_REASONS
-    bare = plan.evaluate("canary", None, 300, TARGET, [member(result="nack", errors=(), active=None)], T0)
+    bare = evaluate("canary", None, 300, TARGET, [member(result="nack", errors=(), active=None)], T0)
     assert bare.halt_reason == ({"node_id": "c1", "code": "", "pointer": ""},)
 
 
 @pytest.mark.parametrize("state", ["halted", "promoted", "superseded"])
 def test_only_canary_and_blocked_are_evaluated(state: str) -> None:
-    result = plan.evaluate(state, None, 0, TARGET, [member()], T0)
+    result = evaluate(state, None, 0, TARGET, [member()], T0)
     assert (result.state, result.gate_since) == (state, None)

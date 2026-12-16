@@ -175,6 +175,83 @@ def test_rollback_needs_the_admin_role(client: TestClient, roles: dict[str, dict
     assert rollback(client, roles["admin"], set_id, 2, {"generation": 1}).status_code == 201
 
 
+def revisions_of(database: str) -> list[tuple[Any, ...]]:
+    return rows(database, "SELECT generation, kind, rollback_of, max_stale_seconds FROM revisions ORDER BY generation")
+
+
+def test_a_changed_staleness_limit_lets_unchanged_content_be_published(
+    client: TestClient, roles: dict[str, dict[str, str]], database: str
+) -> None:
+    """I2: the limit lives on the revision outside `content_sha256`, so a policy change alone is a change
+    to publish. `no_changes` stays for equal content AND equal limit, in both directions."""
+    set_id = create_set(client, roles["admin"])
+    register_node(database, "edge-c", set_id)
+    execute(database, "UPDATE node_identities SET canary = true WHERE node_id = 'edge-c'")
+    version = published(client, roles, set_id, 1)
+    drafts_before = rows(database, "SELECT version, document FROM drafts")
+    again = publish(client, roles["publisher"], set_id, 1, version)
+    assert (again.status_code, again.json()["code"]) == (409, "no_changes"), "equal content, equal (no) limit"
+
+    set_limit(client, roles, set_id, 1800)
+    limited = publish(client, roles["publisher"], set_id, 1, version)
+    assert limited.status_code == 201, limited.text
+    body = limited.json()
+    assert (body["generation"], body["kind"], body["rollback_of"], body["max_stale_seconds"], body["content_sha256"]) == (
+        2, "publish", None, 1800, sha_of(variant(1)))
+    assert body["rollout"]["mode"] == "canary" and body["rollout"]["state"] == "canary", "the normal publish: the canary node gets it first"
+    assert rows(database, "SELECT target_generation, baseline_generation, state, cardinality(cohort) FROM rollouts ORDER BY 1") == [
+        (1, None, "superseded", 1), (2, None, "canary", 1)
+    ]
+    assert rows(database, "SELECT generation FROM outbox ORDER BY generation") == [(1,), (2,)]
+    assert rows(database, "SELECT version, document FROM drafts") == drafts_before, "the draft is untouched"
+    assert rows(database, "SELECT details->>'generation', details->>'content_sha256' FROM audit_log WHERE action = 'revision.publish' AND result = 'ok' ORDER BY id") == [
+        ("1", sha_of(variant(1))), ("2", sha_of(variant(1))),
+    ]
+    repeated = publish(client, roles["publisher"], set_id, 2, version)
+    assert (repeated.status_code, repeated.json()["code"]) == (409, "no_changes"), "equal content and equal limit"
+
+    set_limit(client, roles, set_id, None)  # PUT policy null
+    cleared = publish(client, roles["publisher"], set_id, 2, version)
+    assert cleared.status_code == 201, cleared.text
+    assert (cleared.json()["generation"], cleared.json()["max_stale_seconds"]) == (3, None)
+    assert revisions_of(database) == [(1, "publish", None, None), (2, "publish", None, 1800), (3, "publish", None, None)]
+    assert rows(database, "SELECT generation FROM outbox ORDER BY generation") == [(1,), (2,), (3,)]
+    assert publish(client, roles["publisher"], set_id, 3, version).json()["code"] == "no_changes"
+    assert rows(database, "SELECT count(*) FROM rollouts WHERE state IN ('canary', 'blocked', 'halted')") == [(1,)]
+
+
+def test_a_changed_staleness_limit_lets_a_rollback_to_the_current_content_succeed(
+    client: TestClient, roles: dict[str, dict[str, str]], database: str
+) -> None:
+    set_id = create_set(client, roles["admin"])
+    version = published(client, roles, set_id, 2)
+    drafts_before = rows(database, "SELECT version, document FROM drafts")
+    assert rollback(client, roles["admin"], set_id, 2, {"generation": 2}).json()["code"] == "no_changes"
+
+    set_limit(client, roles, set_id, 1800)
+    limited = rollback(client, roles["admin"], set_id, 2, {"generation": 2})
+    assert limited.status_code == 201, limited.text
+    body = limited.json()
+    assert (body["generation"], body["kind"], body["rollback_of"], body["max_stale_seconds"], body["content_sha256"]) == (
+        3, "rollback", 2, 1800, sha_of(variant(2)))
+    assert body["rollout"]["mode"] == "immediate" and body["rollout"]["state"] == "promoted"
+    assert rows(database, "SELECT version, document FROM drafts") == drafts_before, "the draft is untouched without reset_draft"
+    assert rows(database, "SELECT generation FROM outbox ORDER BY generation") == [(1,), (2,), (3,)]
+    assert rows(database, "SELECT details->>'rollback_of', details->>'generation' FROM audit_log WHERE action = 'revision.rollback' AND result = 'ok'") == [("2", "3")]
+    again = rollback(client, roles["admin"], set_id, 3, {"generation": 2})
+    assert (again.status_code, again.json()["code"]) == (409, "no_changes"), "equal content and equal limit"
+    assert rollback(client, roles["admin"], set_id, 3, {"generation": 3}).json()["code"] == "no_changes"
+
+    set_limit(client, roles, set_id, None)  # PUT policy null
+    cleared = rollback(client, roles["admin"], set_id, 3, {"generation": 3, "reset_draft": True, "draft_version": version})
+    assert cleared.status_code == 201, cleared.text
+    assert (cleared.json()["generation"], cleared.json()["rollback_of"], cleared.json()["max_stale_seconds"]) == (4, 3, None)
+    assert revisions_of(database) == [
+        (1, "publish", None, None), (2, "publish", None, None), (3, "rollback", 2, 1800), (4, "rollback", 3, None),
+    ]
+    assert rows(database, "SELECT target_generation, state FROM rollouts ORDER BY 1") == [(1, "promoted"), (2, "promoted"), (3, "promoted"), (4, "promoted")]
+
+
 def test_rollback_refusals(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
     set_id = create_set(client, roles["admin"])
     published(client, roles, set_id, 2)

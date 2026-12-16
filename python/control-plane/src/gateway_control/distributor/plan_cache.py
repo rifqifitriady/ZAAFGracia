@@ -156,9 +156,12 @@ async def load_plan(conn: Connection, set_id: UUID) -> SetPlan | None:
     head = await cursor.fetchone()
     if head is None:
         return None
+    # A promoted rollout's desired revision is its target for every node, so its baseline is neither
+    # read nor hashed (a damaged old baseline must not block a healthy target; one document per set).
+    baseline_generation = head["baseline_generation"] if head["state"] != "promoted" else None
     generations = [head["target_generation"]]
-    if head["baseline_generation"] is not None:
-        generations.append(head["baseline_generation"])
+    if baseline_generation is not None:
+        generations.append(baseline_generation)
     cursor = await conn.execute(
         """SELECT generation, content_sha256, document, max_stale_seconds FROM revisions
            WHERE set_id = %s AND generation = ANY(%s)""",
@@ -171,8 +174,8 @@ async def load_plan(conn: Connection, set_id: UUID) -> SetPlan | None:
             raise RevisionMissing(set_id, int(generation))
     target = _snapshot(set_id, epoch, revisions[head["target_generation"]])
     baseline = None
-    if head["baseline_generation"] is not None:
-        baseline = _snapshot(set_id, epoch, revisions[head["baseline_generation"]])
+    if baseline_generation is not None:
+        baseline = _snapshot(set_id, epoch, revisions[baseline_generation])
     return SetPlan(
         set_id=set_id,
         epoch=epoch,

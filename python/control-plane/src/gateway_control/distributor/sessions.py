@@ -25,6 +25,7 @@ from uuid import UUID
 
 import grpc
 
+from gateway_control import plan
 from gateway_control.distributor import PAYLOAD_FORMAT
 from gateway_control.distributor.identity import PeerIdentity
 from gateway_control.distributor.plan_cache import SetPlan, SetSnapshot
@@ -52,7 +53,8 @@ MAX_ERRORS = 200
 # `INTERNAL` and `SHUTTING_DOWN` included.
 RETRY_FIRST_SECONDS = 1.0
 RETRY_MAX_SECONDS = 60.0
-TEMPORARY_NACK_CODES = frozenset({"RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"})
+# The same set decides "do not halt" in `plan.classify`, so there is one definition.
+TEMPORARY_NACK_CODES = plan.TEMPORARY_CODES
 
 
 class Close(Exception):

@@ -165,7 +165,8 @@ version is read once, when the control plane starts. After a `gatewayd` upgrade,
 plane and validate again before publishing; results from the old version stay stored but no longer
 count. A validation belongs to the content, so restoring identical content keeps its earlier result.
 The tie is the version string, so a rebuilt `gatewayd` that reports the same string keeps its
-results. Publishing content equal to the current revision is refused (`no_changes`). Generations
+results. Publishing content equal to the current revision is refused (`no_changes`) unless the
+set policy's staleness limit differs from that revision's (see [Set policy](#set-policy)). Generations
 start at 1 and rise by exactly 1 per publish. A validation is `"validation_scope": "static"`:
 `gatewayd check` cannot see the certificate, CA or plugin files on a node, so a node can still
 reject a validated revision (C2).
@@ -441,7 +442,12 @@ is open (`canary`, `blocked` or `halted`).
   closes the gate; the next ACK of the target starts a full soak again.
 - **Halt and block.** A permanent NACK from a cohort node, or a cohort node that lacks a required
   capability, halts the rollout (`halt_reason[]` of `{node_id, code, pointer}`, never a message;
-  audited as `rollout.halt` by `system:distributor`). A NACK with `RESTART_REQUIRED` and only
+  audited as `rollout.halt` by `system:distributor`). So does a cohort that has **no registered
+  member left**: when every canary node of a rollout was deleted or replaced under a new node id
+  (a new id is not in the frozen cohort), no canary ever ran the target, so the rollout is halted
+  with `cohort_lost` (`node_id` null) instead of being promoted after the soak. Force-promote it
+  with `POST …/promote` if that is what you want, or publish again. A set with no canary node is
+  created `promoted` and is not affected. A NACK with `RESTART_REQUIRED` and only
   temporary codes blocks it until the node restarts and ACKs; temporary NACKs are resent (C2) and
   change nothing. A publisher halts with `POST …/halt`; an admin forces a promotion with
   `POST …/promote` from `canary`, `blocked` or `halted`. Nothing is reverted automatically.
@@ -469,7 +475,11 @@ generation>"`) republishes revision `generation`'s content as a new generation (
 `rollback_of`) to every node at once, superseding an open rollout. Generations stay gapless. The
 content is validated with the running `gatewayd` first; failing content is 422 `revision_invalid`
 with `errors[]` and an `invalid` audit row. Content equal to the current revision is 409
-`no_changes`. The new revision takes the current policy's staleness limit, not the old one's.
+`no_changes`, unless the set policy's staleness limit differs from the current revision's (then the
+rollback succeeds and records `rollback_of` as usual). The new revision takes the **current** policy's
+staleness limit, not the old one's. With a limit set, a node that does not list `managed_staleness`
+gets nothing from the rollback (it is shown `incompatible` and keeps what it runs): set the limit to
+`null` first.
 
 The draft is untouched unless `reset_draft: true` with the `draft_version` you reviewed (required
 then, refused otherwise), which replaces the draft with that content (412 `version_conflict` when the
@@ -487,7 +497,14 @@ set, `If-Match`) takes both fields, audited as `deployment_set.policy_update`:
   `managed_staleness` capability required); a node that has heard nothing from the control plane for
   that long stops serving the revision (C3b).
 
-A change applies from the next publish or rollback.
+A change applies from the next publish or rollback. The limit is stored on each revision outside its
+content hash, so a publish or rollback succeeds when only the limit changed: after `PUT policy` with
+a new, set or cleared (`null`) limit, publishing the unchanged draft (or rolling back to the current
+content) makes a new generation with the new limit. It is 409 `no_changes` only when the content and
+the limit both equal the newest revision's. The new generation is an ordinary one: it gets a rollout
+(canary or immediate), an outbox row, and the draft is untouched. To drop a limit that a cohort node
+cannot honour (the rollout halted `CAPABILITY_MISSING`), `PUT` the policy with `null` and publish
+again.
 
 **Between C3a and C3b.** A real `gatewayd` does not list `managed_staleness` until C3b's node work
 is merged. Setting a `max_stale_seconds` limit before then makes every real node `incompatible`
@@ -500,7 +517,11 @@ rollout gate: an `incompatible` cohort node halts the rollout.
 Apply migration 0003 and then restart **every** API instance (`serve`) and the distributor before
 anyone publishes or relies on rollouts (`gateway-control migrate`, then restart; `serve` and the
 distributor refuse to start on a schema that is not at the latest migration, but a process that is
-already running keeps running). An API instance still running the C2 code
+already running keeps running). **Take a backup before `migrate`:** there is no down-migration, and
+a C2 binary refuses a database at schema 0003 (`migration_unknown`), so going back to C2 means
+restoring the backup. The migration gives each set one rollout row, for its newest pre-C3 revision
+only (promoted, created by `system:migration`); older revisions have none, so `/rollouts` lists only
+that one for a set published before C3. An API instance still running the C2 code
 writes a revision without a rollout row: its outbox row is never delivered and the distributor
 re-fans it on every pass. Do not run old and new API instances side by side.
 

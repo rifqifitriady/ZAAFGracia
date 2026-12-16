@@ -240,11 +240,40 @@ def test_an_incompatible_cohort_node_halts_with_capability_missing(harness: Harn
     assert (details["node_id"], details["error_codes"]) == ("edge-a", ["CAPABILITY_MISSING"])
 
 
-def test_a_cohort_without_registered_members_holds_the_gate(harness: Harness, database: str, payments: str) -> None:
+def test_a_cohort_with_no_registered_member_left_is_halted_not_promoted(
+    harness: Harness, database: str, payments: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """I3: the only canary was deleted (or replaced under a new id, which is not in the frozen cohort):
+    no node ran the target, so the soak must not promote it. The halt is automatic and audited."""
+    status(database, "edge-a", active=2, result="ack")
+    harness.at(0, payments)  # the gate opens, as it would
     execute(database, "DELETE FROM node_identities WHERE node_id = 'edge-a'")
-    harness.at(0, payments)
-    harness.at(300, payments)
-    assert rollout(database)[0] == "promoted"
+    register_node(database, "edge-new", payments)  # a replacement: not in this rollout's cohort
+    harness.at(400, payments)
+    state, gate_since, version, halt_reason, promoted_by, halted_by = rollout(database)
+    assert (state, gate_since, version, promoted_by, halted_by) == ("halted", None, 2, None, "system:distributor")
+    assert halt_reason == [{"node_id": None, "code": "cohort_lost", "pointer": ""}]
+    [(actor, role, action, result, details)] = audit(database)
+    assert (actor, role, action, result) == ("system:distributor", None, "rollout.halt", "ok")
+    assert details == {
+        "rollout_id": details["rollout_id"], "generation": 2, "automatic": True, "error_codes": ["cohort_lost"],
+        "previous_state": "canary", "state": "halted",
+    }  # the audit row drops nulls: no node_id
+    assert [(x["reason"], x["from"], x["to"]) for x in logged(capsys, "rollout_state")] == [("cohort_lost", "canary", "halted")]
+    assert harness.wakes == 1
+    harness.at(100000, payments)
+    assert rollout(database)[0] == "halted", "a halted rollout waits for a person (promote or publish)"
+
+
+def test_a_set_with_no_canary_node_is_unaffected_by_the_cohort_rule(harness: Harness, database: str) -> None:
+    """An empty cohort by design is created `promoted` at once; the monitor never evaluates it."""
+    set_id = insert_set(database, "plain")
+    register_node(database, "edge-x", set_id)
+    publish_document(database, set_id, doc(1))
+    publish_document(database, set_id, doc(2))
+    harness.at(100000, set_id)
+    assert rows(database, "SELECT state, cardinality(cohort) FROM rollouts ORDER BY target_generation") == [("promoted", 0), ("promoted", 0)]
+    assert audit(database) == []
 
 
 def test_a_locked_rollout_is_skipped(harness: Harness, database: str, payments: str, capsys: pytest.CaptureFixture[str]) -> None:
@@ -633,19 +662,18 @@ def test_a_permanent_nack_from_the_canary_holds_the_others_on_the_baseline(
 
 
 def test_a_distributor_restart_restarts_every_soak(start_distributor: Start, database: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Isolates the startup reset. A cohort whose only node was deregistered holds the gate trivially, so
-    the monitor would keep a `gate_since` of 200 s ago for ever; only `reset_gates` can restart it (to the
-    time of the monitor's first evaluation after the start)."""
+    """The startup marks every node disconnected (C2 §7.1) and clears every open rollout's gate in the
+    same transaction, so the soak restarts: a `gate_since` of 200 s ago does not survive the start."""
     monkeypatch.setattr(rollout_monitor, "TICK_SECONDS", 3600.0)
     set_id = insert_set(database, "payments")
     register_node(database, "edge-a", set_id)
     publish_document(database, set_id, doc(1), cohort=("edge-a",))
-    execute(database, "DELETE FROM node_identities WHERE node_id = 'edge-a'")
+    status(database, "edge-a", active=1, result="ack", epoch=1)
     execute(database, "UPDATE rollouts SET gate_since = now() - interval '200 seconds'")
-    [(before,)] = rows(database, "SELECT now()")
     start_distributor()
-    wait_until(lambda: rows(database, "SELECT gate_since >= %s FROM rollouts", (before,)) == [(True,)])
+    wait_until(lambda: rows(database, "SELECT gate_since IS NULL FROM rollouts") == [(True,)])
     assert rows(database, "SELECT state FROM rollouts") == [("canary",)]
+    assert rows(database, "SELECT connected FROM node_status WHERE node_id = 'edge-a'") == [(False,)]
 
 
 # --- the loop ends only when it is stopped or cancelled --------------------------------------------

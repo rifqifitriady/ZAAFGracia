@@ -33,6 +33,9 @@ TEMPORARY_CODES = frozenset({"RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"})
 RESTART_REQUIRED = "RESTART_REQUIRED"
 CAPABILITY_MISSING = "CAPABILITY_MISSING"
 MANUAL_HALT = "MANUAL_HALT"
+# Halt reason of a rollout whose cohort was not empty at creation and has no registered member left:
+# no canary can ever vouch for the target, so a person decides (spec §4.3, §4.4).
+COHORT_LOST = "cohort_lost"
 MAX_HALT_REASONS = 200
 
 Key = tuple[int, int, bytes]
@@ -132,7 +135,10 @@ class Evaluation:
     error_codes: tuple[str, ...] = ()
 
 
-def evaluate(state: str, gate_since: datetime | None, soak_seconds: int, target: Key, members: Sequence[Member], now: datetime) -> Evaluation:
+def evaluate(
+    state: str, gate_since: datetime | None, soak_seconds: int, target: Key, members: Sequence[Member], now: datetime,
+    *, cohort_size: int,
+) -> Evaluation:
     """§4.3 and §4.4 for a rollout in `canary` or `blocked`; any other state is returned unchanged.
 
     1. A cohort node that is incompatible with the target, or whose result for it is a permanent
@@ -143,7 +149,12 @@ def evaluate(state: str, gate_since: datetime | None, soak_seconds: int, target:
     3. A `blocked` rollout whose blockers are gone returns to `canary` with the gate as it stands now;
        it is never promoted in the same step. In `canary` the gate holds when every member is connected and runs the target; `gate_since`
        is when it last became true (kept while it holds, None while it does not). With no member the
-       gate holds trivially. The rollout is promoted once the gate has held for `soak_seconds`."""
+       gate holds trivially only when the rollout never had a cohort (`cohort_size` 0). The rollout is
+       promoted once the gate has held for `soak_seconds`.
+    4. `cohort_size` is the size of the frozen cohort at creation. When it is above 0 and no member is
+       registered any more (every cohort node was deleted or replaced), nothing can vouch for the
+       target: the rollout is halted with `cohort_lost` instead of being promoted after the soak. A
+       person can still force-promote it or publish again."""
     if state not in EVALUATED_STATES:
         return Evaluation(state, gate_since)
     ordered = sorted(members, key=lambda m: m.node_id)
@@ -163,6 +174,8 @@ def evaluate(state: str, gate_since: datetime | None, soak_seconds: int, target:
         reasons.extend(found)
     if reasons:
         return Evaluation("halted", None, tuple(reasons[:MAX_HALT_REASONS]), offender, offender_codes)
+    if cohort_size > 0 and not ordered:
+        return Evaluation("halted", None, ({"node_id": None, "code": COHORT_LOST, "pointer": ""},), None, (COHORT_LOST,))
     if any(m.result == "nack" and classify([code for code, _ in m.errors]) == "blocking" for m in ordered):
         return Evaluation("blocked", None)
     if not all(m.connected and m.active == target for m in ordered):

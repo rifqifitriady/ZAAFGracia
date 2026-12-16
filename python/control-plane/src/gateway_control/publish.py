@@ -125,6 +125,13 @@ class PublishBody(BaseModel):
     rollout: RolloutOption | None = None
 
 
+def unchanged(latest: revisions_store.Revision | None, sha: bytes, policy: policies_store.SetPolicy) -> bool:
+    """True when a new revision would repeat the newest one: the same content AND the same staleness
+    limit. The limit is stored with the revision outside `content_sha256`, so a policy change alone
+    is a change a publish or rollback may apply (C3 §7.2)."""
+    return latest is not None and latest.content_sha256 == sha and latest.max_stale_seconds == policy.max_stale_seconds
+
+
 async def before_commit(conn: Connection, set_id: UUID, generation: int) -> None:
     """Runs after the publish inserts, before COMMIT. A no-op; tests replace it to inject a crash."""
 
@@ -167,10 +174,10 @@ async def publish(request: Request, access: SetAccess = Depends(set_access("publ
             validation = await validations_store.get(conn, set_id, bytes.fromhex(sha), services.gatewayd_version)
             if validation is None or not validation.valid:
                 raise Problem(409, "not_validated", "This exact draft has not passed validation with the running gatewayd.")
-            latest = await revisions_store.latest(conn, set_id)
-            if latest is not None and latest.content_sha256.hex() == sha:
-                raise Problem(409, "no_changes", "The draft equals the current revision.")
             policy = await policies_store.get(conn, set_id)
+            latest = await revisions_store.latest(conn, set_id)
+            if unchanged(latest, bytes.fromhex(sha), policy):
+                raise Problem(409, "no_changes", "The draft equals the current revision.")
             revision = await revisions_store.insert(
                 conn, set_id, generation + 1, bytes.fromhex(sha), draft.document, access.caller.subject, draft.version,
                 max_stale_seconds=policy.max_stale_seconds,
@@ -271,8 +278,9 @@ async def rollback(request: Request, access: SetAccess = Depends(set_access("adm
             validation = await validations_store.get(conn, set_id, sha, services.gatewayd_version)
             if validation is None or not validation.valid:
                 raise Problem(409, "not_validated", "The revision's content is no longer validated with the running gatewayd.")
+            policy = await policies_store.get(conn, set_id)
             latest = await revisions_store.latest(conn, set_id)
-            if latest is not None and latest.content_sha256 == sha:
+            if unchanged(latest, sha, policy):
                 raise Problem(409, "no_changes", "The revision's content equals the current revision.")
             if body.draft_version is not None:
                 draft = await drafts_store.update(conn, set_id, body.draft_version, source.document, access.caller.subject)
@@ -281,7 +289,6 @@ async def rollback(request: Request, access: SetAccess = Depends(set_access("adm
                     raise Problem(412, "version_conflict", "The draft changed.", headers={"ETag": f'"{current.version}"'})
             else:
                 draft = await drafts_store.get(conn, set_id)
-            policy = await policies_store.get(conn, set_id)
             revision = await revisions_store.insert(
                 conn, set_id, generation + 1, sha, source.document, access.caller.subject, source.draft_version,
                 max_stale_seconds=policy.max_stale_seconds, rollback_of=source.generation,

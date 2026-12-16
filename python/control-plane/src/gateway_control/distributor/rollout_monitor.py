@@ -150,7 +150,8 @@ class RolloutMonitor:
                 assert target is not None, "a rollout's target revision exists (foreign key)"
                 key = (epoch, target.generation, target.content_sha256)
                 members = await self._members(conn, set_id, rollout.cohort, key)
-                result = plan.evaluate(rollout.state, rollout.gate_since, rollout.soak_seconds, key, members, self.clock())
+                result = plan.evaluate(rollout.state, rollout.gate_since, rollout.soak_seconds, key, members, self.clock(),
+                                       cohort_size=len(rollout.cohort))
                 if result.state != rollout.state:
                     changed = (rollout.state, result.state, await self._transition(conn, rollout, result))
                 elif result.gate_since != rollout.gate_since:
@@ -204,7 +205,10 @@ class RolloutMonitor:
             await rollouts_store.halt(conn, rollout.set_id, rollout.id, ACTOR, list(result.halt_reason), expected)
             details.update(node_id=result.offender, error_codes=list(result.error_codes[:MAX_ERROR_CODES]))
             await write(conn, AuditEntry(ACTOR, None, "rollout.halt", rollout.set_id, str(uuid.uuid4()), details), "ok")
-            reason = "capability_missing" if plan.CAPABILITY_MISSING in result.error_codes else "nack"
+            if plan.COHORT_LOST in result.error_codes:
+                reason = "cohort_lost"
+            else:
+                reason = "capability_missing" if plan.CAPABILITY_MISSING in result.error_codes else "nack"
         elif result.state == "promoted":
             await rollouts_store.promote(conn, rollout.set_id, rollout.id, ACTOR, expected)
             await write(conn, AuditEntry(ACTOR, None, "rollout.promote", rollout.set_id, str(uuid.uuid4()), details), "ok")

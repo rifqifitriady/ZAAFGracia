@@ -752,6 +752,28 @@ def test_a_corrupt_baseline_document_is_a_digest_mismatch_and_nothing_is_sent(
     assert consumer.plan_for(UUID(corrupt)) is None, "a new stream gets nothing for a set whose baseline does not verify"
 
 
+def test_a_damaged_old_baseline_does_not_block_a_healthy_promoted_target(
+    database: str, make_consumer: Callable[..., Consumer]
+) -> None:
+    """A promoted rollout's desired revision is its target for every node, so its baseline is neither
+    read nor hashed: the plan holds one document, and a damaged old revision cannot stop the set."""
+    set_id = insert_set(database, "payments")
+    execute(database, "ALTER TABLE revisions DROP CONSTRAINT IF EXISTS revisions_sha_matches_document")
+    with psycopg.connect(database, autocommit=True) as conn, conn.transaction():
+        conn.execute(
+            "INSERT INTO revisions (set_id, generation, content_sha256, document, published_by, draft_version) VALUES (%s, 1, %s, %s, 't', 0)",
+            (set_id, hashlib.sha256(b"other").digest(), canonical_bytes(doc(1))),
+        )
+        add_rollout(conn, set_id, 1)
+        conn.execute("INSERT INTO outbox (set_id, generation) VALUES (%s, 1)", (set_id,))
+    publish_document(database, set_id, doc(2))  # promoted at once; its baseline is the damaged generation 1
+    assert rows(database, "SELECT state, baseline_generation FROM rollouts WHERE target_generation = 2") == [("promoted", 1)]
+    found = make_consumer().plan_for(UUID(set_id))
+    assert found is not None and found.baseline is None
+    assert (found.state, found.target.generation) == ("promoted", 2)
+    assert found.desired("anyone") is found.target
+
+
 class RacingConnection:
     """Runs a restore right after the first statement, as one committing between `load_plan`'s two."""
 
