@@ -159,6 +159,19 @@ def nack(node: FakeNode, node_id: str, code: str, pointer: str = "") -> pb.Snaps
     return snapshot
 
 
+def resent_after(node: FakeNode, node_id: str, snapshot: pb.Snapshot, code: str) -> tuple[pb.Snapshot, float]:
+    """NACK `snapshot` with the temporary `code`; the resent snapshot and the seconds from before the
+    send to its arrival (a lower bound of the distributor's delay, however the test process stalls)."""
+    before = time.monotonic()
+    node.send(apply_result(node_id, snapshot, ack=False, errors=(pb.ApplyError(code=code, pointer="", message="m"),)))
+    resent = node.snapshot(timeout=30)
+    return resent, time.monotonic() - before
+
+
+def gate_since(cp: ControlPlane, set_id: str, rollout_id: str) -> Any:
+    return rollout(cp, set_id, rollout_id)["gate_since"]
+
+
 def audit(cp: ControlPlane, action: str) -> list[tuple[Any, ...]]:
     with psycopg.connect(cp.dsn, autocommit=True) as conn:
         return conn.execute("SELECT actor, role, result, details FROM audit_log WHERE action = %s ORDER BY id", (action,)).fetchall()
@@ -197,6 +210,7 @@ def test_a_canary_promotes_after_the_soak_and_the_defaults_follow(
     assert snapshot.revision.generation == 1
     time.sleep(1.0)  # a window for a wrong offer to arrive, not a synchronization
     assert refuses(port), "no listener before the first snapshot"
+    assert last_sent(cp, "edge-1") is None, "the default was offered nothing"
     assert node.request("GET", "/health/ready") == (503, {"ready": False, "reasons": ["no_snapshot"]})
     view = cp.nodes(set_id)
     items = {i["node_id"]: i for i in view["items"]}
@@ -210,7 +224,9 @@ def test_a_canary_promotes_after_the_soak_and_the_defaults_follow(
     assert upstream(port) == "echo-a"
     assert node.request("GET", "/health/ready")[0] == 200
 
-    # A second publish: the default keeps serving the baseline during the soak.
+    # A second publish: the default keeps serving the baseline during the soak. A long soak, so a
+    # stalled test process cannot outlast it while the assertions on the baseline run.
+    set_policy(cp, set_id, 10)
     second = published(cp, set_id, document(port, node.socket, [backend("echo-b", b.address)]))["rollout"]
     snapshot = canary.snapshot(timeout=5)
     canary.send(apply_result("edge-c", snapshot))
@@ -224,8 +240,8 @@ def test_a_canary_promotes_after_the_soak_and_the_defaults_follow(
         {"epoch": 1, "generation": 2, "nodes": 1}, {"epoch": 1, "generation": 1, "nodes": 1},
     ]
     assert upstream(port) == "echo-a"
-    wait_for(lambda: converged(cp, set_id, "edge-1", 2), 3 + 5 + 2 + 5, "the promotion")
-    assert 3 <= time.monotonic() - acked <= 3 + 5 + 2 + 1
+    wait_for(lambda: converged(cp, set_id, "edge-1", 2), 10 + 5 + 2 + 15, "the promotion")
+    assert time.monotonic() - acked >= 10, "not before the soak (the 5 s and 2 s bounds are unit-tested with a clock)"
     assert upstream(port) == "echo-b"
     view = cp.nodes(set_id)
     assert (view["rollout"]["state"], view["summary"]["converged"], view["summary"]["cohort"]) == ("promoted", 2, 0)
@@ -276,6 +292,7 @@ def test_a_permanent_canary_nack_halts_and_a_forced_promotion_releases_it(
     nack(canary, "edge-c", "ROUTE_INVALID", "/spec/routes/0")
     wait_for(lambda: state(cp, set_id, rollout_id) == "halted", 10, "the halt")
     time.sleep(4)  # a window past the 3 s soak in which nothing may be promoted
+    assert gate_since(cp, set_id, rollout_id) is None, "the NACK keeps the gate closed"
     assert last_sent(cp, "edge-1") == 1
     assert upstream(port) == "echo-a"
     detail = rollout(cp, set_id, rollout_id)
@@ -314,14 +331,15 @@ def test_temporary_nacks_retry_and_restart_required_blocks_until_the_canary_rest
     first_port, second_port = free_port(), free_port()
 
     first = published(cp, set_id, document(first_port, node.socket, [backend("echo-a", a.address)]))["rollout"]["id"]
-    nack(canary, "edge-c", "RELOAD_BUSY")
-    started = time.monotonic()
-    nack(canary, "edge-c", "RELOAD_BUSY")
-    assert 0.9 <= time.monotonic() - started <= 2.0
-    started = time.monotonic()
-    ack(canary, "edge-c")
-    assert 1.9 <= time.monotonic() - started <= 3.0
-    assert state(cp, set_id, first) in ("canary", "promoted"), "temporary NACKs change no state"
+    # D3: resent after 1 s, then 2 s. Lower bounds are the rule under test; the upper bounds only
+    # tell a retry from the 60 s cap (the exact delays are unit-tested), so a loaded host passes.
+    resent, first_delay = resent_after(canary, "edge-c", canary.snapshot(timeout=10), "RELOAD_BUSY")
+    resent, second_delay = resent_after(canary, "edge-c", resent, "RELOAD_BUSY")
+    assert 0.9 <= first_delay <= 1 + 5, first_delay
+    assert 1.9 <= second_delay <= 2 + 5, second_delay
+    assert state(cp, set_id, first) == "canary", "temporary NACKs change no state, and nothing was ACKed"
+    assert gate_since(cp, set_id, first) is None
+    canary.send(apply_result("edge-c", resent))
     wait_for(lambda: converged(cp, set_id, "edge-1", 1), 15, "the promotion")
 
     # A listener change: the canary needs a restart.
@@ -331,6 +349,7 @@ def test_temporary_nacks_retry_and_restart_required_blocks_until_the_canary_rest
     assert audit(cp, "rollout.halt") == []
     time.sleep(2)  # a window in which a blocked rollout must stay blocked
     assert state(cp, set_id, second) == "blocked" and last_sent(cp, "edge-1") == 1
+    assert gate_since(cp, set_id, second) is None
     canary.close()
     restarted = fake_nodes("edge-c")  # the restarted canary applies it
     ack(restarted, "edge-c")
@@ -358,8 +377,8 @@ def test_manual_halt_immediate_supersede_and_late_registration(cp: ControlPlane,
     ack(canary, "edge-c")
     assert ack(default, "edge-d").revision.generation == 1
 
-    # A manual halt during the soak: no promotion.
-    set_policy(cp, set_id, 3)
+    # A manual halt during the soak: no promotion. The soak is long, so the halt always arrives in it.
+    set_policy(cp, set_id, 10)
     publisher = token(cp, "pub", set_id, "publisher")
     second = published(cp, set_id, config(2))["rollout"]["id"]
     ack(canary, "edge-c")
