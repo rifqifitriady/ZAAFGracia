@@ -5,7 +5,8 @@ sampled every 5 s. A: no gateway error and ready throughout, the JWT route keeps
 error until 1790 s after its last contact, 503 `config_stale` from 1800 s + 15 s at the latest.
 After the restart both converge. The raw timeline is written to `ZAAF_E2E_TIMELINE` (an artifact).
 
-Runs only in `.github/workflows/nightly.yml` (and by hand): it takes 35 minutes."""
+Runs only in `.github/workflows/nightly.yml` (and by hand): it takes 35 minutes, so it is skipped unless
+`ZAAF_RUN_30MIN=1` is set (the nightly sets it; a bare `pytest tests/integration` does not run it)."""
 
 from __future__ import annotations
 
@@ -28,6 +29,10 @@ from pki import TestCa
 from upstreams import free_port
 
 __all__ = ["keep_logs_on_failure"]
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("ZAAF_RUN_30MIN") != "1", reason="a 35-minute test: set ZAAF_RUN_30MIN=1 to run it (the nightly does)"
+)
 
 OUTAGE_SECONDS = 30 * 60 + 30
 SAMPLE_SECONDS = 5

@@ -291,7 +291,7 @@ PG_BIN="$(brew --prefix postgresql@17)/bin" GATEWAYD_BIN="$PWD/target/release/ga
     tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py
 ```
 
-`tests/integration/test_cp_outage_30min.py` (a 30-minute control-plane outage, also run by the nightly workflow) is not part of that list: run it alone, or any bare `pytest tests/integration` takes more than 35 minutes longer.
+`tests/integration/test_cp_outage_30min.py` (a 30-minute control-plane outage, also run by the nightly workflow) is not part of that list and is skipped unless `ZAAF_RUN_30MIN=1` is set (the nightly workflow sets it), so a bare `pytest tests/integration` does not spend 35 minutes on it; run it alone with that variable, under `caffeinate -i` on a laptop.
 
 `tests/performance/baseline.py` runs the NFR-02/03 profile: a constant request rate (default 1000 requests/s for 900 s over 100 routes) against one local echo upstream through `gatewayd serve`. It needs the release binary, the packages in `tests/integration/requirements.txt` and the load generator [`oha`](https://github.com/hatoo/oha) on `PATH` (or `--oha PATH`):
 

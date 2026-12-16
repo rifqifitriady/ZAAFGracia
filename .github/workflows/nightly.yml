@@ -16,7 +16,7 @@ on:
 
 concurrency:
   group: nightly-${{ github.ref }}
-  # A newer push to a pull request cancels the older 45-minute run; scheduled and manual runs are
+  # A newer push to a pull request cancels the older 60-minute run; scheduled and manual runs are
   # never cancelled.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -32,7 +32,7 @@ jobs:
   outage-30min:
     name: 30-minute control-plane outage (Linux amd64, PostgreSQL 17)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     services:
       postgres:
         # Same image as control-plane.yml: postgres:17 (17.12), digest of the multi-arch index.
@@ -59,7 +59,7 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustc "+$RUST_TOOLCHAIN" -Vv
       # The same key as control-plane.yml: a scheduled run on main restores the release build that
-      # control-plane.yml cached on main, so the 45 minutes go to the test, not to a cold build.
+      # control-plane.yml cached on main, so the 60 minutes go to the test, not to a cold build.
       - name: Cache cargo registry and target
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -87,6 +87,8 @@ jobs:
           # A failed test copies its node, Admin API and distributor logs here (control_plane.py).
           ZAAF_E2E_LOGS: ${{ runner.temp }}/e2e-logs
           ZAAF_E2E_TIMELINE: ${{ runner.temp }}/e2e-logs/outage-timeline.json
+          # The opt-in the test file requires (a bare `pytest tests/integration` skips it).
+          ZAAF_RUN_30MIN: "1"
         run: |
           mkdir -p "$ZAAF_E2E_LOGS"
           python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_cp_outage_30min.py

@@ -577,4 +577,4 @@ cd ../.. && GATEWAYD_BIN=$PWD/target/release/gatewayd \
 ```
 
 `tests/integration/test_cp_outage_30min.py` runs a 30-minute outage on a schedule (`nightly.yml`); run it
-alone when you need it.
+alone when you need it, with `ZAAF_RUN_30MIN=1` (without it the file is skipped).
