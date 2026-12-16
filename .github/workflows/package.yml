@@ -85,6 +85,8 @@ jobs:
           sudo apt-get install --no-install-recommends -y build-essential cmake libssl-dev pkg-config python3-venv shellcheck
       - name: Lint shell scripts
         run: shellcheck deploy/*.sh deploy/vm/*.sh deploy/tests/*.sh
+      - name: Dry-run the installer for standalone and managed hosts
+        run: deploy/tests/install-managed-dryrun.sh
       - name: Install Rust
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
