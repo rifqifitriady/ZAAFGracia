@@ -136,7 +136,7 @@ def create_app(
         wait = services.login_limit.take(client_key(request.client.host if request.client else None))
         if wait > 0:
             raise Problem(429, "console_busy", "Too many sign-in attempts. Try again in a moment.",
-                          headers={"Retry-After": str(max(1, math.ceil(wait)))})
+                          headers={"Retry-After": str(math.ceil(wait))})
         pending = services.logins.create(request.query_params.get("return"))  # the store keeps only a safe path
         try:
             url = await oidc.authorization_url(state=pending.state, nonce=pending.nonce, challenge=pkce_challenge(pending.verifier))

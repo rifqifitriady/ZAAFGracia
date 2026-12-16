@@ -358,7 +358,9 @@ def test_a_flood_of_sign_in_starts_is_refused_with_a_429_and_creates_no_pending_
 def test_the_limit_lifts_as_the_clock_moves_and_retry_after_is_honest(console: Console) -> None:
     start_logins(console, LOGIN_BURST)
     assert console.client.get("/auth/login", follow_redirects=False).headers["retry-after"] == "2"
-    console.clock.advance(1.0)
+    console.clock.advance(0.25)
+    assert console.client.get("/auth/login", follow_redirects=False).headers["retry-after"] == "2"  # 1.75 s left, rounded up
+    console.clock.advance(0.75)
     assert console.client.get("/auth/login", follow_redirects=False).headers["retry-after"] == "1"  # half a token: one more second
     console.clock.advance(1.0)
     assert console.client.get("/auth/login", follow_redirects=False).status_code == 302
@@ -375,6 +377,12 @@ def test_one_address_flooding_does_not_slow_another(console: Console) -> None:
         assert {v6.get("/auth/login", follow_redirects=False).status_code for _ in range(LOGIN_BURST)} == {302}
     with TestClient(console.client.app, base_url=ORIGIN, client=("2001:db8:7:7:aaaa::2", 4000)) as same_block:
         assert same_block.get("/auth/login", follow_redirects=False).status_code == 429  # same /64: same bucket
+
+
+def test_a_request_without_a_peer_address_shares_one_bucket_instead_of_failing(console: Console) -> None:
+    with TestClient(console.client.app, base_url=ORIGIN, client=None) as nameless:  # type: ignore[arg-type]
+        statuses = [nameless.get("/auth/login", follow_redirects=False).status_code for _ in range(LOGIN_BURST + 1)]
+    assert statuses == [302] * LOGIN_BURST + [429]
 
 
 def test_an_exhausted_bucket_blocks_only_the_start_of_a_sign_in(console: Console) -> None:
