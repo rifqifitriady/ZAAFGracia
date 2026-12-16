@@ -21,6 +21,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from zaaf_console_managed.forward import ALLOW_LIST, ControlPlane, Route
+from zaaf_console_managed.logs import log
 from zaaf_console_managed.oidc import IdpRejected, IdpUnavailable, IdTokenInvalid, OidcClient, pkce_challenge
 from zaaf_console_managed.problems import Problem, install_problem_handlers
 from zaaf_console_managed.security import SAFE_METHODS, ConsoleSecurity
@@ -197,7 +198,10 @@ def create_app(
         if found is not None:
             session = signed_in(request)  # the CSRF token of the session that is about to end
             services.sessions.delete(session.id)  # first: whatever the IdP does, this session is over
-            logout_url = await oidc.end_session_url(session.id_token)
+            try:
+                logout_url = await oidc.end_session_url(session.id_token)
+            except Exception as error:  # noqa: BLE001 - the session is over whatever the IdP lookup does
+                log("end_session_url_failed", level="warn", request_id=getattr(request.state, "request_id", None), reason=type(error).__name__)
         response = JSONResponse({"logout_url": logout_url})
         clear(response, services.session_cookie, samesite="strict")
         return response

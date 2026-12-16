@@ -388,16 +388,21 @@ def test_logout_ends_the_session_even_when_the_idp_is_down(console: Console) -> 
     assert len(console.services.sessions) == 0
 
 
-def test_logout_ends_the_session_even_when_the_idp_url_cannot_be_built(console: Console, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_logout_still_signs_out_when_the_idp_url_cannot_be_built(console: Console, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
     console.sign_in()
     token = console.session()["csrf_token"]
+    capfd.readouterr()
 
     async def broken(id_token: str | None) -> str | None:
-        raise RuntimeError("boom")
+        raise RuntimeError("boom with https://secret.internal/")
 
     monkeypatch.setattr(console.services.oidc, "end_session_url", broken)
-    assert logout(console, token).status_code == 500  # the middleware's answer; nothing about it is shown
+    response = logout(console, token)
+    assert response.status_code == 200 and response.json() == {"logout_url": None}
+    assert "max-age=0" in cookie_headers(response)[SESSION_COOKIE].lower()
     assert len(console.services.sessions) == 0
+    logs = capfd.readouterr().err
+    assert '"reason":"RuntimeError"' in logs and "secret.internal" not in logs and "boom" not in logs
 
 
 def test_logout_without_the_custom_headers_never_reaches_the_session(console: Console) -> None:
