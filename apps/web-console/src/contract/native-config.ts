@@ -254,6 +254,9 @@ export interface PythonPlugin {
  */
 export interface PluginServer {
   id: string;
+  /**
+   * Absolute path of the plugin server's Unix socket. maxLength counts characters; the gateway enforces 100 bytes, so a path with multibyte characters can pass this schema and still be refused by gatewayd.
+   */
   socket_path: string;
   max_in_flight?: number;
   queue_capacity?: number;

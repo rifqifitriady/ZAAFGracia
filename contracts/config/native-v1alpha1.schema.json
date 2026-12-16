@@ -1088,6 +1088,7 @@
         },
         "socket_path": {
           "type": "string",
+          "description": "Absolute path of the plugin server's Unix socket. maxLength counts characters; the gateway enforces 100 bytes, so a path with multibyte characters can pass this schema and still be refused by gatewayd.",
           "minLength": 1,
           "maxLength": 100,
           "pattern": "^/[^\\u0000]*$"
