@@ -90,6 +90,9 @@ describe('classification', () => {
     expect(isSessionEnded(problem(503, 'idp_unavailable'))).toBe(false);
     expect(isSessionEnded(new NoAnswer())).toBe(false);
     expect(isSessionEnded('401')).toBe(false);
+    expect(isSessionEnded(null)).toBe(false);
+    expect(isSessionEnded(undefined)).toBe(false);
+    expect(isSessionEnded({ status: 401 })).toBe(false);
   });
 
   it('treats an unreachable control plane and a missing answer as stale data', () => {
@@ -100,6 +103,8 @@ describe('classification', () => {
     expect(isUnreachable(new TimedOut())).toBe(true);
     expect(isUnreachable(new BackendUnavailable())).toBe(true);
     expect(isUnreachable(problem(502, 'http_error'))).toBe(true);
+    expect(isUnreachable(problem(500, 'http_error'))).toBe(true);
+    expect(isUnreachable(null)).toBe(false);
     expect(isUnreachable(problem(404, 'not_found'))).toBe(false);
     expect(isUnreachable(problem(403, 'forbidden'))).toBe(false);
     expect(isUnreachable(problem(404, 'http_error'))).toBe(false);
@@ -114,11 +119,16 @@ describe('classification', () => {
     expect(isRetryable(problem(504, 'control_plane_timeout'))).toBe(true);
     expect(isRetryable(new NoAnswer())).toBe(true);
     expect(isRetryable(problem(503, 'database_unavailable'))).toBe(true);
+    expect(isRetryable(problem(502, 'bad_gateway'))).toBe(true);
+    expect(isRetryable(problem(504, 'gateway_timeout'))).toBe(true);
+    expect(isRetryable(problem(500, 'internal'))).toBe(false);
     expect(isRetryable(problem(400, 'request_invalid'))).toBe(false);
     expect(isRetryable(problem(422, 'request_invalid'))).toBe(false);
     expect(isRetryable(problem(401, 'session_expired'))).toBe(false);
     expect(isRetryable(problem(403, 'forbidden'))).toBe(false);
     expect(isRetryable(problem(404, 'not_found'))).toBe(false);
     expect(isRetryable(new Error('x'))).toBe(false);
+    expect(isRetryable(null)).toBe(false);
+    expect(isRetryable({ status: 503 })).toBe(false);
   });
 });

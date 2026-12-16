@@ -66,5 +66,6 @@ describe('set basename', () => {
     expect(setNameOf('')).toBeNull();
     expect(setNameOf('/sets/a/b')).toBeNull();
     expect(setNameOf('/other/a')).toBeNull();
+    expect(setNameOf('/x/sets/payments')).toBeNull();
   });
 });

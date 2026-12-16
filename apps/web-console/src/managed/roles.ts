@@ -5,8 +5,8 @@ export const ROLE_ORDER: readonly ManagedRole[] = ['viewer', 'editor', 'publishe
 /** True when `role` is at least `required`. A missing or unknown role (no access) is never enough. */
 export function canAtLeast(role: ManagedRole | null | undefined, required: ManagedRole): boolean {
   if (!role) return false;
-  const rank = ROLE_ORDER.indexOf(role);
-  return rank >= 0 && rank >= ROLE_ORDER.indexOf(required);
+  // An unknown role is -1, below every required role.
+  return ROLE_ORDER.indexOf(role) >= ROLE_ORDER.indexOf(required);
 }
 
 /** What each capability needs on the set (spec section 7). The server is the authority; this only pre-disables. */

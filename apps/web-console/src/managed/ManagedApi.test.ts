@@ -28,6 +28,8 @@ describe('createManagedHttpApi', () => {
     await api.getRevision('S', 3);
     await api.listRollouts('S');
     await api.getRollout('S', 'R');
+    await api.getRollout('S', 'a b/c');
+    await api.listRollouts('S', { before: 5, limit: 10 });
     await api.getPolicy('S');
     await api.listNodes('S', { after: 'n1', limit: 100 });
     await api.listAudit({ set_id: 'S', action: 'revision.publish', before: 7, limit: 50 });
@@ -40,6 +42,8 @@ describe('createManagedHttpApi', () => {
       '/api/managed/sets/S/revisions/3',
       '/api/managed/sets/S/rollouts',
       '/api/managed/sets/S/rollouts/R',
+      '/api/managed/sets/S/rollouts/a%20b%2Fc',
+      '/api/managed/sets/S/rollouts?before=5&limit=10',
       '/api/managed/sets/S/policy',
       '/api/managed/sets/S/nodes?after=n1&limit=100',
       '/api/managed/audit?set_id=S&action=revision.publish&before=7&limit=50',
@@ -179,7 +183,9 @@ describe('createManagedHttpApi', () => {
       await expect(api.getMe()).rejects.toMatchObject({ status: 500, code: 'http_error' });
     }
     const nul = recorder(() => json(null, { status: 502 }, 'application/problem+json'));
-    await expect(nul.api.getMe()).rejects.toMatchObject({ status: 502, code: 'http_error', body: {} });
+    const error = (await nul.api.getMe().catch((e: unknown) => e)) as ApiError;
+    expect(error).toMatchObject({ status: 502, code: 'http_error' });
+    expect(error.body).toEqual({});
   });
 
   it('uses its own sentence when a problem has no code and never the local console text', async () => {
@@ -188,6 +194,11 @@ describe('createManagedHttpApi', () => {
     expect(error).toMatchObject({ status: 500, code: 'http_error' });
     expect(error.message).toBe('The console server answered with HTTP 500.');
     expect(error.message).not.toMatch(/local/i);
+  });
+
+  it('reads the media type without regard to case', async () => {
+    const { api } = recorder(() => new Response('{"code":"forbidden"}', { status: 403, headers: { 'content-type': 'Application/Problem+JSON; charset=utf-8' } }));
+    await expect(api.getMe()).rejects.toMatchObject({ status: 403, code: 'forbidden' });
   });
 
   it('maps a non-JSON 5xx to http_error and any other non-JSON answer to BackendUnavailable', async () => {
