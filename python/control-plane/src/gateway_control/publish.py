@@ -236,7 +236,7 @@ async def _validation_for(
 
 
 @router.post("/deployment-sets/{set_id}/rollback")
-async def rollback(request: Request, access: SetAccess = Depends(set_access("publisher", "revision.rollback"))) -> JSONResponse:
+async def rollback(request: Request, access: SetAccess = Depends(set_access("admin", "revision.rollback"))) -> JSONResponse:
     services = get_services(request)
     set_id = access.deployment_set.id
     entry = access.audit_entry(request, "revision.rollback")

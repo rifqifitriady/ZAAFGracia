@@ -1,6 +1,6 @@
 # Control Plane C3a (managed rollout, rollback, set policy, inventory) Implementation Plan
 
-**Goal:** Make a publish safe to send to a fleet: every publish opens a rollout whose canary nodes get the new revision first and whose other nodes follow automatically after a soak, or stay on the baseline when a canary refuses it; an admin can force or skip the canary, a publisher can halt it, and a rollback republishes old content as a new generation to every node at once. A per-set policy holds the soak and an opt-in staleness limit that travels with each revision to the node. `/nodes` and `/rollouts` show each node's desired revision, the cohort and the fleet's generations.
+**Goal:** Make a publish safe to send to a fleet: every publish opens a rollout whose canary nodes get the new revision first and whose other nodes follow automatically after a soak, or stay on the baseline when a canary refuses it; an admin can force or skip the canary, a publisher can halt it, and an admin's rollback republishes old content as a new generation to every node at once. A per-set policy holds the soak and an opt-in staleness limit that travels with each revision to the node. `/nodes` and `/rollouts` show each node's desired revision, the cohort and the fleet's generations.
 
 **Architecture:** All of it is in the Python control plane (`python/control-plane/src/gateway_control/`). Migration `0003_rollout.sql` adds `set_policies`, `rollouts` (with a transition trigger and one open rollout per set), `node_identities.canary` and three `revisions` columns. `plan.py` holds the pure rules (cohort, desired revision per node, NACK classes, gate and soak). The Admin API gains `set_policy.py`, `rollouts.py`, rollout creation and the rollback route in `publish.py`, and the `/nodes` extensions in `nodes.py`. In the distributor, `plan_cache.py` replaces `snapshots.py` (a set's plan: the newest rollout with its target and baseline snapshots), each stream is offered its own node's desired snapshot, and `rollout_monitor.py` evaluates the gate and writes automatic halts, blocks and promotions. `control.proto` changes comments only, pinned by a descriptor hash.
 
@@ -86,7 +86,7 @@ The monitor takes the time from an injected clock (`time.time` in production), s
 
 #### 5. Rollback
 
-`POST /api/v1/deployment-sets/{id}/rollback`, role publisher, `If-Match: "<current generation>"`. Body (strict JSON integers, `extra="forbid"`):
+`POST /api/v1/deployment-sets/{id}/rollback`, role admin (it skips the canary, as `immediate` does), `If-Match: "<current generation>"`. Body (strict JSON integers, `extra="forbid"`):
 
 | Field | Rule |
 |---|---|
@@ -128,7 +128,7 @@ C3 adds tables and columns; no C1 or C2 column changes meaning. The C1 runner an
 | Method and path | Role | Notes |
 |---|---|---|
 | `POST /deployment-sets/{id}/publish` | publisher; `rollout.mode = "immediate"` needs admin | Body gains optional `rollout: {mode: "canary" \| "immediate"}` (default `canary`). §7.2. |
-| `POST /deployment-sets/{id}/rollback` | publisher | §5. |
+| `POST /deployment-sets/{id}/rollback` | admin | §5. |
 | `GET /deployment-sets/{id}/revisions[/{generation}]` | viewer | Items gain `kind`, `rollback_of`, `max_stale_seconds`. |
 | `GET /deployment-sets/{id}/rollouts?before=&limit=` | viewer | Newest first by `target_generation`; `limit` default 50, max 200; `next_before`. Items: `id, state, mode, target_generation, baseline_generation, cohort_size, created_by, created_at, promoted_at, ended_at`. |
 | `GET /deployment-sets/{id}/rollouts/{rollout_id}` | viewer | §7.3. `ETag: "<version>"`. Unknown id, or a rollout of another set, 404 `rollout_not_found`. |
@@ -2259,7 +2259,7 @@ git commit -m "feat(control-plane): every publish opens a rollout (cohort, super
 
 ### Task 5: Rollback republishes an old revision as a new generation
 
-Spec §5. `POST /deployment-sets/{id}/rollback` (publisher) in `publish.py` (K10): re-validate with the running `gatewayd`, then one transaction as publish, `kind = 'rollback'`, an `immediate` promoted rollout that supersedes any open one, optional `reset_draft`.
+Spec §5. `POST /deployment-sets/{id}/rollback` (admin: it skips the canary, as `immediate` does; owner decision 2026-12-16) in `publish.py` (K10): re-validate with the running `gatewayd`, then one transaction as publish, `kind = 'rollback'`, an `immediate` promoted rollout that supersedes any open one, optional `reset_draft`.
 
 **Files:**
 - Create: `python/control-plane/tests/test_rollback.py`
@@ -2357,14 +2357,14 @@ def test_rollback_republishes_old_content_as_a_new_generation_to_every_node(
     [(halted_id,)] = rows(database, "SELECT id::text FROM rollouts WHERE target_generation = 3")
     set_limit(client, roles, set_id, 3600)
 
-    response = rollback(client, roles["publisher"], set_id, 3, {"generation": 1})
+    response = rollback(client, roles["admin"], set_id, 3, {"generation": 1})
     assert response.status_code == 201, response.text
     assert (response.headers["Location"], response.headers["ETag"]) == (f"/api/v1/deployment-sets/{set_id}/revisions/4", '"4"')
     body = response.json()
     [(rollout_id,)] = rows(database, "SELECT id::text FROM rollouts WHERE target_generation = 4")
     assert {k: body[k] for k in ("generation", "content_sha256", "kind", "rollback_of", "max_stale_seconds", "draft_version", "published_by")} == {
         "generation": 4, "content_sha256": sha_of(variant(1)), "kind": "rollback", "rollback_of": 1,
-        "max_stale_seconds": 3600, "draft_version": 1, "published_by": "pub",
+        "max_stale_seconds": 3600, "draft_version": 1, "published_by": "root",
     }
     assert body["rollout"] == {"id": rollout_id, "mode": "immediate", "state": "promoted"}
     assert body["draft_differs"] is True
@@ -2375,12 +2375,12 @@ def test_rollback_republishes_old_content_as_a_new_generation_to_every_node(
         (1, None, "immediate", "promoted", [], "pub"),
         (2, 1, "immediate", "promoted", [], "pub"),
         (3, 2, "canary", "superseded", ["edge-c"], None),
-        (4, 2, "immediate", "promoted", [], "pub"),
+        (4, 2, "immediate", "promoted", [], "root"),
     ]
     assert rows(database, "SELECT version, document IS NOT NULL FROM drafts WHERE set_id = %s", (set_id,)) == [(draft_version, True)]
     assert rows(database, "SELECT generation FROM outbox ORDER BY id") == [(1,), (2,), (3,), (4,)]
     assert rows(database, "SELECT actor, role, result, details FROM audit_log WHERE action = 'revision.rollback'") == [
-        ("pub", "publisher", "ok", {
+        ("root", "admin", "ok", {
             "generation": 4, "rollback_of": 1, "content_sha256": sha_of(variant(1)), "reset_draft": False,
             "rollout_id": rollout_id, "superseded_rollout_id": halted_id,
         })
@@ -2400,7 +2400,7 @@ def published_third(client: TestClient, roles: dict[str, dict[str, str]], set_id
 def test_reset_draft_sets_the_draft_to_the_rolled_back_content(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
     set_id = create_set(client, roles["admin"])
     version = published(client, roles, set_id, 2)
-    stale = rollback(client, roles["publisher"], set_id, 2, {"generation": 1, "reset_draft": True, "draft_version": version - 1})
+    stale = rollback(client, roles["admin"], set_id, 2, {"generation": 1, "reset_draft": True, "draft_version": version - 1})
     assert (stale.status_code, stale.json()["code"], stale.headers["ETag"]) == (412, "version_conflict", f'"{version}"')
     assert nothing_changed(database, 2)
     assert rows(database, "SELECT result, details FROM audit_log WHERE action = 'revision.rollback'") == [
@@ -2408,12 +2408,12 @@ def test_reset_draft_sets_the_draft_to_the_rolled_back_content(client: TestClien
                       "problem_code": "version_conflict"})
     ]
 
-    response = rollback(client, roles["publisher"], set_id, 2, {"generation": 1, "reset_draft": True, "draft_version": version})
+    response = rollback(client, roles["admin"], set_id, 2, {"generation": 1, "reset_draft": True, "draft_version": version})
     assert response.status_code == 201, response.text
     assert response.json()["draft_differs"] is False
     draft = client.get(f"/api/v1/deployment-sets/{set_id}/draft", headers=roles["editor"])
     assert (draft.json()["version"], draft.json()["document"], draft.json()["content_sha256"]) == (version + 1, variant(1), sha_of(variant(1)))
-    assert draft.json()["updated_by"] == "pub"
+    assert draft.json()["updated_by"] == "root"
     [(details,)] = rows(database, "SELECT details FROM audit_log WHERE action = 'revision.rollback' AND result = 'ok'")
     assert (details["reset_draft"], details["draft_version"], details["generation"]) == (True, version, 3)
 
@@ -2421,20 +2421,22 @@ def test_reset_draft_sets_the_draft_to_the_rolled_back_content(client: TestClien
 def test_rollback_refusals(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
     set_id = create_set(client, roles["admin"])
     published(client, roles, set_id, 2)
-    same = rollback(client, roles["publisher"], set_id, 2, {"generation": 2})
+    same = rollback(client, roles["admin"], set_id, 2, {"generation": 2})
     assert (same.status_code, same.json()["code"]) == (409, "no_changes")
-    stale = rollback(client, roles["publisher"], set_id, 1, {"generation": 1})
+    stale = rollback(client, roles["admin"], set_id, 1, {"generation": 1})
     assert (stale.status_code, stale.json()["code"], stale.headers["ETag"]) == (412, "generation_conflict", '"2"')
-    missing = client.post(f"/api/v1/deployment-sets/{set_id}/rollback", json={"generation": 1}, headers=roles["publisher"])
+    missing = client.post(f"/api/v1/deployment-sets/{set_id}/rollback", json={"generation": 1}, headers=roles["admin"])
     assert (missing.status_code, missing.json()["code"]) == (428, "precondition_required")
+    publisher = rollback(client, roles["publisher"], set_id, 2, {"generation": 1})
+    assert (publisher.status_code, publisher.json()["code"], publisher.json()["required_role"]) == (403, "forbidden", "admin")
     editor = rollback(client, roles["editor"], set_id, 2, {"generation": 1})
-    assert (editor.status_code, editor.json()["code"], editor.json()["required_role"]) == (403, "forbidden", "publisher")
-    unknown = rollback(client, roles["publisher"], set_id, 2, {"generation": 9})
+    assert (editor.status_code, editor.json()["code"], editor.json()["required_role"]) == (403, "forbidden", "admin")
+    unknown = rollback(client, roles["admin"], set_id, 2, {"generation": 9})
     assert (unknown.status_code, unknown.json()["code"]) == (404, "revision_not_found")
     assert nothing_changed(database, 2)
     assert rows(database, "SELECT actor, result, details->>'problem_code' FROM audit_log WHERE action = 'revision.rollback' ORDER BY id") == [
-        ("pub", "conflict", "no_changes"), ("pub", "conflict", "generation_conflict"), ("pub", "conflict", "precondition_required"),
-        ("ed", "denied", "forbidden"),
+        ("root", "conflict", "no_changes"), ("root", "conflict", "generation_conflict"), ("root", "conflict", "precondition_required"),
+        ("pub", "denied", "forbidden"), ("ed", "denied", "forbidden"),
     ]
 
 
@@ -2454,7 +2456,7 @@ def test_rollback_refusals(client: TestClient, roles: dict[str, dict[str, str]],
 def test_the_body_is_strict(client: TestClient, roles: dict[str, dict[str, str]], body: dict[str, Any], pointer: str) -> None:
     set_id = create_set(client, roles["admin"])
     published(client, roles, set_id, 1)
-    response = rollback(client, roles["publisher"], set_id, 1, body)
+    response = rollback(client, roles["admin"], set_id, 1, body)
     assert (response.status_code, response.json()["code"]) == (422, "request_invalid")
     assert [e["pointer"] for e in response.json()["errors"]] == [pointer]
 
@@ -2477,7 +2479,7 @@ def test_content_the_running_gatewayd_rejects_is_revision_invalid(
     calls = tmp_path / "calls"
     upgraded = make_client(runner=counting_gatewayd(fake_gatewayd, calls, valid=False))
     for _ in range(2):  # the second answer comes from the stored result
-        response = rollback(upgraded, roles["publisher"], set_id, 2, {"generation": 1})
+        response = rollback(upgraded, roles["admin"], set_id, 2, {"generation": 1})
         assert (response.status_code, response.json()["code"]) == (422, "revision_invalid")
         assert response.json()["errors"] == [{"code": "ROUTE_INVALID", "pointer": "/spec/routes/0", "message": "bad route"}]
     assert calls.read_text() == "check\n"
@@ -2485,7 +2487,7 @@ def test_content_the_running_gatewayd_rejects_is_revision_invalid(
                 (bytes.fromhex(sha_of(variant(1))),)) == [(False,)]
     assert nothing_changed(database, 2)
     assert rows(database, "SELECT actor, result, details FROM audit_log WHERE action = 'revision.rollback' ORDER BY id") == [
-        ("pub", "invalid", {"rollback_of": 1, "reset_draft": False, "content_sha256": sha_of(variant(1)), "valid": False,
+        ("root", "invalid", {"rollback_of": 1, "reset_draft": False, "content_sha256": sha_of(variant(1)), "valid": False,
                             "error_count": 1, "error_codes": ["ROUTE_INVALID"]}),
     ] * 2
 
@@ -2498,12 +2500,12 @@ def test_content_never_validated_with_the_running_gatewayd_is_checked_once(
     published(client, roles, set_id, 2)
     calls = tmp_path / "calls"
     upgraded = make_client(runner=counting_gatewayd(fake_gatewayd, calls, valid=True))
-    assert rollback(upgraded, roles["publisher"], set_id, 2, {"generation": 1}).status_code == 201
+    assert rollback(upgraded, roles["admin"], set_id, 2, {"generation": 1}).status_code == 201
     assert calls.read_text() == "check\n"
     assert rows(database, "SELECT valid FROM validations WHERE content_sha256 = %s AND gatewayd_version = 'gatewayd fake'",
                 (bytes.fromhex(sha_of(variant(1))),)) == [(True,)]
-    assert rollback(upgraded, roles["publisher"], set_id, 3, {"generation": 2}).status_code == 201
-    assert rollback(upgraded, roles["publisher"], set_id, 4, {"generation": 3}).status_code == 201  # g3 holds g1's content
+    assert rollback(upgraded, roles["admin"], set_id, 3, {"generation": 2}).status_code == 201
+    assert rollback(upgraded, roles["admin"], set_id, 4, {"generation": 3}).status_code == 201  # g3 holds g1's content
     assert calls.read_text() == "check\ncheck\n"
     assert rows(database, "SELECT generation, rollback_of FROM revisions ORDER BY generation") == [(1, None), (2, None), (3, 1), (4, 2), (5, 3)]
 
@@ -2515,7 +2517,7 @@ def test_a_gatewayd_failure_is_audited(
     set_id = create_set(client, roles["admin"])
     published(client, roles, set_id, 2)
     broken = make_client(runner=GatewaydRunner(fake_gatewayd("sys.exit(3)")))
-    response = rollback(broken, roles["publisher"], set_id, 2, {"generation": 1})
+    response = rollback(broken, roles["admin"], set_id, 2, {"generation": 1})
     assert (response.status_code, response.json()["code"]) == (502, "gatewayd_failed")
     assert rows(database, "SELECT result, details->>'problem_code' FROM audit_log WHERE action = 'revision.rollback'") == [("error", "gatewayd_failed")]
     assert nothing_changed(database, 2)
@@ -2624,7 +2626,7 @@ index 8190588..97bb094 100644
 +
 +
 +@router.post("/deployment-sets/{set_id}/rollback")
-+async def rollback(request: Request, access: SetAccess = Depends(set_access("publisher", "revision.rollback"))) -> JSONResponse:
++async def rollback(request: Request, access: SetAccess = Depends(set_access("admin", "revision.rollback"))) -> JSONResponse:
 +    services = get_services(request)
 +    set_id = access.deployment_set.id
 +    entry = access.audit_entry(request, "revision.rollback")
@@ -6923,8 +6925,8 @@ def test_a_rollback_reaches_every_node_at_once_and_no_secret_leaks(
     wait_for(lambda: state(cp, set_id, third) == "halted", 10, "the halted canary")
     draft_before = cp.call("GET", f"/deployment-sets/{set_id}/draft").json()
 
-    publisher = token(cp, "pub", set_id, "publisher")
-    rolled = cp.call("POST", f"/deployment-sets/{set_id}/rollback", json={"generation": 1}, headers={**publisher, "If-Match": '"3"'})
+    admin = token(cp, "rb", set_id, "admin")  # a rollback skips the canary: admin only
+    rolled = cp.call("POST", f"/deployment-sets/{set_id}/rollback", json={"generation": 1}, headers={**admin, "If-Match": '"3"'})
     assert rolled.status_code == 201, rolled.text
     body = rolled.json()
     first_sha = cp.call("GET", f"/deployment-sets/{set_id}/revisions/1").json()["content_sha256"]
@@ -7154,7 +7156,7 @@ index 2aa2c4b..f8bb093 100644
  | `POST /deployment-sets/{id}/draft/validate` | editor |
 -| `POST /deployment-sets/{id}/publish` `{draft_version}` | publisher (`If-Match: "<current generation>"`, `"0"` first) |
 +| `POST /deployment-sets/{id}/publish` `{draft_version, rollout?: {mode}}` | publisher (`If-Match: "<current generation>"`, `"0"` first); `mode: "immediate"` needs admin |
-+| `POST /deployment-sets/{id}/rollback` `{generation, reset_draft?, draft_version?}` | publisher (`If-Match: "<current generation>"`) |
++| `POST /deployment-sets/{id}/rollback` `{generation, reset_draft?, draft_version?}` | admin (`If-Match: "<current generation>"`) |
  | `GET /deployment-sets/{id}/revisions[/{generation}]` | viewer |
 +| `GET /deployment-sets/{id}/rollouts[/{rollout_id}]` | viewer |
 +| `POST /deployment-sets/{id}/rollouts/{rollout_id}/promote` | admin (`If-Match: "<rollout version>"`) |
@@ -7297,7 +7299,7 @@ index 2aa2c4b..f8bb093 100644
 +
 +## Rollback
 +
-+`POST /api/v1/deployment-sets/{id}/rollback` `{generation}` (publisher, `If-Match: "<current
++`POST /api/v1/deployment-sets/{id}/rollback` `{generation}` (admin, `If-Match: "<current
 +generation>"`) republishes revision `generation`'s content as a new generation (`kind: "rollback"`,
 +`rollback_of`) to every node at once, superseding an open rollout. Generations stay gapless. The
 +content is validated with the running `gatewayd` first; failing content is 422 `revision_invalid`

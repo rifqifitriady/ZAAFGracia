@@ -94,14 +94,14 @@ def test_rollback_republishes_old_content_as_a_new_generation_to_every_node(
     [(halted_id,)] = rows(database, "SELECT id::text FROM rollouts WHERE target_generation = 3")
     set_limit(client, roles, set_id, 3600)
 
-    response = rollback(client, roles["publisher"], set_id, 3, {"generation": 1})
+    response = rollback(client, roles["admin"], set_id, 3, {"generation": 1})
     assert response.status_code == 201, response.text
     assert (response.headers["Location"], response.headers["ETag"]) == (f"/api/v1/deployment-sets/{set_id}/revisions/4", '"4"')
     body = response.json()
     [(rollout_id,)] = rows(database, "SELECT id::text FROM rollouts WHERE target_generation = 4")
     assert {k: body[k] for k in ("generation", "content_sha256", "kind", "rollback_of", "max_stale_seconds", "draft_version", "published_by")} == {
         "generation": 4, "content_sha256": sha_of(variant(1)), "kind": "rollback", "rollback_of": 1,
-        "max_stale_seconds": 3600, "draft_version": 1, "published_by": "pub",
+        "max_stale_seconds": 3600, "draft_version": 1, "published_by": "root",
     }
     assert body["rollout"] == {"id": rollout_id, "mode": "immediate", "state": "promoted"}
     assert body["draft_differs"] is True
@@ -112,12 +112,12 @@ def test_rollback_republishes_old_content_as_a_new_generation_to_every_node(
         (1, None, "immediate", "promoted", [], "pub"),
         (2, 1, "immediate", "promoted", [], "pub"),
         (3, 2, "canary", "superseded", ["edge-c"], None),
-        (4, 2, "immediate", "promoted", [], "pub"),
+        (4, 2, "immediate", "promoted", [], "root"),
     ]
     assert rows(database, "SELECT version, document IS NOT NULL FROM drafts WHERE set_id = %s", (set_id,)) == [(draft_version, True)]
     assert rows(database, "SELECT generation FROM outbox ORDER BY id") == [(1,), (2,), (3,), (4,)]
     assert rows(database, "SELECT actor, role, result, details FROM audit_log WHERE action = 'revision.rollback'") == [
-        ("pub", "publisher", "ok", {
+        ("root", "admin", "ok", {
             "generation": 4, "rollback_of": 1, "content_sha256": sha_of(variant(1)), "reset_draft": False,
             "rollout_id": rollout_id, "superseded_rollout_id": halted_id,
         })
@@ -138,7 +138,7 @@ def test_reset_draft_sets_the_draft_to_the_rolled_back_content(client: TestClien
     set_id = create_set(client, roles["admin"])
     version = published(client, roles, set_id, 2)
     before = snapshot(database)
-    stale = rollback(client, roles["publisher"], set_id, 2, {"generation": 1, "reset_draft": True, "draft_version": version - 1})
+    stale = rollback(client, roles["admin"], set_id, 2, {"generation": 1, "reset_draft": True, "draft_version": version - 1})
     assert (stale.status_code, stale.json()["code"], stale.headers["ETag"]) == (412, "version_conflict", f'"{version}"')
     assert nothing_changed(database, 2, before)
     assert rows(database, "SELECT result, details FROM audit_log WHERE action = 'revision.rollback'") == [
@@ -146,33 +146,52 @@ def test_reset_draft_sets_the_draft_to_the_rolled_back_content(client: TestClien
                       "problem_code": "version_conflict"})
     ]
 
-    response = rollback(client, roles["publisher"], set_id, 2, {"generation": 1, "reset_draft": True, "draft_version": version})
+    response = rollback(client, roles["admin"], set_id, 2, {"generation": 1, "reset_draft": True, "draft_version": version})
     assert response.status_code == 201, response.text
     assert response.json()["draft_differs"] is False
     draft = client.get(f"/api/v1/deployment-sets/{set_id}/draft", headers=roles["editor"])
     assert (draft.json()["version"], draft.json()["document"], draft.json()["content_sha256"]) == (version + 1, variant(1), sha_of(variant(1)))
-    assert draft.json()["updated_by"] == "pub"
+    assert draft.json()["updated_by"] == "root"
     [(details,)] = rows(database, "SELECT details FROM audit_log WHERE action = 'revision.rollback' AND result = 'ok'")
     assert (details["reset_draft"], details["draft_version"], details["generation"]) == (True, version, 3)
+
+
+def test_rollback_needs_the_admin_role(client: TestClient, roles: dict[str, dict[str, str]], database: str, token_for: Callable[..., dict[str, str]]) -> None:
+    """Owner decision 2026-12-16: a rollback skips the canary, so it is an admin's power, as `immediate` is."""
+    set_id = create_set(client, roles["admin"])
+    published(client, roles, set_id, 2)
+    before = snapshot(database)
+    for role in ("publisher", "editor", "viewer"):
+        headers = roles[role] if role in roles else token_for("vic", "pay-viewers")  # viewer: a mapped group of the set
+        response = rollback(client, headers, set_id, 2, {"generation": 1})
+        assert (response.status_code, response.json()["code"], response.json()["required_role"]) == (403, "forbidden", "admin"), role
+        assert nothing_changed(database, 2, before), role
+    assert rows(database, "SELECT max(generation) FROM revisions") == [(2,)]
+    assert rows(database, "SELECT actor, role, result, set_id::text, details FROM audit_log WHERE action = 'revision.rollback' ORDER BY id") == [
+        ("pub", "publisher", "denied", set_id, {"problem_code": "forbidden"}),
+        ("ed", "editor", "denied", set_id, {"problem_code": "forbidden"}),
+        ("vic", "viewer", "denied", set_id, {"problem_code": "forbidden"}),
+    ]
+    assert rollback(client, roles["admin"], set_id, 2, {"generation": 1}).status_code == 201
 
 
 def test_rollback_refusals(client: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
     set_id = create_set(client, roles["admin"])
     published(client, roles, set_id, 2)
     before = snapshot(database)
-    same = rollback(client, roles["publisher"], set_id, 2, {"generation": 2})
+    same = rollback(client, roles["admin"], set_id, 2, {"generation": 2})
     assert (same.status_code, same.json()["code"]) == (409, "no_changes")
-    stale = rollback(client, roles["publisher"], set_id, 1, {"generation": 1})
+    stale = rollback(client, roles["admin"], set_id, 1, {"generation": 1})
     assert (stale.status_code, stale.json()["code"], stale.headers["ETag"]) == (412, "generation_conflict", '"2"')
-    missing = client.post(f"/api/v1/deployment-sets/{set_id}/rollback", json={"generation": 1}, headers=roles["publisher"])
+    missing = client.post(f"/api/v1/deployment-sets/{set_id}/rollback", json={"generation": 1}, headers=roles["admin"])
     assert (missing.status_code, missing.json()["code"]) == (428, "precondition_required")
     editor = rollback(client, roles["editor"], set_id, 2, {"generation": 1})
-    assert (editor.status_code, editor.json()["code"], editor.json()["required_role"]) == (403, "forbidden", "publisher")
-    unknown = rollback(client, roles["publisher"], set_id, 2, {"generation": 9})
+    assert (editor.status_code, editor.json()["code"], editor.json()["required_role"]) == (403, "forbidden", "admin")
+    unknown = rollback(client, roles["admin"], set_id, 2, {"generation": 9})
     assert (unknown.status_code, unknown.json()["code"]) == (404, "revision_not_found")
     assert nothing_changed(database, 2, before)
     assert rows(database, "SELECT actor, result, details->>'problem_code' FROM audit_log WHERE action = 'revision.rollback' ORDER BY id") == [
-        ("pub", "conflict", "no_changes"), ("pub", "conflict", "generation_conflict"), ("pub", "conflict", "precondition_required"),
+        ("root", "conflict", "no_changes"), ("root", "conflict", "generation_conflict"), ("root", "conflict", "precondition_required"),
         ("ed", "denied", "forbidden"),
     ]
 
@@ -193,7 +212,7 @@ def test_rollback_refusals(client: TestClient, roles: dict[str, dict[str, str]],
 def test_the_body_is_strict(client: TestClient, roles: dict[str, dict[str, str]], body: dict[str, Any], pointer: str) -> None:
     set_id = create_set(client, roles["admin"])
     published(client, roles, set_id, 1)
-    response = rollback(client, roles["publisher"], set_id, 1, body)
+    response = rollback(client, roles["admin"], set_id, 1, body)
     assert (response.status_code, response.json()["code"]) == (422, "request_invalid")
     assert [e["pointer"] for e in response.json()["errors"]] == [pointer]
 
@@ -217,7 +236,7 @@ def test_content_the_running_gatewayd_rejects_is_revision_invalid(
     upgraded = make_client(runner=counting_gatewayd(fake_gatewayd, calls, valid=False))
     before = snapshot(database)
     for _ in range(2):  # the second answer comes from the stored result
-        response = rollback(upgraded, roles["publisher"], set_id, 2, {"generation": 1})
+        response = rollback(upgraded, roles["admin"], set_id, 2, {"generation": 1})
         assert (response.status_code, response.json()["code"]) == (422, "revision_invalid")
         assert response.json()["errors"] == [{"code": "ROUTE_INVALID", "pointer": "/spec/routes/0", "message": "bad route"}]
     assert calls.read_text() == "check\n"
@@ -225,7 +244,7 @@ def test_content_the_running_gatewayd_rejects_is_revision_invalid(
                 (bytes.fromhex(sha_of(variant(1))),)) == [(False,)]
     assert nothing_changed(database, 2, before)
     assert rows(database, "SELECT actor, result, details FROM audit_log WHERE action = 'revision.rollback' ORDER BY id") == [
-        ("pub", "invalid", {"rollback_of": 1, "reset_draft": False, "content_sha256": sha_of(variant(1)), "valid": False,
+        ("root", "invalid", {"rollback_of": 1, "reset_draft": False, "content_sha256": sha_of(variant(1)), "valid": False,
                             "error_count": 1, "error_codes": ["ROUTE_INVALID"]}),
     ] * 2
 
@@ -238,12 +257,12 @@ def test_content_never_validated_with_the_running_gatewayd_is_checked_once(
     published(client, roles, set_id, 2)
     calls = tmp_path / "calls"
     upgraded = make_client(runner=counting_gatewayd(fake_gatewayd, calls, valid=True))
-    assert rollback(upgraded, roles["publisher"], set_id, 2, {"generation": 1}).status_code == 201
+    assert rollback(upgraded, roles["admin"], set_id, 2, {"generation": 1}).status_code == 201
     assert calls.read_text() == "check\n"
     assert rows(database, "SELECT valid FROM validations WHERE content_sha256 = %s AND gatewayd_version = 'gatewayd fake'",
                 (bytes.fromhex(sha_of(variant(1))),)) == [(True,)]
-    assert rollback(upgraded, roles["publisher"], set_id, 3, {"generation": 2}).status_code == 201
-    assert rollback(upgraded, roles["publisher"], set_id, 4, {"generation": 3}).status_code == 201  # g3 holds g1's content
+    assert rollback(upgraded, roles["admin"], set_id, 3, {"generation": 2}).status_code == 201
+    assert rollback(upgraded, roles["admin"], set_id, 4, {"generation": 3}).status_code == 201  # g3 holds g1's content
     assert calls.read_text() == "check\ncheck\n"
     assert rows(database, "SELECT generation, rollback_of FROM revisions ORDER BY generation") == [(1, None), (2, None), (3, 1), (4, 2), (5, 3)]
 
@@ -256,7 +275,7 @@ def test_a_gatewayd_failure_is_audited(
     published(client, roles, set_id, 2)
     broken = make_client(runner=GatewaydRunner(fake_gatewayd("sys.exit(3)")))
     before = snapshot(database)
-    response = rollback(broken, roles["publisher"], set_id, 2, {"generation": 1})
+    response = rollback(broken, roles["admin"], set_id, 2, {"generation": 1})
     assert (response.status_code, response.json()["code"]) == (502, "gatewayd_failed")
     assert rows(database, "SELECT result, details->>'problem_code' FROM audit_log WHERE action = 'revision.rollback'") == [("error", "gatewayd_failed")]
     assert nothing_changed(database, 2, before)
@@ -279,14 +298,14 @@ def test_a_validation_flipped_between_the_check_and_the_lock_is_not_validated(
 
     monkeypatch.setattr(publish_module, "_validation_for", flip)
     before = snapshot(database)
-    response = rollback(client, roles["publisher"], set_id, 2, {"generation": 1, "reset_draft": True, "draft_version": version})
+    response = rollback(client, roles["admin"], set_id, 2, {"generation": 1, "reset_draft": True, "draft_version": version})
     assert (response.status_code, response.json()["code"]) == (409, "not_validated")
     assert nothing_changed(database, 2, before)
     assert rows(database, "SELECT version FROM drafts WHERE set_id = %s", (set_id,)) == [(version,)]
     assert rows(database, "SELECT result, details->>'problem_code' FROM audit_log WHERE action = 'revision.rollback'") == [("conflict", "not_validated")]
 
 
-def test_a_revision_of_another_set_is_not_found_and_a_foreign_publisher_is_forbidden(
+def test_a_revision_of_another_set_is_not_found_and_a_foreign_admin_is_forbidden(
     client: TestClient, roles: dict[str, dict[str, str]], database: str, token_for: Callable[..., dict[str, str]]
 ) -> None:
     set_a = create_set(client, roles["admin"], "set-a")
@@ -296,28 +315,28 @@ def test_a_revision_of_another_set_is_not_found_and_a_foreign_publisher_is_forbi
     before = snapshot(database)
     revisions_before = rows(database, "SELECT set_id::text, generation FROM revisions ORDER BY 1, 2")
     for body in ({"generation": 3}, {"generation": 4, "reset_draft": True, "draft_version": version_a}):
-        response = rollback(client, roles["publisher"], set_a, 2, body)
+        response = rollback(client, roles["admin"], set_a, 2, body)
         assert (response.status_code, response.json()["code"]) == (404, "revision_not_found"), body
     assert rows(database, "SELECT set_id::text, generation FROM revisions ORDER BY 1, 2") == revisions_before
     assert snapshot(database) == before
     assert rows(database, "SELECT count(*) FROM outbox") == [(6,)]
     assert rows(database, "SELECT count(*) FROM audit_log WHERE action = 'revision.rollback'") == [(0,)]  # a 404 is not audited
 
-    # A publisher of set B only is a bystander on set A.
+    # An admin of set B only is a bystander on set A.
     alice = token_for("alice")
-    assigned = client.put("/api/v1/role-assignments", json={"subject": "alice", "set_id": set_b, "role": "publisher"}, headers=roles["admin"])
+    assigned = client.put("/api/v1/role-assignments", json={"subject": "alice", "set_id": set_b, "role": "admin"}, headers=roles["admin"])
     assert assigned.status_code == 200, assigned.text
     denied = rollback(client, alice, set_a, 2, {"generation": 1})
-    assert (denied.status_code, denied.json()["code"], denied.json()["required_role"]) == (403, "forbidden", "publisher")
+    assert (denied.status_code, denied.json()["code"], denied.json()["required_role"]) == (403, "forbidden", "admin")
     assert rows(database, "SELECT max(generation) FROM revisions WHERE set_id = %s", (set_a,)) == [(2,)]
-    own = rollback(client, alice, set_b, 4, {"generation": 1})  # the same publisher on her own set works
+    own = rollback(client, alice, set_b, 4, {"generation": 1})  # the same admin on her own set works
     assert (own.status_code, own.json()["rollback_of"]) == (201, 1)
     assert own.json()["content_sha256"] == sha_of(variant(31))
     assert rows(database, "SELECT max(generation) FROM revisions WHERE set_id = %s", (set_a,)) == [(2,)]
 
 
 def fresh_roles(token_for: Callable[..., dict[str, str]]) -> dict[str, dict[str, str]]:
-    return {"editor": token_for("ed", "gc-editors"), "publisher": token_for("pub", "gc-publishers")}
+    return {"editor": token_for("ed", "gc-editors"), "publisher": token_for("pub", "gc-publishers"), "admin": token_for("root", "gc-admins")}
 
 
 def race(make_app: Callable[..., FastAPI], requests: list[tuple[str, str, dict[str, str], dict[str, Any], str]]) -> list[httpx2.Response]:
@@ -396,7 +415,7 @@ def test_a_rollback_racing_a_publish_leaves_one_winner_and_consistent_history(
         rollback_body: dict[str, Any] = {"generation": target, **({"reset_draft": True, "draft_version": version} if reset else {})}
         publish_response, rollback_response = race(make_app, [
             ("POST", f"/api/v1/deployment-sets/{set_id}/publish", fresh["publisher"], {"draft_version": version}, f'"{generation}"'),
-            ("POST", f"/api/v1/deployment-sets/{set_id}/rollback", fresh["publisher"], rollback_body, f'"{generation}"'),
+            ("POST", f"/api/v1/deployment-sets/{set_id}/rollback", fresh["admin"], rollback_body, f'"{generation}"'),
         ])
         statuses = (publish_response.status_code, rollback_response.status_code)
         assert sorted(statuses) in ([201, 412], [201, 503]), (n, statuses)
@@ -433,7 +452,7 @@ def test_a_draft_reset_racing_a_draft_edit_has_one_winner_and_loses_nothing(
         edit = variant(500 + n)
         put_response, rollback_response = race(make_app, [
             ("PUT", f"/api/v1/deployment-sets/{set_id}/draft", fresh["editor"], {"document": edit}, f'"{version}"'),
-            ("POST", f"/api/v1/deployment-sets/{set_id}/rollback", fresh["publisher"],
+            ("POST", f"/api/v1/deployment-sets/{set_id}/rollback", fresh["admin"],
              {"generation": target, "reset_draft": True, "draft_version": version}, f'"{generation}"'),
         ])
         [(draft_sha, draft_version, updated_by)] = rows(database, "SELECT sha256(document), version, updated_by FROM drafts WHERE set_id = %s", (set_id,))
@@ -444,5 +463,5 @@ def test_a_draft_reset_racing_a_draft_edit_has_one_winner_and_loses_nothing(
             assert (draft_sha.hex(), updated_by, newest) == (sha_of(edit), "ed", generation)
         else:
             assert (put_response.status_code, rollback_response.status_code) == (412, 201), (n, put_response.text, rollback_response.text)
-            assert (draft_sha.hex(), updated_by, newest) == (rollback_response.json()["content_sha256"], "pub", generation + 1)
+            assert (draft_sha.hex(), updated_by, newest) == (rollback_response.json()["content_sha256"], "root", generation + 1)
         assert_set_invariants(database, set_id)

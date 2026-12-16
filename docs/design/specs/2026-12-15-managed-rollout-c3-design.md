@@ -56,7 +56,7 @@ The draft lists these conflicts in its §7 (eleven entries; the brief counted ni
 ### 2.3 Decisions made in this spec, beyond the owner's list (to confirm)
 
 1. **Cohort is frozen at creation and inherits.** A rollout's cohort is the set's canary nodes plus the cohort of the open rollout it supersedes, limited to nodes registered in the set at that moment. Without inheritance, a node unflagged mid-rollout would be sent the baseline below what it runs and NACK `GENERATION_STALE` (§4.2).
-2. **`rollout.mode = "immediate"` on publish requires admin.** Otherwise any publisher could skip every canary. Rollback stays publisher, as the owner's rollback always skips the canary.
+2. **`rollout.mode = "immediate"` on publish requires admin.** Otherwise any publisher could skip every canary. Rollback needs admin too: like `immediate`, it skips the canary, so it is an admin's power (owner decision, 2026-12-16).
 3. **Manual halt.** `POST …/rollouts/{id}/halt` (publisher) stops an automatic promotion during the soak, for a problem the ACK cannot see (§4.3).
 4. **An incompatible cohort node halts the rollout** (`CAPABILITY_MISSING`): it is the control plane's early form of a permanent NACK.
 5. **Soak and limit bounds.** Soak 0–86,400 s, stored on the rollout at creation. The gate clock restarts after a distributor restart.
@@ -156,7 +156,7 @@ The monitor takes the time from an injected clock (`time.time` in production), s
 
 ## 5. Rollback
 
-`POST /api/v1/deployment-sets/{id}/rollback`, role publisher, `If-Match: "<current generation>"`. Body (strict JSON integers, `extra="forbid"`):
+`POST /api/v1/deployment-sets/{id}/rollback`, role admin (it skips the canary, as `immediate` does), `If-Match: "<current generation>"`. Body (strict JSON integers, `extra="forbid"`):
 
 | Field | Rule |
 |---|---|
@@ -198,7 +198,7 @@ C3 adds tables and columns; no C1 or C2 column changes meaning. The C1 runner an
 | Method and path | Role | Notes |
 |---|---|---|
 | `POST /deployment-sets/{id}/publish` | publisher; `rollout.mode = "immediate"` needs admin | Body gains optional `rollout: {mode: "canary" \| "immediate"}` (default `canary`). §7.2. |
-| `POST /deployment-sets/{id}/rollback` | publisher | §5. |
+| `POST /deployment-sets/{id}/rollback` | admin | §5. A publisher or editor gets 403 `forbidden` with `required_role: "admin"`, audited. |
 | `GET /deployment-sets/{id}/revisions[/{generation}]` | viewer | Items gain `kind`, `rollback_of`, `max_stale_seconds`. |
 | `GET /deployment-sets/{id}/rollouts?before=&limit=` | viewer | Newest first by `target_generation`; `limit` default 50, max 200; `next_before`. Items: `id, state, mode, target_generation, baseline_generation, cohort_size, created_by, created_at, promoted_at, ended_at`. |
 | `GET /deployment-sets/{id}/rollouts/{rollout_id}` | viewer | §7.3. `ETag: "<version>"`. Unknown id, or a rollout of another set, 404 `rollout_not_found`. |
@@ -430,7 +430,7 @@ None carries a payload, a path inside the payload, a key or a certificate.
 | Threat | Control in C3 | Residual |
 |---|---|---|
 | A publisher points node-local paths at arbitrary files, including Lua under `plugin_root` (L3). | `files.allowed_roots`, denied identity, bootstrap and cache paths, symlink-aware check (§10.8). | A publisher can still choose any file inside the roots; the operator decides what the roots hold. |
-| A publisher skips the canary. | `immediate` needs admin; forced promotion needs admin; both audited. Rollback (publisher) only republishes content that was published before and passes current validation. | Rollback to old content with a since-fixed flaw is a publisher's power, audited. |
+| A publisher skips the canary. | `immediate` needs admin; forced promotion needs admin; both audited. Rollback (admin) only republishes content that was published before and passes current validation. | Rollback to old content with a since-fixed flaw is an admin's power, audited. |
 | A compromised or faulty canary node ACKs a bad config so that it auto-promotes, or NACKs to stall rollouts. | The canary is a safety net against mistakes, not a security boundary: ACKs are node-asserted (as in C2). Manual halt, forced promotion and unflagging bound the damage; every transition is audited. | Accepted and documented. |
 | A partitioned node serves a route that was removed for security reasons. | Opt-in staleness limit per set (floor 30 min); inventory `stale_after`; runbook guidance. | Default is unbounded by owner decision; running streams are not cut. |
 | Cache tampering or corruption. | Files 0600 in a 0700 directory owned by the process user, `O_NOFOLLOW`, ownership and mode checks, SHA-256 integrity, payload digest, envelope re-verification, corrupt files set aside. | The SHA-256 detects accidents, not forgery: anyone who can write the cache directory already controls the node. No snapshot signature (review I1, deferred). |
@@ -557,7 +557,7 @@ Rust unit tests: every fencing row including 2a/2b/6a/6b and multi-fault precede
 - Publish g1, g2, g3 (soak 0), roll back to 1: g4 with g1's `content_sha256`, `kind: rollback`, `rollback_of: 1`; every node applies g4 at once, even with a halted canary open (it becomes `superseded`); generations stay gapless.
 - Audit `revision.rollback` with `rollback_of: 1`, `rollout_id` and `superseded_rollout_id`.
 - The draft is untouched and `draft_differs` is true; with `reset_draft` and the right `draft_version` the draft holds g1's content; a stale `draft_version` gives 412 and nothing changes.
-- Rollback to content equal to the current: 409 `no_changes`. Stale `If-Match`: 412. Editor: 403. Unknown generation: 404.
+- Rollback to content equal to the current: 409 `no_changes`. Stale `If-Match`: 412. Publisher and editor: 403 with `required_role: "admin"`, nothing changed. Unknown generation: 404.
 - Content that the running validator rejects (a fake validator in the API test): 422 `revision_invalid` with errors and an `invalid` audit row; a rollback whose content was never validated with the running version runs the validator once and records the row.
 - The new revision carries the current policy's limit, not g1's.
 - Then the full E2E run and the breakpoint commit `feat: harden managed rollout and offline behavior`.
