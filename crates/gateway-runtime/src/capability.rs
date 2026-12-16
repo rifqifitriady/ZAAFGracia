@@ -92,7 +92,7 @@ fn other_warnings(config: &CompiledConfig) -> Vec<Problem> {
         if !config
             .routes
             .iter()
-            .any(|r| r.plugin_ids.contains(&plugin.id))
+            .any(|r| r.plugin_ids.iter().any(|id| id == plugin.id()))
         {
             warnings.push(Problem::new(
                 NOT_ENFORCED,

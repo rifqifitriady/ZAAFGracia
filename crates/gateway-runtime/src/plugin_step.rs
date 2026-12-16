@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gateway_config::{CompiledConfig, CompiledRoute, Problem};
+use gateway_config::{CompiledConfig, CompiledRoute, LuaPlugin, Problem};
 use gateway_lua::{
     Bundle, BundleError, BundleErrorKind, ExecutorConfig, HeaderMutation, LuaExecutor, MutationOp,
     PluginFailure, PluginInput, check_config, load_bundle, resolve_root,
@@ -73,12 +73,15 @@ impl PluginSet {
         previous: Option<&PluginSet>,
     ) -> Result<(Option<Self>, bool), Problem> {
         let spec = &config.native.spec;
-        let bound: Vec<usize> = spec
+        // Lua entries only: a Python entry is served by its plugin server,
+        // never by this set (C4; the runtime refuses one it cannot call in
+        // `unavailable_capabilities` before it gets here).
+        let bound: Vec<(usize, &LuaPlugin)> = spec
             .plugins
             .iter()
             .enumerate()
+            .filter_map(|(i, p)| Some((i, p.as_lua()?)))
             .filter(|(_, p)| config.routes.iter().any(|r| r.plugin_ids.contains(&p.id)))
-            .map(|(i, _)| i)
             .collect();
         if bound.is_empty() {
             return Ok((None, previous.is_some()));
@@ -96,8 +99,7 @@ impl PluginSet {
         let mut bundles: Vec<Bundle> = Vec::new();
         let mut by_name: HashMap<String, usize> = HashMap::new();
         let mut plugins = HashMap::new();
-        for i in bound {
-            let plugin = &spec.plugins[i];
+        for (i, plugin) in bound {
             let index = match by_name.get(&plugin.bundle) {
                 Some(&index) => index,
                 None => {

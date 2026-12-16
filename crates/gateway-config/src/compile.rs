@@ -241,7 +241,7 @@ pub fn compile_config(
         &mut problems,
     );
     let plugin_ids = unique_ids(
-        spec.plugins.iter().map(|p| p.id.as_str()),
+        spec.plugins.iter().map(Plugin::id),
         "/spec/plugins",
         &mut problems,
     );

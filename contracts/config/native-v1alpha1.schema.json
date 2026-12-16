@@ -191,6 +191,14 @@
             "queue_timeout_ms"
           ],
           "additionalProperties": false
+        },
+        "plugin_servers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pluginServer"
+          },
+          "minItems": 0,
+          "default": []
         }
       },
       "required": [
@@ -957,24 +965,196 @@
       ]
     },
     "plugin": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "kind": {
+              "const": "lua"
+            },
+            "bundle": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "config": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "id",
+            "bundle",
+            "config"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "kind": {
+              "const": "python"
+            },
+            "server": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "plugin": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "config": {
+              "type": "object"
+            },
+            "input_headers": {
+              "type": "array",
+              "items": {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/headerName"
+                  },
+                  {
+                    "not": {
+                      "const": "*"
+                    }
+                  }
+                ]
+              },
+              "minItems": 0,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "default": []
+            },
+            "owned_headers": {
+              "type": "array",
+              "items": {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/headerName"
+                  },
+                  {
+                    "not": {
+                      "const": "*"
+                    }
+                  }
+                ]
+              },
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "deadline_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 20
+            },
+            "failure_mode": {
+              "enum": [
+                "closed",
+                "open"
+              ],
+              "default": "closed"
+            },
+            "allow_reject": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "server",
+            "plugin",
+            "config",
+            "owned_headers"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "pluginServer": {
       "type": "object",
       "properties": {
         "id": {
           "type": "string",
           "pattern": "^[a-z][a-z0-9-]{0,62}$"
         },
-        "bundle": {
+        "socket_path": {
           "type": "string",
-          "pattern": "^[a-z][a-z0-9-]{0,62}$"
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^/[^\\u0000]*$"
         },
-        "config": {
-          "type": "object"
+        "max_in_flight": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024,
+          "default": 64
+        },
+        "queue_capacity": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4096,
+          "default": 128
+        },
+        "queue_timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 5
+        },
+        "max_request_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 1048576,
+          "default": 32768
+        },
+        "max_response_bytes": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 1048576,
+          "default": 16384
+        },
+        "connect_timeout_ms": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 5000,
+          "default": 200
+        },
+        "circuit": {
+          "type": "object",
+          "properties": {
+            "failure_threshold": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 5
+            },
+            "open_ms": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 600000,
+              "default": 10000
+            }
+          },
+          "additionalProperties": false
+        },
+        "peer_uid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967294
         }
       },
       "required": [
         "id",
-        "bundle",
-        "config"
+        "socket_path"
       ],
       "additionalProperties": false
     },
