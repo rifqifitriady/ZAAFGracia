@@ -333,11 +333,19 @@ you do that, restrict the port as described under [Exposing the distributor](#ex
   stream (a reconnect or a restart) sends the node's desired revision again.
 - Compatibility: a snapshot lists `required_capabilities` derived from the document:
   - always `routing` and `managed`;
-  - `https_listeners`, `upstream_tls`, `jwt`, `local_rate_limit` and `lua_plugins` when the
-    document uses them;
+  - `https_listeners`, `upstream_tls`, `jwt`, `local_rate_limit` and `lua_plugins` (an entry
+    that is not `kind: "python"`) when the document uses them;
   - `upstream_health` when a backend has a `health` block;
+  - `client_ip` when a listener has a `client_ip` block, and `ip_access` or `cors` when a policy
+    of that kind exists;
+  - `route_filters` when a route has a `filters` list, even an empty one;
   - `managed_staleness` when the revision carries a `max_stale_seconds` limit (see
-    [Set policy](#set-policy)).
+    [Set policy](#set-policy));
+  - `python_plugins` when a plugin has `kind: "python"` or the document has a non-empty
+    `plugin_servers`. `gatewayd` does not list it until C4b, so such a document is shown
+    `incompatible` with every node until then.
+
+  The names are emitted in the order of `NAMES` in `distributor/capabilities.py`.
 
   A node whose Hello lacks one of them, or lacks the payload format, gets no snapshot and is shown
   `incompatible` with `missing_capabilities` in the nodes view. The node's own check stays the
