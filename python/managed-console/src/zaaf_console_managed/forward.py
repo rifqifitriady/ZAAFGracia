@@ -30,6 +30,7 @@ import httpx2
 from starlette.requests import Request
 from starlette.responses import Response
 
+from zaaf_console_managed.logs import log
 from zaaf_console_managed.oidc import IdpRejected, IdpUnavailable, OidcClient
 from zaaf_console_managed.problems import Problem
 from zaaf_console_managed.sessions import Session
@@ -261,14 +262,15 @@ class ControlPlane:
             if len(value) > IF_MATCH_MAX or not all(0x20 <= ord(c) <= 0x7E for c in value):
                 raise Problem(400, "request_invalid", "The request is not valid.")
             headers["If-Match"] = value
-        body = await self._read_body(request) if route.method in BODY_METHODS else None
-        if body is not None:
-            headers["Content-Type"] = "application/json"
+        # Capacity first: a refused request must not make the server read up to 4 MiB of body.
         if self._in_flight >= GLOBAL_LIMIT or session.in_flight >= PER_SESSION_LIMIT:
             raise Problem(429, "console_busy", "The console is busy. Try again in a moment.", headers={"Retry-After": RETRY_AFTER_SECONDS})
         self._in_flight += 1
         session.in_flight += 1
         try:
+            body = await self._read_body(request) if route.method in BODY_METHODS else None
+            if body is not None:
+                headers["Content-Type"] = "application/json"
             return await self._call(request, session, route, target, query, headers, body, on_session_end)
         finally:
             self._in_flight -= 1
@@ -400,7 +402,9 @@ class ControlPlane:
             raise
         except (httpx2.TimeoutException, TimeoutError):
             raise Problem(504, "control_plane_timeout", "The control plane did not answer in time.") from None
-        except Exception:  # noqa: BLE001 - connection refused, TLS failure, reset: all "not reachable"
+        except Exception as error:  # noqa: BLE001 - connection refused, TLS failure, reset: all "not reachable"
+            # The class name only (an operator can tell a TLS failure from a refusal); never the message, which may carry a URL.
+            log("control_plane_error", level="warn", request_id=getattr(request.state, "request_id", None), reason=type(error).__name__)
             raise Problem(502, "control_plane_unreachable", "The control plane is not reachable.") from None
         request_id = raw_headers.get("x-request-id", "")
         if 0 < len(request_id) <= 64 and request_id.isascii() and request_id.isprintable():

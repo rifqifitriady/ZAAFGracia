@@ -413,9 +413,10 @@ def test_the_request_body_is_capped_while_streaming(stack: Stack) -> None:
     assert stack.cp.calls == []
 
 
-def test_the_forwarder_caps_the_request_body_on_its_own(bare: Stack) -> None:
-    """Without the middleware in front, at the ASGI layer so that the chunks are really read one at a time."""
-    messages = 0
+def drive_post(stack: Stack, chunks: int) -> tuple[list[dict[str, Any]], int]:
+    """POSTs to the echo route at the ASGI layer, without the middleware, so that the body chunks are
+    really pulled one at a time. Returns the messages sent and the number of body reads."""
+    reads = 0
     scope = {
         "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "https", "server": ("console.example.com", 443),
         "path": f"/api/managed/sets/{SET}/echo", "raw_path": f"/api/managed/sets/{SET}/echo".encode(), "query_string": b"", "root_path": "",
@@ -423,9 +424,9 @@ def test_the_forwarder_caps_the_request_body_on_its_own(bare: Stack) -> None:
     }
 
     async def receive() -> dict[str, Any]:
-        nonlocal messages
-        messages += 1
-        assert messages <= 64, "the forwarder read the whole body"
+        nonlocal reads
+        reads += 1
+        assert reads <= chunks, "the forwarder read the whole body"
         return {"type": "http.request", "body": b"x" * (1024 * 1024), "more_body": True}
 
     sent: list[dict[str, Any]] = []
@@ -433,9 +434,27 @@ def test_the_forwarder_caps_the_request_body_on_its_own(bare: Stack) -> None:
     async def send(message: dict[str, Any]) -> None:
         sent.append(message)
 
-    asyncio.run(bare.app(scope, receive, send))
+    asyncio.run(stack.app(scope, receive, send))
+    return sent, reads
+
+
+def test_the_forwarder_caps_the_request_body_on_its_own(bare: Stack) -> None:
+    sent, reads = drive_post(bare, chunks=64)
     assert sent[0]["status"] == 413 and json.loads(sent[1]["body"])["code"] == "request_invalid"
-    assert bare.cp.calls == [] and messages == 5, "the body is cut as soon as it passes 4 MiB"
+    assert bare.cp.calls == [] and reads == 5, "the body is cut as soon as it passes 4 MiB"
+    assert bare.session.in_flight == 0 and bare.plane._in_flight == 0, "a refused body gives its slot back"  # noqa: SLF001
+
+
+@pytest.mark.parametrize("which", ["session", "global"])
+def test_a_busy_refusal_does_not_read_the_request_body(bare: Stack, monkeypatch: pytest.MonkeyPatch, which: str) -> None:
+    if which == "session":
+        bare.session.in_flight = forward.PER_SESSION_LIMIT
+    else:
+        monkeypatch.setattr(forward, "GLOBAL_LIMIT", 0)
+    sent, reads = drive_post(bare, chunks=0)  # any read of the body fails the test
+    assert sent[0]["status"] == 429 and json.loads(sent[1]["body"])["code"] == "console_busy" and reads == 0
+    assert bare.cp.calls == []
+    bare.session.in_flight = 0
 
 
 def test_a_body_of_exactly_4_mib_is_accepted(bare: Stack) -> None:
@@ -597,7 +616,9 @@ FAILURES = [
 
 
 @pytest.mark.parametrize("error, status, code", FAILURES, ids=[type(e).__name__ + str(i) for i, (e, _, _) in enumerate(FAILURES)])
-def test_unreachable_and_timeout_are_distinguished(idp: FakeIdp, clock: FakeClock, error: Exception, status: int, code: str) -> None:
+def test_unreachable_and_timeout_are_distinguished(
+    idp: FakeIdp, clock: FakeClock, error: Exception, status: int, code: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     def refuse(request: httpx2.Request) -> httpx2.Response:
         raise error
 
@@ -605,6 +626,13 @@ def test_unreachable_and_timeout_are_distinguished(idp: FakeIdp, clock: FakeCloc
         response = stack.client.get("/api/managed/me")
         assert response.status_code == status and code_of(response) == code
         assert "10.0.0.9" not in response.text and "refused" not in response.text and "slow" not in response.text
+        logged = capsys.readouterr().err
+        assert "10.0.0.9" not in logged and "control.internal" not in logged and "?" not in logged.split('"event":"control_plane_error"')[-1].split("}")[0]
+        if status == 502:  # a transport failure is logged by class only; a timeout is its own, expected answer
+            line = next(json.loads(x) for x in logged.splitlines() if '"control_plane_error"' in x)
+            assert line["reason"] == type(error).__name__ and line["level"] == "warn" and line["request_id"]
+        else:
+            assert "control_plane_error" not in logged
         assert stack.plane._in_flight == 0 and stack.session.in_flight == 0 and stack.ended == []  # noqa: SLF001
 
 
