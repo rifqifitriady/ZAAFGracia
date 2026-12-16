@@ -6,6 +6,7 @@ import {
   PROTECTED_REQUEST_HEADERS,
   PROTECTED_RESPONSE_HEADERS,
   blankFiltersForm,
+  type ChangeRow,
   effectiveTarget,
   filterIssues,
   filtersFromForm,
@@ -182,9 +183,12 @@ describe('fieldForFilterPointer', () => {
     { type: 'request_query_modifier', add: [{ name: 'q', value: '1' }] },
   ];
   const route = '/spec/routes/0';
+  const row = (op: ChangeRow['op'], name: string): ChangeRow => ({ op, name, value: op === 'remove' ? '' : '1' });
+  const formOf = (filters: RouteFilter[] | undefined): FiltersForm => filtersToForm(filters);
 
   it('maps a pointer to the rewrite field or the table row', () => {
-    const at = (rest: string) => fieldForFilterPointer(route, `${route}/filters${rest}`, original);
+    const form = formOf(original);
+    const at = (rest: string) => fieldForFilterPointer(route, `${route}/filters${rest}`, original, form);
     expect(at('/1/hostname')).toEqual({ field: 'hostname' });
     expect(at('/1/path/value')).toEqual({ field: 'pathValue' });
     expect(at('/1/path/type')).toEqual({ field: 'pathMode' });
@@ -194,6 +198,82 @@ describe('fieldForFilterPointer', () => {
     expect(at('/2/add/0/value')).toEqual({ table: 'query', row: 0 });
     expect(at('/0')).toEqual({ table: 'responseHeaders' });
     expect(at('')).toEqual({ field: 'form' });
-    expect(fieldForFilterPointer(route, `${route}/id`, original)).toBeNull();
+    expect(fieldForFilterPointer(route, `${route}/id`, original, form)).toBeNull();
+  });
+
+  it('does not depend on the order of the rows', () => {
+    // Saved as set [b, d], add [c], remove [a]: the pointers count within each operation.
+    const saved: RouteFilter[] = [
+      { type: 'request_header_modifier', set: [{ name: 'b', value: '1' }, { name: 'd', value: '1' }], add: [{ name: 'c', value: '1' }], remove: ['a'] },
+    ];
+    const form = base();
+    form.requestHeaders = [row('remove', 'a'), row('add', 'c'), row('set', 'b'), row('set', 'd')];
+    const at = (rest: string) => fieldForFilterPointer(route, `${route}/filters/0${rest}`, saved, form);
+    expect(at('/set/0/value')).toEqual({ table: 'requestHeaders', row: 2 });
+    expect(at('/set/1/name')).toEqual({ table: 'requestHeaders', row: 3 });
+    expect(at('/add/0/value')).toEqual({ table: 'requestHeaders', row: 1 });
+    expect(at('/remove/0')).toEqual({ table: 'requestHeaders', row: 0 });
+  });
+
+  it('follows a Set row flipped to Remove', () => {
+    // [set a, set b] saved, then row 0 flipped to Remove: /set/0 is now row 1 (b).
+    const saved: RouteFilter[] = [{ type: 'request_header_modifier', set: [{ name: 'a', value: '1' }, { name: 'b', value: '1' }] }];
+    const form = base();
+    form.requestHeaders = [row('remove', 'a'), row('set', 'b')];
+    expect(fieldForFilterPointer(route, `${route}/filters/0/set/0/name`, saved, form)).toEqual({ table: 'requestHeaders', row: 1 });
+  });
+
+  it('follows an Add row typed after a Set row', () => {
+    const saved: RouteFilter[] = [{ type: 'request_query_modifier', set: [{ name: 'a', value: '1' }], add: [{ name: 'b', value: '1' }] }];
+    const form = base();
+    form.query = [row('set', 'a'), row('add', 'b'), row('set', 'c')];
+    expect(fieldForFilterPointer(route, `${route}/filters/0/add/0/value`, saved, form)).toEqual({ table: 'query', row: 1 });
+    expect(fieldForFilterPointer(route, `${route}/filters/0/set/1/name`, saved, form)).toEqual({ table: 'query', row: 2 });
+  });
+
+  it('falls back to the table when the row is not there, the index is missing or not a number', () => {
+    const saved: RouteFilter[] = [{ type: 'request_header_modifier', set: [{ name: 'a', value: '1' }] }];
+    const form = base();
+    form.requestHeaders = [row('set', 'a')];
+    const at = (rest: string) => fieldForFilterPointer(route, `${route}/filters/0${rest}`, saved, form);
+    expect(at('/set/1/name')).toEqual({ table: 'requestHeaders' });
+    expect(at('/add/0')).toEqual({ table: 'requestHeaders' });
+    expect(at('/set')).toEqual({ table: 'requestHeaders' });
+    expect(at('/set/x/name')).toEqual({ table: 'requestHeaders' });
+    expect(at('/set/-1')).toEqual({ table: 'requestHeaders' });
+    expect(at('/set/0.5')).toEqual({ table: 'requestHeaders' });
+  });
+
+  it('maps a url_rewrite pointer to /path alone and to a non-numeric filter index', () => {
+    const form = formOf(original);
+    expect(fieldForFilterPointer(route, `${route}/filters/1/path`, original, form)).toEqual({ field: 'pathValue' });
+    expect(fieldForFilterPointer(route, `${route}/filters/x/hostname`, original, form)).toEqual({ field: 'form' });
+    expect(fieldForFilterPointer(route, `${route}/filters/9/set/0`, original, form)).toEqual({ field: 'form' });
+  });
+});
+
+describe('a filter of an unknown type', () => {
+  const alien = { type: 'body_transform', mode: 'x' } as unknown as RouteFilter;
+  const proto = { type: 'toString' } as unknown as RouteFilter;
+
+  it('is not mistaken for a query modifier and passes through untouched', () => {
+    const original: RouteFilter[] = [
+      { type: 'request_query_modifier', set: [{ name: 'a', value: '1' }] },
+      alien,
+      proto,
+    ];
+    const form = filtersToForm(original);
+    expect(form.query.map((r) => r.name)).toEqual(['a']);
+    const out = filtersFromForm(form, original);
+    expect(out).toEqual(original);
+    expect(out).not.toContain(undefined);
+    form.query = [];
+    expect(filtersFromForm(form, original)).toEqual([alien, proto]);
+  });
+
+  it('maps its pointers to the whole form', () => {
+    const original = [alien];
+    expect(fieldForFilterPointer('/r', '/r/filters/0/set/0/name', original, blankFiltersForm())).toEqual({ field: 'form' });
+    expect(fieldForFilterPointer('/r', '/r/filters/0', [proto], blankFiltersForm())).toEqual({ field: 'form' });
   });
 });

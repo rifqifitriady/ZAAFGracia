@@ -70,9 +70,10 @@ export function filtersToForm(filters: RouteFilter[] | undefined): FiltersForm {
       form.requestHeaders = rowsOf(filter);
     } else if (filter.type === 'response_header_modifier') {
       form.responseHeaders = rowsOf(filter);
-    } else {
+    } else if (filter.type === 'request_query_modifier') {
       form.query = rowsOf(filter);
     }
+    // Any other `type` is not edited by the form (see filtersFromForm).
   }
   return form;
 }
@@ -125,7 +126,11 @@ export function filtersFromForm(form: FiltersForm, original: RouteFilter[] | und
     'response_header_modifier',
     'request_query_modifier',
   ];
-  const kept = (original ?? []).map((f) => built[f.type]).filter((f): f is RouteFilter => f !== null);
+  // A filter whose `type` the console does not know passes through untouched, in its place.
+  const known = (type: string) => Object.prototype.hasOwnProperty.call(built, type);
+  const kept = (original ?? [])
+    .map((f) => (known(f.type) ? built[f.type] : f))
+    .filter((f): f is RouteFilter => f !== null);
   const added = order.filter((t) => !originalOf(t)).map((t) => built[t]).filter((f): f is RouteFilter => f !== null);
   const filters = [...kept, ...added];
   return filters.length === 0 ? undefined : filters;
@@ -208,11 +213,19 @@ const TABLE_OF: Partial<Record<RouteFilter['type'], TableName>> = {
  * Maps a pointer below a route's `filters` to the rewrite field or table row that edits it, or
  * `null` when it is not under `filters`. `filters` is the array the pointer was computed on, so
  * the filter at index k is the one the issue is about.
+ *
+ * `form` is the form as it is now. `/set/N`, `/add/N` and `/remove/N` name the Nth change of that
+ * operation in the saved modifier, and `filtersFromForm` writes them in the table's row order, so
+ * the row is the Nth row of that operation in `form`'s table whatever order the rows are in. When
+ * no such row exists (the table changed since the pointer was computed) the table is returned
+ * without a row, like a pointer that names no index. A filter of an unknown `type` maps to the
+ * whole form.
  */
 export function fieldForFilterPointer(
   routePointer: string,
   pointer: string,
   filters: RouteFilter[] | undefined,
+  form: FiltersForm,
 ): FilterField | null {
   const base = `${routePointer}/filters`;
   if (pointer !== base && !pointer.startsWith(`${base}/`)) return null;
@@ -225,10 +238,11 @@ export function fieldForFilterPointer(
     if (section === 'path') return { field: parts[2] === 'type' ? 'pathMode' : 'pathValue' };
     return { field: 'rewrite' };
   }
-  const table = TABLE_OF[filter.type]!;
+  const table = Object.prototype.hasOwnProperty.call(TABLE_OF, filter.type) ? TABLE_OF[filter.type] : undefined;
+  if (table === undefined) return { field: 'form' };
   if (section !== 'set' && section !== 'add' && section !== 'remove') return { table };
-  const modifier = filter as Modifier;
-  const offset =
-    section === 'set' ? 0 : section === 'add' ? (modifier.set?.length ?? 0) : (modifier.set?.length ?? 0) + (modifier.add?.length ?? 0);
-  return index === undefined ? { table } : { table, row: offset + Number(index) };
+  if (index === undefined || !/^\d+$/.test(index)) return { table };
+  let seen = Number(index);
+  const row = form[table].findIndex((r) => r.op === section && seen-- === 0);
+  return row === -1 ? { table } : { table, row };
 }
