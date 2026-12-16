@@ -8,7 +8,7 @@ from typing import Any
 
 ALWAYS = ("routing", "managed")
 # Every name this module can require; each must be one gatewayd lists (checked end to end).
-NAMES = (*ALWAYS, "https_listeners", "upstream_tls", "jwt", "local_rate_limit", "lua_plugins", "upstream_health", "client_ip", "ip_access", "cors")
+NAMES = (*ALWAYS, "https_listeners", "upstream_tls", "jwt", "local_rate_limit", "lua_plugins", "upstream_health", "client_ip", "ip_access", "cors", "route_filters")
 
 
 def _objects(value: Any) -> list[dict[str, Any]]:
@@ -42,4 +42,7 @@ def required_capabilities(document: Any) -> list[str]:
         required.append("ip_access")
     if "cors" in kinds:
         required.append("cors")
+    # E1b: a node without route filters rejects the `filters` key as unknown, even an empty list.
+    if any(isinstance(route.get("filters"), list) for route in _objects(spec.get("routes"))):
+        required.append("route_filters")
     return required

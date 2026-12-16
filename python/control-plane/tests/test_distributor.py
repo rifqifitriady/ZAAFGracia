@@ -304,6 +304,7 @@ EDGE_DOCUMENTS = {
     "client_ip": {"listeners": [{"id": "l", "client_ip": {"trusted_proxies": ["10.0.0.0/8"]}}]},
     "ip_access": {"policies": [{"id": "p", "kind": "ip_access", "allow": ["10.0.0.0/8"]}]},
     "cors": {"policies": [{"id": "p", "kind": "cors", "allow_origins": ["*"], "allow_methods": ["GET"]}]},
+    "route_filters": {"routes": [{"id": "r", "filters": [{"type": "url_rewrite", "hostname": "orders.internal"}]}]},
 }
 
 

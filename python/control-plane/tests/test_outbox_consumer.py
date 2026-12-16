@@ -53,6 +53,7 @@ def test_required_capabilities_follow_the_document() -> None:
             "listeners": [{"protocol": "HTTPS", "client_ip": {"trusted_proxies": ["10.0.0.0/8"]}}],
             "backends": [{"tls": {"enabled": True}}, {"health": {"passive": {"consecutive_failures": 5}}}],
             "policies": [{"kind": "jwt"}, {"kind": "local_rate_limit"}, {"kind": "ip_access"}, {"kind": "cors"}],
+            "routes": [{"id": "r", "filters": []}],
             "plugins": [{"id": "p"}],
         }
     }
@@ -79,6 +80,20 @@ def test_edge_fields_require_their_capabilities() -> None:
     assert capabilities.required_capabilities(both) == ["routing", "managed", "ip_access", "cors"]
     for listeners in ([{"id": "l"}], [{"id": "l", "client_ip": None}], [{"id": "l", "client_ip": "on"}], ["x"]):
         assert capabilities.required_capabilities({"spec": {"listeners": listeners}}) == ["routing", "managed"], listeners
+
+
+def test_route_filters_require_their_capability() -> None:
+    """E1b: a node without `route_filters` rejects the `filters` key as unknown, so it is shown incompatible."""
+    one = {"spec": {"routes": [{"id": "a"}, {"id": "b", "filters": [{"type": "url_rewrite", "hostname": "x.internal"}]}]}}
+    assert capabilities.required_capabilities(one) == ["routing", "managed", "route_filters"]
+    # An empty list is still a key an old node would refuse.
+    empty = {"spec": {"routes": [{"id": "a", "filters": []}]}}
+    assert capabilities.required_capabilities(empty) == ["routing", "managed", "route_filters"]
+    # Every E1 capability together, in the order of `NAMES`.
+    every = {"spec": {"policies": [{"kind": "cors"}], "routes": [{"filters": []}]}}
+    assert capabilities.required_capabilities(every) == ["routing", "managed", "cors", "route_filters"]
+    for routes in ([{"id": "a"}], [{"id": "a", "filters": None}], [{"id": "a", "filters": "on"}], [{"filters": {}}], ["x"], "x"):
+        assert capabilities.required_capabilities({"spec": {"routes": routes}}) == ["routing", "managed"], routes
 
 
 # --- the consumer --------------------------------------------------------------------------------
@@ -280,6 +295,7 @@ def test_required_capabilities_never_fail_on_odd_shapes() -> None:
         {"spec": {"backends": [{"health": []}, {"health": True}]}},
         {"spec": {"plugins": []}},
         {"spec": {"listeners": [{"client_ip": []}, {"client_ip": 1}], "policies": [{"kind": "Cors"}, {"kind": None}]}},
+        {"spec": {"routes": [{"filters": None}, {"filters": 1}, 3, {"filters": "x"}]}},
     ):
         assert capabilities.required_capabilities(document) == ["routing", "managed"], document
 
