@@ -1,9 +1,11 @@
-//! Route filters on the request path (E1 spec §5.5 and §5.6): the request
-//! as the upstream will see it is computed once, in `request_filter`, from
-//! the original request, and applied in `upstream_request_filter`. The
-//! downstream request is never changed, so the access log, stream detection
-//! and the ADR-019 retry (which rebuilds the upstream request per try) all
-//! see the original.
+//! Route filters (E1 spec §5.5 to §5.6 and §7). On the request path the
+//! request as the upstream will see it is computed once, in
+//! `request_filter`, from the original request, and applied in
+//! `upstream_request_filter`; the downstream request is never changed, so
+//! the access log, stream detection and the ADR-019 retry (which rebuilds
+//! the upstream request per try) all see the original. On the response
+//! path, `apply_response` runs in `upstream_response_filter` on the
+//! upstream's final head only.
 
 use gateway_config::{CompiledRoute, Effective, Operations};
 use pingora::http::{RequestHeader, ResponseHeader};
@@ -391,6 +393,28 @@ mod tests {
             );
             assert_eq!(response_values(&head, "server"), ["py"], "{status}");
         }
+    }
+
+    #[test]
+    fn upstream_header_names_in_any_case_are_matched() {
+        let config = with_response_filter();
+        let (default, _) = route(&config, "orders-default");
+        let mut head = response(
+            200,
+            &[
+                ("Cache-Control", "no-cache"),
+                ("SERVER", "py"),
+                ("X-Multi", "1"),
+                ("Vary", "origin"),
+                ("X-Keep", "k"),
+            ],
+        );
+        apply_response(default, &mut head).unwrap();
+        assert_eq!(response_values(&head, "cache-control"), ["private"]);
+        assert!(response_values(&head, "server").is_empty());
+        assert!(response_values(&head, "x-multi").is_empty());
+        assert_eq!(response_values(&head, "vary"), ["origin", "accept"]);
+        assert_eq!(response_values(&head, "x-keep"), ["k"]);
     }
 
     #[test]

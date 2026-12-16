@@ -334,6 +334,15 @@ def test_response_header_modifier(start_gateway, echo, port):
     assert not [name for name in REWRITE_FIELDS if name in log_line(gw, "/api/r")]
 
 
+def test_response_modifier_applies_to_head_responses(start_gateway, echo, port):
+    filters = [{"type": "response_header_modifier", "set": [{"name": "x-upstream", "value": "edge"}], "remove": ["server"]}]
+    gw = start_gateway(filters_config(port, echo().address, filters))
+    with httpx.Client(timeout=10) as c:
+        r = c.head(f"{gw.url}/api/h", headers={"host": "api.localhost"})
+    assert r.status_code == 200 and r.content == b""
+    assert r.headers.get_list("x-upstream") == ["edge"] and "server" not in r.headers
+
+
 def test_response_modifier_and_cors_share_vary(start_gateway, echo, port):
     config = filters_config(port, echo().address, [{
         "type": "response_header_modifier",
@@ -371,13 +380,19 @@ def test_response_modifier_keeps_sse_and_chunked_streaming(start_gateway, echo, 
     assert first_at is not None and first_at < 1.0, first_at
     assert received == b"data: one\n\ndata: two\n\ndata: three\n\n"
 
+    # A plain GET keeps the short read timeout (`upstream_header_ms`, 500 ms), so
+    # the gap stays well below it; the property is that chunks arrive one by one.
+    gap = 0.25
     drip = []
     started = time.monotonic()
     with httpx.Client(timeout=10) as c, c.stream(
-        "GET", f"{gw.url}/api/drip?chunks=3&gap_ms=500", headers={"host": "api.localhost"}
+        "GET", f"{gw.url}/api/drip?chunks=3&gap_ms=250", headers={"host": "api.localhost"}
     ) as r:
         assert r.headers["x-edge"] == "yes"
         for chunk in r.iter_raw():
             drip.append((time.monotonic() - started, chunk))
     assert b"".join(c for _, c in drip) == b"chunk-0\nchunk-1\nchunk-2\n"
-    assert drip[0][0] < 0.4 and drip[-1][0] >= 0.9, drip
+    # Lower bounds only (load lag cannot break them): three separate reads, spread
+    # over the upstream's pauses, so nothing was buffered or coalesced.
+    assert len(drip) >= 3, drip
+    assert drip[-1][0] - drip[0][0] >= 0.8 * 2 * gap, drip

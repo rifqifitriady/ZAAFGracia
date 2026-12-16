@@ -224,6 +224,42 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_vary_line_beside_a_star_or_a_name_list() {
+        let lines = |r: &ResponseHeader| -> Vec<Vec<u8>> {
+            r.headers
+                .get_all("vary")
+                .iter()
+                .map(|v| v.as_bytes().to_vec())
+                .collect()
+        };
+        // A readable `*` leaves everything alone, the unreadable line too.
+        let mut r = response(200, &[("vary", "*")]);
+        r.append_header("vary", &b"\xff"[..]).unwrap();
+        merge_vary(&mut r, "Origin").unwrap();
+        assert_eq!(lines(&r), [b"*".to_vec(), b"\xff".to_vec()]);
+        // A multi-name list: only the missing names, in one line of their own.
+        let mut r = response(200, &[("vary", "origin, Access-Control-Request-Method")]);
+        r.append_header("vary", &b"x-\xfe"[..]).unwrap();
+        merge_vary(&mut r, PREFLIGHT_VARY).unwrap();
+        assert_eq!(
+            lines(&r),
+            [
+                b"origin, Access-Control-Request-Method".to_vec(),
+                b"x-\xfe".to_vec(),
+                b"Access-Control-Request-Headers".to_vec()
+            ]
+        );
+        // Nothing readable at all: every name goes in one new line.
+        let mut r = response(200, &[]);
+        r.append_header("vary", &b"\xff"[..]).unwrap();
+        merge_vary(&mut r, PREFLIGHT_VARY).unwrap();
+        assert_eq!(
+            lines(&r),
+            [b"\xff".to_vec(), PREFLIGHT_VARY.as_bytes().to_vec()]
+        );
+    }
+
+    #[test]
     fn actual_responses_lose_upstream_cors_headers() {
         let policy = cors(true, &["x-request-id"]);
         let mut r = response(
