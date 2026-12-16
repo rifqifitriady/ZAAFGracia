@@ -97,6 +97,7 @@ jobs:
           python3 -m venv .venv-e2e
           .venv-e2e/bin/pip install -r tests/integration/requirements.txt
           ZAAF_INTEROP_PYTHON="$PWD/.venv-e2e/bin/python" cargo "+$RUST_TOOLCHAIN" test --locked -p gateway-distribution --test interop -- --ignored
-          # The two distribution files need PostgreSQL and run in control-plane.yml.
+          # The managed-mode files need PostgreSQL and run in control-plane.yml.
           .venv-e2e/bin/python -m pytest tests/integration -q \
-            --ignore=tests/integration/test_distribution.py --ignore=tests/integration/test_fencing.py
+            --ignore=tests/integration/test_distribution.py --ignore=tests/integration/test_fencing.py \
+            --ignore=tests/integration/test_rollout.py
