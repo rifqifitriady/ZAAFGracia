@@ -1,6 +1,6 @@
 use gateway_config::{
-    CompiledRoute, Operations, PreflightDecision, Problem, RequestMeta, select_preflight,
-    select_route_match,
+    CompiledRoute, Operations, PreflightDecision, Problem, RequestMeta, has_dot_segment,
+    select_preflight, select_route_match,
 };
 use serde_json::{Value, json};
 
@@ -163,6 +163,12 @@ fn rewrite_block(
     request: &RequestMeta,
 ) -> Option<Rewrite> {
     let filters = route.filters.as_ref()?;
+    // The proxy refuses a dot segment (400) and a target it cannot parse
+    // before it routes; describing a rewrite of one would show a request
+    // that is never forwarded, with an effective path that has a dot segment.
+    if has_dot_segment(request.path()) || !forwardable(request) {
+        return None;
+    }
     let effective = filters.effective(
         &route.matches[match_index].path,
         request.path(),
@@ -179,6 +185,16 @@ fn rewrite_block(
         request_headers: filters.request_headers.as_ref().map(operations_json),
         response_headers: filters.response_headers.as_ref().map(operations_json),
     })
+}
+
+/// Whether the path and query are visible ASCII without `#`: what the proxy
+/// can put in a request target.
+fn forwardable(request: &RequestMeta) -> bool {
+    let visible = |text: &str| {
+        text.bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && b != b'#')
+    };
+    visible(request.path()) && request.query().is_none_or(visible)
 }
 
 fn operations_json(operations: &Operations) -> Value {

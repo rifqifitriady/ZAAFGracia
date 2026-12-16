@@ -321,6 +321,23 @@ fn explain_reports_host_query_and_response_header_changes() {
         { "type": "response_header_modifier", "add": [{ "name": "vary", "value": "accept" }], "remove": ["server"] },
     ]);
     let config = temp_file("explain-host.json", doc.to_string().as_bytes());
+    let explain_text = gatewayd(&[
+        "explain",
+        "--config",
+        config.to_str().unwrap(),
+        "--host",
+        "api.example.com",
+        "--method",
+        "GET",
+        "--path",
+        "/orders/7?debug=1&x=2",
+    ]);
+    let text = String::from_utf8_lossy(&explain_text.stdout);
+    assert!(
+        text.contains("rewrite: /orders/7?debug=1&x=2 -> /orders/7?x=2&format=json"),
+        "{text}"
+    );
+    assert!(text.contains("rewrite host: orders.internal"), "{text}");
     let out = gatewayd(&[
         "explain",
         "--config",
@@ -349,6 +366,57 @@ fn explain_reports_host_query_and_response_header_changes() {
             },
         })
     );
+}
+
+#[test]
+fn explain_rewrites_with_the_match_that_selected_the_request() {
+    let mut doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(example("gateway-versioning.json")).unwrap())
+            .unwrap();
+    // One route, two prefixes: the second one selects, so `rest` is cut at
+    // /v1/orders, not at the first match's /old/orders.
+    doc["spec"]["routes"][0]["matches"] = json!([
+        { "path": { "type": "PathPrefix", "value": "/old/orders" }, "methods": ["GET"] },
+        { "path": { "type": "PathPrefix", "value": "/v1/orders" }, "methods": ["GET"] },
+    ]);
+    doc["spec"]["routes"][0]["filters"] = json!([{ "type": "url_rewrite", "path": { "type": "replace_prefix_match", "value": "/o/" } }]);
+    let config = temp_file("explain-two-matches.json", doc.to_string().as_bytes());
+    let explain = |path: &str| {
+        stdout_json(&gatewayd(&[
+            "explain",
+            "--config",
+            config.to_str().unwrap(),
+            "--host",
+            "api.example.com",
+            "--method",
+            "GET",
+            "--path",
+            path,
+            "--output",
+            "json",
+        ]))
+    };
+    let body = explain("/v1/orders/1");
+    assert_eq!(body["route_id"], "orders-v1");
+    assert_eq!(body["rewrite"]["effective_target"], "/o/1");
+    let body = explain("/old/orders/1");
+    assert_eq!(body["rewrite"]["effective_target"], "/o/1");
+}
+
+#[test]
+fn explain_has_no_rewrite_for_a_path_the_proxy_would_refuse() {
+    for path in [
+        "/v1/orders/../7",
+        "/v1/orders/%2e%2e/7",
+        "/v1/orders/7#x",
+        "/v1/orders/a b",
+    ] {
+        let out = explain_versioning(path, &[], "json");
+        assert_eq!(out.status.code(), Some(0), "{path}");
+        let body = stdout_json(&out);
+        assert_eq!(body["route_id"], "orders-v1", "{path}");
+        assert!(body.get("rewrite").is_none(), "{path}: {body}");
+    }
 }
 
 #[test]
