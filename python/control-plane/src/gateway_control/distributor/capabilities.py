@@ -9,7 +9,9 @@ from __future__ import annotations
 from typing import Any
 
 ALWAYS = ("routing", "managed")
-# Every name this module can require; each must be one gatewayd lists (checked end to end).
+# Every name this module can require. Each is one gatewayd lists (checked end to end), except
+# `managed_staleness`, which gatewayd lists only from C3b (the node-side staleness limit): until then
+# a revision with a limit shows every node as incompatible.
 NAMES = (*ALWAYS, "https_listeners", "upstream_tls", "jwt", "local_rate_limit", "lua_plugins", "upstream_health", "managed_staleness")
 
 
