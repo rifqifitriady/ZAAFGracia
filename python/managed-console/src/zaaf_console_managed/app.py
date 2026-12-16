@@ -10,6 +10,7 @@ activity for the idle timer.
 from __future__ import annotations
 
 import hmac
+import math
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -24,6 +25,7 @@ from zaaf_console_managed.forward import ALLOW_LIST, ControlPlane, Route
 from zaaf_console_managed.logs import log
 from zaaf_console_managed.oidc import IdpRejected, IdpUnavailable, IdTokenInvalid, OidcClient, pkce_challenge
 from zaaf_console_managed.problems import Problem, install_problem_handlers
+from zaaf_console_managed.ratelimit import ClientRateLimit, client_key
 from zaaf_console_managed.security import SAFE_METHODS, ConsoleSecurity
 from zaaf_console_managed.sessions import LoginStore, Session, SessionStore, TooManySessions
 from zaaf_console_managed.settings import Settings
@@ -48,8 +50,12 @@ def _iso(seconds: float) -> str:
 
 
 class Services:
-    def __init__(self, settings: Settings, oidc: OidcClient, sessions: SessionStore, logins: LoginStore, plane: ControlPlane) -> None:
+    def __init__(
+        self, settings: Settings, oidc: OidcClient, sessions: SessionStore, logins: LoginStore, plane: ControlPlane,
+        login_limit: ClientRateLimit,
+    ) -> None:
         self.settings = settings
+        self.login_limit = login_limit
         self.oidc = oidc
         self.sessions = sessions
         self.logins = logins
@@ -76,6 +82,7 @@ def create_app(
     services = Services(
         settings, oidc, SessionStore(settings.session, clock), LoginStore(clock),
         ControlPlane(settings, oidc, routes=routes, transport=plane_transport, clock=clock),
+        ClientRateLimit(clock=clock),
     )
 
     @asynccontextmanager
@@ -124,6 +131,12 @@ def create_app(
 
     @app.get("/auth/login", include_in_schema=False)
     async def login(request: Request) -> Response:
+        # First of all: a pending login is created before the IdP is asked, so a flood would push genuine
+        # pending logins out of the store. A refused start creates nothing and asks nobody anything.
+        wait = services.login_limit.take(client_key(request.client.host if request.client else None))
+        if wait > 0:
+            raise Problem(429, "console_busy", "Too many sign-in attempts. Try again in a moment.",
+                          headers={"Retry-After": str(max(1, math.ceil(wait)))})
         pending = services.logins.create(request.query_params.get("return"))  # the store keeps only a safe path
         try:
             url = await oidc.authorization_url(state=pending.state, nonce=pending.nonce, challenge=pkce_challenge(pending.verifier))

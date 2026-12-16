@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from zaaf_console_managed.app import LOGIN_URL, SIGNIN_ERRORS, create_app
 from zaaf_console_managed.forward import ALLOW_LIST, Route
+from zaaf_console_managed.ratelimit import LOGIN_BURST
 from zaaf_console_managed.settings import Settings, parse_settings
 
 ORIGIN = "https://console.example.com"
@@ -331,6 +332,70 @@ def test_a_full_session_store_is_a_fixed_error(idp: FakeIdp, clock: FakeClock, s
         console.client.cookies.clear()
         assert location_error(console.sign_in(sub="bob")) == "too_many_sessions"
         assert SESSION_COOKIE not in console.client.cookies
+
+
+# --- the sign-in rate limit ----------------------------------------------------------------------------
+
+
+def start_logins(console: Console, count: int) -> list[httpx2.Response]:
+    return [console.client.get("/auth/login", follow_redirects=False) for _ in range(count)]
+
+
+def test_a_flood_of_sign_in_starts_is_refused_with_a_429_and_creates_no_pending_login(console: Console) -> None:
+    answers = start_logins(console, LOGIN_BURST)
+    assert {answer.status_code for answer in answers} == {302}
+    console.client.cookies.clear()
+    refused = console.client.get("/auth/login?return=/sets/prod/", follow_redirects=False)
+    assert refused.status_code == 429 and refused.headers["content-type"] == "application/problem+json"
+    body = refused.json()
+    assert body["code"] == "console_busy" and body["status"] == 429 and body["request_id"] == refused.headers["x-console-request-id"]
+    assert refused.headers["retry-after"] == "2" and refused.headers["cache-control"] == "no-store"
+    assert LOGIN_COOKIE not in console.client.cookies and "location" not in refused.headers
+    assert len(console.services.logins) == LOGIN_BURST  # the refused call created nothing, so nothing was evicted
+    assert console.idp.requests["/.well-known/openid-configuration"] <= 1  # and the IdP was not asked about it
+
+
+def test_the_limit_lifts_as_the_clock_moves_and_retry_after_is_honest(console: Console) -> None:
+    start_logins(console, LOGIN_BURST)
+    assert console.client.get("/auth/login", follow_redirects=False).headers["retry-after"] == "2"
+    console.clock.advance(1.0)
+    assert console.client.get("/auth/login", follow_redirects=False).headers["retry-after"] == "1"  # half a token: one more second
+    console.clock.advance(1.0)
+    assert console.client.get("/auth/login", follow_redirects=False).status_code == 302
+    assert console.client.get("/auth/login", follow_redirects=False).status_code == 429
+    console.clock.advance(60.0)
+    assert {answer.status_code for answer in start_logins(console, LOGIN_BURST)} == {302}  # idle time buys a burst again, no more
+
+
+def test_one_address_flooding_does_not_slow_another(console: Console) -> None:
+    start_logins(console, LOGIN_BURST + 1)
+    with TestClient(console.client.app, base_url=ORIGIN, client=("198.51.100.9", 4000)) as other:
+        assert other.get("/auth/login", follow_redirects=False).status_code == 302
+    with TestClient(console.client.app, base_url=ORIGIN, client=("2001:db8:7:7::1", 4000)) as v6:
+        assert {v6.get("/auth/login", follow_redirects=False).status_code for _ in range(LOGIN_BURST)} == {302}
+    with TestClient(console.client.app, base_url=ORIGIN, client=("2001:db8:7:7:aaaa::2", 4000)) as same_block:
+        assert same_block.get("/auth/login", follow_redirects=False).status_code == 429  # same /64: same bucket
+
+
+def test_an_exhausted_bucket_blocks_only_the_start_of_a_sign_in(console: Console) -> None:
+    login = console.client.get("/auth/login", follow_redirects=False)
+    callback = console.idp.authorize(login.headers["location"], sub="alice")
+    with TestClient(console.client.app, base_url=ORIGIN) as flooder:  # another browser, the same address
+        assert {flooder.get("/auth/login", follow_redirects=False).status_code for _ in range(LOGIN_BURST - 1)} == {302}
+        assert flooder.get("/auth/login", follow_redirects=False).status_code == 429
+    assert console.client.get("/auth/callback", params=callback, follow_redirects=False).headers["location"] == "/"  # the one in progress finishes
+    assert console.session()["subject"] == "alice"
+    assert console.client.get("/health/live").status_code == 200
+    assert console.client.get("/").status_code == 200
+
+
+def test_the_rate_limited_request_is_in_the_log_with_its_code_and_nothing_else(console: Console, capfd: pytest.CaptureFixture[str]) -> None:
+    start_logins(console, LOGIN_BURST)
+    capfd.readouterr()
+    console.client.get("/auth/login?return=/secret-path/", follow_redirects=False)
+    (line,) = [json.loads(text) for text in capfd.readouterr().err.strip().splitlines()]
+    assert line["event"] == "request" and line["route"] == "/auth/login" and line["status"] == 429 and line["code"] == "console_busy"
+    assert "secret-path" not in json.dumps(line)
 
 
 # --- sign-out, CSRF and the allow-list ---------------------------------------------------------------
