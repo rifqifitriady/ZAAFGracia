@@ -2,9 +2,11 @@
 
 `gateway-control` is the managed-mode admin service: authenticated, role-checked draft, validate
 and publish of native gateway configuration per **deployment set**, an immutable revision store with
-an audit log, and a transactional outbox (C1). Its distributor (C2) sends the newest published
-revision to the registered nodes of the set over mTLS gRPC (revisions published while a node is
-busy or away coalesce into the newest); see [Distributor (C2)](#distributor-c2).
+an audit log, and a transactional outbox (C1). Its distributor (C2) sends each registered node of
+the set its desired revision over mTLS gRPC (revisions published while a node is busy or away
+coalesce into the newest); see [Distributor (C2)](#distributor-c2). Every publish opens a rollout
+(C3): the set's canary nodes get it first and the others follow after a soak; see
+[Rollouts](#rollouts-c3), [Rollback](#rollback) and [Set policy](#set-policy).
 
 - Storage: PostgreSQL 17. Validation: the real `gatewayd check`, run as a bounded subprocess.
 - Admin authentication: Bearer tokens from any standard OIDC identity provider (RS256 or ES256).
@@ -141,8 +143,14 @@ All under `/api/v1`, Bearer token required. Errors are `application/problem+json
 | `POST /deployment-sets` `{name}` | global admin |
 | `GET`, `PUT /deployment-sets/{id}/draft` | editor (`PUT` needs `If-Match: "<draft version>"`) |
 | `POST /deployment-sets/{id}/draft/validate` | editor |
-| `POST /deployment-sets/{id}/publish` `{draft_version}` | publisher (`If-Match: "<current generation>"`, `"0"` first) |
+| `POST /deployment-sets/{id}/publish` `{draft_version, rollout?: {mode}}` | publisher (`If-Match: "<current generation>"`, `"0"` first); `mode: "immediate"` needs admin |
+| `POST /deployment-sets/{id}/rollback` `{generation, reset_draft?, draft_version?}` | admin (`If-Match: "<current generation>"`) |
 | `GET /deployment-sets/{id}/revisions[/{generation}]` | viewer |
+| `GET /deployment-sets/{id}/rollouts[/{rollout_id}]` | viewer |
+| `POST /deployment-sets/{id}/rollouts/{rollout_id}/promote` | admin (`If-Match: "<rollout version>"`) |
+| `POST /deployment-sets/{id}/rollouts/{rollout_id}/halt` | publisher (`If-Match: "<rollout version>"`) |
+| `GET /deployment-sets/{id}/policy` | viewer |
+| `PUT /deployment-sets/{id}/policy` `{canary_soak_seconds, max_stale_seconds}` | admin (`If-Match: "<policy version>"`) |
 | `GET /audit` | viewer on at least one set (or global); a caller sees the rows of the sets they can see, a global role sees all |
 | `GET`, `PUT`, `DELETE /role-assignments` | admin of the scope (global rows need a global admin) |
 
@@ -184,13 +192,13 @@ plus `errors[]` of `{code, pointer, message}` for 422. The `code` is stable; the
 | 400 | `if_match_invalid` |
 | 401 | `authentication_required`, `invalid_token` (both with `WWW-Authenticate: Bearer`) |
 | 403 | `forbidden` (names `required_role`) |
-| 404 | `not_found`, `deployment_set_not_found`, `revision_not_found`, `role_assignment_not_found` |
+| 404 | `not_found`, `deployment_set_not_found`, `revision_not_found`, `role_assignment_not_found`, `rollout_not_found` |
 | 405 | `method_not_allowed` (`OPTIONS` too: there is no CORS) |
-| 409 | `deployment_set_exists`, `draft_empty`, `not_validated`, `no_changes` |
-| 412 | `version_conflict` (draft), `generation_conflict` (publish) |
+| 409 | `deployment_set_exists`, `draft_empty`, `not_validated`, `no_changes`, `rollout_not_open` |
+| 412 | `version_conflict` (draft, rollout, policy), `generation_conflict` (publish, rollback) |
 | 413 | `payload_too_large`, `document_too_large` |
 | 415 | `unsupported_media_type` |
-| 422 | `request_invalid` |
+| 422 | `request_invalid`, `revision_invalid` (rollback content fails validation, with `errors[]`) |
 | 428 | `precondition_required` |
 | 500 | `internal` (details only in the log) |
 | 502 | `gatewayd_failed`, `gatewayd_output_too_large` |
@@ -199,8 +207,8 @@ plus `errors[]` of `{code, pointer, message}` for 422. The `code` is stable; the
 
 The four 503 codes you will retry:
 
-- `set_busy`: **only** another publish held the deployment set longer than the 5 s lock timeout.
-  `Retry-After: 1`.
+- `set_busy`: **only** another publish or rollback held the deployment set, or another change held
+  the rollout (promote, halt), longer than the 5 s lock timeout. `Retry-After: 1`.
 - `database_timeout`: a statement ran past the 10 s `statement_timeout`, or a lock wait anywhere
   other than the publish set lock passed the 5 s `lock_timeout` (for example two writes to the same
   role assignment, or a concurrent creation of the same set name). `Retry-After: 1`.
@@ -229,10 +237,12 @@ no-store` and `X-Content-Type-Options: nosniff`.
 
 ## Audit and outbox
 
-Every create, draft update, validation, publish and role-assignment change writes an audit row in the
-same transaction as the change, and a refused or failed attempt is audited separately when the caller
-was authenticated (results `ok`, `invalid`, `denied`, `conflict`, `error`). Reads, 400, 404, 413, 415,
-422 and 401 are not audited. Rows hold an allow-listed set of detail fields and never a document, a
+Every create, draft update, validation, publish, rollback, rollout promote or halt, policy update
+and role-assignment change writes an audit row in the same transaction as the change, and a refused
+or failed attempt is audited separately when the caller was authenticated (results `ok`, `invalid`,
+`denied`, `conflict`, `error`). Reads, 400, 404, 413, 415, 422 (except a rollback's
+`revision_invalid`, audited `invalid`) and 401 are not audited. The distributor's automatic halts and
+promotions are rows by `system:distributor` with no role and `automatic: true`. Rows hold an allow-listed set of detail fields and never a document, a
 token or a DSN; the table rejects `UPDATE` and `DELETE`.
 
 Each publish also inserts one `outbox` row and sends `NOTIFY gateway_control_outbox` with the set
@@ -242,8 +252,10 @@ notification is only a wake-up. No outbox row is ever deleted.
 
 ## Out of scope
 
-- Rollout and rollback, secret bundles and a node disk cache (C3), distributor high availability
-  (E9), the Python plugin (C4), the managed console UI, and packaging or deploying the control plane.
+- Secret bundles sent by the control plane (E2: TLS material is operator-mounted files), the node
+  disk cache, offline restart and staleness enforcement on the node (C3b), metric-based rollout
+  gates, distributor high availability (E9), the Python plugin (C4), the managed console UI, and
+  packaging or deploying the control plane.
 - Environment promotion, multi-tenancy (one organisation, many deployment sets).
 - Deleting deployment sets, an idempotency key for publish, purging `validations` or `outbox`, and a
   browser OIDC login flow: tokens come from your IdP, the control plane only verifies them.
@@ -269,7 +281,7 @@ notification is only a wake-up. No outbox row is ever deleted.
 ## Distributor (C2)
 
 `gateway-control distributor --config FILE` runs beside `serve`, with the same config file and
-database (schema version 2: run `gateway-control migrate` first). Run exactly one distributor per
+database (schema version 3: run `gateway-control migrate` first). Run exactly one distributor per
 installation. Exit codes:
 
 | Code | Meaning |
@@ -306,7 +318,8 @@ you do that, restrict the port as described under [Exposing the distributor](#ex
   node closes the older one with `ABORTED superseded`.
 - A write to a node (snapshot or heartbeat) that does not complete within 30 s, because the node
   stopped reading, closes the stream with `UNAVAILABLE write_timeout`.
-- On connect, a node gets its set's newest snapshot. A publish reaches every connected,
+- On connect, a node gets its own desired revision (the newest one unless a canary rollout holds
+  it on the baseline, see [Rollouts](#rollouts-c3)). A publish reaches every connected,
   compatible node within 2 s through `LISTEN`/`NOTIFY`, and within 7 s through the 5 s poll when
   notifications are lost. One snapshot per stream is unacknowledged at a time; while a node
   applies one, only the newest waiting revision is sent next. Nodes answer ACK or NACK within
@@ -316,12 +329,14 @@ you do that, restrict the port as described under [Exposing the distributor](#ex
   newer revision or a new stream. Every other NACK (`RESTART_REQUIRED`, `GENERATION_STALE`,
   `GENERATION_CONFLICT`, `INTERNAL`, configuration errors, ...) is not resent on that stream: the
   node keeps its active revision until a newer snapshot arrives (a publish or a fence) or a new
-  stream (a reconnect or a restart) sends the set's newest snapshot again.
+  stream (a reconnect or a restart) sends the node's desired revision again.
 - Compatibility: a snapshot lists `required_capabilities` derived from the document:
   - always `routing` and `managed`;
   - `https_listeners`, `upstream_tls`, `jwt`, `local_rate_limit` and `lua_plugins` when the
     document uses them;
-  - `upstream_health` when a backend has a `health` block.
+  - `upstream_health` when a backend has a `health` block;
+  - `managed_staleness` when the revision carries a `max_stale_seconds` limit (see
+    [Set policy](#set-policy)).
 
   A node whose Hello lacks one of them, or lacks the payload format, gets no snapshot and is shown
   `incompatible` with `missing_capabilities` in the nodes view. The node's own check stays the
@@ -374,20 +389,22 @@ delete it. Every change is audited (`node_identity.create`, `node_identity.updat
 | Method and path | Notes |
 |---|---|
 | `GET /api/v1/node-identities?set_id=&after=&limit=` | nodes of the sets where you are admin; `limit` ≤ 500 (default 100), `next_after` |
-| `POST /api/v1/node-identities` | global admin; `{node_id, set_id, description?}` → 201; 409 `node_identity_exists` |
+| `POST /api/v1/node-identities` | global admin; `{node_id, set_id, description?, canary?}` → 201; 409 `node_identity_exists` |
 | `GET /api/v1/node-identities/{node_id}` | 404 `node_identity_not_found` |
-| `PUT /api/v1/node-identities/{node_id}` | `{set_id, description}`; another `set_id` is 409 `node_identity_set_immutable` |
+| `PUT /api/v1/node-identities/{node_id}` | `{set_id, description, canary?}` (`canary` omitted: unchanged); another `set_id` is 409 `node_identity_set_immutable` |
 | `DELETE /api/v1/node-identities/{node_id}` | 204; the node's live stream is closed, and it keeps serving its active config |
 
-An invalid `node_id` is 422 `request_invalid`. To move a node to another set: `DELETE` it, `POST`
+`canary` (default `false`) marks a canary node: it gets each publish first (see
+[Rollouts](#rollouts-c3)). A change applies to the next rollout, never to an open one. Choose one
+canary per failure domain. An invalid `node_id` is 422 `request_invalid`. To move a node to another set: `DELETE` it, `POST`
 it with the new set, then restart the node, which otherwise refuses the new set's snapshots as
 `SOURCE_CHANGED`.
 
 ## Fencing
 
 `POST /api/v1/deployment-sets/{id}/fence` (admin, audited as `deployment_set.fence`) raises the
-set's epoch to `max(current, highest epoch any node of the set reported) + 1` and resends the
-newest snapshot with it. Use it after restoring a database backup that lost revisions: nodes refuse
+set's epoch to `max(current, highest epoch any node of the set reported) + 1` and resends each
+node its desired revision with it. Use it after restoring a database backup that lost revisions: nodes refuse
 re-used generations under the old epoch, and accept the restored history under the new one. It
 answers 200 `{set_id, epoch, previous_epoch}`, or 503 `set_busy` with `Retry-After: 1` while a
 publish holds the set.
@@ -404,17 +421,111 @@ bounded:
 The audit row's `reported_epochs` lists the nodes (at most 20) whose reported epoch was above the
 current one, with their epochs.
 
+## Rollouts (C3)
+
+Every publish and every rollback creates exactly one rollout in its transaction; at most one per set
+is open (`canary`, `blocked` or `halted`).
+
+- **Cohort.** A publish takes the set's nodes with `canary: true`, plus the open rollout's cohort
+  (a node that may already run a target stays in every later cohort), restricted to nodes registered
+  in the set. The cohort is frozen. An empty cohort, `rollout.mode: "immediate"` (admin only) and a
+  rollback give `immediate`: state `promoted` at once, every node gets it. So a set with no canary
+  node rolls out at once.
+- **Desired revision per node.** Promoted: the target. Open: the target for cohort nodes, the
+  baseline (the newest promoted target) for the others. On a set's first publish with canaries the
+  other nodes have no baseline and run nothing (no listener) until promotion.
+- **Gate and soak.** The gate holds while every cohort node still registered in the set is
+  connected (a heartbeat within 90 s) and runs the target at the current epoch. After it has held
+  for the rollout's `soak_seconds` (the set policy's `canary_soak_seconds` when it was created), the
+  distributor promotes it, at most 5 s late. A disconnect, a NACK, a fence or a distributor restart
+  closes the gate; the next ACK of the target starts a full soak again.
+- **Halt and block.** A permanent NACK from a cohort node, or a cohort node that lacks a required
+  capability, halts the rollout (`halt_reason[]` of `{node_id, code, pointer}`, never a message;
+  audited as `rollout.halt` by `system:distributor`). A NACK with `RESTART_REQUIRED` and only
+  temporary codes blocks it until the node restarts and ACKs; temporary NACKs are resent (C2) and
+  change nothing. A publisher halts with `POST …/halt`; an admin forces a promotion with
+  `POST …/promote` from `canary`, `blocked` or `halted`. Nothing is reverted automatically.
+- **Supersede.** A publish or rollback while a rollout is open marks it `superseded`; the other
+  nodes never receive a superseded generation.
+
+`GET …/rollouts?before=&limit=` lists the newest first (`limit` ≤ 200, default 50, `next_before`).
+`GET …/rollouts/{id}` adds `target`, `baseline`, `gate_since`, `promote_after`, `halt_reason[]`,
+`cohort[]` (per cohort node: `registered`, `connected`, `active`, `on_target`, `last_result`) and
+`counts{on_target, on_baseline, other, none}`, with `ETag: "<version>"`. Promote and halt need that
+ETag in `If-Match`; another state gives 409 `rollout_not_open` with `state`.
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'If-Match: "2"' \
+  "$CP/api/v1/deployment-sets/$SET/rollouts/$ROLLOUT/promote"
+```
+
+The publish response (201) adds `kind`, `rollback_of`, `max_stale_seconds` and
+`rollout{id, mode, state, cohort_size, soak_seconds}`.
+
+## Rollback
+
+`POST /api/v1/deployment-sets/{id}/rollback` `{generation}` (admin, `If-Match: "<current
+generation>"`) republishes revision `generation`'s content as a new generation (`kind: "rollback"`,
+`rollback_of`) to every node at once, superseding an open rollout. Generations stay gapless. The
+content is validated with the running `gatewayd` first; failing content is 422 `revision_invalid`
+with `errors[]` and an `invalid` audit row. Content equal to the current revision is 409
+`no_changes`. The new revision takes the current policy's staleness limit, not the old one's.
+
+The draft is untouched unless `reset_draft: true` with the `draft_version` you reviewed (required
+then, refused otherwise), which replaces the draft with that content (412 `version_conflict` when the
+draft moved). The 201 response adds `rollout{id, mode, state}` and `draft_differs`.
+
+## Set policy
+
+`GET /api/v1/deployment-sets/{id}/policy` (viewer) returns `{set_id, canary_soak_seconds,
+max_stale_seconds, version, updated_by, updated_at}` with `ETag: "<version>"`. `PUT` (admin of the
+set, `If-Match`) takes both fields, audited as `deployment_set.policy_update`:
+
+- `canary_soak_seconds`: 0 to 86400, default 300.
+- `max_stale_seconds`: `null` (default, no limit) or 1800 to 31536000. The limit is copied onto each
+  new revision and sent with its snapshots (`Snapshot.max_stale_seconds`, with the
+  `managed_staleness` capability required); a node that has heard nothing from the control plane for
+  that long stops serving the revision (C3b).
+
+A change applies from the next publish or rollback.
+
+**Between C3a and C3b.** A real `gatewayd` does not list `managed_staleness` until C3b's node work
+is merged. Setting a `max_stale_seconds` limit before then makes every real node `incompatible`
+with the next revision (it is shown with `missing_capabilities` and receives nothing; the node keeps
+serving its active config). Leave the limit `null` until the nodes run C3b. The same holds for the
+rollout gate: an `incompatible` cohort node halts the rollout.
+
+## Upgrading from C2
+
+Apply migration 0003 and then restart **every** API instance (`serve`) and the distributor before
+anyone publishes or relies on rollouts (`gateway-control migrate`, then restart; `serve` and the
+distributor refuse to start on a schema that is not at the latest migration, but a process that is
+already running keeps running). An API instance still running the C2 code
+writes a revision without a rollout row: its outbox row is never delivered and the distributor
+re-fans it on every pass. Do not run old and new API instances side by side.
+
 ## The nodes view
 
 `GET /api/v1/deployment-sets/{id}/nodes?after=&limit=` (viewer) returns:
 
-- `desired`: `set_id`, `epoch`, `generation` and `content_sha256` of the current revision;
-- `summary`: `registered`, `connected`, `converged` and `nacked`;
+- `desired`: `set_id`, `epoch`, `generation` and `content_sha256` of the current revision (the
+  newest rollout's target);
+- `rollout`: `id`, `state`, `mode`, `target_generation` and `baseline_generation` of the newest
+  rollout, or `null`;
+- `summary`: `registered`, `connected`, `converged`, `nacked`, `cohort` (registered members of the
+  open rollout's cohort) and `generations[]` (`{epoch, generation, nodes}` by active revision,
+  newest first, `null` for nodes running none);
 - per node: `connected` (a heartbeat within 90 s), `runtime_version`, `capabilities`,
-  `compatibility` and `missing_capabilities`, `certificate{serial, not_after}`, `active`,
-  `converged` and `last_result{status, epoch, generation, at, errors[]}`.
+  `compatibility` and `missing_capabilities`, `certificate{serial, not_after}`, `active`, `canary`,
+  `cohort`, its own `desired` (or `null`), `converged` (`active` equals that `desired`),
+  `stale_after` (for a disconnected node whose active revision has a limit: when it should stop
+  serving, an estimate; else `null`) and `last_result{status, epoch, generation, at, errors[]}`.
 
+During a canary a node on the baseline is converged; `converged == registered` only after promotion.
 A `RESTART_REQUIRED` error means the node must be restarted to apply a listener change.
+
+The C3a end-to-end tests use fake canary nodes only. A real `gatewayd` as canary (its real
+missing-`ca_file` NACK, `RESTART_REQUIRED`, a SIGHUP reload) is not covered end to end.
 
 ## Development and tests
 
@@ -439,5 +550,6 @@ end-to-end tests run a real `gatewayd --managed`, `gateway-control serve` and `d
 ```sh
 .venv/bin/python -m pip install -r ../../tests/integration/requirements.txt
 cd ../.. && GATEWAYD_BIN=$PWD/target/release/gatewayd \
-  python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py
+  python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py \
+    tests/integration/test_rollout.py
 ```

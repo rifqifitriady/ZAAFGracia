@@ -139,9 +139,10 @@ API target:
 
 - `POST /v1/sets/{set_id}/drafts` menyimpan candidate config, returns 201 + draft_id.
 - `POST /v1/drafts/{draft_id}/validate` menjalankan validator Rust yang sama melalui proses helper JSON stdin/stdout dengan ukuran/deadline terbatas.
-- `POST /v1/drafts/{draft_id}/publish` membutuhkan publisher, validation hash cocok dan `If-Match` active revision; returns 202 + rollout_id.
-- `GET /v1/sets/{set_id}/nodes` melaporkan desired/active generation dan staleness.
-- `POST /v1/sets/{set_id}/rollback` memilih konten revision terdahulu dan menerbitkannya sebagai generation baru.
+- `POST /v1/drafts/{draft_id}/publish` membutuhkan publisher (mode rollout `immediate` membutuhkan admin), validation hash cocok dan `If-Match` active revision; returns 201 + revision dan objek rollout.
+- `GET /api/v1/deployment-sets/{id}/nodes` melaporkan desired/active generation per node, cohort rollout dan staleness.
+- `POST /v1/sets/{set_id}/rollback` membutuhkan admin dan `If-Match` active revision; memilih konten revision terdahulu dan menerbitkannya sebagai generation baru ke semua node sekaligus.
+- `POST …/rollouts/{id}/halt` membutuhkan publisher; `POST …/rollouts/{id}/promote` (forced) membutuhkan admin.
 
 Entity tag dan If-Match memakai precondition HTTP: kegagalan If-Match menghasilkan 412. Error 409 untuk konflik domain generation/source ownership yang bukan failed HTTP precondition, 422 untuk config invalid secara semantik, 400 untuk malformed input, 403 untuk role/scope salah. Audit publish dan rollback wajib transaksional; log analytics tidak menggantikan audit.
 

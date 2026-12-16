@@ -242,9 +242,9 @@ New actions: `revision.rollback`, `rollout.promote`, `rollout.halt`, `deployment
 
 ## 9. Distributor
 
-**Plan instead of newest snapshot (K6).** `distributor/plan_cache.py` loads a `SetPlan` per set: `epoch`, the newest rollout (`id`, `version`, `state`, `cohort`), its target `SetSnapshot` and its baseline `SetSnapshot` (or none), each read from `revisions` and digest-checked as in C2. At most two documents per set are held. The plan key is `(epoch, rollout_id, rollout_version, target_generation, target_sha256)`; C2's `current_keys` and `_reconcile` compare this key instead of `(epoch, newest generation, sha)`. `SetSnapshot.message()` sets `max_stale_seconds` from the revision.
+**Plan instead of newest snapshot (K6).** `distributor/plan_cache.py` loads a `SetPlan` per set: `epoch`, the newest rollout (`id`, `version`, `state`, `cohort`), its target `SetSnapshot` and its baseline `SetSnapshot` (or none), each read from `revisions` and digest-checked as in C2. At most two documents per set are held. The plan key is `(epoch, rollout_id, rollout_version, target_generation, target_sha256)`; C2's `current_keys` (now `plan_cache.plan_keys`, returning `PlanKey`s; `load_current` is now `load_plan`) and `_reconcile` compare this key instead of `(epoch, newest generation, sha)`. `SetSnapshot.message()` sets `max_stale_seconds` from the revision.
 
-**Per-node offers.** `SessionRegistry.offer(plan)` offers each stream `plan.desired(node_id)`; none offers nothing. Hello uses `snapshot_for` → plan → desired. C2's rules stay: one in flight, newest waiting only, `is_new` on `(epoch, generation)`. `retract(plan)` cancels a stream's pending D3 retry when the retry's key differs from that node's new desired key.
+**Per-node offers.** `SessionRegistry.offer(plan)` offers each stream `plan.desired(node_id)`; none offers nothing. Hello uses `plan_for` (C2's `snapshot_for`) → plan → desired. C2's rules stay: one in flight, newest waiting only, `is_new` on `(epoch, generation)`. `retract(plan)` cancels a stream's pending D3 retry when the retry's key differs from that node's new desired key.
 
 **Rollout monitor** (`distributor/rollout_monitor.py`). Runs the evaluation of §4.3–§4.4 in one transaction per rollout (row lock, `plan.py` functions, state write, audit row, NOTIFY). It is called by `server.py` after each `StatusWriter.result`, `accepted` and `closed` for a cohort node, by the consumer after each pass, and by a 5 s ticker. Startup adds `UPDATE rollouts SET gate_since = NULL WHERE state IN ('canary','blocked')` after C2's `disconnect_all`.
 
@@ -633,6 +633,14 @@ The scope is too large for one plan: a migration, five new API surfaces, a distr
 | **C3b: offline and staleness** (node) | Bootstrap additions; `cache.rs`, `clock.rs`, `staleness.rs`, `paths.rs`, `serve_gate.rs`; persisted fencing; startup wait and cache fallback; first-prepare deadline; readiness endpoint; metrics, status and events; C2 fixes L3, L4, N-7, A20; managed unit; nightly workflow; requirements lock. | Rust units; `test_cp_outage.py`, `test_cp_outage_30min.py`, `test_secret_bootstrap.py`; the readiness-endpoint assertions added to `test_rollout.py`. | `docs/runbooks/managed.md`, OPERATIONS, TD §8/§11/§22, the breakpoint `feat: harden managed rollout and offline behavior`. |
 
 C3b's node work can start in parallel with C3a against `fake_control_plane.py`; its real-control-plane staleness tests need C3a's revision limit, so C3b merges second. Between the two merges a set that turns on a limit shows every node `incompatible` (no `managed_staleness` yet), which is the safe outcome.
+
+**C3a definition-of-done notes (recorded at the C3a breakpoint, 2026-12-16).**
+- Verification of C3a is local: GitHub Actions is blocked by billing and nothing is pushed.
+- The C3a end-to-end tests (`tests/integration/test_rollout.py`) use fake canary nodes only; a real `gatewayd` is always a default node. A real `gatewayd` as canary (its real missing-`ca_file` NACK, `RESTART_REQUIRED`, a SIGHUP reload) is not covered end to end.
+- C3b owns the health endpoint and its test assertions, `snapshot_stale`, the cache-directory check (§16.5), `test_cp_outage.py`, `test_secret_bootstrap.py` and the nightly workflow.
+- The exclusion of `managed_staleness` in `tests/integration/test_distribution.py` (the `set(NAMES) - {"managed_staleness"}` assertion, near line 231) must be removed in C3b Task 15, once `gatewayd` lists the capability.
+- Between the merges, setting a policy `max_stale_seconds` makes every real `gatewayd` node `incompatible` with the next revision (it does not yet list `managed_staleness`).
+- Rolling upgrade order: apply migration 0003, then restart all API instances before relying on rollouts; an old API instance writing a revision without a rollout row leaves its outbox row undelivered and re-fanned on every pass.
 
 ## 21. Out of scope and risks
 
