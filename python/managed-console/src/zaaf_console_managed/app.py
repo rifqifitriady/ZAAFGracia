@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from zaaf_console_managed.forward import ALLOW_LIST, ControlPlane, Route
 from zaaf_console_managed.oidc import IdpRejected, IdpUnavailable, IdTokenInvalid, OidcClient, pkce_challenge
-from zaaf_console_managed.problems import Problem, install_problem_handlers, problem_response
+from zaaf_console_managed.problems import Problem, install_problem_handlers
 from zaaf_console_managed.security import SAFE_METHODS, ConsoleSecurity
 from zaaf_console_managed.sessions import LoginStore, Session, SessionStore, TooManySessions
 from zaaf_console_managed.settings import Settings
@@ -37,6 +37,7 @@ STEP_UP_WINDOW_SECONDS = 600
 # security middleware refuses it) and CONNECT is an absolute-form target, which it refuses too.
 MANAGED_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "TRACE"]
 MANAGED_PREFIX = "/api/managed"
+POLL_HEADER = "x-zaaf-poll"  # `1` on the SPA's background polls: they do not count as activity
 # The fixed codes of `/signin?error=` (the SPA has the copy; IdP text is never echoed).
 SIGNIN_ERRORS = ("state_invalid", "idp_unavailable", "login_cancelled", "access_denied", "login_failed", "too_many_sessions")
 
@@ -102,6 +103,13 @@ def create_app(
         ):
             raise Problem(403, "csrf_invalid", "The CSRF token is missing or wrong. Reload the page.")
         return session
+
+    def mark_activity(request: Request, session: Session) -> None:
+        """Restarts the idle timer, unless the request is one of the SPA's background polls (spec D3, D14):
+        a visible tab polls every few seconds and would otherwise keep a session alive for the whole 8 h.
+        Only a GET can be a poll; the user's own calls and every mutation never carry the mark."""
+        if not (request.method == "GET" and request.headers.get(POLL_HEADER) == "1"):
+            services.sessions.touch(session)
 
     def clear(response: Response, name: str, *, samesite: str) -> None:
         response.delete_cookie(name, path="/", secure=settings.secure, httponly=True, samesite=samesite)  # type: ignore[arg-type]
@@ -169,7 +177,7 @@ def create_app(
     @app.get("/api/auth/session", include_in_schema=False)
     async def get_session(request: Request) -> dict[str, Any]:
         session = signed_in(request, with_mode=True)
-        services.sessions.touch(session)
+        mark_activity(request, session)
         absolute_end = session.created_at + settings.session.absolute_seconds
         return {
             "subject": session.subject,
@@ -215,27 +223,15 @@ def create_app(
 
     async def forward(request: Request, path: str) -> Response:
         session = signed_in(request)
-        ended = False
-
-        def on_session_end(ended_session: Session) -> None:
-            nonlocal ended
-            ended = True
-            services.sessions.delete(ended_session.id)
-
         try:
-            response = await services.plane.handle(request, session, path, on_session_end)
+            response = await services.plane.handle(request, session, path, lambda ended: services.sessions.delete(ended.id))
         except Problem as problem:
-            if ended:
-                # The session is gone: the 401 takes the cookie away with it.
-                answer = problem_response(request.scope.setdefault("state", {}), problem)
-                clear(answer, services.session_cookie, samesite="strict")
-                return answer
+            # An unreachable IdP is the console's trouble, not the user's activity: a tab that keeps
+            # polling through an outage must not hold the session open past its idle limit.
             if not (problem.status == 503 and problem.code == "idp_unavailable"):
-                # An unreachable IdP is the console's trouble, not the user's activity: a tab that keeps
-                # polling through an outage must not hold the session open past its idle limit.
-                services.sessions.touch(session)
+                mark_activity(request, session)
             raise
-        services.sessions.touch(session)
+        mark_activity(request, session)
         return response
 
     # `path` goes to the forwarder exactly as the router captured it: the forwarder compares it with

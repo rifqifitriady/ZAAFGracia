@@ -502,21 +502,25 @@ def test_a_refresh_failure_signs_the_user_out_through_the_app(idp: FakeIdp, cloc
         response = console.client.get("/api/managed/me")
         assert response.status_code == 401 and response.json()["code"] == "session_expired"
         assert len(console.cp.calls) == 1
-        # The forwarder ended the session; the answer takes the cookie away with it (the session is gone,
-        # so nothing the browser keeps is of use, and the next call is "signed out", not "expired").
-        line = cookie_headers(response)[SESSION_COOKIE]
-        assert "max-age=0" in line.lower() and {"httponly", "secure", "samesite=strict", "path=/"} <= attributes_of(line)
-        assert SESSION_COOKIE not in console.client.cookies and len(console.services.sessions) == 0
-        assert console.client.get("/api/auth/session").json()["code"] == "unauthenticated"
+        # The forwarder ended the session. The cookie stays, as it does for a session that dies at lookup:
+        # every later call answers `session_expired` (never `unauthenticated`), so the SPA's held-draft
+        # panel sees one state until the user signs in again.
+        assert SESSION_COOKIE not in cookie_headers(response) and SESSION_COOKIE in console.client.cookies
+        assert len(console.services.sessions) == 0
+        for path in ("/api/auth/session", "/api/managed/me"):
+            again = console.client.get(path)
+            assert again.status_code == 401 and again.json()["code"] == "session_expired"
+        assert len(console.cp.calls) == 1
 
 
-def test_a_mutation_the_control_plane_refuses_with_401_ends_the_session_and_clears_the_cookie(console: Console) -> None:
+def test_a_mutation_the_control_plane_refuses_with_401_ends_the_session_and_keeps_the_cookie(console: Console) -> None:
     console.cp.on("POST", f"/api/v1/deployment-sets/{SET}/echo", 201, {"ok": True})
     console.sign_in()
     console.cp.accepted_token = "some-other-token"
     response = console.client.post(f"/api/managed/sets/{SET}/echo", content=b"{}", headers=console.mutation_headers())
     assert response.status_code == 401 and response.json()["code"] == "session_expired"
-    assert "max-age=0" in cookie_headers(response)[SESSION_COOKIE].lower() and len(console.services.sessions) == 0
+    assert SESSION_COOKIE not in cookie_headers(response) and len(console.services.sessions) == 0
+    assert console.client.get("/api/auth/session").json()["code"] == "session_expired"
     assert len(console.cp.calls) == 1  # never retried
 
 
@@ -596,6 +600,71 @@ def test_any_answer_that_is_not_the_idp_being_down_counts_as_activity(console: C
     assert console.client.get(path).status_code in (400, 404, 502)
     console.clock.advance(900)
     assert console.client.get("/api/auth/session").status_code == 200
+
+
+POLL = {"X-ZAAF-Poll": "1"}
+
+
+@pytest.mark.parametrize("path", ["/api/managed/me", "/api/auth/session"])
+def test_polls_alone_let_a_session_idle_out(console: Console, path: str) -> None:
+    """A visible tab polls every few seconds; that must not hold a session open past its 30 minute idle limit."""
+    console.cp.on("GET", "/api/v1/me", 200, {"ok": True})
+    console.sign_in()
+    for _ in range(5):
+        console.clock.advance(300)
+        assert console.client.get(path, headers=POLL).status_code == 200  # up to 1500 s: alive
+    console.clock.advance(300)  # 1800 s since the last real activity
+    dead = console.client.get(path, headers=POLL)
+    assert dead.status_code == 401 and dead.json()["code"] == "session_expired"
+
+
+def test_a_poll_does_not_move_the_idle_limit_it_reports(console: Console) -> None:
+    console.sign_in()
+    before = console.session()["idle_expires_at"]
+    console.clock.advance(600)
+    assert console.client.get("/api/auth/session", headers=POLL).json()["idle_expires_at"] == before
+    assert console.session()["idle_expires_at"] > before  # a call of the user's own does
+
+
+def test_a_call_of_the_users_own_still_resets_the_timer_between_polls(console: Console) -> None:
+    console.cp.on("GET", "/api/v1/me", 200, {"ok": True})
+    console.sign_in()
+    console.clock.advance(1000)
+    assert console.client.get("/api/managed/me", headers=POLL).status_code == 200
+    console.clock.advance(500)
+    assert console.client.get("/api/managed/me").status_code == 200  # user-initiated: the timer restarts at 1500 s
+    console.clock.advance(1000)
+    assert console.client.get("/api/managed/me", headers=POLL).status_code == 200  # 2500 s after sign-in, 1000 s idle
+    console.clock.advance(800)
+    assert console.client.get("/api/auth/session", headers=POLL).status_code == 401  # 1800 s since the call of 1500 s
+
+
+@pytest.mark.parametrize("value", ["0", "true", "1, 1", " ", "yes", "01"])
+def test_only_the_value_1_marks_a_poll(console: Console, value: str) -> None:
+    console.cp.on("GET", "/api/v1/me", 200, {"ok": True})
+    console.sign_in()
+    console.clock.advance(1000)
+    assert console.client.get("/api/managed/me", headers={"X-ZAAF-Poll": value}).status_code == 200
+    console.clock.advance(900)
+    assert console.client.get("/api/auth/session").status_code == 200
+
+
+def test_a_mutation_is_never_a_poll(console: Console) -> None:
+    console.cp.on("POST", f"/api/v1/deployment-sets/{SET}/echo", 201, {"ok": True})
+    console.sign_in()
+    console.clock.advance(1000)
+    answer = console.client.post(f"/api/managed/sets/{SET}/echo", content=b"{}", headers={**console.mutation_headers(), **POLL})
+    assert answer.status_code == 201
+    console.clock.advance(900)
+    assert console.client.get("/api/auth/session").status_code == 200
+
+
+def test_the_poll_header_never_reaches_the_control_plane(console: Console) -> None:
+    console.cp.on("GET", "/api/v1/me", 200, {"ok": True})
+    console.sign_in()
+    assert console.client.get("/api/managed/me", headers=POLL).status_code == 200
+    (call,) = console.cp.calls
+    assert not any("poll" in name for name in call.headers)
 
 
 # --- health and the SPA ------------------------------------------------------------------------------
