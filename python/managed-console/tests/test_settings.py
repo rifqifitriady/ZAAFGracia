@@ -42,6 +42,24 @@ def test_origins_are_normalised() -> None:
     assert settings.public_origin == "https://console.example.com:8443"
 
 
+def test_a_default_port_is_dropped_from_the_public_origin() -> None:
+    # Browsers omit the default port from Origin and Host, so a configured default port would never match.
+    for given, expected in (
+        ("https://console.example.com:443", "https://console.example.com"),
+        ("HTTPS://Console.Example.COM:443/", "https://console.example.com"),
+        ("http://127.0.0.1:80", "http://127.0.0.1"),
+        ("http://[::1]:80", "http://[::1]"),
+        ("https://console.example.com:8443", "https://console.example.com:8443"),
+        ("https://console.example.com:80", "https://console.example.com:80"),  # 80 is not the https default
+        ("http://127.0.0.1:443", "http://127.0.0.1:443"),
+        ("https://console.example.com.", "https://console.example.com."),  # a trailing dot is a different name
+    ):
+        settings = parse_settings(document(public_origin=given))
+        assert settings.public_origin == expected, given
+    plain = parse_settings(document(public_origin="https://console.example.com:443"))
+    assert plain.public_host == "console.example.com" and plain.redirect_uri == "https://console.example.com/auth/callback"
+
+
 def test_loopback_http_origin_is_allowed_and_not_secure() -> None:
     settings = parse_settings(document(public_origin="http://127.0.0.1:8480", control_plane={"url": "http://localhost:8470"}))
     assert settings.secure is False

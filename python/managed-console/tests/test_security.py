@@ -223,11 +223,47 @@ def test_the_public_host_is_accepted_in_any_letter_case(app: FastAPI, host: str)
         assert run_asgi(app, "GET", path, headers=hdrs(host=host)).status == 200
 
 
+@pytest.mark.parametrize("host", ["console.example.com:443", "Console.Example.Com:443"])
+def test_the_default_port_may_be_spelled_in_the_host_header(app: FastAPI, host: str) -> None:
+    assert run_asgi(app, "GET", "/api/ping", headers=hdrs(host=host)).status == 200
+
+
+def test_the_configured_origin_may_carry_the_default_port_and_a_port_is_matched_exactly(static_dir: Path) -> None:
+    spelled = make_app(static_dir, make_settings("https://console.example.com:443"))
+    for host in ("console.example.com", "console.example.com:443"):
+        assert run_asgi(spelled, "GET", "/api/ping", headers=hdrs(("origin", ORIGIN), host=host)).status == 200
+    posted = run_asgi(spelled, "POST", "/api/echo", headers=hdrs(GOOD_ORIGIN, ("x-zaaf-console", "1")), body=[b"x"])
+    assert posted.status == 200
+    spelled.state.calls.clear()
+    raw_refused(spelled, run_asgi(spelled, "GET", "/api/ping", headers=hdrs(("origin", ORIGIN + ":443"))), 403, "forbidden_origin")
+    custom = make_app(static_dir, make_settings("https://console.example.com:8443"))
+    ok = run_asgi(custom, "GET", "/api/ping", headers=hdrs(("origin", ORIGIN + ":8443"), host="console.example.com:8443"))
+    assert ok.status == 200
+    custom.state.calls.clear()
+    for host in ("console.example.com", "console.example.com:443", "console.example.com:8444"):
+        raw_refused(custom, run_asgi(custom, "GET", "/api/ping", headers=hdrs(host=host)), 403, "forbidden_host")
+    raw_refused(custom, run_asgi(custom, "GET", "/api/ping", headers=hdrs(("origin", ORIGIN), host="console.example.com:8443")), 403, "forbidden_origin")
+    http = make_app(static_dir, make_settings("http://127.0.0.1:80"))
+    assert run_asgi(http, "GET", "/api/ping", headers=hdrs(host="127.0.0.1")).status == 200
+    assert run_asgi(http, "GET", "/api/ping", headers=hdrs(host="127.0.0.1:80")).status == 200
+    http.state.calls.clear()
+    raw_refused(http, run_asgi(http, "GET", "/api/ping", headers=hdrs(host="127.0.0.1:443")), 403, "forbidden_host")
+
+
+def test_a_trailing_dot_in_the_public_origin_is_its_own_name(static_dir: Path) -> None:
+    dotted = make_app(static_dir, make_settings("https://console.example.com."))
+    assert run_asgi(dotted, "GET", "/api/ping", headers=hdrs(host="console.example.com.")).status == 200
+    dotted.state.calls.clear()
+    raw_refused(dotted, run_asgi(dotted, "GET", "/api/ping", headers=hdrs(host="console.example.com")), 403, "forbidden_host")
+
+
 @pytest.mark.parametrize("host", [
     "evil.example.com",
     "console.example.com.",
-    "console.example.com:443",
     "console.example.com:8443",
+    "console.example.com:80",
+    "console.example.com:",
+    "console.example.com:0443",
     "console.example.com.evil.com",
     "evil.com, console.example.com",
     "console.example.com, evil.com",
@@ -402,7 +438,7 @@ def test_the_check_order_is_host_then_origin_then_fetch_site_then_header(app: Fa
 # ---------------------------------------------------------------------------------------- methods
 
 
-@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE", "TRACE", "CONNECT", "PROPFIND", "FOO", "get", "Head"])
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE", "TRACE", "CONNECT", "PROPFIND", "FOO", "get", "Head", "HEAD"])
 def test_every_method_but_get_and_head_needs_the_csrf_rules(app: FastAPI, method: str) -> None:
     for path in ("/api/ping", "/api/echo", "/", "/auth/go", "/health/live"):
         no_origin = run_asgi(app, method, path, headers=hdrs(("x-zaaf-console", "1")))
@@ -420,12 +456,14 @@ def test_with_the_csrf_rules_met_the_app_still_decides_the_method(app: FastAPI, 
     assert calls(app) == []
 
 
-def test_head_is_a_safe_method(app: FastAPI) -> None:
-    raw = run_asgi(app, "HEAD", "/api/ping")
-    assert raw.status in (200, 405) and raw.status != 403
-    expect_headers(raw)
-    wrong = run_asgi(app, "HEAD", "/api/ping", headers=hdrs(("origin", "null")))
-    raw_refused(app, wrong, 403, "forbidden_origin")
+def test_head_is_not_a_safe_method(app: FastAPI) -> None:
+    # Spec D4: every non-GET request is a mutation for the guards, so HEAD gets no exemption.
+    raw_refused(app, run_asgi(app, "HEAD", "/api/ping"), 403, "forbidden_origin")
+    raw_refused(app, run_asgi(app, "HEAD", "/api/ping", headers=hdrs(GOOD_ORIGIN)), 403, "csrf_invalid")
+    raw_refused(app, run_asgi(app, "HEAD", "/", headers=hdrs(("x-zaaf-console", "1"))), 403, "forbidden_origin")
+    allowed = run_asgi(app, "HEAD", "/api/ping", headers=hdrs(GOOD_ORIGIN, ("x-zaaf-console", "1")))
+    assert allowed.status == 405 and allowed.json()["code"] == "method_not_allowed"  # then the app decides: GET only
+    expect_headers(allowed)
 
 
 def test_options_is_refused_and_cors_is_never_enabled(client: TestClient) -> None:
@@ -473,6 +511,28 @@ def test_a_declared_oversize_body_is_refused_before_the_handler_runs(client: Tes
     assert_refused(client.app, response, 413, "request_invalid")
     assert response.json()["title"] == "The request body is larger than 4 MiB."
     expect_headers(response)
+
+
+@pytest.mark.parametrize("declared", ["abc", "-1", "+5", "1 2", "", "1.5", "0x10", "５", "1,2", "9" * 5000, "9" * 400_000 + "x"])
+def test_a_malformed_content_length_is_a_400_not_a_500(app: FastAPI, declared: str) -> None:
+    headers = hdrs(GOOD_ORIGIN, ("x-zaaf-console", "1")) + [(b"content-length", declared.encode("utf-8"))]
+    raw = run_asgi(app, "POST", "/api/echo", headers=headers, body=[b"x"])
+    if declared.isascii() and declared.isdigit():  # numeric, however long: over the cap
+        raw_refused(app, raw, 413, "request_invalid")
+    else:
+        raw_refused(app, raw, 400, "request_invalid")
+    expect_headers(raw)
+    assert raw.one("cache-control") == "no-store"
+
+
+def test_a_repeated_content_length_is_a_400(app: FastAPI) -> None:
+    headers = hdrs(("content-length", "1"), ("content-length", "1"))
+    raw_refused(app, run_asgi(app, "GET", "/api/ping", headers=headers), 400, "request_invalid")
+
+
+def test_content_length_with_leading_zeros_is_read_as_a_number(app: FastAPI) -> None:
+    headers = hdrs(GOOD_ORIGIN, ("x-zaaf-console", "1"), ("content-length", "0" * 6000 + "3"))
+    assert run_asgi(app, "POST", "/api/echo", headers=headers, body=[b"abc"]).json() == {"length": 3}
 
 
 def test_the_body_cap_boundary(app: FastAPI) -> None:
@@ -730,6 +790,33 @@ def test_other_files_of_the_build_are_served_but_not_marked_immutable(static_dir
     response = client.get("/robots.txt")
     assert response.status_code == 200 and response.text == "User-agent: *"
     assert "immutable" not in response.headers.get("cache-control", "")
+
+
+def test_case_variants_of_the_shell_and_assets_get_the_same_cache_rules(static_dir: Path) -> None:
+    if not (static_dir / "INDEX.HTML").exists():
+        pytest.skip("this filesystem is case-sensitive: INDEX.HTML is not index.html")
+    client = TestClient(make_app(static_dir), base_url=ORIGIN)
+    for path in ("/INDEX.HTML", "/Index.Html"):
+        response = client.get(path)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store", path
+    for path in ("/Assets/app.js", "/ASSETS/APP.JS"):
+        response = client.get(path)
+        assert response.status_code == 200 and response.headers["cache-control"] == "public, max-age=31536000, immutable", path
+    assert client.get("/Assets/missing.js").status_code == 404
+
+
+def test_a_symlink_in_assets_to_the_shell_is_not_an_asset(static_dir: Path) -> None:
+    (static_dir / "assets" / "shell-alias.js").symlink_to(static_dir / "index.html")
+    response = TestClient(make_app(static_dir), base_url=ORIGIN).get("/assets/shell-alias.js")
+    assert response.status_code == 404 and problem_code(response) == "not_found"
+    assert "immutable" not in response.headers["cache-control"]
+
+
+def test_a_symlink_in_assets_to_another_build_file_is_not_immutable(static_dir: Path) -> None:
+    (static_dir / "robots.txt").write_text("User-agent: *")
+    (static_dir / "assets" / "robots-alias.txt").symlink_to(static_dir / "robots.txt")
+    response = TestClient(make_app(static_dir), base_url=ORIGIN).get("/assets/robots-alias.txt")
+    assert response.text == "User-agent: *" and "immutable" not in response.headers.get("cache-control", "")
 
 
 def test_a_symlink_that_stays_inside_the_directory_is_served(hostile_tree: Path) -> None:

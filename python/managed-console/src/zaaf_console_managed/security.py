@@ -29,7 +29,7 @@ from zaaf_console_managed.problems import Problem, problem_response
 from zaaf_console_managed.settings import Settings
 
 CSRF_HEADER = "x-zaaf-console"
-SAFE_METHODS = frozenset({"GET", "HEAD"})
+SAFE_METHODS = frozenset({"GET"})  # spec D4: every non-GET request is a mutation for the guards
 MAX_BODY_BYTES = 4_194_304  # the control plane's own cap
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; "
@@ -50,6 +50,7 @@ class ConsoleSecurity:
     def __init__(self, app: ASGIApp, settings: Settings) -> None:
         self.app = app
         self._host = settings.public_host.lower()
+        self._default_port = ":443" if settings.secure else ":80"
         self._origin = settings.public_origin
         self._hsts = settings.secure
 
@@ -140,6 +141,11 @@ class ConsoleSecurity:
                 code=state.get("problem_code"),
             )
 
+    def _normal_host(self, host: str) -> str:
+        """The public origin is stored without its default port, so a client that spells it out matches."""
+        host = host.lower()
+        return host[: -len(self._default_port)] if host.endswith(self._default_port) else host
+
     def _refusal(self, scope: Scope, path: str) -> Problem | None:
         headers = Headers(scope=scope)
         method: str = scope["method"]
@@ -149,7 +155,7 @@ class ConsoleSecurity:
             # be the whole story about where the request is addressed.
             return Problem(400, "request_invalid", "The request target is not valid.")
         hosts = headers.getlist("host")
-        if not is_unprotected_host(path) and (len(hosts) != 1 or hosts[0].lower() != self._host):
+        if not is_unprotected_host(path) and (len(hosts) != 1 or self._normal_host(hosts[0]) != self._host):
             return Problem(403, "forbidden_host", "This console does not answer on that host name.")
         if method == "OPTIONS":
             return Problem(405, "method_not_allowed", "Method not allowed.")
@@ -163,9 +169,15 @@ class ConsoleSecurity:
                 return Problem(403, "forbidden_origin", "Requests from other sites are not allowed.")
             if headers.getlist(CSRF_HEADER) != ["1"]:
                 return Problem(403, "csrf_invalid", "Changes need the X-ZAAF-Console: 1 header.")
-        declared = headers.get("content-length")
-        if declared is not None and declared.isascii() and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
-            return _BODY_TOO_LARGE
+        lengths = headers.getlist("content-length")
+        if len(lengths) > 1 or (lengths and not (lengths[0].isascii() and lengths[0].isdigit())):
+            return Problem(400, "request_invalid", "The Content-Length header is not valid.")
+        if lengths:
+            # Compared as text: int() refuses a string of thousands of digits, and such a length is
+            # over the cap anyway.
+            digits = lengths[0].lstrip("0")
+            if len(digits) > len(str(MAX_BODY_BYTES)) or (digits and int(digits) > MAX_BODY_BYTES):
+                return _BODY_TOO_LARGE
         return None
 
 

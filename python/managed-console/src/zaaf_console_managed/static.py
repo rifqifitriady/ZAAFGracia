@@ -10,6 +10,7 @@ or that resolves (symlinks included) outside the directory or onto a dotfile is 
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -26,6 +27,17 @@ ASSETS = "assets"
 def mount_static(app: FastAPI, static_dir: Path) -> None:
     root = static_dir.resolve()
     index = root / "index.html"
+    assets = root / ASSETS
+
+    def is_same(a: Path, b: Path) -> bool:
+        # By identity on disk, not by spelling: on a case-insensitive filesystem /INDEX.HTML is the shell.
+        try:
+            return os.path.samefile(a, b)
+        except OSError:
+            return False
+
+    def is_in_assets(candidate: Path) -> bool:
+        return any(is_same(parent, assets) for parent in candidate.parents)
 
     def find_file(path: str) -> Path | None:
         if not path or "\x00" in path or "\\" in path:
@@ -46,11 +58,9 @@ def mount_static(app: FastAPI, static_dir: Path) -> None:
         if path.lstrip("/").split("/", 1)[0].lower() in NOT_SPA_PREFIXES:
             raise Problem(404, "not_found", "Not found.")
         candidate = find_file(path)
-        if candidate is not None and candidate != index:
-            if path.startswith(f"{ASSETS}/"):
-                # Vite names files under assets/ by content hash, so they can be cached for good.
-                return FileResponse(candidate, headers=IMMUTABLE)
-            return FileResponse(candidate)
-        if path.startswith(f"{ASSETS}/"):
+        if candidate is not None and not is_same(candidate, index):
+            # Vite names files under assets/ by content hash, so they can be cached for good.
+            return FileResponse(candidate, headers=IMMUTABLE if is_in_assets(candidate) else None)
+        if path.lower().startswith(f"{ASSETS}/"):
             raise Problem(404, "not_found", "Not found.")
         return FileResponse(index, headers=NO_STORE)

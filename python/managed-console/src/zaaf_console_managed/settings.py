@@ -304,7 +304,9 @@ def _listen_address(address: str) -> tuple[str, int]:
 
 
 def _origin(value: Any, key: str) -> str:
-    """`scheme://host[:port]` only; https unless the host is loopback. Returned lowercase, no slash."""
+    """`scheme://host[:port]` only; https unless the host is loopback. Returned lowercase, no slash,
+    and without the scheme's default port (443, 80): browsers leave it out of `Origin` and `Host`, so
+    keeping it would make the console refuse every request."""
     text = _string(value, key)
     if _has_control(text) or " " in text:
         raise ConfigError(f"{key}: must be an origin such as https://console.example.com")
@@ -329,4 +331,5 @@ def _origin(value: Any, key: str) -> str:
     if parts.scheme == "http" and not is_loopback(host):
         raise ConfigError(f"{key}: must be https unless the host is loopback")
     netloc = f"[{host}]" if ":" in host else host
-    return f"{parts.scheme}://{netloc}" + (f":{port}" if port is not None else "")
+    default_port = 443 if parts.scheme == "https" else 80
+    return f"{parts.scheme}://{netloc}" + (f":{port}" if port is not None and port != default_port else "")
