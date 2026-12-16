@@ -1,7 +1,7 @@
 """The distributor process (C2 spec §5.2, §7): gRPC server, stream handling and lifecycle.
 
-Startup: open the pool (min 2, max 5); mark every node disconnected; drain the outbox backlog;
-LISTEN; bind gRPC with a required client certificate; serve health. Shutdown closes every stream
+Startup: open the pool (min 2, max 5); mark every node disconnected and restart every soak; drain the
+outbox backlog; start the rollout monitor; LISTEN; bind gRPC with a required client certificate; serve health. Shutdown closes every stream
 with `UNAVAILABLE shutting_down` and waits for each stream's last status write.
 
 Each accepted stream is one handler coroutine: it waits on the next node message, its control
@@ -14,19 +14,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import signal
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 import grpc
 
+from gateway_control import plan
 from gateway_control.distributor import sessions
 from gateway_control.distributor import status as status_writes
 from gateway_control.distributor.health import start as start_health
 from gateway_control.distributor.identity import IdentityInvalid, PeerIdentity, peer_identity
 from gateway_control.distributor.outbox_consumer import OutboxConsumer
+from gateway_control.distributor.plan_cache import SetPlan, SetSnapshot
+from gateway_control.distributor.rollout_monitor import RolloutMonitor, utc_now
 from gateway_control.distributor.sessions import Close, Session, SessionRegistry, missing_for
-from gateway_control.distributor.plan_cache import SetSnapshot
 from gateway_control.distributor.status import StatusWriter
 from gateway_control.logs import log
 from gateway_control.problems import Problem
@@ -35,6 +38,7 @@ from gateway_control.proto.gateway.control.v1 import control_pb2_grpc as rpc
 from gateway_control.settings import Settings
 from gateway_control.store import node_identities as identities_store
 from gateway_control.store import node_status as status_store
+from gateway_control.store import rollouts as rollouts_store
 from gateway_control.store.pool import Database
 
 POOL_MIN = 2
@@ -106,9 +110,10 @@ def grpc_address(host: str, port: int) -> str:
 
 
 class Distributor:
-    """`listen=False` is the consumer's test hook: no LISTEN connection, only the 5 s poll."""
+    """`listen=False` is the consumer's test hook: no LISTEN connection, only the 5 s poll. `clock`
+    is the rollout monitor's (tests drive the soak with it)."""
 
-    def __init__(self, settings: Settings, *, listen: bool = True) -> None:
+    def __init__(self, settings: Settings, *, listen: bool = True, clock: Callable[[], datetime] = utc_now) -> None:
         assert settings.distributor is not None
         self.settings = settings
         self.config = settings.distributor
@@ -116,8 +121,9 @@ class Distributor:
         self.sessions = SessionRegistry()
         self.status = StatusWriter(self.db)
         self.consumer = OutboxConsumer(
-            self.db, settings.dsn, self.sessions.offer, retract=self.sessions.retract, on_registry=self._registry_changed, listen=listen
+            self.db, settings.dsn, self.sessions.offer, retract=self._retract, on_registry=self._registry_changed, listen=listen
         )
+        self.monitor = RolloutMonitor(self.db, self.sessions, self.consumer.cache, self.consumer.wake, clock=clock)
         self.port: int | None = None
         self.health_port: int | None = None
         self.stopping = False
@@ -136,9 +142,12 @@ class Distributor:
         try:
             async with self.db.connection() as conn, conn.transaction():
                 await status_store.disconnect_all(conn)
+                # Every node is disconnected now, so every soak restarts (C3 §4.4).
+                await rollouts_store.reset_gates(conn)
             await self.consumer.run_pass()
             self._tasks = [
                 asyncio.create_task(self.consumer.run(self._stop)),
+                asyncio.create_task(self.monitor.run(self._stop)),
                 asyncio.create_task(self._maintenance()),
             ]
             if self.consumer.listen:
@@ -198,6 +207,20 @@ class Distributor:
             self._health.close()
             await self._health.wait_closed()
         await self.db.close()
+
+    def _retract(self, set_id: UUID, current: SetPlan | None) -> None:
+        """An outbox pass replaced or dropped the set's plan: cancel stale retries, then evaluate the
+        set's rollout (a new rollout, a fence, a restore, a state change)."""
+        try:
+            self.sessions.retract(set_id, current)
+        finally:
+            self.monitor.poke(set_id)
+
+    def poke_if_cohort(self, session: Session) -> None:
+        """A cohort node's accept, close or ApplyResult while its set's rollout is evaluated."""
+        cached = self.consumer.cache.get(session.set_id)
+        if cached is not None and cached.state in plan.EVALUATED_STATES and session.node_id in cached.cohort:
+            self.monitor.poke(session.set_id)
 
     async def registered_set(self, node_id: str) -> UUID | None:
         async with self.db.connection() as conn, conn.transaction():
@@ -316,6 +339,7 @@ async def _connect(d: Distributor, request_iterator: AsyncIterator[pb.NodeMessag
         if not registered:
             return await _refuse(context, grpc.StatusCode.PERMISSION_DENIED, "node_not_registered", peer)
         opened = True
+        d.poke_if_cohort(session)
         log("stream_opened", node_id=peer.node_id, set_id=set_id, serial=peer.serial, peer=context.peer())
         await context.send_initial_metadata(())
         await _run(d, session, messages, context)
@@ -349,6 +373,7 @@ async def _connect(d: Distributor, request_iterator: AsyncIterator[pb.NodeMessag
         except Exception as error:  # noqa: BLE001 - startup marks every node disconnected again
             log("status_write_failed", level="error", node_id=session.node_id, reason=type(error).__name__)
         if opened:
+            d.poke_if_cohort(session)
             log("stream_closed", node_id=peer.node_id, code=code)
         if handler is not None:
             d._streams.discard(handler)
@@ -420,6 +445,7 @@ async def _result(d: Distributor, session: Session, result: pb.ApplyResult, cont
         log("apply_result_unexpected", level="warn", node_id=session.node_id, snapshot_id=result.attempted_snapshot_id[:128])
         return (False, None)
     await d.status.result(session, in_flight, result)
+    d.poke_if_cohort(session)
     ack = result.status == pb.APPLY_STATUS_ACK
     log(
         "apply_result",
