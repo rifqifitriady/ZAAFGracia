@@ -24,7 +24,13 @@ export const POLICY_KINDS = ['local_rate_limit', 'jwt', 'ip_access', 'cors'] as 
 const IP_ACCESS_ANY_OF = /^#(?:\/\$defs\/policy)?\/oneOf\/2\/anyOf(\/|$)/;
 /** Address list entries (`$defs/cidr`) and header-name list entries (`$defs/headerName`). */
 const CIDR_ENTRY = /\/(allow|deny|trusted_proxies)\/\d+$/;
-const HEADER_ENTRY = /\/(allow_headers|expose_headers)\/\d+$/;
+const HEADER_ENTRY = /\/(allow_headers|expose_headers|input_headers|owned_headers)\/\d+$/;
+
+// `$defs/plugin` is a oneOf as well (C4a): the Lua form first, the Python form second. Ajv reports
+// its paths from the schema's root too (`#/oneOf/N/...`), the same shape as a policy's, so the
+// instance path tells the two apart.
+const PLUGIN_ENTRY = /^\/spec\/plugins\/\d+(\/|$)/;
+export const PLUGIN_KINDS = ['lua', 'python'] as const;
 
 /** The value at an RFC 6901 pointer, or undefined when the path does not exist. */
 export function valueAt(document: unknown, pointer: string): unknown {
@@ -39,10 +45,21 @@ export function valueAt(document: unknown, pointer: string): unknown {
     );
 }
 
-/** Policies are a oneOf; keep only errors from the branch that matches the policy's `kind`. */
+/** A plugin without `kind` is a Lua plugin; any other value of `kind` matches no branch. */
+function pluginBranch(kind: unknown): number {
+  return kind === undefined ? 0 : PLUGIN_KINDS.indexOf(kind as (typeof PLUGIN_KINDS)[number]);
+}
+
+/** Policies and plugins are a oneOf; keep only errors from the branch that matches the entry's `kind`. */
 function relevant(error: ErrorObject, document: unknown): boolean {
   const branch = POLICY_BRANCH.exec(error.schemaPath);
   if (!branch) return true;
+  if (PLUGIN_ENTRY.test(error.instancePath)) {
+    const pluginPointer = error.instancePath.split('/').slice(0, 4).join('/');
+    const kind = (valueAt(document, pluginPointer) as { kind?: unknown } | undefined)?.kind;
+    const index = pluginBranch(kind);
+    return index === -1 || index === Number(branch[1]);
+  }
   const policyPointer = error.instancePath.split('/').slice(0, 4).join('/');
   const kind = (valueAt(document, policyPointer) as { kind?: unknown } | undefined)?.kind;
   const index = POLICY_KINDS.indexOf(kind as (typeof POLICY_KINDS)[number]);

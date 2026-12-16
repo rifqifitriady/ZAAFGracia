@@ -32,6 +32,11 @@ export type Policy = LocalRateLimitPolicy | JwtPolicy | IpAccessPolicy | CorsPol
  * via the `definition` "headerName".
  */
 export type HeaderName = string;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "plugin".
+ */
+export type Plugin = LuaPlugin | PythonPlugin;
 
 export interface GatewayConfig {
   apiVersion: 'gateway.example.org/v1alpha1';
@@ -70,6 +75,7 @@ export interface GatewayConfig {
       queue_capacity: number;
       queue_timeout_ms: number;
     };
+    plugin_servers?: PluginServer[];
   };
 }
 export interface ListenerTls {
@@ -218,12 +224,47 @@ export interface CorsPolicy {
   allow_credentials?: boolean;
   max_age_seconds?: number;
 }
-/**
- * This interface was referenced by `GatewayConfig`'s JSON-Schema
- * via the `definition` "plugin".
- */
-export interface Plugin {
+export interface LuaPlugin {
   id: string;
+  kind?: 'lua';
   bundle: string;
   config: {};
+}
+export interface PythonPlugin {
+  id: string;
+  kind: 'python';
+  server: string;
+  plugin: string;
+  config: {};
+  /**
+   * @maxItems 32
+   */
+  input_headers?: HeaderName[];
+  /**
+   * @maxItems 32
+   */
+  owned_headers: HeaderName[];
+  deadline_ms?: number;
+  failure_mode?: 'closed' | 'open';
+  allow_reject?: boolean;
+}
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "pluginServer".
+ */
+export interface PluginServer {
+  id: string;
+  socket_path: string;
+  max_in_flight?: number;
+  queue_capacity?: number;
+  queue_timeout_ms?: number;
+  max_request_bytes?: number;
+  max_response_bytes?: number;
+  connect_timeout_ms?: number;
+  circuit?: PluginCircuit;
+  peer_uid?: number;
+}
+export interface PluginCircuit {
+  failure_threshold?: number;
+  open_ms?: number;
 }

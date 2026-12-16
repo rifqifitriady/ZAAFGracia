@@ -89,6 +89,23 @@ describe('API Gateway detail', () => {
     expect(screen.getByText('No plugin matches the filter.')).toBeInTheDocument();
   });
 
+  it('lists a Python plugin by its server and plugin name and filters on them', async () => {
+    const draft = loadExampleConfig();
+    draft.spec.plugin_servers = [{ id: 'enrich', socket_path: '/run/gateway-plugin/enrich.sock' }];
+    draft.spec.plugins = [
+      { id: 'audit-log', bundle: 'audit.lua', config: {} },
+      { id: 'tier-enrich', kind: 'python', server: 'enrich', plugin: 'tier', config: {}, owned_headers: ['x-tier'] },
+    ];
+    const { user } = renderDetail(draft);
+    await user.click(await screen.findByRole('tab', { name: 'Plugins' }));
+    const table = screen.getByRole('table', { name: 'Plugins' });
+    const row = within(table).getByRole('row', { name: /tier-enrich/ });
+    expect(within(row).getByText('python: enrich/tier')).toBeInTheDocument();
+    await user.type(screen.getByRole('searchbox', { name: 'Filter by plugin ID or bundle' }), 'enrich/tier');
+    expect(within(screen.getByRole('table', { name: 'Plugins' })).getAllByRole('row')).toHaveLength(2);
+    expect(screen.queryByText('audit-log')).toBeNull();
+  });
+
   it('says there are no plugins when the draft has none', async () => {
     const { user } = renderApp('/gateways/api-gateway/standalone-demo');
     await user.click(await screen.findByRole('tab', { name: 'Plugins' }));

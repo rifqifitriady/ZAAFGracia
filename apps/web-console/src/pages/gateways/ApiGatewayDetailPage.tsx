@@ -1,6 +1,7 @@
 import { useId, useState } from 'react';
 import { Tab, TabList, TabPanel, Tabs } from 'react-aria-components';
 import { Link, useParams } from 'react-router';
+import type { Plugin } from '../../contract/native-config';
 import { useDraft } from '../../draft/DraftProvider';
 import { strings } from '../../i18n/strings';
 import { useRuntime } from '../../local/Runtime';
@@ -78,6 +79,11 @@ function Routes() {
   );
 }
 
+/** What a plugin runs: a Lua bundle, or a Python plugin on its server (C4a; the form comes later). */
+function pluginTarget(plugin: Plugin): string {
+  return plugin.kind === 'python' ? `python: ${plugin.server}/${plugin.plugin}` : plugin.bundle;
+}
+
 function Plugins() {
   const { draft } = useDraft();
   const [query, setQuery] = useState('');
@@ -85,7 +91,7 @@ function Plugins() {
   const reasonId = useId();
   const needle = query.trim().toLowerCase();
   const plugins = draft.spec.plugins.filter(
-    (plugin) => needle === '' || plugin.id.toLowerCase().includes(needle) || plugin.bundle.toLowerCase().includes(needle),
+    (plugin) => needle === '' || plugin.id.toLowerCase().includes(needle) || pluginTarget(plugin).toLowerCase().includes(needle),
   );
   const usedBy = (id: string) => draft.spec.routes.filter((route) => route.plugin_ids.includes(id)).map((route) => route.id);
   return (
@@ -124,7 +130,7 @@ function Plugins() {
               {plugins.map((plugin) => (
                 <tr key={plugin.id}>
                   <th scope="row">{plugin.id}</th>
-                  <td className="mono">{plugin.bundle}</td>
+                  <td className="mono">{pluginTarget(plugin)}</td>
                   <td>{usedBy(plugin.id).join(', ') || '—'}</td>
                 </tr>
               ))}

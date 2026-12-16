@@ -23,6 +23,10 @@ defs.policy.oneOf[3].title = 'CorsPolicy';
 // "allow, deny or both" is an anyOf, like health's below: enforced by Ajv and Rust,
 // left out of the generated type so IpAccessPolicy stays a plain interface.
 delete defs.policy.oneOf[2].anyOf;
+// A plugin is a Lua bundle or a Python plugin server entry, told apart by `kind`.
+defs.plugin.oneOf[0].title = 'LuaPlugin';
+defs.plugin.oneOf[1].title = 'PythonPlugin';
+defs.pluginServer.properties.circuit.title = 'PluginCircuit';
 defs.backend.properties.endpoints.items.title = 'Endpoint';
 defs.backend.properties.tls.title = 'BackendTls';
 defs.backend.properties.health.title = 'BackendHealth';
