@@ -4,8 +4,11 @@
 [Unit]
 Description=ZAAF Gracia API gateway (managed node)
 Documentation=https://github.com/rifqifitriady/ZAAFGracia/blob/main/docs/runbooks/managed.md
-After=network-online.target
-Wants=network-online.target
+# time-sync.target: the staleness limit after a restart counts from a wall-clock time persisted in
+# contact.v1 (docs/runbooks/managed.md, section 7), so the clock should be synchronised before the
+# node starts. It is Wants=, not Requires=: a host with no time service still starts the node.
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
 
 [Service]
 Type=notify

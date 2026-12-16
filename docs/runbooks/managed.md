@@ -14,6 +14,7 @@ A managed node runs `gatewayd serve --managed BOOTSTRAP` and takes its routes an
   API=https://control.example.internal/api/v1   # the Admin API
   TOKEN=...                                     # an OIDC access token with the right role
   SET=...                                       # a deployment set id
+  ROLLOUT=...                                   # a rollout id (from the publish response or GET .../rollouts)
   auth=(-H "Authorization: Bearer $TOKEN")
   ```
 
@@ -171,6 +172,7 @@ The old content is validated again with the `gatewayd` the control plane runs no
 
 - **What keeps working.** Every node keeps serving its active configuration and stays ready. JWT policies keep fetching their JWKS from the identity provider directly, so a control-plane outage alone does not age them; each policy's own `max_stale_seconds` still applies to its JWKS. Listener and upstream certificates are files and keep working until they expire. Publishes, rollouts and rollbacks wait for the control plane.
 - **Staleness limit.** Without a limit (the default) a disconnected node serves its configuration indefinitely. A set that sets `max_stale_seconds` (at least 1800) makes its nodes answer 503 `{"code":"config_stale",…}` to every new request, and report not ready with `snapshot_stale`, once that many seconds passed since the last message from the control plane. The next message makes them fresh again. Running streams (WebSocket, gRPC) are not cut. Use a limit for sets whose route removals are security decisions.
+- **Clocks.** The limit is measured on the monotonic clock while the process runs. Across a restart it is measured from the wall-clock time persisted in `contact.v1` (written at most every 60 s and at clean shutdown), read once at startup: a host that boots with its clock behind that time (no real-time clock, a lagging NTP) is given the full limit again, because a time in the future is clamped to now (logged `cache_clock_skew`). The shipped unit orders the node after `time-sync.target` for that reason; keep the host's time synchronised. The monotonic clock does not count time while the host is suspended or a VM is paused (live migration, snapshot): a node can serve for that pause on top of the limit, until its next message from the control plane.
 - **Alerts** (Prometheus, from each node's `/metrics`):
 
   ```yaml
@@ -248,7 +250,7 @@ Nodes accept a higher epoch at any generation, so the restored history is delive
 ## 12. Inspect, clear or recover the cache
 
 - Files: `/var/lib/gateway/managed/snapshot.v1` (the last ACKed snapshot) and `contact.v1` (the last control-plane contact, written at most every 60 s and at clean shutdown). Each starts with a line `zaaf-managed-cache 1 sha256=<hex>` followed by JSON. They contain no private key and no secret value, but they hold the published document: keep the directory 0700 and owned by `gateway`.
-- A file that fails a check at startup (permissions, size, checksum, format, another node's id) is renamed `<name>.rejected` and logged `cache_rejected{file, reason}`; the node then behaves as if it had no cache. Look at it, then delete it. A `snapshot.v1` that is intact but fails the envelope or staleness check (`reason: "envelope"` or `"stale"`) is kept, is not served, and still fences: the node refuses older revisions as if it served it.
+- A file that fails a check at startup (permissions, size, checksum, format, another node's id) is renamed `<name>.rejected` and logged `cache_rejected{file, reason}`; the node then behaves as if it had no cache. A file that cannot be opened at all (no descriptors left, an I/O error, mode 0) is logged `cache_rejected` with `reason: "permissions"` but is not renamed: it is not known to be wrong, and renaming it would lose the node's fencing state. Look at it, then delete it. A `snapshot.v1` that is intact but fails the envelope or staleness check (`reason: "envelope"` or `"stale"`) is kept, is not served, and still fences: the node refuses older revisions as if it served it.
 - To clear the cache (for example before re-using a disk image for another node). Clearing removes the node's replay protection and its ability to restart without the control plane; confirm that is intended. After a database restore, follow section 11 instead (fence first):
 
   ```bash
@@ -268,7 +270,7 @@ With `health.address` set, the node answers plain HTTP `GET /health/ready` (200 
 curl -sS -o /dev/null -w '%{http_code}\n' http://10.0.0.5:8080/health/ready
 ```
 
-The endpoint exposes nothing but readiness, uses one thread with a 2 s budget per connection, and has no authentication: bind it to an address only the load balancer's network reaches, or restrict it with a firewall.
+The endpoint exposes nothing but readiness, uses one thread with a 2 s budget to read a request and write the reply and up to 2 s more to drain and close the connection (4 s worst case per connection), and has no authentication: bind it to an address only the load balancer's network reaches, or restrict it with a firewall.
 
 ## 14. Troubleshooting
 
@@ -282,7 +284,7 @@ The endpoint exposes nothing but readiness, uses one thread with a 2 s budget pe
 | Every snapshot NACKed `EPOCH_STALE` after a database restore | `last_result.errors` in `/nodes`; `managed.active` epoch against the set's epoch | Section 11: fence, or clear the node's cache after confirming the restore. |
 | Every snapshot NACKed `RELOAD_BUSY`, after one `PREPARE_TIMEOUT` | Journal `managed_apply` lines; `managed.state` | A first prepare that never finished: restart the node (section 8). |
 | Exit 1 `CACHE_DIRECTORY_INVALID` | `ls -ld /var/lib/gateway/managed` (or the bootstrap's `cache.directory`) | `sudo chown gateway:gateway /var/lib/gateway/managed` and `sudo chmod 0700 /var/lib/gateway/managed`. For a directory outside `/var/lib/gateway`, add `ReadWritePaths=` (section 2). |
-| `cache_write_failed` in the journal, `gatewayd_managed_cache_writes_total{result="error"}` rising | `managed.cache.last_write_error` in `/v1/status`; `ls -ld` of the cache directory | The cache is not being written: check ownership and mode, free space, and that the directory is writable under the unit (`ReadWritePaths=`, section 2). |
+| `cache_write_failed` in the journal, `gatewayd_managed_cache_writes_total{result="error"}` rising | `managed.cache.last_write_error` in `/v1/status`; `ls -ld` of the cache directory | The cache is not being written: check ownership and mode, free space, and that the directory is writable under the unit (`ReadWritePaths=`, section 2). `io: "file too large"` means the revision does not fit the cache's 6 MiB file cap: the old `snapshot.v1` stays, and an offline restart serves it. A warning with `file: "contact.v1"` means only the last-contact time is not persisted: the limit after a restart then counts from an older time (the safe direction). |
 | Exit 3 `HEALTH_ENDPOINT_UNAVAILABLE` | `ss -ltnp` on `health.address` | Free the port or change the address. |
 
 ## 15. curl reference
@@ -297,27 +299,44 @@ curl http://10.0.0.5:8080/health/live
 curl -s http://127.0.0.1:9090/metrics | grep -E '^gatewayd_(managed|listener_certificate)'
 ```
 
-Admin API (role in brackets):
+Admin API (the role needed is in brackets; the examples use `API`, `TOKEN`, `SET`, `ROLLOUT` and `auth` from section 1):
 
 ```bash
+# Sets and drafts
+curl -sS "${auth[@]}" "$API/deployment-sets/$SET"                                            # viewer: generation, draft_version
+curl -sS "${auth[@]}" "$API/deployment-sets/$SET/draft"                                      # editor: version, document, validation
+curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/draft/validate"                     # editor
 curl -sS "${auth[@]}" "$API/deployment-sets/$SET/policy"                                     # viewer
 curl -sS "${auth[@]}" -X PUT "$API/deployment-sets/$SET/policy" -H 'If-Match: "3"' \
   -H 'Content-Type: application/json' -d '{"canary_soak_seconds": 300, "max_stale_seconds": null}'  # admin
+
+# Nodes
 curl -sS "${auth[@]}" -X POST "$API/node-identities" -H 'Content-Type: application/json' \
   -d '{"node_id": "edge-2", "set_id": "'"$SET"'", "canary": false}'                        # global admin
 curl -sS "${auth[@]}" -X PUT "$API/node-identities/edge-2" -H 'Content-Type: application/json' \
   -d '{"set_id": "'"$SET"'", "description": null, "canary": true}'                          # admin
 curl -sS "${auth[@]}" "$API/node-identities?set_id=$SET&limit=100"                          # admin
+curl -sS "${auth[@]}" "$API/node-identities/edge-2"                                         # admin
 curl -sS "${auth[@]}" -X DELETE "$API/node-identities/edge-2"                               # admin
+curl -sS "${auth[@]}" "$API/deployment-sets/$SET/nodes"                                     # viewer
+
+# Publish and rollouts
 curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/publish" -H 'If-Match: "12"' \
   -H 'Content-Type: application/json' -d '{"draft_version": 31}'                            # publisher
+curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/publish" -H 'If-Match: "12"' \
+  -H 'Content-Type: application/json' -d '{"draft_version": 31, "rollout": {"mode": "immediate"}}'  # admin
 curl -sS "${auth[@]}" "$API/deployment-sets/$SET/revisions"                                 # viewer
 curl -sS "${auth[@]}" "$API/deployment-sets/$SET/rollouts?limit=50"                         # viewer
 curl -sS "${auth[@]}" "$API/deployment-sets/$SET/rollouts/$ROLLOUT"                         # viewer
 curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/rollouts/$ROLLOUT/halt" -H 'If-Match: "1"'     # publisher
 curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/rollouts/$ROLLOUT/promote" -H 'If-Match: "2"'  # admin
+
+# Rollback (admin: it skips the canary); the second form also resets the draft
 curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/rollback" -H 'If-Match: "13"' \
-  -H 'Content-Type: application/json' -d '{"generation": 12}'                              # publisher
-curl -sS "${auth[@]}" "$API/deployment-sets/$SET/nodes"                                     # viewer
+  -H 'Content-Type: application/json' -d '{"generation": 12}'                              # admin
+curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/rollback" -H 'If-Match: "13"' \
+  -H 'Content-Type: application/json' -d '{"generation": 12, "reset_draft": true, "draft_version": 31}'  # admin
+
+# Fence after a database restore
 curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/fence"                             # admin
 ```

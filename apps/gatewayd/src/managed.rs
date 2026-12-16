@@ -187,12 +187,33 @@ fn load_startup(
 /// serves (C3 spec §10.2, plan decision 7). The `managed-contact` monitor is
 /// the only writer of `contact.v1`. Only `Failed` holds the next write off
 /// for 60 s: a `Skipped` write is tried again on the next tick, so the first
-/// one after a revision starts serving is not delayed.
-fn persist_contact(cache: Option<Arc<Cache>>, status: Arc<ManagedStatus>) -> Persist {
+/// one after a revision starts serving is not delayed. A write that fails
+/// logs `cache_write_failed{file: "contact.v1", io}` once per streak of
+/// failures (the next success starts a new streak), so an operator hears
+/// about a full or read-only cache directory between publishes; a failing
+/// write only shortens the time left after a restart (fail-safe).
+fn persist_contact(
+    cache: Option<Arc<Cache>>,
+    status: Arc<ManagedStatus>,
+    events: Events,
+) -> Persist {
+    let failing = AtomicBool::new(false);
     Box::new(move |wall_ms| match (&cache, status.active_source()) {
         (Some(cache), Some(source)) => match cache.store_contact(&source, wall_ms) {
-            Ok(()) => Persisted::Written,
-            Err(_) => Persisted::Failed,
+            Ok(()) => {
+                failing.store(false, Ordering::Relaxed);
+                Persisted::Written
+            }
+            Err(error) => {
+                if !failing.swap(true, Ordering::Relaxed) {
+                    events(
+                        EventLevel::Warn,
+                        "cache_write_failed",
+                        json!({ "file": "contact.v1", "io": error.kind().to_string() }),
+                    );
+                }
+                Persisted::Failed
+            }
         },
         _ => Persisted::Skipped, // nothing serves (plan decision 7), or no cache
     })
@@ -759,7 +780,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
     );
     let monitor = match Monitor::spawn(
         Arc::clone(&staleness),
-        persist_contact(cache.clone(), Arc::clone(&status)),
+        persist_contact(cache.clone(), Arc::clone(&status), events()),
         events(),
         MONITOR_TICK,
     ) {
@@ -1040,13 +1061,21 @@ mod tests {
     fn persist_contact_writes_only_while_serving_and_reports_what_it_did() {
         use std::os::unix::fs::PermissionsExt;
         let status = Arc::new(ManagedStatus::new("edge-1", "https://127.0.0.1:8471"));
+        let seen: Arc<Mutex<Vec<(EventLevel, String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let sink: Events = {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |level, name, fields| {
+                seen.lock().unwrap().push((level, name.to_string(), fields))
+            })
+        };
         assert_eq!(
-            persist_contact(None, Arc::clone(&status))(1_000),
+            persist_contact(None, Arc::clone(&status), Arc::clone(&sink))(1_000),
             Persisted::Skipped,
             "no cache"
         );
         let dir = CacheDir::new("persist");
-        let persist = persist_contact(Some(dir.open()), Arc::clone(&status));
+        let persist = persist_contact(Some(dir.open()), Arc::clone(&status), Arc::clone(&sink));
         assert_eq!(persist(1_000), Persisted::Skipped, "nothing serves yet");
         assert!(!dir.0.join("contact.v1").exists());
         let snapshot = cacheable(1, &["routing", "managed"], 0);
@@ -1060,6 +1089,26 @@ mod tests {
         );
         std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o500)).unwrap();
         assert_eq!(persist(3_000), Persisted::Failed, "an unwritable directory");
+        assert_eq!(persist(4_000), Persisted::Failed, "still unwritable");
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "one warning per streak: {seen:?}");
+            let (level, name, fields) = &seen[0];
+            assert_eq!(
+                (*level, name.as_str()),
+                (EventLevel::Warn, "cache_write_failed")
+            );
+            assert_eq!(fields["file"], "contact.v1");
+            assert!(fields["io"].is_string());
+            assert_eq!(fields.as_object().unwrap().len(), 2, "no path in the event");
+        }
+        // A success ends the streak; the next failure is reported again.
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(persist(5_000), Persisted::Written);
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(persist(6_000), Persisted::Failed);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     /// C3 spec §10.4 step 1: an intact and a servable cache both set the

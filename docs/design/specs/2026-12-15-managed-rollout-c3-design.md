@@ -285,14 +285,14 @@ Two files in the cache directory, written only by the node:
 **Atomic write.** Create `<name>.tmp-<pid>` with `O_CREAT | O_EXCL | O_NOFOLLOW`, mode 0600; write; `fsync`; `rename` over `<name>`; `fsync` the directory. Leftover `*.tmp-*` files are removed at startup.
 
 **When.**
-- `snapshot.v1`: on the `managed-apply` thread, after an `Applied` outcome and before the outcome goes back to the client, so the ACK follows the write. A duplicate ACK (fencing row 6) writes nothing. A write failure does not turn the ACK into a NACK: it logs `cache_write_failed` (`error`, with the `io` kind), sets `managed.cache.last_write_error` and counts in `gatewayd_managed_cache_writes_total{result="error"}`.
+- `snapshot.v1`: on the `managed-apply` thread, after an `Applied` outcome and before the outcome goes back to the client, so the ACK follows the write. A duplicate ACK (fencing row 6) writes nothing. A write failure does not turn the ACK into a NACK: it logs `cache_write_failed` (`error`, with the `io` kind; a file over the 6 MiB cap is refused before it is written, `io: "file too large"`, so the loader never renames a good cache away as `too_large`; a failing `contact.v1` write logs `cache_write_failed` at `warn` with `file: "contact.v1"`, once per streak), sets `managed.cache.last_write_error` and counts in `gatewayd_managed_cache_writes_total{result="error"}`.
 - `contact.v1`: on a `managed-contact` thread fed with the newest contact time; written when the stored value is at least 60 s older than the newest, and once at clean shutdown. A crash can therefore lose up to 60 s of contact, which only shortens the time left after a restart.
 
 **Load checks**, in order, each failure logging `cache_rejected{file, reason}` at `warn`:
 
 | # | Check | Reason | File afterwards |
 |---|---|---|---|
-| 1 | Opened with `O_NOFOLLOW`; a regular file owned by the process user; `mode & 0o077 == 0` | `permissions` | renamed `<name>.rejected` |
+| 1 | Opened with `O_NOFOLLOW`; a regular file owned by the process user; `mode & 0o077 == 0` | `permissions` | renamed `<name>.rejected`, except when the file could not be read at all (an open error other than a symlink or "not found": no descriptors left, an I/O error, no permission on the file): it says nothing about the content, so the file is kept and the next start tries again |
 | 2 | Size within the cap | `too_large` | renamed |
 | 3 | Header line exact; SHA-256 matches | `checksum` | renamed |
 | 4 | JSON body parses with exactly the keys above | `format` | renamed |
@@ -355,7 +355,7 @@ The first-snapshot prepare (`serve::prepare_first` and the steps before it in `M
 
 Readiness reasons, a closed set: `no_snapshot`, `listeners_not_accepting`, `snapshot_stale`, `shutting_down`, in that order. Losing the control plane changes readiness only through `snapshot_stale`, so only for a set that opted into a limit (K8).
 
-With `health.address` set, the node serves plain HTTP/1.1 `GET /health/ready` and `GET /health/live` there, with the same status codes and bodies as the admin socket; other paths 404, other methods 405. It is bound at startup with the admin socket and metrics, so a load balancer or DNS health check sees 503 before the first snapshot. It uses the metrics endpoint's one-thread server and its 2 s per-connection budget. It exposes nothing beyond readiness and reasons.
+With `health.address` set, the node serves plain HTTP/1.1 `GET /health/ready` and `GET /health/live` there, with the same status codes and bodies as the admin socket; other paths 404, other methods 405. It is bound at startup with the admin socket and metrics, so a load balancer or DNS health check sees 503 before the first snapshot. It uses the metrics endpoint's one-thread server and its 2 s per-connection deadline (request and reply) and its bounded drain of up to 2 s. It exposes nothing beyond readiness and reasons.
 
 The guarantees: no traffic listener before a snapshot is active; never a partial listener set; never a placeholder or self-signed certificate (a listener whose key or certificate is missing fails prepare, so no listener at all is bound); a stale node answers 503.
 
@@ -439,7 +439,7 @@ None carries a payload, a path inside the payload, a key or a certificate.
 | Cache tampering or corruption. | Files 0600 in a 0700 directory owned by the process user, `O_NOFOLLOW`, ownership and mode checks, SHA-256 integrity, payload digest, envelope re-verification, corrupt files set aside. | The SHA-256 detects accidents, not forgery: anyone who can write the cache directory already controls the node. No snapshot signature (review I1, deferred). |
 | Secrets at rest in the cache. | No secret values exist in snapshots (owner decision 3): the native schema has no secret-valued field, and TLS material and JWKS are referenced by path or URL. The no-secrets test covers the cache directory (NFR-08). | Operator-written plugin configuration could embed a token; the cache protects it like the standalone config file (0600). |
 | Replay of old revisions after a node restart. | Persisted fencing floor (§10.3). | A failed cache write leaves an older floor. |
-| Readiness endpoint abuse. | Read-only, no details beyond reasons, one thread with a 2 s budget, operator-chosen bind. | A flood can make health checks fail and the LB drop the node; the runbook says to restrict it to the LB's network. |
+| Readiness endpoint abuse. | Read-only, no details beyond reasons, one thread with a 2 s budget for the request and reply plus a drain of up to 2 s, operator-chosen bind. | A flood can make health checks fail and the LB drop the node; the runbook says to restrict it to the LB's network. |
 | Clock manipulation on the node. | Monotonic clock in process; future persisted times clamped. | Changing the wall clock across a restart needs root on the node. |
 | Registration squatting. | C2 OD1: registration is global-admin only. Certificate pinning is deferred (§14). | A stolen node certificate works until it expires (C2 §13); keep certificates short-lived. |
 

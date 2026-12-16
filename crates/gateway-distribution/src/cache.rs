@@ -247,8 +247,14 @@ impl Cache {
         &self.dir
     }
 
-    /// Temporary file, fsync, rename over `name`, fsync of the directory.
-    fn write_atomic(&self, name: &str, body: &[u8]) -> std::io::Result<()> {
+    /// Temporary file, fsync, rename over `name`, fsync of the directory. A
+    /// file the loader would refuse as `too_large` (and rename aside, taking
+    /// the fencing floor with it) is never written.
+    fn write_atomic(&self, name: &str, body: &[u8], cap: u64) -> std::io::Result<()> {
+        let bytes = encode(body);
+        if bytes.len() as u64 > cap {
+            return Err(std::io::Error::from(ErrorKind::FileTooLarge));
+        }
         let temporary = self.dir.join(format!("{name}.tmp-{}", std::process::id()));
         let written = (|| {
             let mut file = OpenOptions::new()
@@ -257,7 +263,7 @@ impl Cache {
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&temporary)?;
-            file.write_all(&encode(body))?;
+            file.write_all(&bytes)?;
             file.sync_all()?;
             std::fs::rename(&temporary, self.dir.join(name))?;
             File::open(&self.dir)?.sync_all()
@@ -291,7 +297,7 @@ impl Cache {
             "stored_at_ms": stored_at_ms,
             "payload_base64": openssl::base64::encode_block(&snapshot.payload),
         });
-        self.write_atomic(SNAPSHOT_FILE, body.to_string().as_bytes())?;
+        self.write_atomic(SNAPSHOT_FILE, body.to_string().as_bytes(), SNAPSHOT_CAP)?;
         Ok(stored_at_ms)
     }
 
@@ -303,7 +309,7 @@ impl Cache {
             "source_id": source_id,
             "last_contact_at_ms": wall_ms,
         });
-        self.write_atomic(CONTACT_FILE, body.to_string().as_bytes())
+        self.write_atomic(CONTACT_FILE, body.to_string().as_bytes(), CONTACT_CAP)
     }
 
     fn reject(&self, name: &str, reason: &'static str, rename: bool) {
@@ -318,8 +324,14 @@ impl Cache {
         );
     }
 
-    /// Checks 1–3: the body of `name`, `Ok(None)` when it does not exist.
-    fn read_checked(&self, name: &str, cap: u64) -> Result<Option<Vec<u8>>, &'static str> {
+    /// Checks 1–3: the body of `name`, `Ok(None)` when it does not exist. An
+    /// error carries the reason and whether the file is renamed aside: only a
+    /// file that is wrong (a symlink, not a regular file, another owner, a
+    /// group or world bit, over the cap, a bad checksum) is. One that could
+    /// not be read at all (`EMFILE`, `EIO`, `EACCES`, ...) says nothing about
+    /// its content and stays where it is, so a failing disk or a descriptor
+    /// shortage at startup never destroys the fencing floor.
+    fn read_checked(&self, name: &str, cap: u64) -> Result<Option<Vec<u8>>, (&'static str, bool)> {
         let path = self.dir.join(name);
         let file = match OpenOptions::new()
             .read(true)
@@ -328,26 +340,29 @@ impl Cache {
         {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err("permissions"),
+            Err(error) => {
+                // `O_NOFOLLOW` on a symlink is ELOOP: the file is wrong.
+                return Err(("permissions", error.raw_os_error() == Some(libc::ELOOP)));
+            }
         };
-        let meta = file.metadata().map_err(|_| "permissions")?;
+        let meta = file.metadata().map_err(|_| ("permissions", false))?;
         if !meta.is_file() || meta.uid() != euid() || meta.mode() & 0o077 != 0 {
-            return Err("permissions");
+            return Err(("permissions", true));
         }
         if meta.len() > cap {
-            return Err("too_large");
+            return Err(("too_large", true));
         }
         let mut bytes = Vec::new();
         file.take(cap + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| "permissions")?;
+            .map_err(|_| ("permissions", false))?;
         if bytes.len() as u64 > cap {
-            return Err("too_large");
+            return Err(("too_large", true));
         }
         decode(&bytes)
             .map(<[u8]>::to_vec)
             .map(Some)
-            .ok_or("checksum")
+            .ok_or(("checksum", true))
     }
 
     /// Checks 4–6 of `snapshot.v1`.
@@ -424,8 +439,8 @@ impl Cache {
         let body = match self.read_checked(CONTACT_FILE, CONTACT_CAP) {
             Ok(Some(body)) => body,
             Ok(None) => return None,
-            Err(reason) => {
-                self.reject(CONTACT_FILE, reason, true);
+            Err((reason, rename)) => {
+                self.reject(CONTACT_FILE, reason, rename);
                 return None;
             }
         };
@@ -465,12 +480,14 @@ impl Cache {
         };
         let stored = match self
             .read_checked(SNAPSHOT_FILE, SNAPSHOT_CAP)
-            .and_then(|body| body.map(|b| self.parse_snapshot(&b)).transpose())
-        {
+            .and_then(|body| {
+                body.map(|b| self.parse_snapshot(&b).map_err(|reason| (reason, true)))
+                    .transpose()
+            }) {
             Ok(Some(stored)) => stored,
             Ok(None) => return load,
-            Err(reason) => {
-                self.reject(SNAPSHOT_FILE, reason, true);
+            Err((reason, rename)) => {
+                self.reject(SNAPSHOT_FILE, reason, rename);
                 load.result = LoadResult::Rejected;
                 load.reason = Some(reason);
                 return load;
@@ -605,6 +622,57 @@ pub(crate) mod tests {
         assert_eq!(back.payload, snap.payload);
         assert_eq!(back.deployment_set_id, SET);
         assert!(reasons(&seen).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_refuses_a_file_the_loader_would_rename_as_too_large() {
+        let dir = private_dir("store-cap");
+        let clock = TestClock::new(1_700_000_000_000);
+        let (cache, seen) = open(&dir, &clock);
+        let good = verified(1, 0);
+        cache.store(&good).unwrap();
+        // 4,000,000 payload bytes are about 5.3 MB in base64; the repeated
+        // capability names push the file past 6,291,456 bytes.
+        let payload = vec![b' '; 4_000_000];
+        let mut big = snapshot(2, 2, &payload);
+        big.required_capabilities = (0..120_000).map(|i| format!("capability-{i:06}")).collect();
+        let big = envelope::verify(big, "0.2.0").unwrap();
+        let error = cache.store(&big).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::FileTooLarge);
+        assert_eq!(error.kind().to_string(), "file too large");
+        // The good file is untouched and still loads, with its floor.
+        let load = cache.load();
+        assert_eq!(load.revision.as_ref().unwrap().generation, 1);
+        assert!(reasons(&seen).is_empty());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec![SNAPSHOT_FILE.to_string()]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_file_is_reported_but_not_renamed_aside() {
+        let dir = private_dir("unreadable");
+        let clock = TestClock::new(1_700_000_000_000);
+        let (cache, seen) = open(&dir, &clock);
+        cache.store(&verified(4, 0)).unwrap();
+        // Mode 0 passes the mode check but cannot be opened (EACCES, not
+        // NotFound): the file says nothing wrong about itself, so it stays
+        // (root ignores modes, and the check below is then skipped).
+        let path = dir.join(SNAPSHOT_FILE);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&path).is_err() {
+            let load = cache.load();
+            assert_eq!(load.result, LoadResult::Rejected);
+            assert_eq!(reasons(&seen), vec!["snapshot.v1:permissions".to_string()]);
+            assert!(path.exists(), "kept, not renamed");
+            assert!(!dir.join("snapshot.v1.rejected").exists());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(cache.load().revision.unwrap().generation, 4, "still intact");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

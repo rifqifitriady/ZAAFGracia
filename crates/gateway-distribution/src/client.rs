@@ -2414,7 +2414,7 @@ mod tests {
     async fn a_nack_without_codes_is_not_temporary() {
         let ca = testpki::ca_named("cache CA 10");
         let mut cp = FakeCp::start(&ca).await;
-        let mut node = start_full("cache-no-codes", &cp, ca, None, fast(), |_| {
+        let mut node = start_full("cache-no-codes", &cp, ca, None, patient(), |_| {
             (None, cached_seven(Duration::from_secs(60)))
         });
         let (stream, _) = cp.opened().await;
@@ -2577,7 +2577,7 @@ mod tests {
     async fn another_source_after_a_failed_cache_apply_rules_the_cache_out_for_good() {
         let ca = testpki::ca_named("cache CA 6");
         let mut cp = FakeCp::start(&ca).await;
-        let mut node = start_full("cache-failed-moved", &cp, ca, None, fast(), |_| {
+        let mut node = start_full("cache-failed-moved", &cp, ca, None, patient(), |_| {
             (None, cached_seven(Duration::ZERO))
         });
         assert_eq!(node.called().await, id(7));
@@ -2602,7 +2602,7 @@ mod tests {
     async fn another_source_during_the_cache_apply_rules_the_cache_out_for_good() {
         let ca = testpki::ca_named("cache CA 7");
         let mut cp = FakeCp::start(&ca).await;
-        let mut node = start_full("cache-applying-moved", &cp, ca, None, fast(), |_| {
+        let mut node = start_full("cache-applying-moved", &cp, ca, None, patient(), |_| {
             (None, cached_seven(Duration::ZERO))
         });
         // The cache is in the pipeline when the moved snapshot arrives.
@@ -3064,9 +3064,27 @@ mod tests {
                 }
             }
 
+            /// The next payload on `stream`, within one `WAIT` in all. Without
+            /// the overall deadline a node that keeps reconnecting (a
+            /// `fast()` idle timeout with a silent fake) feeds `next()` with
+            /// other streams' messages forever, and a regression hangs to the
+            /// job timeout instead of failing here.
             async fn payload(&mut self, stream: u64) -> node_message::Payload {
+                self.payload_by(stream, tokio::time::Instant::now() + WAIT)
+                    .await
+            }
+
+            async fn payload_by(
+                &mut self,
+                stream: u64,
+                deadline: tokio::time::Instant,
+            ) -> node_message::Payload {
                 loop {
-                    if let Wire::Message(n, message) = self.next().await
+                    let wire = tokio::time::timeout_at(deadline, self.wire.recv())
+                        .await
+                        .expect("a payload on this stream in time")
+                        .expect("the server is alive");
+                    if let Wire::Message(n, message) = wire
                         && n == stream
                     {
                         return message.payload.expect("a payload");
@@ -3090,8 +3108,12 @@ mod tests {
             }
 
             pub async fn apply_result(&mut self, stream: u64) -> proto::ApplyResult {
+                // Heartbeats keep arriving: the deadline is for the result.
+                let deadline = tokio::time::Instant::now() + WAIT;
                 loop {
-                    if let node_message::Payload::ApplyResult(result) = self.payload(stream).await {
+                    if let node_message::Payload::ApplyResult(result) =
+                        self.payload_by(stream, deadline).await
+                    {
                         return result;
                     }
                 }

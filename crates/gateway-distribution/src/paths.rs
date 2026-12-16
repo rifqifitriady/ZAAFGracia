@@ -48,11 +48,30 @@ struct Forms {
 }
 
 impl Forms {
+    /// For the denied files and trees, which are the node's own (loaded and
+    /// checked at startup): an unresolvable one only has its lexical form.
     fn of(path: &Path) -> Self {
         Self {
             lexical: normalize(path),
             canonical: std::fs::canonicalize(path).ok(),
         }
+    }
+
+    /// For a path a snapshot names. Only "does not exist" means the file is
+    /// absent (it then passes here and fails later with its prepare code);
+    /// any other resolution error (a symlink loop, no permission, a path
+    /// that is too long, a failing disk) leaves the symlink check undone
+    /// and is refused instead of being taken for "absent".
+    fn of_named(path: &Path) -> std::io::Result<Self> {
+        let canonical = match std::fs::canonicalize(path) {
+            Ok(canonical) => Some(canonical),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            lexical: normalize(path),
+            canonical,
+        })
     }
 
     fn iter(&self) -> impl Iterator<Item = &PathBuf> {
@@ -119,10 +138,13 @@ impl PathPolicy {
     /// Checks one absolute path named at `pointer`.
     pub fn check(&self, pointer: &str, path: &Path) -> Result<(), Problem> {
         let refuse = |message: &str| Err(Problem::new(PATH_NOT_ALLOWED, pointer, message));
-        let forms = Forms::of(path);
-        if !self.inside_lexically(&forms.lexical) {
+        let lexical = normalize(path);
+        if !self.inside_lexically(&lexical) {
             return refuse("the path is outside files.allowed_roots");
         }
+        let Ok(forms) = Forms::of_named(path) else {
+            return refuse("the path cannot be resolved");
+        };
         if let Some(canonical) = &forms.canonical
             && !self.inside_canonically(canonical)
         {
@@ -227,6 +249,26 @@ mod tests {
             "no path in messages"
         );
         assert_eq!(code(&policy, &tls.join("alias.pem")), None);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_resolved_is_refused_not_taken_for_absent() {
+        let base = dir("unresolvable");
+        let tls = base.join("tls");
+        std::fs::create_dir(&tls).unwrap();
+        symlink(tls.join("b.pem"), tls.join("a.pem")).unwrap();
+        symlink(tls.join("a.pem"), tls.join("b.pem")).unwrap();
+        let policy = PathPolicy::new(vec![root(&tls)], &[], &[]);
+        let problem = policy
+            .check("/spec/listeners/0/tls/certificate_file", &tls.join("a.pem"))
+            .unwrap_err();
+        assert_eq!(problem.code, PATH_NOT_ALLOWED);
+        assert!(problem.message.contains("cannot be resolved"));
+        // A dangling link and a missing file are absent: they fail at prepare.
+        symlink(tls.join("gone.pem"), tls.join("dangling.pem")).unwrap();
+        assert_eq!(code(&policy, &tls.join("dangling.pem")), None);
+        assert_eq!(code(&policy, &tls.join("missing.pem")), None);
         std::fs::remove_dir_all(base).unwrap();
     }
 
