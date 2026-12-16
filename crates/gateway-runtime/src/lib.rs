@@ -18,6 +18,7 @@ mod policy_step;
 mod proxy;
 mod reload;
 mod restart;
+mod rewrite;
 mod server;
 mod snapshot;
 mod telemetry;

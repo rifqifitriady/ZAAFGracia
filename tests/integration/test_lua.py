@@ -103,6 +103,48 @@ def test_relative_plugin_root_is_resolved_against_the_config_file(start_gateway,
     assert ["x-tag", "relative"] in upstream_headers(r)
 
 
+# Echoes what the plugin sees into upstream headers (E1b spec section 7).
+SEEN = """return { before_upstream = function(ctx, config)
+  local version = ctx.headers['api-version']
+  return { request_header_mutations = {
+    { op = 'set', name = 'x-seen-path', values = { ctx.path } },
+    { op = 'set', name = 'x-seen-version', values = { version and version[1] or 'none' } },
+    { op = 'set', name = 'x-seen-auth', values = { ctx.headers['authorization'] and 'yes' or 'no' } },
+    { op = 'set', name = 'x-from-plugin', values = { 'p' } },
+  } } end }"""
+
+
+def test_plugins_see_the_effective_path_and_the_modified_headers(start_gateway, echo, port, tmp_path):
+    write_bundle(tmp_path / "bundles", "seen", SEEN)
+    config = with_plugin(make_config(port, [backend("echo", echo().address)]), "bundles", "seen")
+    # `x-from-plugin` is removed by the filter, which runs first: the plugin's own set still lands.
+    config["spec"]["routes"][0]["filters"] = [
+        {"type": "url_rewrite", "path": {"type": "replace_prefix_match", "value": "/internal"}},
+        {"type": "request_header_modifier", "set": [{"name": "api-version", "value": "2"}], "remove": ["x-from-plugin"]},
+    ]
+    gw = start_gateway(config)
+    r = httpx.get(f"{gw.url}/api/orders/7?q=1", headers={**HOST, "api-version": "1", "authorization": "Bearer t"})
+    assert r.status_code == 200
+    seen = {k: v for k, v in upstream_headers(r)}
+    # The effective path (no query) and the header as the filter set it.
+    assert seen["x-seen-path"] == "/internal/orders/7"
+    assert seen["x-seen-version"] == "2"
+    # Credentials stay hidden from the plugin and still reach the upstream.
+    assert seen["x-seen-auth"] == "no" and seen["authorization"] == "Bearer t"
+    # The plugin's mutations apply after the filter's operations.
+    assert seen["x-from-plugin"] == "p"
+    assert r.json()["path"] == "/internal/orders/7?q=1"
+
+    # Without filters the plugin sees the request as received.
+    del config["spec"]["routes"][0]["filters"]
+    gw.write_config(config)
+    status, body = gw.admin("POST", "/v1/reload")
+    assert status == 200 and body["generation"] == 2, body
+    plain = httpx.get(f"{gw.url}/api/orders/7?q=1", headers={**HOST, "api-version": "1"})
+    seen = {k: v for k, v in upstream_headers(plain)}
+    assert (seen["x-seen-path"], seen["x-seen-version"]) == ("/api/orders/7", "1")
+
+
 @pytest.mark.parametrize(
     "script",
     [

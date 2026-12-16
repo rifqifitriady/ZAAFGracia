@@ -8,11 +8,12 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use gateway_config::{
     BackendProtocol, PreflightDecision, RequestMeta, has_dot_segment, select_preflight,
-    select_route, single_origin,
+    select_route_match, single_origin,
 };
 use gateway_policy::{Identity, Rejection};
 use gateway_telemetry::{
-    CorsOutcome, Observation, PluginOutcome, PolicyOutcome, StreamGuard, access_line,
+    CorsOutcome, Observation, PluginOutcome, PolicyOutcome, RewriteObservation, StreamGuard,
+    access_line,
 };
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::protocols::{ALPN, Digest};
@@ -31,6 +32,7 @@ use crate::lifecycle::Lifecycle;
 use crate::limits::{InFlight, InFlightPermit, request_head_bytes};
 use crate::plugin_step;
 use crate::policy_step;
+use crate::rewrite::{self, Rewrite};
 use crate::snapshot::{Snapshot, SnapshotStore};
 
 /// Pingora adapter for one listener. Every request pins one snapshot in
@@ -87,6 +89,10 @@ pub struct RequestCtx {
     body_bytes: u64,
     /// The request opens a long-lived stream (see `is_stream_request`).
     stream: bool,
+    /// The request as the upstream will see it (E1b); `None` when the
+    /// route's filters leave the request alone. Computed once, in
+    /// `request_filter`.
+    rewrite: Option<Rewrite>,
     /// Validated header mutations from the route's plugins.
     header_mutations: Vec<gateway_lua::HeaderMutation>,
     /// Set by the policy step when the route's JWT policy accepted the token.
@@ -142,6 +148,7 @@ impl RequestCtx {
             body_limit,
             body_bytes: 0,
             stream: false,
+            rewrite: None,
             header_mutations: Vec::new(),
             identity: None,
             policy_outcome: None,
@@ -217,11 +224,11 @@ impl ProxyHttp for GatewayProxy {
         // 3. Route match; a CORS preflight is routed with its
         // Access-Control-Request-Method (§3.4).
         let preflight = select_preflight(snapshot.config(), &meta);
-        let route = match &preflight {
-            Some(preflight) => Some(preflight.route),
-            None => select_route(snapshot.config(), &meta),
+        let selected = match &preflight {
+            Some(preflight) => Some((preflight.route, 0)),
+            None => select_route_match(snapshot.config(), &meta),
         };
-        let Some(route) = route else {
+        let Some((route, match_index)) = selected else {
             return respond(session, ctx, 404, "no_route").await;
         };
         ctx.route_index = snapshot
@@ -307,6 +314,10 @@ impl ProxyHttp for GatewayProxy {
             return respond(session, ctx, 413, "body_too_large").await;
         }
 
+        // 8. Route filters: the effective request, computed once from the
+        // original one (§5.6). Nothing below changes the downstream request.
+        ctx.rewrite = rewrite::compute(route, match_index, session.req_header());
+
         // 9. JWT, then rate limits; the `client_ip` key is the resolved client.
         ctx.policy_outcome = (!route.policy_ids.is_empty()).then_some(PolicyOutcome::Allowed);
         match policy_step::enforce(&snapshot, route, session.req_header(), client) {
@@ -325,6 +336,7 @@ impl ProxyHttp for GatewayProxy {
             route,
             session.req_header(),
             &ctx.request_id,
+            ctx.rewrite.as_ref(),
         )
         .await;
         if !route.plugin_ids.is_empty() {
@@ -454,6 +466,13 @@ impl ProxyHttp for GatewayProxy {
             None => peer_ip(session).map(|ip| ip.to_string()),
         };
         sanitize_forwarding_headers(upstream_request, forwarded_for.as_deref())?;
+        // Route filters (§5.6): request header modifier, then URL and host
+        // rewrite; Lua mutations come after, so a plugin can re-set a
+        // header the filter removed.
+        if let Some(index) = ctx.route_index {
+            let route = &ctx.snapshot.config().routes[index];
+            rewrite::apply(route, ctx.rewrite.as_ref(), upstream_request)?;
+        }
         plugin_step::apply(upstream_request, &ctx.header_mutations)?;
         upstream_request.insert_header("x-request-id", ctx.request_id.as_str())
     }
@@ -594,6 +613,9 @@ impl ProxyHttp for GatewayProxy {
         let error = ctx.error.or_else(|| e.map(|e| classify(e).1));
         let config = ctx.snapshot.config();
         let route_id = ctx.route_index.map(|i| config.routes[i].id.as_str());
+        let route_filters = ctx
+            .route_index
+            .and_then(|i| config.routes[i].filters.as_ref());
         let peer = peer_ip(session);
         let client = ctx.client.as_ref();
         let request = session.req_header();
@@ -632,7 +654,19 @@ impl ProxyHttp for GatewayProxy {
             policy: ctx.policy_outcome,
             plugin: ctx.plugin_outcome,
             retried: ctx.retried,
-            rewrite: None,
+            rewrite: route_filters.is_some_and(|f| f.rewrite.is_some()).then(|| {
+                RewriteObservation {
+                    original_path: request.uri.path(),
+                    effective_path: ctx
+                        .rewrite
+                        .as_ref()
+                        .map_or(request.uri.path(), |r| r.effective.path.as_str()),
+                    effective_host: ctx
+                        .rewrite
+                        .as_ref()
+                        .and_then(|r| r.effective.host.as_deref()),
+                }
+            }),
         };
         self.telemetry.observe(&obs);
         if let Some(line) = access_line(events::level().into(), &obs) {
