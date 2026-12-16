@@ -228,6 +228,24 @@ fn check_accepts_the_edge_example() {
     assert_eq!(stdout_json(&out)["name"], "standalone-edge");
 }
 
+#[test]
+fn check_accepts_the_versioning_example() {
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        &example("gateway-versioning.json"),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(stdout_json(&out)["name"], "standalone-versioning");
+}
+
 fn explain_edge(method: &str, headers: &[&str]) -> Value {
     let config = example("gateway-edge.json");
     let mut args = vec![

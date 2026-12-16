@@ -24,6 +24,37 @@ export type BackendTls = {
 };
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "routeFilter".
+ */
+export type RouteFilter =
+  UrlRewriteFilter | RequestHeaderModifier | ResponseHeaderModifier | QueryModifier;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "requestHeaderName".
+ */
+export type RequestHeaderName = string;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "headerValue".
+ */
+export type HeaderValue = string;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "responseHeaderName".
+ */
+export type ResponseHeaderName = string;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "queryName".
+ */
+export type QueryName = string;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "queryValue".
+ */
+export type QueryValue = string;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
  * via the `definition` "policy".
  */
 export type Policy = LocalRateLimitPolicy | JwtPolicy | IpAccessPolicy | CorsPolicy;
@@ -138,6 +169,7 @@ export interface Route {
   plugin_ids: string[];
   total_timeout_ms?: number;
   max_body_bytes?: number;
+  filters?: RouteFilter[];
 }
 export interface RouteMatch {
   path: PathMatch;
@@ -166,6 +198,57 @@ export interface ForwardAction {
 export interface BackendRef {
   backend_id: string;
   weight: number;
+}
+export interface UrlRewriteFilter {
+  type: 'url_rewrite';
+  hostname?: string;
+  path?: PathRewrite;
+}
+export interface PathRewrite {
+  type: 'replace_prefix_match' | 'replace_full_path';
+  value: string;
+}
+export interface RequestHeaderModifier {
+  type: 'request_header_modifier';
+  set?: RequestHeaderChange[];
+  add?: RequestHeaderChange[];
+  remove?: RequestHeaderName[];
+}
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "requestHeaderChange".
+ */
+export interface RequestHeaderChange {
+  name: RequestHeaderName;
+  value: HeaderValue;
+}
+export interface ResponseHeaderModifier {
+  type: 'response_header_modifier';
+  set?: ResponseHeaderChange[];
+  add?: ResponseHeaderChange[];
+  remove?: ResponseHeaderName[];
+}
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "responseHeaderChange".
+ */
+export interface ResponseHeaderChange {
+  name: ResponseHeaderName;
+  value: HeaderValue;
+}
+export interface QueryModifier {
+  type: 'request_query_modifier';
+  set?: QueryChange[];
+  add?: QueryChange[];
+  remove?: QueryName[];
+}
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "queryChange".
+ */
+export interface QueryChange {
+  name: QueryName;
+  value: QueryValue;
 }
 export interface LocalRateLimitPolicy {
   id: string;

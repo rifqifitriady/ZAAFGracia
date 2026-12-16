@@ -7,7 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use bytes::Bytes;
 use gateway_config::{
-    BackendProtocol, PreflightDecision, RequestMeta, select_preflight, select_route, single_origin,
+    BackendProtocol, PreflightDecision, RequestMeta, has_dot_segment, select_preflight,
+    select_route, single_origin,
 };
 use gateway_policy::{Identity, Rejection};
 use gateway_telemetry::{
@@ -952,38 +953,6 @@ const FORWARDING_HEADERS: [&str; 5] = [
     "x-real-ip",
 ];
 
-/// True when any segment of the raw path is `.` or `..`, including
-/// percent-encoded dots (`%2e`, any case). A `;` parameter (`..;x`, also as
-/// `%3b`) ends the segment, as servlet containers treat it. Nothing else is
-/// decoded.
-fn has_dot_segment(path: &str) -> bool {
-    path.split('/').any(|segment| {
-        let mut decoded = String::with_capacity(segment.len());
-        let mut rest = segment;
-        while !rest.is_empty() {
-            if rest.starts_with(';') {
-                break;
-            }
-            match rest.get(..3) {
-                Some(p) if p.eq_ignore_ascii_case("%3b") => break,
-                Some(p) if p.eq_ignore_ascii_case("%2e") => {
-                    decoded.push('.');
-                    rest = &rest[3..];
-                }
-                _ => {
-                    let c = rest.chars().next().expect("non-empty");
-                    decoded.push(c);
-                    rest = &rest[c.len_utf8()..];
-                }
-            }
-            if decoded.len() > 2 {
-                return false;
-            }
-        }
-        decoded == "." || decoded == ".."
-    })
-}
-
 /// Writes a gateway-generated error and stops processing the request.
 async fn respond(
     session: &mut Session,
@@ -1137,9 +1106,9 @@ fn next_request_id() -> String {
 mod tests {
     use super::{
         H1_HEAD_READ_CONTEXT, RequestCtx, RetryFacts, admit, classify, declares_body,
-        failure_outcome, has_dot_segment, head_outcome, is_stream_request, no_response_head_bytes,
-        passive_failure, replayable_request, sanitize_forwarding_headers, stale_reuse_retry,
-        stale_signal, tls_sni_is_valid, upload_unfinished,
+        failure_outcome, head_outcome, is_stream_request, no_response_head_bytes, passive_failure,
+        replayable_request, sanitize_forwarding_headers, stale_reuse_retry, stale_signal,
+        tls_sni_is_valid, upload_unfinished,
     };
     use crate::health::{Cause, PassiveOutcome};
     use crate::limits::InFlight;
@@ -1473,56 +1442,6 @@ mod tests {
         assert!(!tls_sni_is_valid(true, ""));
         assert!(tls_sni_is_valid(true, "echo.internal"));
         assert!(tls_sni_is_valid(false, ""));
-    }
-
-    #[test]
-    fn detects_literal_and_encoded_dot_segments() {
-        for path in [
-            "/api/../admin",
-            "/api/./x",
-            "/api/..",
-            "/..",
-            "/api/%2e%2e/x",
-            "/api/%2E%2E/x",
-            "/api/.%2e/x",
-            "/api/%2E./x",
-            "/api/%2e/x",
-            "/api/x/%2e%2E",
-            "/api/..;/admin",
-            "/api/..;jsessionid=x/admin",
-            "/api/.;x/y",
-            "/api/%2e%2e;x/admin",
-            "/api/..%3b/admin",
-            "/api/..%3B/admin",
-            "/api/x/..;",
-        ] {
-            assert!(has_dot_segment(path), "{path}");
-        }
-    }
-
-    #[test]
-    fn accepts_paths_without_dot_segments() {
-        for path in [
-            "/",
-            "/api",
-            "/api/x.y",
-            "/api/.hidden",
-            "/api/..x",
-            "/api/x..",
-            "/api/...",
-            "/api/%2e%2e%2e",
-            "/api/a%2Fb/%7euser",
-            "/api//double//slash",
-            "/api/%2",
-            "/api/é/%2ex",
-            "/api/a;b/c",
-            "/api/;/x",
-            "/api/...;x",
-            "/api/x..;y",
-            "/api/%3b../x",
-        ] {
-            assert!(!has_dot_segment(path), "{path}");
-        }
     }
 
     #[test]
