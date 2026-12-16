@@ -71,6 +71,13 @@ def test_deny_redirects_with_the_error_and_the_state_and_no_code(idp: FakeIdp) -
     assert redirect_query(browser_get(idp, "/authorize", authorize_query()))["error"] == "login_required"
 
 
+def test_a_redirect_uri_that_has_a_query_gets_the_answer_appended_with_an_ampersand(idp: FakeIdp) -> None:
+    idp.login_as = "vera"
+    response = browser_get(idp, "/authorize", authorize_query(redirect_uri=REDIRECT + "?tenant=a"))
+    parts = urlsplit(response.headers["location"])
+    assert parts.path == "/auth/callback" and set(parse_qs(parts.query)) == {"tenant", "code", "state"}
+
+
 def test_without_a_chosen_user_and_without_a_denial_the_authorize_request_is_refused(idp: FakeIdp) -> None:
     assert browser_get(idp, "/authorize", authorize_query()).status_code == 400
 
