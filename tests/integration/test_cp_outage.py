@@ -127,6 +127,52 @@ def test_without_a_limit_the_node_keeps_serving_through_an_outage(
         node.stop()
 
 
+def set_limit(cp: ControlPlane, set_id: str, limit: int | None) -> None:
+    """The set policy's staleness limit (None: no limit); it is stored on the next revision (C3 spec §7.1)."""
+    path = f"/deployment-sets/{set_id}/policy"
+    policy = cp.call("GET", path).json()
+    updated = cp.call(
+        "PUT", path, json={"canary_soak_seconds": policy["canary_soak_seconds"], "max_stale_seconds": limit},
+        headers={"If-Match": f'"{policy["version"]}"'},
+    )
+    assert updated.status_code == 200, updated.text
+
+
+def test_the_real_control_plane_delivers_a_limit_and_its_removal_to_a_running_node(
+    cp: ControlPlane, ca: TestCa, echo: Any
+) -> None:
+    """The real Admin API, distributor and gatewayd (no fake control plane): the policy's limit reaches the node
+    with the revision and shows in its managed status (seconds), and a later limit-only publish of the same
+    document, with the limit removed, takes it away again with no restart."""
+    set_id = cp.create_set("limit-delivery")
+    cp.register("edge-1", set_id)
+    set_limit(cp, set_id, LIMIT)
+    node = ManagedNode(ca, "edge-1", cp.port)
+    try:
+        port = free_port()
+        config = document(port, node.socket, [backend("echo-a", echo("echo-a").address)])
+        cp.publish(set_id, config)
+        wait_for(lambda: node.ready()[0] == 200, 30, "ready")
+        # The client thread sets the limit right after the apply, a moment after the listener serves.
+        staleness = wait_for(
+            lambda: (s := node.managed()["staleness"])["max_stale_seconds"] == LIMIT and s, 15, "the 1800 s limit")
+        assert staleness["stale"] is False and staleness["stale_at_ms"] is not None
+        assert staleness["stale_at_ms"] - staleness["last_contact_at_ms"] >= LIMIT * 1000
+        assert get(port).status_code == 200
+        pid = node.proc.pid
+        # The policy alone changes the limit: the document is the same, the new revision carries `null`.
+        set_limit(cp, set_id, None)
+        generation, _ = cp.publish(set_id, config)
+        assert generation == 2
+        staleness = wait_for(
+            lambda: (s := node.managed()["staleness"])["max_stale_seconds"] == 0 and s, 15, "the limit removed")
+        assert staleness["stale"] is False and staleness["stale_at_ms"] is None
+        assert node.proc.pid == pid and node.proc.poll() is None  # no restart
+        assert get(port).status_code == 200
+    finally:
+        node.stop()
+
+
 def test_a_limit_counts_from_the_last_contact_across_a_restart(
     ca: TestCa, plane: Plane, nodes: list[ManagedNode], echo: Any
 ) -> None:
