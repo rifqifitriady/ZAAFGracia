@@ -693,3 +693,112 @@ def test_restore_losing_leaves_the_constraints_enforced(database: str) -> None:
         conn.execute("ALTER TABLE revisions DISABLE TRIGGER revisions_append_only")
         conn.execute("DELETE FROM revisions WHERE set_id = %s AND generation = 1", (set_id,))
     assert not any(consistency(database).values())
+
+
+# --- the plan: states, later registrations, both documents verified (review of Task 9) -----------
+
+
+@pytest.mark.parametrize("state", ["canary", "blocked", "halted"])
+def test_an_open_rollout_gives_the_cohort_the_target_and_every_other_node_the_baseline(
+    database: str, make_consumer: Callable[..., Consumer], state: str
+) -> None:
+    set_id = insert_set(database, "payments")
+    publish_document(database, set_id, doc(1))
+    publish_document(database, set_id, doc(2), cohort=("edge-1",))
+    if state != "canary":
+        execute(database, "UPDATE rollouts SET state = %s, version = version + 1 WHERE target_generation = 2", (state,))
+    found = make_consumer().plan_for(UUID(set_id))
+    assert found is not None and found.state == state and found.baseline is not None
+    assert (found.target.generation, found.baseline.generation) == (2, 1)
+    assert found.desired("edge-1") is found.target
+    assert found.desired("edge-2") is found.baseline
+    # A node registered after the plan was built is not in the frozen cohort: it gets the baseline.
+    register_node(database, "edge-3", set_id)
+    assert found.desired("edge-3") is found.baseline
+
+
+def test_a_promoted_rollout_gives_every_node_the_target_even_one_registered_later(
+    database: str, make_consumer: Callable[..., Consumer]
+) -> None:
+    set_id = insert_set(database, "payments")
+    publish_document(database, set_id, doc(1))
+    publish_document(database, set_id, doc(2), cohort=("edge-1",))
+    execute(database, "UPDATE rollouts SET state = 'promoted', version = version + 1 WHERE target_generation = 2")
+    found = make_consumer().plan_for(UUID(set_id))
+    assert found is not None
+    assert (found.desired("edge-1"), found.desired("edge-2"), found.desired("edge-9")) == (found.target,) * 3
+
+
+def test_a_corrupt_baseline_document_is_a_digest_mismatch_and_nothing_is_sent(
+    database: str, make_consumer: Callable[..., Consumer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    corrupt, healthy = insert_set(database, "corrupt"), insert_set(database, "healthy")
+    execute(database, "ALTER TABLE revisions DROP CONSTRAINT IF EXISTS revisions_sha_matches_document")
+    with psycopg.connect(database, autocommit=True) as conn, conn.transaction():
+        conn.execute(
+            "INSERT INTO revisions (set_id, generation, content_sha256, document, published_by, draft_version) VALUES (%s, 1, %s, %s, 't', 0)",
+            (corrupt, hashlib.sha256(b"other").digest(), canonical_bytes(doc(1))),
+        )
+        add_rollout(conn, corrupt, 1)
+        conn.execute("INSERT INTO outbox (set_id, generation) VALUES (%s, 1)", (corrupt,))
+    publish_document(database, corrupt, doc(2), cohort=("edge-1",))  # a healthy target over the corrupt baseline
+    publish_document(database, healthy, doc(1))
+    consumer = make_consumer()
+    assert consumer.run_pass() == [(1, 1)]
+    assert [str(s.set_id) for s, _ in consumer.published] == [healthy]
+    assert rows(database, "SELECT set_id::text, generation FROM outbox WHERE delivered_at IS NULL ORDER BY generation") == [(corrupt, 1), (corrupt, 2)]
+    err = capsys.readouterr().err
+    assert '"event":"revision_digest_mismatch"' in err and '"generation":1' in err
+    assert consumer.plan_for(UUID(corrupt)) is None, "a new stream gets nothing for a set whose baseline does not verify"
+
+
+class RacingConnection:
+    """Runs a restore right after the first statement, as one committing between `load_plan`'s two."""
+
+    def __init__(self, conn: Any, restore: Callable[[], None]) -> None:
+        self.conn, self.restore, self.calls = conn, restore, 0
+
+    async def execute(self, *args: Any, **kwargs: Any) -> Any:
+        cursor = await self.conn.execute(*args, **kwargs)
+        self.calls += 1
+        if self.calls == 1:
+            await asyncio.to_thread(self.restore)
+        return cursor
+
+
+def test_a_revision_removed_between_the_two_reads_of_a_plan_is_recoverable(
+    database: str, make_consumer: Callable[..., Consumer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Review 3: a restore committed between the head read and the revisions read is not an
+    internal error; like a digest mismatch, it sends nothing now and the next pass or Hello retries."""
+    set_id = insert_set(database, "payments")
+    publish_document(database, set_id, doc(1))
+    publish_document(database, set_id, doc(2))
+    consumer = make_consumer()
+
+    async def load() -> None:
+        async with consumer.db.connection() as conn, conn.transaction():
+            raced = RacingConnection(conn, lambda: restore_losing(database, set_id, 2))
+            await plan_cache.load_plan(raced, UUID(set_id))  # type: ignore[arg-type]
+
+    with pytest.raises(plan_cache.DigestMismatch) as raised:
+        consumer.loop.run_until_complete(load())
+    assert isinstance(raised.value, plan_cache.RevisionMissing) and raised.value.generation == 2
+
+    # And through the consumer: the lookup answers None, the pass leaves the rows undelivered.
+    publish_document(database, set_id, doc(2))
+    real = outbox_consumer.load_plan
+
+    async def removed_between(conn: Any, wanted: UUID) -> SetPlan | None:
+        return await real(RacingConnection(conn, lambda: restore_losing(database, set_id, 2)), wanted)
+
+    consumer.consumer.cache.clear()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(outbox_consumer, "load_plan", removed_between)
+        assert consumer.plan_for(UUID(set_id)) is None
+        # The pass does not fail: it sends nothing for the lost generation 2 and then the restored history.
+        assert consumer.run_pass() == [(1, 1)]
+    err = capsys.readouterr().err
+    assert '"event":"revision_missing"' in err and "outbox_pass_failed" not in err
+    cached = consumer.consumer.cache[UUID(set_id)]
+    assert cached.target.generation == 1

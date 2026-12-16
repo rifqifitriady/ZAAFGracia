@@ -99,7 +99,7 @@ class OutboxConsumer:
                     return cached
                 loaded = await load_plan(conn, set_id)
         except DigestMismatch as error:
-            log("revision_digest_mismatch", level="error", set_id=error.set_id, generation=error.generation)
+            log(error.event, level="error", set_id=error.set_id, generation=error.generation)
             return None
         if loaded is not None:
             self.cache.setdefault(set_id, loaded)
@@ -152,7 +152,7 @@ class OutboxConsumer:
                         loaded = await load_plan(conn, set_id)
                     except DigestMismatch as error:
                         # The rows stay undelivered; nothing is sent for this set.
-                        log("revision_digest_mismatch", level="error", set_id=error.set_id, generation=error.generation)
+                        log(error.event, level="error", set_id=error.set_id, generation=error.generation)
                         continue
                     if loaded is None:
                         continue
@@ -181,7 +181,7 @@ class OutboxConsumer:
                 try:
                     loaded = None if key is None else await load_plan(conn, set_id)
                 except DigestMismatch as error:
-                    log("revision_digest_mismatch", level="error", set_id=error.set_id, generation=error.generation)
+                    log(error.event, level="error", set_id=error.set_id, generation=error.generation)
                     loaded = None
                 self._install(set_id, loaded, changed)
                 if loaded is not None:

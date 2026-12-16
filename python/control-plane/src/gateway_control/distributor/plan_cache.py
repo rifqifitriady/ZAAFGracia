@@ -26,8 +26,26 @@ PlanKey = tuple[int, UUID, int, int, bytes]
 
 
 class DigestMismatch(Exception):
+    """A target or baseline document that does not hash to its `content_sha256`; callers send nothing
+    for the set and log `event`."""
+
+    event = "revision_digest_mismatch"
+
     def __init__(self, set_id: UUID, generation: int) -> None:
         super().__init__(f"revision {generation} of {set_id} does not match its content_sha256")
+        self.set_id = set_id
+        self.generation = generation
+
+
+class RevisionMissing(DigestMismatch):
+    """The rollout's target or baseline revision is gone: a restore committed between `load_plan`'s
+    two reads. Recoverable exactly like a digest mismatch: nothing is sent now, the next pass or
+    Hello reads the restored history."""
+
+    event = "revision_missing"
+
+    def __init__(self, set_id: UUID, generation: int) -> None:
+        Exception.__init__(self, f"revision {generation} of {set_id} is gone")
         self.set_id = set_id
         self.generation = generation
 
@@ -125,7 +143,8 @@ def _snapshot(set_id: UUID, epoch: int, row: dict[str, Any]) -> SetSnapshot:
 async def load_plan(conn: Connection, set_id: UUID) -> SetPlan | None:
     """The plan of the set's newest rollout; None before the first publish (or when a restore left
     no rollout). Raises DigestMismatch when the target or the baseline document does not hash to its
-    `content_sha256`."""
+    `content_sha256`, and RevisionMissing (a DigestMismatch) when a restore removed one of them
+    between the two reads."""
     cursor = await conn.execute(
         """SELECT e.epoch, r.id, r.version, r.state, r.cohort, r.target_generation, r.baseline_generation
            FROM set_epochs e
@@ -147,6 +166,9 @@ async def load_plan(conn: Connection, set_id: UUID) -> SetPlan | None:
     )
     revisions = {int(row["generation"]): row for row in await cursor.fetchall()}
     epoch = int(head["epoch"])
+    for generation in generations:
+        if generation not in revisions:
+            raise RevisionMissing(set_id, int(generation))
     target = _snapshot(set_id, epoch, revisions[head["target_generation"]])
     baseline = None
     if head["baseline_generation"] is not None:

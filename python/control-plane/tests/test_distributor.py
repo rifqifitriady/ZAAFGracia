@@ -25,7 +25,7 @@ from conftest import RunningDistributor, execute, insert_set, publish_document, 
 from fake_node import FakeNode, apply_result, heartbeat, hello
 from pki import TestCa
 
-from gateway_control.distributor import outbox_consumer, sessions
+from gateway_control.distributor import outbox_consumer, plan_cache, sessions
 from gateway_control.problems import Problem
 from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.store.drafts import canonical_bytes
@@ -1143,8 +1143,31 @@ def transition(database: str, set_id: str, generation: int, state: str) -> None:
     execute(database, "SELECT pg_notify('gateway_control_outbox', %s)", (set_id,))
 
 
+@pytest.fixture
+def retracts(monkeypatch: pytest.MonkeyPatch) -> list[tuple[UUID, str | None]]:
+    """One entry per `SessionRegistry.retract` call, appended after it ran: (set id, state of the
+    plan the consumer now holds; None: dropped). The consumer reports a changed plan only after it
+    reconciled and fanned it out, so waiting for an entry proves it reacted (no sleeps)."""
+    seen: list[tuple[UUID, str | None]] = []
+    real = sessions.SessionRegistry.retract
+
+    def record(self: sessions.SessionRegistry, set_id: UUID, current: Any) -> None:
+        real(self, set_id, current)
+        seen.append((set_id, current.state if current is not None else None))
+
+    monkeypatch.setattr(sessions.SessionRegistry, "retract", record)
+    return seen
+
+
+def reacted_to(retracts: list[tuple[UUID, str | None]], change: Callable[[], None]) -> None:
+    """Makes `change` and waits until the consumer has reconciled and reported it."""
+    before = len(retracts)
+    change()
+    wait_until(lambda: len(retracts) > before)
+
+
 def test_a_canary_sends_the_target_to_the_cohort_and_the_baseline_to_the_others(
-    start_distributor: Start, connect_node: Connect, database: str, payments: str
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, retracts: list[tuple[UUID, str | None]]
 ) -> None:
     register_node(database, "edge-2", payments)
     publish_document(database, payments, doc(1))
@@ -1162,18 +1185,24 @@ def test_a_canary_sends_the_target_to_the_cohort_and_the_baseline_to_the_others(
     rows_sent = rows(database, "SELECT node_id, last_sent_generation FROM node_status ORDER BY node_id")
     assert rows_sent == [("edge-1", 2), ("edge-2", 1)], "last_sent_* records each node's own desired revision"
 
-    transition(database, payments, 2, "halted")
-    other.no_snapshot(1.0)  # a halt holds: the others stay on the baseline
-    canary.no_snapshot(0.1)
-    transition(database, payments, 2, "promoted")
+    reacted_to(retracts, lambda: transition(database, payments, 2, "halted"))
+    assert retracts[-1][1] == "halted", "the consumer holds the halted plan and has offered it to every stream"
+    other.no_snapshot(0.5)  # a halt holds: the others stay on the baseline
+    canary.no_snapshot(0.5)
+    reacted_to(retracts, lambda: transition(database, payments, 2, "promoted"))
+    assert retracts[-1][1] == "promoted"
     assert applied(other, "edge-2") == (1, 2)
-    canary.no_snapshot(1.0)  # it already runs the target
+    canary.no_snapshot(0.5)  # it already runs the target
 
     publish_document(database, payments, doc(3), cohort=("edge-1",))
-    assert applied(canary, "edge-1") == (1, 3)
-    other.no_snapshot(1.0)
-    execute(database, "UPDATE set_epochs SET epoch = 2 WHERE set_id = %s", (payments,))
-    execute(database, "SELECT pg_notify('gateway_control_outbox', %s)", (payments,))
+    assert applied(canary, "edge-1") == (1, 3)  # the same pass offered the plan to both streams
+    other.no_snapshot(0.5)
+
+    def fence() -> None:
+        execute(database, "UPDATE set_epochs SET epoch = 2 WHERE set_id = %s", (payments,))
+        execute(database, "SELECT pg_notify('gateway_control_outbox', %s)", (payments,))
+
+    reacted_to(retracts, fence)
     assert (applied(canary, "edge-1"), applied(other, "edge-2")) == ((2, 3), (2, 2)), "a fence resends each node its own revision"
 
 
@@ -1260,3 +1289,147 @@ def test_a_node_moved_to_another_set_between_lookup_and_accept_is_refused(
     node = connect_node(running)
     assert node.ended() == (grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")
     assert rows(database, "SELECT count(*) FROM node_status") == [(0,)]
+
+
+# --- the per-node retract rule, nodes outside the plan's cohort (review of Task 9) ----------------
+
+
+def plan_with(state: str, version: int, cohort: tuple[str, ...] = ("edge-1",), epoch: int = 1) -> plan_cache.SetPlan:
+    """A set's plan over generations 1 (baseline) and 2 (target), without a database."""
+    set_id = UUID(int=7)
+
+    def snapshot(generation: int) -> plan_cache.SetSnapshot:
+        data = canonical_bytes(doc(generation))
+        return plan_cache.SetSnapshot(set_id, epoch, generation, hashlib.sha256(data).digest(), data, ("routing", "managed"))
+
+    return plan_cache.SetPlan(set_id, epoch, UUID(int=9), version, state, frozenset(cohort), snapshot(2), snapshot(1))
+
+
+def session_with_retry(node_id: str, retry: plan_cache.SetSnapshot | None) -> sessions.Session:
+    session = sessions.Session(node_id, UUID(int=7), None, None, "test")  # type: ignore[arg-type]
+    if retry is not None:
+        session.schedule_retry(retry, 0.0)
+    return session
+
+
+def test_registry_retract_compares_a_retry_with_the_nodes_own_desired_snapshot() -> None:
+    canary_open = plan_with("canary", 1)
+    halted = plan_with("halted", 2)
+    promoted = plan_with("promoted", 3)
+    registry = sessions.SessionRegistry()
+    cohort_node = session_with_retry("edge-1", canary_open.target)  # the cohort's retry is of the target
+    other_node = session_with_retry("edge-2", canary_open.baseline)  # everyone else's is of the baseline
+    registry.add(cohort_node)
+    registry.add(other_node)
+
+    registry.retract(canary_open.set_id, halted)
+    assert (cohort_node.retry, other_node.retry) == (canary_open.target, canary_open.baseline), (
+        "a state change that leaves each node's desired snapshot as it was keeps its retry"
+    )
+    registry.retract(canary_open.set_id, halted)  # the same plan again (a later pass): still nothing to cancel
+    assert (cohort_node.retry is not None, other_node.retry is not None) == (True, True)
+    registry.retract(canary_open.set_id, promoted)
+    assert cohort_node.retry is not None, "the cohort already had the target"
+    assert other_node.retry is None and other_node.retry_delay is None, "the others' desired snapshot is now the target: the baseline retry is cancelled"
+    registry.retract(canary_open.set_id, None)
+    assert cohort_node.retry is None, "the set's plan was dropped (a restore): nothing is retried"
+
+
+def test_registry_retract_ignores_other_sets_and_nodes_without_a_retry() -> None:
+    registry = sessions.SessionRegistry()
+    mine = session_with_retry("edge-1", plan_with("canary", 1).target)
+    foreign = sessions.Session("edge-9", UUID(int=8), None, None, "test")  # type: ignore[arg-type]
+    foreign.schedule_retry(plan_with("canary", 1).target, 0.0)
+    idle = session_with_retry("edge-3", None)
+    for session in (mine, foreign, idle):
+        registry.add(session)
+    registry.retract(UUID(int=7), None)
+    assert (mine.retry, foreign.retry is not None, idle.retry) == (None, True, None)
+
+
+def test_a_non_cohort_nodes_pending_retry_of_the_baseline_survives_a_halt(
+    start_distributor: Start,
+    connect_node: Connect,
+    database: str,
+    payments: str,
+    monkeypatch: pytest.MonkeyPatch,
+    scheduled: list[tuple[str, float]],
+    retracts: list[tuple[UUID, str | None]],
+) -> None:
+    """The halt changes the plan key but not what edge-2 should run: its D3 retry stays and is sent."""
+    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 3.0)  # far more than the consumer needs to react
+    register_node(database, "edge-2", payments)
+    publish_document(database, payments, doc(1))
+    publish_document(database, payments, doc(2), cohort=("edge-1",))
+    running = start_distributor()
+    canary, other = connect_node(running), connect_node(running, "edge-2")
+    canary.send(apply_result("edge-1", canary.snapshot()))
+    baseline = other.snapshot()
+    assert baseline.revision.generation == 1
+    other.send(nack("edge-2", baseline, "RELOAD_BUSY"))
+    wait_until(lambda: len(scheduled) == 1)
+
+    reacted_to(retracts, lambda: transition(database, payments, 2, "halted"))
+    assert retracts[-1][1] == "halted"
+    assert resent_after(other, baseline.revision.snapshot_id) >= 1.0, "the retry of generation 1 is still sent, after its backoff"
+    assert len(scheduled) == 1
+
+
+def test_a_pending_retry_is_cancelled_when_the_nodes_desired_revision_changes(
+    start_distributor: Start,
+    connect_node: Connect,
+    database: str,
+    payments: str,
+    monkeypatch: pytest.MonkeyPatch,
+    scheduled: list[tuple[str, float]],
+    retracts: list[tuple[UUID, str | None]],
+) -> None:
+    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 1.5)
+    register_node(database, "edge-2", payments)
+    publish_document(database, payments, doc(1))
+    publish_document(database, payments, doc(2), cohort=("edge-1",))
+    running = start_distributor()
+    canary, other = connect_node(running), connect_node(running, "edge-2")
+    canary.send(apply_result("edge-1", canary.snapshot()))
+    baseline = other.snapshot()
+    other.send(nack("edge-2", baseline, "RELOAD_BUSY"))
+    wait_until(lambda: len(scheduled) == 1)
+
+    reacted_to(retracts, lambda: transition(database, payments, 2, "promoted"))
+    target = other.snapshot()
+    assert target.revision.generation == 2, "promotion: edge-2's desired revision is now the target"
+    other.send(apply_result("edge-2", target))
+    other.no_snapshot(2.5)  # past the retry's due time: the baseline is never sent again
+    assert len(scheduled) == 1
+
+
+def test_a_node_registered_after_the_plan_was_built_gets_the_baseline(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    publish_document(database, payments, doc(1))
+    publish_document(database, payments, doc(2), cohort=("edge-1",))
+    running = start_distributor()
+    wait_until(lambda: UUID(payments) in running.distributor.consumer.cache)
+    register_node(database, "edge-3", payments)
+    late = connect_node(running, "edge-3")
+    assert late.snapshot().revision.generation == 1, "the cohort is frozen at publish: a later node is not in it"
+    wait_until(lambda: rows(database, "SELECT last_sent_generation FROM node_status WHERE node_id = 'edge-3'") == [(1,)])
+
+
+def test_a_deregistered_node_has_its_stream_closed_and_is_offered_nothing_more(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str, retracts: list[tuple[UUID, str | None]]
+) -> None:
+    register_node(database, "edge-2", payments)
+    publish_document(database, payments, doc(1))
+    publish_document(database, payments, doc(2), cohort=("edge-1",))
+    running = start_distributor()
+    canary, other = connect_node(running), connect_node(running, "edge-2")
+    canary.send(apply_result("edge-1", canary.snapshot()))
+    other.send(apply_result("edge-2", other.snapshot()))
+    execute(database, "DELETE FROM node_identities WHERE node_id = 'edge-2'")
+    assert other.ended() == (grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")
+    wait_until(lambda: "edge-2" not in running.distributor.sessions.by_node)
+    reacted_to(retracts, lambda: publish_document(database, payments, doc(3)))  # immediate: promoted for everyone
+    assert canary.snapshot().revision.generation == 3
+    other.no_snapshot(0.3)
+    assert rows(database, "SELECT count(*) FROM node_status WHERE node_id = 'edge-2'") == [(0,)]
