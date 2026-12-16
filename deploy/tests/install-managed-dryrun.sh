@@ -58,9 +58,11 @@ release="$sb/release"
 mkdir -p "$sb/units" "$release/bin" "$release/deploy/vm" "$release/examples/standalone"
 printf '0.2.0\n' >"$release/VERSION"
 printf '{}\n' >"$release/examples/standalone/gateway-minimal.json"
+# shellcheck disable=SC2016  # the stub must expand $* and $CALLS when it runs, not when it is written
 printf '#!/bin/sh\necho "gatewayd $*" >>"$CALLS"\n' >"$release/bin/gatewayd"
 chmod +x "$release/bin/gatewayd"
 cp "$repo/deploy/vm/gatewayd.service" "$repo/deploy/vm/gatewayd-managed.service" "$release/deploy/vm/"
+# shellcheck disable=SC2016  # \$EUID is install.sh's own text to match literally, not a variable here
 sed -e "s#/opt/zaaf-gracia#$sb/opt#g" -e "s#/etc/systemd/system#$sb/units#g" \
   -e "s#/etc/gateway#$sb/etc#g" -e "s#/var/lib/gateway#$sb/state#g" \
   -e 's#\$EUID -ne 0#0 -ne 0#' "$repo/deploy/vm/install.sh" >"$release/deploy/vm/install.sh"
@@ -92,7 +94,7 @@ run standalone-no-start --no-start
 called "systemctl enable gatewayd.service" || fail "--no-start: not enabled"
 ! called "systemctl restart gatewayd.service" || fail "--no-start: restarted"
 
-rm -rf "$sb/etc" "$sb/units" "$sb/opt" "$sb/state"
+rm -rf "${sb:?}/etc" "${sb:?}/units" "${sb:?}/opt" "${sb:?}/state"
 mkdir -p "$sb/units"
 echo "== first managed install (--managed): no gateway.json, no standalone unit, managed unit refreshed, nothing started"
 run managed-first --managed
