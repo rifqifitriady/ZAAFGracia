@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import uvicorn
 
 from zaaf_console_managed import cli
 from zaaf_console_managed.cli import main, run_serve
@@ -87,6 +89,43 @@ def test_serve_hands_the_settings_to_uvicorn(tmp_path: Path, monkeypatch: pytest
     assert seen["http"] == "h11" and seen["lifespan"] == "on"
     assert seen["app"].state.services.settings.public_origin == "http://127.0.0.1:18480"
     assert cli.EXIT_OK == 0
+
+
+def test_serve_hands_over_the_hardening_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: seen.update(app=app, **kwargs))
+    assert main(["serve", "--config", str(write_config(tmp_path))]) == 0
+    # One process, no reload: the sessions live in this process, so a second worker would sign half the users out.
+    assert seen["workers"] == 1 and seen["reload"] is False
+    assert seen["timeout_keep_alive"] == 5
+    assert seen["limit_concurrency"] == 256
+    assert seen["h11_max_incomplete_event_size"] == 16_384
+    assert seen["timeout_graceful_shutdown"] == 25
+    assert seen["backlog"] == 128
+    assert seen["ssl_version"] == ssl.PROTOCOL_TLS_SERVER
+
+
+def test_the_numbers_relate_to_each_other_the_way_the_docs_say() -> None:
+    # Single digits: after a 408 or a 400 for an unfinished body the connection lingers until this fires.
+    assert 1 <= cli.TIMEOUT_KEEP_ALIVE <= 9
+    # Connections count against the limit, not only requests: it must sit well above the 64 forwarder calls
+    # plus health probes, static files and idle keep-alive connections, and below a common 1024 descriptor limit.
+    assert 4 * 64 <= cli.LIMIT_CONCURRENCY <= 512
+    # In-flight calls get their longest deadline (20 s for validate, publish and rollback) before they are cut,
+    # and the whole stop ends before the 30 s that systemd units and Kubernetes pods are told to allow.
+    assert 20 < cli.TIMEOUT_GRACEFUL_SHUTDOWN < cli.STOP_TIMEOUT_SECONDS == 30
+    assert cli.BACKLOG < 2048  # uvicorn's default: a queue of thousands only delays the refusal of a flood
+    assert cli.H11_MAX_INCOMPLETE_EVENT_SIZE <= 65_536
+
+
+def test_the_tls_floor_is_1_2_for_the_context_uvicorn_builds(tmp_path: Path, test_ca: Any) -> None:
+    issued = test_ca.issue("console", ["127.0.0.1"])
+    settings = load_settings(write_config(tmp_path, listen={"address": "127.0.0.1:18480", "tls_cert_file": str(issued.cert_file),
+                                                            "tls_key_file": str(issued.key_file)}))
+    config = uvicorn.Config(lambda *_: None, **cli.server_options(settings))
+    config.load()
+    assert config.ssl is not None
+    assert config.ssl.minimum_version >= ssl.TLSVersion.TLSv1_2
 
 
 def test_a_tls_listener_hands_over_the_certificate_and_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, test_ca: Any) -> None:
