@@ -61,6 +61,32 @@ pub struct Listener {
     pub http2: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<ListenerTls>,
+    /// Trusted proxies whose forwarding header names the client (E1a).
+    /// Absent: the TCP peer is the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<ClientIp>,
+}
+
+/// `listeners[].client_ip`. `compile_config` resolves the defaults
+/// (`CompiledClientIp`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientIp {
+    pub trusted_proxies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<ForwardedHeader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hops: Option<u64>,
+}
+
+/// Which request header carries the forwarding chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardedHeader {
+    /// `X-Forwarded-For`, comma-separated addresses.
+    XForwardedFor,
+    /// RFC 7239 `Forwarded`, the `for=` parameter of each element.
+    Forwarded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -302,7 +328,25 @@ impl Method {
             Method::TRACE => "TRACE",
         }
     }
+
+    /// The method named exactly `name` (methods are case-sensitive).
+    pub fn from_name(name: &str) -> Option<Method> {
+        ALL_METHODS.into_iter().find(|m| m.as_str() == name)
+    }
 }
+
+/// Every `Method`, in schema order.
+pub const ALL_METHODS: [Method; 9] = [
+    Method::GET,
+    Method::HEAD,
+    Method::POST,
+    Method::PUT,
+    Method::PATCH,
+    Method::DELETE,
+    Method::OPTIONS,
+    Method::CONNECT,
+    Method::TRACE,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -339,6 +383,10 @@ pub enum Policy {
     LocalRateLimit(LocalRateLimit),
     #[serde(rename = "jwt")]
     Jwt(JwtPolicy),
+    #[serde(rename = "ip_access")]
+    IpAccess(IpAccessPolicy),
+    #[serde(rename = "cors")]
+    Cors(CorsPolicy),
 }
 
 /// Reads `kind` first, then deserializes the matching struct on its own so the
@@ -349,7 +397,7 @@ impl<'de> Deserialize<'de> for Policy {
         use serde::de::Error;
         use serde_json::Value;
 
-        const KINDS: &[&str] = &["local_rate_limit", "jwt"];
+        const KINDS: &[&str] = &["local_rate_limit", "jwt", "ip_access", "cors"];
 
         let Value::Object(mut object) = Value::deserialize(deserializer)? else {
             return Err(D::Error::custom("invalid value, expected a policy object"));
@@ -368,6 +416,8 @@ impl<'de> Deserialize<'de> for Policy {
         match kind.as_str() {
             "local_rate_limit" => from_value(value).map(Policy::LocalRateLimit),
             "jwt" => from_value(value).map(Policy::Jwt),
+            "ip_access" => from_value(value).map(Policy::IpAccess),
+            "cors" => from_value(value).map(Policy::Cors),
             other => Err(nested(
                 "/kind",
                 &D::Error::unknown_variant(other, KINDS).to_string(),
@@ -390,6 +440,8 @@ impl Policy {
         match self {
             Policy::LocalRateLimit(p) => &p.id,
             Policy::Jwt(p) => &p.id,
+            Policy::IpAccess(p) => &p.id,
+            Policy::Cors(p) => &p.id,
         }
     }
 }
@@ -426,6 +478,41 @@ pub struct JwtPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum JwtAlgorithm {
     RS256,
+}
+
+/// `kind: ip_access` (E1a). `structure.rs` requires a non-empty `allow`,
+/// `deny` or both.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpAccessPolicy {
+    pub id: String,
+    /// Empty: everyone not denied.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// Always wins over `allow`.
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+/// `kind: cors` (E1a).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorsPolicy {
+    pub id: String,
+    /// Exact origins, or the single entry `*`.
+    pub allow_origins: Vec<String>,
+    pub allow_methods: Vec<Method>,
+    /// Lowercase header names a preflight may request.
+    #[serde(default)]
+    pub allow_headers: Vec<String>,
+    /// Lowercase header names sent as `Access-Control-Expose-Headers`.
+    #[serde(default)]
+    pub expose_headers: Vec<String>,
+    #[serde(default)]
+    pub allow_credentials: bool,
+    /// Absent: no `Access-Control-Max-Age` header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

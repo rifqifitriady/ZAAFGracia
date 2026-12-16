@@ -18,6 +18,11 @@ delete schema.$id;
 const defs = schema.$defs;
 defs.policy.oneOf[0].title = 'LocalRateLimitPolicy';
 defs.policy.oneOf[1].title = 'JwtPolicy';
+defs.policy.oneOf[2].title = 'IpAccessPolicy';
+defs.policy.oneOf[3].title = 'CorsPolicy';
+// "allow, deny or both" is an anyOf, like health's below: enforced by Ajv and Rust,
+// left out of the generated type so IpAccessPolicy stays a plain interface.
+delete defs.policy.oneOf[2].anyOf;
 defs.backend.properties.endpoints.items.title = 'Endpoint';
 defs.backend.properties.tls.title = 'BackendTls';
 defs.backend.properties.health.title = 'BackendHealth';
@@ -29,6 +34,7 @@ defs.backend.properties.health.properties.passive.title = 'PassiveHealth';
 // intersection with an index signature, so it is left out of the types only.
 delete defs.backend.properties.health.anyOf;
 defs.listener.properties.tls.title = 'ListenerTls';
+defs.listener.properties.client_ip.title = 'ClientIp';
 defs.route.properties.matches.items.title = 'RouteMatch';
 defs.route.properties.matches.items.properties.path.title = 'PathMatch';
 defs.route.properties.matches.items.properties.headers.items.title = 'HeaderMatch';

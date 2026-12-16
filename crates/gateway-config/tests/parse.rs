@@ -16,6 +16,7 @@ fn all_shipped_examples_parse() {
         "gateway-jwt.json",
         "gateway-lua.json",
         "gateway-health.json",
+        "gateway-edge.json",
     ] {
         let path = format!(
             "{}/../../examples/standalone/{name}",
@@ -113,11 +114,15 @@ fn rejects_wrong_api_version() {
 #[test]
 fn rejects_unknown_policy_kind() {
     let mut doc = common::minimal();
-    doc["spec"]["policies"] = json!([{ "id": "p", "kind": "cors" }]);
+    doc["spec"]["policies"] = json!([{ "id": "p", "kind": "waf" }]);
     let (code, pointer, message) = only_problem(parse_config(&common::bytes(&doc)).unwrap_err());
     assert_eq!(code, codes::INVALID_VALUE);
     assert_eq!(pointer, "/spec/policies/0/kind");
-    assert!(!message.contains("cors"), "{message}");
+    assert!(!message.contains("waf"), "{message}");
+    assert!(
+        message.contains("ip_access") && message.contains("cors"),
+        "{message}"
+    );
 }
 
 fn jwt_example() -> serde_json::Value {
@@ -514,4 +519,308 @@ fn probe_path_and_host_must_match_their_patterns() {
         )))
         .unwrap_or_else(|e| panic!("{path}: {e}"));
     }
+}
+
+// --- E1a: listener client_ip, ip_access and cors -----------------------------
+
+const RANGE_MESSAGE: &str = "must be an IPv4 or IPv6 address or CIDR range";
+
+fn with_client_ip(client_ip: Value) -> Value {
+    let mut doc = common::minimal();
+    doc["spec"]["listeners"][0]["client_ip"] = client_ip;
+    doc
+}
+
+fn with_policy(policy: Value) -> Value {
+    let mut doc = common::minimal();
+    doc["spec"]["policies"] = json!([policy]);
+    doc
+}
+
+fn problems(doc: &Value) -> Vec<(String, String, String)> {
+    parse_config(&common::bytes(doc))
+        .unwrap_err()
+        .problems
+        .into_iter()
+        .map(|p| (p.code.to_string(), p.pointer, p.message))
+        .collect()
+}
+
+fn violation(pointer: &str, message: &str) -> (String, String, String) {
+    (
+        codes::SCHEMA_VIOLATION.to_string(),
+        pointer.to_string(),
+        message.to_string(),
+    )
+}
+
+#[test]
+fn client_ip_is_optional_and_accepts_its_fields() {
+    let config = parse_config(&common::bytes(&common::minimal())).unwrap();
+    assert_eq!(config.spec.listeners[0].client_ip, None);
+    for client_ip in [
+        json!({ "trusted_proxies": ["10.0.0.0/8"] }),
+        json!({ "trusted_proxies": ["10.0.0.1", "2001:db8::/32"], "header": "forwarded", "max_hops": 10 }),
+        json!({ "trusted_proxies": ["::1"], "header": "x_forwarded_for", "max_hops": 1 }),
+    ] {
+        parse_config(&common::bytes(&with_client_ip(client_ip.clone())))
+            .unwrap_or_else(|e| panic!("{client_ip}: {e}"));
+    }
+}
+
+#[test]
+fn client_ip_bounds_are_schema_violations() {
+    let p = "/spec/listeners/0/client_ip";
+    let many: Vec<String> = (0..1001)
+        .map(|i| format!("10.0.{}.{}", i / 256, i % 256))
+        .collect();
+    let cases = [
+        (
+            json!({ "trusted_proxies": [] }),
+            violation(
+                &format!("{p}/trusted_proxies"),
+                "must contain at least 1 item(s)",
+            ),
+        ),
+        (
+            json!({ "trusted_proxies": many }),
+            violation(
+                &format!("{p}/trusted_proxies"),
+                "must contain at most 1000 item(s)",
+            ),
+        ),
+        (
+            json!({ "trusted_proxies": ["10.0.0.0/8"], "max_hops": 0 }),
+            violation(&format!("{p}/max_hops"), "must be between 1 and 10"),
+        ),
+        (
+            json!({ "trusted_proxies": ["10.0.0.0/8"], "max_hops": 11 }),
+            violation(&format!("{p}/max_hops"), "must be between 1 and 10"),
+        ),
+    ];
+    for (client_ip, expected) in cases {
+        assert_eq!(problems(&with_client_ip(client_ip)), [expected]);
+    }
+}
+
+#[test]
+fn client_ip_unknown_fields_and_bad_enums_point_at_the_field() {
+    let (code, pointer, _) = only_problem(
+        parse_config(&common::bytes(&with_client_ip(
+            json!({ "trusted_proxies": ["10.0.0.0/8"], "trust": true }),
+        )))
+        .unwrap_err(),
+    );
+    assert_eq!(
+        (code.as_str(), pointer.as_str()),
+        (codes::UNKNOWN_FIELD, "/spec/listeners/0/client_ip/trust")
+    );
+    let (code, pointer, _) = only_problem(
+        parse_config(&common::bytes(&with_client_ip(
+            json!({ "trusted_proxies": ["10.0.0.0/8"], "header": "x-real-ip" }),
+        )))
+        .unwrap_err(),
+    );
+    assert_eq!(
+        (code.as_str(), pointer.as_str()),
+        (codes::INVALID_VALUE, "/spec/listeners/0/client_ip/header")
+    );
+}
+
+#[test]
+fn address_entries_must_have_the_cidr_shape() {
+    let long = format!("{}/8", "1".repeat(48));
+    for bad in [
+        "",
+        "1",
+        "fe80::1%eth0",
+        "[::1]",
+        "10.0.0.0/8 ",
+        "10.0.0.0/1234",
+        "host.example",
+        long.as_str(),
+    ] {
+        let doc = with_client_ip(json!({ "trusted_proxies": ["10.0.0.0/8", bad] }));
+        assert_eq!(
+            problems(&doc),
+            [violation(
+                "/spec/listeners/0/client_ip/trusted_proxies/1",
+                RANGE_MESSAGE
+            )],
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn ip_access_needs_allow_or_deny_and_caps_each_list() {
+    let p = "/spec/policies/0";
+    assert_eq!(
+        problems(&with_policy(json!({ "id": "a", "kind": "ip_access" }))),
+        [violation(p, "must set allow, deny or both")]
+    );
+    assert_eq!(
+        problems(&with_policy(
+            json!({ "id": "a", "kind": "ip_access", "allow": [], "deny": [] })
+        )),
+        [violation(p, "must set allow, deny or both")]
+    );
+    let many: Vec<String> = (0..1001)
+        .map(|i| format!("10.0.{}.{}", i / 256, i % 256))
+        .collect();
+    assert_eq!(
+        problems(&with_policy(
+            json!({ "id": "a", "kind": "ip_access", "deny": many })
+        )),
+        [violation(
+            &format!("{p}/deny"),
+            "must contain at most 1000 item(s)"
+        )]
+    );
+    assert_eq!(
+        problems(&with_policy(
+            json!({ "id": "a", "kind": "ip_access", "allow": ["10.0.0.0/8", "nope"] })
+        )),
+        [violation(&format!("{p}/allow/1"), RANGE_MESSAGE)]
+    );
+    for ok in [
+        json!({ "allow": ["10.0.0.0/8"] }),
+        json!({ "deny": ["::1"] }),
+    ] {
+        let mut policy = json!({ "id": "a", "kind": "ip_access" });
+        policy
+            .as_object_mut()
+            .unwrap()
+            .extend(ok.as_object().unwrap().clone());
+        let config = parse_config(&common::bytes(&with_policy(policy))).unwrap();
+        assert!(matches!(config.spec.policies[0], Policy::IpAccess(_)));
+    }
+}
+
+fn cors_policy() -> Value {
+    json!({
+        "id": "web", "kind": "cors",
+        "allow_origins": ["https://app.example.com"],
+        "allow_methods": ["GET", "POST"],
+        "allow_headers": ["authorization"],
+        "expose_headers": ["x-request-id"],
+        "allow_credentials": true,
+        "max_age_seconds": 600
+    })
+}
+
+#[test]
+fn cors_parses_with_and_without_its_optional_fields() {
+    let config = parse_config(&common::bytes(&with_policy(cors_policy()))).unwrap();
+    assert!(matches!(config.spec.policies[0], Policy::Cors(_)));
+    let minimal =
+        json!({ "id": "web", "kind": "cors", "allow_origins": ["*"], "allow_methods": ["GET"] });
+    let config = parse_config(&common::bytes(&with_policy(minimal))).unwrap();
+    let Policy::Cors(cors) = &config.spec.policies[0] else {
+        panic!()
+    };
+    assert!(cors.allow_headers.is_empty() && cors.expose_headers.is_empty());
+    assert!(!cors.allow_credentials);
+    assert_eq!(cors.max_age_seconds, None);
+}
+
+#[test]
+fn cors_bounds_are_schema_violations() {
+    let p = "/spec/policies/0";
+    let set = |field: &str, value: Value| {
+        let mut policy = cors_policy();
+        policy[field] = value;
+        problems(&with_policy(policy))
+    };
+    let origins: Vec<String> = (0..101).map(|i| format!("https://o{i}.example")).collect();
+    let names: Vec<String> = (0..65).map(|i| format!("x-h{i}")).collect();
+    assert_eq!(
+        set("allow_origins", json!([])),
+        [violation(
+            &format!("{p}/allow_origins"),
+            "must contain at least 1 item(s)"
+        )]
+    );
+    assert_eq!(
+        set("allow_origins", json!(origins)),
+        [violation(
+            &format!("{p}/allow_origins"),
+            "must contain at most 100 item(s)"
+        )]
+    );
+    assert_eq!(
+        set("allow_origins", json!([""])),
+        [violation(
+            &format!("{p}/allow_origins/0"),
+            "length must be between 1 and 300"
+        )]
+    );
+    assert_eq!(
+        set("allow_methods", json!([])),
+        [violation(
+            &format!("{p}/allow_methods"),
+            "must contain at least 1 item(s)"
+        )]
+    );
+    assert_eq!(
+        set("allow_methods", json!(["GET", "GET"])),
+        [violation(
+            &format!("{p}/allow_methods/1"),
+            "items must be unique"
+        )]
+    );
+    assert_eq!(
+        set("allow_headers", json!(names)),
+        [violation(
+            &format!("{p}/allow_headers"),
+            "must contain at most 64 item(s)"
+        )]
+    );
+    assert_eq!(
+        set("allow_headers", json!(["Authorization"])),
+        [violation(
+            &format!("{p}/allow_headers/0"),
+            "must be a lowercase HTTP header name"
+        )]
+    );
+    assert_eq!(
+        set("expose_headers", json!(["*"])),
+        [violation(
+            &format!("{p}/expose_headers/0"),
+            "* is not supported; list the header names"
+        )]
+    );
+    assert_eq!(
+        set("allow_headers", json!(["*"])),
+        [violation(
+            &format!("{p}/allow_headers/0"),
+            "* is not supported; list the header names"
+        )]
+    );
+    assert_eq!(
+        set("expose_headers", json!(["x-a", "x-a"])),
+        [violation(
+            &format!("{p}/expose_headers/1"),
+            "items must be unique"
+        )]
+    );
+    assert_eq!(
+        set("max_age_seconds", json!(86_401)),
+        [violation(
+            &format!("{p}/max_age_seconds"),
+            "must be between 0 and 86400"
+        )]
+    );
+    let (code, pointer, _) = only_problem(
+        parse_config(&common::bytes(&with_policy({
+            let mut policy = cors_policy();
+            policy["allow_methods"] = json!(["get"]);
+            policy
+        })))
+        .unwrap_err(),
+    );
+    assert_eq!(
+        (code.as_str(), pointer.as_str()),
+        (codes::INVALID_VALUE, "/spec/policies/0/allow_methods/0")
+    );
 }

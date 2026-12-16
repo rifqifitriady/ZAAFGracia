@@ -113,6 +113,35 @@ test('explain shows the route the draft selects without sending traffic', async 
   await expectNoAxeViolations(page);
 });
 
+test('E1a: the Rust check refuses * with credentials and shows it on the field', async ({ page }) => {
+  await signedIn(page);
+  await page.goto('/policies/new/cors');
+  await page.getByLabel('Policy ID', { exact: true }).fill('any-origin');
+  await page.getByLabel('Origins', { exact: true }).fill('*');
+  await page.getByLabel('Allow credentials', { exact: true }).check();
+  // The console's own warning is shown at once but does not block saving; the Rust check decides.
+  await expect(page.locator('#policy-allow_origins-issues')).toContainText('A wildcard origin cannot be used with credentials.');
+  await page.getByRole('button', { name: 'Save to draft' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Policies' })).toBeVisible();
+  await page.getByRole('button', { name: 'Validate' }).click();
+  await expect(validationStatus(page)).toContainText('1 error');
+  await expect(page.getByRole('region', { name: 'Rust compiler — static validation results' })).toContainText(
+    '/spec/policies/1/allow_credentials',
+  );
+
+  // Follow the link: a reload would drop the in-memory validation result.
+  await page.getByRole('link', { name: 'Edit any-origin' }).click();
+  await expect(page.locator('#policy-allow_credentials-issues')).toContainText(
+    'Rust compiler: credentials cannot be allowed for the * origin; list the origins',
+  );
+  await expectNoAxeViolations(page);
+
+  await page.getByLabel('Allow credentials', { exact: true }).uncheck();
+  await page.getByRole('button', { name: 'Save to draft' }).click();
+  await page.getByRole('button', { name: 'Validate' }).click();
+  await expect(validationStatus(page)).toContainText('No errors');
+});
+
 test('two tabs editing the same draft get the conflict banner', async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const first = await context.newPage();

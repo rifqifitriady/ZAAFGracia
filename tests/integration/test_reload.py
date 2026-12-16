@@ -420,3 +420,34 @@ def test_lua_plugin_config_changes_apply_and_the_executor_is_reused(start_gatewa
     assert seen() == ["green"]
     resets = [e for e in stderr_events(gw, "state_reset") if e["kind"] == "lua_pool"]
     assert [e["id"] for e in resets] == ["lua_executor"], resets
+
+
+def test_a_reload_changes_trusted_proxies_for_the_next_request_without_a_restart(start_gateway, echo, port):
+    upstream = echo().address
+    untrusted = make_config(port, [backend("echo", upstream)])
+    untrusted["spec"]["listeners"][0]["client_ip"] = {"trusted_proxies": ["192.0.2.0/24"]}
+    gw = start_gateway(untrusted)
+    pid = gw.proc.pid
+    spoof = {"host": "api.localhost", "x-forwarded-for": "203.0.113.7"}
+
+    def seen(path: str) -> list[str]:
+        r = httpx.get(f"{gw.url}{path}", headers=spoof, timeout=10)
+        return [v for k, v in r.json()["headers"] if k == "x-forwarded-for"]
+
+    assert seen("/api/before") == ["127.0.0.1"]
+    trusted = make_config(port, [backend("echo", upstream)])
+    trusted["spec"]["listeners"][0]["client_ip"] = {"trusted_proxies": ["127.0.0.1/32"]}
+    gw.write_config(trusted)
+    reload_ok(gw, 2)
+    assert seen("/api/after") == ["203.0.113.7, 127.0.0.1"]
+    lines = gw.access_log(until=lambda e: any(l["path"] == "/api/after" for l in e))
+    after = next(l for l in lines if l["path"] == "/api/after")
+    assert (after["generation"], after["client_ip"], after["peer_ip"]) == (2, "203.0.113.7", "127.0.0.1")
+    # Hot: same process, no restart_required problem, no state reset.
+    assert gw.proc.pid == pid and gw.proc.poll() is None
+    assert not stderr_events(gw, "state_reset")
+
+    # Removing client_ip again makes the peer the client for the next request.
+    gw.write_config(make_config(port, [backend("echo", upstream)]))
+    reload_ok(gw, 3)
+    assert seen("/api/removed") == ["127.0.0.1"]

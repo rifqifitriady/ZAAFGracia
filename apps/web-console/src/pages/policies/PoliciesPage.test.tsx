@@ -191,6 +191,45 @@ describe('Policies filter', () => {
     expect(screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent)).toEqual(['ip-limit']);
   });
 
+  it('counts, filters and describes IP access and CORS policies', async () => {
+    const draft = loadExampleConfig();
+    draft.spec.policies.push(
+      { id: 'office', kind: 'ip_access', allow: ['203.0.113.0/24', '2001:db8:ff::/48'], deny: ['203.0.113.66'] },
+      { id: 'blocklist', kind: 'ip_access', deny: ['198.51.100.0/24'] },
+      {
+        id: 'web',
+        kind: 'cors',
+        allow_origins: ['https://a.example', 'https://b.example', 'https://c.example', 'https://d.example'],
+        allow_methods: ['GET', 'POST'],
+        allow_credentials: true,
+      },
+      { id: 'public', kind: 'cors', allow_origins: ['*'], allow_methods: ['GET'] },
+    );
+    const { user } = renderWithDraft(<PoliciesPage />, draft);
+    expect(screen.getByRole('radio', { name: 'All 5' })).toBeChecked();
+    await user.click(screen.getByRole('radio', { name: 'IP access 2' }));
+    expect(screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent)).toEqual(['office', 'blocklist']);
+    const office = screen.getByRole('heading', { name: 'office' }).closest('li')!;
+    expect(within(office).getByText('2 ranges')).toBeInTheDocument();
+    expect(within(office).getByText('1 range')).toBeInTheDocument();
+    expect(within(office).getByText('IP access')).toBeInTheDocument();
+    const blocklist = screen.getByRole('heading', { name: 'blocklist' }).closest('li')!;
+    expect(within(blocklist).getByText('Everyone not denied')).toBeInTheDocument();
+    await user.click(screen.getByRole('radio', { name: 'CORS 2' }));
+    const web = screen.getByRole('heading', { name: 'web' }).closest('li')!;
+    expect(within(web).getByText('https://a.example, https://b.example, https://c.example +1 more')).toBeInTheDocument();
+    expect(within(web).getByText('GET, POST')).toBeInTheDocument();
+    expect(within(web).getByText('Yes')).toBeInTheDocument();
+    const open = screen.getByRole('heading', { name: 'public' }).closest('li')!;
+    expect(within(open).getByText('Any origin (*)')).toBeInTheDocument();
+    expect(within(open).getByText('No')).toBeInTheDocument();
+  });
+
+  it('links to the four new-policy editors', () => {
+    renderWithDraft(<PoliciesPage />, loadExampleConfig());
+    expect(screen.getByRole('link', { name: 'New IP access' })).toHaveAttribute('href', '/policies/new/ip_access');
+    expect(screen.getByRole('link', { name: 'New CORS policy' })).toHaveAttribute('href', '/policies/new/cors');
+  });
   it('says so when no policy matches, without an empty list', async () => {
     const { user } = renderWithDraft(<PoliciesPage />, loadExampleConfig());
     await user.click(screen.getByRole('radio', { name: 'JWT 0' }));

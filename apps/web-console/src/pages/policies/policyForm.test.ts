@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { CorsPolicy } from '../../contract/native-config';
 import { loadExampleConfig } from '../../draft/example';
 import { checkSchema } from '../../schema/schemaCheck';
 import { blankPolicy, fromForm, invalidNumberFields, toForm } from './policyForm';
@@ -46,5 +47,75 @@ describe('policyForm', () => {
     ];
     config.spec.routes[0]!.policy_ids = [];
     expect(checkSchema(config).map((i) => i.pointer)).toEqual(['/spec/policies/0/jwks_url']);
+  });
+
+  it('starts IP access and CORS policies blank, and CORS with GET', () => {
+    expect(blankPolicy('ip_access')).toEqual({ id: '', kind: 'ip_access', allow: [], deny: [] });
+    expect(blankPolicy('cors')).toEqual({ id: '', kind: 'cors', allow_origins: [], allow_methods: ['GET'] });
+  });
+
+  it('edits lists one entry per line, methods comma-joined and booleans as text', () => {
+    const cors = {
+      id: 'web',
+      kind: 'cors' as const,
+      allow_origins: ['https://a.example', 'http://localhost:5173'],
+      allow_methods: ['GET' as const, 'POST' as const],
+      allow_headers: ['content-type'],
+      allow_credentials: true,
+      max_age_seconds: 600,
+    };
+    const form = toForm(cors);
+    expect(form).toMatchObject({
+      allow_origins: 'https://a.example\nhttp://localhost:5173',
+      allow_methods: 'GET,POST',
+      allow_headers: 'content-type',
+      allow_credentials: 'true',
+      max_age_seconds: '600',
+    });
+    expect(fromForm(form, cors)).toEqual(cors);
+  });
+
+  it('trims entries, drops blank lines, lowercases header names and keeps method order', () => {
+    const original = blankPolicy('cors');
+    const saved = fromForm(
+      {
+        ...toForm(original),
+        id: ' web ',
+        allow_origins: '  https://a.example \n\n https://b.example',
+        allow_methods: 'POST,GET',
+        allow_headers: 'Content-Type\nX-Api-Version',
+        allow_credentials: 'false',
+      },
+      original,
+    );
+    expect(saved).toEqual({
+      id: 'web',
+      kind: 'cors',
+      allow_origins: ['https://a.example', 'https://b.example'],
+      allow_methods: ['GET', 'POST'],
+      allow_headers: ['content-type', 'x-api-version'],
+      allow_credentials: false,
+    });
+  });
+
+  it('omits optional lists and an empty max age, keeps the required origins list', () => {
+    const ip = blankPolicy('ip_access');
+    expect(fromForm({ ...toForm(ip), id: 'office', deny: '203.0.113.66' }, ip)).toEqual({
+      id: 'office',
+      kind: 'ip_access',
+      deny: ['203.0.113.66'],
+    });
+    const cors: CorsPolicy = {
+      id: '',
+      kind: 'cors',
+      allow_origins: [],
+      allow_methods: ['GET'],
+      expose_headers: ['x-request-id'],
+      max_age_seconds: 600,
+    };
+    const form = { ...toForm(cors), max_age_seconds: '', expose_headers: '\n' };
+    expect(invalidNumberFields(form, 'cors')).toEqual([]);
+    expect(fromForm(form, cors)).toEqual({ id: '', kind: 'cors', allow_origins: [], allow_methods: ['GET'] });
+    expect(invalidNumberFields({ ...form, max_age_seconds: '1.5' }, 'cors')).toEqual(['max_age_seconds']);
   });
 });

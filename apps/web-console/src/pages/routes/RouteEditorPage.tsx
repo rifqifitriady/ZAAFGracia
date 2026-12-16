@@ -12,6 +12,7 @@ import f from '../../ui/forms.module.css';
 import { PageHeader } from '../../ui/PageHeader';
 import { UnsavedChangesGuard } from '../../ui/UnsavedChangesGuard';
 import { useBlockedSubmit } from '../../ui/useBlockedSubmit';
+import { policyKindLabel } from '../policies/policyKind';
 import {
   ALL_METHODS,
   draftWithRoute,
@@ -314,6 +315,7 @@ function RouteEditor() {
             <span className={f.step}>4</span>
             {t.policy}
           </legend>
+          <p className={f.help}>{t.policyOrderNote}</p>
           {draft.spec.policies.length === 0 ? (
             <p className={f.help}>{t.noPoliciesDefined}</p>
           ) : (
@@ -326,7 +328,7 @@ function RouteEditor() {
                     checked={form.policyIds.includes(policy.id)}
                     onChange={() => update('policyIds', toggle(form.policyIds, policy.id))}
                   />
-                  {policy.id} ({policy.kind === 'jwt' ? strings.policies.kindJwt : strings.policies.kindRateLimit})
+                  {policy.id} ({policyKindLabel(policy.kind)})
                 </label>
               ))}
             </fieldset>

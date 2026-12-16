@@ -97,3 +97,11 @@ def test_garbled_documents_do_not_raise() -> None:
     assert [p["pointer"] for p in restart_required({"spec": {"listeners": [None]}}, {"spec": {"listeners": [{"id": "a"}]}})] == [
         "/spec/listeners/0/id"
     ]
+
+
+def test_client_ip_changes_need_no_restart() -> None:
+    """E1a: `client_ip` is read per request from the pinned snapshot (hot)."""
+    trusted = {"trusted_proxies": ["10.0.0.0/8"], "header": "forwarded", "max_hops": 3}
+    assert pointers(changed(lambda s: s["listeners"][0].update(client_ip=trusted))) == []
+    with_client_ip = changed(lambda s: s["listeners"][0].update(client_ip=trusted))
+    assert [p["pointer"] for p in restart_required(with_client_ip, BASE)] == []

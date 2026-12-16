@@ -21,3 +21,16 @@ describe('paths', () => {
     expect(isReservedId('')).toBe(false);
   });
 });
+
+describe('gateways menu paths', () => {
+  it('nests the Gateways areas under /gateways', async () => {
+    const p = await import('./paths');
+    expect([p.apiGatewayPath, p.eventGatewayPath, p.aiGatewayPath]).toEqual([
+      '/gateways/api-gateway',
+      '/gateways/event-gateway',
+      '/gateways/ai-gateway',
+    ]);
+    expect(p.apiGatewayDetailPath('a/b')).toBe('/gateways/api-gateway/a%2Fb');
+    expect(p.virtualClusterPath('vc 1')).toBe('/gateways/event-gateway/virtual-clusters/vc%201');
+  });
+});

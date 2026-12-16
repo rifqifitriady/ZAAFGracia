@@ -249,7 +249,7 @@ test('the Gateways page shows the real running gateway, in sync with the live fi
   await signedIn(page);
   await startFromFirstConfiguration(page);
   await page.goto('/gateways');
-  await expect(page.getByRole('heading', { level: 1, name: 'Gateways' })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: 'API Gateway' })).toBeVisible();
   const status = await runtimeStatus(page);
   expect(status.generation).toBeGreaterThanOrEqual(1);
   await expect(page.getByText('In sync')).toBeVisible();
@@ -498,7 +498,7 @@ test('Configuration, Gateways and Activity have no accessibility violations', as
   await signedIn(page);
   for (const [path, heading] of [
     ['/configuration', 'Configuration'],
-    ['/gateways', 'Gateways'],
+    ['/gateways', 'API Gateway'],
     ['/activity', 'Activity'],
   ] as const) {
     await page.goto(path);

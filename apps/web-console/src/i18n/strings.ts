@@ -2,6 +2,8 @@
  * English UI copy. Every user-visible string lives here so an Indonesian catalogue can be added
  * later without touching components. Strings marked VERBATIM come from the spec/design docs.
  */
+import { gatewaysMenu } from './gatewaysMenu';
+
 /** `new` is part of the console's own create URLs (see src/paths.ts). */
 const RESERVED_ID = 'The ID "new" is reserved by the console. Choose another ID.';
 
@@ -176,6 +178,7 @@ export const strings = {
     weight: 'Weight',
     policies: 'Policies applied to this route',
     noPoliciesDefined: 'No policies are defined in this draft.',
+    policyOrderNote: 'IP access and CORS run before authentication. A route can use one CORS policy.',
     extraMatches: (count: number) =>
       `This route has ${count} matches. The editor changes the first one; the others are kept unchanged.`,
     extraBackends: (count: number) =>
@@ -190,6 +193,44 @@ export const strings = {
     unsavedBody: 'Your edits to this form have not been saved to the draft.',
     keepEditing: 'Keep editing',
     discard: 'Discard changes',
+  },
+
+  listeners: {
+    title: 'EntryPoints & Listeners',
+    empty: 'No listeners in this draft.',
+    address: 'Address',
+    protocol: 'Protocol',
+    http2: 'HTTP/2',
+    tls: 'TLS',
+    tlsFiles: 'Certificate and key files set',
+    tlsNone: 'None',
+    yes: 'Yes',
+    no: 'No',
+    clientIp: 'Client IP',
+    connectionAddress: 'Connection address',
+    headerName: (header: 'x_forwarded_for' | 'forwarded') =>
+      header === 'forwarded' ? 'Forwarded' : 'X-Forwarded-For',
+    clientIpSummary: (header: string, ranges: number, hops: number) =>
+      `From ${header} via ${ranges} trusted range${ranges === 1 ? '' : 's'}, up to ${hops} hop${hops === 1 ? '' : 's'}`,
+    edit: 'Edit',
+    editTitle: (id: string) => `Edit listener ${id}`,
+    bindSettings: 'Bind settings',
+    restartNote: 'Address, protocol, HTTP/2 and TLS need a restart; change them in the configuration file.',
+    trust: 'Trust forwarding headers from these proxies',
+    trustedProxies: 'Trusted proxies',
+    trustedProxiesHelp:
+      "Only connections from these ranges may report the client address. Forwarding headers from anyone else are removed. List only proxies that append to the header: a proxy that passes the client's header on lets the client choose its address.",
+    header: 'Header',
+    headerHelp:
+      "Pick the header your proxy rewrites. The client's copy of the other header gets through and is ignored here.",
+    maxHops: 'Maximum hops',
+    maxHopsHelp:
+      'How many proxies, besides the one connecting, a request may pass. If the chain cannot be read or is longer than this, the client is taken to be the connecting proxy and every IP access policy refuses it. Forwarded lines are read from the last line back.',
+    maxHopsInvalid: 'Maximum hops must be a whole number such as 2.',
+    lineIssue: (line: number, message: string) => `Line ${line}: ${message}`,
+    goneFromDraft: 'This listener is no longer in the draft (the draft was reset).',
+    save: 'Save to draft',
+    cancel: 'Cancel',
   },
 
   upstreams: {
@@ -237,14 +278,20 @@ export const strings = {
     title: 'Policies',
     newRateLimit: 'New rate limit',
     newJwt: 'New JWT policy',
+    newIpAccess: 'New IP access',
+    newCors: 'New CORS policy',
     empty: 'No policies in this draft.',
     filterLabel: 'Show policies',
     filterAll: 'All',
     filterRateLimit: 'Rate limit',
     filterJwt: 'JWT',
+    filterIpAccess: 'IP access',
+    filterCors: 'CORS',
     noneMatch: 'No policies match this filter.',
     kindRateLimit: 'Local rate limit',
     kindJwt: 'JWT (RS256)',
+    kindIpAccess: 'IP access',
+    kindCors: 'CORS',
     rate: 'Rate (requests/second)',
     burst: 'Burst (tokens)',
     key: 'Limit key',
@@ -257,6 +304,32 @@ export const strings = {
     refresh: 'JWKS refresh (seconds)',
     maxStale: 'Maximum key age (seconds)',
     skew: 'Clock skew (seconds)',
+    allow: 'Allow',
+    allowHelp: 'One address or range per line. Leave empty to allow everyone who is not denied.',
+    deny: 'Deny',
+    denyHelp: 'Deny always wins over Allow.',
+    ranges: (count: number) => `${count} range${count === 1 ? '' : 's'}`,
+    everyoneNotDenied: 'Everyone not denied',
+    none: 'None',
+    origins: 'Origins',
+    originsHelp: 'Exact origins such as https://app.example.com, one per line, or * alone.',
+    anyOrigin: 'Any origin (*)',
+    moreOrigins: (count: number) => `+${count} more`,
+    methods: 'Methods',
+    allowHeaders: 'Allowed request headers',
+    allowHeadersHelp: 'Header names a browser may send, one per line, such as content-type.',
+    exposeHeaders: 'Exposed response headers',
+    exposeHeadersHelp: 'Response headers scripts may read, one per line, such as x-request-id.',
+    credentials: 'Credentials',
+    credentialsLabel: 'Allow credentials',
+    credentialsHelp: 'Lets browsers send cookies and Authorization. Not possible with *.',
+    yes: 'Yes',
+    no: 'No',
+    maxAge: 'Preflight cache (seconds)',
+    maxAgeHelp: 'Optional, 0 to 86400. Leave empty to use the browser default.',
+    wildcardCredentials: 'A wildcard origin cannot be used with credentials. List the origins instead.',
+    corsNote: "Preflight requests are answered by the gateway; the actual request still needs this route's authentication.",
+    lineIssue: (line: number, message: string) => `Line ${line}: ${message}`,
     usedBy: 'Used by',
     unused: 'Not used by any route',
     edit: 'Edit',
@@ -397,6 +470,9 @@ export const strings = {
     invalidDraft: 'The draft has validation errors, so it cannot be explained. Fix them first.',
     stale: 'The draft changed after this result. Explain the request again to see the current answer.',
     invalidHeader: (line: string) => `"${line}" is not in the form Name: Value.`,
+    corsPreflight: 'CORS preflight',
+    preflightAllowed: 'Answered by the gateway: 204',
+    preflightDenied: (reason: string) => `Refused: 403, ${reason.replace(/_/g, ' ')}`,
     requiresLocal: 'Explain needs the local console (U2). Start zaaf-console to use it.',
   },
 
@@ -609,7 +685,6 @@ export const strings = {
   },
 
   gateways: {
-    title: 'Gateways',
     notConfigured: 'Start zaaf-console with --admin-socket to see the running gateway.',
     readiness: 'Readiness',
     version: 'Version',
@@ -768,6 +843,8 @@ export const strings = {
     willDo: 'What this page will do',
     prerequisites: 'Prerequisites',
   },
+
+  gatewaysMenu,
 
   notFound: 'Page not found.',
 } as const;

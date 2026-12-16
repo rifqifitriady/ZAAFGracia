@@ -88,6 +88,9 @@ def test_access_log_lines_have_schema_1_fields(start_gateway, echo, port):
     assert line["protocol"] == "http/1.1"
     assert line["tls"] is False
     assert line["client_ip"] == "127.0.0.1"
+    # E1a: the TCP peer is always logged; the E1 fields appear only when due.
+    assert line["peer_ip"] == "127.0.0.1"
+    assert "client_ip_fallback" not in line and "cors" not in line
     assert line["bytes_in"] == len(body)
     assert line["bytes_out"] == len(r.content)
     assert line["upstream_status"] == 200
@@ -370,3 +373,42 @@ def test_upstream_responses_count_status_class_per_backend(start_gateway, echo, 
     assert sample(text, series("5xx")) == 1
     assert sample(text, series("error")) == 1  # the reset only: not the abort or the 413
     assert "backend=\"_none\"" not in text
+
+
+def test_edge_metric_families_and_log_fields(start_gateway, echo, port):
+    config = make_config(port, [backend("echo", echo().address)])
+    config["spec"]["listeners"][0]["client_ip"] = {"trusted_proxies": ["127.0.0.1/32"]}
+    config["spec"]["policies"] = [
+        {"id": "block", "kind": "ip_access", "deny": ["198.51.100.0/24"]},
+        {"id": "web", "kind": "cors", "allow_origins": ["https://app.example.com"], "allow_methods": ["GET"]},
+    ]
+    config["spec"]["routes"][0]["policy_ids"] = ["block", "web"]
+    # A fallback client is refused by every ip_access policy (spec 8.4 item 9),
+    # so the malformed-header request goes to a route that binds none.
+    open_route = copy.deepcopy(config["spec"]["routes"][0])
+    open_route.update(id="open", policy_ids=[])
+    open_route["matches"][0]["path"]["value"] = "/open"
+    config["spec"]["routes"].append(open_route)
+    gw = start_gateway(config)
+    origin = "https://app.example.com"
+    with httpx.Client(timeout=10) as c:
+        url = f"{gw.url}/api/m"
+        assert c.get(url, headers={**HOST, "x-forwarded-for": "198.51.100.7"}).status_code == 403
+        assert c.get(f"{gw.url}/open", headers={**HOST, "x-forwarded-for": "unknown"}).status_code == 200
+        assert c.options(url, headers={**HOST, "origin": origin, "access-control-request-method": "GET"}).status_code == 204
+        assert c.options(url, headers={**HOST, "origin": origin, "access-control-request-method": "HEAD"}).status_code == 403
+        assert c.get(url, headers={**HOST, "origin": origin}).status_code == 200
+        assert c.get(url, headers={**HOST, "origin": "https://evil.example"}).status_code == 200
+    text = scrape_until(gw, lambda t: sample(t, 'gatewayd_cors_preflights_total{route="api",result="denied"}') == 1)
+    assert sample(text, 'gatewayd_ip_denied_total{route="api"}') == 1
+    assert sample(text, 'gatewayd_cors_preflights_total{route="api",result="allowed"}') == 1
+    assert sample(text, 'gatewayd_cors_preflights_total{route="api",result="denied"}') == 1
+    assert sample(text, 'gatewayd_client_ip_fallbacks_total{listener="http",reason="malformed"}') == 1
+    assert sample(text, 'gatewayd_requests_total{route="api",status_class="4xx",error="cors_preflight_denied"}') == 1
+    # IPs are never labels.
+    assert "198.51.100.7" not in text and "127.0.0.1\"" not in text
+    lines = gw.access_log(until=lambda e: len(e) >= 6)
+    assert [l.get("cors") for l in lines] == [None, None, "preflight", "preflight_denied", "allowed", "origin_not_allowed"]
+    assert lines[0]["policy"] == "ip_denied" and lines[0]["client_ip"] == "198.51.100.7"
+    assert lines[1]["client_ip_fallback"] == "malformed" and lines[1]["client_ip"] == "127.0.0.1"
+    assert all(l["peer_ip"] == "127.0.0.1" for l in lines)

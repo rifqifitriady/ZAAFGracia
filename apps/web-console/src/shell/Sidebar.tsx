@@ -18,6 +18,7 @@ function ItemLink({ item, onNavigate }: { item: NavItem; onNavigate?: () => void
       {Icon && <Icon aria-hidden="true" className={styles.icon} />}
       <span className={styles.label}>{item.label}</span>
       {item.planned && <span className={styles.planned}>{strings.status.planned}</span>}
+      {item.sample && <span className={styles.planned}>{strings.gatewaysMenu.sampleTag}</span>}
     </NavLink>
   );
 }

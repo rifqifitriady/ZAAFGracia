@@ -224,6 +224,16 @@ function ExplainResult({ id, result }: { id: string; result: ExplainResponse }) 
             <dd>{result.listener_id}</dd>
             <dt>{t.policies}</dt>
             <dd>{result.policy_ids && result.policy_ids.length > 0 ? result.policy_ids.join(', ') : t.noPolicies}</dd>
+            {result.cors_preflight && (
+              <>
+                <dt>{t.corsPreflight}</dt>
+                <dd>
+                  {result.cors_preflight.status === 204
+                    ? t.preflightAllowed
+                    : t.preflightDenied(result.cors_preflight.reason ?? 'origin_not_allowed')}
+                </dd>
+              </>
+            )}
             <dt>{t.upstreams}</dt>
             <dd>
               {(result.action?.backend_refs ?? [])

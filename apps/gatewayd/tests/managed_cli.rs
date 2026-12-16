@@ -360,7 +360,7 @@ fn before_the_first_snapshot_the_node_waits_sends_ready_and_stops_on_sigterm() {
     assert_eq!(status["managed"]["state"], "waiting_for_snapshot");
     assert_eq!(status["managed"]["node_id"], "edge-1");
     assert_eq!(status["managed"]["identity"]["serial"], "7");
-    assert_eq!(status["capabilities"].as_array().unwrap().len(), 13);
+    assert_eq!(status["capabilities"].as_array().unwrap().len(), 16);
     let (code, body) = request(&node.socket(), "POST", "/v1/reload").unwrap();
     assert_eq!((code, body["code"].as_str()), (409, Some("MANAGED_MODE")));
     let deadline = Instant::now() + Duration::from_secs(10);

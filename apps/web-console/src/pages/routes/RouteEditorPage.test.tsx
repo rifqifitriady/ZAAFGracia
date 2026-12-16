@@ -22,6 +22,15 @@ describe('route editor', () => {
     expect(router.state.location.pathname).toBe('/routes/orders');
   });
 
+  it('names every policy kind in step 4 and says IP access and CORS run before authentication', async () => {
+    renderApp('/routes/echo-route/edit');
+    const step = (await screen.findByText('Policies applied to this route')).closest('fieldset')!.parentElement!;
+    expect(
+      within(step).getByText('IP access and CORS run before authentication. A route can use one CORS policy.'),
+    ).toBeInTheDocument();
+    expect(within(step).getByRole('checkbox', { name: 'ip-limit (Local rate limit)' })).toBeChecked();
+  });
+
   it('shows schema issues next to the fields after a save attempt and blocks an empty ID', async () => {
     const { user, router } = renderApp('/routes/new');
     await user.click(await screen.findByRole('button', { name: 'Save to draft' }));

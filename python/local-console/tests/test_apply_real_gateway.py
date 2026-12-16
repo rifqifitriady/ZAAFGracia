@@ -385,10 +385,13 @@ def test_restart_check_agrees_with_the_real_reload(real_gateway: Gateway) -> Non
         "admin socket path": set_in("spec", "admin", "socket_path", value="/run/other/admin.sock"),
         "metrics address": set_in("spec", "telemetry", "metrics_address", value="127.0.0.1:19090"),
         "all restart fields at once": everything,
+        "listener client_ip": lambda document: document["spec"]["listeners"][0].update(
+            client_ip={"trusted_proxies": ["10.0.0.0/8"], "max_hops": 2}),
     }  # fmt: skip
     verdicts = _differential(real_gateway, cases)
     assert {name for name, verdict in verdicts.items() if verdict == "invalid"} == set(), verdicts
     assert verdicts["nothing"] == verdicts["idle timeout"] == verdicts["route path"] == "hot"
+    assert verdicts["listener client_ip"] == "hot"
     assert verdicts["listener protocol and tls"] == verdicts["admin socket path"] == verdicts["metrics address"] == "restart"
     assert real_gateway.status()["generation"] >= 1 and real_gateway.process.poll() is None
 
@@ -426,6 +429,40 @@ def test_apply_against_real_gatewayd_is_active(console, real_gateway: Gateway) -
     assert runtime["runtime"]["status"]["config_sha256"] == result["sha256"]
     assert runtime["runtime"]["flags"]["in_sync"] is True
     assert client.get("/api/console/draft").json()["base"]["spec"]["routes"][0]["id"] == "renamed-route"
+
+
+def _edge(document: dict) -> None:
+    """E1a: listener `client_ip` and the `ip_access` and `cors` policies on the example route."""
+    document["spec"]["listeners"][0]["client_ip"] = {"trusted_proxies": ["192.0.2.0/24"]}
+    document["spec"]["policies"] += [
+        {"id": "office-only", "kind": "ip_access", "allow": ["127.0.0.0/8", "::1"]},
+        {"id": "web-app", "kind": "cors", "allow_origins": ["https://app.example.com"], "allow_methods": ["GET", "POST"]},
+    ]
+    document["spec"]["routes"][0]["policy_ids"] = ["office-only", "web-app", "ip-limit"]
+
+
+def test_apply_edge_policies_against_real_gatewayd(console, real_gateway: Gateway) -> None:
+    client, live = console
+    before = real_gateway.status()
+    assert {"client_ip", "ip_access", "cors"} <= set(before["capabilities"])
+    result = _apply(client, _edge).json()
+    assert result["state"] == "active" and result["file_reverted"] is False
+    after = real_gateway.status()
+    assert after["generation"] == before["generation"] + 1
+    assert json.loads(live.read_bytes())["spec"]["listeners"][0]["client_ip"] == {"trusted_proxies": ["192.0.2.0/24"]}
+    # The new generation answers a preflight itself (the example backend is not running).
+    host, _, port = real_gateway.address.rpartition(":")
+    with socket.create_connection((host, int(port)), timeout=5) as sock:
+        sock.sendall(
+            b"OPTIONS /api/orders HTTP/1.1\r\nhost: api.localhost\r\norigin: https://app.example.com\r\n"
+            b"access-control-request-method: POST\r\nconnection: close\r\n\r\n"
+        )
+        data = b""
+        while chunk := sock.recv(65536):
+            data += chunk
+    head = data.split(b"\r\n\r\n", 1)[0].decode().lower()
+    assert head.startswith("http/1.1 204"), head
+    assert "access-control-allow-origin: https://app.example.com" in head
 
 
 def test_prepare_rejection_restores_the_file(console, real_gateway: Gateway, tmp_path: Path) -> None:
