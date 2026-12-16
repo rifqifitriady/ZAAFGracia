@@ -1,0 +1,63 @@
+import { useState } from 'react';
+import { managedStrings } from '../i18n/managed';
+import styles from './Managed.module.css';
+
+/**
+ * Characters that never belong in a displayed value: C0/C1 controls (a tab and a newline are kept), the
+ * bidirectional marks, embeddings, overrides and isolates (U+061C, U+200E/F, U+202A-E, U+2066-9) and the
+ * line and paragraph separators (U+2028/9).
+ */
+// eslint-disable-next-line no-control-regex
+const UNSAFE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+
+export const MAX_UNTRUSTED = 512;
+
+/** Replaces control and bidirectional-override characters with U+FFFD. Tabs and newlines are kept. */
+export function cleanText(value: unknown): string {
+  return String(value ?? '').replace(UNSAFE, '\ufffd');
+}
+
+/**
+ * Text that did not come from the signed-in user (node messages, descriptions, actors, versions,
+ * problem titles). It is always a React text child, cut at 512 characters with an expander, and never
+ * an href, an id or a CSS value.
+ */
+export function UntrustedText({ value, code = false }: { value: unknown; code?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const text = cleanText(value);
+  const chars = [...text];
+  const long = chars.length > MAX_UNTRUSTED;
+  const shown = long && !open ? `${chars.slice(0, MAX_UNTRUSTED).join('')}…` : text;
+  const body = code ? <code>{shown}</code> : <span>{shown}</span>;
+  return (
+    <>
+      <bdi>{body}</bdi>
+      {long && (
+        <>
+          {' '}
+          <button type="button" className={styles.linkButton} onClick={() => setOpen(!open)} aria-expanded={open}>
+            {open ? managedStrings.untrusted.showLess : managedStrings.untrusted.showMore}
+          </button>
+        </>
+      )}
+    </>
+  );
+}
+
+const SECRET_KEY = /secret|token|password|passwd|api_?key|key|credential|authorization|private/i;
+
+/** Marker that replaces a masked value; there is no reveal control (D21). */
+export const MASKED = '••• masked';
+
+/**
+ * A deep copy in which every value under a key that looks secret is replaced by MASKED (a null or
+ * missing value has nothing to hide and stays). A heuristic: it masks by the key's name only.
+ */
+export function maskSecrets(value: unknown, key = ''): unknown {
+  if (key && SECRET_KEY.test(key) && value !== null && value !== undefined) return MASKED;
+  if (Array.isArray(value)) return value.map((entry) => maskSecrets(entry, ''));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, maskSecrets(v, k)]));
+  }
+  return value;
+}
