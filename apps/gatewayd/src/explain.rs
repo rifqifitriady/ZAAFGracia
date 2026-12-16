@@ -1,4 +1,7 @@
-use gateway_config::{PreflightDecision, Problem, RequestMeta, select_preflight, select_route};
+use gateway_config::{
+    CompiledConfig, CompiledRoute, FailureMode, PreflightDecision, Problem, RequestMeta,
+    select_preflight, select_route,
+};
 use serde_json::{Value, json};
 
 use crate::cli::{ExplainArgs, Output};
@@ -62,6 +65,7 @@ pub fn run(args: &ExplainArgs) -> u8 {
                 },
                 "policy_ids": route.policy_ids,
                 "plugin_ids": route.plugin_ids,
+                "plugins": plugins_json(&config, route),
                 });
                 if let Some(cors_preflight) = cors_preflight {
                     body["cors_preflight"] = cors_preflight;
@@ -102,6 +106,11 @@ pub fn run(args: &ExplainArgs) -> u8 {
                         ),
                     }
                 }
+                for plugin in &route.plugin_ids {
+                    if let Some(line) = plugin_line(&config, plugin) {
+                        println!("{line}");
+                    }
+                }
                 println!("static routing only: policies and plugins were not evaluated");
             }
             None => println!(
@@ -111,6 +120,55 @@ pub fn run(args: &ExplainArgs) -> u8 {
         },
     }
     exit::OK
+}
+
+/// One entry per plugin the route binds, in `plugin_ids` order. Python
+/// entries show their defaults resolved; nothing here calls a plugin.
+fn plugins_json(config: &CompiledConfig, route: &CompiledRoute) -> Vec<Value> {
+    route
+        .plugin_ids
+        .iter()
+        .filter_map(|id| {
+            if let Some(plugin) = config.python_plugin(id) {
+                return Some(json!({
+                    "id": plugin.id,
+                    "kind": "python",
+                    "server": plugin.server,
+                    "plugin": plugin.plugin,
+                    "failure_mode": failure_mode_name(plugin.failure_mode),
+                    "deadline_ms": plugin.deadline_ms,
+                    "allow_reject": plugin.allow_reject,
+                }));
+            }
+            let lua = config
+                .native
+                .spec
+                .plugins
+                .iter()
+                .find(|p| p.id() == id)?
+                .as_lua()?;
+            Some(json!({ "id": lua.id, "kind": "lua", "bundle": lua.bundle }))
+        })
+        .collect()
+}
+
+fn plugin_line(config: &CompiledConfig, id: &str) -> Option<String> {
+    let plugin = config.python_plugin(id)?;
+    Some(format!(
+        "plugin `{}`: Python `{}` on server `{}` (fail {}, deadline {} ms)",
+        plugin.id,
+        plugin.plugin,
+        plugin.server,
+        failure_mode_name(plugin.failure_mode),
+        plugin.deadline_ms
+    ))
+}
+
+fn failure_mode_name(mode: FailureMode) -> &'static str {
+    match mode {
+        FailureMode::Closed => "closed",
+        FailureMode::Open => "open",
+    }
 }
 
 fn build_request(args: &ExplainArgs) -> Result<RequestMeta, Problem> {

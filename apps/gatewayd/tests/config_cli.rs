@@ -51,7 +51,10 @@ fn check_accepts_example_as_json() {
             "valid": true,
             "validation_scope": "static",
             "name": "standalone-demo",
-            "counts": { "listeners": 1, "routes": 1, "backends": 1, "policies": 1, "plugins": 0 }
+            "counts": {
+                "listeners": 1, "routes": 1, "backends": 1, "policies": 1, "plugins": 0,
+                "plugin_servers": 0, "python_plugins": 0
+            }
         })
     );
 }
@@ -155,7 +158,8 @@ fn explain_selects_echo_route_for_api_orders() {
             "route_id": "echo-route",
             "action": { "type": "forward", "backend_refs": [ { "backend_id": "echo", "weight": 1 } ] },
             "policy_ids": ["ip-limit"],
-            "plugin_ids": []
+            "plugin_ids": [],
+            "plugins": []
         })
     );
 }
@@ -347,4 +351,266 @@ fn explain_on_invalid_config_exits_one() {
         "/",
     ]);
     assert_eq!(out.status.code(), Some(1));
+}
+
+// --- C4a: Python plugins in check and explain -------------------------------
+
+#[test]
+fn check_counts_servers_and_python_plugins() {
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        &example("gateway-python.json"),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        stdout_json(&out),
+        json!({
+            "valid": true,
+            "validation_scope": "static",
+            "name": "standalone-python-plugins",
+            "counts": {
+                "listeners": 1, "routes": 1, "backends": 1, "policies": 1, "plugins": 2,
+                "plugin_servers": 1, "python_plugins": 2
+            }
+        })
+    );
+}
+
+#[test]
+fn check_text_names_servers_and_python_plugins() {
+    let out = gatewayd(&["check", "--config", &example("gateway-python.json")]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        stdout,
+        "configuration `standalone-python-plugins` is valid (static check): 1 listener(s), 1 route(s), 1 backend(s), 1 policy(ies), 2 plugin(s) (2 Python), 1 plugin server(s)\n"
+    );
+}
+
+#[test]
+fn check_never_opens_the_plugin_socket() {
+    // The socket path in the example does not exist; a static check must not care.
+    assert!(!Path::new("/run/gateway-plugin/enrich.sock").exists());
+    let out = gatewayd(&["check", "--config", &example("gateway-python.json")]);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn check_reports_a_conflicting_owned_header_with_its_pointer() {
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway-python.json")).unwrap()).unwrap();
+    doc["spec"]["plugins"][1]["owned_headers"] = json!(["x-gateway"]);
+    let path = temp_file("conflicting-plugins.json", doc.to_string().as_bytes());
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        path.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let errors = &stdout_json(&out)["errors"];
+    assert_eq!(errors[0]["code"], "CONFLICTING_PLUGINS");
+    assert_eq!(errors[0]["pointer"], "/spec/plugins/1/owned_headers/0");
+}
+
+fn explain_python(extra: &[&str]) -> Output {
+    let config = example("gateway-python.json");
+    let mut args = vec![
+        "explain",
+        "--config",
+        config.as_str(),
+        "--host",
+        "api.localhost",
+        "--method",
+        "GET",
+        "--path",
+        "/api/orders",
+    ];
+    args.extend_from_slice(extra);
+    gatewayd(&args)
+}
+
+#[test]
+fn explain_lists_each_plugin_with_defaults_resolved() {
+    let out = explain_python(&["--output", "json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let body = stdout_json(&out);
+    assert_eq!(
+        body["plugin_ids"],
+        json!(["add-gateway-header", "tier-enrich"])
+    );
+    assert_eq!(
+        body["plugins"],
+        json!([
+            {
+                "id": "add-gateway-header", "kind": "python", "server": "enrich",
+                "plugin": "add-header", "failure_mode": "closed", "deadline_ms": 20,
+                "allow_reject": false
+            },
+            {
+                "id": "tier-enrich", "kind": "python", "server": "enrich",
+                "plugin": "tier", "failure_mode": "open", "deadline_ms": 20,
+                "allow_reject": false
+            }
+        ])
+    );
+}
+
+#[test]
+fn explain_lists_a_lua_plugin_by_bundle() {
+    let out = gatewayd(&[
+        "explain",
+        "--config",
+        &example("gateway-lua.json"),
+        "--host",
+        "api.localhost",
+        "--method",
+        "GET",
+        "--path",
+        "/api/orders",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let plugins = stdout_json(&out)["plugins"].clone();
+    assert_eq!(plugins[0]["kind"], "lua");
+    assert!(plugins[0]["bundle"].is_string(), "{plugins}");
+    assert!(plugins[0].get("server").is_none());
+}
+
+#[test]
+fn explain_text_adds_one_line_per_python_plugin() {
+    let out = explain_python(&[]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        stdout,
+        "route `echo-route` on listener `http` -> forward to echo (weight 1)\n\
+         plugin `add-gateway-header`: Python `add-header` on server `enrich` (fail closed, deadline 20 ms)\n\
+         plugin `tier-enrich`: Python `tier` on server `enrich` (fail open, deadline 20 ms)\n\
+         static routing only: policies and plugins were not evaluated\n"
+    );
+}
+
+fn python_example_doc() -> Value {
+    serde_json::from_slice(&std::fs::read(example("gateway-python.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn explain_resolves_omitted_plugin_settings_and_keeps_explicit_ones() {
+    let mut doc = python_example_doc();
+    let first = doc["spec"]["plugins"][0].as_object_mut().unwrap();
+    first.remove("deadline_ms");
+    first.remove("failure_mode");
+    first.remove("allow_reject");
+    doc["spec"]["plugins"][1]["deadline_ms"] = json!(35);
+    let path = temp_file("python-defaults.json", doc.to_string().as_bytes());
+    let out = gatewayd(&[
+        "explain",
+        "--config",
+        path.to_str().unwrap(),
+        "--host",
+        "api.localhost",
+        "--method",
+        "GET",
+        "--path",
+        "/api/orders",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let plugins = stdout_json(&out)["plugins"].clone();
+    // Omitted: the defaults (fail closed, 20 ms, no reject) are resolved.
+    assert_eq!(plugins[0]["failure_mode"], "closed");
+    assert_eq!(plugins[0]["deadline_ms"], 20);
+    assert_eq!(plugins[0]["allow_reject"], false);
+    // Explicit: kept as written.
+    assert_eq!(plugins[1]["deadline_ms"], 35);
+    assert_eq!(plugins[1]["failure_mode"], "open");
+}
+
+#[test]
+fn check_and_explain_handle_a_lua_and_python_mix() {
+    let mut doc = python_example_doc();
+    // A Lua plugin needs the Lua runtime settings; take them from the Lua example.
+    let lua: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway-lua.json")).unwrap()).unwrap();
+    doc["spec"]["plugin_root"] = lua["spec"]["plugin_root"].clone();
+    doc["spec"]["lua_executor"] = lua["spec"]["lua_executor"].clone();
+    doc["spec"]["plugins"].as_array_mut().unwrap().insert(
+        0,
+        json!({ "id": "lua-first", "bundle": "add-header", "config": {} }),
+    );
+    doc["spec"]["routes"][0]["plugin_ids"] =
+        json!(["lua-first", "add-gateway-header", "tier-enrich"]);
+    let path = temp_file("python-lua-mix.json", doc.to_string().as_bytes());
+    let config = path.to_str().unwrap();
+
+    let out = gatewayd(&["check", "--config", config, "--output", "json"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        stdout_json(&out)["counts"],
+        json!({
+            "listeners": 1, "routes": 1, "backends": 1, "policies": 1, "plugins": 3,
+            "plugin_servers": 1, "python_plugins": 2
+        })
+    );
+
+    let out = gatewayd(&["check", "--config", config]);
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .ends_with("3 plugin(s) (2 Python), 1 plugin server(s)\n")
+    );
+
+    let out = gatewayd(&[
+        "explain",
+        "--config",
+        config,
+        "--host",
+        "api.localhost",
+        "--method",
+        "GET",
+        "--path",
+        "/api/orders",
+        "--output",
+        "json",
+    ]);
+    let body = stdout_json(&out);
+    assert_eq!(
+        body["plugin_ids"],
+        json!(["lua-first", "add-gateway-header", "tier-enrich"])
+    );
+    let kinds: Vec<&str> = body["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["lua", "python", "python"]);
+    assert_eq!(body["plugins"][0]["id"], "lua-first");
+    assert_eq!(body["plugins"][0]["bundle"], "add-header");
+
+    // Text: Lua entries add no line; only the two Python plugins do.
+    let out = gatewayd(&[
+        "explain",
+        "--config",
+        config,
+        "--host",
+        "api.localhost",
+        "--method",
+        "GET",
+        "--path",
+        "/api/orders",
+    ]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        text.lines().filter(|l| l.starts_with("plugin `")).count(),
+        2
+    );
+    assert!(!text.contains("lua-first"), "{text}");
 }

@@ -557,6 +557,7 @@ mod tests {
     use super::*;
     use gateway_distribution::bootstrap::parse;
     use std::path::PathBuf;
+    use std::time::Instant;
 
     fn bootstrap() -> Bootstrap {
         let doc = json!({
@@ -648,17 +649,23 @@ mod tests {
 
     #[test]
     fn a_first_snapshot_that_binds_a_python_plugin_is_nacked_and_keeps_waiting() {
-        let (tx, rx) = mpsc::channel();
-        let apply = ManagedApply {
-            bootstrap: bootstrap(),
-            load: load_snapshot,
-            reloader: OnceLock::new(),
-            first: Mutex::new(Some(tx)),
-        };
-        let snapshot = verified(include_bytes!(
-            "../../../examples/standalone/gateway-python.json"
-        ));
-        let ApplyOutcome::Rejected(errors) = apply.apply(&snapshot) else {
+        let (apply, _tx, rx) = first_apply();
+        let applier = apply_on_thread(
+            &apply,
+            include_bytes!("../../../examples/standalone/gateway-python.json").to_vec(),
+        );
+        // The refusal is immediate. Were it removed, the apply would hand the
+        // snapshot over and block waiting for the ACK, so wait with a limit:
+        // a regression fails here instead of hanging the test run.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !applier.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            applier.is_finished(),
+            "the apply did not return: a bound Python plugin was not refused"
+        );
+        let ApplyOutcome::Rejected(errors) = applier.join().unwrap() else {
             panic!("a bound Python plugin must be NACKed")
         };
         let seen: Vec<(&str, &str)> = errors
@@ -672,7 +679,10 @@ mod tests {
                 ("CAPABILITY_UNAVAILABLE", "/spec/plugins/1"),
             ]
         );
-        assert!(rx.try_recv().is_err());
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing was handed over for a refused snapshot"
+        );
         assert!(
             apply.first.lock().unwrap().is_some(),
             "still waiting for a first snapshot"

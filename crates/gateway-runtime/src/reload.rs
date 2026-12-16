@@ -588,6 +588,32 @@ mod tests {
     }
 
     #[test]
+    fn a_managed_snapshot_that_binds_a_python_plugin_is_refused() {
+        // Same `run_loaded` path as a file reload: nothing calls a plugin
+        // server yet, so a bound Python plugin must not be served.
+        let reloader = Reloader::new_managed(parts(), Box::new(compile));
+        let python = include_bytes!("../../../examples/standalone/gateway-python.json");
+        let ReloadOutcome::Invalid(problems) = reloader.apply_bytes(Trigger::Managed, python)
+        else {
+            panic!("a bound Python plugin must be refused")
+        };
+        let seen: Vec<(&str, &str)> = problems
+            .iter()
+            .map(|p| (p.code, p.pointer.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("CAPABILITY_UNAVAILABLE", "/spec/plugins/0"),
+                ("CAPABILITY_UNAVAILABLE", "/spec/plugins/1"),
+            ]
+        );
+        assert_eq!(reloader.active().generation, 1, "the active one is kept");
+        let last = reloader.last().unwrap();
+        assert_eq!((last.trigger.as_str(), last.result), ("managed", "invalid"));
+    }
+
+    #[test]
     fn invalid_bytes_and_listener_changes_keep_the_active_generation() {
         let reloader = Reloader::new_managed(parts(), Box::new(compile));
         assert!(matches!(

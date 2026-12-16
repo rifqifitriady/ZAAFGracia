@@ -25,17 +25,31 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
                 "backends": spec.backends.len(),
                 "policies": spec.policies.len(),
                 "plugins": spec.plugins.len(),
+                "plugin_servers": config.plugin_servers.len(),
+                "python_plugins": config.python_plugins.len(),
             }
         })),
-        Output::Text => println!(
-            "configuration `{}` is valid (static check): {} listener(s), {} route(s), {} backend(s), {} policy(ies), {} plugin(s)",
-            config.name,
-            spec.listeners.len(),
-            spec.routes.len(),
-            spec.backends.len(),
-            spec.policies.len(),
-            spec.plugins.len(),
-        ),
+        Output::Text => {
+            let mut line = format!(
+                "configuration `{}` is valid (static check): {} listener(s), {} route(s), {} backend(s), {} policy(ies), {} plugin(s)",
+                config.name,
+                spec.listeners.len(),
+                spec.routes.len(),
+                spec.backends.len(),
+                spec.policies.len(),
+                spec.plugins.len(),
+            );
+            if !config.python_plugins.is_empty() {
+                line.push_str(&format!(" ({} Python)", config.python_plugins.len()));
+            }
+            if !config.plugin_servers.is_empty() {
+                line.push_str(&format!(
+                    ", {} plugin server(s)",
+                    config.plugin_servers.len()
+                ));
+            }
+            println!("{line}");
+        }
     }
     exit::OK
 }
