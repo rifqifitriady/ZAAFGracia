@@ -508,6 +508,16 @@ fn explain_resolves_omitted_plugin_settings_and_keeps_explicit_ones() {
     first.remove("failure_mode");
     first.remove("allow_reject");
     doc["spec"]["plugins"][1]["deadline_ms"] = json!(35);
+    // A plugin that may reject cannot be fail-open, so a third one is explicitly closed and rejecting.
+    let mut third = doc["spec"]["plugins"][0].clone();
+    third["id"] = json!("gatekeeper");
+    third["owned_headers"] = json!(["x-gate"]);
+    third["deadline_ms"] = json!(50);
+    third["failure_mode"] = json!("closed");
+    third["allow_reject"] = json!(true);
+    doc["spec"]["plugins"].as_array_mut().unwrap().push(third);
+    doc["spec"]["routes"][0]["plugin_ids"] =
+        json!(["add-gateway-header", "tier-enrich", "gatekeeper"]);
     let path = temp_file("python-defaults.json", doc.to_string().as_bytes());
     let out = gatewayd(&[
         "explain",
@@ -531,6 +541,10 @@ fn explain_resolves_omitted_plugin_settings_and_keeps_explicit_ones() {
     // Explicit: kept as written.
     assert_eq!(plugins[1]["deadline_ms"], 35);
     assert_eq!(plugins[1]["failure_mode"], "open");
+    assert_eq!(plugins[2]["id"], "gatekeeper");
+    assert_eq!(plugins[2]["deadline_ms"], 50);
+    assert_eq!(plugins[2]["failure_mode"], "closed");
+    assert_eq!(plugins[2]["allow_reject"], true);
 }
 
 #[test]

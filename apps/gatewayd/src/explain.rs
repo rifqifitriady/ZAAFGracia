@@ -145,8 +145,14 @@ fn plugins_json(config: &CompiledConfig, route: &CompiledRoute) -> Vec<Value> {
                 .spec
                 .plugins
                 .iter()
-                .find(|p| p.id() == id)?
-                .as_lua()?;
+                .find(|p| p.id() == id)
+                .and_then(|p| p.as_lua());
+            // Compilation guarantees a bound id is a Python or a Lua plugin; never drop one silently.
+            debug_assert!(
+                lua.is_some(),
+                "route binds plugin `{id}`, which is neither Python nor Lua"
+            );
+            let lua = lua?;
             Some(json!({ "id": lua.id, "kind": "lua", "bundle": lua.bundle }))
         })
         .collect()

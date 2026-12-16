@@ -334,6 +334,38 @@ def test_a_node_without_an_edge_capability_still_gets_a_document_that_does_not_u
     ]
 
 
+def test_a_node_without_python_plugins_is_incompatible_with_a_python_document(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    """C4a: gatewayd lists `python_plugins` from C4b on, so until then (and on any older node) a
+    document with a Python entry or a plugin server is shown incompatible, never NACKed at parse time."""
+    running = start_distributor()
+    node = connect_node(running)
+    assert "python_plugins" not in fake_gatewayd_capabilities()
+    spec = {
+        "plugins": [{"id": "p", "kind": "python", "server": "s", "plugin": "x", "config": {}, "owned_headers": ["x-a"]}],
+        "plugin_servers": [{"id": "s", "socket_path": "/run/gateway-plugin/s.sock"}],
+    }
+    publish_document(database, payments, {**DOCUMENT, "spec": spec})
+    node.no_snapshot(2.0)
+    assert rows(database, "SELECT compatibility, missing_capabilities FROM node_status WHERE node_id = 'edge-1'") == [
+        ("incompatible", ["python_plugins"])
+    ]
+
+
+def test_a_node_with_python_plugins_gets_a_python_document_that_needs_no_lua(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    running = start_distributor()
+    node = connect_node(running, capabilities=(*fake_gatewayd_capabilities(), "python_plugins"))
+    spec = {"plugins": [{"id": "p", "kind": "python"}], "plugin_servers": [{"id": "s"}]}
+    publish_document(database, payments, {**DOCUMENT, "spec": spec})
+    assert list(node.snapshot().required_capabilities) == ["routing", "managed", "python_plugins"]
+    assert rows(database, "SELECT compatibility, missing_capabilities FROM node_status WHERE node_id = 'edge-1'") == [
+        ("compatible", [])
+    ]
+
+
 def test_a_mixed_fleet_sends_a_cors_document_only_to_the_nodes_that_know_cors(
     start_distributor: Start, connect_node: Connect, database: str, payments: str
 ) -> None:

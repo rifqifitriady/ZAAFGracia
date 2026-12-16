@@ -8,7 +8,7 @@ from typing import Any
 
 ALWAYS = ("routing", "managed")
 # Every name this module can require; each must be one gatewayd lists (checked end to end).
-NAMES = (*ALWAYS, "https_listeners", "upstream_tls", "jwt", "local_rate_limit", "lua_plugins", "upstream_health", "client_ip", "ip_access", "cors")
+NAMES = (*ALWAYS, "https_listeners", "upstream_tls", "jwt", "local_rate_limit", "lua_plugins", "upstream_health", "client_ip", "ip_access", "cors", "python_plugins")
 
 
 def _objects(value: Any) -> list[dict[str, Any]]:
@@ -30,7 +30,9 @@ def required_capabilities(document: Any) -> list[str]:
         required.append("jwt")
     if "local_rate_limit" in kinds:
         required.append("local_rate_limit")
-    if isinstance(spec.get("plugins"), list) and spec["plugins"]:
+    # C4a: an entry is Python only with `kind: "python"`; any other object is Lua, as before the field existed.
+    plugins = _objects(spec.get("plugins"))
+    if any(plugin.get("kind") != "python" for plugin in plugins):
         required.append("lua_plugins")
     # A node without E3 does not know the field: shown as incompatible rather than NACKed.
     if any(isinstance(b.get("health"), dict) for b in _objects(spec.get("backends"))):
@@ -42,4 +44,8 @@ def required_capabilities(document: Any) -> list[str]:
         required.append("ip_access")
     if "cors" in kinds:
         required.append("cors")
+    # C4a: Python entries and `plugin_servers` are fields an older node rejects at parse time. The name
+    # is listed by gatewayd from C4b on; until then every node is shown incompatible with such a document.
+    if any(plugin.get("kind") == "python" for plugin in plugins) or _objects(spec.get("plugin_servers")):
+        required.append("python_plugins")
     return required
