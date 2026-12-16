@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+use crate::compile::PathRule;
 use crate::compile::normalise_route_hostname;
 use crate::error::{Problem, codes};
 use crate::model::{
@@ -51,6 +52,118 @@ pub struct Operations {
     pub set: Vec<(String, String)>,
     pub add: Vec<(String, String)>,
     pub remove: Vec<String>,
+}
+
+/// What the upstream is sent for one request, computed once from the
+/// original path and query (spec 5.3 and 5.5). The path and query are raw,
+/// never percent-decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Effective {
+    pub path: String,
+    /// `None` when there is no query (and `?` is not sent).
+    pub query: Option<String>,
+    /// The `Host` to send; `None` keeps the one the request carries.
+    pub host: Option<String>,
+}
+
+impl Effective {
+    /// `path` or `path?query`: the origin-form request target.
+    pub fn target(&self) -> String {
+        match &self.query {
+            Some(query) => format!("{}?{query}", self.path),
+            None => self.path.clone(),
+        }
+    }
+}
+
+impl CompiledFilters {
+    /// The path, query and host sent upstream for a request that `rule`
+    /// (the selecting match's path rule) matched with `path` and `query`.
+    /// Without a `url_rewrite` path the path is unchanged; without a query
+    /// modifier the query is unchanged, even when it is empty.
+    pub fn effective(&self, rule: &PathRule, path: &str, query: Option<&str>) -> Effective {
+        let rewritten = match self.rewrite.as_ref().and_then(|r| r.path.as_ref()) {
+            None => path.to_string(),
+            Some(CompiledPathRewrite::FullPath(value)) => value.clone(),
+            Some(CompiledPathRewrite::Prefix(head)) => {
+                let rest = match rule {
+                    PathRule::Prefix(prefix) if prefix == "/" => {
+                        if path == "/" {
+                            ""
+                        } else {
+                            path
+                        }
+                    }
+                    PathRule::Prefix(prefix) => path.get(prefix.len()..).unwrap_or(""),
+                    // Check time refuses a prefix rewrite next to an Exact match.
+                    PathRule::Exact(_) => "",
+                };
+                if head.is_empty() && rest.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("{head}{rest}")
+                }
+            }
+        };
+        let query = match &self.query {
+            None => query.map(str::to_string),
+            Some(operations) => operations.apply_to_query(query),
+        };
+        Effective {
+            path: rewritten,
+            query,
+            host: self.rewrite.as_ref().and_then(|r| r.hostname.clone()),
+        }
+    }
+}
+
+impl Operations {
+    /// Applies the operations to a raw query (spec 5.5). The query is split
+    /// on `&`; a pair's name is what precedes its first `=`; names compare
+    /// byte for byte, in their encoded form. An empty query has no pairs,
+    /// and an empty result is `None`, so the `?` is dropped.
+    pub fn apply_to_query(&self, query: Option<&str>) -> Option<String> {
+        let name_of = |pair: &str| {
+            pair.split_once('=')
+                .map_or(pair.to_string(), |(n, _)| n.to_string())
+        };
+        let mut pairs: Vec<String> = match query {
+            None | Some("") => Vec::new(),
+            Some(query) => query.split('&').map(str::to_string).collect(),
+        };
+        pairs.retain(|pair| !self.remove.contains(&name_of(pair)));
+        for (name, value) in &self.set {
+            let pair = format!("{name}={value}");
+            match pairs.iter().position(|p| name_of(p) == *name) {
+                Some(first) => {
+                    pairs[first] = pair;
+                    // Later pairs of the same name are dropped.
+                    let mut index = 0;
+                    pairs.retain(|p| {
+                        let keep = index <= first || name_of(p) != *name;
+                        index += 1;
+                        keep
+                    });
+                }
+                None => pairs.push(pair),
+            }
+        }
+        for (name, value) in &self.add {
+            pairs.push(format!("{name}={value}"));
+        }
+        (!pairs.is_empty()).then(|| pairs.join("&"))
+    }
+
+    /// Applies the operations to header lines (lowercase names): `remove`
+    /// and `set` delete every line of the name, `set` then adds one line
+    /// and `add` appends one, both at the end.
+    pub fn apply_to_headers(&self, headers: &mut Vec<(String, String)>) {
+        headers.retain(|(name, _)| {
+            !self.remove.contains(name) && !self.set.iter().any(|(set, _)| set == name)
+        });
+        headers.extend(self.set.iter().cloned());
+        headers.extend(self.add.iter().cloned());
+    }
 }
 
 const PATH_MESSAGE: &str = "must start with / and contain no ?, #, backslash, <, >, backtick, invalid percent-encoding or dot segment";

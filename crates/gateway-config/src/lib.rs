@@ -30,7 +30,8 @@ pub use cors::{
 pub use duplicate::find_duplicate_key;
 pub use error::{ConfigError, Problem, codes};
 pub use filters::{
-    CompiledFilters, CompiledPathRewrite, CompiledRewrite, MAX_MODIFIER_BYTES, Operations,
+    CompiledFilters, CompiledPathRewrite, CompiledRewrite, Effective, MAX_MODIFIER_BYTES,
+    Operations,
 };
 pub use model::*;
 pub use parse::parse_config;
@@ -40,4 +41,4 @@ pub use protected::{
     is_protected_response_header,
 };
 pub use request::{RequestMeta, RequestMetaError};
-pub use route::select_route;
+pub use route::{select_route, select_route_match};
