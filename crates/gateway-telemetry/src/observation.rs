@@ -57,11 +57,16 @@ pub struct Observation<'a> {
 }
 
 /// What a `url_rewrite` did to this request: raw paths without the query,
-/// and the rewritten host when `hostname` is set.
+/// and the rewritten host when `hostname` is set. The paths are meant to be
+/// path-only, and `log_path` cuts at the first `?` as a guard, so a query
+/// passed by mistake is still never logged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RewriteObservation<'a> {
     pub original_path: &'a str,
     pub effective_path: &'a str,
+    /// The validated rewrite hostname (`EffectiveRequest.host`: no port, no
+    /// credentials), never the raw `Host` header of the request. It is logged
+    /// as given.
     pub effective_host: Option<&'a str>,
 }
 

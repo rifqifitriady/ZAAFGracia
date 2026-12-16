@@ -266,6 +266,58 @@ mod tests {
     }
 
     #[test]
+    fn a_query_never_reaches_any_logged_path() {
+        let o = Observation {
+            path: "/a?x=secret",
+            rewrite: Some(RewriteObservation {
+                original_path: "/v1/orders/7?token=abc",
+                effective_path: "/orders/7?token=abc",
+                effective_host: None,
+            }),
+            ..obs(Some(200), None)
+        };
+        let line = access_line(LogLevel::Info, &o).unwrap();
+        assert_eq!(line["path"], "/a");
+        assert_eq!(line["original_path"], "/v1/orders/7");
+        assert_eq!(line["effective_path"], "/orders/7");
+        let text = line.to_string();
+        for leak in ["secret", "token", "abc", "?"] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+    }
+
+    #[test]
+    fn rewritten_paths_are_escaped_and_cut_on_a_char_boundary() {
+        let nasty = "/a\"b\\c%0a\u{1}\u{e9}";
+        let o = Observation {
+            rewrite: Some(RewriteObservation {
+                original_path: "/a",
+                effective_path: nasty,
+                effective_host: None,
+            }),
+            ..obs(Some(200), None)
+        };
+        let text = access_line(LogLevel::Info, &o).unwrap().to_string();
+        assert!(!text.contains('\n') && !text.contains('\u{1}'));
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back["effective_path"], nasty);
+
+        let long: &'static str = Box::leak(format!("/{}\u{e9}", "x".repeat(510)).into_boxed_str());
+        assert_eq!(long.len(), 513);
+        let o = Observation {
+            rewrite: Some(RewriteObservation {
+                original_path: "/a",
+                effective_path: long,
+                effective_host: None,
+            }),
+            ..obs(Some(200), None)
+        };
+        let line = access_line(LogLevel::Info, &o).unwrap();
+        assert_eq!(line["effective_path_truncated"], true);
+        assert_eq!(line["effective_path"].as_str().unwrap().len(), 511);
+    }
+
+    #[test]
     fn debug_adds_diagnostics() {
         let line = access_line(LogLevel::Debug, &obs(Some(200), None)).unwrap();
         assert_eq!(line["stream"], false);
