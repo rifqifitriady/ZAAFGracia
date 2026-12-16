@@ -218,6 +218,8 @@ fn path_prefix_obeys_segment_boundary() {
 
 ### C4 — Python external plugin opt-in
 
+**Dekomposisi (spec `docs/design/specs/2026-12-16-python-plugin-c4-design.md` §18):** C4a kontrak, konfigurasi dan tooling statis (plugin.proto + `proto-gen`, schema `plugin_servers`, compile, `check`/`explain`, capability `python_plugins` di control plane; `serve` menolak plugin Python dengan `CAPABILITY_UNAVAILABLE`); C4b klien runtime Rust; C4c plugin server, SDK dan packaging; C4d integrasi managed dan profil. Rencana C4a: `docs/design/plans/2026-12-16-python-plugin-c4a.md`.
+
 **Files:** `python/plugin-server/pyproject.toml`, source plugin server sesuai PROJECT_STRUCTURE, `crates/gateway-runtime/src/python_plugin.rs`, `tests/integration/test_python_plugin.py`.
 
 **Consumes:** plugin.proto dan header mutation validator V5. **Produces:** before_upstream RPC bounded dengan fail policy.

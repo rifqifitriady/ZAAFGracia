@@ -1,5 +1,11 @@
 # Changelog dokumentasi
 
+## C4a — 16 Desember 2026
+
+- Kontrak plugin Python (C4a): `plugin.proto` menambah `MUTATION_OPERATION_APPEND` dan RPC `Describe`; `proto-gen` kini menghasilkan pohon Rust plugin dan `python/plugin-server` menghasilkan pohon Python (keduanya di-commit, drift diperiksa CI).
+- Schema `native-v1alpha1` menambah `plugin_servers` dan bentuk plugin `kind: "python"`; `check`/`explain` menampilkan server dan plugin Python secara statis; `serve` menolak plugin Python dengan `CAPABILITY_UNAVAILABLE` sampai runtime klien (C4b). Contoh `examples/standalone/gateway-python.json`.
+- Kasus paritas konfigurasi plugin (`contracts/config/test-vectors/plugin-config-parity-v1.json`) dipakai bersama oleh schema JSON dan parser Rust; kasus yang vonisnya berbeda wajib menuliskan alasannya.
+
 ## v0.4 — 12 Desember 2026
 
 - Review empat vendor Kong/Tyk/Apigee/Traefik menggunakan primary docs, membedakan product families/OSS/commercial/add-ons; tidak mengklaim benchmark atau feature parity.

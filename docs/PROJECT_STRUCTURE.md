@@ -24,7 +24,7 @@ api-gateway-mvp/
 ├── python/
 │   ├── control-plane/{pyproject.toml,requirements.lock,src/gateway_control/,tests/,README.md}  # C1, C2
 │   ├── controller/README.md
-│   └── plugin-server/README.md
+│   └── plugin-server/{pyproject.toml,src/gateway_plugin_server/proto/,scripts/gen_proto.sh,tests/,README.md}  # C4a: kontrak; server pada C4c
 ├── experiments/pingora-spike/{Cargo.toml,src/,README.md}
 ├── contracts/
 │   ├── config/native-v1alpha1.schema.json
@@ -86,7 +86,7 @@ Semua path berikut relatif terhadap root project. Path ini adalah peta target ke
 | CP schema | `python/control-plane/src/gateway_control/migrations/{0001_initial,0002_distribution}.sql` | C1: deployment set, draft, validasi, revision, audit, outbox dan role override; C2: set_epochs, node_identities, node_status |
 | Controller | `python/controller/pyproject.toml`, `python/controller/src/gateway_controller/{main,watch,queue,leader,reconcile,translate,permissions,status,distribution}.py` | Adapter Kubernetes, tanpa PostgreSQL wajib |
 | Plugin server | `python/plugin-server/pyproject.toml`, `python/plugin-server/src/gateway_plugin_server/{main,server,limits,loader}.py` | Runtime plugin terpisah, tanpa DB/admin credential |
-| Generated contracts | `crates/gateway-distribution/src/proto/gateway.control.v1.rs` (`cargo run -p proto-gen`), `python/control-plane/src/gateway_control/proto/` (`scripts/gen_proto.sh`) | Dihasilkan dari `contracts/proto`, di-commit, diperiksa drift di CI |
+| Generated contracts | `crates/gateway-distribution/src/proto/gateway.control.v1.rs` dan `crates/gateway-runtime/src/proto/gateway.plugin.v1.rs` (`cargo run -p proto-gen`), `python/control-plane/src/gateway_control/proto/` dan `python/plugin-server/src/gateway_plugin_server/proto/` (`scripts/gen_proto.sh` pada masing-masing) | Dihasilkan dari `contracts/proto`, di-commit, diperiksa drift di CI. Menaikkan `grpcio-tools` berarti membangkitkan ulang kedua pohon Python |
 | Linux packaging | `deploy/vm/{gatewayd.service,install.sh,uninstall.sh}` | User, directories, permissions, lifecycle; uninstall tidak menghapus config tanpa opsi eksplisit |
 | Container | `deploy/Dockerfile.gatewayd`, `deploy/Dockerfile.control-plane`, `deploy/Dockerfile.controller` | Non-root multi-stage build dengan base image terpin |
 | Kubernetes | `deploy/kubernetes/base/{deployment,service,rbac,controller}.yaml`, `deploy/helm/` | Preview pre-provisioned, kemudian packaging setelah uji |
