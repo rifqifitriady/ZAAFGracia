@@ -402,6 +402,13 @@ pub fn compile_config(
                 format!("/spec/plugin_servers/{i}/socket_path"),
                 "another plugin server already uses this socket path",
             ));
+        } else if server.socket_path == spec.admin.socket_path {
+            // The gateway would otherwise dial its own admin socket as a plugin server.
+            problems.push(Problem::new(
+                codes::ADDRESS_CONFLICT,
+                format!("/spec/plugin_servers/{i}/socket_path"),
+                "the admin API already uses this socket path",
+            ));
         }
         plugin_servers.push(compile_server(server));
     }

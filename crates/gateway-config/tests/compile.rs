@@ -1434,6 +1434,29 @@ fn references_are_checked() {
 }
 
 #[test]
+fn a_plugin_server_cannot_use_the_admin_socket() {
+    let mut doc = python_doc(&[python_entry("tier", &["x-tier"])]);
+    let admin = doc["spec"]["admin"]["socket_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    doc["spec"]["plugin_servers"][0]["socket_path"] = json!(admin);
+    let problems = compile(&doc).unwrap_err().problems;
+    assert_eq!(
+        problems
+            .iter()
+            .map(|p| (p.code, p.pointer.as_str(), p.message.as_str()))
+            .collect::<Vec<_>>(),
+        [(
+            codes::ADDRESS_CONFLICT,
+            "/spec/plugin_servers/0/socket_path",
+            "the admin API already uses this socket path"
+        )]
+    );
+    // The message names the rule, not the path.
+    assert!(problems.iter().all(|p| !p.message.contains(&admin)));
+}
+#[test]
 fn credential_headers_are_never_inputs_and_protected_headers_are_never_owned() {
     for name in ["authorization", "proxy-authorization", "cookie"] {
         let mut entry = python_entry("tier", &["x-tier"]);
