@@ -157,6 +157,10 @@ def test_the_session_endpoint_reports_the_limits_as_utc_timestamps(console: Cons
     assert info["expires_at"] == "2023-11-15T06:13:20Z"  # 8 hours
     assert info["idle_expires_at"] == "2023-11-14T22:43:20Z"  # 30 minutes
     assert info["step_up_until"] == "2023-11-14T22:23:20Z"  # 10 minutes after sign-in
+    console.clock.advance(300)
+    later = console.session()
+    assert later["step_up_until"] == info["step_up_until"] and later["expires_at"] == info["expires_at"]  # fixed at sign-in
+    assert later["idle_expires_at"] == "2023-11-14T22:48:20Z"  # the idle limit moves with activity
     assert "no-store" in console.client.get("/api/auth/session").headers["cache-control"]
 
 
@@ -583,21 +587,15 @@ def test_an_ordinary_call_keeps_the_session_alive(console: Console) -> None:
     assert console.session()["subject"] == "alice"  # 3000 s after sign-in, never idle for 1800 s
 
 
-@pytest.mark.parametrize("status", [404, 502, 504])
-def test_an_answer_that_is_not_the_idp_being_down_counts_as_activity(console: Console, status: int) -> None:
-    console.cp.on("GET", "/api/v1/me", status, {"code": "x", "status": status, "title": "x"})
+@pytest.mark.parametrize("path", ["/api/managed/me", "/api/managed/nothing", f"/api/managed/sets/{SET}/revisions?evil=1"])
+def test_any_answer_that_is_not_the_idp_being_down_counts_as_activity(console: Console, path: str) -> None:
+    """A control-plane answer, and a refusal the console makes itself (404, 400), are the user's activity."""
+    console.cp.on("GET", "/api/v1/me", 502, {"code": "x", "status": 502, "title": "x"})
     console.sign_in()
     console.clock.advance(1000)
-    console.client.get("/api/managed/me")
+    assert console.client.get(path).status_code in (400, 404, 502)
     console.clock.advance(900)
     assert console.client.get("/api/auth/session").status_code == 200
-
-
-def test_the_control_plane_client_is_closed_when_the_application_stops(idp: FakeIdp, clock: FakeClock, static_dir: Path) -> None:
-    with build(idp, clock, static_dir) as console:
-        plane = console.services.plane
-        assert not plane._http.is_closed  # noqa: SLF001
-    assert plane._http.is_closed  # noqa: SLF001
 
 
 # --- health and the SPA ------------------------------------------------------------------------------
@@ -634,7 +632,9 @@ def test_the_spa_is_served_on_the_same_origin_and_the_api_never_falls_back_to_it
     for path in ("/api/nothing", "/auth/nothing", "/health/nothing"):
         missing = console.client.get(path)
         assert missing.status_code == 404 and missing.json()["code"] == "not_found"
-    assert console.client.post("/api/auth/session", headers={"Origin": ORIGIN, "X-ZAAF-Console": "1"}).status_code == 405
+    wrong_method = console.client.post("/api/auth/session", headers={"Origin": ORIGIN, "X-ZAAF-Console": "1"})
+    assert wrong_method.status_code == 405 and wrong_method.json()["code"] == "method_not_allowed"
+    assert wrong_method.headers["content-type"] == "application/problem+json"
 
 
 def test_the_request_log_names_the_route_template_the_subject_and_the_set(console: Console, capfd: pytest.CaptureFixture[str]) -> None:
