@@ -14,6 +14,8 @@ use gateway_lua::{
 };
 use pingora::http::RequestHeader;
 
+use crate::rewrite::{self, Rewrite};
+
 /// A bundle or plugin config is not acceptable (exit 1).
 pub const PLUGIN_INVALID: &str = "PLUGIN_INVALID";
 /// A bundle file or the plugin root cannot be read, or the executor cannot
@@ -205,21 +207,24 @@ pub(crate) async fn run(
     route: &CompiledRoute,
     request: &RequestHeader,
     request_id: &str,
+    rewrite: Option<&Rewrite>,
 ) -> Result<Vec<HeaderMutation>, (u16, &'static str)> {
     if route.plugin_ids.is_empty() {
         return Ok(Vec::new());
     }
     let failed = (500, "plugin_failed");
     let set = plugins.ok_or(failed)?;
+    // The effective path and the headers after the route's request header
+    // modifier (E1b); the request as received when the route has no filters.
+    let (path, headers) = rewrite::plugin_view(route, rewrite, request);
     let input = PluginInput::new(
         request.method.as_str(),
-        request.uri.path(),
+        &path,
         &route.id,
         request_id,
-        request
-            .headers
+        headers
             .iter()
-            .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))),
+            .map(|(name, value)| (name.as_str(), value.as_str())),
     );
     let mut mutations = Vec::new();
     for id in &route.plugin_ids {

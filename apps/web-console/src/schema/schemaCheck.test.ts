@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { loadExampleConfig } from '../draft/example';
 import schema from '../../../../contracts/config/native-v1alpha1.schema.json';
-import { checkSchema, issuesUnder, POLICY_KINDS, unchangedIssues } from './schemaCheck';
+import { checkSchema, FILTER_TYPES, issuesUnder, POLICY_KINDS, unchangedIssues } from './schemaCheck';
+import type { RouteFilter } from '../contract/native-config';
 
 describe('checkSchema', () => {
   it('accepts the bundled example', () => {
@@ -172,6 +173,107 @@ describe('checkSchema: E1a messages', () => {
     expect(checkSchema(config)).toEqual([
       { code: 'schema.anyOf', pointer: '/spec/policies/1', message: 'Add at least one range to Allow or Deny.' },
     ]);
+  });
+});
+
+describe('checkSchema: E1b route filters', () => {
+  function withFilters(...filters: unknown[]) {
+    const config = loadExampleConfig();
+    config.spec.routes[0]!.filters = filters as RouteFilter[];
+    return config;
+  }
+
+  it('accepts every filter shape', () => {
+    expect(
+      checkSchema(
+        withFilters(
+          { type: 'url_rewrite', hostname: 'orders.internal', path: { type: 'replace_prefix_match', value: '/orders' } },
+          { type: 'request_header_modifier', set: [{ name: 'x-api-version', value: '1' }], add: [], remove: ['x-debug'] },
+          { type: 'response_header_modifier', set: [{ name: 'cache-control', value: 'private' }], remove: ['server'] },
+          { type: 'request_query_modifier', set: [{ name: 'a%62', value: 'x=1%2Fy?z[0]' }], remove: ['debug'] },
+        ),
+      ),
+    ).toEqual([]);
+  });
+
+  it('filters on exactly the four filter types, in the order of the schema branches', () => {
+    const branches = schema.$defs.routeFilter.oneOf.map((branch) => branch.properties.type.const);
+    expect([...FILTER_TYPES]).toEqual(branches);
+    expect(FILTER_TYPES).toHaveLength(4);
+  });
+
+  it('reports only the branch of the filter type, below the filter', () => {
+    const config = withFilters(
+      { type: 'request_header_modifier', set: [{ name: 'x-a', value: 'v', colour: 1 }] },
+      { type: 'request_query_modifier', remove: [''] },
+    );
+    expect(checkSchema(config)).toEqual([
+      { code: 'schema.unknown_field', pointer: '/spec/routes/0/filters/0/set/0/colour', message: 'Unknown field "colour".' },
+      { code: 'schema.minLength', pointer: '/spec/routes/0/filters/1/remove/0', message: 'Value must NOT have fewer than 1 characters.' },
+    ]);
+  });
+
+  it('explains protected names, value bytes, query characters and sizes', () => {
+    const managed = 'This header is managed by the gateway and cannot be changed here.';
+    const config = withFilters(
+      {
+        type: 'request_header_modifier',
+        set: [{ name: 'authorization', value: 'v' }, { name: 'x-forwarded-for', value: 'v' }, { name: 'X-Mixed', value: 'v' }],
+        add: [{ name: 'x-ok', value: ' edge' }, { name: 'x-ok2', value: 'a\r\nb' }],
+      },
+      { type: 'response_header_modifier', remove: ['access-control-allow-origin', 'x-request-id', 'authorization', 'set-cookie'] },
+      { type: 'request_query_modifier', add: [{ name: 'a&b', value: 'c#d' }] },
+    );
+    expect(checkSchema(config)).toEqual([
+      { code: 'schema.not', pointer: '/spec/routes/0/filters/0/set/0/name', message: managed },
+      { code: 'schema.pattern', pointer: '/spec/routes/0/filters/0/set/1/name', message: managed },
+      { code: 'schema.pattern', pointer: '/spec/routes/0/filters/0/set/2/name', message: 'Must be a lowercase HTTP header name.' },
+      { code: 'schema.pattern', pointer: '/spec/routes/0/filters/0/add/0/value', message: 'Must be visible ASCII, space or tab, without spaces at either end.' },
+      { code: 'schema.pattern', pointer: '/spec/routes/0/filters/0/add/1/value', message: 'Must be visible ASCII, space or tab, without spaces at either end.' },
+      { code: 'schema.pattern', pointer: '/spec/routes/0/filters/1/remove/0', message: managed },
+      { code: 'schema.not', pointer: '/spec/routes/0/filters/1/remove/1', message: managed },
+      { code: 'schema.pattern', pointer: '/spec/routes/0/filters/2/add/0/name', message: 'Must be visible ASCII without &, =, #, ", < or >.' },
+      { code: 'schema.pattern', pointer: '/spec/routes/0/filters/2/add/0/value', message: 'Must be visible ASCII without &, #, ", < or >.' },
+    ]);
+  });
+
+  it('limits the filters and the operations, and asks for something to do', () => {
+    const many = Array.from({ length: 17 }, (_, i) => `x-n${i}`);
+    const config = withFilters(
+      { type: 'url_rewrite' },
+      { type: 'response_header_modifier' },
+      { type: 'request_header_modifier', remove: many },
+      { type: 'request_query_modifier', remove: ['a'] },
+      { type: 'url_rewrite', hostname: 'a.internal' },
+    );
+    config.spec.policies.push({ id: 'nobody', kind: 'ip_access', allow: [], deny: [] });
+    expect(checkSchema(config)).toEqual([
+      { code: 'schema.max_items', pointer: '/spec/routes/0/filters', message: 'Remove items: at most 4.' },
+      { code: 'schema.anyOf', pointer: '/spec/routes/0/filters/0', message: 'Set the upstream host, the path or both.' },
+      { code: 'schema.anyOf', pointer: '/spec/routes/0/filters/1', message: 'Add at least one change.' },
+      { code: 'schema.max_items', pointer: '/spec/routes/0/filters/2/remove', message: 'Remove items: at most 16.' },
+      { code: 'schema.anyOf', pointer: '/spec/policies/1', message: 'Add at least one range to Allow or Deny.' },
+    ]);
+  });
+
+  it('never throws for a filter type that is a name on Object.prototype or not a string', () => {
+    for (const type of ['constructor', 'toString', '__proto__', 'valueOf', 'hasOwnProperty', 7, null]) {
+      const config = withFilters({ type, remove: ['Bad Name'] });
+      expect(() => checkSchema(config), String(type)).not.toThrow();
+      expect(checkSchema(config).length, String(type)).toBeGreaterThan(0);
+    }
+  });
+
+  it('asks for a change when every operation list is empty, like the Rust check', () => {
+    const message = 'Add at least one change.';
+    for (const type of ['request_header_modifier', 'response_header_modifier', 'request_query_modifier']) {
+      for (const list of ['set', 'add', 'remove']) {
+        expect(checkSchema(withFilters({ type, [list]: [] })), `${type} ${list}`).toEqual([
+          { code: 'schema.anyOf', pointer: '/spec/routes/0/filters/0', message },
+        ]);
+      }
+      expect(checkSchema(withFilters({ type, set: [], remove: ['x-a'] })), type).toEqual([]);
+    }
   });
 });
 

@@ -14,7 +14,7 @@ ALWAYS = ("routing", "managed")
 # a revision with a limit shows every node as incompatible.
 NAMES = (
     *ALWAYS, "https_listeners", "upstream_tls", "jwt", "local_rate_limit", "lua_plugins", "upstream_health",
-    "client_ip", "ip_access", "cors", "managed_staleness",
+    "client_ip", "ip_access", "cors", "route_filters", "managed_staleness",
 )
 
 
@@ -49,6 +49,9 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
         required.append("ip_access")
     if "cors" in kinds:
         required.append("cors")
+    # E1b: a node without route filters rejects the `filters` key as unknown, even an empty list.
+    if any(isinstance(route.get("filters"), list) for route in _objects(spec.get("routes"))):
+        required.append("route_filters")
     if max_stale_seconds:
         required.append("managed_staleness")
     return required

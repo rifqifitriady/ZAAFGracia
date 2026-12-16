@@ -377,7 +377,7 @@ A failure NACKs `PATH_NOT_ALLOWED` with the field's pointer (one error per path)
 - `startup{wait_seconds, source: "control_plane" | "cache" | null}`;
 - `health_address` (`null` when unset).
 
-The capability list gains `managed_staleness` (17 names: the 16 of E1a, namely C2's 13 plus `client_ip`, `ip_access` and `cors`, plus `managed_staleness`; the order is `…, managed, client_ip, ip_access, cors, managed_staleness`).
+The capability list gains `managed_staleness` (18 names: the 17 of E1b, namely C2's 13 plus `client_ip`, `ip_access`, `cors` and `route_filters`, plus `managed_staleness`; the order is `…, managed, client_ip, ip_access, cors, route_filters, managed_staleness`).
 
 **Metrics** (new):
 - `gatewayd_managed_stale` (0/1)
@@ -479,7 +479,7 @@ None carries a payload, a path inside the payload, a key or a certificate.
 | Readiness closed set (C2 §3.6) | Adds `snapshot_stale` (§10.7). |
 | `max_stale_seconds` always 0 (C2 §5.1) | The revision's value; enforced (§10.6). |
 | Bootstrap schema (C2 §3.1) | `cache`, `files`, `health` (§10.1); stricter file modes (L4). |
-| Capability list, 13 names | 17 with `client_ip`, `ip_access` and `cors` (E1a) and `managed_staleness`. |
+| Capability list, 13 names | 18 with `client_ip`, `ip_access` and `cors` (E1a), `route_filters` (E1b) and `managed_staleness`. |
 | `node_status.accepted` | Resets compatibility; conditional on registration. |
 | Distributor startup (C2 §7.1) | Also clears `gate_since`. |
 | `audit.py` `DETAIL_KEYS` | New keys (§7.4). |

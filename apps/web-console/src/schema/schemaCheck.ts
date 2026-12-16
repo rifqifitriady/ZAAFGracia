@@ -15,16 +15,36 @@ export interface SchemaIssue {
 const ajv = new Ajv2020({ allErrors: true, strict: true, strictRequired: false });
 const validate = ajv.compile(schema);
 
-// `$defs/policy` refers to `$defs/cidr` and `$defs/headerName` (E1a), so Ajv compiles it as its own
-// function and reports its paths from that schema's root (`#/oneOf/N/...`); `#/$defs/policy/oneOf/N/...`
-// is the form of an inlined policy schema.
-const POLICY_BRANCH = /^#(?:\/\$defs\/policy)?\/oneOf\/(\d+)\//;
+// `$defs/policy` refers to `$defs/cidr` and `$defs/headerName` (E1a), and `$defs/routeFilter` to the
+// header, query and change defs (E1b), so Ajv compiles each as its own function and reports its paths
+// from that schema's root (`#/oneOf/N/...`); `#/$defs/policy/oneOf/N/...` is the form of an inlined
+// schema. Both oneOf lists therefore look alike and `oneOfKind` tells them apart by the instance path.
+const ONE_OF_BRANCH = /^#(?:\/\$defs\/(?:policy|routeFilter))?\/oneOf\/(\d+)\//;
 export const POLICY_KINDS = ['local_rate_limit', 'jwt', 'ip_access', 'cors'] as const;
-/** The `ip_access` branch's "allow, deny or both" anyOf: its clauses are reported once, as the anyOf. */
-const IP_ACCESS_ANY_OF = /^#(?:\/\$defs\/policy)?\/oneOf\/2\/anyOf(\/|$)/;
+export const FILTER_TYPES = [
+  'url_rewrite',
+  'request_header_modifier',
+  'response_header_modifier',
+  'request_query_modifier',
+] as const;
+/** The `anyOf` of "allow, deny or both" (ip_access) and "something to do" (filters): clauses are reported once, as the anyOf. */
+const ANY_OF = /^#(?:\/\$defs\/(?:policy|routeFilter))?\/oneOf\/(\d+)\/anyOf(\/|$)/;
 /** Address list entries (`$defs/cidr`) and header-name list entries (`$defs/headerName`). */
 const CIDR_ENTRY = /\/(allow|deny|trusted_proxies)\/\d+$/;
 const HEADER_ENTRY = /\/(allow_headers|expose_headers)\/\d+$/;
+/** Names in a filter: `/set/N/name`, `/add/N/name` and `/remove/N`; values: `/set/N/value`, `/add/N/value`. */
+const FILTER_NAME = /^\/spec\/routes\/\d+\/filters\/\d+\/(?:(?:set|add)\/\d+\/name|remove\/\d+)$/;
+const FILTER_VALUE = /^\/spec\/routes\/\d+\/filters\/\d+\/(?:set|add)\/\d+\/value$/;
+
+type OneOfKind = { list: 'policy' | 'filter'; resource: string };
+
+/** Which oneOf an error belongs to, and the pointer of the policy or filter it is about. */
+function oneOfKind(instancePath: string): OneOfKind | undefined {
+  const parts = instancePath.split('/');
+  if (parts[2] === 'policies') return { list: 'policy', resource: parts.slice(0, 4).join('/') };
+  if (parts[2] === 'routes' && parts[4] === 'filters') return { list: 'filter', resource: parts.slice(0, 6).join('/') };
+  return undefined;
+}
 
 /** The value at an RFC 6901 pointer, or undefined when the path does not exist. */
 export function valueAt(document: unknown, pointer: string): unknown {
@@ -39,18 +59,67 @@ export function valueAt(document: unknown, pointer: string): unknown {
     );
 }
 
-/** Policies are a oneOf; keep only errors from the branch that matches the policy's `kind`. */
+/** The defs a filter's names and values are checked against, by filter type; every other filter def is noise. */
+const FILTER_DEFS: Record<(typeof FILTER_TYPES)[number], readonly string[]> = {
+  url_rewrite: [],
+  request_header_modifier: ['requestHeaderName', 'headerValue'],
+  response_header_modifier: ['responseHeaderName', 'headerValue'],
+  request_query_modifier: ['queryName', 'queryValue'],
+};
+const FILTER_DEF = /^#\/\$defs\/(requestHeaderName|responseHeaderName|headerValue|queryName|queryValue)\//;
+
+/**
+ * Policies (by `kind`) and route filters (by `type`) are oneOf lists; keep only errors from the
+ * branch that matches the item's discriminator. A filter's name and value defs are compiled on
+ * their own, so their errors carry no branch: they are kept when the filter's type uses the def.
+ */
 function relevant(error: ErrorObject, document: unknown): boolean {
-  const branch = POLICY_BRANCH.exec(error.schemaPath);
-  if (!branch) return true;
-  const policyPointer = error.instancePath.split('/').slice(0, 4).join('/');
-  const kind = (valueAt(document, policyPointer) as { kind?: unknown } | undefined)?.kind;
-  const index = POLICY_KINDS.indexOf(kind as (typeof POLICY_KINDS)[number]);
+  const where = oneOfKind(error.instancePath);
+  const def = FILTER_DEF.exec(error.schemaPath);
+  if (def && where?.list === 'filter') {
+    const type = (valueAt(document, where.resource) as { type?: unknown } | undefined)?.type;
+    return typeof type !== 'string' || !Object.hasOwn(FILTER_DEFS, type) || FILTER_DEFS[type as keyof typeof FILTER_DEFS].includes(def[1]!);
+  }
+  const branch = ONE_OF_BRANCH.exec(error.schemaPath);
+  if (!branch || !where) return true;
+  const item = valueAt(document, where.resource) as { kind?: unknown; type?: unknown } | undefined;
+  const index =
+    where.list === 'policy'
+      ? POLICY_KINDS.indexOf(item?.kind as (typeof POLICY_KINDS)[number])
+      : FILTER_TYPES.indexOf(item?.type as (typeof FILTER_TYPES)[number]);
   return index === -1 || index === Number(branch[1]);
 }
 
-function describe(error: ErrorObject): SchemaIssue {
+const MANAGED = 'This header is managed by the gateway and cannot be changed here.';
+
+function describe(error: ErrorObject, document: unknown): SchemaIssue {
   const { keyword, params, instancePath } = error;
+  if (FILTER_NAME.test(instancePath) && (keyword === 'pattern' || keyword === 'not')) {
+    const value = String(valueAt(document, instancePath));
+    const filterType = (valueAt(document, instancePath.split('/').slice(0, 6).join('/')) as { type?: string }).type;
+    const query = filterType === 'request_query_modifier';
+    const owned = keyword === 'not' || value.startsWith('x-forwarded-') || value.startsWith('access-control-');
+    return {
+      code: `schema.${keyword}`,
+      pointer: instancePath,
+      message: query
+        ? 'Must be visible ASCII without &, =, #, ", < or >.'
+        : owned
+          ? MANAGED
+          : 'Must be a lowercase HTTP header name.',
+    };
+  }
+  if (FILTER_VALUE.test(instancePath) && keyword === 'pattern') {
+    const filterType = (valueAt(document, instancePath.split('/').slice(0, 6).join('/')) as { type?: string }).type;
+    return {
+      code: 'schema.pattern',
+      pointer: instancePath,
+      message:
+        filterType === 'request_query_modifier'
+          ? 'Must be visible ASCII without &, #, ", < or >.'
+          : 'Must be visible ASCII, space or tab, without spaces at either end.',
+    };
+  }
   if (CIDR_ENTRY.test(instancePath) && ['pattern', 'minLength', 'maxLength'].includes(keyword)) {
     return {
       code: `schema.${keyword}`,
@@ -90,10 +159,21 @@ function describe(error: ErrorObject): SchemaIssue {
       const limit = (params as { limit: number }).limit;
       return { code: 'schema.max_items', pointer: instancePath, message: `Remove items: at most ${limit}.` };
     }
-    case 'anyOf':
-      return IP_ACCESS_ANY_OF.test(error.schemaPath)
-        ? { code: 'schema.anyOf', pointer: instancePath, message: 'Add at least one range to Allow or Deny.' }
-        : { code: 'schema.anyOf', pointer: instancePath, message: `Value ${error.message ?? 'is invalid'}.` };
+    case 'anyOf': {
+      const branch = ANY_OF.exec(error.schemaPath);
+      const list = oneOfKind(instancePath)?.list;
+      if (branch && list === 'policy') {
+        return { code: 'schema.anyOf', pointer: instancePath, message: 'Add at least one range to Allow or Deny.' };
+      }
+      if (branch && list === 'filter') {
+        return {
+          code: 'schema.anyOf',
+          pointer: instancePath,
+          message: branch[1] === '0' ? 'Set the upstream host, the path or both.' : 'Add at least one change.',
+        };
+      }
+      return { code: 'schema.anyOf', pointer: instancePath, message: `Value ${error.message ?? 'is invalid'}.` };
+    }
     case 'pattern':
       return {
         code: 'schema.pattern',
@@ -116,8 +196,8 @@ export function checkSchema(document: unknown): SchemaIssue[] {
   const issues: SchemaIssue[] = [];
   for (const error of validate.errors ?? []) {
     if (error.keyword === 'oneOf' || error.keyword === 'if' || !relevant(error, document)) continue;
-    if (error.keyword !== 'anyOf' && IP_ACCESS_ANY_OF.test(error.schemaPath)) continue;
-    const issue = describe(error);
+    if (error.keyword !== 'anyOf' && ANY_OF.test(error.schemaPath) && oneOfKind(error.instancePath)) continue;
+    const issue = describe(error, document);
     const key = `${issue.pointer}|${issue.code}`;
     if (!seen.has(key)) {
       seen.add(key);

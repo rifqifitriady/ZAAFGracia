@@ -2,7 +2,7 @@ import { CircleCheck } from 'lucide-react';
 import { useId, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router';
 import { ApiError, endsSession } from '../../api/client';
-import type { ExplainHeader, ExplainRequest, ExplainResponse } from '../../api/types';
+import type { ExplainHeader, ExplainOperations, ExplainRequest, ExplainResponse } from '../../api/types';
 import { useDraft } from '../../draft/DraftProvider';
 import { strings } from '../../i18n/strings';
 import { useLocalSync } from '../../local/LocalSync';
@@ -188,6 +188,16 @@ export function ExplainPage() {
   );
 }
 
+/** `set a: 1; add b: 2; remove c`, set first, then add, then remove. */
+function describeOperations(operations: ExplainOperations): string {
+  const parts = [
+    ...operations.set.map((h) => `set ${h.name}: ${h.value}`),
+    ...operations.add.map((h) => `add ${h.name}: ${h.value}`),
+    ...operations.remove.map((name) => `remove ${name}`),
+  ];
+  return parts.length === 0 ? t.noChanges : parts.join('; ');
+}
+
 function ExplainResult({ id, result }: { id: string; result: ExplainResponse }) {
   return (
     <section className={styles.result} aria-labelledby={id}>
@@ -230,8 +240,36 @@ function ExplainResult({ id, result }: { id: string; result: ExplainResponse }) 
                 <dd>
                   {result.cors_preflight.status === 204
                     ? t.preflightAllowed
-                    : t.preflightDenied(result.cors_preflight.reason ?? 'origin_not_allowed')}
+                    : t.preflightDenied(result.cors_preflight.reason)}
                 </dd>
+              </>
+            )}
+            {result.rewrite && (
+              <>
+                <dt>{t.upstreamTarget}</dt>
+                <dd className="mono">
+                  {result.rewrite.original_target === result.rewrite.effective_target
+                    ? t.unchanged(result.rewrite.original_target)
+                    : `${result.rewrite.original_target} → ${result.rewrite.effective_target}`}
+                </dd>
+                {result.rewrite.effective_host !== null && (
+                  <>
+                    <dt>{t.upstreamHost}</dt>
+                    <dd className="mono">{result.rewrite.effective_host}</dd>
+                  </>
+                )}
+                {result.rewrite.request_headers && (
+                  <>
+                    <dt>{t.requestHeaderChanges}</dt>
+                    <dd className="mono">{describeOperations(result.rewrite.request_headers)}</dd>
+                  </>
+                )}
+                {result.rewrite.response_headers && (
+                  <>
+                    <dt>{t.responseHeaderChanges}</dt>
+                    <dd className="mono">{describeOperations(result.rewrite.response_headers)}</dd>
+                  </>
+                )}
               </>
             )}
             <dt>{t.upstreams}</dt>

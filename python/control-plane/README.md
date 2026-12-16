@@ -506,7 +506,7 @@ the limit both equal the newest revision's. The new generation is an ordinary on
 cannot honour (the rollout halted `CAPABILITY_MISSING`), `PUT` the policy with `null` and publish
 again.
 
-**Nodes without `managed_staleness`.** `gatewayd` lists `managed_staleness` since C3b (17 capability
+**Nodes without `managed_staleness`.** `gatewayd` lists `managed_staleness` since C3b (18 capability
 names). A node that does not (a C2 or older `gatewayd`) is shown `incompatible` with
 `missing_capabilities: ["managed_staleness"]` for a revision with a limit and receives nothing; it keeps
 serving its active config. An `incompatible` cohort node halts the rollout (`CAPABILITY_MISSING`): set

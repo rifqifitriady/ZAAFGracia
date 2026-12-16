@@ -695,6 +695,13 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 1073741824
+        },
+        "filters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/routeFilter"
+          },
+          "maxItems": 4
         }
       },
       "required": [
@@ -987,6 +994,371 @@
     "headerName": {
       "type": "string",
       "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]{1,128}$"
+    },
+    "requestHeaderName": {
+      "type": "string",
+      "pattern": "^(?!x-forwarded-)[a-z0-9!#$%&'*+.^_`|~-]{1,128}$",
+      "not": {
+        "enum": [
+          "host",
+          "content-length",
+          "transfer-encoding",
+          "connection",
+          "keep-alive",
+          "proxy-connection",
+          "te",
+          "trailer",
+          "upgrade",
+          "expect",
+          "authorization",
+          "proxy-authorization",
+          "cookie",
+          "forwarded",
+          "x-real-ip",
+          "x-request-id"
+        ]
+      }
+    },
+    "responseHeaderName": {
+      "type": "string",
+      "pattern": "^(?!access-control-)[a-z0-9!#$%&'*+.^_`|~-]{1,128}$",
+      "not": {
+        "enum": [
+          "content-length",
+          "transfer-encoding",
+          "connection",
+          "keep-alive",
+          "proxy-connection",
+          "te",
+          "trailer",
+          "upgrade",
+          "x-request-id"
+        ]
+      }
+    },
+    "headerValue": {
+      "type": "string",
+      "maxLength": 4096,
+      "pattern": "^(?:[\\x21-\\x7e](?:[\\x09\\x20-\\x7e]*[\\x21-\\x7e])?)?$"
+    },
+    "queryName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^(?:(?![&=#\"<>])[\\x21-\\x7e])*$"
+    },
+    "queryValue": {
+      "type": "string",
+      "minLength": 0,
+      "maxLength": 1024,
+      "pattern": "^(?:(?![&#\"<>])[\\x21-\\x7e])*$"
+    },
+    "requestHeaderChange": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/requestHeaderName"
+        },
+        "value": {
+          "$ref": "#/$defs/headerValue"
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "responseHeaderChange": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/responseHeaderName"
+        },
+        "value": {
+          "$ref": "#/$defs/headerValue"
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "queryChange": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/queryName"
+        },
+        "value": {
+          "$ref": "#/$defs/queryValue"
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "routeFilter": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "url_rewrite"
+            },
+            "hostname": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "path": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "enum": [
+                    "replace_prefix_match",
+                    "replace_full_path"
+                  ]
+                },
+                "value": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024,
+                  "pattern": "^/"
+                }
+              },
+              "required": [
+                "type",
+                "value"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "hostname"
+              ]
+            },
+            {
+              "required": [
+                "path"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "request_header_modifier"
+            },
+            "set": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/requestHeaderChange"
+              },
+              "maxItems": 16
+            },
+            "add": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/requestHeaderChange"
+              },
+              "maxItems": 16
+            },
+            "remove": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/requestHeaderName"
+              },
+              "maxItems": 16
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "set"
+              ],
+              "properties": {
+                "set": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
+            },
+            {
+              "required": [
+                "add"
+              ],
+              "properties": {
+                "add": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
+            },
+            {
+              "required": [
+                "remove"
+              ],
+              "properties": {
+                "remove": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "response_header_modifier"
+            },
+            "set": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/responseHeaderChange"
+              },
+              "maxItems": 16
+            },
+            "add": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/responseHeaderChange"
+              },
+              "maxItems": 16
+            },
+            "remove": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/responseHeaderName"
+              },
+              "maxItems": 16
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "set"
+              ],
+              "properties": {
+                "set": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
+            },
+            {
+              "required": [
+                "add"
+              ],
+              "properties": {
+                "add": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
+            },
+            {
+              "required": [
+                "remove"
+              ],
+              "properties": {
+                "remove": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "request_query_modifier"
+            },
+            "set": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/queryChange"
+              },
+              "maxItems": 16
+            },
+            "add": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/queryChange"
+              },
+              "maxItems": 16
+            },
+            "remove": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/queryName"
+              },
+              "maxItems": 16
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "set"
+              ],
+              "properties": {
+                "set": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
+            },
+            {
+              "required": [
+                "add"
+              ],
+              "properties": {
+                "add": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
+            },
+            {
+              "required": [
+                "remove"
+              ],
+              "properties": {
+                "remove": {
+                  "type": "array",
+                  "minItems": 1
+                }
+              }
+            }
+          ]
+        }
+      ]
     }
   }
 }

@@ -105,3 +105,11 @@ def test_client_ip_changes_need_no_restart() -> None:
     assert pointers(changed(lambda s: s["listeners"][0].update(client_ip=trusted))) == []
     with_client_ip = changed(lambda s: s["listeners"][0].update(client_ip=trusted))
     assert [p["pointer"] for p in restart_required(with_client_ip, BASE)] == []
+
+
+def test_route_filters_need_no_restart() -> None:
+    """E1b: route `filters` are compiled into the snapshot and read per request (hot)."""
+    filters = [{"type": "url_rewrite", "hostname": "orders.internal"}]
+    candidate = changed(lambda s: s["routes"].append({"id": "x", "filters": filters}))
+    assert pointers(candidate) == []
+    assert [p["pointer"] for p in restart_required(candidate, BASE)] == []

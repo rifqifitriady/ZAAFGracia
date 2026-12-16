@@ -189,3 +189,24 @@ test('a session that ends mid-edit keeps the edit and saves it after signing in 
   expect(saved.draft.spec.routes[0].hostnames).toEqual(['kept.localhost']);
   await expect(page.getByText('kept.localhost').first()).toBeVisible();
 });
+
+test('E1b: explain shows the rewrite of a route with filters, and the Rust check accepts them', async ({ page }) => {
+  await signedIn(page);
+  await page.goto('/routes/echo-route/edit');
+  const step = page.getByRole('group', { name: /Filters$/ });
+  await step.getByRole('checkbox', { name: 'Rewrite the URL sent upstream' }).check();
+  await step.getByLabel('Path', { exact: true }).selectOption('prefix');
+  await step.getByLabel('With', { exact: true }).fill('/orders');
+  await step.getByLabel('Upstream host', { exact: true }).fill('orders.internal');
+  await page.getByRole('button', { name: 'Save to draft' }).click();
+  await page.getByRole('button', { name: 'Validate' }).click();
+  await expect(validationStatus(page)).toContainText('No errors');
+
+  await page.getByRole('button', { name: 'Explain', exact: true }).click();
+  await page.getByLabel('Path', { exact: true }).fill('/api/items?id=7');
+  await page.getByRole('button', { name: 'Explain request' }).click();
+  const result = page.getByRole('region', { name: 'Result' });
+  await expect(result).toContainText('/api/items?id=7 → /orders/items?id=7');
+  await expect(result).toContainText('orders.internal');
+  await expectNoAxeViolations(page);
+});

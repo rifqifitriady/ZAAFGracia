@@ -1,8 +1,8 @@
 mod common;
 
 use gateway_config::{
-    AllowedOrigins, CompileContext, ConfigError, ForwardedHeader, PathRule, codes, compile_config,
-    parse_config,
+    AllowedOrigins, CompileContext, CompiledPathRewrite, ConfigError, ForwardedHeader, PathRule,
+    codes, compile_config, parse_config,
 };
 use serde_json::{Value, json};
 
@@ -40,6 +40,7 @@ fn compiles_every_shipped_example() {
         "gateway-jwt.json",
         "gateway-lua.json",
         "gateway-edge.json",
+        "gateway-versioning.json",
     ] {
         let path = format!(
             "{}/../../examples/standalone/{name}",
@@ -912,4 +913,293 @@ fn a_route_binds_at_most_one_cors_policy() {
     ]);
     doc["spec"]["routes"][0]["policy_ids"] = json!(["ip", "a"]);
     compile(&doc).unwrap();
+}
+
+// --- E1b: route filters --------------------------------------------------------
+
+fn with_filters(filters: Value) -> Value {
+    let mut doc = common::minimal();
+    doc["spec"]["routes"][0]["filters"] = filters;
+    doc
+}
+
+const F: &str = "/spec/routes/0/filters";
+const PATH_MESSAGE: &str = "must start with / and contain no ?, #, backslash, <, >, backtick, invalid percent-encoding or dot segment";
+const VALUE_MESSAGE: &str =
+    "header value must be visible ASCII, space or tab, without leading or trailing whitespace";
+const ONCE: &str = "a name may appear in only one operation of a modifier";
+
+#[test]
+fn filters_compile_onto_the_route_and_none_means_no_filters() {
+    assert!(
+        compile(&common::minimal()).unwrap().routes[0]
+            .filters
+            .is_none()
+    );
+    let doc = with_filters(json!([
+        { "type": "url_rewrite", "hostname": "Orders.Internal.",
+          "path": { "type": "replace_prefix_match", "value": "/orders/" } },
+        { "type": "request_header_modifier", "set": [{ "name": "x-a", "value": "1" }],
+          "add": [{ "name": "x-b", "value": "2" }], "remove": ["x-c"] },
+        { "type": "response_header_modifier", "remove": ["server"] },
+        { "type": "request_query_modifier", "set": [{ "name": "format", "value": "json" }],
+          "add": [{ "name": "v", "value": "2" }], "remove": ["debug"] },
+    ]));
+    let compiled = compile(&doc).unwrap();
+    let filters = compiled.routes[0].filters.as_ref().unwrap();
+    let rewrite = filters.rewrite.as_ref().unwrap();
+    assert_eq!(rewrite.hostname.as_deref(), Some("orders.internal"));
+    assert_eq!(
+        rewrite.path,
+        Some(CompiledPathRewrite::Prefix("/orders".into()))
+    );
+    let request = filters.request_headers.as_ref().unwrap();
+    assert_eq!(request.set, [("x-a".to_string(), "1".to_string())]);
+    assert_eq!(request.add, [("x-b".to_string(), "2".to_string())]);
+    assert_eq!(request.remove, ["x-c"]);
+    assert_eq!(
+        filters.response_headers.as_ref().unwrap().remove,
+        ["server"]
+    );
+    let query = filters.query.as_ref().unwrap();
+    assert_eq!(
+        (query.set.len(), query.add.len(), query.remove.len()),
+        (1, 1, 1)
+    );
+
+    let doc = with_filters(json!([
+        { "type": "url_rewrite", "path": { "type": "replace_full_path", "value": "/health" } }
+    ]));
+    let rewrite = compile(&doc).unwrap().routes[0]
+        .filters
+        .clone()
+        .unwrap()
+        .rewrite
+        .unwrap();
+    assert_eq!(rewrite.hostname, None);
+    assert_eq!(
+        rewrite.path,
+        Some(CompiledPathRewrite::FullPath("/health".into()))
+    );
+}
+
+#[test]
+fn a_filter_type_may_appear_once_per_route() {
+    let doc = with_filters(json!([
+        { "type": "request_header_modifier", "remove": ["x-a"] },
+        { "type": "url_rewrite", "hostname": "a.internal" },
+        { "type": "request_header_modifier", "remove": ["x-b"] },
+        { "type": "url_rewrite", "hostname": "b.internal" },
+    ]));
+    let once = "each filter type may appear once per route";
+    assert_eq!(
+        compile_problems(&doc),
+        [
+            invalid(&format!("{F}/2"), once),
+            invalid(&format!("{F}/3"), once)
+        ]
+    );
+}
+
+#[test]
+fn a_name_may_appear_in_one_operation_only() {
+    let doc = with_filters(json!([
+        { "type": "request_header_modifier",
+          "set": [{ "name": "x-a", "value": "1" }, { "name": "x-b", "value": "1" }],
+          "add": [{ "name": "x-a", "value": "2" }, { "name": "x-c", "value": "2" }],
+          "remove": ["x-b", "x-c", "x-d", "x-d"] },
+        { "type": "response_header_modifier",
+          "set": [{ "name": "x-a", "value": "1" }, { "name": "x-a", "value": "2" }] },
+        { "type": "request_query_modifier",
+          "add": [{ "name": "q", "value": "1" }], "remove": ["q"] },
+    ]));
+    assert_eq!(
+        compile_problems(&doc),
+        [
+            invalid(&format!("{F}/0/add/0/name"), ONCE),
+            invalid(&format!("{F}/0/remove/0"), ONCE),
+            invalid(&format!("{F}/0/remove/1"), ONCE),
+            invalid(&format!("{F}/0/remove/3"), ONCE),
+            invalid(&format!("{F}/1/set/1/name"), ONCE),
+            invalid(&format!("{F}/2/remove/0"), ONCE),
+        ]
+    );
+}
+
+#[test]
+fn header_values_are_visible_ascii_without_edge_whitespace() {
+    for good in [
+        "",
+        "a",
+        "a b",
+        "a\tb",
+        "text/html; charset=utf-8",
+        "\"quoted\"",
+        "~!@#$%^&*()",
+    ] {
+        let doc = with_filters(json!([
+            { "type": "response_header_modifier", "set": [{ "name": "x-a", "value": good }] }
+        ]));
+        compile(&doc).unwrap_or_else(|e| panic!("{good:?}: {e}"));
+    }
+    let bad = [
+        "a\r\nx-injected: 1",
+        "a\nb",
+        "a\rb",
+        "a\u{0}b",
+        "a\u{1}b",
+        "a\u{7f}b",
+        "é",
+        "a€b",
+        " lead",
+        "trail ",
+        "tab\t",
+        "\tlead",
+        " ",
+    ];
+    for value in bad {
+        for (kind, op) in [
+            ("request_header_modifier", "set"),
+            ("request_header_modifier", "add"),
+            ("response_header_modifier", "set"),
+            ("response_header_modifier", "add"),
+        ] {
+            let doc =
+                with_filters(json!([{ "type": kind, op: [{ "name": "x-a", "value": value }] }]));
+            assert_eq!(
+                compile_problems(&doc),
+                [invalid(&format!("{F}/0/{op}/0/value"), VALUE_MESSAGE)],
+                "{kind} {op} {value:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rewrite_path_and_hostname_rules() {
+    for good in [
+        "/",
+        "/orders",
+        "/api/v1/",
+        "/a%2Fb%3f",
+        "/a;b",
+        "/a.b/c..d",
+        "/~user/%7E",
+        "/a{b}|c^d[e]",
+    ] {
+        let doc = with_filters(json!([
+            { "type": "url_rewrite", "path": { "type": "replace_full_path", "value": good } }
+        ]));
+        compile(&doc).unwrap_or_else(|e| panic!("{good:?}: {e}"));
+    }
+    for bad in [
+        "orders",
+        "/a?b",
+        "/a#b",
+        "/a\\b",
+        "/a%zz",
+        "/a%2",
+        "/a%",
+        "/a/../b",
+        "/a/./b",
+        "/a/%2e%2E/b",
+        "/a/..;x/b",
+        "/a/..%3b/b",
+        "/a<b",
+        "/a>b",
+        "/a`b",
+        "/a b",
+        "/a\nb",
+        "/é",
+    ] {
+        let doc = with_filters(json!([
+            { "type": "url_rewrite", "path": { "type": "replace_full_path", "value": bad } }
+        ]));
+        assert_eq!(
+            compile_problems(&doc),
+            [invalid(&format!("{F}/0/path/value"), PATH_MESSAGE)],
+            "{bad:?}"
+        );
+    }
+    for (host, message) in [
+        (
+            "a.internal:8080",
+            "hostname must not include a port or be an IPv6 literal",
+        ),
+        ("*.internal", "wildcard hostnames are not supported"),
+        (
+            "bad host",
+            "hostname must be DNS labels of letters, digits and hyphens",
+        ),
+        (
+            "-a.internal",
+            "hostname must be DNS labels of letters, digits and hyphens",
+        ),
+    ] {
+        let doc = with_filters(json!([{ "type": "url_rewrite", "hostname": host }]));
+        assert_eq!(
+            compile_problems(&doc),
+            [invalid(&format!("{F}/0/hostname"), message)],
+            "{host}"
+        );
+    }
+}
+
+#[test]
+fn replace_prefix_match_needs_every_match_to_be_a_prefix() {
+    let mut doc = with_filters(json!([
+        { "type": "url_rewrite", "path": { "type": "replace_prefix_match", "value": "/orders" } }
+    ]));
+    compile(&doc).unwrap();
+    doc["spec"]["routes"][0]["matches"] = json!([
+        { "path": { "type": "PathPrefix", "value": "/api" }, "methods": ["GET"] },
+        { "path": { "type": "Exact", "value": "/api/health" }, "methods": ["GET"] },
+    ]);
+    assert_eq!(
+        compile_problems(&doc),
+        [invalid(
+            &format!("{F}/0/path/type"),
+            "replace_prefix_match needs every match of the route to be a PathPrefix match"
+        )]
+    );
+    doc["spec"]["routes"][0]["filters"][0]["path"]["type"] = json!("replace_full_path");
+    compile(&doc).unwrap();
+}
+
+#[test]
+fn a_modifier_may_change_at_most_16_kib() {
+    let op = |name: &str, len: usize| json!({ "name": name, "value": "v".repeat(len) });
+    // 4 x (3 + 4093) bytes is exactly 16384.
+    let at_limit = json!({
+        "type": "request_header_modifier",
+        "set": [op("x-a", 4093), op("x-b", 4093), op("x-c", 4093), op("x-d", 4093)]
+    });
+    compile(&with_filters(json!([at_limit]))).unwrap();
+    // Names of `remove` count too: the same four operations plus one byte more.
+    assert_eq!(
+        compile_problems(&with_filters(json!([{
+            "type": "response_header_modifier",
+            "set": [op("x-a", 4093), op("x-b", 4093), op("x-c", 4093), op("x-d", 4092)],
+            "remove": ["x-ee"]
+        }]))),
+        [invalid(
+            &format!("{F}/0"),
+            "header changes are too large in total"
+        )]
+    );
+    // 16 query changes of 1147 bytes are 18352 bytes.
+    let changes: Vec<Value> = (0..16)
+        .map(
+            |i| json!({ "name": format!("q{i:02}{}", "n".repeat(120)), "value": "v".repeat(1024) }),
+        )
+        .collect();
+    assert_eq!(
+        compile_problems(&with_filters(
+            json!([{ "type": "request_query_modifier", "add": changes }])
+        )),
+        [invalid(
+            &format!("{F}/0"),
+            "query changes are too large in total"
+        )]
+    );
 }

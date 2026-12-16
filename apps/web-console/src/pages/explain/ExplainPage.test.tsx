@@ -135,11 +135,47 @@ describe('Explain page', () => {
     await user.click(screen.getByRole('button', { name: 'Explain request' }));
     const result = await screen.findByRole('region', { name: 'Result' });
     expect(within(result).getByText('CORS preflight')).toBeInTheDocument();
-    expect(within(result).getByText('Answered by the gateway: 204')).toBeInTheDocument();
+    expect(within(result).getByText('Allowed by the CORS policy: 204')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Explain request' }));
     // A new answer replaces the result region.
     const refused = await screen.findByRole('region', { name: 'Result' });
     expect(await within(refused).findByText('Refused: 403, origin not allowed')).toBeInTheDocument();
+  });
+
+  it('shows the rewrite and the header changes when the route has filters', async () => {
+    const api = fakeApi();
+    api.explain.mockResolvedValueOnce({
+      version: 1,
+      valid: true,
+      matched: true,
+      evaluation_scope: 'static-routing-only',
+      listener_id: 'http',
+      route_id: 'echo-route',
+      action: { type: 'forward', backend_refs: [{ backend_id: 'echo', weight: 1 }] },
+      policy_ids: [],
+      plugin_ids: [],
+      rewrite: {
+        original_target: '/v1/orders?id=7',
+        effective_target: '/orders?id=7&via=gw',
+        effective_host: 'orders.internal',
+        request_headers: { set: [{ name: 'x-api-version', value: '1' }], add: [], remove: ['x-debug'] },
+        response_headers: { set: [], add: [{ name: 'cache-control', value: 'no-store' }], remove: [] },
+      },
+    } satisfies ExplainMatch);
+    const { user } = renderApp('/explain', api);
+    await user.click(await screen.findByRole('button', { name: 'Explain request' }));
+    const result = await screen.findByRole('region', { name: 'Result' });
+    expect(within(result).getByText('/v1/orders?id=7 → /orders?id=7&via=gw')).toBeInTheDocument();
+    expect(within(result).getByText('orders.internal')).toBeInTheDocument();
+    expect(within(result).getByText('set x-api-version: 1; remove x-debug')).toBeInTheDocument();
+    expect(within(result).getByText('add cache-control: no-store')).toBeInTheDocument();
+  });
+
+  it('has no rewrite rows for a route without filters', async () => {
+    const { user } = renderApp('/explain', fakeApi());
+    await user.click(await screen.findByRole('button', { name: 'Explain request' }));
+    const result = await screen.findByRole('region', { name: 'Result' });
+    expect(within(result).queryByText('Upstream target')).toBeNull();
   });
 
   it('has no CORS preflight row for an ordinary request', async () => {

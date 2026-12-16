@@ -18,6 +18,7 @@ mod policy_step;
 mod proxy;
 mod reload;
 mod restart;
+mod rewrite;
 mod serve_gate;
 mod server;
 mod snapshot;
