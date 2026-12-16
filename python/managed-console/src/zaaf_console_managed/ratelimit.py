@@ -18,9 +18,14 @@ one. The numbers:
 
 The client address is the TCP peer (`proxy_headers` is off and `X-Forwarded-For` is never read, so it
 cannot be spoofed). Behind a reverse proxy that is the proxy's address: every user then shares one
-bucket, which is what the numbers above allow for, and the proxy should rate limit per real client too.
-An IPv6 client is its /64, the smallest block a subscriber gets, so it cannot buy fresh buckets by
-changing its address inside the block.
+bucket, which is what the numbers above allow for. That also means a client at the proxy's front door
+can take every token and keep all users from starting a sign-in for as long as it keeps at it
+(sessions already open are not affected): the proxy must rate limit per real client.
+An IPv6 client is its /64, so it cannot buy fresh buckets by changing its address inside that block.
+That is a speed bump, not a defence: delegations are often /56 or /48 and a host can have many
+prefixes, so a client with several prefixes, or a distributed flood, gets past a per-address bucket
+(each bucket still holds one address to 320 starts in 10 minutes, but one attacker may hold many).
+Only the proxy or a firewall in front can stop that.
 
 It is per process, like the sessions: the console server runs one worker.
 """

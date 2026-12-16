@@ -7,9 +7,13 @@ What this process does and does not defend against (uvicorn 0.55, one process, h
 
 - One worker, no reload. The sessions live in this process; a second worker would sign half the
   users out, and a reload would sign everyone out. `server_options` states both explicitly.
-- Header size: `H11_MAX_INCOMPLETE_EVENT_SIZE` caps the request line plus the headers; a request
-  over it gets uvicorn's plain-text 400 and the connection is closed. The body is capped at 4 MiB
-  (`security.py`) and must arrive within 30 s (`forward.py`, 408).
+- Header size: SOFT. `H11_MAX_INCOMPLETE_EVENT_SIZE` bounds a request line plus headers that is
+  still incomplete after a read; over it, uvicorn answers a plain-text 400 and closes the
+  connection. A block that arrives whole in one read is parsed whatever its size, so blocks of
+  roughly 60 KB and more were served (the transport reads up to 256 KiB at a time; a block that
+  spans several reads is refused once the unfinished part passes the limit). A hard header limit
+  belongs to the reverse proxy. The body is capped at 4 MiB (`security.py`) and must arrive
+  within 30 s (`forward.py`, 408).
 - Idle connections: `TIMEOUT_KEEP_ALIVE` closes a connection that is idle between requests.
 - NOT defended: slowloris. uvicorn has no timer for reading the request line and headers, and
   `limit_concurrency` counts open connections, so connections that send a few bytes and then wait

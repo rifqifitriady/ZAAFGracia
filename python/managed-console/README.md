@@ -87,34 +87,57 @@ One instance, one process. The sessions are in that process: a restart signs eve
 lives on the control plane, not here), a second instance behind a load balancer would sign users out at
 random, and the server runs `workers=1` without reload for that reason.
 
-A systemd unit, as an example:
+A complete systemd unit, as an example (`/etc/systemd/system/zaaf-console-managed.service`). **The unit and the
+proxy configuration below are examples that were not executed in CI or on a service manager; check them
+(`systemd-analyze verify`, `nginx -t`) before relying on them.**
 
 ```ini
+[Unit]
+Description=ZAAF Gracia managed console server
+After=network-online.target
+Wants=network-online.target
+
 [Service]
 User=zaaf-console
 ExecStart=/opt/zaaf-console-managed/.venv/bin/zaaf-console-managed serve --config /etc/zaaf-console-managed/console.json
 Restart=on-failure
 TimeoutStopSec=30
-LimitNOFILE=1024
+LimitNOFILE=4096
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
 ```
+
+The service user `zaaf-console` must own the files it reads: the configuration, the certificate key (if the
+listener has one) and `oidc.client_secret_file`, which must be mode 0400 or 0600 and owned by that user (the
+server accepts only those two modes and exits 3 otherwise).
 
 - **Stop time.** On SIGTERM the server stops listening, closes idle connections and waits up to 25 s for
   requests in flight (the slowest forwarded call has a 20 s deadline), then cancels them, closes its
   control-plane client and exits. Allow 30 s: `TimeoutStopSec=30`, or a Kubernetes
   `terminationGracePeriodSeconds` of 30 (its default). Without a limit uvicorn would wait for open
   connections for ever; this server never does.
-- **Descriptors.** The connection limit is 256; keep `LimitNOFILE` at 1024 or more.
+- **Descriptors.** The connection limit is 256 and the server holds at most 64 sockets to the control plane
+  besides; allow at least 1024 open files. The unit above says 4096 to leave room (a service manager's default is
+  often 1024 for the soft limit, 524288 for the hard one).
 - **TLS.** Either terminate it in front (a loopback listener, `public_origin` with `https`; the server ignores
   `X-Forwarded-*` and `Forwarded`, so the origin comes from the configuration only) or give the listener a
   certificate. A listener with a certificate accepts TLS 1.2 and newer (TLS 1.0 and 1.1 are refused; the
   floor comes from Python's `ssl` server context and a test pins it), uses Python's default cipher list and
   asks for no client certificate.
 - **Reverse proxy.** If one sits in front, give it the jobs this server cannot do (next section), and pass
-  the original `Host` header: the server compares it with `public_origin`.
+  the original `Host` header: the server compares it with `public_origin`, and a proxy that sends its
+  upstream's address as `Host` (nginx does by default) gets a 403 `forbidden_host` for every request except
+  health probes. In nginx: `proxy_set_header Host $http_host;` (`$http_host`, not `$host`, when `public_origin`
+  has a port that is not 80 or 443, because `$host` drops the port).
+- **Behind a proxy, all users share one address.** The server sees the proxy's address, not the user's, so the
+  sign-in rate limit below is one bucket for everybody: whoever can reach the proxy can use up all of it and
+  keep every other user from starting a sign-in (sessions already open are not affected). The operator must
+  rate limit per real client at the proxy; the in-process limit only protects the store of pending sign-ins.
 
 ## Limits and slow clients
 
@@ -126,7 +149,7 @@ each value and the real server is started with them in `tests/test_serve_real.py
 | `workers`, `reload` | 1, off | The sessions are in this process. |
 | `timeout_keep_alive` | 5 s | An idle connection is closed after 5 s. Keep it in single digits: after a 408 or a 400 for an unfinished body the connection stays open until this fires. |
 | `limit_concurrency` | 256 | Counts open connections as well as requests. Well above the 64 forwarder calls plus health probes, static files and idle connections; below a common 1024 descriptor limit. Past it uvicorn answers a plain-text 503. |
-| `h11_max_incomplete_event_size` | 16 KiB | A request line plus headers that is still unfinished at 16 KiB gets a plain-text 400 and the connection is closed. See the note below. |
+| `h11_max_incomplete_event_size` | 16 KiB | A soft limit: a request line plus headers that is still unfinished after a read and over 16 KiB gets a plain-text 400 and the connection is closed. A block that arrives whole in one read is served (about 60 KB and more were). See the note below. |
 | `timeout_graceful_shutdown` | 25 s | Below the 30 s stop time the unit asks for. |
 | `backlog` | 128 | Pending connections the kernel queues. A queue of thousands (uvicorn's default is 2048) only delays the refusal of a flood this server cannot serve. |
 | TLS | 1.2 or newer | See Deployment. |
@@ -152,11 +175,36 @@ a block that is still unfinished after a read; a block that arrives whole in one
 to 256 KiB) is parsed. This server does not defend against slowloris. Run it behind a reverse proxy or a
 firewall that does, and have that layer set:
 
-- a timeout for reading the request headers and for reading the body (for nginx, `client_header_timeout 10s`,
-  `client_body_timeout 30s`) and a header size limit (`large_client_header_buffers 4 8k`);
-- a limit on connections and on request rate per client address (`limit_conn`, `limit_req`);
+- a timeout for reading the request headers and for reading the body, and a hard header size limit;
+- a limit on connections and on request rate per client address;
 - an idle timeout for keep-alive connections, and a timeout for the upstream of at least 60 s so that the
   server's own 20 s deadlines are what users see.
+
+An nginx example of these (not executed in CI; `nginx -t` it). The zones go in the `http` block, the rest in
+the `server` block of `console.example.com`:
+
+```nginx
+# http { ... }
+limit_conn_zone $binary_remote_addr zone=console_conn:10m;
+limit_req_zone  $binary_remote_addr zone=console_req:10m rate=10r/s;
+
+# server { ... }
+client_header_timeout 10s;
+client_body_timeout   30s;                 # per read, not for the whole body; nginx buffers the body first
+client_max_body_size  4m;                  # the server's own cap
+large_client_header_buffers 2 8k;          # 2 buffers of 8k: at most 16 KiB of request line and headers
+keepalive_timeout     15s;
+limit_conn console_conn 20;
+limit_req  zone=console_req burst=40 nodelay;
+
+location / {
+    proxy_pass http://127.0.0.1:8480;
+    proxy_set_header Host $http_host;      # the server compares Host with public_origin
+    proxy_read_timeout 60s;
+}
+```
+
+(`large_client_header_buffers 4 8k` is nginx's default and allows 32 KiB; the example sets what it documents.)
 
 ## What the server does and refuses
 
