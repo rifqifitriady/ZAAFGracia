@@ -1,6 +1,11 @@
 {
   "version": 1,
   "description": "Shared by gateway-config (Rust) and the web console (TypeScript): what a url_rewrite filter and a request_query_modifier do to a request target. Paths are raw and never decoded.",
+  "notes": {
+    "path_cases": "For each case compile a route with the one match `match` and the one filter {type: url_rewrite, path: `rewrite`}, select it with the request target `request` (path and query), and expect `effective` as `path` plus the untouched `?query`. Run every case, including the ones with //, %00 and ..%2f. A prefix and a replace_prefix_match value lose ALL their trailing slashes, not one. The effective path must have no dot segment.",
+    "host_cases": "A route with the one match `match` and the one filter {type: url_rewrite, hostname: `hostname`} (no path): the target is untouched (`effective`) and the host sent upstream is `effective_host` (the hostname lowercased).",
+    "query_cases": "The route is implicitly one match PathPrefix /p with no url_rewrite and one filter {type: request_query_modifier} built from `query`: `set` and `add` are lists of [name, value] pairs, `remove` is a list of names, any of them may be absent. Select with the request target `request` and expect `effective` as `path?query`, with no `?` when the query string is empty. Pairs the modifier does not touch, empty ones included, are kept as received; names compare byte for byte in their encoded form."
+  },
   "path_cases": [
     { "name": "prefix replaced by the root keeps the rest", "match": { "type": "PathPrefix", "value": "/v1" }, "rewrite": { "type": "replace_prefix_match", "value": "/" }, "request": "/v1/orders/7", "effective": "/orders/7" },
     { "name": "the bare prefix becomes the root", "match": { "type": "PathPrefix", "value": "/v1" }, "rewrite": { "type": "replace_prefix_match", "value": "/" }, "request": "/v1", "effective": "/" },
@@ -25,6 +30,10 @@
     { "name": "an encoded slash after a dot-dot is not a dot segment and is kept", "match": { "type": "PathPrefix", "value": "/v1" }, "rewrite": { "type": "replace_prefix_match", "value": "/orders" }, "request": "/v1/a/..%2fb", "effective": "/orders/a/..%2fb" },
     { "name": "an encoded slash after a dot-dot is accepted in a full path value", "match": { "type": "PathPrefix", "value": "/v1" }, "rewrite": { "type": "replace_full_path", "value": "/a/..%2fb" }, "request": "/v1/x", "effective": "/a/..%2fb" }
   ],
+  "host_cases": [
+    { "name": "a host-only rewrite leaves the target alone", "match": { "type": "PathPrefix", "value": "/v1" }, "hostname": "orders.internal", "request": "/v1/x?y=1", "effective": "/v1/x?y=1", "effective_host": "orders.internal" },
+    { "name": "the hostname is lowercased and an empty query is kept", "match": { "type": "Exact", "value": "/old" }, "hostname": "Orders.Internal", "request": "/old?", "effective": "/old?", "effective_host": "orders.internal" }
+  ],
   "query_cases": [
     { "name": "set replaces the first pair and drops the others", "query": { "set": [["a", "9"]] }, "request": "/p?a=1&b=2&a=3", "effective": "/p?a=9&b=2" },
     { "name": "set appends a missing name", "query": { "set": [["a", "1"]] }, "request": "/p?b=2", "effective": "/p?b=2&a=1" },
@@ -40,6 +49,17 @@
     { "name": "an empty query has no pairs", "query": { "set": [["a", "1"]] }, "request": "/p?", "effective": "/p?a=1" },
     { "name": "an empty query with only removals drops the question mark", "query": { "remove": ["x"] }, "request": "/p?", "effective": "/p" },
     { "name": "values stay percent-encoded", "query": { "set": [["q", "a%20b"]] }, "request": "/p?q=1", "effective": "/p?q=a%20b" },
-    { "name": "set, add and remove together", "query": { "set": [["a", "9"]], "add": [["d", "4"]], "remove": ["b"] }, "request": "/p?a=1&b=2&c=3", "effective": "/p?a=9&c=3&d=4" }
+    { "name": "set, add and remove together", "query": { "set": [["a", "9"]], "add": [["d", "4"]], "remove": ["b"] }, "request": "/p?a=1&b=2&c=3", "effective": "/p?a=9&c=3&d=4" },
+    { "name": "names are case-sensitive", "query": { "remove": ["a"] }, "request": "/p?A=1&a=2", "effective": "/p?A=1" },
+    { "name": "a plus is not a percent-encoded space and is not decoded", "query": { "remove": ["a%20b"] }, "request": "/p?a+b=1&a%20b=2", "effective": "/p?a+b=1" },
+    { "name": "a hash in an untouched pair is an ordinary byte of the query", "query": { "remove": ["c"] }, "request": "/p?a=1#f&c=2", "effective": "/p?a=1#f" },
+    { "name": "set may set an empty value", "query": { "set": [["a", ""]] }, "request": "/p?a=1", "effective": "/p?a=" },
+    { "name": "set replaces a pair that has no =", "query": { "set": [["flag", "1"]] }, "request": "/p?flag&b=2", "effective": "/p?flag=1&b=2" },
+    { "name": "several set names are handled in order", "query": { "set": [["a", "1"], ["b", "2"]] }, "request": "/p?b=0&c=3", "effective": "/p?b=2&c=3&a=1" },
+    { "name": "a result of only empty pairs ending the query drops the question mark", "query": { "remove": ["a"] }, "request": "/p?a=1&", "effective": "/p" },
+    { "name": "a result of only an empty pair starting the query drops the question mark", "query": { "remove": ["a"] }, "request": "/p?&a=1", "effective": "/p" },
+    { "name": "empty pairs the modifier does not touch are kept when other pairs remain", "query": { "remove": ["a"] }, "request": "/p?a=1&&b=2", "effective": "/p?&b=2" },
+    { "name": "a query of only empty pairs is kept while the result is not an empty string", "query": { "remove": ["x"] }, "request": "/p?&", "effective": "/p?&" },
+    { "name": "set keeps the untouched empty pairs", "query": { "set": [["a", "1"]] }, "request": "/p?&", "effective": "/p?&&a=1" }
   ]
 }

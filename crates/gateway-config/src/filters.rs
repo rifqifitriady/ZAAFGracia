@@ -4,6 +4,7 @@
 //! A filter cannot fail at runtime: everything that could make the
 //! effective request invalid is refused here, at check time.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::compile::PathRule;
@@ -94,9 +95,23 @@ impl CompiledFilters {
                             path
                         }
                     }
-                    PathRule::Prefix(prefix) => path.get(prefix.len()..).unwrap_or(""),
+                    PathRule::Prefix(prefix) => {
+                        let rest = path.get(prefix.len()..).unwrap_or("");
+                        // The selecting match's rule matched `path`: the rest
+                        // starts at a segment boundary. A mismatch is a caller
+                        // bug, not a request the gateway can see.
+                        debug_assert!(
+                            path.starts_with(prefix.as_str())
+                                && (rest.is_empty() || rest.starts_with('/')),
+                            "rule {prefix:?} does not match path {path:?}"
+                        );
+                        rest
+                    }
                     // Check time refuses a prefix rewrite next to an Exact match.
-                    PathRule::Exact(_) => "",
+                    PathRule::Exact(_) => {
+                        debug_assert!(false, "a prefix rewrite met an Exact match");
+                        ""
+                    }
                 };
                 if head.is_empty() && rest.is_empty() {
                     "/".to_string()
@@ -120,27 +135,28 @@ impl CompiledFilters {
 impl Operations {
     /// Applies the operations to a raw query (spec 5.5). The query is split
     /// on `&`; a pair's name is what precedes its first `=`; names compare
-    /// byte for byte, in their encoded form. An empty query has no pairs,
-    /// and an empty result is `None`, so the `?` is dropped.
+    /// byte for byte, in their encoded form. An empty query has no pairs.
+    /// Empty pairs the operations do not touch are kept as received; when the
+    /// resulting query string is empty (no pair left, or only empty pairs),
+    /// the result is `None`, so the `?` is dropped.
     pub fn apply_to_query(&self, query: Option<&str>) -> Option<String> {
-        let name_of = |pair: &str| {
-            pair.split_once('=')
-                .map_or(pair.to_string(), |(n, _)| n.to_string())
-        };
-        let mut pairs: Vec<String> = match query {
+        fn name_of(pair: &str) -> &str {
+            pair.split_once('=').map_or(pair, |(name, _)| name)
+        }
+        let mut pairs: Vec<Cow<'_, str>> = match query {
             None | Some("") => Vec::new(),
-            Some(query) => query.split('&').map(str::to_string).collect(),
+            Some(query) => query.split('&').map(Cow::Borrowed).collect(),
         };
-        pairs.retain(|pair| !self.remove.contains(&name_of(pair)));
+        pairs.retain(|pair| !self.remove.iter().any(|name| name == name_of(pair)));
         for (name, value) in &self.set {
-            let pair = format!("{name}={value}");
-            match pairs.iter().position(|p| name_of(p) == *name) {
+            let pair = Cow::Owned(format!("{name}={value}"));
+            match pairs.iter().position(|p| name_of(p) == name) {
                 Some(first) => {
                     pairs[first] = pair;
                     // Later pairs of the same name are dropped.
                     let mut index = 0;
                     pairs.retain(|p| {
-                        let keep = index <= first || name_of(p) != *name;
+                        let keep = index <= first || name_of(p) != name;
                         index += 1;
                         keep
                     });
@@ -149,17 +165,22 @@ impl Operations {
             }
         }
         for (name, value) in &self.add {
-            pairs.push(format!("{name}={value}"));
+            pairs.push(Cow::Owned(format!("{name}={value}")));
         }
-        (!pairs.is_empty()).then(|| pairs.join("&"))
+        let joined = pairs.join("&");
+        (!joined.is_empty()).then_some(joined)
     }
 
-    /// Applies the operations to header lines (lowercase names): `remove`
-    /// and `set` delete every line of the name, `set` then adds one line
-    /// and `add` appends one, both at the end.
+    /// Applies the operations to header lines: `remove` and `set` delete every
+    /// line of the name, `set` then adds one line and `add` appends one, both
+    /// at the end. Header names compare ASCII case-insensitively, so an
+    /// incoming `X-Remove` is removed by `remove: ["x-remove"]` whatever case
+    /// the caller hands in; the names in the operations are lowercase (check
+    /// time) and the lines added keep that spelling.
     pub fn apply_to_headers(&self, headers: &mut Vec<(String, String)>) {
         headers.retain(|(name, _)| {
-            !self.remove.contains(name) && !self.set.iter().any(|(set, _)| set == name)
+            !self.remove.iter().any(|r| r.eq_ignore_ascii_case(name))
+                && !self.set.iter().any(|(s, _)| s.eq_ignore_ascii_case(name))
         });
         headers.extend(self.set.iter().cloned());
         headers.extend(self.add.iter().cloned());

@@ -71,10 +71,43 @@ fn every_path_vector_gives_its_effective_target() {
 }
 
 #[test]
+fn every_host_vector_gives_its_effective_target_and_host() {
+    let vectors = vectors();
+    let cases = vectors["host_cases"].as_array().unwrap();
+    assert!(cases.len() >= 2);
+    for case in cases {
+        let config = config(
+            case["match"].clone(),
+            json!([{ "type": "url_rewrite", "hostname": case["hostname"] }]),
+        );
+        let request =
+            RequestMeta::new("api.localhost", "GET", case["request"].as_str().unwrap()).unwrap();
+        let (route, index) = select_route_match(&config, &request).expect("a route");
+        let effective = route.filters.as_ref().unwrap().effective(
+            &route.matches[index].path,
+            request.path(),
+            request.query(),
+        );
+        assert_eq!(
+            effective.target(),
+            case["effective"].as_str().unwrap(),
+            "{}",
+            case["name"]
+        );
+        assert_eq!(
+            effective.host.as_deref(),
+            case["effective_host"].as_str(),
+            "{}",
+            case["name"]
+        );
+    }
+}
+
+#[test]
 fn every_query_vector_gives_its_effective_target() {
     let vectors = vectors();
     let cases = vectors["query_cases"].as_array().unwrap();
-    assert!(cases.len() >= 15);
+    assert!(cases.len() >= 26);
     for case in cases {
         let pairs = |key: &str| -> Value {
             Value::Array(
@@ -191,4 +224,50 @@ fn header_operations_remove_then_set_then_add() {
             ("x-add", "two")
         ]
     );
+}
+
+#[test]
+fn header_names_compare_case_insensitively() {
+    let config = config(
+        json!({ "type": "PathPrefix", "value": "/p" }),
+        json!([{
+            "type": "request_header_modifier",
+            "set": [{ "name": "x-set", "value": "new" }],
+            "remove": ["x-remove"]
+        }]),
+    );
+    let operations = config.routes[0]
+        .filters
+        .as_ref()
+        .unwrap()
+        .request_headers
+        .as_ref()
+        .unwrap();
+    let mut headers: Vec<(String, String)> = [("X-Remove", "r"), ("X-SET", "old"), ("x-keep", "k")]
+        .map(|(n, v)| (n.to_string(), v.to_string()))
+        .to_vec();
+    operations.apply_to_headers(&mut headers);
+    assert_eq!(
+        headers,
+        [
+            ("x-keep".to_string(), "k".to_string()),
+            ("x-set".to_string(), "new".to_string())
+        ]
+    );
+}
+
+#[test]
+fn the_selecting_match_of_a_route_is_the_one_whose_prefix_is_replaced() {
+    let mut doc = common::minimal();
+    let route = &mut doc["spec"]["routes"][0];
+    route["hostnames"] = json!(["api.localhost"]);
+    // Both matches accept `/a/b/x`; the longer prefix selects, in either order.
+    route["matches"] = json!([
+        { "path": { "type": "PathPrefix", "value": "/a" }, "methods": ["GET"] },
+        { "path": { "type": "PathPrefix", "value": "/a/b" }, "methods": ["GET"] },
+    ]);
+    route["filters"] = json!([{ "type": "url_rewrite", "path": { "type": "replace_prefix_match", "value": "/z" } }]);
+    let config = compile(&doc);
+    assert_eq!(effective_target(&config, "/a/b/x"), "/z/x");
+    assert_eq!(effective_target(&config, "/a/c"), "/z/c");
 }
