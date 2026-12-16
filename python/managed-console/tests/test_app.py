@@ -384,6 +384,18 @@ def test_logout_ends_the_session_even_when_the_idp_is_down(console: Console) -> 
     assert len(console.services.sessions) == 0
 
 
+def test_logout_ends_the_session_even_when_the_idp_url_cannot_be_built(console: Console, monkeypatch: pytest.MonkeyPatch) -> None:
+    console.sign_in()
+    token = console.session()["csrf_token"]
+
+    async def broken(id_token: str | None) -> str | None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(console.services.oidc, "end_session_url", broken)
+    assert logout(console, token).status_code == 500  # the middleware's answer; nothing about it is shown
+    assert len(console.services.sessions) == 0
+
+
 def test_logout_without_the_custom_headers_never_reaches_the_session(console: Console) -> None:
     console.sign_in()
     assert console.client.post("/api/auth/logout").status_code == 403
@@ -579,6 +591,13 @@ def test_an_answer_that_is_not_the_idp_being_down_counts_as_activity(console: Co
     console.client.get("/api/managed/me")
     console.clock.advance(900)
     assert console.client.get("/api/auth/session").status_code == 200
+
+
+def test_the_control_plane_client_is_closed_when_the_application_stops(idp: FakeIdp, clock: FakeClock, static_dir: Path) -> None:
+    with build(idp, clock, static_dir) as console:
+        plane = console.services.plane
+        assert not plane._http.is_closed  # noqa: SLF001
+    assert plane._http.is_closed  # noqa: SLF001
 
 
 # --- health and the SPA ------------------------------------------------------------------------------
