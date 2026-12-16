@@ -657,8 +657,9 @@ def test_only_the_value_1_marks_a_poll(console: Console, value: str) -> None:
 def test_a_mutation_is_never_a_poll(console: Console) -> None:
     console.cp.on("POST", f"/api/v1/deployment-sets/{SET}/echo", 201, {"ok": True})
     console.sign_in()
+    headers = {**console.mutation_headers(), **POLL}  # read the token first: reading it is itself a call of the user's
     console.clock.advance(1000)
-    answer = console.client.post(f"/api/managed/sets/{SET}/echo", content=b"{}", headers={**console.mutation_headers(), **POLL})
+    answer = console.client.post(f"/api/managed/sets/{SET}/echo", content=b"{}", headers=headers)
     assert answer.status_code == 201
     console.clock.advance(900)
     assert console.client.get("/api/auth/session").status_code == 200
