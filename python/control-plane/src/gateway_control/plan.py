@@ -35,7 +35,7 @@ CAPABILITY_MISSING = "CAPABILITY_MISSING"
 MANUAL_HALT = "MANUAL_HALT"
 # Halt reason of a rollout whose cohort was not empty at creation and has no registered member left:
 # no canary can ever vouch for the target, so a person decides (spec §4.3, §4.4).
-COHORT_LOST = "cohort_lost"
+COHORT_LOST = "COHORT_LOST"
 MAX_HALT_REASONS = 200
 
 Key = tuple[int, int, bytes]
@@ -153,7 +153,7 @@ def evaluate(
        promoted once the gate has held for `soak_seconds`.
     4. `cohort_size` is the size of the frozen cohort at creation. When it is above 0 and no member is
        registered any more (every cohort node was deleted or replaced), nothing can vouch for the
-       target: the rollout is halted with `cohort_lost` instead of being promoted after the soak. A
+       target: the rollout is halted with `COHORT_LOST` instead of being promoted after the soak. A
        person can still force-promote it or publish again."""
     if state not in EVALUATED_STATES:
         return Evaluation(state, gate_since)

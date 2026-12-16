@@ -252,11 +252,11 @@ def test_a_cohort_with_no_registered_member_left_is_halted_not_promoted(
     harness.at(400, payments)
     state, gate_since, version, halt_reason, promoted_by, halted_by = rollout(database)
     assert (state, gate_since, version, promoted_by, halted_by) == ("halted", None, 2, None, "system:distributor")
-    assert halt_reason == [{"node_id": None, "code": "cohort_lost", "pointer": ""}]
+    assert halt_reason == [{"node_id": None, "code": "COHORT_LOST", "pointer": ""}]
     [(actor, role, action, result, details)] = audit(database)
     assert (actor, role, action, result) == ("system:distributor", None, "rollout.halt", "ok")
     assert details == {
-        "rollout_id": details["rollout_id"], "generation": 2, "automatic": True, "error_codes": ["cohort_lost"],
+        "rollout_id": details["rollout_id"], "generation": 2, "automatic": True, "error_codes": ["COHORT_LOST"],
         "previous_state": "canary", "state": "halted",
     }  # the audit row drops nulls: no node_id
     assert [(x["reason"], x["from"], x["to"]) for x in logged(capsys, "rollout_state")] == [("cohort_lost", "canary", "halted")]
@@ -662,18 +662,27 @@ def test_a_permanent_nack_from_the_canary_holds_the_others_on_the_baseline(
 
 
 def test_a_distributor_restart_restarts_every_soak(start_distributor: Start, database: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The startup marks every node disconnected (C2 §7.1) and clears every open rollout's gate in the
-    same transaction, so the soak restarts: a `gate_since` of 200 s ago does not survive the start."""
+    """Isolates the startup reset (`reset_gates`, in the same transaction as `disconnect_all`). The cohort
+    node is registered, connected and runs the target, so the cohort is not empty and the gate would hold
+    for ever with the stored `gate_since` of 200 s ago. The monitor's evaluation is disabled (a disconnected
+    node would close the gate there too), so only the reset can clear it. The start must clear it and mark
+    the node disconnected."""
     monkeypatch.setattr(rollout_monitor, "TICK_SECONDS", 3600.0)
+
+    async def no_evaluation(self: RolloutMonitor, set_id: UUID) -> None:
+        return None
+
+    monkeypatch.setattr(RolloutMonitor, "evaluate_set", no_evaluation)
     set_id = insert_set(database, "payments")
     register_node(database, "edge-a", set_id)
     publish_document(database, set_id, doc(1), cohort=("edge-a",))
-    status(database, "edge-a", active=1, result="ack", epoch=1)
+    status(database, "edge-a", active=1, result="ack", epoch=1)  # connected, on the target (generation 1)
     execute(database, "UPDATE rollouts SET gate_since = now() - interval '200 seconds'")
+    assert rows(database, "SELECT gate_since IS NOT NULL FROM rollouts") == [(True,)]
+    assert rows(database, "SELECT connected FROM node_status WHERE node_id = 'edge-a'") == [(True,)]
     start_distributor()
-    wait_until(lambda: rows(database, "SELECT gate_since IS NULL FROM rollouts") == [(True,)])
-    assert rows(database, "SELECT state FROM rollouts") == [("canary",)]
-    assert rows(database, "SELECT connected FROM node_status WHERE node_id = 'edge-a'") == [(False,)]
+    wait_until(lambda: rows(database, "SELECT connected FROM node_status WHERE node_id = 'edge-a'") == [(False,)])
+    assert rows(database, "SELECT gate_since IS NULL, state FROM rollouts") == [(True, "canary")]
 
 
 # --- the loop ends only when it is stopped or cancelled --------------------------------------------

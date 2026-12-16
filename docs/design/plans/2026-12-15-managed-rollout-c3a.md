@@ -56,7 +56,7 @@ The cohort never changes after creation. A `canary` flag changed during an open 
 | `canary` | `blocked` | A cohort node's result for the target is a NACK whose codes are all in {`RESTART_REQUIRED`, `RELOAD_BUSY`, `PREPARE_TIMEOUT`, `NOT_READY`} and include `RESTART_REQUIRED`. | `system:distributor`; log `rollout_state` only. |
 | `blocked` | `canary` | No cohort node's latest result for the target is such a NACK (the restarted node ACKed it). | `system:distributor`; log only. |
 | `canary`, `blocked` | `halted` | A cohort node's result for the target is a NACK with any code outside that set (a permanent NACK; `RESTART_REQUIRED` together with any other permanent code counts as permanent), or a cohort node is `incompatible` for the target. | `system:distributor`; audit `rollout.halt` (`automatic: true`, `node_id`, `error_codes`). |
-| `canary`, `blocked` | `halted` | The cohort was not empty at creation and no member is registered any more (every cohort node was deleted or replaced): halt reason `cohort_lost`. | `system:distributor`; audit `rollout.halt` (`automatic: true`, `error_codes: ["cohort_lost"]`, no `node_id`). |
+| `canary`, `blocked` | `halted` | The cohort was not empty at creation and no member is registered any more (every cohort node was deleted or replaced): halt reason `COHORT_LOST`. | `system:distributor`; audit `rollout.halt` (`automatic: true`, `error_codes: ["COHORT_LOST"]`, no `node_id`). |
 | `canary`, `blocked` | `halted` | `POST …/halt`. | The publisher; audit `rollout.halt`. |
 | `canary` | `promoted` | The gate (§4.4) has held for `soak_seconds`. | `system:distributor`; audit `rollout.promote` (`automatic: true`). |
 | `canary`, `blocked`, `halted` | `promoted` | `POST …/promote` (forced). | The admin; audit `rollout.promote` (`forced: true`). |
@@ -66,7 +66,7 @@ A NACK whose codes are all temporary changes no state: C2's D3 retry runs. `halt
 
 ##### 4.4 Gate and soak
 
-**Cohort members** are the frozen cohort ∩ nodes currently registered in the set. **The gate holds** when every member is connected (C2's rule: `node_status.connected` and `last_seen_at` within 90 s) and its active revision equals `(current epoch, target generation, target content_sha256)`. A rollout whose cohort was empty at creation is never evaluated (it is created `promoted`, §4.2). A rollout whose cohort was not empty but has **no member left** does not hold the gate trivially: no canary ran the target, so the monitor halts it with reason `cohort_lost` (an automatic halt by `system:distributor`, audited like the others) instead of promoting it after the soak; an operator can force-promote it or publish again. The decision is in `plan.evaluate`, which takes the frozen cohort's size (final review I3, owner decision 2026-12-16).
+**Cohort members** are the frozen cohort ∩ nodes currently registered in the set. **The gate holds** when every member is connected (C2's rule: `node_status.connected` and `last_seen_at` within 90 s) and its active revision equals `(current epoch, target generation, target content_sha256)`. A rollout whose cohort was empty at creation is never evaluated (it is created `promoted`, §4.2). A rollout whose cohort was not empty but has **no member left** does not hold the gate trivially: no canary ran the target, so the monitor halts it with reason `COHORT_LOST` (an automatic halt by `system:distributor`, audited like the others) instead of promoting it after the soak; an operator can force-promote it or publish again. The decision is in `plan.evaluate`, which takes the frozen cohort's size (final review I3, owner decision 2026-12-16).
 
 `rollouts.gate_since` is the time the gate last became true, `NULL` while it is false. A cohort node that disconnects, NACKs, or changes its active revision (a fence's new epoch included) sets it back to `NULL`; its next ACK of the target restarts the soak. The distributor promotes when `now − gate_since ≥ soak_seconds`. The distributor's own startup sets `gate_since = NULL` on every open rollout, because it marks every node disconnected (C2 §7.1), so the soak restarts after a distributor restart.
 
@@ -209,7 +209,7 @@ New actions: `revision.rollback`, `rollout.promote`, `rollout.halt`, `deployment
 | Traffic response | 503 `config_stale`. |
 | Readiness reason | `snapshot_stale`. |
 | Startup | exit 1 `CACHE_DIRECTORY_INVALID`; exit 3 `HEALTH_ENDPOINT_UNAVAILABLE`; exit 1 `BOOTSTRAP_INVALID` for new bootstrap fields. |
-| Rollout `halt_reason` | Node NACK codes, `CAPABILITY_MISSING` for an incompatible cohort node, `cohort_lost` and `MANUAL_HALT` (both with `node_id` null). |
+| Rollout `halt_reason` | Node NACK codes, `CAPABILITY_MISSING` for an incompatible cohort node, `COHORT_LOST` and `MANUAL_HALT` (both with `node_id` null). |
 
 ## Plan decisions beyond the spec text
 
@@ -222,8 +222,8 @@ New actions: `revision.rollback`, `rollout.promote`, `rollout.halt`, `deployment
 7. **A rollout row the monitor cannot lock within its `lock_timeout` is skipped**; the change holding it (promote, halt, publish) NOTIFYs, and the tick re-evaluates.
 8. **`promoted_at` and `ended_at` use the database's `now()`; `gate_since` uses the monitor's injected clock**, which is what the soak is measured against.
 9. **Promote and halt check in this order:** 403 (role, from `set_access`), 428/400 (`If-Match`), 404 `rollout_not_found` for a malformed id, 503 `set_busy` (row lock), 404 for an id unknown in this set, 412 `version_conflict`, 409 `rollout_not_open` with `state`.
-10. **Log reasons for `rollout_state`:** `soak_elapsed`, `nack`, `capability_missing`, `restart_required`, `restart_done` from the distributor; `forced` and `manual` from the API. `rollout_created` is logged by the API after commit.
-11. **Halt reasons:** a NACK without codes gives one entry with `code: ""`; `CAPABILITY_MISSING`, `cohort_lost` and `MANUAL_HALT` have `pointer: ""` (and `cohort_lost` and `MANUAL_HALT` `node_id: null`).
+10. **Log reasons for `rollout_state`:** `soak_elapsed`, `nack`, `capability_missing`, `cohort_lost`, `restart_required`, `restart_done` from the distributor; `forced` and `manual` from the API. `rollout_created` is logged by the API after commit.
+11. **Halt reasons:** a NACK without codes gives one entry with `code: ""`; `CAPABILITY_MISSING`, `COHORT_LOST` and `MANUAL_HALT` have `pointer: ""` (and `COHORT_LOST` and `MANUAL_HALT` `node_id: null`).
 12. **Audit details:** on a refused publish, `rollout_mode` is recorded only when the request asked for one; the `ok` row carries the effective mode. A rollback's row has no `rollout_mode` (always `immediate`), and its `draft_version` is the caller's when `reset_draft` is true. A rollback copies `draft_version` from revision g (spec §5 step 5).
 13. **Rollback lives in `publish.py`** (K10) and imports `validate.py` inside the function, because `validate.py` imports `publish.py`.
 14. **`draft_version` rule on rollback** is checked by hand after parsing: 422 `request_invalid` with code `draft_version_rule` and pointer `/draft_version`.
@@ -241,7 +241,7 @@ New actions: `revision.rollback`, `rollout.promote`, `rollout.halt`, `deployment
 26. **Names.** The consumer's `snapshot_for` becomes `plan_for` (returns the `SetPlan`; the caller takes `.desired(node_id)`), C2's `load_current` becomes `load_plan` and `current_keys` becomes `plan_cache.plan_keys` returning `PlanKey`s; spec §9 still uses the C2 names.
 27. **The monitor's clock is a `datetime` callable** (`utc_now`, injected as `clock=`), not `time.time`, because `gate_since` is a `timestamptz`.
 28. **CI wording:** the `rust.yml`/`package.yml` comment becomes "The managed-mode files need PostgreSQL and run in control-plane.yml." C3b's own patches rewrite these same lines; its Task 15 already lists the merged result.
-29. **Final-review decisions (owner, 2026-12-16), applied after Task 12.** (I2) Publish and rollback refuse `no_changes` only when the content AND the policy's `max_stale_seconds` equal the newest revision's; a different limit (set, changed, cleared with `PUT policy null`) produces a new generation with the new limit and the normal rollout, draft and outbox behaviour (`publish.unchanged`). (I3) `plan.evaluate` takes the frozen cohort's size (`cohort_size=`, keyword-only); a non-empty cohort with no registered member left halts with `cohort_lost` (`system:distributor`, audited with `automatic: true`, `error_codes: ["cohort_lost"]`, no `node_id`; log reason `cohort_lost`) instead of promoting after the soak; an empty cohort by design is created `promoted` and never evaluated. (m1) `sessions.TEMPORARY_NACK_CODES` is `plan.TEMPORARY_CODES`. (m2) `load_plan` does not read the baseline of a `promoted` rollout.
+29. **Final-review decisions (owner, 2026-12-16), applied after Task 12.** (I2) Publish and rollback refuse `no_changes` only when the content AND the policy's `max_stale_seconds` equal the newest revision's; a different limit (set, changed, cleared with `PUT policy null`) produces a new generation with the new limit and the normal rollout, draft and outbox behaviour (`publish.unchanged`). (I3) `plan.evaluate` takes the frozen cohort's size (`cohort_size=`, keyword-only); a non-empty cohort with no registered member left halts with `COHORT_LOST` (`system:distributor`, audited with `automatic: true`, `error_codes: ["COHORT_LOST"]`, no `node_id`; log reason `cohort_lost`, lowercase like the other log reasons) instead of promoting after the soak; an empty cohort by design is created `promoted` and never evaluated. (m1) `sessions.TEMPORARY_NACK_CODES` is `plan.TEMPORARY_CODES`. (m2) `load_plan` does not read the baseline of a `promoted` rollout.
 
 ## Interface C3b expects (its "Interface expected from C3a")
 
@@ -776,7 +776,7 @@ Spec §3, §4.2–§4.5, §2.3. No I/O: the cohort and mode at creation, the des
 **Interfaces:**
 - Consumes: Nothing new (standard library only).
 - Produces:
-  - `STATES`, `OPEN_STATES`, `EVALUATED_STATES = {canary, blocked}`, `PROMOTABLE_STATES`, `HALTABLE_STATES`, `TRANSITIONS: dict[str, frozenset[str]]`, `TEMPORARY_CODES`, `RESTART_REQUIRED`, `CAPABILITY_MISSING`, `MANUAL_HALT`, `COHORT_LOST = "cohort_lost"`, `MAX_HALT_REASONS = 200`, `Key = tuple[int, int, bytes]`, `NackClass = Literal['temporary', 'blocking', 'permanent']`.
+  - `STATES`, `OPEN_STATES`, `EVALUATED_STATES = {canary, blocked}`, `PROMOTABLE_STATES`, `HALTABLE_STATES`, `TRANSITIONS: dict[str, frozenset[str]]`, `TEMPORARY_CODES`, `RESTART_REQUIRED`, `CAPABILITY_MISSING`, `MANUAL_HALT`, `COHORT_LOST = "COHORT_LOST"`, `MAX_HALT_REASONS = 200`, `Key = tuple[int, int, bytes]`, `NackClass = Literal['temporary', 'blocking', 'permanent']`.
   - `can_transition(current: str, new: str) -> bool`; `create(requested_mode: str, canary_nodes, open_cohort, registered) -> Creation(mode, state, cohort: tuple[str, ...])`.
   - `RolloutView(state, target_generation, baseline_generation: int | None, cohort: frozenset[str])`; `desired_generation(rollout: RolloutView | None, node_id: str) -> int | None`.
   - `classify(codes: Sequence[str]) -> NackClass`; `missing_capabilities(required, capabilities, payload_formats, payload_format: str) -> list[str]`.
@@ -1038,7 +1038,7 @@ TEMPORARY_CODES = frozenset({"RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"})
 RESTART_REQUIRED = "RESTART_REQUIRED"
 CAPABILITY_MISSING = "CAPABILITY_MISSING"
 MANUAL_HALT = "MANUAL_HALT"
-COHORT_LOST = "cohort_lost"  # final review I3: a non-empty cohort with no registered member left
+COHORT_LOST = "COHORT_LOST"  # final review I3: a non-empty cohort with no registered member left
 MAX_HALT_REASONS = 200
 
 Key = tuple[int, int, bytes]
@@ -1151,7 +1151,7 @@ def evaluate(
        is when it last became true (kept while it holds, None while it does not). With no member and
        `cohort_size` 0 the gate holds trivially. The rollout is promoted once the gate has held for
        `soak_seconds`.
-    4. `cohort_size` > 0 and no member left: halted with `cohort_lost` (final review I3)."""
+    4. `cohort_size` > 0 and no member left: halted with `COHORT_LOST` (final review I3)."""
     if state not in EVALUATED_STATES:
         return Evaluation(state, gate_since)
     ordered = sorted(members, key=lambda m: m.node_id)

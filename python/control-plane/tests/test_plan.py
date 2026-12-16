@@ -145,9 +145,9 @@ def test_a_cohort_with_no_registered_member_left_halts_instead_of_promoting(stat
     ran the target, so even a soak that has long elapsed halts (a clock-free decision: `now` is far past)."""
     lost = evaluate(state, gate_since, 300, TARGET, [], T0 + timedelta(days=1), cohort_size=2)
     assert (lost.state, lost.gate_since) == ("halted", None)
-    assert lost.halt_reason == ({"node_id": None, "code": "cohort_lost", "pointer": ""},)
-    assert (lost.offender, lost.error_codes) == (None, ("cohort_lost",))
-    assert plan.COHORT_LOST == "cohort_lost"
+    assert lost.halt_reason == ({"node_id": None, "code": "COHORT_LOST", "pointer": ""},)
+    assert (lost.offender, lost.error_codes) == (None, ("COHORT_LOST",))
+    assert plan.COHORT_LOST == "COHORT_LOST"
     # One member left (the other was deleted): the gate is that member's alone.
     survivor = evaluate(state, gate_since, 300, TARGET, [member()], T0 + timedelta(days=1), cohort_size=2)
     assert survivor.state != "halted"

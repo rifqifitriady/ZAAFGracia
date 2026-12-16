@@ -445,7 +445,7 @@ is open (`canary`, `blocked` or `halted`).
   audited as `rollout.halt` by `system:distributor`). So does a cohort that has **no registered
   member left**: when every canary node of a rollout was deleted or replaced under a new node id
   (a new id is not in the frozen cohort), no canary ever ran the target, so the rollout is halted
-  with `cohort_lost` (`node_id` null) instead of being promoted after the soak. Force-promote it
+  with `COHORT_LOST` (`node_id` null) instead of being promoted after the soak. Force-promote it
   with `POST …/promote` if that is what you want, or publish again. A set with no canary node is
   created `promoted` and is not affected. A NACK with `RESTART_REQUIRED` and only
   temporary codes blocks it until the node restarts and ACKs; temporary NACKs are resent (C2) and
