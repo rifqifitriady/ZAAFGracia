@@ -3,8 +3,17 @@ syntax = "proto3";
 package gateway.plugin.v1;
 
 // BEFORE_UPSTREAM only for M2. Body and credentials are absent by default.
+//
+// C4 contract (additive within v1; field numbers and existing values never
+// change). The gateway is the only client and the plugin server the only
+// server; both talk over a Unix domain socket. Errors travel as gRPC status
+// codes, never as a message body, and the gateway never logs or forwards a
+// gRPC status message from the plugin.
 service PluginService {
   rpc Execute(ExecuteRequest) returns (ExecuteResponse);
+  // Verifies the server at start, at reload and while a circuit is open. It
+  // carries no request data and is the only call made outside a user request.
+  rpc Describe(DescribeRequest) returns (DescribeResponse);
 }
 
 enum Phase {
@@ -18,6 +27,7 @@ message Header {
 }
 
 message ExecuteRequest {
+  // `gateway.python/v1`.
   string sdk_version = 1;
   string request_id = 2;
   string route_id = 3;
@@ -25,10 +35,15 @@ message ExecuteRequest {
   Phase phase = 5;
   string method = 6;
   // Path only, without raw query string; bounded and normalized by gateway.
+  // The effective path, at most 4096 bytes.
   string path = 7;
+  // Only the binding's `input_headers`: names lowercase, a repeated header
+  // keeps every value in order, values that are not visible ASCII are omitted.
   repeated Header allowed_headers = 8;
+  // The binding's `config` as compact JSON, at most 8 KiB.
   bytes plugin_config_json = 9;
-  // Remaining local budget; enforce an RPC deadline as well.
+  // Remaining local budget; enforce an RPC deadline as well. The RPC deadline
+  // less 1 ms.
   uint32 remaining_timeout_ms = 10;
 }
 
@@ -36,6 +51,8 @@ enum MutationOperation {
   MUTATION_OPERATION_UNSPECIFIED = 0;
   MUTATION_OPERATION_SET = 1;
   MUTATION_OPERATION_REMOVE = 2;
+  // Adds one value after the existing ones, as Lua's `append`.
+  MUTATION_OPERATION_APPEND = 3;
 }
 
 message HeaderMutation {
@@ -48,6 +65,10 @@ message ContinueAction {
   repeated HeaderMutation request_header_mutations = 1;
 }
 
+// Accepted only for a binding with `allow_reject: true`. `http_status` is
+// 400-499, `body` at most 4096 bytes, at most 8 `headers` whose names are
+// `content-type` (value `text/plain; charset=utf-8`, `application/json` or
+// `application/problem+json`), `retry-after` or `www-authenticate`.
 message RejectAction {
   uint32 http_status = 1;
   bytes body = 2;
@@ -59,4 +80,25 @@ message ExecuteResponse {
     ContinueAction continue_action = 1;
     RejectAction reject_action = 2;
   }
+}
+
+message DescribeRequest {}
+
+message PluginInfo {
+  // The plugin's name inside the server (its bundle id).
+  string name = 1;
+  string version = 2;
+  // `gateway.python/v1`.
+  string sdk_version = 3;
+  // The JSON Schema subset of `gateway-lua/src/schema.rs` that the binding's
+  // `config` must satisfy.
+  bytes config_schema_json = 4;
+  repeated Phase hooks = 5;
+}
+
+message DescribeResponse {
+  // `gateway.plugin/v1`.
+  string protocol_version = 1;
+  string server_version = 2;
+  repeated PluginInfo plugins = 3;
 }

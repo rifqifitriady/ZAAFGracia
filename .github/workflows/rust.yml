@@ -80,9 +80,9 @@ jobs:
       - name: Generated Rust proto code is current
         run: |
           cargo "+$RUST_TOOLCHAIN" run --locked -p proto-gen
-          git diff --exit-code -- crates/gateway-distribution/src/proto
+          git diff --exit-code -- crates/gateway-distribution/src/proto crates/gateway-runtime/src/proto
           # New files are invisible to git diff.
-          untracked="$(git status --porcelain --untracked-files=all -- crates/gateway-distribution/src/proto)"
+          untracked="$(git status --porcelain --untracked-files=all -- crates/gateway-distribution/src/proto crates/gateway-runtime/src/proto)"
           if [ -n "$untracked" ]; then
             echo "proto-gen wrote files that are not checked in:" >&2
             echo "$untracked" >&2

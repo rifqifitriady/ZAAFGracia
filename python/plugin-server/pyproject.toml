@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gateway-plugin-server"
+version = "0.2.0"
+description = "ZAAF Gracia optional external Python plugin server and SDK (UDS, BEFORE_UPSTREAM)"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "GPL-3.0-only"
+dependencies = [
+  "grpcio==1.85.4",
+  "protobuf==7.36.2",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest==9.2.0",
+]
+# Only to regenerate src/gateway_plugin_server/proto (scripts/gen_proto.sh); never imported at runtime.
+codegen = [
+  "grpcio-tools==1.85.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+filterwarnings = ["error"]
