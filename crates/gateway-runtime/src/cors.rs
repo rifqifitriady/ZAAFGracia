@@ -97,8 +97,15 @@ fn strip_access_control(response: &mut ResponseHeader) {
 
 /// Merges the comma-separated `names` into `Vary`: each one missing
 /// (compared case-insensitively) is appended to the existing value, which
-/// is never replaced; `Vary: *` is left alone.
+/// is never replaced; `Vary: *` is left alone. A `Vary` line the gateway
+/// cannot read (bytes outside visible ASCII) is kept as the upstream sent
+/// it, and the missing names go in a line of their own.
 pub(crate) fn merge_vary(response: &mut ResponseHeader, names: &str) -> Result<()> {
+    let unreadable = response
+        .headers
+        .get_all("vary")
+        .iter()
+        .any(|v| v.to_str().is_err());
     let existing: Vec<String> = response
         .headers
         .get_all("vary")
@@ -118,6 +125,11 @@ pub(crate) fn merge_vary(response: &mut ResponseHeader, names: &str) -> Result<(
         .collect();
     if missing.is_empty() {
         return Ok(());
+    }
+    if unreadable {
+        return response
+            .append_header("vary", missing.join(", "))
+            .map(|_| ());
     }
     let merged = existing
         .iter()
@@ -183,6 +195,32 @@ mod tests {
         let mut r = response(403, &[("vary", "Origin")]);
         merge_vary(&mut r, PREFLIGHT_VARY).unwrap();
         assert_eq!(get(&r, "vary"), [PREFLIGHT_VARY]);
+    }
+
+    #[test]
+    fn an_unreadable_vary_line_is_kept_and_ours_is_added_beside_it() {
+        let mut r = response(200, &[("vary", "accept")]);
+        r.append_header("vary", &b"x-\xffbad"[..]).unwrap();
+        merge_vary(&mut r, "Origin").unwrap();
+        let lines: Vec<Vec<u8>> = r
+            .headers
+            .get_all("vary")
+            .iter()
+            .map(|v| v.as_bytes().to_vec())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                b"accept".to_vec(),
+                b"x-\xffbad".to_vec(),
+                b"Origin".to_vec()
+            ]
+        );
+        // Already named on a readable line: nothing is added.
+        let mut r = response(200, &[("vary", "origin")]);
+        r.append_header("vary", &b"\xff"[..]).unwrap();
+        merge_vary(&mut r, "Origin").unwrap();
+        assert_eq!(r.headers.get_all("vary").iter().count(), 2);
     }
 
     #[test]

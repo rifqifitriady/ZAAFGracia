@@ -495,6 +495,12 @@ impl ProxyHttp for GatewayProxy {
         {
             health::report(&*self.telemetry, &state, &transition);
         }
+        // Route filters (§5.5): the response header modifier, before the
+        // CORS step in `response_filter` so it cannot undo it (it may not
+        // name `access-control-*`).
+        if let Some(index) = ctx.route_index {
+            rewrite::apply_response(&ctx.snapshot.config().routes[index], upstream_response)?;
+        }
         Ok(())
     }
 

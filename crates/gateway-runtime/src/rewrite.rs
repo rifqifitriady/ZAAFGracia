@@ -6,7 +6,7 @@
 //! see the original.
 
 use gateway_config::{CompiledRoute, Effective, Operations};
-use pingora::http::RequestHeader;
+use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::{Error, ErrorType, Result};
 
 /// The path, query and host the upstream is sent. Only built for a route
@@ -107,6 +107,36 @@ pub(crate) fn apply(
         // Pingora builds the upstream URI authority (h1 and h2 alike) from
         // `Host` after this callback.
         upstream.insert_header("host", host.as_str())?;
+    }
+    Ok(())
+}
+
+/// Applies the route's response header modifier to the upstream's final
+/// response head (status 101 or at least 200): `remove` and `set` delete
+/// every line of the name, `set` then adds one and `add` appends one.
+/// Interim 1xx heads are left alone, and so is everything the gateway
+/// generates itself (this runs only on a head the upstream sent). The body
+/// is never touched.
+pub(crate) fn apply_response(route: &CompiledRoute, response: &mut ResponseHeader) -> Result<()> {
+    let Some(operations) = route
+        .filters
+        .as_ref()
+        .and_then(|filters| filters.response_headers.as_ref())
+    else {
+        return Ok(());
+    };
+    let status = response.status.as_u16();
+    if status != 101 && status < 200 {
+        return Ok(());
+    }
+    for name in &operations.remove {
+        response.remove_header(name.as_str());
+    }
+    for (name, value) in &operations.set {
+        response.insert_header(name.clone(), value.as_str())?;
+    }
+    for (name, value) in &operations.add {
+        response.append_header(name.clone(), value.as_str())?;
     }
     Ok(())
 }
@@ -291,5 +321,88 @@ mod tests {
             assert_eq!(upstream.uri.query(), expected.split_once('?').map(|q| q.1));
             assert!(upstream.uri.authority().is_none() && upstream.uri.scheme().is_none());
         }
+    }
+
+    fn response(status: u16, headers: &[(&str, &str)]) -> ResponseHeader {
+        let mut response = ResponseHeader::build(status, None).unwrap();
+        for (name, value) in headers {
+            response.append_header(name.to_string(), *value).unwrap();
+        }
+        response
+    }
+
+    fn response_values(response: &ResponseHeader, name: &str) -> Vec<String> {
+        response
+            .headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn with_response_filter() -> CompiledConfig {
+        let mut doc = versioning();
+        doc["spec"]["routes"][3]["filters"] = json!([
+            { "type": "response_header_modifier",
+              "set": [{ "name": "cache-control", "value": "private" }],
+              "add": [{ "name": "vary", "value": "accept" }],
+              "remove": ["server", "x-multi"] }
+        ]);
+        compile(&doc)
+    }
+
+    #[test]
+    fn the_response_modifier_changes_final_heads_only() {
+        let config = with_response_filter();
+        let (default, _) = route(&config, "orders-default");
+        let upstream = [
+            ("cache-control", "no-cache"),
+            ("cache-control", "max-age=1"),
+            ("vary", "origin"),
+            ("server", "py"),
+            ("x-multi", "1"),
+            ("x-multi", "2"),
+            ("x-keep", "k"),
+        ];
+        for status in [200, 204, 404, 502, 101] {
+            let mut head = response(status, &upstream);
+            apply_response(default, &mut head).unwrap();
+            assert_eq!(
+                response_values(&head, "cache-control"),
+                ["private"],
+                "{status}"
+            );
+            assert_eq!(
+                response_values(&head, "vary"),
+                ["origin", "accept"],
+                "{status}"
+            );
+            assert!(response_values(&head, "server").is_empty(), "{status}");
+            assert!(response_values(&head, "x-multi").is_empty(), "{status}");
+            assert_eq!(response_values(&head, "x-keep"), ["k"], "{status}");
+        }
+        for status in [100, 102, 103] {
+            let mut head = response(status, &upstream);
+            apply_response(default, &mut head).unwrap();
+            assert_eq!(
+                response_values(&head, "cache-control"),
+                ["no-cache", "max-age=1"],
+                "{status}"
+            );
+            assert_eq!(response_values(&head, "server"), ["py"], "{status}");
+        }
+    }
+
+    #[test]
+    fn a_route_without_a_response_modifier_leaves_the_head_alone() {
+        let config = compile(&versioning());
+        let (default, _) = route(&config, "orders-default");
+        let mut head = response(200, &[("server", "py")]);
+        apply_response(default, &mut head).unwrap();
+        assert_eq!(response_values(&head, "server"), ["py"]);
+        // Only the response modifier counts: a request-side filter does nothing here.
+        let (v2, _) = route(&config, "orders-v2-header");
+        apply_response(v2, &mut head).unwrap();
+        assert_eq!(response_values(&head, "server"), ["py"]);
     }
 }

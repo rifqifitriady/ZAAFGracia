@@ -1,4 +1,4 @@
-"""Route `filters`: URL rewrite, query and request header modifiers
+"""Route `filters`: URL rewrite, query, request and response header modifiers
 (E1b, spec sections 5 and 7, FR-29). The echo upstream reports the raw
 request target and every header it received, and answers with a few headers
 of its own (`x-upstream`, two `x-multi-resp` lines, `server`)."""
@@ -8,11 +8,13 @@ from __future__ import annotations
 import copy
 import socket
 import threading
+import time
 
 import httpx
 
-from conftest import backend, make_config
+from conftest import STREAM_TIMEOUTS, backend, make_config
 from test_client_ip import log_line, send, upstream_values
+from test_cors import APP, WEB
 from test_ip_access import reload_to
 from test_policy import jwks, jwt_policy, signing_key, trust, wait_for  # noqa: F401
 
@@ -304,3 +306,78 @@ def test_routes_without_filters_are_unchanged(start_gateway, echo, port):
     line = log_line(gw, "/api/plain/%2F")
     assert not [name for name in REWRITE_FIELDS if name in line]
 
+
+def test_response_header_modifier(start_gateway, echo, port):
+    filters = [{
+        "type": "response_header_modifier",
+        "set": [{"name": "x-upstream", "value": "edge"}, {"name": "cache-control", "value": "private"}],
+        "add": [{"name": "x-multi-resp", "value": "three"}],
+        "remove": ["server"],
+    }]
+    config = filters_config(port, echo().address, filters, limits={"max_body_bytes": 1024})
+    gw = start_gateway(config)
+    r = send(gw, "/api/r")
+    assert r.status_code == 200 and r.json()["path"] == "/api/r"
+    assert r.headers.get_list("x-upstream") == ["edge"]
+    assert r.headers.get_list("x-multi-resp") == ["one", "two", "three"]
+    assert r.headers.get_list("cache-control") == ["private"]
+    assert "server" not in r.headers
+    assert r.headers["content-type"] == "application/json"
+    # The gateway's own answers are not the upstream's: no response modifier applies.
+    with httpx.Client(timeout=10) as c:
+        refused = c.post(f"{gw.url}/api/big", headers={"host": "api.localhost"}, content=b"x" * 2048)
+    assert refused.status_code == 413
+    assert refused.headers["cache-control"] == "no-store"
+    assert "x-multi-resp" not in refused.headers
+    assert send(gw, "/nowhere").status_code == 404
+    # No rewrite log fields: a response modifier is not a url_rewrite.
+    assert not [name for name in REWRITE_FIELDS if name in log_line(gw, "/api/r")]
+
+
+def test_response_modifier_and_cors_share_vary(start_gateway, echo, port):
+    config = filters_config(port, echo().address, [{
+        "type": "response_header_modifier",
+        "add": [{"name": "vary", "value": "accept"}],
+        "set": [{"name": "x-edge", "value": "1"}],
+    }])
+    config["spec"]["policies"] = [WEB]
+    config["spec"]["routes"][0]["policy_ids"] = ["web"]
+    gw = start_gateway(config)
+    r = send(gw, "/api/v", [("origin", APP)])
+    assert r.status_code == 200
+    # The modifier ran first; the CORS step then merged `Origin` into its line.
+    assert r.headers.get_list("vary") == ["accept, Origin"]
+    assert r.headers["access-control-allow-origin"] == APP
+    assert r.headers["x-edge"] == "1"
+
+
+def test_response_modifier_keeps_sse_and_chunked_streaming(start_gateway, echo, port):
+    filters = [{"type": "response_header_modifier", "set": [{"name": "x-edge", "value": "yes"}], "remove": ["cache-control"]}]
+    gw = start_gateway(filters_config(port, echo().address, filters, timeouts=STREAM_TIMEOUTS))
+    received = b""
+    first_at = None
+    started = time.monotonic()
+    with httpx.Client(timeout=10) as c, c.stream(
+        "GET", f"{gw.url}/api/events", headers={"host": "api.localhost", "accept": "text/event-stream"}
+    ) as r:
+        assert r.status_code == 200
+        assert r.headers["x-edge"] == "yes" and "cache-control" not in r.headers
+        assert r.headers["transfer-encoding"] == "chunked"
+        for chunk in r.iter_raw():
+            received += chunk
+            if first_at is None and b"data: one" in received:
+                first_at = time.monotonic() - started
+    # The first event reaches the client before the upstream's first 1.2 s pause ends.
+    assert first_at is not None and first_at < 1.0, first_at
+    assert received == b"data: one\n\ndata: two\n\ndata: three\n\n"
+
+    drip = []
+    started = time.monotonic()
+    with httpx.Client(timeout=10) as c, c.stream(
+        "GET", f"{gw.url}/api/drip?chunks=3&gap_ms=500", headers={"host": "api.localhost"}
+    ) as r:
+        assert r.headers["x-edge"] == "yes"
+        for chunk in r.iter_raw():
+            drip.append((time.monotonic() - started, chunk))
+    assert b"".join(c for _, c in drip) == b"chunk-0\nchunk-1\nchunk-2\n"
+    assert drip[0][0] < 0.4 and drip[-1][0] >= 0.9, drip
