@@ -89,8 +89,8 @@ export interface ExplainMatch {
         reason: 'origin_not_allowed' | 'method_not_allowed' | 'headers_not_allowed';
       };
   /**
-   * Present when the route has `filters` (E1b) and the request is not a CORS preflight: what the
-   * upstream would receive. Targets include the query; `effective_host` is null when the Host is kept.
+   * Present when the route has `filters` (E1b), the request is not a CORS preflight and the proxy
+   * would not refuse it (a dot segment, or a target it cannot forward): what the upstream would receive. Targets include the query; `effective_host` is null when the Host is kept.
    */
   rewrite?: {
     original_target: string;
