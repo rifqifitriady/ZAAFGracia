@@ -126,6 +126,22 @@ def test_idle_boundary_is_exact_and_get_marks_the_session_used(clock: FakeClock)
     assert sessions.get(session.id) is None
 
 
+def test_a_lookup_can_leave_the_idle_timer_alone_and_touch_marks_activity_later(clock: FakeClock) -> None:
+    sessions = store(clock, idle_seconds=100, absolute_seconds=10_000)
+    session = sessions.create(IDENTITY, tokens(clock))
+    created = session.last_seen
+    clock.advance(60)
+    assert sessions.get(session.id, touch=False) is session and session.last_seen == created
+    clock.advance(40)  # 100 s since the last real activity: over, whatever the lookups did
+    assert sessions.get(session.id, touch=False) is None
+    other = sessions.create(IDENTITY, tokens(clock))
+    clock.advance(60)
+    sessions.touch(other)
+    assert other.last_seen == clock()
+    clock.advance(99)
+    assert sessions.get(other.id) is other
+
+
 def test_absolute_boundary_is_exact_even_for_an_active_session(clock: FakeClock) -> None:
     sessions = store(clock, idle_seconds=2000, absolute_seconds=3600)
     session = sessions.create(IDENTITY, tokens(clock))

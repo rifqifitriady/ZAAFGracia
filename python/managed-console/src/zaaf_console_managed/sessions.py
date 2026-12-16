@@ -89,8 +89,9 @@ class SessionStore:
         self._sessions[session.id] = session
         return session
 
-    def get(self, session_id: str) -> Session | None:
-        """The live session, marked as used; an expired one is removed and None returned."""
+    def get(self, session_id: str, *, touch: bool = True) -> Session | None:
+        """The live session, marked as used unless `touch` is False (the caller then decides, with
+        `touch()`, whether the request counted as activity); an expired one is removed and None returned."""
         session = self._sessions.get(session_id)
         if session is None:
             return None
@@ -98,8 +99,13 @@ class SessionStore:
         if self._expired(session, now):
             del self._sessions[session_id]
             return None
-        session.last_seen = now
+        if touch:
+            session.last_seen = now
         return session
+
+    def touch(self, session: Session) -> None:
+        """Marks the session as used now (it restarts the idle timer, never the absolute one)."""
+        session.last_seen = self._clock()
 
     def delete(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)
