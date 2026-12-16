@@ -168,6 +168,34 @@ describe('route editor', () => {
       expect(within(step).getByText('Available only when every match of this route is PathPrefix.')).toBeInTheDocument();
     });
 
+    it('flags a prefix rewrite that is still selected after a match becomes Exact', async () => {
+      const { user } = renderApp('/routes/echo-route/edit');
+      const step = await filtersStep();
+      await user.click(within(step).getByRole('checkbox', { name: 'Rewrite the URL sent upstream' }));
+      await user.selectOptions(within(step).getByLabelText('Path'), 'prefix');
+      expect(within(step).queryByText(/needs every match of this route to be PathPrefix/)).not.toBeInTheDocument();
+      await user.selectOptions(screen.getByLabelText('Path match type'), 'Exact');
+      expect(within(step).getByLabelText('Path')).toBeInvalid();
+      expect(
+        within(step).getByText(
+          'Replace matched prefix needs every match of this route to be PathPrefix. Choose another path option or change the match type.',
+        ),
+      ).toBeInTheDocument();
+      // Choosing another option clears it.
+      await user.selectOptions(within(step).getByLabelText('Path'), 'full');
+      expect(within(step).getByLabelText('Path')).toBeValid();
+    });
+
+    it('keeps the preview empty until the replacement is a path', async () => {
+      const { user } = renderApp('/routes/echo-route/edit');
+      const step = await filtersStep();
+      await user.click(within(step).getByRole('checkbox', { name: 'Rewrite the URL sent upstream' }));
+      await user.selectOptions(within(step).getByLabelText('Path'), 'full');
+      expect(within(step).queryByText(/→/)).not.toBeInTheDocument();
+      await user.type(within(step).getByLabelText('With'), '/health');
+      expect(within(step).getByText('GET /api/example → /health')).toBeInTheDocument();
+    });
+
     it('adds and removes rows, refuses protected names and stops at 16 changes', async () => {
       const { user } = renderApp('/routes/echo-route/edit');
       const step = await filtersStep();

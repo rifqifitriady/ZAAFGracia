@@ -159,6 +159,7 @@ export const strings = {
     filterRequestHeaders: 'Changes request headers',
     filterResponseHeaders: 'Changes response headers',
     filterQuery: 'Changes the query',
+    filterOther: 'Has a filter the console cannot describe',
   },
 
   routeFilters: {
@@ -167,11 +168,12 @@ export const strings = {
     keepPath: 'Keep path',
     replacePrefix: 'Replace matched prefix',
     replaceFull: 'Replace full path',
+    prefixOnExactIssue:
+      'Replace matched prefix needs every match of this route to be PathPrefix. Choose another path option or change the match type.',
     prefixNeedsPrefixMatches: 'Available only when every match of this route is PathPrefix.',
     pathValue: 'With',
     hostname: 'Upstream host',
     hostnameHelp: 'Replaces the Host header and the upstream authority. Leave empty to keep the request host.',
-    previewLabel: 'Example',
     requestHeaders: 'Request headers',
     responseHeaders: 'Response headers',
     query: 'Query parameters',

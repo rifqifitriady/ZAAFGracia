@@ -35,6 +35,8 @@ function filterFacts(route: Route): string[] {
     if (filter.type === 'request_header_modifier') return [s.filterRequestHeaders];
     if (filter.type === 'response_header_modifier') return [s.filterResponseHeaders];
     if (filter.type === 'request_query_modifier') return [s.filterQuery];
+    // A filter the console does not know, or a rewrite that sets nothing, still gets a line.
+    if (filter.type !== 'url_rewrite') return [s.filterOther];
     const facts: string[] = [];
     const path = filter.path;
     if (path?.type === 'replace_prefix_match') {
@@ -43,7 +45,7 @@ function filterFacts(route: Route): string[] {
       facts.push(s.filterRewritesPath(path.value));
     }
     if (filter.hostname) facts.push(s.filterRewritesHost(filter.hostname));
-    return facts;
+    return facts.length > 0 ? facts : [s.filterOther];
   });
 }
 
@@ -120,8 +122,8 @@ export function RouteInspector({ route }: { route: Route | undefined }) {
         </Step>
         {route.filters && route.filters.length > 0 && (
           <Step label={strings.routes.filters}>
-            {filterFacts(route).map((fact) => (
-              <span key={fact}>{fact}</span>
+            {filterFacts(route).map((fact, i) => (
+              <span key={`${i}-${fact}`}>{fact}</span>
             ))}
           </Step>
         )}

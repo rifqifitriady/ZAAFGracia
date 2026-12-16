@@ -1,6 +1,10 @@
 import { screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import type { Route } from '../../contract/native-config';
+import { loadExampleConfig } from '../../draft/example';
 import { renderApp } from '../../test/renderApp';
+import { renderWithDraft } from '../../test/renderWithDraft';
+import { RouteInspector } from './RouteInspector';
 
 describe('API Routes', () => {
   it('lists the example route and filters by search and method', async () => {
@@ -36,6 +40,27 @@ describe('API Routes', () => {
     const inspector = await screen.findByRole('complementary', { name: 'echo-route' });
     expect(within(inspector).getByText('Filters')).toBeInTheDocument();
     expect(within(inspector).getByText('Rewrites the upstream host to orders.internal')).toBeInTheDocument();
+  });
+
+  it('still names a filter it cannot describe, so the Filters step is never empty', async () => {
+    const config = loadExampleConfig();
+    const route = config.spec.routes[0]!;
+    const draft = {
+      ...config,
+      spec: {
+        ...config.spec,
+        routes: [
+          {
+            ...route,
+            filters: [{ type: 'url_rewrite' }, { type: 'future_filter' }],
+          } as unknown as Route,
+          ...config.spec.routes.slice(1),
+        ],
+      },
+    };
+    renderWithDraft(<RouteInspector route={draft.spec.routes[0]} />, draft);
+    const facts = await screen.findAllByText('Has a filter the console cannot describe');
+    expect(facts).toHaveLength(2);
   });
 
   it('asks before deleting a route and shows the empty state afterwards', async () => {

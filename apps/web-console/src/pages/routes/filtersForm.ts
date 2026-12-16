@@ -157,6 +157,8 @@ export function effectiveTarget(match: PathMatch, mode: PathMode, value: string,
 /** The example line under the rewrite inputs, or `null` when the path is kept. */
 export function rewritePreview(form: FiltersForm, match: PathMatch): string | null {
   if (!form.rewrite || form.pathMode === 'keep') return null;
+  // An empty or relative target is not a rewrite the gateway accepts, so there is nothing to preview yet.
+  if (!form.pathValue.startsWith('/')) return null;
   const trimmed = match.value.replace(/\/+$/, '');
   const example = match.type === 'Exact' ? match.value : `${trimmed}/example`;
   return `GET ${example} → ${effectiveTarget(match, form.pathMode, form.pathValue, example)}`;

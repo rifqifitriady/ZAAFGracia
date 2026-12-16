@@ -51,6 +51,12 @@ export function FiltersFieldset({ form, onChange, match, anyExact, placed }: Pro
   const fieldIssues = (target: FilterField): SchemaIssue[] =>
     placed.filter((p) => sameTarget(p.target, target)).map((p) => p.issue);
   const setRows = (table: TableName, rows: ChangeRow[]) => onChange({ ...form, [table]: rows });
+  // A prefix rewrite chosen before a match became Exact stays selected; only the Rust check refuses it,
+  // so the console says so here. Like the other filter checks it flags and never blocks saving a draft.
+  const prefixOnExact = anyExact && form.pathMode === 'prefix';
+  const modeIssues: SchemaIssue[] = prefixOnExact
+    ? [{ code: 'console.prefix_on_exact', pointer: '', message: t.prefixOnExactIssue }]
+    : [];
   const hostnameIssues = fieldIssues({ field: 'hostname' });
   const pathIssues = [...fieldIssues({ field: 'pathValue' }), ...fieldIssues({ field: 'pathMode' })];
 
@@ -80,7 +86,12 @@ export function FiltersFieldset({ form, onChange, match, anyExact, placed }: Pro
                   id="filter-path-mode"
                   className={f.select}
                   value={form.pathMode}
-                  aria-describedby={anyExact ? 'filter-path-mode-help' : undefined}
+                  aria-invalid={prefixOnExact}
+                  aria-describedby={
+                    [anyExact ? 'filter-path-mode-help' : '', prefixOnExact ? 'filter-path-mode-issues' : '']
+                      .filter(Boolean)
+                      .join(' ') || undefined
+                  }
                   onChange={(e) => onChange({ ...form, pathMode: e.target.value as FiltersForm['pathMode'] })}
                 >
                   <option value="keep">{t.keepPath}</option>
@@ -94,6 +105,7 @@ export function FiltersFieldset({ form, onChange, match, anyExact, placed }: Pro
                     {t.prefixNeedsPrefixMatches}
                   </span>
                 )}
+                <FieldIssues id="filter-path-mode-issues" issues={modeIssues} />
               </div>
               <div className={f.field}>
                 <label className={f.label} htmlFor="filter-path-value">
@@ -133,13 +145,12 @@ export function FiltersFieldset({ form, onChange, match, anyExact, placed }: Pro
             {fieldIssues({ field: 'rewrite' }).length > 0 && (
               <FieldIssues id="filter-rewrite-issues" issues={fieldIssues({ field: 'rewrite' })} />
             )}
-            {preview && (
-              <p className={styles.preview} aria-live="polite">
-                <span className="mono">{preview}</span>
-              </p>
-            )}
           </>
         )}
+        {/* Always mounted so a screen reader announces the first preview as well as later ones. */}
+        <p className={styles.preview} aria-live="polite">
+          {form.rewrite && preview && <span className="mono">{preview}</span>}
+        </p>
       </div>
 
       {TABLES.map(({ table, title, empty }) => {

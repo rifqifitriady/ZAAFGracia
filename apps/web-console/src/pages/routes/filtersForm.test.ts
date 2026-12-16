@@ -53,6 +53,14 @@ describe('rewritePreview', () => {
     );
   });
 
+  it('has nothing to show while the value is empty or does not start with a slash', () => {
+    for (const pathMode of ['prefix', 'full'] as const) {
+      for (const pathValue of ['', 'orders']) {
+        expect(rewritePreview({ ...base(), rewrite: true, pathMode, pathValue }, { type: 'PathPrefix', value: '/v1' })).toBeNull();
+      }
+    }
+  });
+
   it('has nothing to show without a path rewrite', () => {
     expect(rewritePreview(base(), { type: 'PathPrefix', value: '/v1' })).toBeNull();
     expect(rewritePreview({ ...base(), rewrite: true, pathMode: 'keep' }, { type: 'PathPrefix', value: '/v1' })).toBeNull();
