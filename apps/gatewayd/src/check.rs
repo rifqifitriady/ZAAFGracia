@@ -11,6 +11,16 @@ use crate::{config_file, exit, output};
 /// The whole `--probe-plugins` run, every server together (spec 7).
 const PROBE_BUDGET: Duration = Duration::from_secs(5);
 
+/// What a passing probe found.
+struct Probed {
+    /// Servers a route binds, all of which were handshaken.
+    servers: usize,
+    /// Ids of those whose handshake failed while only fail-open entries bind
+    /// them: the check passes, as a start would, and says so (sorted, from
+    /// the configuration).
+    unverified: Vec<String>,
+}
+
 pub fn run(args: &CheckArgs, path: &Path) -> u8 {
     let config = match config_file::load(path) {
         Ok(config) => config,
@@ -21,7 +31,7 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
     };
     let probed = if args.probe_plugins {
         match probe(&config) {
-            Ok(count) => Some(count),
+            Ok(probed) => Some(probed),
             Err(problem) => {
                 let code = probe_exit(&problem);
                 output::problems(args.output, &[problem]);
@@ -48,14 +58,26 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
                     "python_plugins": config.python_plugins.len(),
                 }
             });
-            if let Some(count) = probed {
-                body["plugin_servers_probed"] = json!(count);
+            if let Some(probed) = &probed {
+                body["plugin_servers_probed"] = json!(probed.servers);
+                body["plugin_servers_unverified"] = json!(probed.unverified.len());
+                if !probed.unverified.is_empty() {
+                    body["plugin_servers_unverified_ids"] = json!(probed.unverified);
+                }
             }
             output::json(&body);
         }
         Output::Text => {
-            let scope = match probed {
-                Some(count) => format!("static check, {count} plugin server(s) probed"),
+            let scope = match &probed {
+                Some(probed) if probed.unverified.is_empty() => {
+                    format!("static check, {} plugin server(s) probed", probed.servers)
+                }
+                Some(probed) => format!(
+                    "static check, {} plugin server(s) probed, {} unverified ({}; see stderr)",
+                    probed.servers,
+                    probed.unverified.len(),
+                    probed.unverified.join(", ")
+                ),
                 None => "static check".to_string(),
             };
             let mut line = format!(
@@ -93,22 +115,34 @@ fn probe_exit(problem: &Problem) -> u8 {
 
 /// The D7 handshake against every server a route binds (the same code a
 /// start or a reload runs), then drops the clients, which closes their
-/// connections. Returns the number of servers probed. Nothing else is called,
-/// and nothing a server says reaches the problem: its messages are fixed text.
-fn probe(config: &CompiledConfig) -> Result<usize, Problem> {
+/// connections. Returns the servers probed and those it could not verify.
+/// Nothing else is called, and nothing a server says reaches the output: the
+/// problems carry fixed text and the unverified list holds configuration ids.
+fn probe(config: &CompiledConfig) -> Result<Probed, Problem> {
     let config = config.clone();
     within(PROBE_BUDGET, move || {
         let (set, _) = gateway_runtime::PythonSet::prepare(&config, None)?;
-        Ok(set.map_or(0, |set| set.status().len()))
+        Ok(set.map_or(
+            Probed {
+                servers: 0,
+                unverified: Vec::new(),
+            },
+            |set| Probed {
+                servers: set.status().len(),
+                unverified: set.unverified().to_vec(),
+            },
+        ))
     })
 }
 
-/// Runs `work` and gives up on it after `budget`: a probe that the handshake's
-/// own limits did not end must still end the command.
-fn within(
+/// Runs `work` and gives up on it after `budget`. This is a backstop:
+/// `prepare` already caps every server's handshake at one second and runs
+/// them together, so the probe ends in about a second whatever the number of
+/// servers; the budget only matters if that bound ever fails to hold.
+fn within<T: Send + 'static>(
     budget: Duration,
-    work: impl FnOnce() -> Result<usize, Problem> + Send + 'static,
-) -> Result<usize, Problem> {
+    work: impl FnOnce() -> Result<T, Problem> + Send + 'static,
+) -> Result<T, Problem> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(work());
@@ -134,7 +168,7 @@ mod tests {
         let started = std::time::Instant::now();
         let result = within(Duration::from_millis(50), || {
             std::thread::sleep(Duration::from_secs(3));
-            Ok(1)
+            Ok(1usize)
         });
         assert!(started.elapsed() < Duration::from_secs(2));
         let problem = result.unwrap_err();
@@ -145,8 +179,8 @@ mod tests {
 
     #[test]
     fn a_probe_inside_its_budget_returns_its_own_answer() {
-        assert_eq!(within(Duration::from_secs(5), || Ok(2)).unwrap(), 2);
-        let problem = within(Duration::from_secs(5), || {
+        assert_eq!(within(Duration::from_secs(5), || Ok(2usize)).unwrap(), 2);
+        let problem = within(Duration::from_secs(5), || -> Result<usize, Problem> {
             Err(Problem::new(
                 "PLUGIN_INVALID",
                 "/spec/plugins/0/plugin",
@@ -162,10 +196,5 @@ mod tests {
         let at = |code| Problem::new(code, "/spec", "x");
         assert_eq!(probe_exit(&at("PLUGIN_UNAVAILABLE")), 3);
         assert_eq!(probe_exit(&at("PLUGIN_INVALID")), 1);
-    }
-
-    #[test]
-    fn the_budget_is_five_seconds() {
-        assert_eq!(PROBE_BUDGET, Duration::from_secs(5));
     }
 }

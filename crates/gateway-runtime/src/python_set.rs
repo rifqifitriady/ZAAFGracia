@@ -2,7 +2,7 @@
 //! their client (never per request), with the D7 handshake and the V6b-style
 //! carry-over of clients across reloads (spec §9.1, §9.6).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use gateway_config::{CompiledConfig, CompiledPythonPlugin, FailureMode, Problem};
@@ -50,6 +50,11 @@ pub struct PythonSet {
     steps: HashMap<String, PythonStep>,
     /// By route index (the order of `config.routes`).
     owned: Vec<Vec<String>>,
+    /// Ids of the servers whose handshake in the `prepare` that built this
+    /// set failed without refusing the configuration (only fail-open entries
+    /// bind them), in sorted order. A server carried over from the previous
+    /// set without a new handshake is not listed.
+    unverified: Vec<String>,
 }
 
 /// The index `i` of a pointer `/spec/plugins/<i>/...`.
@@ -190,6 +195,7 @@ impl PythonSet {
             clients.insert(def.id.clone(), client);
         }
 
+        let mut unverified: BTreeSet<String> = BTreeSet::new();
         for (server_index, result) in handshakes(checks) {
             let id = &config.plugin_servers[server_index].id;
             match result {
@@ -207,11 +213,15 @@ impl PythonSet {
                         ));
                     }
                     warn_unverified(id, PLUGIN_UNAVAILABLE, &pointer);
+                    unverified.insert(id.clone());
                 }
                 Err(VerifyError::Invalid(problems)) => {
                     let (fatal, soft) = Self::classify(problems, &closed);
                     for p in &soft {
                         warn_unverified(id, p.code, &p.pointer);
+                    }
+                    if !soft.is_empty() {
+                        unverified.insert(id.clone());
                     }
                     if let Some(problem) = fatal {
                         return Err(problem);
@@ -264,6 +274,7 @@ impl PythonSet {
                 order,
                 steps,
                 owned,
+                unverified: unverified.into_iter().collect(),
             }),
             resets,
         ))
@@ -300,6 +311,13 @@ impl PythonSet {
     /// client's request, spec §10).
     pub fn owned_headers(&self, route_index: usize) -> &[String] {
         self.owned.get(route_index).map_or(&[], Vec::as_slice)
+    }
+
+    /// Ids of the servers the handshake of `prepare` could not verify while
+    /// only fail-open entries bind them (each also logged one
+    /// `plugin_server_unverified` warning). Sorted; configuration ids only.
+    pub fn unverified(&self) -> &[String] {
+        &self.unverified
     }
 
     /// One row per server, for `/v1/status` and the metrics.
@@ -361,6 +379,7 @@ mod tests {
         assert_eq!(set.owned_headers(0), ["x-tier".to_string()]);
         assert_eq!(set.status().len(), 1);
         assert_eq!(set.status()[0].id, "enrich");
+        assert_eq!(set.unverified(), ["enrich".to_string()]);
     }
 
     #[test]
@@ -411,8 +430,15 @@ mod tests {
             doc["spec"]["routes"][0]["plugin_ids"] = json!(["add-gateway-header", "alpha-tier"]);
         });
         let (set, _) = PythonSet::prepare(&two, None).unwrap();
-        let ids: Vec<String> = set.unwrap().status().into_iter().map(|s| s.id).collect();
+        let set = set.unwrap();
+        let ids: Vec<String> = set.status().into_iter().map(|s| s.id).collect();
         assert_eq!(ids, ["enrich", "alpha"]);
+        // Both are absent and only fail-open entries bind them: both are
+        // unverified, listed sorted rather than in document order.
+        assert_eq!(
+            set.unverified(),
+            ["alpha".to_string(), "enrich".to_string()]
+        );
     }
 
     #[test]

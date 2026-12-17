@@ -592,17 +592,7 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
         ("backend", "endpoint"),
         move || health_store.load().health().gauge(Instant::now()),
     );
-    let queue_store = Arc::clone(&store);
-    metrics.register_gauge(
-        "plugin_queue_depth",
-        "Lua plugin invocations waiting for an executor thread (Lua only).",
-        move || {
-            queue_store
-                .load()
-                .plugins()
-                .map_or(0, PluginSet::queue_depth) as f64
-        },
-    );
+    register_lua_queue_depth(&metrics, &store);
     register_python_server_metrics(&metrics, &store);
     let hooks = ServerHooks {
         telemetry,
@@ -757,6 +747,22 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
     )
 }
 
+/// The Lua executor's queue gauge. It predates the Python plugin servers and
+/// stays Lua only; a Python server's queue is `plugin_server_queue_depth`.
+fn register_lua_queue_depth(metrics: &Metrics, store: &Arc<SnapshotStore>) {
+    let queue_store = Arc::clone(store);
+    metrics.register_gauge(
+        "plugin_queue_depth",
+        "Lua plugin invocations waiting for an executor thread (Lua only).",
+        move || {
+            queue_store
+                .load()
+                .plugins()
+                .map_or(0, PluginSet::queue_depth) as f64
+        },
+    );
+}
+
 /// Whether a series is a gauge or a counter.
 enum SeriesKind {
     Gauge,
@@ -843,7 +849,8 @@ mod tests {
     use super::{
         CAPABILITIES, FATAL, PLUGIN_UNAVAILABLE, Problem, SeriesKind, connect_target, exit_code,
         install_panic_hook, overlaps, prepare_first, python_rows, python_server_series,
-        register_python_server_metrics, safe_source_path, wait_for_listeners,
+        register_lua_queue_depth, register_python_server_metrics, safe_source_path,
+        wait_for_listeners,
     };
 
     fn addr(s: &str) -> std::net::SocketAddr {
@@ -1491,9 +1498,21 @@ mod tests {
 
     #[test]
     fn the_lua_queue_help_says_lua_only() {
-        let source = include_str!("serve.rs");
-        let at = source.find("\"plugin_queue_depth\",").expect("registered");
-        let help = &source[at..source[at..].find(',').map_or(at, |_| at + 200)];
-        assert!(help.contains("(Lua only)"), "{help}");
+        let minimal = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let native = parse_config(&std::fs::read(minimal).unwrap()).unwrap();
+        let config = compile_config(native, &CompileContext::standalone()).unwrap();
+        let store = Arc::new(SnapshotStore::new(snapshot(config, 1, None)));
+        let metrics = Metrics::new("test");
+        register_lua_queue_depth(&metrics, &store);
+        let text = metrics.render();
+        let help = text
+            .lines()
+            .find(|line| line.starts_with("# HELP gatewayd_plugin_queue_depth "))
+            .unwrap_or_else(|| panic!("no help line: {text}"));
+        assert!(help.ends_with("(Lua only)."), "{help}");
+        assert!(text.contains("gatewayd_plugin_queue_depth 0\n"), "{text}");
     }
 }
