@@ -122,8 +122,8 @@ describe('signed in', () => {
 
 describe('session lifecycle', () => {
   const blurAndFocusAfter = async (ms: number) => {
-  // See the helper of ManagedRoot.safety.test.tsx: the page's passive effects must have run before the focus.
-  await act(async () => undefined);
+    // See the helper of ManagedRoot.safety.test.tsx: the page's passive effects must have run before the focus.
+    await act(async () => undefined);
     const now = Date.now();
     const clock = vi.spyOn(Date, 'now');
     clock.mockReturnValue(now);

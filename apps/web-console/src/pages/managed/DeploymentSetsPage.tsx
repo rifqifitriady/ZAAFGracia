@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { managedStrings } from '../../i18n/managed';
 import { createLimiter, type Limiter } from '../../managed/limiter';
 import { useRequiredManaged } from '../../managed/ManagedContext';
@@ -14,6 +14,7 @@ import { PageHeader } from '../../ui/PageHeader';
 import { setHref } from '../../managed/safeUrl';
 import { cleanShort, cleanText, UntrustedText } from '../../managed/untrusted';
 import { localTime } from './format';
+import { Time } from './Time';
 import { roleLabel } from './roleLabel';
 
 const t = managedStrings.sets;
@@ -49,23 +50,30 @@ function FleetCells({
   api,
   set,
   limiter,
+  shown,
   onAnnounce,
   onRow,
 }: {
   api: ManagedApi;
   set: SetSummary;
   limiter: Limiter;
+  /** False while a search hides the row: it keeps reading, but says nothing aloud. */
+  shown: boolean;
   onAnnounce: (text: string) => void;
   onRow: (id: string, state: RowState | null) => void;
 }) {
   const { fleet, data, error, stale, updatedAt } = useSetFleet(api, set, { limiter });
   const open = data?.rollout && ['canary', 'blocked', 'halted'].includes(data.rollout.state) ? data.rollout : null;
   const asOf = stale && updatedAt !== null ? localTime(new Date(updatedAt).toISOString()) : null;
-  useAnnounceChange(fleet ? t.announce(spoken(set.name), fleet.label) : '', onAnnounce);
+  useAnnounceChange(fleet ? t.announce(spoken(set.name), fleet.label) : '', onAnnounce, shown);
   // The page-level banner and "Updated N s ago" speak for the rows; a row that goes away takes its mark with it.
   const [since] = useState(() => Date.now());
+  // The time of the last answer survives a restart (a new generation clears the data until it answers again):
+  // the row is as old as that answer, not as old as its mount.
+  const lastAnswer = useRef<number | null>(null);
   useEffect(() => {
-    onRow(set.id, { stale, updatedAt, since });
+    if (updatedAt !== null) lastAnswer.current = updatedAt;
+    onRow(set.id, { stale, updatedAt: updatedAt ?? lastAnswer.current, since });
     return () => onRow(set.id, null);
   }, [onRow, set.id, stale, updatedAt, since]);
   return (
@@ -159,14 +167,19 @@ export function DeploymentSetsPage() {
                     <td>{roleLabel(session.me, set.id)}</td>
                     <td>{set.generation === 0 ? t.nothingPublished : set.generation}</td>
                     <td>{set.draft_version}</td>
-                    <FleetCells api={session.api} set={set} limiter={limiter} onAnnounce={announce} onRow={markRow} />
+                    <FleetCells api={session.api} set={set} limiter={limiter} shown={matching.has(set.id)} onAnnounce={announce} onRow={markRow} />
                   </tr>
                 ))}
               </tbody>
             </table>
             {matching.size === 0 && <p role="status">{t.noMatch}</p>}
           </div>
-          {list.stale && list.updatedAt !== null && <p className={styles.muted}>{t.listAsOf(localTime(new Date(list.updatedAt).toISOString()))}</p>}
+          {list.stale && list.updatedAt !== null && (
+            <p className={styles.muted}>
+              {t.listAsOf.before} <Time value={new Date(list.updatedAt).toISOString()} />
+              {t.listAsOf.after}
+            </p>
+          )}
           <UpdatedAgo at={oldest} />
         </section>
       )}

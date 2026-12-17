@@ -146,7 +146,7 @@ export const managedStrings = {
     nodesOf: (connected: string, registered: string) => `${connected} of ${registered}`,
     nodesUnknown: '—',
     unknownCell: 'Unknown',
-    listAsOf: (time: string) => `The list of deployment sets is as of ${time}.`,
+    listAsOf: { before: 'The list of deployment sets is as of', after: '.' },
     announce: (name: string, state: string) => `${name}: ${state}`,
   },
 

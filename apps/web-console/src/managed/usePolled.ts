@@ -28,6 +28,10 @@ export interface PolledOptions<T> {
    * A change of key inside the same subject, after that subject has answered, is a restart the user did not
    * ask for: it is made as a background read (marked as a poll). A new subject, and the first load of a page,
    * stay the user's own. Without it every key is its own subject.
+   *
+   * Only for a key that changes by itself (the version of a set that someone else published). Never name a
+   * `subject` for a key the user can change (a revision they pick, a filter, a page): that key change would be
+   * sent as a poll, and the console server would not count it as activity.
    */
   subject?: string;
   /** False pauses everything (a page that is not shown). */

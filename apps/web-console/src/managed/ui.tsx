@@ -40,14 +40,16 @@ export function FleetBadge({ fleet, asOf }: { fleet: FleetState; asOf?: string |
  * Calls `onChange(text)` when `text` goes from one non-empty value to another. The first value is a starting
  * point, not a change, and an empty text means "not known right now" (a view that restarts): it is skipped,
  * so the next value is compared with the last one that was known. A poll that brings the same text says nothing.
+ * With `enabled` false the text is still followed but never announced: only what is on screen is spoken.
  */
-export function useAnnounceChange(text: string, onChange: (text: string) => void): void {
+export function useAnnounceChange(text: string, onChange: (text: string) => void, enabled = true): void {
   const known = useRef<string | null>(null);
   useEffect(() => {
     if (text === '') return;
-    if (known.current !== null && known.current !== text) onChange(text);
+    // Not shown (a row a search hides): the change is not spoken, and it is not spoken later either.
+    if (enabled && known.current !== null && known.current !== text) onChange(text);
     known.current = text;
-  }, [text, onChange]);
+  }, [text, onChange, enabled]);
 }
 
 interface Announcement {

@@ -115,6 +115,49 @@ describe('Deployment sets: polling', () => {
     expect(within(row).queryByText('Loading…')).toBeNull();
   });
 
+  it('does not announce the state change of a row that a search hides, and not later either', async () => {
+    let connected = true;
+    const api = fakeManagedApi({
+      listNodes: async (id) => nodesResponse([node('a'), node('b', { connected: id === SET_ID ? connected : true })]),
+    });
+    renderManaged('/', api);
+    await tick(0);
+    const box = screen.getByRole('searchbox', { name: 'Search deployment sets' });
+    fireEvent.change(box, { target: { value: 'sea' } });
+    connected = false;
+    await tick(FLEET_POLL_MS);
+    // payments (hidden) went Stale: nothing is said about it, while it is hidden or when it is shown again.
+    expect(announced()).toBe('');
+    fireEvent.change(box, { target: { value: '' } });
+    await tick(0);
+    expect(within(screen.getByRole('link', { name: 'payments' }).closest('tr')!).getByText('Stale')).toBeInTheDocument();
+    expect(announced()).toBe('');
+    // A change of a row that is shown is still spoken.
+    connected = true;
+    await tick(FLEET_POLL_MS);
+    expect(announced()).toBe('payments: Active');
+  });
+
+  it('keeps a row as old as its last answer when a new generation clears its data, not as old as its mount', async () => {
+    let generation = 5;
+    const api = fakeManagedApi({
+      listSets: async () => ({ items: [setSummary({ generation })] }),
+      listNodes: async () => {
+        if (generation === 6) return new Promise<never>(() => undefined);
+        return nodesResponse([node('a'), node('b')]);
+      },
+    });
+    renderManaged('/', api);
+    await tick(0);
+    // An hour of polls: the row was mounted long ago, and has answered a moment ago.
+    await tick(3_600_000);
+    generation = 6;
+    await tick(FLEET_POLL_MS);
+    await tick(0);
+    expect(within(screen.getByRole('link', { name: 'payments' }).closest('tr')!).getByText('Loading…')).toBeInTheDocument();
+    expect(screen.getByText(/^Updated (just now|\d{1,2} s ago)$/)).toBeInTheDocument();
+  });
+
   it('says how old the oldest row is, so a row still waiting in the queue is not hidden behind a fresh list', async () => {
     const api = fakeManagedApi({
       listNodes: async (id) => (id === SET_ID ? nodesResponse() : new Promise<never>(() => undefined)),
@@ -142,7 +185,12 @@ describe('Deployment sets: polling', () => {
     expect(screen.queryByText(/^The list of deployment sets is as of /)).toBeNull();
     await tick(FLEET_POLL_MS);
     await tick(FLEET_POLL_MS * 2);
-    expect(screen.getByText(/^The list of deployment sets is as of /)).toBeInTheDocument();
+    const line = screen.getByText(/^The list of deployment sets is as of /);
+    expect(line).toBeInTheDocument();
+    // The time is a <time> with the machine value and the UTC form as its title (spec section 16).
+    const time = line.querySelector('time')!;
+    expect(time.getAttribute('dateTime')).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(time.getAttribute('title')).toBe(`${time.getAttribute('dateTime')!.slice(0, 10)} ${time.getAttribute('dateTime')!.slice(11, 19)} UTC`);
   });
 
   it('clears the stale mark of a row that goes away, so the banner does not stay up for it', async () => {

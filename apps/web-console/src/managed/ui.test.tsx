@@ -1,6 +1,6 @@
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import { Announcer } from './ui';
+import { Announcer, AnnouncementRegion, useAnnounceChange, useAnnouncements } from './ui';
 
 describe('Announcer', () => {
   it('says nothing on the first render, and nothing while the text stays the same', () => {
@@ -45,5 +45,23 @@ describe('Announcer', () => {
     for (let i = 1; i <= 8; i += 1) rerender(<Announcer text={`s${i}`} />);
     const kept = [...screen.getByRole('status').querySelectorAll('p')].map((p) => p.textContent);
     expect(kept).toEqual(['s4', 's5', 's6', 's7', 's8']);
+  });
+});
+
+describe('Announcer: only what is shown is spoken', () => {
+  const Row = ({ text, shown }: { text: string; shown: boolean }) => {
+    const { messages, announce } = useAnnouncements();
+    useAnnounceChange(text, announce, shown);
+    return <AnnouncementRegion messages={messages} />;
+  };
+
+  it('follows a hidden row without announcing, and does not announce a change that happened while it was hidden', () => {
+    const { rerender } = render(<Row text="payments: Active" shown />);
+    rerender(<Row text="payments: Stale" shown={false} />);
+    expect(screen.getByRole('status')).toHaveTextContent('');
+    rerender(<Row text="payments: Stale" shown />);
+    expect(screen.getByRole('status')).toHaveTextContent('');
+    rerender(<Row text="payments: Active" shown />);
+    expect(screen.getByRole('status')).toHaveTextContent('payments: Active');
   });
 });
