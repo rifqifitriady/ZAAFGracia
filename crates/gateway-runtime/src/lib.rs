@@ -16,6 +16,7 @@ mod pingora_log;
 mod plugin_step;
 mod policy_step;
 mod proxy;
+pub mod python_plugin;
 mod reload;
 mod restart;
 mod rewrite;

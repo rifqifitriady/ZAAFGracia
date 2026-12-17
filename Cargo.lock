@@ -707,11 +707,16 @@ dependencies = [
  "gateway-lua",
  "gateway-policy",
  "gateway-telemetry",
+ "hyper-util",
  "log",
  "openssl",
  "pingora",
+ "prost",
  "serde_json",
  "tokio",
+ "tonic",
+ "tonic-prost",
+ "tower",
 ]
 
 [[package]]
