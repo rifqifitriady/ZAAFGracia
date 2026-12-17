@@ -10,6 +10,7 @@ admits to: slowloris is not defended here (see `test_connections_that_never_fini
 from __future__ import annotations
 
 import json
+import logging
 import socket
 import ssl
 import threading
@@ -178,6 +179,25 @@ def test_the_server_never_names_itself_and_ignores_forwarded_headers(idp: FakeId
         answer = client.get("/health/live", headers={"X-Forwarded-For": "203.0.113.9", "X-Forwarded-Proto": "https"})
         assert answer.status_code == 200 and "server" not in answer.headers
         assert "strict-transport-security" not in answer.headers  # X-Forwarded-Proto did not turn https on
+
+
+def test_a_forwarded_for_header_does_not_buy_a_fresh_sign_in_bucket(idp: FakeIdp, static_dir: Path) -> None:
+    """The limiter keys on the TCP peer. A server that trusted X-Forwarded-For (uvicorn does for loopback peers when
+    `proxy_headers` is on) would give every spoofed address its own 20 sign-in starts."""
+    with serving(idp, static_dir) as live, httpx2.Client(base_url=live.origin, trust_env=False) as client:
+        answers = [
+            client.get("/auth/login", headers={"X-Forwarded-For": f"203.0.113.{n}"}, follow_redirects=False).status_code for n in range(1, 22)
+        ]
+        assert answers == [302] * 20 + [429]
+
+
+def test_the_server_writes_no_access_log_of_its_own(idp: FakeIdp, static_dir: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """The `request` event of the app is the only request log: an access log line would carry the path and the peer."""
+    caplog.set_level(logging.INFO, logger="uvicorn.access")  # a handler is reachable, so uvicorn would write if it were asked to
+    with serving(idp, static_dir) as live, httpx2.Client(base_url=live.origin, trust_env=False) as client:
+        assert client.get("/health/live").status_code == 200
+        assert client.get("/auth/login?return=/secret-path/", follow_redirects=False).status_code == 302
+    assert [record.getMessage() for record in caplog.records if record.name == "uvicorn.access"] == []
 
 
 # --- headers ---------------------------------------------------------------------------------------------

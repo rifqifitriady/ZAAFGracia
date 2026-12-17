@@ -100,3 +100,24 @@ def test_the_table_of_clients_is_bounded_and_the_oldest_is_dropped(clock: FakeCl
 ])
 def test_a_client_is_its_ipv4_address_or_its_ipv6_64_prefix(peer: str | None, key: str) -> None:
     assert client_key(peer) == key
+
+
+def _is_still_limited_after(clock: FakeClock, others: int) -> bool:
+    """A default limiter: drain one client, let `others` other addresses in, ask for the drained one again."""
+    bucket = ClientRateLimit(clock=clock)
+    for _ in range(20):
+        assert bucket.take("drained") == 0.0
+    for n in range(others):
+        bucket.take(f"other-{n}")
+    return bucket.take("drained") > 0.0
+
+
+def test_the_default_table_remembers_4096_addresses_and_forgets_the_4097th_by_behaviour(clock: FakeClock) -> None:
+    assert _is_still_limited_after(clock, 4095)  # 4096 addresses in the table: the drained one is still in it
+    assert not _is_still_limited_after(clock, 4096)  # the 4097th pushes the least recently used out: a fresh bucket
+
+
+def test_the_default_burst_is_exactly_twenty_starts(clock: FakeClock) -> None:
+    bucket = ClientRateLimit(clock=clock)
+    assert [bucket.take("a") for _ in range(20)] == [0.0] * 20
+    assert bucket.take("a") == pytest.approx(2.0)  # the 21st waits for the next token, at 0.5 a second

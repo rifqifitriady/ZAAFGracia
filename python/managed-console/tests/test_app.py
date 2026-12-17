@@ -404,6 +404,11 @@ def test_a_flood_of_sign_in_starts_is_refused_with_a_429_and_creates_no_pending_
     assert console.idp.requests["/.well-known/openid-configuration"] <= 1  # and the IdP was not asked about it
 
 
+def test_the_twentieth_sign_in_start_is_served_and_the_twenty_first_is_not(console: Console) -> None:
+    """The numbers are written out here on purpose: the other tests follow `LOGIN_BURST`, wherever it is set."""
+    assert [answer.status_code for answer in start_logins(console, 21)] == [302] * 20 + [429]
+
+
 def test_the_limit_lifts_as_the_clock_moves_and_retry_after_is_honest(console: Console) -> None:
     start_logins(console, LOGIN_BURST)
     assert console.client.get("/auth/login", follow_redirects=False).headers["retry-after"] == "2"
