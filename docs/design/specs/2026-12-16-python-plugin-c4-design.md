@@ -216,7 +216,7 @@ Generation: `tools/proto-gen` compiles `plugin.proto` too and writes `crates/gat
 
 ### 9.3 Deadline
 
-The call budget is queue wait (at most `queue_timeout_ms`) plus the RPC deadline `deadline_ms`, further capped by what the route's total deadline has left. The RPC carries `grpc-timeout`; the client also wraps the whole call in a local timer of `deadline_ms + 5 ms` so a server that ignores the header cannot hold the request (to be confirmed, §21). When the timer fires the call is aborted (cancel to the server) and the outcome is `plugin_timeout`. The client answer is therefore sent within `queue_timeout_ms + deadline_ms + 5 ms` of reaching row 10.
+The call budget is queue wait (at most `queue_timeout_ms`) plus the RPC deadline `deadline_ms`, further capped by what the route's total deadline has left. The client wraps the whole call in a local timer of exactly the call's RPC budget, so a server that ignores the header cannot hold the request; the RPC carries `grpc-timeout` of that budget plus 5 ms, so the local timer fires first and the cancel to the server is deterministic. When the timer fires the call is aborted (cancel to the server) and the outcome is `plugin_timeout`. The client answer is therefore sent within `queue_timeout_ms + deadline_ms` of reaching row 10 (plus scheduling time).
 
 ### 9.4 Input and output
 
