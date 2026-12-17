@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -14,7 +15,7 @@ from fake_idp import CLIENT_ID, FakeIdp
 from oidc_support import REDIRECT, VERIFIER, hand_clocked, make, other_ca, run, sign_in
 
 from zaaf_console_managed import oidc
-from zaaf_console_managed.oidc import IdpRejected, IdpUnavailable, IdTokenInvalid, pkce_challenge
+from zaaf_console_managed.oidc import IdpRejected, IdpUnavailable, IdTokenInvalid, OidcClient, pkce_challenge
 
 DISCOVERY = "/.well-known/openid-configuration"
 
@@ -564,3 +565,83 @@ def test_a_discovery_for_another_issuer_logs_only_the_reason(idp: FakeIdp, capsy
     run(make(idp).ensure_ready())
     err = capsys.readouterr().err
     assert "issuer_mismatch" in err and "evil.example.com" not in err and "secret-path" not in err
+
+
+# --- a transport failure never puts its own text anywhere --------------------------------------------------------------
+
+
+def _port(idp: FakeIdp) -> str:
+    return idp.issuer.rsplit(":", 1)[1]
+
+
+def _closed_port() -> str:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return str(probe.getsockname()[1])  # nobody listens once the probe is closed
+
+
+def _unreachable(idp: FakeIdp, kind: str, tmp_path: Any) -> OidcClient:
+    """An IdP nobody listens on (`refused`) or one whose certificate the console does not trust (`tls`)."""
+    if kind == "refused":
+        client = make(idp)
+        idp.stop()
+        return client
+    return make(idp, ca_file=other_ca(tmp_path).ca_file)
+
+
+@pytest.mark.parametrize("kind", ["refused", "tls"])
+def test_an_unreachable_idp_logs_exactly_the_reason_unreachable(idp: FakeIdp, kind: str, tmp_path: Any, capsys: pytest.CaptureFixture[str]) -> None:
+    port = _port(idp)
+    assert run(_unreachable(idp, kind, tmp_path).ensure_ready()) is False
+    err = capsys.readouterr().err
+    lines = [json.loads(line) for line in err.splitlines()]
+    assert [(line["event"], line["level"], line["reason"]) for line in lines] == [("oidc_fetch_failed", "warn", "unreachable")]
+    for text in ("127.0.0.1", port, "Errno", "CERTIFICATE", "certificate", "refused", "Connect", "SSL", "Traceback"):
+        assert text not in err
+
+
+@pytest.mark.parametrize("kind", ["refused", "tls"])
+def test_an_unreachable_idp_raises_the_fixed_reason_from_every_call(idp: FakeIdp, kind: str, tmp_path: Any) -> None:
+    port = _port(idp)
+    client = _unreachable(idp, kind, tmp_path)
+    calls = (client.discovery(), client.exchange_code("code", VERIFIER, "nn"), client.refresh("r"))
+    for call in calls:
+        with pytest.raises(IdpUnavailable) as raised:
+            run(call)
+        assert str(raised.value) == "unreachable" and raised.value.args == ("unreachable",)
+        assert repr(raised.value) == "IdpUnavailable('unreachable')"
+        assert port not in str(raised.value) and "127.0.0.1" not in repr(raised.value)
+
+
+def test_a_refetch_that_finds_the_idp_gone_logs_the_fixed_reason_for_the_stale_document(idp: FakeIdp, capsys: pytest.CaptureFixture[str]) -> None:
+    client = make(idp)
+    ticker = hand_clocked(client)
+    run(client.discovery())
+    idp.stop()
+    ticker.advance(oidc.DISCOVERY_REFRESH_SECONDS + 1)
+    run(client.discovery())  # served from the old document
+    err = capsys.readouterr().err
+    assert [json.loads(line)["reason"] for line in err.splitlines()] == ["unreachable"]
+    assert "127.0.0.1" not in err and "Errno" not in err
+
+
+@pytest.mark.parametrize("kind", ["refused", "tls"])
+def test_a_jwks_that_cannot_be_fetched_logs_the_fixed_reason_and_not_the_cause(
+    idp: FakeIdp, kind: str, tmp_path: Any, rsa_key: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Discovery works, only the key set is out of reach: the fetch error carries the transport error as its cause."""
+    other = FakeIdp(other_ca(tmp_path), rsa_key)  # a server whose certificate the console does not trust
+    try:
+        dead = _port(other) if kind == "tls" else _closed_port()
+        idp.discovery_overrides = {"jwks_uri": f"https://127.0.0.1:{dead}/jwks"}
+        client = make(idp)
+        assert run(client.ensure_ready()) is False
+        with pytest.raises(IdpUnavailable) as raised:
+            run(client._refresh_keys())  # noqa: SLF001 - the one place the key fetch can be hit with no cool-down in the way
+        assert str(raised.value) == "unreachable"
+    finally:
+        other.stop()
+    err = capsys.readouterr().err
+    assert [(json.loads(line)["event"], json.loads(line)["reason"]) for line in err.splitlines()] == [("oidc_fetch_failed", "unreachable")]
+    for text in ("127.0.0.1", dead, "Errno", "CERTIFICATE", "certificate", "refused", "Connect", "SSL", "Traceback"):
+        assert text not in err

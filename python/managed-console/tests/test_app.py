@@ -14,6 +14,7 @@ from conftest import FakeClock
 from fake_control_plane import FakeControlPlane
 from fake_idp import CLIENT_ID, FakeIdp
 from fastapi.testclient import TestClient
+from pki import TestCa
 
 from zaaf_console_managed.app import LOGIN_URL, SIGNIN_ERRORS, create_app
 from zaaf_console_managed.forward import ALLOW_LIST, Route
@@ -323,6 +324,54 @@ def test_idp_down_before_the_first_login(idp: FakeIdp, clock: FakeClock, static_
         response = console.client.get("/auth/login", follow_redirects=False)
         assert location_error(response) == "idp_unavailable"
         assert "location" in response.headers and not response.headers["location"].startswith("http")
+
+
+TRANSPORT_TEXT = ("127.0.0.1", "Errno", "CERTIFICATE", "certificate", "refused", "Connect", "SSL", "Traceback")
+
+
+def assert_no_transport_text(*texts: str, port: str) -> None:
+    for text in texts:
+        for forbidden in (*TRANSPORT_TEXT, port):
+            assert forbidden not in text, forbidden
+
+
+@pytest.mark.parametrize("kind", ["refused", "tls"])
+def test_an_unreachable_idp_leaks_no_transport_text_into_the_sign_in_answer_or_the_log(
+    idp: FakeIdp, clock: FakeClock, static_dir: Path, tmp_path: Path, capfd: pytest.CaptureFixture[str], kind: str
+) -> None:
+    port = idp.issuer.rsplit(":", 1)[1]
+    overrides: dict[str, Any] = {}
+    if kind == "tls":  # the IdP answers, but the console does not trust its certificate
+        overrides["oidc"] = {"issuer": idp.issuer, "client_id": CLIENT_ID, "ca_file": str(TestCa(tmp_path, "Another console test CA").ca_file), "scopes": ["openid"]}
+    else:
+        idp.stop()
+    with build(idp, clock, static_dir, settings=settings_for(idp, static_dir, **overrides)) as console:
+        response = console.client.get("/auth/login", follow_redirects=False)
+        assert location_error(response) == "idp_unavailable"
+        ready = console.client.get("/health/ready")  # the readiness probe is what logs the failed fetch
+        assert ready.status_code == 503
+    err = capfd.readouterr().err
+    assert_no_transport_text(response.headers["location"], response.text, str(dict(response.headers)), ready.text, port=port)
+    records = [json.loads(line) for line in err.splitlines()]
+    assert {(record["event"], record["reason"]) for record in records if "reason" in record} == {("oidc_fetch_failed", "unreachable")}
+    assert_no_transport_text(*(json.dumps({k: v for k, v in record.items() if k != "reason"}) for record in records), port=port)
+
+
+def test_an_idp_that_goes_away_leaks_no_transport_text_into_the_503_problem_or_the_log(
+    idp: FakeIdp, clock: FakeClock, static_dir: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    port = idp.issuer.rsplit(":", 1)[1]
+    idp.access_expires_in = 120
+    with build(idp, clock, static_dir) as console:
+        console.cp.on("GET", "/api/v1/me", 200, {"ok": True})
+        console.sign_in()
+        console.clock.advance(1000)
+        idp.stop()
+        capfd.readouterr()
+        answer = console.client.get("/api/managed/me")
+        err = capfd.readouterr().err
+    assert answer.status_code == 503 and answer.json()["code"] == "idp_unavailable"
+    assert_no_transport_text(answer.text, str(dict(answer.headers)), err, port=port)
 
 
 def test_a_full_session_store_is_a_fixed_error(idp: FakeIdp, clock: FakeClock, static_dir: Path) -> None:
