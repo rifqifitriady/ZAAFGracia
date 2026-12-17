@@ -14,8 +14,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
+use gateway_config::CompiledPluginServer;
 use gateway_runtime::python_plugin::plugin_proto::plugin_service_client::PluginServiceClient;
 use gateway_runtime::python_plugin::plugin_proto::{DescribeRequest, ExecuteRequest, Phase};
+use gateway_runtime::python_plugin::socket;
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::net::UnixStream;
@@ -330,4 +332,55 @@ async fn spike_the_decoding_limit_bounds_the_response() {
         .unwrap_err();
     assert_eq!(status.code(), Code::OutOfRange, "{status:?}");
     assert!(status.source().is_none(), "{status:?}");
+}
+
+/// The default server definition for `fake`.
+fn server_def(fake: &Fake) -> CompiledPluginServer {
+    CompiledPluginServer {
+        id: "enrich".into(),
+        socket_path: fake.socket.to_string_lossy().into_owned(),
+        max_in_flight: 64,
+        queue_capacity: 128,
+        queue_timeout_ms: 5,
+        max_request_bytes: 32768,
+        max_response_bytes: 16384,
+        connect_timeout_ms: 200,
+        circuit_failure_threshold: 5,
+        circuit_open_ms: 10000,
+        peer_uid: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn the_channel_reaches_the_fake_and_reports_its_death() {
+    let mut fake = Fake::start(&[]);
+    let stream = socket::open(&server_def(&fake)).await.unwrap();
+    let (channel, closed) = socket::channel(stream, Duration::from_secs(1))
+        .await
+        .unwrap();
+    let mut client = PluginServiceClient::new(channel);
+    let reply = client
+        .describe(DescribeRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.protocol_version, "gateway.plugin/v1");
+    fake.say("quit");
+    tokio::time::timeout(Duration::from_secs(5), closed)
+        .await
+        .expect("the close signal fires when the server exits")
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn a_socket_with_world_access_is_refused_before_any_byte_is_sent() {
+    let mut fake = Fake::start(&["--chmod", "666"]);
+    fake.say("mode ok");
+    assert_eq!(
+        socket::open(&server_def(&fake)).await.unwrap_err(),
+        socket::Fault::Unsafe
+    );
+    assert!(!fake.sees("describe", 300));
 }
