@@ -46,7 +46,17 @@ pub fn runtime() -> &'static Handle {
 
 /// Runs `fut` on the plugin runtime and blocks the calling thread until it
 /// finishes. Unlike `Handle::block_on` it is safe to call from a thread that
-/// is itself inside a runtime (the future runs on a plugin worker).
+/// is itself inside another runtime (the future runs on a plugin worker).
+///
+/// Do not call it from a `plugin-client` worker thread: that would block one of
+/// the runtime's two workers while it waits for work on the same runtime, and
+/// two such calls could deadlock it.
+///
+/// # Panics
+///
+/// If `fut` panics, the result never arrives and this panics too, with the
+/// message "the plugin runtime outlives the process", which hides the real
+/// cause; the original panic is printed by the runtime's panic hook.
 pub fn block_on<T: Send + 'static>(fut: impl Future<Output = T> + Send + 'static) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
     runtime().spawn(async move {

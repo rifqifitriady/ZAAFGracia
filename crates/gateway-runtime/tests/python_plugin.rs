@@ -11,7 +11,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use gateway_runtime::python_plugin::plugin_proto::plugin_service_client::PluginServiceClient;
@@ -21,7 +21,7 @@ use serde_json::Value;
 use tokio::net::UnixStream;
 use tonic::codegen::http::Uri;
 use tonic::transport::{Channel, Endpoint};
-use tonic::{Code, Request};
+use tonic::{Code, ConnectError, Request, Status, TimeoutExpired};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -30,6 +30,7 @@ pub struct Fake {
     child: Child,
     stdin: ChildStdin,
     events: Receiver<Value>,
+    acks: Receiver<Value>,
     pub dir: PathBuf,
     pub socket: PathBuf,
     extra: Vec<String>,
@@ -47,11 +48,12 @@ impl Fake {
         std::fs::DirBuilder::new().mode(0o750).create(&dir).unwrap();
         let socket = dir.join("enrich.sock");
         let extra: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
-        let (child, stdin, events) = Self::spawn(&socket, &extra);
+        let (child, stdin, events, acks) = Self::spawn(&socket, &extra);
         let fake = Fake {
             child,
             stdin,
             events,
+            acks,
             dir,
             socket,
             extra,
@@ -60,7 +62,11 @@ impl Fake {
         fake
     }
 
-    fn spawn(socket: &Path, extra: &[String]) -> (Child, ChildStdin, Receiver<Value>) {
+    #[allow(clippy::type_complexity)]
+    fn spawn(
+        socket: &Path,
+        extra: &[String],
+    ) -> (Child, ChildStdin, Receiver<Value>, Receiver<Value>) {
         let python = std::env::var("ZAAF_INTEROP_PYTHON")
             .expect("ZAAF_INTEROP_PYTHON points at a Python with grpcio");
         let script = concat!(
@@ -79,23 +85,28 @@ impl Fake {
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, events) = channel();
+        let (ack_tx, acks) = channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                    let _ = tx.send(value);
+                    // Command acknowledgements travel apart from the events,
+                    // so waiting for one never swallows an event.
+                    let queue = if value["event"] == "ok" { &ack_tx } else { &tx };
+                    let _ = queue.send(value);
                 }
             }
         });
-        (child, stdin, events)
+        (child, stdin, events, acks)
     }
 
     /// Kills the server and starts a new one on the same socket path.
     pub fn restart(&mut self) {
         self.kill();
-        let (child, stdin, events) = Self::spawn(&self.socket, &self.extra);
+        let (child, stdin, events, acks) = Self::spawn(&self.socket, &self.extra);
         self.child = child;
         self.stdin = stdin;
         self.events = events;
+        self.acks = acks;
         self.wait("listening", 10);
     }
 
@@ -105,26 +116,53 @@ impl Fake {
         let _ = self.child.wait();
     }
 
-    /// Sends one stdin command (see the fake's module docs).
+    /// Sends one stdin command (see the fake's module docs) and returns once
+    /// the fake has acknowledged that it took effect. `quit` is not
+    /// acknowledged; follow it with `wait_exit`.
     pub fn say(&mut self, line: &str) {
         writeln!(self.stdin, "{line}").unwrap();
         self.stdin.flush().unwrap();
-    }
-
-    /// The next event of this kind within `secs` seconds; panics otherwise.
-    pub fn wait(&self, kind: &str, secs: u64) -> Value {
-        let end = Instant::now() + Duration::from_secs(secs);
-        loop {
-            let left = end.saturating_duration_since(Instant::now());
-            match self.events.recv_timeout(left) {
-                Ok(event) if event["event"] == kind => return event,
-                Ok(_) => {}
-                Err(_) => panic!("no {kind} event within {secs}s"),
+        if line.split(' ').next() != Some("quit") {
+            match self.acks.recv_timeout(Duration::from_secs(5)) {
+                Ok(ack) => assert_eq!(ack["command"], line.split(' ').next().unwrap(), "{ack}"),
+                Err(error) => panic!("no acknowledgement of `{line}` within 5s: {error:?}"),
             }
         }
     }
 
-    /// True when an event of this kind arrives within `millis` milliseconds.
+    /// Waits up to `secs` seconds for the server process to end.
+    pub fn wait_exit(&mut self, secs: u64) {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "the fake did not exit within {secs}s");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The next event of this kind within `secs` seconds. Events of other
+    /// kinds that arrive first are skipped (a test asks for the one it cares
+    /// about, and the fake also reports `describe` and `execute` events on
+    /// the way); they are listed in the panic message when none matches.
+    pub fn wait(&self, kind: &str, secs: u64) -> Value {
+        let end = Instant::now() + Duration::from_secs(secs);
+        let mut skipped = Vec::new();
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(left) {
+                Ok(event) if event["event"] == kind => return event,
+                Ok(event) => skipped.push(event),
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("no {kind} event within {secs}s; skipped: {skipped:?}")
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("the fake closed its output before a {kind} event; skipped: {skipped:?}")
+                }
+            }
+        }
+    }
+
+    /// True when an event of this kind arrives within `millis` milliseconds
+    /// (other kinds are skipped, as in `wait`).
     pub fn sees(&self, kind: &str, millis: u64) -> bool {
         let end = Instant::now() + Duration::from_millis(millis);
         loop {
@@ -136,6 +174,18 @@ impl Fake {
             }
         }
     }
+}
+
+/// True when `status`'s source chain holds an error of type `E`.
+fn chain_has<E: std::error::Error + 'static>(status: &Status) -> bool {
+    let mut next: Option<&(dyn std::error::Error + 'static)> = status.source();
+    while let Some(error) = next {
+        if error.is::<E>() {
+            return true;
+        }
+        next = error.source();
+    }
+    false
 }
 
 impl Drop for Fake {
@@ -199,13 +249,14 @@ async fn spike_the_grpc_timeout_reaches_the_server_and_expires() {
     request.set_timeout(Duration::from_millis(50));
     let started = Instant::now();
     let status = client.execute(request).await.unwrap_err();
-    // tonic enforces `grpc-timeout` itself; which code it reports is recorded
-    // here and handled by `error::map_status` (the local timer is the
-    // authority, so this only has to not hang).
-    assert!(
-        matches!(status.code(), Code::DeadlineExceeded | Code::Cancelled),
-        "{status:?}"
-    );
+    // tonic enforces `grpc-timeout` itself and reports it as Cancelled with
+    // the message "Timeout expired" and a source holding `TimeoutExpired`
+    // (not DeadlineExceeded). `error::map_status` classifies this shape as a
+    // timeout before the transport check; a tonic upgrade that changes it
+    // fails here.
+    assert_eq!(status.code(), Code::Cancelled, "{status:?}");
+    assert_eq!(status.message(), "Timeout expired", "{status:?}");
+    assert!(chain_has::<TimeoutExpired>(&status), "{status:?}");
     assert!(started.elapsed() < Duration::from_millis(400));
     let event = fake.wait("execute", 5);
     assert!(
@@ -247,14 +298,17 @@ async fn spike_status_shapes_decide_the_transport_predicate() {
         .unwrap_err();
     assert_eq!(status.code(), Code::Internal);
     assert!(status.source().is_none(), "{status:?}");
-    // A server that went away is a transport error: a source is present.
+    // A server that went away is a transport error: Unavailable, with a
+    // connection error in the source chain (no longer a timeout).
     fake.say("quit");
-    std::thread::sleep(Duration::from_millis(500));
+    fake.wait_exit(5);
     let status = client
         .execute(Request::new(execute_request()))
         .await
         .unwrap_err();
-    assert!(status.source().is_some(), "{status:?}");
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    assert!(chain_has::<ConnectError>(&status), "{status:?}");
+    assert!(!chain_has::<TimeoutExpired>(&status), "{status:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -263,11 +317,17 @@ async fn spike_the_decoding_limit_bounds_the_response() {
     let mut fake = Fake::start(&[]);
     let mut client =
         PluginServiceClient::new(raw_channel(&fake).await).max_decoding_message_size(1024);
+    // Positive control: a reply under the limit goes through.
+    fake.say("mode oversize 100");
+    client
+        .execute(Request::new(execute_request()))
+        .await
+        .expect("a reply under the limit is decoded");
     fake.say("mode oversize 40000");
     let status = client
         .execute(Request::new(execute_request()))
         .await
         .unwrap_err();
-    assert_ne!(status.code(), Code::Ok);
+    assert_eq!(status.code(), Code::OutOfRange, "{status:?}");
     assert!(status.source().is_none(), "{status:?}");
 }
