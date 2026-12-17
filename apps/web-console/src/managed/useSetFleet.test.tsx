@@ -1,13 +1,13 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api/client';
-import { fakeManagedApi, node, nodesResponse, rolloutDetail, rolloutSummary, SET_ID, SHA } from '../test/fakeManagedApi';
+import { fakeManagedApi, node, nodesResponse, OTHER_SET_ID, rolloutDetail, rolloutSummary, SET_ID, SHA } from '../test/fakeManagedApi';
 import { deriveFleetState } from './fleet';
 import { guardManaged } from './guard';
 import { createLimiter } from './limiter';
 import { createManagedHttpApi, POLL_HEADER } from './ManagedApi';
-import type { FleetNode } from './types';
-import { FLEET_POLL_MS, loadFleet, MAX_NODE_PAGES, NODES_PAGE, useSetFleet } from './useSetFleet';
+import type { FleetNode, NodesResponse } from './types';
+import { FLEET_POLL_MS, loadFleet, FLEET_NODES_PAGE, MAX_FLEET_NODE_PAGES, NODES_PAGE, useSetFleet } from './useSetFleet';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -35,19 +35,19 @@ const derive = (snapshot: Awaited<ReturnType<typeof loadFleet>>) =>
 
 describe('loadFleet', () => {
   it('reads every page of nodes and hands the whole list to the fleet state', async () => {
-    const api = fakeManagedApi({ listNodes: paged(1200, NODES_PAGE) });
+    const api = fakeManagedApi({ listNodes: paged(1200, FLEET_NODES_PAGE) });
     const snapshot = await loadFleet(api, SET_ID);
     expect(snapshot.nodes.items).toHaveLength(1200);
     expect(snapshot.nodes.next_after).toBeNull();
     expect(api.listNodes).toHaveBeenCalledTimes(3);
-    expect(api.listNodes.mock.calls[1]![1]).toEqual({ after: 'n0499', limit: NODES_PAGE });
+    expect(api.listNodes.mock.calls[1]![1]).toEqual({ after: 'n0499', limit: FLEET_NODES_PAGE });
     expect(derive(snapshot).key).toBe('active');
   });
 
   it('stops at the page bound with the first page, and the state is Unknown, never Active', async () => {
-    const api = fakeManagedApi({ listNodes: paged((MAX_NODE_PAGES + 3) * NODES_PAGE, NODES_PAGE) });
+    const api = fakeManagedApi({ listNodes: paged((MAX_FLEET_NODE_PAGES + 3) * FLEET_NODES_PAGE, FLEET_NODES_PAGE) });
     const snapshot = await loadFleet(api, SET_ID);
-    expect(api.listNodes).toHaveBeenCalledTimes(MAX_NODE_PAGES);
+    expect(api.listNodes).toHaveBeenCalledTimes(MAX_FLEET_NODE_PAGES);
     expect(snapshot.nodes.next_after).not.toBeNull();
     expect(derive(snapshot).key).toBe('unknown');
   });
@@ -81,6 +81,54 @@ describe('loadFleet', () => {
     const base = paged(30, 10);
     const api = fakeManagedApi({ listNodes: async (id, paging) => ({ ...(await base(id, paging)), next_after: 'n0009' }) });
     const snapshot = await loadFleet(api, SET_ID);
+    expect(derive(snapshot).key).toBe('unknown');
+  });
+
+  it('keeps the limit of a one-page nodes panel apart from the page size of the fleet reader', () => {
+    expect(NODES_PAGE).toBe(100);
+    expect(FLEET_NODES_PAGE).toBe(500);
+    expect(MAX_FLEET_NODE_PAGES).toBe(10);
+  });
+
+  it('reads exactly the page bound as a complete list (Active is possible), and one page more as Unknown', async () => {
+    const exact = fakeManagedApi({ listNodes: paged(MAX_FLEET_NODE_PAGES * FLEET_NODES_PAGE, FLEET_NODES_PAGE) });
+    const complete = await loadFleet(exact, SET_ID);
+    expect(exact.listNodes).toHaveBeenCalledTimes(MAX_FLEET_NODE_PAGES);
+    expect(complete.nodes.next_after).toBeNull();
+    expect(derive(complete).key).toBe('active');
+    const over = fakeManagedApi({ listNodes: paged(MAX_FLEET_NODE_PAGES * FLEET_NODES_PAGE + 1, FLEET_NODES_PAGE) });
+    const partial = await loadFleet(over, SET_ID);
+    expect(over.listNodes).toHaveBeenCalledTimes(MAX_FLEET_NODE_PAGES);
+    expect(partial.nodes.next_after).not.toBeNull();
+    expect(derive(partial).key).toBe('unknown');
+  });
+
+  it.each([
+    ['epoch', (page: NodesResponse): NodesResponse => ({ ...page, desired: { ...page.desired, epoch: 2 } })],
+    ['content', (page: NodesResponse): NodesResponse => ({ ...page, desired: { ...page.desired, content_sha256: 'cd'.repeat(32) } })],
+    ['set id', (page: NodesResponse): NodesResponse => ({ ...page, desired: { ...page.desired, set_id: OTHER_SET_ID } })],
+    ['registered count', (page: NodesResponse): NodesResponse => ({ ...page, summary: { ...page.summary, registered: page.summary.registered + 1 } })],
+    ['rollout state', (page: NodesResponse): NodesResponse => ({ ...page, rollout: { id: 'r', state: 'halted', mode: 'canary', target_generation: 5, baseline_generation: 4 } })],
+  ])('shows Unknown when a later page differs in its %s', async (_name, change) => {
+    const base = paged(30, 10);
+    const api = fakeManagedApi({
+      listNodes: async (id, paging) => {
+        const page = await base(id, paging);
+        return paging?.after ? change(page) : page;
+      },
+    });
+    const snapshot = await loadFleet(api, SET_ID);
+    expect(snapshot.nodes.next_after).not.toBeNull();
+    expect(snapshot.nodes.items).toHaveLength(10);
+    expect(derive(snapshot).key).toBe('unknown');
+  });
+
+  it('shows Unknown when the first page lists a node twice', async () => {
+    const api = fakeManagedApi({
+      listNodes: async () => nodesResponse([node('a'), node('a'), node('b')], { next_after: 'b' }),
+    });
+    const snapshot = await loadFleet(api, SET_ID);
+    expect(api.listNodes).toHaveBeenCalledTimes(1);
     expect(derive(snapshot).key).toBe('unknown');
   });
 
@@ -206,6 +254,61 @@ describe('useSetFleet', () => {
     expect(api.listNodes).toHaveBeenCalledTimes(2);
     // The nodes are still on generation 5: Pending, a real answer, not the Unknown of a mixed reading.
     expect(result.current.fleet?.key).toBe('pending');
+  });
+
+  it('sends the restart caused by a new generation as a poll, on every call, and a different set as the user\'s own', async () => {
+    const requests: { url: string; poll: boolean }[] = [];
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    const fetchImpl = (async (url: string, init: { headers?: Record<string, string> }) => {
+      requests.push({ url, poll: init.headers?.[POLL_HEADER] === '1' });
+      if (url.includes('after=')) return json(nodesResponse([node('b')]));
+      if (url.includes('/nodes')) return json(nodesResponse([node('a')], { next_after: 'a' }));
+      if (url.includes('/rollouts/')) return json(rolloutDetail({ state: 'canary' }));
+      if (url.includes('/rollouts')) return json({ items: [rolloutSummary({ state: 'canary' })], next_before: null });
+      throw new Error(`unexpected ${url}`);
+    }) as unknown as typeof fetch;
+    const api = guardManaged(createManagedHttpApi(fetchImpl), { onSessionEnded: () => undefined, onForbidden: () => undefined });
+    const { rerender } = renderHook(({ id, generation }) => useSetFleet(api, { id, generation }), { initialProps: { id: SET_ID, generation: 5 } });
+    await tick(0);
+    expect(requests).toHaveLength(4);
+    expect(requests.some((r) => r.poll)).toBe(false);
+    requests.length = 0;
+    rerender({ id: SET_ID, generation: 6 });
+    await tick(0);
+    // Both node pages, the rollout list and the detail: every call of the restart carries the mark.
+    expect(requests).toHaveLength(4);
+    expect(requests.every((r) => r.poll)).toBe(true);
+    requests.length = 0;
+    rerender({ id: OTHER_SET_ID, generation: 1 });
+    await tick(0);
+    expect(requests).toHaveLength(4);
+    expect(requests.some((r) => r.poll)).toBe(false);
+  });
+
+  it('does not run the queued reads of a row that went away, or of an older generation', async () => {
+    const limiter = createLimiter(2);
+    const gates: (() => void)[] = [];
+    const holds = [0, 1].map(() => limiter.run(() => new Promise<void>((resolve) => void gates.push(resolve))));
+    const api = fakeManagedApi({});
+    const { rerender, unmount } = renderHook(({ generation }) => useSetFleet(api, { id: SET_ID, generation }, { limiter }), { initialProps: { generation: 5 } });
+    await tick(0);
+    rerender({ generation: 6 });
+    await tick(0);
+    gates.forEach((release) => release());
+    await Promise.all(holds);
+    await tick(0);
+    // Only the reads of generation 6 ran: the two queued for generation 5 were skipped.
+    expect(api.listNodes).toHaveBeenCalledTimes(1);
+    expect(api.listRollouts).toHaveBeenCalledTimes(1);
+    const second: (() => void)[] = [];
+    const held = [0, 1].map(() => limiter.run(() => new Promise<void>((resolve) => void second.push(resolve))));
+    rerender({ generation: 7 });
+    await tick(0);
+    unmount();
+    second.forEach((release) => release());
+    await Promise.all(held);
+    await tick(0);
+    expect(api.listNodes).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the last data and marks it stale after two missed polls, and a 503 from the identity provider is retried', async () => {

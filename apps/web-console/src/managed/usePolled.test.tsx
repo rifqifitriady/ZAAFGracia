@@ -545,3 +545,19 @@ describe('usePolled', () => {
     });
   });
 });
+
+describe('usePolled: a new version of the same subject', () => {
+  it('restarts in the background (marked as a poll), but a new subject and the first load are the user\'s own', async () => {
+    const fetcher = vi.fn(async (options: ReadOptions) => (options ? 1 : 1));
+    const { rerender } = renderHook(({ key, subject }) => usePolled(fetcher, key, { intervalMs: 5000, subject }), { initialProps: { key: 'fleet:s:1', subject: 'fleet:s' } });
+    await tick(0);
+    expect(fetcher.mock.calls.map((c) => c[0])).toEqual([{}]);
+    rerender({ key: 'fleet:s:2', subject: 'fleet:s' });
+    await tick(0);
+    expect(fetcher.mock.calls.map((c) => c[0])).toEqual([{}, { poll: true }]);
+    rerender({ key: 'fleet:t:1', subject: 'fleet:t' });
+    await tick(0);
+    expect(fetcher.mock.calls.map((c) => c[0])).toEqual([{}, { poll: true }, {}]);
+  });
+});
+

@@ -1,8 +1,9 @@
-import { act, screen, within } from '@testing-library/react';
+import { act, fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../../api/client';
 import { FLEET_POLL_MS } from '../../managed/useSetFleet';
-import { fakeManagedApi, node, nodesResponse, rolloutSummary, SET_ID, SHA, setSummary } from '../../test/fakeManagedApi';
+import { fakeManagedApi, meWith, node, nodesResponse, OTHER_SET_ID, rolloutSummary, SET_ID, SHA, setSummary } from '../../test/fakeManagedApi';
+import { noticeStatuses } from '../../test/notices';
 import { renderManaged } from '../../test/renderManaged';
 
 const timers = ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] as const;
@@ -97,6 +98,100 @@ describe('Deployment sets: polling', () => {
     expect(within(row).getByText('6')).toBeInTheDocument();
   });
 
+  it('keeps the rows of a search-hidden set: clearing the search reads nothing again and keeps their data', async () => {
+    const api = fakeManagedApi({});
+    renderManaged('/', api);
+    await tick(0);
+    const reads = api.listNodes.mock.calls.length;
+    expect(reads).toBe(2);
+    const box = screen.getByRole('searchbox', { name: 'Search deployment sets' });
+    fireEvent.change(box, { target: { value: 'sea' } });
+    expect(screen.queryByRole('link', { name: 'payments' })).toBeNull();
+    fireEvent.change(box, { target: { value: '' } });
+    await tick(0);
+    expect(api.listNodes.mock.calls.length).toBe(reads);
+    const row = screen.getByRole('link', { name: 'payments' }).closest('tr')!;
+    expect(within(row).getByText('Active')).toBeInTheDocument();
+    expect(within(row).queryByText('Loading…')).toBeNull();
+  });
+
+  it('says how old the oldest row is, so a row still waiting in the queue is not hidden behind a fresh list', async () => {
+    const api = fakeManagedApi({
+      listNodes: async (id) => (id === SET_ID ? nodesResponse() : new Promise<never>(() => undefined)),
+    });
+    renderManaged('/', api);
+    await tick(0);
+    expect(screen.getByText('Updated just now')).toBeInTheDocument();
+    await tick(30_000);
+    // The set list and the first row are fresh, the second row has not answered in 30 s.
+    expect(screen.getByText('Updated 30 s ago')).toBeInTheDocument();
+    expect(screen.queryByText('Updated just now')).toBeNull();
+  });
+
+  it('marks a stale set list "as of" a time, as the spec asks, and not only with the banner', async () => {
+    let lists = 0;
+    const api = fakeManagedApi({
+      listSets: async () => {
+        lists += 1;
+        if (lists > 2) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
+        return { items: [setSummary()] };
+      },
+    });
+    renderManaged('/', api);
+    await tick(0);
+    expect(screen.queryByText(/^The list of deployment sets is as of /)).toBeNull();
+    await tick(FLEET_POLL_MS);
+    await tick(FLEET_POLL_MS * 2);
+    expect(screen.getByText(/^The list of deployment sets is as of /)).toBeInTheDocument();
+  });
+
+  it('clears the stale mark of a row that goes away, so the banner does not stay up for it', async () => {
+    let failing = false;
+    let gone = false;
+    const api = fakeManagedApi({
+      listSets: async () => ({ items: [gone ? setSummary({ id: OTHER_SET_ID, name: 'search' }) : setSummary()] }),
+      getMe: async () => meWith('viewer'),
+      listNodes: async (id) => {
+        if (failing && id === SET_ID) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
+        return nodesResponse([], { desired: { set_id: id, epoch: 1, generation: 0, content_sha256: null } });
+      },
+    });
+    renderManaged('/', api);
+    await tick(0);
+    failing = true;
+    await tick(FLEET_POLL_MS);
+    await tick(FLEET_POLL_MS * 2);
+    expect(noticeStatuses().some((el) => el.textContent?.includes('Status may be out of date'))).toBe(true);
+    failing = false;
+    gone = true;
+    await tick(FLEET_POLL_MS);
+    expect(screen.queryByRole('link', { name: 'payments' })).toBeNull();
+    expect(noticeStatuses().some((el) => el.textContent?.includes('Status may be out of date'))).toBe(false);
+  });
+
+  it('cuts a long set name in the announcement at 100 characters', async () => {
+    const name = `${'a'.repeat(150)}`;
+    let connected = true;
+    const api = fakeManagedApi({
+      listSets: async () => ({ items: [setSummary({ name })] }),
+      listNodes: async () => nodesResponse([node('a'), node('b', { connected })]),
+    });
+    renderManaged('/', api);
+    await tick(0);
+    connected = false;
+    await tick(FLEET_POLL_MS);
+    expect(announced()).toBe(`${'a'.repeat(100)}: Stale`);
+  });
+
+  it('gives the cells that have no value a word for a screen reader', async () => {
+    const api = fakeManagedApi({ listNodes: async () => Promise.reject(new ApiError(502, 'control_plane_unreachable', 'x', {})) });
+    renderManaged('/', api);
+    await tick(0);
+    const row = screen.getByRole('link', { name: 'payments' }).closest('tr')!;
+    expect(within(row).getAllByText('Unknown')).toHaveLength(2);
+    expect(within(row).getAllByText('—').every((dash) => dash.getAttribute('aria-hidden') === 'true')).toBe(true);
+  });
+
   it('shows "Updated just now" and then counts the seconds, as plain text', async () => {
     renderManaged('/', fakeManagedApi({ listSets: async () => ({ items: [setSummary()] }) }));
     await tick(0);
@@ -124,6 +219,10 @@ describe('Set overview: polling', () => {
     expect(screen.queryByText('Status unavailable')).toBeNull();
     expect(screen.getByText('Waiting for nodes.')).toBeInTheDocument();
     // The change from Active to Pending is announced once.
+    // The restart is a background read: every call of it carries the poll mark.
+    const flag = (call: unknown[]) => (call[call.length - 1] as { poll?: boolean } | undefined)?.poll === true;
+    expect(flag(api.listNodes.mock.calls.at(-1)!)).toBe(true);
+    expect(flag(api.listRollouts.mock.calls.at(-1)!)).toBe(true);
     expect(announced()).toBe('Pending');
     await tick(FLEET_POLL_MS * 3);
     expect(announced()).toBe('Pending');
@@ -139,6 +238,25 @@ describe('Set overview: polling', () => {
     await tick(FLEET_POLL_MS);
     expect(api.getSet.mock.calls.map(flag)).toEqual([false, true]);
     expect(api.listNodes.mock.calls.map(flag)).toEqual([false, true]);
+  });
+
+  it('shows how old the fleet reading is, as plain text', async () => {
+    renderManaged('/sets/payments/', fakeManagedApi({}));
+    await tick(0);
+    expect(screen.getByText('Updated just now')).toBeInTheDocument();
+    await tick(4000);
+    await tick(3000);
+    expect(screen.getByText(/^Updated [67] s ago$/)).toBeInTheDocument();
+  });
+
+  it('bounds the length of a rollout state and mode from the server', async () => {
+    const api = fakeManagedApi({
+      listRollouts: async () => ({ items: [rolloutSummary({ state: 'x'.repeat(200) as never, mode: 'y'.repeat(200) as never })], next_before: null }),
+    });
+    const { container } = renderManaged('/sets/payments/', api);
+    await tick(0);
+    expect(container.textContent).not.toContain('x'.repeat(33));
+    expect(container.textContent).not.toContain('y'.repeat(33));
   });
 
   it('reads the set by its id, resolved from the name in the address', async () => {

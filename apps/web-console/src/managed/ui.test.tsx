@@ -39,4 +39,11 @@ describe('Announcer', () => {
     render(<Announcer text="x" />);
     expect(screen.getByRole('status')).toHaveClass('visually-hidden');
   });
+
+  it('keeps only the last five messages', () => {
+    const { rerender } = render(<Announcer text="s0" />);
+    for (let i = 1; i <= 8; i += 1) rerender(<Announcer text={`s${i}`} />);
+    const kept = [...screen.getByRole('status').querySelectorAll('p')].map((p) => p.textContent);
+    expect(kept).toEqual(['s4', 's5', 's6', 's7', 's8']);
+  });
 });

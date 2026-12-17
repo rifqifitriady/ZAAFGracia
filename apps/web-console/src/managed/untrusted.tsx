@@ -12,6 +12,12 @@ const UNSAFE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028
 
 export const MAX_UNTRUSTED = 512;
 
+/** `cleanText` and cut at `max` characters (a short server value such as a state, a mode or a count). */
+export function cleanShort(value: unknown, max = 32): string {
+  const chars = [...cleanText(value)];
+  return chars.length > max ? `${chars.slice(0, max).join('')}…` : chars.join('');
+}
+
 /** Replaces control and bidirectional-override characters with U+FFFD. Tabs and newlines are kept. */
 export function cleanText(value: unknown): string {
   return String(value ?? '').replace(UNSAFE, '\ufffd');

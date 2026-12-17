@@ -23,6 +23,13 @@ export interface Polled<T> {
 
 export interface PolledOptions<T> {
   intervalMs: number;
+  /**
+   * The subject the key belongs to, when the key is the subject plus a version (`fleet:<set>:<generation>`).
+   * A change of key inside the same subject, after that subject has answered, is a restart the user did not
+   * ask for: it is made as a background read (marked as a poll). A new subject, and the first load of a page,
+   * stay the user's own. Without it every key is its own subject.
+   */
+  subject?: string;
   /** False pauses everything (a page that is not shown). */
   enabled?: boolean;
   /** Stop polling once the answer satisfies this (a terminal rollout). */
@@ -47,8 +54,8 @@ const delayAfter = (intervalMs: number, failures: number) =>
  * unreachable) is an ordinary failure that is retried.
  *
  * The fetcher is called with `{ poll: true }` for every background read (a timer tick, a tab shown again,
- * a restart caused by a changed interval or `enabled`) and with `{}` for the first load of a key and for
- * `refresh()`, which are the user's own: pass the options on to the API call so the console server does not
+ * a restart caused by a changed interval, `enabled` or a new version of the same `subject`) and with `{}` for
+ * the first load of a key of a new subject and for `refresh()`, which are the user's own: pass the options on to the API call so the console server does not
  * count a poll as activity and restart the idle timer.
  *
  * The newest request wins: `refresh()` always starts a new request, even when a poll is in flight, and the
@@ -67,6 +74,9 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
   });
   const runner = useRef<() => Promise<void>>(() => Promise.resolve());
   const startedKey = useRef<string | null>(null);
+  // The subject that last answered or failed: a key of the same subject is a restart, not a navigation.
+  const startedSubject = useRef<string | null>(null);
+  const subject = options.subject ?? key;
   // The missed polls of the current key. It lives here and not in the effect, so a restart caused by a changed
   // interval or `enabled` continues the count that the state (and its stale mark) already shows.
   const missed = useRef<{ key: string; count: number }>({ key, count: 0 });
@@ -90,7 +100,7 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
     let sequence = 0;
     let inFlight = 0;
     // The first load found the tab hidden: it is made as soon as the tab is shown, not one interval later.
-    let loadWhenShown = false;
+    let loadWhenShown: 'initial' | 'restart' | null = null;
     // The newest request started, so a superseded `refresh()` can wait for the answer that replaced it.
     let newest: Promise<void> = Promise.resolve();
 
@@ -103,11 +113,13 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
     };
 
     // `initial` and `poll` wait for a visible tab and for a free line; `refresh` is the user's and never waits.
-    const execute = async (mode: 'initial' | 'poll' | 'refresh'): Promise<void> => {
+    // `restart` is a first load of a new version of a subject that already answered: it waits like `initial`
+    // and is sent like a `poll`.
+    const execute = async (mode: 'initial' | 'restart' | 'poll' | 'refresh'): Promise<void> => {
       if (!alive || (finished && mode !== 'refresh')) return;
       if (mode !== 'refresh') {
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-          if (mode === 'initial') loadWhenShown = true;
+          if (mode === 'initial' || mode === 'restart') loadWhenShown = mode;
           else schedule();
           return;
         }
@@ -117,7 +129,7 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
           return;
         }
       }
-      loadWhenShown = false;
+      loadWhenShown = null;
       // Only a refresh can get here after the polling finished (a terminal answer or a 401): it starts again.
       // `failures` is not reset: a failed refresh counts like a failed poll, only an answer clears the count.
       finished = false;
@@ -125,9 +137,10 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
       const mine = ++sequence;
       inFlight += 1;
       try {
-        const data = await latest.current.fetcher(mode === 'poll' ? { poll: true } : {});
+        const data = await latest.current.fetcher(mode === 'poll' || mode === 'restart' ? { poll: true } : {});
         if (!alive || mine !== sequence) return;
         startedKey.current = key;
+        startedSubject.current = subject;
         setFailures(0);
         const at = (latest.current.now ?? Date.now)();
         setState({ key, data, error: null, loading: false, updatedAt: at, failures: 0, ended: false });
@@ -135,6 +148,7 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
       } catch (error) {
         if (!alive || mine !== sequence) return;
         startedKey.current = key;
+        startedSubject.current = subject;
         if (isSessionEnded(error)) {
           finished = true;
           // A tick that found this request out may have armed a timer: nothing is polled after a 401.
@@ -152,7 +166,7 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
       schedule();
     };
 
-    const run = (mode: 'initial' | 'poll' | 'refresh'): Promise<void> => {
+    const run = (mode: 'initial' | 'restart' | 'poll' | 'refresh'): Promise<void> => {
       const before = sequence;
       const request = execute(mode);
       if (sequence !== before) newest = request;
@@ -169,18 +183,18 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
       }
     };
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void run(loadWhenShown ? 'initial' : 'poll');
+      if (document.visibilityState === 'visible') void run(loadWhenShown ?? 'poll');
     };
     document.addEventListener('visibilitychange', onVisible);
     // The first load of a key is the user's own (they navigated); a restart on the same key is a background read.
-    void run(startedKey.current === key ? 'poll' : 'initial');
+    void run(startedKey.current === key ? 'poll' : startedSubject.current === subject ? 'restart' : 'initial');
     return () => {
       alive = false;
       clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisible);
       runner.current = () => Promise.resolve();
     };
-  }, [key, intervalMs, enabled]);
+  }, [key, subject, intervalMs, enabled]);
 
   const refresh = useCallback(() => runner.current(), []);
   const view = state.key === key ? state : fresh<T>(key);

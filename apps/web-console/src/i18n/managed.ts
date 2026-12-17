@@ -145,6 +145,8 @@ export const managedStrings = {
     noRollout: 'None open',
     nodesOf: (connected: string, registered: string) => `${connected} of ${registered}`,
     nodesUnknown: '—',
+    unknownCell: 'Unknown',
+    listAsOf: (time: string) => `The list of deployment sets is as of ${time}.`,
     announce: (name: string, state: string) => `${name}: ${state}`,
   },
 

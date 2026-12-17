@@ -121,7 +121,9 @@ describe('signed in', () => {
 });
 
 describe('session lifecycle', () => {
-  const blurAndFocusAfter = (ms: number) => {
+  const blurAndFocusAfter = async (ms: number) => {
+  // See the helper of ManagedRoot.safety.test.tsx: the page's passive effects must have run before the focus.
+  await act(async () => undefined);
     const now = Date.now();
     const clock = vi.spyOn(Date, 'now');
     clock.mockReturnValue(now);
@@ -141,7 +143,7 @@ describe('session lifecycle', () => {
     renderManaged('/', api);
     const heading = await screen.findByRole('heading', { name: 'Deployment sets' });
     expired = true;
-    blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
+    await blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
     expect(await screen.findByRole('heading', { name: 'Your session ended' })).toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent('Your session ended. Sign in again.');
     expect(screen.getByRole('link', { name: 'Sign in again' })).toHaveAttribute('href', '/auth/login?return=%2F');
@@ -161,7 +163,7 @@ describe('session lifecycle', () => {
     renderManaged('/', api);
     await screen.findByRole('heading', { name: 'Deployment sets' });
     down = true;
-    blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
+    await blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
     await waitFor(() => expect(api.getMe).toHaveBeenCalledTimes(2));
     // The refresh has failed and its state is applied before "nothing happened" is asserted.
     await waitFor(() => expect(noticeStatuses()).toHaveLength(1));
@@ -173,9 +175,9 @@ describe('session lifecycle', () => {
     const api = fakeManagedApi();
     renderManaged('/', api);
     await screen.findByRole('heading', { name: 'Deployment sets' });
-    blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS - 1);
+    await blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS - 1);
     expect(api.getMe).toHaveBeenCalledTimes(1);
-    blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
+    await blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
     await waitFor(() => expect(api.getMe).toHaveBeenCalledTimes(2));
     expect(within(document.body).getByRole('heading', { name: 'Deployment sets' })).toBeInTheDocument();
   });

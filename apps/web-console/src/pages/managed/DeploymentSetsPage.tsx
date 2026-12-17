@@ -12,7 +12,7 @@ import { usePolled } from '../../managed/usePolled';
 import card from '../../ui/Card.module.css';
 import { PageHeader } from '../../ui/PageHeader';
 import { setHref } from '../../managed/safeUrl';
-import { cleanText, UntrustedText } from '../../managed/untrusted';
+import { cleanShort, cleanText, UntrustedText } from '../../managed/untrusted';
 import { localTime } from './format';
 import { roleLabel } from './roleLabel';
 
@@ -24,7 +24,25 @@ export const ROW_READS_AT_ONCE = 2;
 /** A name from the server, cleaned and cut, for a spoken message. */
 const spoken = (name: string) => [...cleanText(name)].slice(0, 100).join('');
 
-const count = (value: unknown) => cleanText(String(value));
+const count = (value: unknown) => cleanShort(String(value));
+
+/** The "no value" cell: the dash is for the eye, the word for a screen reader. */
+function Unknown() {
+  return (
+    <>
+      <span aria-hidden="true">{t.nodesUnknown}</span>
+      <span className="visually-hidden">{t.unknownCell}</span>
+    </>
+  );
+}
+
+/** What a row tells the page: whether its data is out of date and when it was read. */
+interface RowState {
+  stale: boolean;
+  updatedAt: number | null;
+  /** When the row appeared: the age of a row that has not answered yet. */
+  since: number;
+}
 
 /** Nodes, fleet state and open rollout of one row. Reads are queued, so a long table stays under the console's limit. */
 function FleetCells({
@@ -32,28 +50,29 @@ function FleetCells({
   set,
   limiter,
   onAnnounce,
-  onStale,
+  onRow,
 }: {
   api: ManagedApi;
   set: SetSummary;
   limiter: Limiter;
   onAnnounce: (text: string) => void;
-  onStale: (id: string, stale: boolean) => void;
+  onRow: (id: string, state: RowState | null) => void;
 }) {
   const { fleet, data, error, stale, updatedAt } = useSetFleet(api, set, { limiter });
   const open = data?.rollout && ['canary', 'blocked', 'halted'].includes(data.rollout.state) ? data.rollout : null;
   const asOf = stale && updatedAt !== null ? localTime(new Date(updatedAt).toISOString()) : null;
   useAnnounceChange(fleet ? t.announce(spoken(set.name), fleet.label) : '', onAnnounce);
-  // The page-level banner says so when any row is out of date; a row that goes away takes its mark with it.
+  // The page-level banner and "Updated N s ago" speak for the rows; a row that goes away takes its mark with it.
+  const [since] = useState(() => Date.now());
   useEffect(() => {
-    onStale(set.id, stale);
-    return () => onStale(set.id, false);
-  }, [onStale, set.id, stale]);
+    onRow(set.id, { stale, updatedAt, since });
+    return () => onRow(set.id, null);
+  }, [onRow, set.id, stale, updatedAt, since]);
   return (
     <>
-      <td>{data ? t.nodesOf(count(data.nodes.summary.connected), count(data.nodes.summary.registered)) : t.nodesUnknown}</td>
-      <td>{fleet ? <FleetBadge fleet={fleet} asOf={asOf} /> : error === null ? t.cellLoading : t.nodesUnknown}</td>
-      <td>{open ? `${cleanText(open.state)} (${cleanText(open.mode)})` : data ? t.noRollout : t.nodesUnknown}</td>
+      <td>{data ? t.nodesOf(count(data.nodes.summary.connected), count(data.nodes.summary.registered)) : <Unknown />}</td>
+      <td>{fleet ? <FleetBadge fleet={fleet} asOf={asOf} /> : error === null ? t.cellLoading : <Unknown />}</td>
+      <td>{open ? `${cleanShort(open.state)} (${cleanShort(open.mode)})` : data ? t.noRollout : <Unknown />}</td>
     </>
   );
 }
@@ -64,12 +83,13 @@ export function DeploymentSetsPage() {
   const [search, setSearch] = useState('');
   const [limiter] = useState(() => createLimiter(ROW_READS_AT_ONCE));
   const { messages, announce } = useAnnouncements();
-  const [staleRows, setStaleRows] = useState<ReadonlySet<string>>(new Set());
-  const markStale = useCallback((id: string, stale: boolean) => {
-    setStaleRows((previous) => {
-      if (previous.has(id) === stale) return previous;
-      const next = new Set(previous);
-      if (stale) next.add(id);
+  const [rowStates, setRowStates] = useState<ReadonlyMap<string, RowState>>(new Map());
+  const markRow = useCallback((id: string, state: RowState | null) => {
+    setRowStates((previous) => {
+      const before = previous.get(id) ?? null;
+      if (before === state || (before && state && before.stale === state.stale && before.updatedAt === state.updatedAt && before.since === state.since)) return previous;
+      const next = new Map(previous);
+      if (state) next.set(id, state);
       else next.delete(id);
       return next;
     });
@@ -78,10 +98,15 @@ export function DeploymentSetsPage() {
   // The list is polled too, so a newer generation reaches the rows (which restart their reading) without a reload.
   const list = usePolled((read) => session.api.listSets(read), 'sets', { intervalMs: FLEET_POLL_MS });
   const sets = list.data?.items ?? session.sets;
-  const rows = useMemo(() => {
+  // Every set keeps its row (and its reading) while a search hides it: a row that is only hidden is not read
+  // again, and nothing it has queued is thrown away, when the search is cleared.
+  const matching = useMemo(() => {
     const needle = search.trim().toLowerCase();
-    return sets.filter((s) => !needle || s.name.toLowerCase().includes(needle) || s.id.toLowerCase().includes(needle));
+    return new Set(sets.filter((s) => !needle || s.name.toLowerCase().includes(needle) || s.id.toLowerCase().includes(needle)).map((s) => s.id));
   }, [sets, search]);
+  // The table is as old as its oldest row (or the list): a row slow in the queue must not hide behind a fresh list.
+  const times = [list.updatedAt, ...[...rowStates.values()].map((row) => row.updatedAt ?? row.since)].filter((at): at is number => at !== null);
+  const oldest = times.length > 0 ? Math.min(...times) : null;
 
   const newButton = (
     <DisabledWithReason variant="primary" reason={session.isGlobalAdmin ? t.newNotYet : managedStrings.roles.requiresGlobalAdmin}>
@@ -92,7 +117,7 @@ export function DeploymentSetsPage() {
   return (
     <>
       <PageHeader title={t.title} actions={newButton} />
-      <StaleBanner stale={list.stale || staleRows.size > 0} />
+      <StaleBanner stale={list.stale || [...rowStates.values()].some((row) => row.stale)} />
       <AnnouncementRegion messages={messages} />
       {sets.length === 0 && list.error !== null && !list.data ? (
         <ProblemCard error={list.error} onRetry={() => void list.refresh()} />
@@ -123,8 +148,8 @@ export function DeploymentSetsPage() {
                 </tr>
               </thead>
               <tbody>
-                {rows.map((set) => (
-                  <tr key={set.id}>
+                {sets.map((set) => (
+                  <tr key={set.id} hidden={!matching.has(set.id)}>
                     <th scope="row">
                       <a href={setHref(set.name)}>
                         <UntrustedText value={set.name} />
@@ -134,14 +159,15 @@ export function DeploymentSetsPage() {
                     <td>{roleLabel(session.me, set.id)}</td>
                     <td>{set.generation === 0 ? t.nothingPublished : set.generation}</td>
                     <td>{set.draft_version}</td>
-                    <FleetCells api={session.api} set={set} limiter={limiter} onAnnounce={announce} onStale={markStale} />
+                    <FleetCells api={session.api} set={set} limiter={limiter} onAnnounce={announce} onRow={markRow} />
                   </tr>
                 ))}
               </tbody>
             </table>
-            {rows.length === 0 && <p role="status">{t.noMatch}</p>}
+            {matching.size === 0 && <p role="status">{t.noMatch}</p>}
           </div>
-          <UpdatedAgo at={list.updatedAt} />
+          {list.stale && list.updatedAt !== null && <p className={styles.muted}>{t.listAsOf(localTime(new Date(list.updatedAt).toISOString()))}</p>}
+          <UpdatedAgo at={oldest} />
         </section>
       )}
     </>

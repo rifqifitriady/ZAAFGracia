@@ -17,7 +17,14 @@ afterEach(() => {
   window.history.pushState({}, '', '/');
 });
 
-const blurAndFocusAfter = (ms: number) => {
+/**
+ * The window loses and regains focus `ms` apart. The page that has just appeared has not yet run its passive
+ * effects (the root records that it is ready in one), and under load they can still be waiting when a test
+ * that saw the heading goes on: a focus that arrives first is ignored and the test waits for a refresh that
+ * never starts. So the pending effects are flushed first.
+ */
+const blurAndFocusAfter = async (ms: number) => {
+  await act(async () => undefined);
   const now = Date.now();
   const clock = vi.spyOn(Date, 'now');
   clock.mockReturnValue(now);
@@ -144,7 +151,7 @@ describe('an identity provider that is down', () => {
     renderManaged('/', api);
     await screen.findByRole('heading', { name: 'Deployment sets' });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
+    await blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
     await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
     expect(api.getMe).toHaveBeenCalledTimes(2);
     expect(noticeStatuses()).toHaveLength(1);
@@ -188,7 +195,7 @@ describe('an identity provider that is down', () => {
     });
     const { user } = renderManaged('/', api);
     await screen.findByRole('heading', { name: 'Deployment sets' });
-    blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
+    await blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
     await waitFor(() => expect(noticeStatuses()).toHaveLength(1));
     const status = noticeStatuses()[0]!;
     await user.click(within(status).getByRole('button', { name: 'Refresh my access' }));
@@ -211,7 +218,7 @@ describe('a retry that waits for a visible tab', () => {
     renderManaged('/', api);
     await screen.findByRole('heading', { name: 'Deployment sets' });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
+    await blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
     await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
     expect(api.getMe).toHaveBeenCalledTimes(2);
     const hidden = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
@@ -239,7 +246,7 @@ describe('a retry that is pending when the page goes away', () => {
     const view = renderManaged('/', api);
     await screen.findByRole('heading', { name: 'Deployment sets' });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
+    await blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
     await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
     expect(api.getMe).toHaveBeenCalledTimes(2);
     return { api, ...view };
@@ -315,7 +322,7 @@ describe('a set that is not visible', () => {
     renderManaged('/sets/nope/', api);
     await screen.findByRole('heading', { name: 'Deployment set not found' });
     expired = true;
-    blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
+    await blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
     expect(await screen.findByRole('heading', { name: 'Your session ended' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Deployment set not found' })).toBeNull();
   });

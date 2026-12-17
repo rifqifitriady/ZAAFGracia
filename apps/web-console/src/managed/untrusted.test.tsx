@@ -1,7 +1,16 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
-import { cleanText, MASKED, maskSecrets, MAX_UNTRUSTED, UntrustedText } from './untrusted';
+import { cleanShort, cleanText, MASKED, maskSecrets, MAX_UNTRUSTED, UntrustedText } from './untrusted';
+
+describe('cleanShort', () => {
+  it('cleans and cuts a short server value at the limit, counting characters not code units', () => {
+    expect(cleanShort('a\u202eb')).toBe('a\ufffdb');
+    expect(cleanShort('x'.repeat(32))).toBe('x'.repeat(32));
+    expect(cleanShort('x'.repeat(33))).toBe(`${'x'.repeat(32)}…`);
+    expect(cleanShort('😀'.repeat(5), 3)).toBe('😀😀😀…');
+  });
+});
 
 describe('cleanText', () => {
   it('replaces controls and bidirectional overrides and keeps newlines and tabs', () => {

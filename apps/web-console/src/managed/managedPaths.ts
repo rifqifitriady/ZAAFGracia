@@ -14,7 +14,8 @@ export const activityPath = '/activity';
 export const settingsPath = '/settings';
 
 export const revisionPath = (generation: number) => `/configuration/revisions/${segment(String(generation))}`;
-export const rolloutPath = (id: string) => `/configuration/rollouts/${segment(id)}`;
+/** A rollout id that would read as a dot segment goes to the rollouts tab, as `setUrl` does for a set. */
+export const rolloutPath = (id: string) => (id === '' || id === '.' || id === '..' ? rolloutsTabPath : `${rolloutsTabPath}/${segment(id)}`);
 
 /** Full URL of a set's console, for links from outside the set (a different router basename). */
 export const setUrl = (name: string, path = '/') =>

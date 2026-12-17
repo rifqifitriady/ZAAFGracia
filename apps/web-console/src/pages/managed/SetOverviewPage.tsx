@@ -6,7 +6,7 @@ import { rolloutPath } from '../../managed/managedPaths';
 import { Announcer, FleetBadge, ProblemCard, Skeleton, StaleBanner, UpdatedAgo } from '../../managed/ui';
 import { FLEET_POLL_MS, useSetFleet } from '../../managed/useSetFleet';
 import { usePolled } from '../../managed/usePolled';
-import { cleanText, UntrustedText } from '../../managed/untrusted';
+import { cleanShort, UntrustedText } from '../../managed/untrusted';
 import card from '../../ui/Card.module.css';
 import view from '../../ui/DataView.module.css';
 import { PageHeader } from '../../ui/PageHeader';
@@ -15,7 +15,7 @@ import { Time } from './Time';
 
 const t = managedStrings.overview;
 
-const count = (value: unknown) => cleanText(String(value));
+const count = (value: unknown) => cleanShort(String(value));
 
 /** `/sets/<name>/`: what this deployment set is, its fleet state (spec section 10) and its newest rollout. */
 export function SetOverviewPage() {
@@ -45,7 +45,7 @@ export function SetOverviewPage() {
             {data.rollout ? (
               <>
                 {t.openRollout}:{' '}
-                {t.rolloutLine(cleanText(data.rollout.state), cleanText(data.rollout.mode), count(data.rollout.target_generation))}{' '}
+                {t.rolloutLine(cleanShort(data.rollout.state), cleanShort(data.rollout.mode), count(data.rollout.target_generation))}{' '}
                 <Link to={rolloutPath(data.rollout.id)}>{t.viewRollout}</Link>
               </>
             ) : (

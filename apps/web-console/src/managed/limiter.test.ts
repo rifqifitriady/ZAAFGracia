@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { createLimiter } from './limiter';
+import { describe, expect, it, vi } from 'vitest';
+import { createLimiter, Skipped } from './limiter';
 
 describe('createLimiter', () => {
   it('runs at most N tasks at once, in order, and keeps going after a failure', async () => {
@@ -22,5 +22,32 @@ describe('createLimiter', () => {
     expect(peak).toBe(2);
     expect(order).toEqual([1, 2, 3, 4, 5]);
     expect(results.map((r) => r.status)).toEqual(['fulfilled', 'rejected', 'fulfilled', 'fulfilled', 'fulfilled']);
+  });
+
+  it('counts a task that throws before it returns a promise as a failed task and frees its slot', async () => {
+    const limiter = createLimiter(1);
+    const throwing = limiter.run((() => {
+      throw new Error('sync');
+    }) as () => Promise<number>);
+    const after = limiter.run(async () => 7);
+    await expect(throwing).rejects.toThrow('sync');
+    await expect(after).resolves.toBe(7);
+  });
+
+  it('does not run a task that its owner no longer wants when its turn comes, and does not lose the slot', async () => {
+    const limiter = createLimiter(1);
+    let release!: () => void;
+    const first = limiter.run(() => new Promise<void>((resolve) => void (release = resolve)));
+    let wanted = true;
+    const ran = vi.fn(async () => 1);
+    const skipped = limiter.run(ran, () => wanted);
+    const last = limiter.run(async () => 3);
+    wanted = false;
+    await new Promise((r) => setTimeout(r, 0));
+    release();
+    await first;
+    await expect(skipped).rejects.toBeInstanceOf(Skipped);
+    await expect(last).resolves.toBe(3);
+    expect(ran).not.toHaveBeenCalled();
   });
 });

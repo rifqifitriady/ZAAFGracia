@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { localTime } from '../pages/managed/format';
 import { deriveFleetState, type FleetState } from './fleet';
 import type { Limiter } from './limiter';
@@ -7,13 +7,18 @@ import type { FleetNode, NodesResponse, RolloutDetail, RolloutSummary } from './
 import { usePolled, type Polled } from './usePolled';
 
 export const FLEET_POLL_MS = 10_000;
-/** The control plane allows up to 500 nodes a page. */
-export const NODES_PAGE = 500;
-/** At most this many pages are read for one set (5000 nodes). A set with more is shown as Unknown, never as Active. */
-export const MAX_NODE_PAGES = 10;
+/** The `limit` of a nodes panel that shows one page of nodes and says "Showing 100 of N" (spec section 12). */
+export const NODES_PAGE = 100;
+/** The page size of the fleet reader, which reads every page: the most the control plane allows. */
+export const FLEET_NODES_PAGE = 500;
+/**
+ * The fleet reader reads at most this many pages for one set (5000 nodes). Exactly this many pages that end
+ * the list are complete (the state can be Active); a set that needs one more is Unknown, never Active.
+ */
+export const MAX_FLEET_NODE_PAGES = 10;
 
 export interface FleetSnapshot {
-  /** Every node when the whole list was read (`next_after` null); otherwise the first page, and the state is Unknown. */
+  /** Every node when the whole list was read (`next_after` null); otherwise what was read, with `next_after` set, and the state is Unknown. */
   nodes: NodesResponse;
   /** The newest rollout, if the set has one. */
   rollout: RolloutSummary | null;
@@ -24,11 +29,16 @@ export interface FleetSnapshot {
 const sameDesired = (a: NodesResponse['desired'], b: NodesResponse['desired']) =>
   a.set_id === b.set_id && a.epoch === b.epoch && a.generation === b.generation && a.content_sha256 === b.content_sha256;
 
+/** Two pages of one list agree on the revision, the number of registered nodes and the newest rollout's state. */
+const sameSnapshot = (a: NodesResponse, b: NodesResponse) =>
+  sameDesired(a.desired, b.desired) && a.summary.registered === b.summary.registered && (a.rollout?.state ?? null) === (b.rollout?.state ?? null);
+
 /**
  * Reads every page of a set's nodes. The pages are one list only if they agree: when a later page names a
- * different desired revision, repeats a node, or the cursor does not advance, or when the bound is reached,
- * the first page comes back with its `next_after` still set. `deriveFleetState` then cannot confirm that every
- * node runs the target, so the badge says Unknown. A failed page rejects the whole read.
+ * different desired revision, registered count or rollout state, repeats a node, or the cursor does not
+ * advance, the first page comes back as it was, with its `next_after` still set. When the bound is reached the
+ * nodes read so far come back, also with `next_after` still set. In both cases `deriveFleetState` cannot
+ * confirm that every node runs the target, so the badge says Unknown. A failed page rejects the whole read.
  */
 async function loadAllNodes(first: NodesResponse, readPage: (after: string) => Promise<NodesResponse>): Promise<NodesResponse> {
   if (first.next_after === null) return first;
@@ -36,9 +46,9 @@ async function loadAllNodes(first: NodesResponse, readPage: (after: string) => P
   const seen = new Set(items.map((node) => node.node_id));
   if (seen.size !== items.length) return first;
   let cursor: string | null = first.next_after;
-  for (let pages = 1; cursor !== null && pages < MAX_NODE_PAGES; pages += 1) {
+  for (let pages = 1; cursor !== null && pages < MAX_FLEET_NODE_PAGES; pages += 1) {
     const page = await readPage(cursor);
-    if (!sameDesired(first.desired, page.desired) || page.next_after === cursor) return first;
+    if (!sameSnapshot(first, page) || page.next_after === cursor) return first;
     for (const node of page.items) {
       if (seen.has(node.node_id)) return first;
       seen.add(node.node_id);
@@ -54,13 +64,20 @@ async function loadAllNodes(first: NodesResponse, readPage: (after: string) => P
  * its detail. `options` goes to every call (a poll is marked on each one), and `limiter` queues each call so a
  * table of rows stays under the console server's limit of calls in flight.
  */
-export async function loadFleet(api: ManagedApi, setId: string, options: ReadOptions = {}, limiter?: Limiter): Promise<FleetSnapshot> {
-  const queued = <T,>(task: () => Promise<T>) => (limiter ? limiter.run(task) : task());
+export async function loadFleet(
+  api: ManagedApi,
+  setId: string,
+  options: ReadOptions = {},
+  limiter?: Limiter,
+  /** Asked when a queued call's turn comes: false skips the call (the row went away or restarted). */
+  wanted?: () => boolean,
+): Promise<FleetSnapshot> {
+  const queued = <T,>(task: () => Promise<T>) => (limiter ? limiter.run(task, wanted) : task());
   const [first, rollouts] = await Promise.all([
-    queued(() => api.listNodes(setId, { limit: NODES_PAGE }, options)),
+    queued(() => api.listNodes(setId, { limit: FLEET_NODES_PAGE }, options)),
     queued(() => api.listRollouts(setId, { limit: 1 }, options)),
   ]);
-  const nodes = await loadAllNodes(first, (after) => queued(() => api.listNodes(setId, { after, limit: NODES_PAGE }, options)));
+  const nodes = await loadAllNodes(first, (after) => queued(() => api.listNodes(setId, { after, limit: FLEET_NODES_PAGE }, options)));
   const rollout = rollouts.items[0] ?? null;
   const detail = rollout?.state === 'canary' ? (await queued(() => api.getRollout(setId, rollout.id, options))).rollout : null;
   return { nodes, rollout, detail };
@@ -78,7 +95,22 @@ export interface SetFleet extends Polled<FleetSnapshot> {
  */
 export function useSetFleet(api: ManagedApi, set: { id: string; generation: number }, options: { limiter?: Limiter; enabled?: boolean } = {}): SetFleet {
   const { limiter, enabled = true } = options;
-  const polled = usePolled((read) => loadFleet(api, set.id, read, limiter), `fleet:${set.id}:${set.generation}`, { intervalMs: FLEET_POLL_MS, enabled });
+  const key = `fleet:${set.id}:${set.generation}`;
+  // The key whose reads are wanted: a queued call of a row that went away, or of an older generation, is skipped.
+  // This effect is declared before `usePolled`'s, so it has run when the first read is queued.
+  const wantedKey = useRef<string | null>(null);
+  useEffect(() => {
+    wantedKey.current = key;
+    return () => {
+      wantedKey.current = null;
+    };
+  }, [key]);
+  const polled = usePolled((read) => loadFleet(api, set.id, read, limiter, () => wantedKey.current === key), key, {
+    intervalMs: FLEET_POLL_MS,
+    enabled,
+    // A new generation of the same set is a restart in the background, not something the user asked for.
+    subject: `fleet:${set.id}`,
+  });
   const { data, error, updatedAt } = polled;
   const fleet = useMemo(() => {
     if (!data && error === null) return null;
