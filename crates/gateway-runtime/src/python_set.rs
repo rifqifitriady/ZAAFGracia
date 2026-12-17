@@ -62,8 +62,18 @@ fn spec_index(pointer: &str) -> Option<usize> {
         .ok()
 }
 
+/// True when the earlier verification of `a` still holds for `b`: everything
+/// the handshake reads (the plugin and its config, the server that was asked)
+/// and the failure mode, which decides whether a problem refuses the config.
+/// An entry that only warned while fail-open therefore has to be verified
+/// again when it becomes fail-closed. The deadline, the headers and
+/// `allow_reject` are not read by the handshake.
 fn same_binding(a: &CompiledPythonPlugin, b: &CompiledPythonPlugin) -> bool {
-    a.id == b.id && a.server == b.server && a.plugin == b.plugin && a.config_json == b.config_json
+    a.id == b.id
+        && a.server == b.server
+        && a.plugin == b.plugin
+        && a.config_json == b.config_json
+        && a.failure_mode == b.failure_mode
 }
 
 fn unavailable_message(fault: Fault) -> &'static str {
@@ -368,6 +378,21 @@ mod tests {
     }
 
     #[test]
+    fn a_soft_failed_entry_made_fail_closed_is_verified_again_on_a_carried_server() {
+        // Nobody listens: the fail-open entry only warns.
+        let open = config(|doc| doc["spec"]["routes"][0]["plugin_ids"] = json!(["tier-enrich"]));
+        let (first, _) = PythonSet::prepare(&open, None).unwrap();
+        let first = first.expect("a set");
+        // Same server, same binding, but the entry is now fail-closed.
+        let closed = config(|doc| {
+            doc["spec"]["routes"][0]["plugin_ids"] = json!(["tier-enrich"]);
+            doc["spec"]["plugins"][1]["failure_mode"] = json!("closed");
+        });
+        let problem = PythonSet::prepare(&closed, Some(&first)).expect_err("refused");
+        assert_eq!(problem.code, PLUGIN_UNAVAILABLE);
+    }
+
+    #[test]
     fn the_status_lists_the_servers_in_document_order() {
         let two = config(|doc| {
             let mut second = doc["spec"]["plugin_servers"][0].clone();
@@ -408,9 +433,14 @@ mod tests {
         let mut other = base.clone();
         other.server = "elsewhere".into();
         assert!(!same_binding(&base, &other));
+        // A fail-open entry may have only warned; closed, it must pass.
+        let mut other = base.clone();
+        other.failure_mode = FailureMode::Open;
+        assert!(!same_binding(&base, &other));
         // Settings the handshake does not read do not need a new one.
         let mut other = base.clone();
         other.deadline_ms += 1;
+        other.allow_reject = !other.allow_reject;
         other.owned_headers.push("x-more".into());
         assert!(same_binding(&base, &other));
     }

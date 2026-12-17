@@ -759,8 +759,8 @@ mod tests {
     use gateway_distribution::client;
 
     use super::{
-        FATAL, connect_target, exit_code, install_panic_hook, overlaps, prepare_first,
-        safe_source_path, wait_for_listeners,
+        FATAL, PLUGIN_UNAVAILABLE, Problem, connect_target, exit_code, install_panic_hook,
+        overlaps, prepare_first, safe_source_path, wait_for_listeners,
     };
 
     fn addr(s: &str) -> std::net::SocketAddr {
@@ -1072,31 +1072,71 @@ mod tests {
             .unwrap()
     }
 
+    /// The first start of a Python plugin config maps to the exit codes the
+    /// plan promises: an unreachable server is an I/O failure, a mismatch a
+    /// configuration one. A pure function: no panic hook is involved.
     #[test]
-    fn the_first_generation_carries_the_python_set_and_refuses_an_unreachable_server() {
+    fn python_plugin_problems_have_their_exit_codes() {
+        let unavailable = Problem::new(
+            PLUGIN_UNAVAILABLE,
+            "/spec/plugin_servers/0/socket_path",
+            "x",
+        );
+        assert_eq!(exit_code(&unavailable), 3);
+        let invalid = Problem::new(
+            gateway_runtime::PLUGIN_INVALID,
+            "/spec/plugins/0/plugin",
+            "x",
+        );
+        assert_eq!(exit_code(&invalid), 1);
+    }
+
+    /// Re-exec helper: `prepare_first` installs the process-wide panic hook
+    /// (and sets `FATAL`), so its assertions run in a child process only.
+    #[test]
+    #[ignore = "re-exec helper for the_first_generation_carries_the_python_set"]
+    fn python_first_generation_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
         let dir = std::path::Path::new(".");
-        // A fail-closed entry on a server nobody listens on refuses the start
-        // with exit code 3.
-        let Err(error) = prepare_first(
+        // A fail-closed entry on a server nobody listens on refuses the start.
+        match prepare_first(
             python_config(serde_json::json!(["add-gateway-header"])),
             dir,
-        ) else {
-            panic!("the start was not refused");
-        };
-        assert_eq!(error.code, super::PLUGIN_UNAVAILABLE);
-        assert_eq!(exit_code(&error), 3);
+        ) {
+            Err(error) => {
+                child_check!(
+                    error.code == PLUGIN_UNAVAILABLE,
+                    "unexpected code {}",
+                    error.code
+                );
+                child_check!(exit_code(&error) == 3, "exit code {}", exit_code(&error));
+            }
+            Ok(_) => child_fail!("the start was not refused"),
+        }
         // A fail-open entry only warns, and the snapshot carries the set.
-        let first = prepare_first(python_config(serde_json::json!(["tier-enrich"])), dir)
-            .expect("prepared");
-        assert!(first.snapshot.python().is_some());
+        let Ok(first) = prepare_first(python_config(serde_json::json!(["tier-enrich"])), dir)
+        else {
+            child_fail!("a fail-open entry refused the start");
+        };
+        child_check!(first.snapshot.python().is_some(), "no set on the snapshot");
         // The first generation holds its listener probe until it is dropped.
         drop(first);
         // No Python entry bound: no set.
-        let none = prepare_first(python_config(serde_json::json!([])), dir).expect("prepared");
-        assert!(none.snapshot.python().is_none());
-        // `prepare_first` installs the process-wide panic hook; put the
-        // default one back so later tests in this process report normally.
-        FATAL.store(false, std::sync::atomic::Ordering::SeqCst);
-        drop(std::panic::take_hook());
+        let Ok(none) = prepare_first(python_config(serde_json::json!([])), dir) else {
+            child_fail!("a config without Python entries refused the start");
+        };
+        child_check!(none.snapshot.python().is_none(), "a set without entries");
+        println!("FIRST_GENERATION_OK");
+    }
+
+    #[test]
+    fn the_first_generation_carries_the_python_set() {
+        let out = run_child("serve::tests::python_first_generation_child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+        assert!(stdout.contains("FIRST_GENERATION_OK"), "{stdout}\n{stderr}");
     }
 }

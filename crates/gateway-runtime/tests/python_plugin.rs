@@ -974,17 +974,22 @@ async fn an_uncounted_failure_between_counted_ones_does_not_reset_the_count() {
     assert_eq!(client.status().circuit, State::Open);
 }
 
-/// `gateway-python.json` with the `enrich` server on the fake's socket.
-fn config_for(fake: &Fake, tweak: impl FnOnce(&mut Value)) -> CompiledConfig {
+/// `gateway-python.json` with the `enrich` server on `socket`, then `tweak`.
+fn python_config(socket: &str, tweak: impl FnOnce(&mut Value)) -> CompiledConfig {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../examples/standalone/gateway-python.json"
     );
     let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    doc["spec"]["plugin_servers"][0]["socket_path"] = json!(fake.socket.to_str().unwrap());
+    doc["spec"]["plugin_servers"][0]["socket_path"] = json!(socket);
     tweak(&mut doc);
     let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
     compile_config(native, &CompileContext::standalone()).unwrap()
+}
+
+/// The same with the `enrich` server on the fake's socket.
+fn config_for(fake: &Fake, tweak: impl FnOnce(&mut Value)) -> CompiledConfig {
+    python_config(fake.socket.to_str().unwrap(), tweak)
 }
 
 /// The prepare calls block, so they run off the test's async runtime.
@@ -1051,8 +1056,8 @@ async fn an_unchanged_server_is_carried_over_without_a_new_handshake_and_a_chang
     let (first, _) = prepare(config_for(&fake, |_| {}), None).await.unwrap();
     let first = std::sync::Arc::new(first.unwrap());
     assert!(fake.sees("describe", 2000));
-    // Same server definition, one binding's config changed: the client and
-    // its connection are reused, and no new `Describe` is sent.
+    // Same server definition, one binding's config changed (and accepted by
+    // its schema): the client and its connection are reused.
     let changed_config = config_for(&fake, |doc| {
         doc["spec"]["plugins"][0]["config"] = json!({ "value": "other" });
     });
@@ -1071,6 +1076,9 @@ async fn an_unchanged_server_is_carried_over_without_a_new_handshake_and_a_chang
             .config_json,
         br#"{"value":"other"}"#
     );
+    // The connected client answers the check from the `Describe` it already
+    // holds, so nothing new goes on the wire. That the handshake is skipped
+    // for an unchanged binding is shown by the test with the server down.
     assert!(!fake.sees("describe", 300));
     // A changed server definition gets a new client and is reported.
     let second = std::sync::Arc::new(second);
@@ -1124,16 +1132,10 @@ async fn a_server_no_route_binds_any_more_is_dropped_with_its_client() {
 /// A configuration that binds only the fail-open entry, with the server's
 /// socket pointing nowhere: it prepares (with a warning) without any server.
 fn open_only_config(tweak: impl FnOnce(&mut Value)) -> CompiledConfig {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/standalone/gateway-python.json"
-    );
-    let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    doc["spec"]["plugin_servers"][0]["socket_path"] = json!("/tmp/zaaf-py-absent/enrich.sock");
-    doc["spec"]["routes"][0]["plugin_ids"] = json!(["tier-enrich"]);
-    tweak(&mut doc);
-    let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
-    compile_config(native, &CompileContext::standalone()).unwrap()
+    python_config("/tmp/zaaf-py-absent/enrich.sock", |doc| {
+        doc["spec"]["routes"][0]["plugin_ids"] = json!(["tier-enrich"]);
+        tweak(doc);
+    })
 }
 
 #[test]
@@ -1172,4 +1174,168 @@ fn a_generation_carries_the_python_set_and_reports_a_changed_server() {
         .map(|r| r.id.as_str())
         .collect();
     assert_eq!(resets, ["enrich"]);
+}
+
+/// A set prepared against a fake with both plugins, and the numbers a failed
+/// reload must leave alone.
+struct Carried {
+    fake: Fake,
+    first: std::sync::Arc<PythonSet>,
+    client: std::sync::Arc<PythonPluginClient>,
+    holders: usize,
+}
+
+async fn carried() -> Carried {
+    let fake = Fake::start(&["--plugin", SCHEMA, "--plugin", "tier"]);
+    let (first, _) = prepare(config_for(&fake, |_| {}), None).await.unwrap();
+    let first = std::sync::Arc::new(first.unwrap());
+    let client = std::sync::Arc::clone(&first.step("tier-enrich").unwrap().client);
+    let holders = std::sync::Arc::strong_count(&client);
+    Carried {
+        fake,
+        first,
+        client,
+        holders,
+    }
+}
+
+impl Carried {
+    /// A reload that is refused leaves the previous set serving: its server is
+    /// still connected and nobody else took hold of its client.
+    fn assert_untouched(&self) {
+        assert!(self.first.status()[0].up);
+        assert_eq!(std::sync::Arc::strong_count(&self.client), self.holders);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn a_changed_binding_on_a_carried_server_is_verified_again() {
+    let c = carried().await;
+    // A config the plugin's schema refuses.
+    let bad = config_for(&c.fake, |doc| {
+        doc["spec"]["plugins"][0]["config"] = json!({ "value": 7 });
+    });
+    let problem = prepare(bad, Some(c.first.clone())).await.unwrap_err();
+    assert_eq!(
+        (problem.code, problem.pointer.as_str()),
+        ("PLUGIN_INVALID", "/spec/plugins/0/config/value")
+    );
+    c.assert_untouched();
+    // A newly bound entry for a plugin the server does not list.
+    let ghost = config_for(&c.fake, |doc| {
+        let mut entry = doc["spec"]["plugins"][0].clone();
+        entry["id"] = json!("ghost");
+        entry["plugin"] = json!("ghost");
+        entry["owned_headers"] = json!(["x-ghost"]);
+        doc["spec"]["plugins"].as_array_mut().unwrap().push(entry);
+        doc["spec"]["routes"][0]["plugin_ids"] =
+            json!(["add-gateway-header", "tier-enrich", "ghost"]);
+    });
+    let problem = prepare(ghost, Some(c.first.clone())).await.unwrap_err();
+    assert_eq!(
+        (problem.code, problem.pointer.as_str()),
+        ("PLUGIN_INVALID", "/spec/plugins/2/plugin")
+    );
+    c.assert_untouched();
+    // The same entry as a fail-open one only warns.
+    let open_ghost = config_for(&c.fake, |doc| {
+        let mut entry = doc["spec"]["plugins"][0].clone();
+        entry["id"] = json!("ghost");
+        entry["plugin"] = json!("ghost");
+        entry["owned_headers"] = json!(["x-ghost"]);
+        entry["failure_mode"] = json!("open");
+        doc["spec"]["plugins"].as_array_mut().unwrap().push(entry);
+        doc["spec"]["routes"][0]["plugin_ids"] =
+            json!(["add-gateway-header", "tier-enrich", "ghost"]);
+    });
+    let (set, _) = prepare(open_ghost, Some(c.first.clone())).await.unwrap();
+    assert!(set.unwrap().step("ghost").is_some());
+    c.assert_untouched();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn an_entry_that_only_warned_is_verified_again_when_it_becomes_fail_closed() {
+    // `tier` is not listed: the fail-open entry `tier-enrich` only warns.
+    let mut fake = Fake::start(&["--plugin", SCHEMA]);
+    let (first, _) = prepare(config_for(&fake, |_| {}), None).await.unwrap();
+    let first = std::sync::Arc::new(first.unwrap());
+    let to_closed = |fake: &Fake| {
+        config_for(fake, |doc| {
+            doc["spec"]["plugins"][1]["failure_mode"] = json!("closed");
+        })
+    };
+    let problem = prepare(to_closed(&fake), Some(first.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (problem.code, problem.pointer.as_str()),
+        ("PLUGIN_INVALID", "/spec/plugins/1/plugin")
+    );
+    // Without a change of mode the same reload still carries over.
+    let (same, _) = prepare(config_for(&fake, |_| {}), Some(first.clone()))
+        .await
+        .unwrap();
+    assert!(same.is_some());
+    // With the server gone the flip is refused as unreachable.
+    fake.kill();
+    assert!(until(5, || !first.status()[0].up).await);
+    let problem = prepare(to_closed(&fake), Some(first.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(problem.code, "PLUGIN_UNAVAILABLE");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn only_the_server_no_route_binds_any_more_is_dropped() {
+    let fake = Fake::start(&["--plugin", SCHEMA, "--plugin", "tier"]);
+    let other = Fake::start(&["--plugin", "tier"]);
+    let two = |fake: &Fake, plugin_ids: Value| {
+        config_for(fake, |doc| {
+            let mut server = doc["spec"]["plugin_servers"][0].clone();
+            server["id"] = json!("other");
+            server["socket_path"] = json!(other.socket.to_str().unwrap());
+            doc["spec"]["plugin_servers"]
+                .as_array_mut()
+                .unwrap()
+                .push(server);
+            let mut entry = doc["spec"]["plugins"][1].clone();
+            entry["id"] = json!("other-tier");
+            entry["server"] = json!("other");
+            entry["owned_headers"] = json!(["x-other"]);
+            doc["spec"]["plugins"].as_array_mut().unwrap().push(entry);
+            doc["spec"]["routes"][0]["plugin_ids"] = plugin_ids;
+        })
+    };
+    let (first, _) = prepare(
+        two(
+            &fake,
+            json!(["add-gateway-header", "tier-enrich", "other-tier"]),
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    let first = std::sync::Arc::new(first.unwrap());
+    assert_eq!(first.status().len(), 2);
+    let kept = std::sync::Arc::clone(&first.step("tier-enrich").unwrap().client);
+    let gone = std::sync::Arc::clone(&first.step("other-tier").unwrap().client);
+    let (second, resets) = prepare(
+        two(&fake, json!(["add-gateway-header", "tier-enrich"])),
+        Some(first.clone()),
+    )
+    .await
+    .unwrap();
+    let second = second.unwrap();
+    assert!(resets.is_empty() && second.status().len() == 1);
+    drop(first);
+    // The server still bound keeps its client; the other one's last owner is
+    // this test.
+    assert!(std::sync::Arc::ptr_eq(
+        &kept,
+        &second.step("tier-enrich").unwrap().client
+    ));
+    assert_eq!(std::sync::Arc::strong_count(&gone), 1);
 }

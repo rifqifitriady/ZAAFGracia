@@ -281,7 +281,7 @@ Fail-open bindings turn every row except `plugin_rejected` into a bypass (the re
 
 ### 11.4 Event lines (through the access-log queue)
 
-`plugin_server_connected` (`server`), `plugin_server_disconnected` (`server`, `reason` closed enum: `eof`, `reset`, `timeout`, `socket_unsafe`, `shutdown`; `retry_in_ms`), `plugin_server_incompatible` (`server`, `code`), `plugin_server_root_peer` (`warn`), `plugin_circuit_open`, `plugin_circuit_closed`, and `plugin_client_fault` (`error` level, `server`) when a call task panics or is cancelled, which is a client bug and is not reported to the circuit. One line per state change, never per request. Reconnect backoff 100 ms doubling to 5 s with jitter, reset by a handshake that stays up for 10 s.
+`plugin_server_connected` (`server`), `plugin_server_disconnected` (`server`, `reason` closed enum: `eof`, `reset`, `timeout`, `socket_unsafe`, `shutdown`; `retry_in_ms`), `plugin_server_incompatible` (`server`, `code`), `plugin_server_unverified` (`warn`; `server`, `code` which is `PLUGIN_UNAVAILABLE` or `PLUGIN_INVALID`, and `pointer`: logged by `prepare` for a handshake problem that only fail-open entries have, instead of refusing the configuration), `plugin_server_root_peer` (`warn`), `plugin_circuit_open`, `plugin_circuit_closed`, and `plugin_client_fault` (`error` level, `server`) when a call task panics or is cancelled, which is a client bug and is not reported to the circuit. One line per state change, never per request. Reconnect backoff 100 ms doubling to 5 s with jitter, reset by a handshake that stays up for 10 s.
 
 ## 12. Managed mode
 
