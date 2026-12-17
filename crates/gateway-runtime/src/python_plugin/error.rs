@@ -1,1 +1,159 @@
-//! Filled in by a later task of the C4b plan.
+//! What a failed plugin call is called to the client, in the log and to the
+//! circuit (spec §11.1).
+
+use std::error::Error as _;
+
+use tonic::{Code, Status};
+
+/// How one failed call is reported: the client status and code, the closed
+/// `plugin_error` value of the access log, and whether the circuit counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallError {
+    pub status: u16,
+    pub code: &'static str,
+    pub error: &'static str,
+    pub counted: bool,
+}
+
+impl CallError {
+    pub const OVERLOADED: Self = Self::new(503, "plugin_overloaded", "overloaded", false);
+    pub const TIMEOUT: Self = Self::new(503, "plugin_timeout", "timeout", true);
+    pub const UNAVAILABLE: Self = Self::new(503, "plugin_unavailable", "unavailable", true);
+    pub const INPUT_TOO_LARGE: Self = Self::failed("input_too_large", false);
+    pub const EMPTY_RESPONSE: Self = Self::failed("empty_response", false);
+    pub const PROTECTED_HEADER: Self = Self::failed("protected_header", false);
+    pub const NOT_OWNED: Self = Self::failed("not_owned", false);
+    pub const INVALID_MUTATION: Self = Self::failed("invalid_mutation", false);
+    pub const INVALID_REJECT: Self = Self::failed("invalid_reject", false);
+
+    const fn new(status: u16, code: &'static str, error: &'static str, counted: bool) -> Self {
+        Self {
+            status,
+            code,
+            error,
+            counted,
+        }
+    }
+
+    /// A 500 `plugin_failed` with this `plugin_error`.
+    pub const fn failed(error: &'static str, counted: bool) -> Self {
+        Self::new(500, "plugin_failed", error, counted)
+    }
+}
+
+/// True when tonic's own client timer expired: the status source chain holds
+/// a `tonic::TimeoutExpired`. Checked before `is_transport`, because that
+/// status is `Cancelled` and carries a source.
+fn is_client_timeout(status: &Status) -> bool {
+    let mut source = status.source();
+    while let Some(error) = source {
+        if error.is::<tonic::TimeoutExpired>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
+/// True when the status describes the connection, not the plugin: tonic
+/// keeps the transport error as the status source, while a status the server
+/// sent (or a reply that did not decode) has none. This is the one place that
+/// relies on it (verified by the spike in `tests/python_plugin.rs`). A client
+/// timeout is excluded by the caller, which tests `is_client_timeout` first.
+fn is_transport(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        Code::Unknown | Code::Internal | Code::Cancelled | Code::Unavailable
+    ) && status.source().is_some()
+}
+
+/// The §11.1 table. The status message is never read.
+pub fn map_status(status: &Status) -> CallError {
+    match status.code() {
+        Code::DeadlineExceeded => CallError::TIMEOUT,
+        _ if is_client_timeout(status) => CallError::TIMEOUT,
+        Code::Unavailable => CallError::UNAVAILABLE,
+        _ if is_transport(status) => CallError::UNAVAILABLE,
+        Code::ResourceExhausted => CallError::OVERLOADED,
+        Code::Unknown => CallError::failed("grpc_unknown", true),
+        Code::Internal => CallError::failed("grpc_internal", true),
+        Code::Unimplemented => CallError::failed("grpc_unimplemented", true),
+        _ => CallError::failed("grpc_other", false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mapped(status: Status) -> (u16, &'static str, &'static str, bool) {
+        let e = map_status(&status);
+        (e.status, e.code, e.error, e.counted)
+    }
+
+    #[test]
+    fn the_status_table_of_the_spec() {
+        use Code::*;
+        let table = [
+            (DeadlineExceeded, (503, "plugin_timeout", "timeout", true)),
+            (
+                Unavailable,
+                (503, "plugin_unavailable", "unavailable", true),
+            ),
+            (
+                ResourceExhausted,
+                (503, "plugin_overloaded", "overloaded", false),
+            ),
+            (Unknown, (500, "plugin_failed", "grpc_unknown", true)),
+            (Internal, (500, "plugin_failed", "grpc_internal", true)),
+            (
+                Unimplemented,
+                (500, "plugin_failed", "grpc_unimplemented", true),
+            ),
+            (InvalidArgument, (500, "plugin_failed", "grpc_other", false)),
+            (
+                PermissionDenied,
+                (500, "plugin_failed", "grpc_other", false),
+            ),
+            (OutOfRange, (500, "plugin_failed", "grpc_other", false)),
+            (Cancelled, (500, "plugin_failed", "grpc_other", false)),
+        ];
+        for (code, expected) in table {
+            assert_eq!(
+                mapped(Status::new(code, "plugin text")),
+                expected,
+                "{code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_transport_failure_is_unavailable_whatever_its_code() {
+        // `Status::from_error` keeps the cause as the status source, as tonic
+        // does for a connection that closed or failed.
+        let cause = Box::new(std::io::Error::other("connection closed"));
+        let status = Status::from_error(cause);
+        assert!(status.source().is_some());
+        assert_eq!(
+            mapped(status),
+            (503, "plugin_unavailable", "unavailable", true)
+        );
+    }
+
+    #[test]
+    fn tonics_own_timeout_is_a_timeout_even_though_it_carries_a_source() {
+        // tonic reports its client timer as `Cancelled "Timeout expired"` and
+        // keeps the `TimeoutExpired` error as the status source, so it looks
+        // like a transport failure unless it is recognised first.
+        let mut status = Status::cancelled("Timeout expired");
+        status.set_source(std::sync::Arc::new(tonic::TimeoutExpired(())));
+        assert!(status.source().is_some());
+        assert_eq!(mapped(status), (503, "plugin_timeout", "timeout", true));
+    }
+
+    #[test]
+    fn the_mapping_never_carries_the_plugins_message() {
+        let e = map_status(&Status::new(Code::Internal, "secret-canary"));
+        assert!(!format!("{e:?}").contains("secret-canary"));
+    }
+}

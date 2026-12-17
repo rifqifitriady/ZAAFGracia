@@ -65,6 +65,8 @@ impl Circuit {
         }
     }
 
+    /// The current state. Past `open_ms` the circuit still reports `Open`
+    /// until `probe_due` is polled and moves it to half-open.
     pub fn state(&self) -> State {
         self.state
     }
