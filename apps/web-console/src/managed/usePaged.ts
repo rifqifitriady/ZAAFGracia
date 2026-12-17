@@ -57,6 +57,9 @@ export function usePaged<T>(load: (before: number | undefined) => Promise<Page<T
   useEffect(() => {
     let alive = true;
     epoch.current += 1;
+    // A "Load more" of the list that was shown before is of no concern to this one.
+    moreOut.current = false;
+    setLoadingMore(false);
     latest.current.load(undefined).then(
       (page) => {
         if (alive) setState({ key, items: page.items, next: latest.current.nextOf(page), error: null, moreError: null, updatedAt: Date.now() });
@@ -90,8 +93,11 @@ export function usePaged<T>(load: (before: number | undefined) => Promise<Page<T
     } catch (error) {
       if (epoch.current === mine) setState((s) => (s.key === key ? { ...s, moreError: error } : s));
     } finally {
-      moreOut.current = false;
-      setLoadingMore(false);
+      // Only the newest list's "Load more" settles the flags: an older one must not free a newer one.
+      if (epoch.current === mine) {
+        moreOut.current = false;
+        setLoadingMore(false);
+      }
     }
   }, [key, cursor]);
 

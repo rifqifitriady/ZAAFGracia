@@ -89,18 +89,40 @@ describe('CopyValue', () => {
 });
 
 describe('LoadMore', () => {
-  const base = { next: null, loadingMore: false, moreError: null, loadMore: async () => undefined };
+  const base = { next: null, loadingMore: false, moreError: null, loadMore: async () => undefined, items: [] as unknown[] };
 
-  it('shows nothing when there is no further page and no failure', () => {
-    const { container } = render(<LoadMore paged={base} />);
-    expect(container).toBeEmptyDOMElement();
+  it('shows no button when there is no further page and no failure', () => {
+    render(<LoadMore paged={base} />);
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
-  it('offers the button, disabled while a page is on its way', () => {
-    const { rerender } = render(<LoadMore paged={{ ...base, next: 4 }} />);
-    expect(screen.getByRole('button', { name: 'Load more' })).toBeEnabled();
-    rerender(<LoadMore paged={{ ...base, next: 4, loadingMore: true }} />);
-    expect(screen.getByRole('button', { name: 'Loading…' })).toBeDisabled();
+  it('keeps the button focusable while a page is on its way, and does nothing when it is pressed', async () => {
+    const user = userEvent.setup();
+    const loadMore = vi.fn(async () => undefined);
+    const { rerender } = render(<LoadMore paged={{ ...base, next: 4, loadMore }} />);
+    const button = screen.getByRole('button', { name: 'Load more' });
+    button.focus();
+    expect(button).toBeEnabled();
+    rerender(<LoadMore paged={{ ...base, next: 4, loadingMore: true, loadMore }} />);
+    const busy = screen.getByRole('button', { name: 'Loading…' });
+    expect(busy).toHaveAttribute('aria-disabled', 'true');
+    expect(busy).not.toBeDisabled();
+    expect(busy).toHaveFocus();
+    await user.click(busy);
+    expect(loadMore).not.toHaveBeenCalled();
+  });
+
+  it('says how many rows a page added, politely, and nothing when it added none', () => {
+    const rows = (n: number) => Array.from({ length: n }, (_, i) => i);
+    const { rerender } = render(<LoadMore paged={{ ...base, next: 4, items: rows(50) }} />);
+    expect(screen.getByRole('status')).toHaveTextContent('');
+    rerender(<LoadMore paged={{ ...base, next: 4, loadingMore: true, items: rows(50) }} />);
+    rerender(<LoadMore paged={{ ...base, next: null, items: rows(53) }} />);
+    expect(screen.getByRole('status')).toHaveTextContent('3 more rows loaded');
+    rerender(<LoadMore paged={{ ...base, next: 4, loadingMore: true, items: rows(53) }} />);
+    rerender(<LoadMore paged={{ ...base, next: 4, moreError: new NoAnswer(), items: rows(53) }} />);
+    expect(screen.getByRole('status')).toHaveTextContent('');
   });
 
   it('says what failed and keeps the button to try again', () => {

@@ -189,4 +189,40 @@ describe('usePaged', () => {
     await flush();
     expect(result.current.next).toBe(4);
   });
+
+  it('frees the Load more button of a new list from a slow Load more of the old one, and the old one cannot free a newer one', async () => {
+    const slow = deferred<Page<Row>>();
+    const second = deferred<Page<Row>>();
+    let more = 0;
+    const load = vi.fn((before: number | undefined) => {
+      if (before === undefined) return Promise.resolve(page([5, 4], 4));
+      more += 1;
+      return more === 1 ? slow.promise : second.promise;
+    });
+    const { result } = renderHook(() => usePaged(load, 'k', idOf));
+    await flush();
+    let first!: Promise<void>;
+    act(() => void (first = result.current.loadMore()));
+    expect(result.current.loadingMore).toBe(true);
+    act(() => result.current.refresh());
+    await flush();
+    expect(result.current.loadingMore).toBe(false);
+    // The new list can load more at once, while the old read is still out.
+    let newer!: Promise<void>;
+    act(() => void (newer = result.current.loadMore()));
+    expect(load).toHaveBeenCalledTimes(4);
+    expect(result.current.loadingMore).toBe(true);
+    // The old read settling does not free the newer one.
+    await act(async () => {
+      slow.resolve(page([3], null));
+      await first;
+    });
+    expect(result.current.loadingMore).toBe(true);
+    await act(async () => {
+      second.resolve(page([3], null));
+      await newer;
+    });
+    expect(result.current.loadingMore).toBe(false);
+    expect(ids(result.current.items)).toEqual([5, 4, 3]);
+  });
 });

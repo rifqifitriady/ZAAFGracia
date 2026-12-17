@@ -8,6 +8,7 @@ import { revisionsTabPath } from '../../managed/managedPaths';
 import { CopyValue, ProblemCard, Skeleton } from '../../managed/ui';
 import { cleanShort, UntrustedText } from '../../managed/untrusted';
 import { usePolled } from '../../managed/usePolled';
+import { Button } from '../../ui/Button';
 import card from '../../ui/Card.module.css';
 import view from '../../ui/DataView.module.css';
 import { Time } from './Time';
@@ -15,11 +16,14 @@ import { asConfig, changesAgainst, copyHash, isCurrentRevision, kindText, limitT
 
 const t = managedStrings.revision;
 
+/** An answer that asking again cannot change (not found, not allowed): the page stops reading until the user asks. */
+const isDefinitive = (error: unknown) => error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
+
 /** One revision, read-only: what it contains, how it differs from the current one, and its document. */
 export function RevisionViewerPage() {
   const { generation: raw } = useParams();
   const { session, set } = useManagedSet();
-  const generation = /^[1-9]\d{0,15}$/.test(raw ?? '') ? Number(raw) : null;
+  const generation = /^[1-9]\d{0,14}$/.test(raw ?? '') ? Number(raw) : null;
   // The key holds the revision the user chose and names no `subject`: choosing another revision is the user's own read.
   const read = usePolled(
     async (options) => {
@@ -32,7 +36,7 @@ export function RevisionViewerPage() {
       return { revision, live, current };
     },
     `revision:${set.id}:${generation}`,
-    { intervalMs: 60_000, enabled: generation !== null, done: () => true },
+    { intervalMs: 60_000, enabled: generation !== null, done: () => true, stopOnError: isDefinitive },
   );
   const data = read.data;
   const config = useMemo(() => (data ? asConfig(data.revision.document) : null), [data]);
@@ -45,6 +49,8 @@ export function RevisionViewerPage() {
   if (generation === null) return <ProblemCard error={new ApiError(404, 'revision_not_found', '', {})} />;
   const isCurrent = data ? isCurrentRevision(data.revision, data.live) : false;
   const sameAsNewest = data?.live?.generation === generation;
+  // "The current revision" is said only when the same facts that mark a revision Current hold for the newest one.
+  const newestConfirmed = data?.current && data.live ? isCurrentRevision(data.current, data.live) : false;
   return (
     <section className={`${card.card} ${styles.stack}`} aria-label={t.title(generation)}>
       <div className={styles.row}>
@@ -76,7 +82,7 @@ export function RevisionViewerPage() {
             <div>
               <dt>{t.contentHash}</dt>
               <dd>
-                <CopyValue value={copyHash(data.revision.content_sha256)} shown={shortHash(data.revision.content_sha256)} label={t.hash} />
+                <CopyValue value={copyHash(data.revision.content_sha256)} shown={shortHash(data.revision.content_sha256)} label={t.hashOf(String(generation))} />
               </dd>
             </div>
             <div>
@@ -106,7 +112,7 @@ export function RevisionViewerPage() {
               {!sameAsNewest && against && (
                 <>
                   <h3>{t.changes}</h3>
-                  <p className={styles.muted}>{t.changesIntro(data.live!.generation)}</p>
+                  <p className={styles.muted}>{newestConfirmed ? t.changesIntro(data.live!.generation) : t.changesIntroNewest(data.live!.generation)}</p>
                   {against.length === 0 ? (
                     <p>{t.noChanges}</p>
                   ) : (
@@ -120,7 +126,14 @@ export function RevisionViewerPage() {
                   )}
                 </>
               )}
-              {!sameAsNewest && !against && <p className={styles.muted}>{t.noComparison}</p>}
+              {!sameAsNewest && !against && (
+                <div className={styles.row}>
+                  <p className={styles.muted}>{t.noComparison}</p>
+                  <Button variant="secondary" onPress={() => void read.refresh()}>
+                    {managedStrings.problems.tryAgain}
+                  </Button>
+                </div>
+              )}
               {json && (
                 <details>
                   <summary>{t.json}</summary>

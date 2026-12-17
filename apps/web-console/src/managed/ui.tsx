@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { managedStrings } from '../i18n/managed';
 import { Badge, type BadgeTone } from '../ui/Badge';
 import { Button } from '../ui/Button';
+import buttons from '../ui/Button.module.css';
 import type { FleetState } from './fleet';
 import { describeProblem } from './managedErrors';
 import styles from './Managed.module.css';
@@ -173,17 +174,43 @@ export function CopyValue({ value, shown, label }: { value: string; shown?: stri
   );
 }
 
-/** "Load more" below a paged table; a failure keeps the rows and says so. */
-export function LoadMore({ paged }: { paged: { next: number | null; loadingMore: boolean; moreError: unknown; loadMore: () => Promise<void> } }) {
-  if (paged.next === null && paged.moreError === null) return null;
+/**
+ * "Load more" below a paged table; a failure keeps the rows and says so. While a page is on its way the
+ * button stays focusable (`aria-disabled`, not `disabled`), so focus is not lost, and does nothing. When the
+ * page arrives a polite status says how many rows it added.
+ */
+export function LoadMore({ paged }: { paged: { next: number | null; loadingMore: boolean; moreError: unknown; loadMore: () => Promise<void>; items: unknown[] } }) {
+  const { loadingMore } = paged;
+  const count = paged.items.length;
+  // The message is worked out while rendering from what changed since the last render: when a page arrives
+  // (loading ends) it says how many rows came with it.
+  const [seen, setSeen] = useState({ loading: false, start: count, message: '' });
+  if (seen.loading !== loadingMore) {
+    setSeen(loadingMore ? { loading: true, start: count, message: '' } : { loading: false, start: count, message: count > seen.start ? managedStrings.common.moreLoaded(count - seen.start) : '' });
+  }
+  const message = seen.message;
   return (
-    <div className={styles.stack}>
-      {paged.moreError !== null && <ProblemCard error={paged.moreError} />}
-      {paged.next !== null && (
-        <Button variant="secondary" isDisabled={paged.loadingMore} onPress={() => void paged.loadMore()}>
-          {paged.loadingMore ? managedStrings.common.loadingMore : managedStrings.common.loadMore}
-        </Button>
+    <>
+      <div role="status" className="visually-hidden">
+        {message}
+      </div>
+      {(paged.next !== null || paged.moreError !== null) && (
+        <div className={styles.stack}>
+          {paged.moreError !== null && <ProblemCard error={paged.moreError} />}
+          {paged.next !== null && (
+            <button
+              type="button"
+              className={`${buttons.button} ${buttons.secondary}`}
+              aria-disabled={loadingMore ? 'true' : undefined}
+              onClick={() => {
+                if (!loadingMore) void paged.loadMore();
+              }}
+            >
+              {loadingMore ? managedStrings.common.loadingMore : managedStrings.common.loadMore}
+            </button>
+          )}
+        </div>
       )}
-    </div>
+    </>
   );
 }

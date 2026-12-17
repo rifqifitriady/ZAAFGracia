@@ -577,3 +577,29 @@ describe('usePolled: a new version of the same subject', () => {
     expect(withSubject.mock.calls.map((c) => c[0])).toEqual([{}, { poll: true }]);
   });
 });
+
+describe('usePolled: stopOnError', () => {
+  it('stops after a failure it calls definitive, keeps the error, and reads again on refresh; other failures are retried', async () => {
+    let error: unknown = new ApiError(404, 'revision_not_found', 'x', {});
+    const fetcher = vi.fn<(options: ReadOptions) => Promise<number>>(async () => {
+      throw error;
+    });
+    const stopOnError = (e: unknown) => e instanceof ApiError && e.status === 404;
+    const { result } = renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000, stopOnError }));
+    await tick(0);
+    await tick(600_000);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(result.current.error).toBe(error);
+    await act(async () => void (await result.current.refresh()));
+    expect(fetcher.mock.calls.map((c) => c[0])).toEqual([{}, {}]);
+    await tick(600_000);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    // A failure that is not definitive keeps being retried, as background reads.
+    error = new ApiError(503, 'control_plane_unreachable', 'x', {});
+    await act(async () => void (await result.current.refresh()));
+    await tick(60_000);
+    expect(fetcher.mock.calls.length).toBeGreaterThan(3);
+    expect(flagOf(fetcher.mock.calls.at(-1)![0])).toBe(true);
+  });
+});
+const flagOf = (options: ReadOptions) => options.poll === true;

@@ -15,6 +15,12 @@ describe('isCurrentRevision', () => {
     expect(isCurrentRevision(rev, { generation: 5, desired: null })).toBe(false);
     expect(isCurrentRevision(rev, null)).toBe(false);
   });
+
+  it('is not current when the list shows a newer revision than the read, and is when it shows the same or older', () => {
+    expect(isCurrentRevision(rev, { generation: 5, desired }, 6)).toBe(false);
+    expect(isCurrentRevision(rev, { generation: 5, desired }, 5)).toBe(true);
+    expect(isCurrentRevision(rev, { generation: 5, desired }, 0)).toBe(true);
+  });
 });
 
 describe('asConfig and summarize', () => {
@@ -42,8 +48,19 @@ describe('maskedJson', () => {
   it('bounds the text of a value and of the whole document, and says how much was left out', () => {
     expect(maskedJson({ note: 'a'.repeat(5000) })!.text).toMatch(/\(4000 more characters\)/);
     const big = maskedJson({ list: Array.from({ length: 5000 }, (_, i) => ({ id: `r${i}` })) })!;
-    expect([...big.text]).toHaveLength(MAX_DOCUMENT);
+    expect([...big.text].length).toBeLessThanOrEqual(MAX_DOCUMENT);
     expect(big.cut).toBeGreaterThan(0);
+  });
+
+  it('cuts at the end of a line, so the cut never falls inside a masked marker, wherever the limit lands', () => {
+    for (let pad = 0; pad < 60; pad += 1) {
+      const document = { pad: 'p'.repeat(pad), items: Array.from({ length: 2000 }, () => ({ password: 'x', name: 'n' })) };
+      const out = maskedJson(document)!;
+      expect(out.cut).toBeGreaterThan(0);
+      for (const line of out.text.split('\n')) {
+        if (line.includes('password')) expect(line).toMatch(/"password": "••• masked",?$/);
+      }
+    }
   });
 
   it('cleans control and bidirectional characters in keys and values', () => {

@@ -38,6 +38,11 @@ export interface PolledOptions<T> {
   enabled?: boolean;
   /** Stop polling once the answer satisfies this (a terminal rollout). */
   done?: (data: T) => boolean;
+  /**
+   * Stop polling when a failure satisfies this (a definitive answer such as "not found": asking again every
+   * minute cannot change it). The error stays on screen; `refresh()` reads again. A 401 always stops.
+   */
+  stopOnError?: (error: unknown) => boolean;
   now?: () => number;
 }
 
@@ -72,9 +77,9 @@ const delayAfter = (intervalMs: number, failures: number) =>
 export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key: string, options: PolledOptions<T>): Polled<T> {
   const { intervalMs, enabled = true } = options;
   const [state, setState] = useState<CoreState<T>>(() => fresh<T>(key));
-  const latest = useRef({ fetcher, done: options.done, now: options.now });
+  const latest = useRef({ fetcher, done: options.done, stopOnError: options.stopOnError, now: options.now });
   useEffect(() => {
-    latest.current = { fetcher, done: options.done, now: options.now };
+    latest.current = { fetcher, done: options.done, stopOnError: options.stopOnError, now: options.now };
   });
   const runner = useRef<() => Promise<void>>(() => Promise.resolve());
   const startedKey = useRef<string | null>(null);
@@ -163,6 +168,10 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
         const count = failures + 1;
         setFailures(count);
         setState((s) => (s.key === key ? { ...s, error, loading: false, failures: count } : s));
+        if (latest.current.stopOnError?.(error)) {
+          finished = true;
+          return;
+        }
       } finally {
         inFlight -= 1;
       }

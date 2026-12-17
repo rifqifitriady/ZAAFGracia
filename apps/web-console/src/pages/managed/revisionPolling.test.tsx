@@ -82,4 +82,14 @@ describe('Revision viewer: the retry of a failed read is a background read', () 
     await tick(120_000);
     expect(api.getRevision.mock.calls.length).toBe(3);
   });
+
+  it('does not keep asking for a revision that does not exist, and reads again only when the user asks', async () => {
+    const api = fakeManagedApi({ getRevision: async () => Promise.reject(new ApiError(404, 'revision_not_found', 'x', {})) });
+    renderManaged('/sets/payments/configuration/revisions/99', api);
+    await tick(0);
+    expect(screen.getByRole('alert')).toHaveTextContent('That revision does not exist.');
+    await tick(600_000);
+    expect(api.getRevision).toHaveBeenCalledTimes(1);
+    expect(api.getSet).toHaveBeenCalledTimes(1);
+  });
 });

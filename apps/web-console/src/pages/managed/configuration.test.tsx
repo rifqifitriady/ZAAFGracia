@@ -119,6 +119,31 @@ describe('Revisions tab', () => {
       expect(await current({ ...nodesWith(), getSet: async () => Promise.reject(new ApiError(502, 'control_plane_unreachable', 'x', {})) })).toHaveLength(0);
     });
 
+    it('does not mark a revision when the list shows a newer one than the current read knows about', async () => {
+      expect(await current({ ...nodesWith(), listRevisions: async () => ({ items: [revision(6), revision(5)], next_before: null }) })).toHaveLength(0);
+    });
+
+    it('removes the mark when a Refresh of the current read fails, and brings it back when it answers', async () => {
+      let failing = false;
+      const api = fakeManagedApi({
+        ...nodesWith(),
+        getSet: async () => {
+          if (failing) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
+          return setSummary({ generation: 5 });
+        },
+      });
+      const { user } = renderManaged('/sets/payments/configuration/revisions', api);
+      await waitFor(() => expect(screen.getAllByText('(Current)', { exact: false })).toHaveLength(1));
+      failing = true;
+      await user.click(screen.getByRole('button', { name: 'Refresh' }));
+      await waitFor(() => expect(api.getSet).toHaveBeenCalledTimes(2));
+      await act(async () => void (await new Promise((resolve) => setTimeout(resolve, 30))));
+      expect(screen.queryByText('(Current)', { exact: false })).toBeNull();
+      failing = false;
+      await user.click(screen.getByRole('button', { name: 'Refresh' }));
+      await waitFor(() => expect(screen.getAllByText('(Current)', { exact: false })).toHaveLength(1));
+    });
+
     it('does not mark an older revision that has the desired hash (a rollback republished the same content)', async () => {
       const same = revision(5).content_sha256;
       expect(await current({ ...nodesWith(), listRevisions: async () => ({ items: [revision(6, { content_sha256: same }), revision(5)], next_before: null }), getSet: async () => setSummary({ generation: 6 }) })).toHaveLength(0);
@@ -245,7 +270,7 @@ describe('Revisions tab', () => {
   it('copies the whole content hash, and says whether it worked', async () => {
     const { user } = renderManaged('/sets/payments/configuration/revisions', fakeManagedApi({}));
     await screen.findByRole('table');
-    await user.click(screen.getAllByRole('button', { name: 'Copy content hash' })[0]!);
+    await user.click(screen.getByRole('button', { name: 'Copy content hash of revision 5' }));
     expect(await navigator.clipboard.readText()).toBe(revision(5).content_sha256);
     expect(await screen.findByText('Copied')).toBeInTheDocument();
   });
@@ -294,7 +319,7 @@ describe('Revision viewer', () => {
     expect(within(facts).getByText('pat-publisher')).toBeInTheDocument();
     expect(within(facts).getByText('No limit')).toBeInTheDocument();
     expect(within(facts).getByText('040404040404')).toBeInTheDocument();
-    expect(within(facts).getByRole('button', { name: 'Copy content hash' })).toBeInTheDocument();
+    expect(within(facts).getByRole('button', { name: 'Copy content hash of revision 4' })).toBeInTheDocument();
     expect(facts.querySelector('time')?.getAttribute('title')).toBe('2026-12-14 10:00:00 UTC');
     expect(screen.getByRole('link', { name: 'Back' })).toHaveAttribute('href', '/sets/payments/configuration/revisions');
   });
@@ -302,14 +327,14 @@ describe('Revision viewer', () => {
   it('says the current revision is current and shows no comparison', async () => {
     renderManaged('/sets/payments/configuration/revisions/5', api());
     expect(await screen.findByText('This is the current revision.')).toBeInTheDocument();
-    expect(screen.queryByText('Changes against the current revision')).toBeNull();
+    expect(screen.queryByText('Changes against the newest revision')).toBeNull();
   });
 
   it('does not say a revision is current when the hash is not the desired one, and compares nothing with itself', async () => {
     renderManaged('/sets/payments/configuration/revisions/5', api(nodesWith({ content_sha256: 'ee'.repeat(32) })));
     expect(await screen.findByText('Routes: 2')).toBeInTheDocument();
     expect(screen.queryByText('This is the current revision.')).toBeNull();
-    expect(screen.queryByText('Changes against the current revision')).toBeNull();
+    expect(screen.queryByText('Changes against the newest revision')).toBeNull();
   });
 
   it('does not say a revision is current when the desired revision cannot be read', async () => {
@@ -348,7 +373,7 @@ describe('Revision viewer', () => {
     renderManaged('/sets/payments/configuration/revisions/4', api({ getRevision }));
     expect(await screen.findByText('Routes: 1')).toBeInTheDocument();
     expect(screen.getByText('The current revision could not be read, so nothing is compared with it.')).toBeInTheDocument();
-    expect(screen.queryByText('Changes against the current revision')).toBeNull();
+    expect(screen.queryByText('Changes against the newest revision')).toBeNull();
   });
 
   it('masks every secret-looking key, at any depth and inside lists, and never shows the value anywhere on the page', async () => {
@@ -435,5 +460,38 @@ describe('Revision viewer', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('The control plane is not reachable.');
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('Routes: 1')).toBeInTheDocument();
+  });
+
+  it('says "newest" and not "current" when the newest revision is not confirmed as the desired one', async () => {
+    renderManaged('/sets/payments/configuration/revisions/4', api(nodesWith({ content_sha256: 'ee'.repeat(32) })));
+    expect(await screen.findByText(/^Compared with generation 5, the newest revision\./)).toBeInTheDocument();
+    expect(screen.queryByText(/the current revision\.$/)).toBeNull();
+    expect(screen.getByText(/Added · Policy/)).toBeInTheDocument();
+  });
+
+  it('offers Try again when the current revision cannot be read, as the user\'s own read, and then compares', async () => {
+    let failing = true;
+    const getRevision: ManagedApi['getRevision'] = async (_id, generation) => {
+      if (generation === 5 && failing) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
+      return { ...revision(generation), document: doc([{ id: 'r1' }]) };
+    };
+    const mock = api({ getRevision });
+    const { user } = renderManaged('/sets/payments/configuration/revisions/4', mock);
+    await screen.findByText('The current revision could not be read, so nothing is compared with it.');
+    failing = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText(/^Compared with generation 5/)).toBeInTheDocument();
+    expect(mock.getRevision.mock.calls.every((c) => !flag(c))).toBe(true);
+  });
+
+  it('refuses a generation too large to be exact and makes no read for it', async () => {
+    const mock = fakeManagedApi();
+    renderManaged('/sets/payments/configuration/revisions/9007199254740993', mock);
+    expect(await screen.findByRole('alert')).toHaveTextContent('That revision does not exist.');
+    expect(mock.getRevision).not.toHaveBeenCalled();
+    cleanup();
+    const ok = fakeManagedApi();
+    renderManaged('/sets/payments/configuration/revisions/999999999999999', ok);
+    await waitFor(() => expect(ok.getRevision).toHaveBeenCalledWith(expect.any(String), 999999999999999, expect.anything()));
   });
 });

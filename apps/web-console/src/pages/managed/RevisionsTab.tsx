@@ -25,6 +25,10 @@ export function RevisionsTab() {
     intervalMs: 60_000,
     done: (data) => data.desired !== null,
   });
+  // Only a read that succeeded last speaks: after a failed read the old answer is out of date, and a list that
+  // shows a newer revision than the read knows about is newer than the read.
+  const known = current.error === null ? current.data : null;
+  const newest = paged.items.reduce((most, r) => (typeof r.generation === 'number' && r.generation > most ? r.generation : most), 0);
   const refresh = () => {
     paged.refresh();
     void current.refresh();
@@ -68,7 +72,7 @@ export function RevisionsTab() {
                       <Link to={revisionPath(revision.generation)} aria-label={t.open(generation)}>
                         {generation}
                       </Link>
-                      {isCurrentRevision(revision, current.data) && <> ({t.current})</>}
+                      {isCurrentRevision(revision, known, newest) && <> ({t.current})</>}
                     </th>
                     <td>{kindText(revision.kind, revision.rollback_of)}</td>
                     <td>
@@ -78,7 +82,7 @@ export function RevisionsTab() {
                       <Time value={revision.published_at} />
                     </td>
                     <td>
-                      <CopyValue value={copyHash(revision.content_sha256)} shown={shortHash(revision.content_sha256)} label={managedStrings.revision.hash} />
+                      <CopyValue value={copyHash(revision.content_sha256)} shown={shortHash(revision.content_sha256)} label={managedStrings.revision.hashOf(generation)} />
                     </td>
                     <td>{limitText(revision.max_stale_seconds)}</td>
                     <td>{cleanShort(String(revision.draft_version))}</td>

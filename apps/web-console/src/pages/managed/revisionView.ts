@@ -58,14 +58,19 @@ function bounded(value: unknown): unknown {
  * The document as text, with values under secret-looking keys masked (D21). The mask is applied first, so a
  * value that is masked is the short marker and is never what gets cut; every other text is cleaned, and
  * a long one is cut with the number of characters left out. The whole text is cut at `MAX_DOCUMENT`
- * characters; `cut` says how many were left out. Null when the document cannot be written as JSON.
+ * characters, at the end of a line; `cut` says how many were left out. Null when the document cannot be written as JSON.
  */
 export function maskedJson(document: unknown): { text: string; cut: number } | null {
   try {
     const text = JSON.stringify(bounded(maskSecrets(document)), null, 2);
     if (typeof text !== 'string') return null;
     const chars = [...text];
-    return chars.length > MAX_DOCUMENT ? { text: chars.slice(0, MAX_DOCUMENT).join(''), cut: chars.length - MAX_DOCUMENT } : { text, cut: 0 };
+    if (chars.length <= MAX_DOCUMENT) return { text, cut: 0 };
+    // Cut at the end of a line, so a cut never falls inside a masked marker or a key.
+    const head = chars.slice(0, MAX_DOCUMENT).join('');
+    const end = head.lastIndexOf('\n');
+    const kept = end > 0 ? head.slice(0, end) : head;
+    return { text: kept, cut: chars.length - [...kept].length };
   } catch {
     return null;
   }
@@ -83,12 +88,15 @@ export interface CurrentRead {
  * Whether `revision` is the revision the set is on now. The set summary, the desired revision of the nodes
  * answer and the revision itself must agree on the generation, and the content hash must be the desired
  * one, the same identity `deriveFleetState` uses for the target. A revision has no epoch of its own (the
- * epoch is a fence of the set), so only the desired revision carries it. The generation alone never counts:
+ * epoch is a fence of the set), so only the desired revision carries it. `newestListed` is the newest generation
+ * the list shows. The generation alone never counts:
  * with anything missing, or two reads that disagree, no revision is marked.
  */
-export function isCurrentRevision(revision: { generation: number; content_sha256: string }, current: CurrentRead | null): boolean {
+export function isCurrentRevision(revision: { generation: number; content_sha256: string }, current: CurrentRead | null, newestListed?: number): boolean {
   const desired = current?.desired;
   if (!current || !desired) return false;
+  // A list that holds a newer revision than the read says is newer than that read: nothing is current yet.
+  if (newestListed !== undefined && newestListed > current.generation) return false;
   return (
     desired.content_sha256 !== null &&
     revision.generation === current.generation &&
