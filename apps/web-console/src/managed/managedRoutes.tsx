@@ -1,5 +1,7 @@
 import { Navigate, type RouteObject } from 'react-router';
+import { ApiGatewayManagedPage } from '../pages/managed/ApiGatewayManagedPage';
 import { ConfigurationLayout } from '../pages/managed/ConfigurationLayout';
+import { PolicyTab } from '../pages/managed/PolicyTab';
 import { ReviewTab } from '../pages/managed/ReviewTab';
 import { RevisionsTab } from '../pages/managed/RevisionsTab';
 import { RevisionViewerPage } from '../pages/managed/RevisionViewerPage';
@@ -60,8 +62,11 @@ export function setRoutes(setName: string): RouteObject[] {
             { path: 'revisions/:generation', element: <RevisionViewerPage /> },
             { path: 'rollouts', element: <RolloutsTab /> },
             { path: 'rollouts/:rolloutId', element: <RolloutDetailPage /> },
+            { path: 'policy', element: <PolicyTab /> },
           ],
         },
+        { path: 'gateways/api-gateway', element: <ApiGatewayManagedPage /> },
+        { path: 'gateways', element: <Navigate to="api-gateway" replace /> },
         ...sampleGatewayRoutes,
         ...planned,
         { path: '*', element: <NotFoundPage /> },

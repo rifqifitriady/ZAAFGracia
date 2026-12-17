@@ -114,17 +114,23 @@ export function useSetFleet(api: ManagedApi, set: { id: string; generation: numb
   const { data, error, updatedAt } = polled;
   const fleet = useMemo(() => {
     if (!data && error === null) return null;
-    return deriveFleetState({
+    const input = {
       generation: set.generation,
       rollout: data?.rollout ?? null,
       // The detail only speaks for a canary; for any other state the gate is derived from the nodes.
       gateSince: data?.detail && data.detail.state === 'canary' ? data.detail.gate_since : undefined,
       promoteAfter: data?.detail?.promote_after ?? null,
-      nodes: data?.nodes ?? null,
       failed: error !== null,
       now: updatedAt ?? 0,
       formatTime: localTime,
-    });
+    };
+    try {
+      return deriveFleetState({ ...input, nodes: data?.nodes ?? null });
+    } catch {
+      // An answer that is not shaped like one (a field missing, a list that is not a list) is not a state to
+      // guess at: the badge says Unknown instead of the page failing to render.
+      return deriveFleetState({ ...input, nodes: null });
+    }
   }, [data, error, set.generation, updatedAt]);
   return { ...polled, fleet };
 }

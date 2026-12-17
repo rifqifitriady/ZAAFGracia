@@ -82,14 +82,16 @@ describe('progress steps', () => {
 
   it('skips the soak of an immediate rollout, and has no step past a halt', () => {
     expect(steps({ state: 'promoted', mode: 'immediate' }).soak).toBe('skipped');
-    expect(steps({ state: 'halted' })).toEqual({ published: 'done', soak: 'current', promoted: 'pending', active: 'pending' });
+    // A held rollout is stuck at the soak: nothing is current, the soak says held.
+    expect(steps({ state: 'halted' })).toEqual({ published: 'done', soak: 'held', promoted: 'pending', active: 'pending' });
     expect(steps({ state: 'blocked' })).toEqual({ published: 'done', soak: 'current', promoted: 'pending', active: 'pending' });
   });
 
-  it('has exactly one current step while the rollout is open, and none once it was replaced', () => {
-    for (const state of ['canary', 'blocked', 'halted', 'promoted'] as const) {
+  it('has exactly one current step while the rollout is open, and none once it was held or replaced', () => {
+    for (const state of ['canary', 'blocked', 'promoted'] as const) {
       expect(progressSteps(rolloutDetail({ state }), false).filter((s) => s.state === 'current')).toHaveLength(1);
     }
+    expect(progressSteps(rolloutDetail({ state: 'halted' }), false).filter((s) => s.state === 'current')).toHaveLength(0);
     // Replaced before it was promoted: it never reached Promoted, and nothing is "current" any more.
     expect(steps({ state: 'superseded', promoted_at: null })).toEqual({ published: 'done', soak: 'pending', promoted: 'pending', active: 'pending' });
     // Replaced after it was promoted: it did reach Promoted, and "All nodes active" is not claimed for it.
@@ -333,7 +335,7 @@ describe('Rollout detail', () => {
     await waitFor(() => expect(api.listNodes).toHaveBeenCalled());
     expect(screen.queryByText(/^Fleet state/)).toBeNull();
     expect(screen.queryByRole('listitem', { current: 'step' })).toBeNull();
-    expect(within(screen.getByRole('list', { name: 'Rollout progress' })).getByText(/All nodes active/)).toHaveTextContent('not yet');
+    expect(within(screen.getByRole('list', { name: 'Rollout progress' })).getByText(/All nodes active/)).toHaveTextContent('not reached');
   });
 
   it('does not let the fleet speak for a rollout that is not the newest one the fleet read, even at the same generation', async () => {
@@ -567,5 +569,182 @@ describe('Rollout detail: polling', () => {
     await tick(0);
     expect(api.getRollout).toHaveBeenCalledTimes(2);
     expect(flag(api.getRollout.mock.calls.at(-1)!)).toBe(true);
+  });
+});
+
+describe('Rollout detail: the counts table', () => {
+  it('shows the counts as a table under the bar list, with its caption and scope headers', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ counts: { on_target: 3, on_baseline: 1, other: 0, none: 2 } }) }));
+    const region = await screen.findByRole('region', { name: 'Nodes by revision' });
+    expect(region).toHaveAttribute('tabindex', '0');
+    const table = within(region).getByRole('table', { name: 'Nodes by revision' });
+    const columns = within(table).getAllByRole('columnheader');
+    expect(columns.map((c) => c.textContent)).toEqual(['Revision', 'Nodes']);
+    for (const column of columns) expect(column).toHaveAttribute('scope', 'col');
+    const rows = within(table).getAllByRole('row').slice(1);
+    expect(rows.map((r) => r.textContent)).toEqual(['On target3', 'On baseline1', 'On another revision0', 'No revision reported2']);
+    for (const header of within(table).getAllByRole('rowheader')) expect(header).toHaveAttribute('scope', 'row');
+  });
+
+  it('has no table, only the sentence, when the counts cannot be read', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ counts: undefined as never }) }));
+    expect(await screen.findByText('The node counts could not be read.')).toBeInTheDocument();
+    expect(screen.queryByRole('table', { name: 'Nodes by revision' })).toBeNull();
+  });
+});
+
+describe('Rollout detail: answers that are not what they should be', () => {
+  it('says the cohort could not be read when it is not a list, never that there are no canary nodes', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ cohort: 'nope' as never }) }));
+    expect(await screen.findByText('The canary cohort could not be read.')).toBeInTheDocument();
+    expect(screen.queryByText('This rollout has no canary nodes.')).toBeNull();
+    cleanup();
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ cohort: undefined as never }) }));
+    expect(await screen.findByText('The canary cohort could not be read.')).toBeInTheDocument();
+    cleanup();
+    // A list in which no entry is an object has nothing that can be read either.
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ cohort: [null, 'x'] as never }) }));
+    expect(await screen.findByText('The canary cohort could not be read.')).toBeInTheDocument();
+    expect(screen.queryByText('This rollout has no canary nodes.')).toBeNull();
+  });
+
+  it('skips a cohort entry that is not an object, and reads an active revision that is not one as none', async () => {
+    const entry = { node_id: 'c1', registered: true, connected: true, active: 'running', on_target: true, last_result: null };
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'canary', cohort: [null, 7, 'x', entry, { ...entry, node_id: 'c2', active: { epoch: 1, generation: 5, content_sha256: SHA } }] as never }) }));
+    const table = await screen.findByRole('table', { name: 'Canary cohort nodes' });
+    expect(within(table).getAllByRole('row')).toHaveLength(3);
+    const c1 = within(table).getByText('c1').closest('tr')!;
+    expect(within(c1).getAllByRole('cell')[2]).toHaveTextContent('—');
+    expect(within(within(table).getByText('c2').closest('tr')!).getAllByRole('cell')[2]).toHaveTextContent('5');
+  });
+
+  it('does not take a result that is not an answer for a NACK, and skips errors that are not objects', async () => {
+    const cohort = [
+      { node_id: 'c1', registered: true, connected: true, active: null, on_target: false, last_result: 'weird' },
+      { node_id: 'c2', registered: true, connected: true, active: null, on_target: false, last_result: { status: 'maybe', epoch: 1, generation: 5, at: null, errors: [] } },
+      { node_id: 'c3', registered: true, connected: true, active: null, on_target: false, last_result: { status: 'nack', epoch: 1, generation: 5, at: null, errors: [null, 3, { code: 'E1', pointer: '', message: '' }] } },
+    ];
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'canary', cohort: cohort as never }) }));
+    const table = await screen.findByRole('table', { name: 'Canary cohort nodes' });
+    const c1 = within(table).getByText('c1').closest('tr')!;
+    const c2 = within(table).getByText('c2').closest('tr')!;
+    for (const row of [c1, c2]) {
+      expect(row).toHaveTextContent('The result could not be read.');
+      expect(row).not.toHaveTextContent(/ACK/);
+    }
+    // Only a real NACK says NACK; its errors that are not objects are skipped.
+    const c3 = within(table).getByText('c3').closest('tr')!;
+    expect(c3).toHaveTextContent('NACK for generation 5');
+    expect(within(c3).getAllByRole('listitem')).toHaveLength(1);
+    expect(within(c3).getByText('E1')).toBeInTheDocument();
+  });
+
+  it('says the reason for a halt could not be read when it is not a list', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'halted', halt_reason: 'nope' as never }) }));
+    expect(await screen.findByText('The reason it was halted could not be read.')).toBeInTheDocument();
+    cleanup();
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'halted', halt_reason: undefined as never }) }));
+    expect(await screen.findByText('The reason it was halted could not be read.')).toBeInTheDocument();
+  });
+
+  it('skips a halt reason that is not an object', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'halted', halt_reason: [null, 4, 'x', { node_id: 'canary-1', code: 'SCHEMA_INVALID', pointer: '' }] as never }) }));
+    expect(await screen.findByText('SCHEMA_INVALID')).toBeInTheDocument();
+    expect(screen.getByText('Node canary-1')).toBeInTheDocument();
+    expect(screen.queryByText('The reason it was halted could not be read.')).toBeNull();
+  });
+
+  it('shows a rollout whose target is not an object, without a generation it does not know', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'promoted', target: null as never, baseline: 'x' as never }) }));
+    expect(await screen.findByRole('heading', { name: 'Rollout of generation unknown' })).toBeInTheDocument();
+    expect(screen.queryByText(/undefined|null|NaN/)).toBeNull();
+    // A target nobody can read is not a target the fleet can speak for.
+    expect(screen.queryByText('Fleet state:')).toBeNull();
+  });
+
+  it('does not read a baseline that is not an object when it explains a canary', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'canary', baseline: 7 as never }) }));
+    expect(await screen.findByText('Canary nodes run generation 5. Other nodes still run their previous revision.')).toBeInTheDocument();
+  });
+});
+
+describe('Rollout detail: the gate and the steps', () => {
+  it('says there is no canary gate only for an immediate rollout, and something neutral for a mode it does not know', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'promoted', mode: 'immediate' }) }));
+    expect(await screen.findByText('This rollout has no canary gate.')).toBeInTheDocument();
+    cleanup();
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'canary', mode: 'weird' as never }) }));
+    expect(await screen.findByText('The gate of this rollout could not be told: the control plane sent a mode this console does not know.')).toBeInTheDocument();
+    expect(screen.queryByText('This rollout has no canary gate.')).toBeNull();
+    expect(screen.queryByText(/Gate (open|closed)/)).toBeNull();
+  });
+
+  it('does not say the soak was skipped for a mode it does not know', () => {
+    expect(progressSteps(rolloutDetail({ state: 'promoted', mode: 'weird' as never }), false).find((s) => s.id === 'soak')!.state).not.toBe('skipped');
+    expect(progressSteps(rolloutDetail({ state: 'canary', mode: 'weird' as never }), false).find((s) => s.id === 'soak')!.state).toBe('current');
+  });
+
+  it('promises a promotion only when the gate is open', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'canary', gate_since: null, promote_after: '2026-12-16T12:05:00Z' }) }));
+    expect(await screen.findByText(/^Gate closed/)).toBeInTheDocument();
+    expect(screen.queryByText(/Promotes after/)).toBeNull();
+    cleanup();
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'canary', gate_since: '2026-12-16T11:50:00Z', promote_after: '2026-12-16T12:05:00Z' }) }));
+    expect(await screen.findByText(/^Promotes after .* if the gate holds\./)).toBeInTheDocument();
+  });
+
+  it('says "not reached" for the steps a replaced rollout never took, not "not yet"', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'superseded', promoted_at: null }) }));
+    const strip = await screen.findByRole('list', { name: 'Rollout progress' });
+    expect(within(strip).getByText(/All nodes active/)).toHaveTextContent('(not reached)');
+    expect(within(strip).getByText(/Promoted/)).toHaveTextContent('(not reached)');
+    expect(strip.textContent).not.toContain('not yet');
+  });
+
+  it('keeps no step current on a halted canary, and says its soak is held', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'halted' }) }));
+    const strip = await screen.findByRole('list', { name: 'Rollout progress' });
+    expect(within(strip).queryByRole('listitem', { current: 'step' })).toBeNull();
+    expect(within(strip).getByText(/Canary soak/)).toHaveTextContent('(held)');
+    expect(within(strip).getByText(/Promoted/)).toHaveTextContent('(not reached)');
+  });
+
+  it('still says "not yet" for what an open rollout has ahead of it', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'canary' }) }));
+    const strip = await screen.findByRole('list', { name: 'Rollout progress' });
+    expect(within(strip).getByText(/Promoted/)).toHaveTextContent('(not yet)');
+  });
+});
+
+describe('Rollout detail: announcements per rollout', () => {
+  beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] }));
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+  const tick = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+  const announced = () =>
+    screen
+      .getAllByRole('status')
+      .filter((el) => el.classList.contains('visually-hidden'))
+      .map((el) => el.textContent)
+      .join('|');
+
+  it('does not announce a different rollout opened in the same page as a change of state', async () => {
+    const other = '88888888-8888-4888-8888-888888888888';
+    const api = fakeManagedApi({
+      getRollout: async (_set, id) => ({
+        rollout: id === other ? rolloutDetail({ id: other, state: 'halted', target: { generation: 6, content_sha256: SHA, kind: 'publish', rollback_of: null } }) : rolloutDetail({ state: 'promoted' }),
+        etag: null,
+        serverNow: Date.now(),
+      }),
+    });
+    const { router } = renderManaged(PATH, api);
+    await tick(0);
+    expect(screen.getByRole('heading', { name: 'Rollout of generation 5' })).toBeInTheDocument();
+    await act(async () => void (await router.navigate(`/configuration/rollouts/${other}`)));
+    await tick(0);
+    expect(screen.getByRole('heading', { name: 'Rollout of generation 6' })).toBeInTheDocument();
+    expect(announced()).toBe('');
   });
 });

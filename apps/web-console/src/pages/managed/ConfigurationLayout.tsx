@@ -12,6 +12,7 @@ export const CONFIG_TABS = [
   { id: 'review', label: t.reviewTab },
   { id: 'revisions', label: t.revisionsTab },
   { id: 'rollouts', label: t.rolloutsTab },
+  { id: 'policy', label: t.policyTab },
 ] as const;
 
 /** Configuration > tabs. A tab is a route, so a revision has a link that can be shared. */
