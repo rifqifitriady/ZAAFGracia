@@ -250,6 +250,14 @@ describe('Activity', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
+  it('follows a link to a revision of this set inside the page, without leaving it', async () => {
+    const row = auditItem(1, { details: { generation: 5 } });
+    const { user, router } = renderManaged('/sets/payments/activity', fakeManagedApi({ listAudit: async () => ({ items: [row], next_before: null }) }));
+    await user.click(await screen.findByRole('button', { name: /Details of/ }));
+    await user.click(within(await screen.findByRole('dialog')).getByRole('link', { name: '5' }));
+    expect(router.state.location.pathname).toBe('/sets/payments/configuration/revisions/5');
+  });
+
   it('shows the key and value of a detail it has no label for as plain text, cleaned', async () => {
     const row = auditItem(1, { details: { [`odd‮name`]: HOSTILE, generation: 'not a number', password_hint: 'hunter2' } });
     const { user, container } = renderManaged('/activity', fakeManagedApi({ listAudit: async () => ({ items: [row], next_before: null }) }));

@@ -155,6 +155,12 @@ describe('API Gateway page and nodes panel', () => {
     expect(await screen.findByText('No node reports a revision.')).toBeInTheDocument();
   });
 
+  it('says no node reports a revision when none is registered, even if the histogram names a generation', async () => {
+    renderManaged(PATH, fakeManagedApi({ listNodes: async () => answer([], { generations: [{ epoch: 1, generation: 4, nodes: 2 }] }) }));
+    expect(await screen.findByText('No node reports a revision.')).toBeInTheDocument();
+    expect(screen.queryByText(/No node runs generation/)).toBeNull();
+  });
+
   it('does not say who runs what when the generations of the summary are not a list', async () => {
     renderManaged(PATH, fakeManagedApi({ listNodes: async () => answer([node('a')], { generations: 'x' as never }) }));
     const columns = await screen.findByLabelText('Draft, desired and active');
