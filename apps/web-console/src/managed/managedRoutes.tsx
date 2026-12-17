@@ -1,4 +1,6 @@
 import { Navigate, type RouteObject } from 'react-router';
+import { ActivityManagedPage } from '../pages/managed/ActivityManagedPage';
+import { MyAccessPage } from '../pages/managed/MyAccessPage';
 import { ApiGatewayManagedPage } from '../pages/managed/ApiGatewayManagedPage';
 import { ConfigurationLayout } from '../pages/managed/ConfigurationLayout';
 import { PolicyTab } from '../pages/managed/PolicyTab';
@@ -39,6 +41,8 @@ export function rootRoutes(): RouteObject[] {
         { index: true, element: <DeploymentSetsPage /> },
         // The identity provider's callback ends here (`/signin?error=…`); signed in, there is nothing to show.
         { path: 'signin', element: <Navigate to="/" replace /> },
+        { path: 'activity', element: <ActivityManagedPage /> },
+        { path: 'settings', element: <MyAccessPage /> },
         { path: '*', element: <NotFoundPage /> },
       ],
     },
@@ -65,6 +69,8 @@ export function setRoutes(setName: string): RouteObject[] {
             { path: 'policy', element: <PolicyTab /> },
           ],
         },
+        { path: 'activity', element: <ActivityManagedPage /> },
+        { path: 'settings', element: <MyAccessPage /> },
         { path: 'gateways/api-gateway', element: <ApiGatewayManagedPage /> },
         { path: 'gateways', element: <Navigate to="api-gateway" replace /> },
         ...sampleGatewayRoutes,

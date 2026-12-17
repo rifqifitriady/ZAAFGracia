@@ -169,3 +169,35 @@
   color: var(--color-ink);
   padding: 0 var(--space-3);
 }
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: var(--color-scrim);
+}
+.drawerRight {
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: min(480px, 100vw);
+  background: var(--color-surface);
+  overflow-y: auto;
+}
+.drawerBody {
+  padding: var(--space-6);
+  outline: none;
+}
+.filters label {
+  display: grid;
+  gap: var(--space-1);
+  font-size: 14px;
+}
+.filters select,
+.filters input {
+  min-height: 32px;
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  padding: 0 var(--space-3);
+  font: inherit;
+}

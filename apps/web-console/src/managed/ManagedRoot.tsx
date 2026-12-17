@@ -1,6 +1,7 @@
 import { ChevronDown, LogOut, Menu as MenuIcon, UserRound } from 'lucide-react';
 import { Activity, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button as AriaButton, Menu, MenuItem, MenuTrigger, Popover, type Key } from 'react-aria-components';
+import { useNavigate } from 'react-router';
 import { ApiError } from '../api/client';
 import { managedStrings } from '../i18n/managed';
 import { strings } from '../i18n/strings';
@@ -357,8 +358,10 @@ function SetNotFoundPage({ name }: { name: string }) {
 
 function ManagedHeader({ value, onOpenMenu, signingOut }: { value: ManagedSessionValue; onOpenMenu: () => void; signingOut: boolean }) {
   const roleText = value.role ? t.roles[value.role] : t.roles.none;
+  const navigate = useNavigate();
   const onAction = (key: Key) => {
-    if (key === 'access') value.assign(value.set ? `${setHref(value.set.name)}settings` : '/settings');
+    // My access is a page of the set the user is in (or of the root): the router's basename already says which.
+    if (key === 'access') void navigate('/settings');
     if (key === 'logout') void value.logout();
   };
   return (
