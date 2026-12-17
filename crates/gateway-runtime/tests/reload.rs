@@ -134,7 +134,7 @@ fn invalid_and_restart_required_reloads_keep_the_active_generation() {
 }
 
 #[test]
-fn a_reload_that_binds_a_python_plugin_is_invalid_and_keeps_the_generation() {
+fn a_reload_that_binds_an_unreachable_plugin_server_is_invalid_and_keeps_the_generation() {
     let f = fixture();
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -148,12 +148,10 @@ fn a_reload_that_binds_a_python_plugin_is_invalid_and_keeps_the_generation() {
         .iter()
         .map(|p| (p.code, p.pointer.as_str()))
         .collect();
+    // D7: the handshake finds no socket at `/run/gateway-plugin/enrich.sock`.
     assert_eq!(
         problems,
-        [
-            ("CAPABILITY_UNAVAILABLE", "/spec/plugins/0"),
-            ("CAPABILITY_UNAVAILABLE", "/spec/plugins/1"),
-        ]
+        [("PLUGIN_UNAVAILABLE", "/spec/plugin_servers/0/socket_path")]
     );
     // The old configuration stays live and the failure is reported.
     assert_eq!(f.store.load().generation(), 1);

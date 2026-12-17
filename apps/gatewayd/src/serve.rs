@@ -31,7 +31,7 @@ const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced (and a managed node sends in
 /// `Hello`).
-pub(crate) const CAPABILITIES: [&str; 18] = [
+pub(crate) const CAPABILITIES: [&str; 19] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -50,6 +50,7 @@ pub(crate) const CAPABILITIES: [&str; 18] = [
     "cors",
     "route_filters",
     "managed_staleness",
+    "python_plugins",
 ];
 
 /// Access log queue length; entries beyond it are dropped and counted.
@@ -759,8 +760,8 @@ mod tests {
     use gateway_distribution::client;
 
     use super::{
-        FATAL, PLUGIN_UNAVAILABLE, Problem, connect_target, exit_code, install_panic_hook,
-        overlaps, prepare_first, safe_source_path, wait_for_listeners,
+        CAPABILITIES, FATAL, PLUGIN_UNAVAILABLE, Problem, connect_target, exit_code,
+        install_panic_hook, overlaps, prepare_first, safe_source_path, wait_for_listeners,
     };
 
     fn addr(s: &str) -> std::net::SocketAddr {
@@ -1027,6 +1028,16 @@ mod tests {
         assert_eq!(connect_target(addr("0.0.0.0:80")), addr("127.0.0.1:80"));
         assert_eq!(connect_target(addr("[::]:80")), addr("[::1]:80"));
         assert_eq!(connect_target(addr("10.1.2.3:80")), addr("10.1.2.3:80"));
+    }
+
+    #[test]
+    fn the_capability_list_is_unique_and_ends_with_python_plugins() {
+        let mut names = CAPABILITIES.to_vec();
+        assert_eq!(names.len(), 19);
+        assert_eq!(names.last(), Some(&"python_plugins"));
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 19, "a capability is listed twice");
     }
 
     #[test]

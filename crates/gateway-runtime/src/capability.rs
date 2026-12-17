@@ -3,9 +3,9 @@
 //! A gateway must never look like it protects a route with a policy it does
 //! not run, so `serve` refuses configurations that bind unavailable
 //! capabilities, and warns about configured values it does not apply yet.
-//! JWT and rate-limit policies and Lua plugins are enforced by this build.
-//! Python plugins (C4) compile and check, but nothing calls a plugin server
-//! yet, so a route that binds one is refused instead of served unprotected.
+//! JWT and rate-limit policies, Lua plugins and Python plugins are enforced
+//! by this build; nothing is unavailable at present, and the refusal seam is
+//! kept for the next capability that a document can ask for before it runs.
 
 use gateway_config::{CompiledConfig, ListenerProtocol, Problem};
 
@@ -16,26 +16,14 @@ pub const PLUGIN_SERVER_CAPACITY: &str = "PLUGIN_SERVER_CAPACITY";
 /// A bound Python plugin can build a request larger than its server accepts.
 pub const PLUGIN_PAYLOAD_RISK: &str = "PLUGIN_PAYLOAD_RISK";
 
-/// Problems that make the configuration unservable by this build.
-///
-/// A Python plugin bound by a route is refused: until the runtime calls
-/// plugin servers (C4b) serving the route would skip a plugin the document
-/// promises. An entry no route binds is never loaded and only warns. The
-/// message names no value of the document.
-pub fn unavailable_capabilities(config: &CompiledConfig) -> Vec<Problem> {
-    let spec = &config.native.spec;
-    spec.plugins
-        .iter()
-        .enumerate()
-        .filter(|(_, plugin)| plugin.as_python().is_some() && is_bound(config, plugin.id()))
-        .map(|(i, _)| {
-            Problem::new(
-                CAPABILITY_UNAVAILABLE,
-                format!("/spec/plugins/{i}"),
-                "Python plugins are not available in this build; unbind the plugin from its routes",
-            )
-        })
-        .collect()
+/// Settings the document asks for that this build cannot enforce, so that
+/// serving would silently skip them. Empty since C4b: Python plugins are
+/// called by the runtime (`python_set.rs`), and a plugin server that cannot
+/// be reached or does not match fails the prepare with `PLUGIN_UNAVAILABLE`
+/// or `PLUGIN_INVALID` instead. Kept because the seam is shared by `serve`,
+/// reload and the managed first snapshot, like `admin_warnings`.
+pub fn unavailable_capabilities(_config: &CompiledConfig) -> Vec<Problem> {
+    Vec::new()
 }
 
 pub(crate) fn is_bound(config: &CompiledConfig, plugin_id: &str) -> bool {

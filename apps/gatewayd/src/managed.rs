@@ -335,6 +335,11 @@ fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
     );
 }
 
+/// A managed node refuses plugin servers until C4d confines their
+/// `socket_path` to `files.allowed_roots` (C4 spec §12, D9 B). Permanent: the
+/// distributor halts the rollout instead of retrying.
+pub(crate) const PLUGIN_MANAGED_UNSUPPORTED: &str = "PLUGIN_MANAGED_UNSUPPORTED";
+
 /// Compiles snapshot bytes like a configuration file, then confines the
 /// node-local paths it names to `files.allowed_roots` (C3 spec §10.8). The
 /// bootstrap owns the admin socket and metrics address: different snapshot
@@ -342,6 +347,14 @@ fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
 /// spec §3.5).
 fn load_snapshot(bootstrap: &Bootstrap, bytes: &[u8]) -> Result<Loaded, Vec<Problem>> {
     let (config, sha256) = config_file::compile_bytes(bytes).map_err(|error| error.problems)?;
+    // First, cached or later: every snapshot comes through here.
+    if !config.plugin_servers.is_empty() {
+        return Err(vec![Problem::new(
+            PLUGIN_MANAGED_UNSUPPORTED,
+            "/spec/plugin_servers",
+            "plugin servers are not supported in managed mode yet",
+        )]);
+    }
     let refused =
         PathPolicy::for_bootstrap(bootstrap).check_all(&snapshot_paths(bootstrap, &config));
     if !refused.is_empty() {
@@ -974,36 +987,34 @@ mod tests {
     }
 
     #[test]
-    fn a_first_snapshot_that_binds_a_python_plugin_is_nacked_and_keeps_waiting() {
+    fn a_first_snapshot_with_plugin_servers_is_nacked_permanently_and_keeps_waiting() {
         let (apply, _tx, rx) = first_apply();
         let applier = apply_on_thread(
             &apply,
             include_bytes!("../../../examples/standalone/gateway-python.json").to_vec(),
         );
-        // The refusal is immediate. Were it removed, the apply would hand the
-        // snapshot over and block waiting for the ACK, so wait with a limit:
-        // a regression fails here instead of hanging the test run.
+        // The refusal is immediate. Were it removed, the apply would try to
+        // connect and then block, so wait with a limit: a regression fails
+        // here instead of hanging the test run.
         let deadline = Instant::now() + Duration::from_secs(10);
         while !applier.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
             applier.is_finished(),
-            "the apply did not return: a bound Python plugin was not refused"
+            "the apply did not return: plugin servers were not refused"
         );
         let ApplyOutcome::Rejected(errors) = applier.join().unwrap() else {
-            panic!("a bound Python plugin must be NACKed")
+            panic!("a snapshot with plugin servers must be NACKed")
         };
         let seen: Vec<(&str, &str)> = errors
             .iter()
             .map(|e| (e.code.as_str(), e.pointer.as_str()))
             .collect();
+        // Permanent: it is not one of RELOAD_BUSY, PREPARE_TIMEOUT, NOT_READY.
         assert_eq!(
             seen,
-            [
-                ("CAPABILITY_UNAVAILABLE", "/spec/plugins/0"),
-                ("CAPABILITY_UNAVAILABLE", "/spec/plugins/1"),
-            ]
+            [("PLUGIN_MANAGED_UNSUPPORTED", "/spec/plugin_servers")]
         );
         assert!(
             rx.try_recv().is_err(),
@@ -1013,6 +1024,33 @@ mod tests {
             apply.first.lock().unwrap().is_some(),
             "still waiting for a first snapshot"
         );
+    }
+
+    #[test]
+    fn an_empty_plugin_servers_list_is_not_a_managed_refusal() {
+        let bootstrap = bootstrap();
+        let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../examples/standalone/gateway-minimal.json"
+        ))
+        .unwrap();
+        doc["spec"]["plugin_servers"] = serde_json::json!([]);
+        let loaded = load_snapshot(&bootstrap, doc.to_string().as_bytes());
+        assert!(loaded.is_ok(), "{:?}", loaded.err());
+    }
+
+    #[test]
+    fn the_managed_refusal_comes_from_the_load_every_snapshot_goes_through() {
+        // The first snapshot, the offline cache and every later snapshot are
+        // all compiled by `load_snapshot`, so one test of it covers them. The
+        // refusal sits before the path policy, which does not name a plugin
+        // server socket yet (C4d adds it), so its order is not observable.
+        let python = include_bytes!("../../../examples/standalone/gateway-python.json");
+        let problems = load_snapshot(&bootstrap(), python).err().unwrap();
+        let seen: Vec<(&str, &str)> = problems
+            .iter()
+            .map(|p| (p.code, p.pointer.as_str()))
+            .collect();
+        assert_eq!(seen, [(PLUGIN_MANAGED_UNSUPPORTED, "/spec/plugin_servers")]);
     }
 
     fn verified(payload: &[u8]) -> VerifiedSnapshot {

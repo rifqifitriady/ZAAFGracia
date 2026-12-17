@@ -117,9 +117,10 @@ def test_plugin_kinds_require_their_own_capability() -> None:
     # A Python entry without any server is still a field an older node rejects.
     python_only = {"spec": {"plugins": [{"id": "b", "kind": "python"}]}}
     assert capabilities.required_capabilities(python_only) == [*base, "python_plugins"]
-    # A server definition alone is already a field an older node would reject.
+    # A server list, even an empty one, is a field an older node would reject.
     servers_only = {"spec": {"plugin_servers": [{"id": "s"}]}}
     assert capabilities.required_capabilities(servers_only) == [*base, "python_plugins"]
+    assert capabilities.required_capabilities({"spec": {"plugin_servers": []}}) == [*base, "python_plugins"]
     # Only `kind == "python"` is Python; every other object is Lua, as before the field existed.
     for kind in ("wasm", "Python", None, ["python"], 1):
         document = {"spec": {"plugins": [{"id": "a", "kind": kind}]}}
@@ -133,8 +134,11 @@ def test_plugin_shapes_that_are_not_plugins_require_nothing() -> None:
     base = ["routing", "managed"]
     for plugins in (None, "p", 5, {"id": "a"}, {"kind": "python"}, [], ["x", 3, None], [[{"id": "a"}]]):
         assert capabilities.required_capabilities({"spec": {"plugins": plugins}}) == base, plugins
-    for servers in (None, "s", 5, {"id": "s"}, [], ["s"], [None, 3]):
+    for servers in (None, "s", 5, {"id": "s"}):
         assert capabilities.required_capabilities({"spec": {"plugin_servers": servers}}) == base, servers
+    # Any list is the field an older node rejects, whatever it holds: the node's own check stays the authority.
+    for servers in ([], ["s"], [None, 3]):
+        assert capabilities.required_capabilities({"spec": {"plugin_servers": servers}}) == [*base, "python_plugins"], servers
     # Non-object entries are skipped, not counted: the one real Python entry still decides.
     mixed = {"spec": {"plugins": ["x", None, {"id": "b", "kind": "python"}], "plugin_servers": ["s"]}}
     assert capabilities.required_capabilities(mixed) == [*base, "python_plugins"]
@@ -346,7 +350,6 @@ def test_required_capabilities_never_fail_on_odd_shapes() -> None:
         {"spec": {"listeners": 5, "backends": "x", "policies": {"kind": "jwt"}, "plugins": "p"}},
         {"spec": {"listeners": ["HTTPS"], "backends": [{"tls": {"enabled": "true"}}, {"tls": True}], "policies": [3, {"kind": ["jwt"]}]}},
         {"spec": {"backends": [{"health": []}, {"health": True}]}},
-        {"spec": {"plugins": [], "plugin_servers": []}},
         {"spec": {"plugin_servers": "s"}},
         {"spec": {"plugins": ["x", 3, None]}},
         {"spec": {"plugins": None, "plugin_servers": None}},

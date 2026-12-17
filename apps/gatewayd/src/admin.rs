@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use gateway_config::Problem;
 use gateway_distribution::ManagedStatus;
+use gateway_runtime::python_plugin::client::ServerStatus;
 use gateway_runtime::{ReloadOutcome, Reloader, Trigger};
 use serde_json::{Value, json};
 
@@ -431,6 +432,7 @@ fn status(state: &AdminState) -> Value {
         "last_reload": null,
         "capabilities": state.capabilities,
         "upstream_health": [],
+        "python_plugins": [],
         "managed": state.managed.as_ref().map(|m| m.to_json()),
     });
     if let Some(reloader) = state.reloader.get() {
@@ -467,6 +469,13 @@ fn status(state: &AdminState) -> Value {
                 })
             })
             .collect();
+        // Active generation only; servers and states, never socket paths (spec §7).
+        let python_plugins: Vec<Value> = reloader
+            .tracker()
+            .active_snapshot()
+            .python()
+            .map(|set| python_plugins_json(&set.status()))
+            .unwrap_or_default();
         body["generation"] = json!(active.generation);
         body["config_sha256"] = json!(active.config_sha256);
         body["activated_at_ms"] = json!(active.activated_at_ms);
@@ -474,8 +483,29 @@ fn status(state: &AdminState) -> Value {
         body["retained_generations"] = json!(retained);
         body["last_reload"] = json!(last);
         body["upstream_health"] = json!(upstream_health);
+        body["python_plugins"] = json!(python_plugins);
     }
     body
+}
+
+/// The `/v1/status` entry of each plugin server. Only the documented fields
+/// are copied: `ServerStatus` also carries what the metrics read (`up`,
+/// `circuit_opens`, `reconnects`), and it has no socket path to leak.
+fn python_plugins_json(servers: &[ServerStatus]) -> Vec<Value> {
+    servers
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "state": s.state,
+                "circuit": s.circuit.as_str(),
+                "in_flight": s.in_flight,
+                "queue_depth": s.queue_depth,
+                "last_error_code": s.last_error_code,
+                "connected_at_ms": s.connected_at_ms,
+            })
+        })
+        .collect()
 }
 
 fn reload(state: &AdminState) -> Response {
@@ -959,6 +989,73 @@ mod tests {
         assert_eq!(get(&socket, "/health/ready").status, 200);
         assert_eq!(get(&socket, "/v1/status").body["generation"], 1);
         assert_eq!(post(&socket, "/v1/reload").status, 409);
+    }
+
+    #[test]
+    fn status_lists_no_python_plugin_servers_when_none_are_configured() {
+        let rig = rig();
+        let status = get(&rig.socket, "/v1/status");
+        assert_eq!(status.body["python_plugins"], json!([]));
+    }
+
+    #[test]
+    fn the_status_of_a_plugin_server_names_only_the_documented_fields() {
+        use gateway_runtime::python_plugin::circuit::State;
+        let rendered = python_plugins_json(&[
+            ServerStatus {
+                id: "enrich".into(),
+                state: "connected",
+                circuit: State::HalfOpen,
+                in_flight: 2,
+                queue_depth: 3,
+                last_error_code: Some("timeout"),
+                connected_at_ms: Some(1_700_000_000_000),
+                up: true,
+                circuit_opens: 7,
+                reconnects: 9,
+            },
+            ServerStatus {
+                id: "other".into(),
+                state: "connecting",
+                circuit: State::Open,
+                in_flight: 0,
+                queue_depth: 0,
+                last_error_code: None,
+                connected_at_ms: None,
+                up: false,
+                circuit_opens: 0,
+                reconnects: 0,
+            },
+        ]);
+        assert_eq!(
+            json!(rendered),
+            json!([
+                {
+                    "id": "enrich", "state": "connected", "circuit": "half_open",
+                    "in_flight": 2, "queue_depth": 3,
+                    "last_error_code": "timeout",
+                    "connected_at_ms": 1_700_000_000_000_u64
+                },
+                {
+                    "id": "other", "state": "connecting", "circuit": "open",
+                    "in_flight": 0, "queue_depth": 0,
+                    "last_error_code": null, "connected_at_ms": null
+                }
+            ])
+        );
+        // The internal counters the metrics read are not part of the status.
+        for entry in &rendered {
+            let keys: Vec<&str> = entry
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys.len(), 7, "{keys:?}");
+            for internal in ["up", "circuit_opens", "reconnects"] {
+                assert!(!keys.contains(&internal), "{internal} leaked");
+            }
+        }
     }
 
     #[test]
