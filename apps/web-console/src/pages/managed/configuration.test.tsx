@@ -39,6 +39,15 @@ describe('Configuration tabs', () => {
     expect(router.state.location.pathname).toBe('/sets/payments/configuration/review');
   });
 
+  it('keeps every tab pointing at a panel that exists after the tab changes', async () => {
+    const { user } = renderManaged('/sets/payments/configuration', fakeManagedApi({}, 'publisher'));
+    await screen.findByRole('tab', { name: 'Review & publish', selected: true });
+    await user.click(screen.getByRole('tab', { name: 'Revisions' }));
+    const tab = await screen.findByRole('tab', { name: 'Revisions', selected: true });
+    const panel = await screen.findByRole('tabpanel', { name: 'Revisions' });
+    expect(tab.getAttribute('aria-controls')).toBe(panel.id);
+  });
+
   it('keeps the Revisions tab selected on a revision, and gives a role below publisher the reason on the publish button', async () => {
     renderManaged('/sets/payments/configuration/revisions/4', fakeManagedApi({}, 'viewer'));
     expect(await screen.findByRole('tab', { name: 'Revisions', selected: true })).toBeInTheDocument();

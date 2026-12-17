@@ -120,15 +120,18 @@ class FakeIdp:
                 idp.request_headers[self.path] = {k.lower(): v for k, v in self.headers.items()}
                 if idp.delay:
                     time.sleep(idp.delay)
+                parts = urlsplit(self.path)
+                # The user's browser pages are not subject to `available`: that switch is the token, discovery and JWKS
+                # endpoints going down between the sign-in page and the console's own calls (the browser suite needs the
+                # redirect back to the console to happen before the token exchange fails).
+                if parts.path in ("/authorize", "/logout") and self.path not in idp.raw:
+                    query = {k: v[0] for k, v in parse_qs(parts.query, keep_blank_values=True).items()}
+                    status, location = idp.browser_authorize(query) if parts.path == "/authorize" else idp.browser_logout(query)
+                    return self._send(status, b"", {"location": location} if location else {})
                 if not idp.available:
                     return self._send(503, {})
                 if self.path in idp.raw:
                     return self._send(idp.raw[self.path][0], idp.raw[self.path][1], idp.raw[self.path][2])
-                parts = urlsplit(self.path)
-                if parts.path in ("/authorize", "/logout"):
-                    query = {k: v[0] for k, v in parse_qs(parts.query, keep_blank_values=True).items()}
-                    status, location = idp.browser_authorize(query) if parts.path == "/authorize" else idp.browser_logout(query)
-                    return self._send(status, b"", {"location": location} if location else {})
                 if self.path == "/.well-known/openid-configuration":
                     doc = {"issuer": idp.issuer, "authorization_endpoint": idp.issuer + "/authorize",
                            "token_endpoint": idp.issuer + "/token", "jwks_uri": idp.issuer + "/jwks"}

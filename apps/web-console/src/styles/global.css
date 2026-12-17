@@ -59,3 +59,11 @@ code,
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+/* Same rule react-aria's press handling would inject in a <style> element; the managed console's CSP blocks
+   that element (see index.html). */
+@layer {
+  [data-react-aria-pressable] {
+    touch-action: pan-x pan-y pinch-zoom;
+  }
+}

@@ -11,6 +11,8 @@
 }
 .stack {
   display: grid;
+  /* One column that may shrink: without minmax(0, ...) a wide child (a document, a hash) widens the track. */
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-4);
 }
 .row {
@@ -45,6 +47,9 @@
 .region {
   overflow-x: auto;
   max-width: 100%;
+  /* The visually hidden text inside a table is absolutely positioned: without a positioned scroll container it
+     escapes the clip and widens the whole page on a phone. */
+  position: relative;
 }
 .region:focus-visible {
   outline: 2px solid var(--color-primary);

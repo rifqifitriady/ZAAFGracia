@@ -71,6 +71,15 @@ def test_deny_redirects_with_the_error_and_the_state_and_no_code(idp: FakeIdp) -
     assert redirect_query(browser_get(idp, "/authorize", authorize_query()))["error"] == "login_required"
 
 
+def test_the_browser_pages_still_answer_while_the_token_and_discovery_endpoints_are_down(idp: FakeIdp) -> None:
+    idp.login_as = "vera"
+    idp.available = False
+    assert redirect_query(browser_get(idp, "/authorize", authorize_query()))["state"] == "st-1"
+    assert browser_get(idp, "/logout", {"post_logout_redirect_uri": REDIRECT}).status_code == 302
+    assert browser_get(idp, "/.well-known/openid-configuration").status_code == 503
+    assert browser_get(idp, "/jwks").status_code == 503
+
+
 def test_a_redirect_uri_that_has_a_query_gets_the_answer_appended_with_an_ampersand(idp: FakeIdp) -> None:
     idp.login_as = "vera"
     response = browser_get(idp, "/authorize", authorize_query(redirect_uri=REDIRECT + "?tenant=a"))

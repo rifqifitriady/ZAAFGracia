@@ -6,6 +6,10 @@
     <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48" />
     <link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <!-- react-aria's press handling adds a <style> element on first use unless an element with this id exists.
+         The managed console server's Content-Security-Policy (style-src 'self') blocks that element, so the
+         id is claimed here and the same rule is in src/styles/global.css. -->
+    <meta name="react-aria-pressable-style" id="react-aria-pressable-style" content="src/styles/global.css" />
     <title>ZAAF Gracia Console</title>
   </head>
   <body>

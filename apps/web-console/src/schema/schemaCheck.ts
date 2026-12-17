@@ -1,4 +1,4 @@
-import Ajv2020, { type ErrorObject } from 'ajv/dist/2020';
+import Ajv2020, { type ErrorObject, type ValidateFunction } from 'ajv/dist/2020';
 import schema from '../../../../contracts/config/native-v1alpha1.schema.json';
 
 /** Same shape as the Rust compiler's errors so U2 can map both onto the same fields. */
@@ -12,8 +12,16 @@ export interface SchemaIssue {
 }
 
 // strictRequired is off: the schema's if/then blocks require properties declared on the parent.
-const ajv = new Ajv2020({ allErrors: true, strict: true, strictRequired: false });
-const validate = ajv.compile(schema);
+// Ajv builds its validator with `new Function`, which the managed console server's Content-Security-Policy
+// (`script-src 'self'`, no `unsafe-eval`) forbids. The validator is therefore built on first use, not when the
+// module loads, so a page that never validates a draft (every managed page in U3m-a) loads under that policy.
+// U3m-b, which validates drafts in the managed console, must replace this with a precompiled standalone
+// validator (ajv/dist/standalone) before it validates anything there.
+let compiled: ValidateFunction | undefined;
+function validator(): ValidateFunction {
+  compiled ??= new Ajv2020({ allErrors: true, strict: true, strictRequired: false }).compile(schema);
+  return compiled;
+}
 
 // `$defs/policy` refers to `$defs/cidr` and `$defs/headerName` (E1a), and `$defs/routeFilter` to the
 // header, query and change defs (E1b), so Ajv compiles each as its own function and reports its paths
@@ -204,6 +212,7 @@ function describe(error: ErrorObject, document: unknown): SchemaIssue {
 
 /** Structure-only check against the shared JSON Schema. Semantic validation belongs to the Rust compiler (U2). */
 export function checkSchema(document: unknown): SchemaIssue[] {
+  const validate = validator();
   if (validate(document)) return [];
   const seen = new Set<string>();
   const issues: SchemaIssue[] = [];

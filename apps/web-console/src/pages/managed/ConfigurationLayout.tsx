@@ -32,7 +32,9 @@ export function ConfigurationLayout() {
             </Tab>
           ))}
         </TabList>
-        <TabPanel id={selected} className={view.tabPanel}>
+        {/* The key remounts the panel when the tab changes: react-aria keeps the panel's DOM id from its first
+            render, so without it the tab's aria-controls points at an id that no longer exists. */}
+        <TabPanel key={selected} id={selected} className={view.tabPanel}>
           <Outlet />
         </TabPanel>
       </Tabs>
