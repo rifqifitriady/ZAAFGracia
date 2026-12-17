@@ -598,7 +598,8 @@ async fn a_server_that_accepts_and_never_speaks_times_out_the_handshake() {
     };
     let client = PythonPluginClient::start(def);
     let b = binding("enrich", "{}");
-    // Generous limit: the 1 s Describe deadline ends the attempt, not this.
+    // Generous limit: the 1 s handshake budget ends the attempt, not this.
+    let started = Instant::now();
     let result = client
         .verify(
             &[Bound {
@@ -615,6 +616,12 @@ async fn a_server_that_accepts_and_never_speaks_times_out_the_handshake() {
         ),
         "{result:?}"
     );
+    // About one second: the budget, not the 20 s the caller was willing to
+    // wait. The upper bound leaves room for a loaded machine, and is far
+    // below a budget that grew, or a Describe that waited for the server.
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(900), "{took:?}");
+    assert!(took < Duration::from_millis(3500), "{took:?}");
     assert_eq!(client.status().last_error_code, Some("timeout"));
     assert_eq!(client.status().state, "connecting");
     drop(client);

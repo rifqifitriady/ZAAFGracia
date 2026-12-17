@@ -134,17 +134,48 @@ pub async fn open(def: &CompiledPluginServer) -> Result<UnixStream, Fault> {
     Ok(stream)
 }
 
+/// How a tracked connection ended, as far as the stream could tell: the peer
+/// closed it cleanly (also what a local close looks like), or an I/O error
+/// ended it. These are the `eof` and `reset` reasons of
+/// `plugin_server_disconnected`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closed {
+    Eof,
+    Reset,
+}
+
+impl Closed {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Closed::Eof => "eof",
+            Closed::Reset => "reset",
+        }
+    }
+}
+
 /// A unix stream that tells when it is dropped: hyper drops its connection
 /// on eof, reset or error, which is how the manager learns the server is gone.
 pub struct Tracked {
     inner: UnixStream,
-    closed: Option<oneshot::Sender<()>>,
+    closed: Option<oneshot::Sender<Closed>>,
+    /// The first end of the stream that was seen: a read of zero bytes or an
+    /// I/O error. Without one, the connection was closed from this side.
+    ended: Option<Closed>,
+}
+
+impl Tracked {
+    fn watch<T>(&mut self, poll: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if matches!(poll, Poll::Ready(Err(_))) {
+            self.ended.get_or_insert(Closed::Reset);
+        }
+        poll
+    }
 }
 
 impl Drop for Tracked {
     fn drop(&mut self) {
         if let Some(tx) = self.closed.take() {
-            let _ = tx.send(());
+            let _ = tx.send(self.ended.unwrap_or(Closed::Eof));
         }
     }
 }
@@ -155,7 +186,13 @@ impl AsyncRead for Tracked {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let room = buf.remaining() > 0;
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if room && matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() == before {
+            self.ended.get_or_insert(Closed::Eof);
+        }
+        self.watch(poll)
     }
 }
 
@@ -165,15 +202,18 @@ impl AsyncWrite for Tracked {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.watch(poll)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        self.watch(poll)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        let poll = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.watch(poll)
     }
 
     fn poll_write_vectored(
@@ -181,7 +221,8 @@ impl AsyncWrite for Tracked {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.watch(poll)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -195,11 +236,12 @@ impl AsyncWrite for Tracked {
 pub async fn channel(
     stream: UnixStream,
     limit: Duration,
-) -> Result<(Channel, oneshot::Receiver<()>), Fault> {
+) -> Result<(Channel, oneshot::Receiver<Closed>), Fault> {
     let (tx, closed) = oneshot::channel();
     let slot = Arc::new(Mutex::new(Some(Tracked {
         inner: stream,
         closed: Some(tx),
+        ended: None,
     })));
     let connector = tower::service_fn(move |_: Uri| {
         let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -461,15 +503,61 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn dropping_the_tracked_stream_fires_the_close_signal() {
-        let (a, _b) = UnixStream::pair().unwrap();
+    fn tracked(stream: UnixStream) -> (Tracked, oneshot::Receiver<Closed>) {
         let (tx, rx) = oneshot::channel();
         let tracked = Tracked {
-            inner: a,
+            inner: stream,
             closed: Some(tx),
+            ended: None,
         };
+        (tracked, rx)
+    }
+
+    #[tokio::test]
+    async fn dropping_the_tracked_stream_fires_the_close_signal() {
+        // Closed from this side: reported as a clean close.
+        let (a, _b) = UnixStream::pair().unwrap();
+        let (tracked, rx) = tracked(a);
         drop(tracked);
-        assert!(rx.await.is_ok());
+        assert_eq!(rx.await, Ok(Closed::Eof));
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_closes_ends_the_stream_with_eof() {
+        use tokio::io::AsyncReadExt;
+        let (a, b) = UnixStream::pair().unwrap();
+        let (mut tracked, rx) = tracked(a);
+        drop(b);
+        let mut buf = [0u8; 8];
+        assert_eq!(tracked.read(&mut buf).await.unwrap(), 0);
+        drop(tracked);
+        assert_eq!(rx.await, Ok(Closed::Eof));
+    }
+
+    #[tokio::test]
+    async fn an_io_error_ends_the_stream_with_a_reset() {
+        use tokio::io::AsyncWriteExt;
+        let (a, b) = UnixStream::pair().unwrap();
+        let (mut tracked, rx) = tracked(a);
+        drop(b);
+        // Writing to a peer that is gone fails (broken pipe).
+        let mut failed = false;
+        for _ in 0..8 {
+            if tracked.write_all(&[0u8; 1024]).await.is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "a write to a closed peer fails");
+        drop(tracked);
+        assert_eq!(rx.await, Ok(Closed::Reset));
+    }
+
+    #[test]
+    fn closed_streams_have_a_disconnect_reason() {
+        assert_eq!(
+            [Closed::Eof, Closed::Reset].map(Closed::reason),
+            ["eof", "reset"]
+        );
     }
 }

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gateway_config::{CompiledPluginServer, Problem};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 use tonic::Status;
@@ -23,7 +23,7 @@ use crate::python_plugin::gate::Gate;
 use crate::python_plugin::plugin_proto::plugin_service_client::PluginServiceClient;
 use crate::python_plugin::plugin_proto::{DescribeRequest, DescribeResponse};
 use crate::python_plugin::runtime;
-use crate::python_plugin::socket::{self, Fault};
+use crate::python_plugin::socket::{self, Closed, Fault};
 
 /// How long one handshake may take once the socket is connected: the HTTP/2
 /// setup plus `Describe` share this budget (spec §9.6: 1 s per server).
@@ -116,6 +116,22 @@ pub struct ServerStatus {
     pub reconnects: u64,
 }
 
+/// What a status snapshot reads together with the attempt. Every change of
+/// the attempt is made while this lock is held, and `status` reads under it,
+/// so a snapshot never mixes two states.
+#[derive(Debug, Clone, Default)]
+struct Link {
+    connected_at_ms: Option<u64>,
+    last_error: Option<&'static str>,
+    /// The failure whose event line was written since the server was last
+    /// connected: the same failure again is not a new state, so no new line.
+    reported: Option<Failure>,
+}
+
+/// A connected channel, the end-of-connection signal and the `Describe`
+/// answer.
+type Connected = (Channel, oneshot::Receiver<Closed>, Arc<DescribeResponse>);
+
 pub(crate) struct Shared {
     pub(crate) def: CompiledPluginServer,
     pub(crate) gate: Gate,
@@ -123,11 +139,13 @@ pub(crate) struct Shared {
     /// The channel of the live connection, `None` while there is none.
     pub(crate) channel: watch::Sender<Option<Channel>>,
     attempt: watch::Sender<Attempt>,
+    link: Mutex<Link>,
     kick: Notify,
     opens: AtomicU64,
     reconnects: AtomicU64,
-    connected_at_ms: AtomicU64,
-    last_error: Mutex<Option<&'static str>>,
+    /// The event lines this server wrote, for the tests.
+    #[cfg(test)]
+    written: Mutex<Vec<Value>>,
 }
 
 fn unix_ms() -> u64 {
@@ -139,7 +157,8 @@ fn unix_ms() -> u64 {
 /// The half-open slot of the circuit (spec §9.5, D12). `Circuit::probe_due`
 /// hands the slot out once and it stays taken until `probe_result` reports, so
 /// the holder reports on every way out: the outcome of `run`, or a failure
-/// when the probe is cancelled or dropped without having run.
+/// when the probe is cancelled or dropped without having run. A slot that was
+/// never handed out is never built, so it can never report.
 struct Probe<'a> {
     shared: &'a Shared,
     reported: bool,
@@ -178,11 +197,12 @@ impl Shared {
             )),
             channel: watch::channel(None).0,
             attempt: watch::channel(Attempt::Pending).0,
+            link: Mutex::new(Link::default()),
             kick: Notify::new(),
             opens: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
-            connected_at_ms: AtomicU64::new(0),
-            last_error: Mutex::new(None),
+            #[cfg(test)]
+            written: Mutex::new(Vec::new()),
             def,
         })
     }
@@ -191,8 +211,23 @@ impl Shared {
         self.circuit.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn set_last_error(&self, error: Option<&'static str>) {
-        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
+    fn lock_link(&self) -> std::sync::MutexGuard<'_, Link> {
+        self.link.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Writes one event line.
+    fn event(&self, level: Level, name: &str, fields: Value) {
+        #[cfg(test)]
+        {
+            let mut line = fields.clone();
+            line["level"] = level.as_str().into();
+            line["event"] = name.into();
+            self.written
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(line);
+        }
+        emit(level, name, fields);
     }
 
     /// One event line and the counter for a circuit state change.
@@ -200,13 +235,13 @@ impl Shared {
         match change {
             Change::Opened => {
                 self.opens.fetch_add(1, Ordering::Relaxed);
-                emit(
+                self.event(
                     Level::Warn,
                     "plugin_circuit_open",
                     json!({ "server": self.def.id }),
                 );
             }
-            Change::Closed => emit(
+            Change::Closed => self.event(
                 Level::Info,
                 "plugin_circuit_closed",
                 json!({ "server": self.def.id }),
@@ -225,7 +260,9 @@ impl Shared {
     /// here). Polled on a timer: the circuit only leaves `Open` when asked.
     fn probe_due(&self) -> Option<Probe<'_>> {
         let due = self.lock_circuit().probe_due(Instant::now());
-        due.then_some(Probe {
+        // Lazy on purpose: building the slot when nothing is due would drop
+        // it at once, and its drop reports a failed probe.
+        due.then(|| Probe {
             shared: self,
             reported: false,
         })
@@ -251,46 +288,72 @@ impl Shared {
         if !first {
             self.reconnects.fetch_add(1, Ordering::Relaxed);
         }
-        self.connected_at_ms.store(unix_ms(), Ordering::Relaxed);
-        self.set_last_error(None);
-        self.channel.send_replace(Some(channel));
-        self.attempt.send_replace(Attempt::Up(info));
-        emit(
+        {
+            let mut link = self.lock_link();
+            *link = Link {
+                connected_at_ms: Some(unix_ms()),
+                last_error: None,
+                reported: None,
+            };
+            self.channel.send_replace(Some(channel));
+            self.attempt.send_replace(Attempt::Up(info));
+        }
+        self.event(
             Level::Info,
             "plugin_server_connected",
             json!({ "server": self.def.id }),
         );
     }
 
-    /// The connection ended (the server went away).
+    /// The connection ended: `reason` is `eof` or `reset`, as the stream saw
+    /// it. The failure it leaves is already reported by this line.
     fn lost(&self, reason: &'static str, retry_in: Duration) {
-        self.channel.send_replace(None);
-        self.connected_at_ms.store(0, Ordering::Relaxed);
-        self.set_last_error(Some("unreachable"));
-        self.attempt
-            .send_replace(Attempt::Failed(Failure::Fault(Fault::Unreachable)));
-        emit(
+        let failure = Failure::Fault(Fault::Unreachable);
+        {
+            let mut link = self.lock_link();
+            *link = Link {
+                connected_at_ms: None,
+                last_error: Some(failure.error()),
+                reported: Some(failure),
+            };
+            self.channel.send_replace(None);
+            self.attempt.send_replace(Attempt::Failed(failure));
+        }
+        self.event(
             Level::Warn,
             "plugin_server_disconnected",
             json!({ "server": self.def.id, "reason": reason, "retry_in_ms": retry_in.as_millis() as u64 }),
         );
     }
 
-    /// A connect or handshake attempt failed; one event per change.
+    /// A connect or handshake attempt failed. Only a failure that differs from
+    /// the one already reported since the server was last connected writes an
+    /// event line, so a server that stays down is not logged on every retry
+    /// (or on every handshake that asks for one).
+    ///
+    /// The spec has no event for a server that never connected: its closed
+    /// set of `plugin_server_disconnected` reasons includes `socket_unsafe`
+    /// and `timeout`, which only a connect attempt can produce, so a failed
+    /// first connect is reported with the same event.
     fn failed(&self, failure: Failure, retry_in: Duration) {
-        let same = matches!(&*self.attempt.borrow(), Attempt::Failed(f) if *f == failure);
-        self.set_last_error(Some(failure.error()));
-        self.attempt.send_replace(Attempt::Failed(failure));
-        if same {
+        let fresh = {
+            let mut link = self.lock_link();
+            link.last_error = Some(failure.error());
+            let fresh = link.reported != Some(failure);
+            link.reported = Some(failure);
+            self.attempt.send_replace(Attempt::Failed(failure));
+            fresh
+        };
+        if !fresh {
             return;
         }
         match failure {
-            Failure::Incompatible => emit(
+            Failure::Incompatible => self.event(
                 Level::Error,
                 "plugin_server_incompatible",
                 json!({ "server": self.def.id, "code": PLUGIN_INVALID }),
             ),
-            Failure::Fault(fault) => emit(
+            Failure::Fault(fault) => self.event(
                 Level::Warn,
                 "plugin_server_disconnected",
                 json!({ "server": self.def.id, "reason": fault.reason(), "retry_in_ms": retry_in.as_millis() as u64 }),
@@ -298,20 +361,28 @@ impl Shared {
         }
     }
 
-    /// The `Describe` answer of the current connection; after a failed
-    /// attempt it reconnects at once instead of waiting out the backoff.
-    async fn handshake(&self, limit: Duration) -> Result<Arc<DescribeResponse>, Failure> {
-        let mut seen = self.attempt.subscribe();
-        // One caller turns a failure back into a pending attempt and wakes the
-        // manager; concurrent callers just wait for the same attempt.
-        let retry = self.attempt.send_if_modified(|attempt| {
+    /// Turns a failed attempt back into a pending one; true for the one caller
+    /// that did, which must wake the manager. Concurrent callers find the
+    /// attempt already pending and just wait for it.
+    fn begin_retry(&self) -> bool {
+        let _link = self.lock_link();
+        self.attempt.send_if_modified(|attempt| {
             let failed = matches!(attempt, Attempt::Failed(_));
             if failed {
                 *attempt = Attempt::Pending;
             }
             failed
-        });
-        if retry {
+        })
+    }
+
+    /// The `Describe` answer of the current connection; after a failed
+    /// attempt it reconnects at once instead of waiting out the backoff.
+    ///
+    /// Not for the request path: each call after a failure makes the manager
+    /// try again immediately.
+    async fn handshake(&self, limit: Duration) -> Result<Arc<DescribeResponse>, Failure> {
+        let mut seen = self.attempt.subscribe();
+        if self.begin_retry() {
             self.kick.notify_one();
         }
         let settled = tokio::time::timeout(
@@ -326,6 +397,25 @@ impl Shared {
             Attempt::Up(info) => Ok(Arc::clone(info)),
             Attempt::Failed(failure) => Err(*failure),
             Attempt::Pending => Err(Failure::Fault(Fault::TimedOut)),
+        }
+    }
+
+    fn status(&self) -> ServerStatus {
+        let (attempt, link) = {
+            let link = self.lock_link();
+            (self.attempt.borrow().clone(), link.clone())
+        };
+        ServerStatus {
+            id: self.def.id.clone(),
+            state: state_name(&attempt),
+            circuit: self.lock_circuit().state(),
+            in_flight: self.gate.in_flight(),
+            queue_depth: self.gate.queue_depth(),
+            last_error_code: link.last_error,
+            connected_at_ms: link.connected_at_ms,
+            up: matches!(attempt, Attempt::Up(_)),
+            circuit_opens: self.opens.load(Ordering::Relaxed),
+            reconnects: self.reconnects.load(Ordering::Relaxed),
         }
     }
 }
@@ -348,9 +438,7 @@ async fn describe(channel: &Channel, limit: Duration) -> Result<DescribeResponse
     }
 }
 
-async fn connect_once(
-    shared: &Shared,
-) -> Result<(Channel, oneshot::Receiver<()>, Arc<DescribeResponse>), Failure> {
+async fn connect_once(shared: &Shared) -> Result<Connected, Failure> {
     let stream = socket::open(&shared.def).await.map_err(Failure::Fault)?;
     // The HTTP/2 setup does not wait for the server, so a server that accepts
     // and then stays silent only shows at `Describe`; both share one budget.
@@ -366,32 +454,37 @@ async fn connect_once(
     Ok((channel, closed, Arc::new(info)))
 }
 
-/// The manager: connect, hold the connection (probing a half-open circuit),
-/// reconnect with backoff. Aborted when the client is dropped.
-async fn manage(shared: Arc<Shared>) {
+/// The manager: connect (with `connect`), hold the connection (probing a
+/// half-open circuit), reconnect with backoff. Aborted when the client is
+/// dropped.
+async fn manage<C, F>(shared: Arc<Shared>, mut connect: C)
+where
+    C: FnMut() -> F,
+    F: Future<Output = Result<Connected, Failure>>,
+{
     let mut backoff = Backoff::new();
     let mut first = true;
     loop {
-        match connect_once(&shared).await {
+        match connect().await {
             Ok((channel, mut closed, info)) => {
-                let up_since = Instant::now();
+                let up_since = tokio::time::Instant::now();
                 shared.publish(channel, info, first);
                 first = false;
-                loop {
+                let ended = loop {
                     tokio::select! {
-                        _ = &mut closed => break,
+                        ended = &mut closed => break ended.unwrap_or(Closed::Eof),
                         () = tokio::time::sleep(PROBE_TICK) => {
                             if let Some(probe) = shared.probe_due() {
                                 shared.probe_connection(probe).await;
                             }
                         }
                     }
-                }
+                };
                 if up_since.elapsed() >= STABLE {
                     backoff.reset();
                 }
                 let delay = backoff.next(jitter_unit());
-                shared.lost("eof", delay);
+                shared.lost(ended.reason(), delay);
                 wait(&shared, delay).await;
             }
             Err(failure) => {
@@ -421,7 +514,14 @@ impl PythonPluginClient {
     /// Builds the client and starts connecting on the plugin runtime.
     pub fn start(def: CompiledPluginServer) -> Self {
         let shared = Shared::new(def);
-        let manager = runtime().spawn(manage(Arc::clone(&shared)));
+        let connect = {
+            let shared = Arc::clone(&shared);
+            move || {
+                let shared = Arc::clone(&shared);
+                async move { connect_once(&shared).await }
+            }
+        };
+        let manager = runtime().spawn(manage(Arc::clone(&shared), connect));
         Self { shared, manager }
     }
 
@@ -437,54 +537,46 @@ impl PythonPluginClient {
     /// The `Describe` answer of the current connection, or why there is none:
     /// after a failed attempt it reconnects at once instead of waiting out the
     /// backoff, and `Fault::TimedOut` means nothing was ready within `limit`.
+    /// For `prepare` and `check`, not for the request path.
     pub async fn handshake(&self, limit: Duration) -> Result<Arc<DescribeResponse>, Failure> {
         self.shared.handshake(limit).await
     }
 
     /// The D7 handshake checks for the entries bound to this server.
     pub async fn verify(&self, bound: &[Bound<'_>], limit: Duration) -> Result<(), VerifyError> {
-        match self.handshake(limit).await {
-            Ok(info) => {
-                let problems = check_bindings(&info, bound);
-                if problems.is_empty() {
-                    Ok(())
-                } else {
-                    Err(VerifyError::Invalid(problems))
-                }
-            }
-            Err(Failure::Fault(fault)) => Err(VerifyError::Unavailable(fault)),
-            Err(Failure::Incompatible) => Err(VerifyError::Invalid(
-                bound
-                    .first()
-                    .map(|b| {
-                        Problem::new(
-                            PLUGIN_INVALID,
-                            format!("/spec/plugins/{}/plugin", b.spec_index),
-                            format!("the plugin server does not speak {PROTOCOL_VERSION}"),
-                        )
-                    })
-                    .into_iter()
-                    .collect(),
-            )),
-        }
+        verdict(self.handshake(limit).await, bound)
     }
 
     pub fn status(&self) -> ServerStatus {
-        let shared = &self.shared;
-        let attempt = shared.attempt.borrow().clone();
-        let connected_at = shared.connected_at_ms.load(Ordering::Relaxed);
-        ServerStatus {
-            id: shared.def.id.clone(),
-            state: state_name(&attempt),
-            circuit: shared.lock_circuit().state(),
-            in_flight: shared.gate.in_flight(),
-            queue_depth: shared.gate.queue_depth(),
-            last_error_code: *shared.last_error.lock().unwrap_or_else(|e| e.into_inner()),
-            connected_at_ms: (connected_at != 0).then_some(connected_at),
-            up: matches!(attempt, Attempt::Up(_)),
-            circuit_opens: shared.opens.load(Ordering::Relaxed),
-            reconnects: shared.reconnects.load(Ordering::Relaxed),
+        self.shared.status()
+    }
+}
+
+/// The D7 verdict on a handshake. With nothing bound there is nothing to
+/// check against the answer, so a server that speaks another protocol passes
+/// (as in `check_bindings`); an unreachable one is still unavailable.
+fn verdict(
+    handshake: Result<Arc<DescribeResponse>, Failure>,
+    bound: &[Bound<'_>],
+) -> Result<(), VerifyError> {
+    match handshake {
+        Ok(info) => {
+            let problems = check_bindings(&info, bound);
+            if problems.is_empty() {
+                Ok(())
+            } else {
+                Err(VerifyError::Invalid(problems))
+            }
         }
+        Err(Failure::Fault(fault)) => Err(VerifyError::Unavailable(fault)),
+        Err(Failure::Incompatible) => match bound.first() {
+            Some(b) => Err(VerifyError::Invalid(vec![Problem::new(
+                PLUGIN_INVALID,
+                format!("/spec/plugins/{}/plugin", b.spec_index),
+                format!("the plugin server does not speak {PROTOCOL_VERSION}"),
+            )])),
+            None => Ok(()),
+        },
     }
 }
 
@@ -495,12 +587,21 @@ impl Drop for PythonPluginClient {
         // shared state, and without this the connection would stay open for
         // as long as any of them does.
         self.manager.abort();
-        self.shared.channel.send_replace(None);
+        if self.shared.channel.send_replace(None).is_some() {
+            self.shared.event(
+                Level::Info,
+                "plugin_server_disconnected",
+                json!({ "server": self.shared.def.id, "reason": "shutdown", "retry_in_ms": 0 }),
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+
     use tonic::Code;
     use tonic::transport::Endpoint;
 
@@ -707,5 +808,445 @@ mod tests {
         assert!(shared.channel.borrow().is_some());
         drop(client);
         assert!(shared.channel.borrow().is_none());
+    }
+
+    // ---- events ------------------------------------------------------
+
+    /// The names of the event lines this server wrote, in order.
+    fn names(shared: &Shared) -> Vec<String> {
+        shared
+            .written
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| line["event"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn lines(shared: &Shared) -> Vec<Value> {
+        shared.written.lock().unwrap().clone()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_circuit_writes_one_line_for_each_change() {
+        let shared = opened();
+        assert_eq!(names(&shared), ["plugin_circuit_open"]);
+        // The re-open after a failed probe is silent (spec §9.5).
+        shared.probe_due().unwrap().run(async { false }).await;
+        assert_eq!(names(&shared), ["plugin_circuit_open"]);
+        shared.probe_due().unwrap().run(async { true }).await;
+        assert_eq!(
+            names(&shared),
+            ["plugin_circuit_open", "plugin_circuit_closed"]
+        );
+        assert_eq!(shared.status().circuit_opens, 1);
+        assert_eq!(lines(&shared)[0]["server"], "s");
+        assert_eq!(lines(&shared)[0]["level"], "warn");
+        assert_eq!(lines(&shared)[1]["level"], "info");
+    }
+
+    // ---- the probe slot ----------------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_poll_while_a_probe_runs_neither_fails_it_nor_reopens_the_circuit() {
+        let shared = opened();
+        let probe = shared.probe_due().expect("a probe is due");
+        assert_eq!(shared.lock_circuit().state(), State::HalfOpen);
+        // The timer ticks again while the probe is in flight: nothing is due
+        // and nothing may be reported.
+        for _ in 0..3 {
+            assert!(shared.probe_due().is_none());
+            assert_eq!(shared.lock_circuit().state(), State::HalfOpen);
+        }
+        probe.run(async { true }).await;
+        assert_eq!(shared.lock_circuit().state(), State::Closed);
+        assert_eq!(
+            names(&shared),
+            ["plugin_circuit_open", "plugin_circuit_closed"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tick_with_nothing_due_leaves_the_circuit_alone() {
+        let shared = Shared::new(def(1000));
+        for _ in 0..3 {
+            assert!(shared.probe_due().is_none());
+        }
+        assert_eq!(shared.lock_circuit().state(), State::Closed);
+        // Open but not yet due.
+        shared.lock_circuit().record_failure(Instant::now());
+        assert!(shared.probe_due().is_none());
+        assert_eq!(shared.lock_circuit().state(), State::Open);
+        assert!(names(&shared).is_empty());
+    }
+
+    #[test]
+    fn the_probe_limit_outlasts_the_describe_deadline_and_its_timer() {
+        assert_eq!(PROBE_LIMIT, Duration::from_millis(1100));
+        assert!(PROBE_LIMIT > HANDSHAKE_LIMIT + LOCAL_TIMER_SLACK);
+    }
+
+    // ---- the handshake -----------------------------------------------
+
+    #[test]
+    fn only_one_of_many_concurrent_callers_turns_a_failure_into_a_retry() {
+        for _ in 0..200 {
+            let shared = Shared::new(def(1000));
+            shared
+                .attempt
+                .send_replace(Attempt::Failed(Failure::Fault(Fault::Unreachable)));
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let winners: usize = (0..8)
+                .map(|_| {
+                    let shared = Arc::clone(&shared);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        usize::from(shared.begin_retry())
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .sum();
+            assert_eq!(winners, 1);
+        }
+        // Nothing to retry while pending or up.
+        let shared = Shared::new(def(1000));
+        assert!(!shared.begin_retry());
+        shared
+            .attempt
+            .send_replace(Attempt::Up(Arc::new(DescribeResponse::default())));
+        assert!(!shared.begin_retry());
+    }
+
+    #[test]
+    fn the_verdict_on_a_handshake() {
+        let binding = gateway_config::CompiledPythonPlugin {
+            id: "b".into(),
+            server: "s".into(),
+            server_index: 0,
+            plugin: "enrich".into(),
+            config_json: b"{}".to_vec(),
+            input_headers: vec![],
+            owned_headers: vec![],
+            deadline_ms: 100,
+            failure_mode: gateway_config::FailureMode::Closed,
+            allow_reject: false,
+        };
+        let bound = [Bound {
+            spec_index: 4,
+            binding: &binding,
+        }];
+        match verdict(Err(Failure::Incompatible), &bound) {
+            Err(VerifyError::Invalid(problems)) => {
+                assert_eq!(problems.len(), 1);
+                assert_eq!(
+                    (problems[0].code, problems[0].pointer.as_str()),
+                    ("PLUGIN_INVALID", "/spec/plugins/4/plugin")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // Nothing bound: nothing to refuse, never an error without a problem.
+        assert!(verdict(Err(Failure::Incompatible), &[]).is_ok());
+        assert!(matches!(
+            verdict(Err(Failure::Fault(Fault::Unsafe)), &[]),
+            Err(VerifyError::Unavailable(Fault::Unsafe))
+        ));
+    }
+
+    // ---- status ------------------------------------------------------
+
+    #[test]
+    fn a_status_snapshot_never_mixes_two_states() {
+        let shared = Shared::new(def(1000));
+        let writer = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let info = Arc::new(DescribeResponse::default());
+                for _ in 0..1000 {
+                    shared.publish(lazy_channel_blocking(), Arc::clone(&info), true);
+                    shared.lost("eof", Duration::ZERO);
+                }
+            })
+        };
+        while !writer.is_finished() {
+            let s = shared.status();
+            // Up goes with a connect time and no error; down goes with an
+            // error and no connect time (before the first connect there is
+            // neither).
+            assert_eq!(s.up, s.connected_at_ms.is_some(), "{s:?}");
+            assert_eq!(s.up, s.state == "connected", "{s:?}");
+            if s.up {
+                assert_eq!(s.last_error_code, None, "{s:?}");
+            }
+        }
+        writer.join().unwrap();
+    }
+
+    /// A lazy channel needs a runtime context to be built.
+    fn lazy_channel_blocking() -> Channel {
+        let _guard = runtime().enter();
+        lazy_channel()
+    }
+
+    // ---- the manager -------------------------------------------------
+
+    enum Step {
+        Fail(Failure),
+        Up(oneshot::Receiver<Closed>),
+    }
+
+    /// Scripted connect attempts: each call takes the next step, and when the
+    /// steps run out the attempt never finishes. Records when it was called.
+    struct Script {
+        steps: Mutex<VecDeque<Step>>,
+        calls: Mutex<Vec<tokio::time::Instant>>,
+        count: AtomicUsize,
+    }
+
+    impl Script {
+        fn new(steps: Vec<Step>) -> Arc<Self> {
+            Arc::new(Script {
+                steps: Mutex::new(steps.into()),
+                calls: Mutex::new(Vec::new()),
+                count: AtomicUsize::new(0),
+            })
+        }
+
+        fn calls(&self) -> Vec<tokio::time::Instant> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    fn manager(shared: &Arc<Shared>, script: &Arc<Script>) -> tokio::task::JoinHandle<()> {
+        let script = Arc::clone(script);
+        tokio::spawn(manage(Arc::clone(shared), move || {
+            let script = Arc::clone(&script);
+            async move {
+                script
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .push(tokio::time::Instant::now());
+                script.count.fetch_add(1, Ordering::Relaxed);
+                let step = script.steps.lock().unwrap().pop_front();
+                match step {
+                    Some(Step::Fail(failure)) => Err(failure),
+                    Some(Step::Up(closed)) => Ok((
+                        lazy_channel(),
+                        closed,
+                        Arc::new(DescribeResponse::default()),
+                    )),
+                    None => std::future::pending().await,
+                }
+            }
+        }))
+    }
+
+    fn within(gap: Duration, low_ms: u64, high_ms: u64) -> bool {
+        gap >= Duration::from_millis(low_ms) && gap <= Duration::from_millis(high_ms)
+    }
+
+    fn gaps(calls: &[tokio::time::Instant]) -> Vec<Duration> {
+        calls.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+
+    const DOWN: Failure = Failure::Fault(Fault::Unreachable);
+
+    #[tokio::test(start_paused = true)]
+    async fn the_backoff_doubles_from_100_ms_to_5_s_with_jitter() {
+        let shared = Shared::new(def(1000));
+        let script = Script::new((0..9).map(|_| Step::Fail(DOWN)).collect());
+        let task = manager(&shared, &script);
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        task.abort();
+        let calls = script.calls();
+        assert_eq!(
+            calls.len(),
+            10,
+            "nine failures, then the attempt that hangs"
+        );
+        // The delay after attempt k is half to all of the k-th step.
+        let steps = [100, 200, 400, 800, 1600, 3200, 5000, 5000, 5000];
+        for (k, (gap, step)) in gaps(&calls).into_iter().zip(steps).enumerate() {
+            assert!(
+                within(gap, step / 2, step),
+                "gap {k} was {gap:?}, step {step}"
+            );
+        }
+    }
+
+    /// Up for `up_for`, then lost: the delay before the next attempt, after
+    /// three earlier failures (which leave the next step at 800 ms).
+    async fn delay_after_a_connection_that_lasted(up_for: Duration) -> Duration {
+        let (closer, closed) = oneshot::channel();
+        let shared = Shared::new(def(1000));
+        let script = Script::new(vec![
+            Step::Fail(DOWN),
+            Step::Fail(DOWN),
+            Step::Fail(DOWN),
+            Step::Up(closed),
+            Step::Fail(DOWN),
+        ]);
+        let task = manager(&shared, &script);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let up_at = script.calls()[3];
+        assert!(shared.status().up);
+        tokio::time::sleep_until(up_at + up_for).await;
+        let lost_at = tokio::time::Instant::now();
+        closer.send(Closed::Eof).unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        task.abort();
+        script.calls()[4] - lost_at
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_stayed_up_resets_the_backoff() {
+        let gap = delay_after_a_connection_that_lasted(STABLE).await;
+        assert!(within(gap, 50, 100), "{gap:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_did_not_last_keeps_the_backoff_growing() {
+        for up_for in [Duration::from_secs(1), STABLE - Duration::from_millis(1)] {
+            let gap = delay_after_a_connection_that_lasted(up_for).await;
+            assert!(within(gap, 400, 800), "{up_for:?}: {gap:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_manager_writes_one_line_per_state_change() {
+        let (first_closer, first) = oneshot::channel();
+        let (second_closer, second) = oneshot::channel();
+        let shared = Shared::new(def(1000));
+        let script = Script::new(vec![
+            Step::Fail(DOWN),
+            Step::Fail(DOWN),
+            Step::Fail(Failure::Fault(Fault::Unsafe)),
+            Step::Fail(Failure::Incompatible),
+            Step::Fail(Failure::Incompatible),
+            Step::Up(first),
+            // After the connection is lost, staying down is not news.
+            Step::Fail(DOWN),
+            Step::Fail(DOWN),
+            Step::Up(second),
+        ]);
+        let task = manager(&shared, &script);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(shared.status().state, "connected");
+        first_closer.send(Closed::Eof).unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(shared.status().state, "connected");
+        second_closer.send(Closed::Reset).unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        task.abort();
+
+        let lines = lines(&shared);
+        let summary: Vec<(String, String, String)> = lines
+            .iter()
+            .map(|l| {
+                (
+                    l["level"].as_str().unwrap().to_owned(),
+                    l["event"].as_str().unwrap().to_owned(),
+                    l["reason"]
+                        .as_str()
+                        .or(l["code"].as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                )
+            })
+            .collect();
+        let expected = [
+            ("warn", "plugin_server_disconnected", "reset"),
+            ("warn", "plugin_server_disconnected", "socket_unsafe"),
+            ("error", "plugin_server_incompatible", "PLUGIN_INVALID"),
+            ("info", "plugin_server_connected", ""),
+            ("warn", "plugin_server_disconnected", "eof"),
+            ("info", "plugin_server_connected", ""),
+            ("warn", "plugin_server_disconnected", "reset"),
+        ]
+        .map(|(a, b, c)| (a.to_owned(), b.to_owned(), c.to_owned()));
+        assert_eq!(summary, expected, "{lines:?}");
+        // Every line names the server and nothing else of it; a retry delay
+        // is only on the disconnect lines, within the backoff's range.
+        for line in &lines {
+            assert_eq!(line["server"], "s");
+            if line["event"] == "plugin_server_disconnected" {
+                assert!(line["retry_in_ms"].as_u64().unwrap() <= 5000, "{line}");
+            }
+        }
+        assert_eq!(shared.status().reconnects, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_that_finds_the_same_failure_writes_no_new_line() {
+        let shared = Shared::new(def(1000));
+        let script = Script::new(vec![Step::Fail(DOWN), Step::Fail(DOWN), Step::Fail(DOWN)]);
+        let task = manager(&shared, &script);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(names(&shared), ["plugin_server_disconnected"]);
+        // Each handshake retries at once and finds the server still down.
+        for round in 2..=3 {
+            let before = tokio::time::Instant::now();
+            let result = shared.handshake(Duration::from_secs(1)).await;
+            assert_eq!(result.unwrap_err(), DOWN);
+            assert_eq!(script.count.load(Ordering::Relaxed), round);
+            assert_eq!(
+                script.calls()[round - 1],
+                before,
+                "the retry did not wait for the backoff"
+            );
+        }
+        task.abort();
+        assert_eq!(names(&shared), ["plugin_server_disconnected"]);
+        assert_eq!(shared.status().last_error_code, Some("unreachable"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_connection_shows_down_in_the_status_with_its_error() {
+        let (closer, closed) = oneshot::channel();
+        let shared = Shared::new(def(1000));
+        let script = Script::new(vec![Step::Up(closed)]);
+        let task = manager(&shared, &script);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let up = shared.status();
+        assert_eq!(
+            (up.state, up.up, up.last_error_code),
+            ("connected", true, None)
+        );
+        assert!(up.connected_at_ms.is_some());
+        closer.send(Closed::Reset).unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let down = shared.status();
+        assert_eq!(
+            (
+                down.state,
+                down.up,
+                down.last_error_code,
+                down.connected_at_ms
+            ),
+            ("connecting", false, Some("unreachable"), None)
+        );
+        assert!(shared.channel.borrow().is_none());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn dropping_a_connected_client_writes_a_shutdown_line() {
+        let client = PythonPluginClient::start(def(1000));
+        let shared = Arc::clone(client.shared());
+        // Nothing connected: nothing to report.
+        drop(client);
+        assert!(!names(&shared).contains(&"plugin_server_disconnected".to_owned()));
+        let client = PythonPluginClient::start(def(1000));
+        let shared = Arc::clone(client.shared());
+        shared.channel.send_replace(Some(lazy_channel()));
+        drop(client);
+        let line = lines(&shared)
+            .into_iter()
+            .find(|l| l["event"] == "plugin_server_disconnected" && l["reason"] == "shutdown");
+        assert!(line.is_some(), "{:?}", lines(&shared));
     }
 }
