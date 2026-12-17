@@ -18,6 +18,54 @@ export const managedStrings = {
     requiresGlobalAdmin: 'Requires the global admin role.',
   },
 
+  fleet: {
+    heading: 'Fleet state',
+    reportedByNodes: '(reported by the nodes)',
+    unknown: { label: 'Status unavailable', detail: () => 'The control plane could not be read and the console has no earlier data.' },
+    unpublished: { label: 'Nothing published', detail: () => 'No revision has been published for this deployment set.' },
+    halted: { label: 'Held', detail: () => 'A canary node refused it or a publisher halted it. Nothing was reverted.' },
+    blocked: { label: 'Blocked', detail: () => 'Waiting for a node restart (restart-required change).' },
+    refused: {
+      label: 'Refused (NACK)',
+      detail: (count: number, codes: string) => `Refused by ${count} node${count === 1 ? '' : 's'}${codes ? `: ${codes}` : ''}.`,
+    },
+    incompatible: {
+      label: 'Incompatible',
+      detail: (count: number, missing: string) =>
+        `${count} node${count === 1 ? '' : 's'} cannot run this revision${missing ? `; missing ${missing}` : ''}.`,
+    },
+    noNodes: { label: 'No nodes', detail: () => 'Published, but no node is registered to run it.' },
+    canarySoak: {
+      label: 'Canary soak',
+      detail: (since: string | null, after: string | null) =>
+        since
+          ? `Canary gate open since ${since}${after ? `; promotes after ${after} if it holds` : ''}.`
+          : 'Canary gate open; promotes after the soak if it holds.',
+    },
+    canaryGateClosed: {
+      label: 'Canary gate closed',
+      detail: (nodes: number, generation: number) => `Waiting for ${nodes} canary node${nodes === 1 ? '' : 's'} to be connected and on generation ${generation}.`,
+    },
+    partial: {
+      label: 'Partial',
+      detail: (on: number, of: number, generation: number) => `${on} of ${of} nodes run generation ${generation}.`,
+    },
+    pending: { label: 'Pending', detail: () => 'Waiting for nodes.', retrying: 'Waiting for nodes; a node refused temporarily and the control plane is retrying.' },
+    stale: {
+      label: 'Stale',
+      detail: (count: number, since: string | null) =>
+        `Last known state; ${count} node${count === 1 ? '' : 's'} not connected${since ? ` since ${since}` : ''}.`,
+    },
+    active: { label: 'Active', detail: (n: number) => `Active on ${n} of ${n} nodes (reported by the nodes).` },
+    asOf: (time: string) => `as of ${time}`,
+  },
+
+  polling: {
+    updatedAgo: (seconds: number) => (seconds < 5 ? 'Updated just now' : `Updated ${seconds} s ago`),
+    mayBeOutOfDate: 'Status may be out of date. Retrying…',
+    unreachableBlock: 'The control plane is not reachable. Configuration changes are not live.',
+  },
+
   problems: {
     unauthenticated: 'You are not signed in.',
     session_expired: 'Your session ended. Sign in again.',
