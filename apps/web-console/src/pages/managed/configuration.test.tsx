@@ -365,6 +365,11 @@ describe('Revision viewer', () => {
     }
   });
 
+  it('says there are no differences from the newest revision, not from "the current" one, when the documents are equal', async () => {
+    renderManaged('/sets/payments/configuration/revisions/4', api({ getRevision: async (_i, g) => ({ ...revision(g), document: doc([{ id: 'r1' }]) }) }));
+    expect(await screen.findByText('No differences from the newest revision.')).toBeInTheDocument();
+  });
+
   it('says so when the current revision cannot be read for the comparison, and still shows the revision', async () => {
     const getRevision: ManagedApi['getRevision'] = async (_id, generation) => {
       if (generation === 5) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
@@ -372,7 +377,7 @@ describe('Revision viewer', () => {
     };
     renderManaged('/sets/payments/configuration/revisions/4', api({ getRevision }));
     expect(await screen.findByText('Routes: 1')).toBeInTheDocument();
-    expect(screen.getByText('The current revision could not be read, so nothing is compared with it.')).toBeInTheDocument();
+    expect(screen.getByText('The newest revision could not be read, so nothing is compared with it.')).toBeInTheDocument();
     expect(screen.queryByText('Changes against the newest revision')).toBeNull();
   });
 
@@ -477,7 +482,7 @@ describe('Revision viewer', () => {
     };
     const mock = api({ getRevision });
     const { user } = renderManaged('/sets/payments/configuration/revisions/4', mock);
-    await screen.findByText('The current revision could not be read, so nothing is compared with it.');
+    await screen.findByText('The newest revision could not be read, so nothing is compared with it.');
     failing = false;
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText(/^Compared with generation 5/)).toBeInTheDocument();

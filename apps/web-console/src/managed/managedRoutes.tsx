@@ -3,6 +3,8 @@ import { ConfigurationLayout } from '../pages/managed/ConfigurationLayout';
 import { ReviewTab } from '../pages/managed/ReviewTab';
 import { RevisionsTab } from '../pages/managed/RevisionsTab';
 import { RevisionViewerPage } from '../pages/managed/RevisionViewerPage';
+import { RolloutDetailPage } from '../pages/managed/RolloutDetailPage';
+import { RolloutsTab } from '../pages/managed/RolloutsTab';
 import { DeploymentSetsPage } from '../pages/managed/DeploymentSetsPage';
 import { SetOverviewPage } from '../pages/managed/SetOverviewPage';
 import { gatewayRoutes } from '../pages/gateways/routes';
@@ -56,6 +58,8 @@ export function setRoutes(setName: string): RouteObject[] {
             { path: 'review', element: <ReviewTab /> },
             { path: 'revisions', element: <RevisionsTab /> },
             { path: 'revisions/:generation', element: <RevisionViewerPage /> },
+            { path: 'rollouts', element: <RolloutsTab /> },
+            { path: 'rollouts/:rolloutId', element: <RolloutDetailPage /> },
           ],
         },
         ...sampleGatewayRoutes,

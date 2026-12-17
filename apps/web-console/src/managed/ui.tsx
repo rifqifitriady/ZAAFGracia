@@ -183,10 +183,16 @@ export function LoadMore({ paged }: { paged: { next: number | null; loadingMore:
   const { loadingMore } = paged;
   const count = paged.items.length;
   // The message is worked out while rendering from what changed since the last render: when a page arrives
-  // (loading ends) it says how many rows came with it.
-  const [seen, setSeen] = useState({ loading: false, start: count, message: '' });
+  // (loading ends) it says how many rows came with it. Rows added to the list keep its first row; a refresh
+  // that ended the read brings a new first page (new rows), and its count is not "more rows loaded".
+  const first = paged.items[0];
+  const [seen, setSeen] = useState({ loading: false, start: count, first, message: '' });
   if (seen.loading !== loadingMore) {
-    setSeen(loadingMore ? { loading: true, start: count, message: '' } : { loading: false, start: count, message: count > seen.start ? managedStrings.common.moreLoaded(count - seen.start) : '' });
+    setSeen(
+      loadingMore
+        ? { loading: true, start: count, first, message: '' }
+        : { loading: false, start: count, first, message: first === seen.first && count > seen.start ? managedStrings.common.moreLoaded(count - seen.start) : '' },
+    );
   }
   const message = seen.message;
   return (

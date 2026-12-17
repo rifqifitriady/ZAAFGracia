@@ -2,6 +2,8 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { NoAnswer } from '../api/client';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { Announcer, AnnouncementRegion, CopyValue, LoadMore, useAnnounceChange, useAnnouncements } from './ui';
 
 describe('Announcer', () => {
@@ -123,6 +125,21 @@ describe('LoadMore', () => {
     rerender(<LoadMore paged={{ ...base, next: 4, loadingMore: true, items: rows(53) }} />);
     rerender(<LoadMore paged={{ ...base, next: 4, moreError: new NoAnswer(), items: rows(53) }} />);
     expect(screen.getByRole('status')).toHaveTextContent('');
+  });
+
+  it('says nothing about a refresh that replaces the rows while a page was on its way, however the count changed', () => {
+    const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ id: i }));
+    const { rerender } = render(<LoadMore paged={{ ...base, next: 4, items: rows(50) }} />);
+    rerender(<LoadMore paged={{ ...base, next: 4, loadingMore: true, items: rows(50) }} />);
+    // A refresh ended the read and brought a new first page (new row objects) with more rows than before.
+    rerender(<LoadMore paged={{ ...base, next: 4, loadingMore: false, items: rows(53) }} />);
+    expect(screen.getByRole('status')).toHaveTextContent('');
+  });
+
+  it('has the busy button look disabled: the stylesheet gives an aria-disabled button the disabled rule', () => {
+    // The CSS cannot be rendered here, so this reads the rule: the three selectors share one block.
+    const buttonStyles = readFileSync(resolve(__dirname, '../ui/Button.module.css'), 'utf8');
+    expect(buttonStyles).toMatch(/\.button\[data-disabled\],\s*\.button\[aria-disabled='true'\],\s*\.button:disabled\s*\{/);
   });
 
   it('says what failed and keeps the button to try again', () => {

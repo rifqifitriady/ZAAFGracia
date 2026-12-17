@@ -32,6 +32,7 @@
   transform: scale(0.98);
 }
 .button[data-disabled],
+.button[aria-disabled='true'],
 .button:disabled {
   cursor: not-allowed;
   background: var(--color-surface-subtle);

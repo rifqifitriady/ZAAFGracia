@@ -100,6 +100,50 @@ describe('usePaged', () => {
     expect(result.current.loadingMore).toBe(false);
   });
 
+  it('ignores Load more while a refresh is in flight, so the old cursor is never joined to the new first page', async () => {
+    const refreshed = deferred<Page<Row>>();
+    let firstPages = 0;
+    const load = vi.fn((before: number | undefined) => {
+      if (before !== undefined) return Promise.resolve(page([before - 1], null));
+      firstPages += 1;
+      return firstPages === 1 ? Promise.resolve(page([5, 4], 4)) : refreshed.promise;
+    });
+    const { result } = renderHook(() => usePaged(load, 'k', idOf));
+    await flush();
+    act(() => result.current.refresh());
+    expect(load).toHaveBeenCalledTimes(2);
+    await act(async () => void (await result.current.loadMore()));
+    // Nothing was read with the old cursor, and the button is not stuck on "Loading…".
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(result.current.loadingMore).toBe(false);
+    await act(async () => {
+      refreshed.resolve(page([8, 7], 7));
+      await refreshed.promise;
+    });
+    expect(ids(result.current.items)).toEqual([8, 7]);
+    await act(async () => void (await result.current.loadMore()));
+    expect(load.mock.calls.map((c) => c[0])).toEqual([undefined, undefined, 7]);
+    expect(ids(result.current.items)).toEqual([8, 7, 6]);
+  });
+
+  it('allows Load more again after a refresh that failed', async () => {
+    let fail = false;
+    const load = vi.fn(async (before: number | undefined) => {
+      if (before === undefined) {
+        if (fail) throw new NoAnswer();
+        return page([5, 4], 4);
+      }
+      return page([3], null);
+    });
+    const { result } = renderHook(() => usePaged(load, 'k', idOf));
+    await flush();
+    fail = true;
+    act(() => result.current.refresh());
+    await flush();
+    await act(async () => void (await result.current.loadMore()));
+    expect(ids(result.current.items)).toEqual([5, 4, 3]);
+  });
+
   it('ignores an older page that arrives after a refresh, so the list has no gap', async () => {
     const late = deferred<Page<Row>>();
     let calls = 0;

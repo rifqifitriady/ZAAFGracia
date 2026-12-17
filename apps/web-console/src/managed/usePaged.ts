@@ -53,6 +53,8 @@ export function usePaged<T>(load: (before: number | undefined) => Promise<Page<T
   // is no longer shown, and its page would leave a gap (or repeat rows) if it were added.
   const epoch = useRef(0);
   const moreOut = useRef(false);
+  // A first-page read is out: the cursor still belongs to the list that is being replaced, so "Load more" waits.
+  const refreshing = useRef(false);
 
   useEffect(() => {
     let alive = true;
@@ -60,11 +62,14 @@ export function usePaged<T>(load: (before: number | undefined) => Promise<Page<T
     // A "Load more" of the list that was shown before is of no concern to this one.
     moreOut.current = false;
     setLoadingMore(false);
+    refreshing.current = true;
     latest.current.load(undefined).then(
       (page) => {
+        if (alive) refreshing.current = false;
         if (alive) setState({ key, items: page.items, next: latest.current.nextOf(page), error: null, moreError: null, updatedAt: Date.now() });
       },
       (error: unknown) => {
+        if (alive) refreshing.current = false;
         // A failed refresh of the same subject keeps its rows; another subject starts empty.
         if (alive) setState((s) => ({ ...(s.key === key ? s : empty<T>(key)), error, moreError: null }));
       },
@@ -76,7 +81,7 @@ export function usePaged<T>(load: (before: number | undefined) => Promise<Page<T
 
   const cursor = state.key === key ? state.next : null;
   const loadMore = useCallback(async () => {
-    if (cursor === null || moreOut.current) return;
+    if (cursor === null || moreOut.current || refreshing.current) return;
     const mine = epoch.current;
     moreOut.current = true;
     setLoadingMore(true);
