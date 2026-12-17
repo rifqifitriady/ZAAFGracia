@@ -8,6 +8,21 @@ import styles from './Sidebar.module.css';
 
 function ItemLink({ item, onNavigate }: { item: NavItem; onNavigate?: () => void }) {
   const Icon = item.icon;
+  const reasonId = useId();
+  if (item.disabled) {
+    // Shown, not hidden, and still focusable: aria-disabled with the reason as visible text.
+    return (
+      <span role="link" tabIndex={0} aria-disabled="true" aria-describedby={reasonId} className={`${styles.link} ${styles.disabled}`}>
+        {Icon && <Icon aria-hidden="true" className={styles.icon} />}
+        <span className={styles.label}>
+          {item.label}
+          <span id={reasonId} className={styles.reason}>
+            {item.disabled}
+          </span>
+        </span>
+      </span>
+    );
+  }
   return (
     <NavLink
       to={item.path}

@@ -1,0 +1,67 @@
+import { createContext, useContext, type ReactNode } from 'react';
+import type { ManagedApi } from './ManagedApi';
+import { canAtLeast } from './roles';
+import type { ManagedRole, Me, SetSummary } from './types';
+
+/** What the page needs from the outside: the API, and how to leave the single-page app (full navigation). */
+export interface ManagedEnv {
+  api: ManagedApi;
+  assign: (url: string) => void;
+}
+
+const EnvContext = createContext<ManagedEnv | null>(null);
+
+/** Null means this is not the managed console (local or example mode): `ConsoleRoot` checks it first. */
+export function ManagedEnvProvider({ env, children }: { env: ManagedEnv | null; children: ReactNode }) {
+  return <EnvContext.Provider value={env}>{children}</EnvContext.Provider>;
+}
+
+export function useManagedEnv(): ManagedEnv | null {
+  return useContext(EnvContext);
+}
+
+/** The signed-in managed session (the `useLocalSession` pattern): null outside managed mode. */
+export interface ManagedSessionValue {
+  /** Calls through the guard: a 401 ends the session, a 403 refreshes the roles. */
+  api: ManagedApi;
+  subject: string;
+  display: string;
+  me: Me;
+  sets: SetSummary[];
+  /** The deployment set of the URL (`/sets/<name>`); null on the pages outside a set. */
+  set: SetSummary | null;
+  /** The role on the selected set; at the root, the global role. Null: no role. */
+  role: ManagedRole | null;
+  isGlobalAdmin: boolean;
+  /** Refetches `/me` and the set list (after a 403, on focus after 5 minutes, "Refresh my access"). */
+  refreshAccess: () => Promise<void>;
+  /** The data of the last access refresh failed: shown as stale. */
+  accessError: unknown;
+  assign: (url: string) => void;
+  logout: () => Promise<void>;
+  canAtLeast: (required: ManagedRole) => boolean;
+}
+
+export const ManagedSessionContext = createContext<ManagedSessionValue | null>(null);
+
+export function useManagedSession(): ManagedSessionValue | null {
+  return useContext(ManagedSessionContext);
+}
+
+/** For managed pages, which only render inside the managed root. */
+export function useRequiredManaged(): ManagedSessionValue {
+  const value = useContext(ManagedSessionContext);
+  if (!value) throw new Error('This page must be inside the managed console');
+  return value;
+}
+
+/** The selected set; the pages inside a set only render when one is selected. */
+export function useManagedSet(): { session: ManagedSessionValue; set: SetSummary } {
+  const session = useRequiredManaged();
+  if (!session.set) throw new Error('This page needs a selected deployment set');
+  return { session, set: session.set };
+}
+
+export const roleOn = (me: Me, setId: string): ManagedRole | null => me.set_roles.find((entry) => entry.set_id === setId)?.role ?? null;
+
+export const makeCanAtLeast = (role: ManagedRole | null) => (required: ManagedRole) => canAtLeast(role, required);

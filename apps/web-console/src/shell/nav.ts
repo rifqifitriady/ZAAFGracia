@@ -27,6 +27,8 @@ export interface NavItem {
   planned?: PlannedInfo;
   /** The page shows sample data only: it has no backend in this product yet (marked "Sample" in the sidebar). */
   sample?: boolean;
+  /** Managed mode: the entry is shown but cannot be opened; the text says why (permission, not "planned"). */
+  disabled?: string;
 }
 
 export interface NavGroup {
