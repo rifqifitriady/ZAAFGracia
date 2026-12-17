@@ -1,0 +1,68 @@
+# Evidence: managed console, U3m-a
+
+Browser evidence of the managed console (`zaaf-console-managed` serving `apps/web-console`), kept apart from the
+design concepts in `docs/ui/concepts/`. Every image here was taken by a test from a real browser, never drawn, and
+every name, id, hash and node in them comes from the scripted fake stack (`apps/web-console/scripts/managed-fake-stack.py`).
+
+## What was run
+
+```sh
+cd apps/web-console
+pnpm install --frozen-lockfile
+pnpm exec playwright install chromium
+ZAAF_E2E_MANAGED_FAKE=1 pnpm test:e2e:managed-fake     # all four widths, 144 tests: 36 per width, 33 screenshots per width
+```
+
+Date: 2026-12-17. Playwright 1.65.1 with Chromium (headless shell build 1255), Node 24.16.0, Python 3.15.0,
+`@axe-core/playwright` with the WCAG 2.2 AA tags. The commit is the one that stored this folder
+(`git log -1 --format=%H -- docs/evidence/console-u3-managed`).
+
+The stack is the real console server (`zaaf-console-managed`) serving the built console under its
+Content-Security-Policy, a fake OpenID Connect identity provider (the same one the server's own tests use) and a
+scripted fake control plane, with a small control server that a test uses to say what the control plane answers.
+One worker, and every test starts from a reset of the stack. One thing differs from a production server: the
+sign-in rate limit of the console server (a burst of 20, then one every 2 seconds per client address, covered by
+the server's own tests) is lifted, because the suite signs in about 150 times from one address within minutes.
+
+## What the runs check
+
+- Every state of the derived fleet status (section 10 of the spec), the three role levels, the sign-in failures,
+  the control plane being down and coming back, a session that ends, node-supplied hostile text, and every read-only page.
+- On each screenshot: no axe violation (wcag2a, wcag2aa, wcag21a, wcag21aa, wcag22aa) and no horizontal page scroll.
+  For the whole of each test: zero Content-Security-Policy violation reports and no uncaught exception.
+- Every entry of the sidebar that can be opened, inside a set and outside one, and My access in the account menu,
+  open a page and never "Page not found" (axe and the scroll check run on each of them, without a screenshot).
+  An entry that cannot be opened (Traffic map) is shown disabled with its reason.
+
+## Files
+
+`screenshots/<width>/<name>.png`, for the widths `w1440`, `w1024`, `w768` and `w390`:
+
+| Name | State |
+|---|---|
+| `sign-in`, `sign-in-denied`, `session-ended` | Signed out, identity provider denied, session ended with a sign-in panel |
+| `deployment-sets`, `no-access` | Set list with fleet state, a user with no role |
+| `role-viewer`, `role-editor`, `role-publisher` | Disabled editor entries and Publish with the reason for each role |
+| `fleet-active`, `fleet-canary-soak`, `fleet-canary-gate-closed`, `fleet-halted`, `fleet-blocked`, `fleet-refused`, `fleet-retrying`, `fleet-incompatible`, `fleet-no-nodes`, `fleet-partial`, `fleet-pending`, `fleet-stale`, `fleet-unpublished` | The fleet states of the overview card |
+| `revisions`, `revision-viewer`, `rollouts`, `rollout-canary`, `rollout-halted`, `policy` | Configuration tabs |
+| `api-gateway-nodes`, `untrusted-text` | Nodes panel, hostile node text shown as text |
+| `activity`, `activity-drawer`, `my-access`, `control-plane-down` | Activity, entry drawer, My access, outage card |
+
+## What running it under the policy found
+
+This was the first time the production build ran under the console server's Content-Security-Policy in a real browser.
+It found four defects, fixed with the suite: the schema validator (Ajv builds it with `new Function`, which the policy
+forbids) is now built on first use, not when the module loads; react-aria's press handling added a `<style>` element
+that `style-src 'self'` blocks, so `index.html` claims the id it checks and `global.css` carries its rule; the tab panel
+of Configuration kept the DOM id of the first tab, so `aria-controls` pointed at an id that no longer existed; and at
+390 px the page scrolled sideways (visually hidden text inside a table escaped its scroll region, and a grid column
+grew with a wide child).
+
+## Not covered here
+
+Publish, rollback, the rollout policy editor, set creation and step-up (U3m-b, U3m-c); a real identity provider
+(Keycloak); the real control plane (the real-stack run is a separate task); and the iOS Safari scroll lock of modal
+dialogs, which react-aria injects as a style element that the policy blocks.
+
+The manual part of NFR-11 (keyboard only, a screen reader, 200 % and 400 % zoom) has not been done. When someone does
+it, record who, when, the browser and screen reader versions and the findings below this line.
