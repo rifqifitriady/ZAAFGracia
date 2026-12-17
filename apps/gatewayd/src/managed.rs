@@ -1027,6 +1027,16 @@ mod tests {
     }
 
     #[test]
+    fn the_managed_refusal_is_permanent_so_the_distributor_does_not_retry_it() {
+        // `TEMPORARY` is the set the node's startup wait and the distributor
+        // retry; a refusal that no retry can change must stay out of it.
+        assert!(
+            !gateway_distribution::client::TEMPORARY.contains(&PLUGIN_MANAGED_UNSUPPORTED),
+            "PLUGIN_MANAGED_UNSUPPORTED must not be a temporary NACK code"
+        );
+    }
+
+    #[test]
     fn an_empty_plugin_servers_list_is_not_a_managed_refusal() {
         let bootstrap = bootstrap();
         let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(

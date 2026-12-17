@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use gateway_config::{CompiledConfig, CompiledListener, Problem, codes};
 use gateway_distribution::client;
+use gateway_runtime::python_plugin::client::ServerStatus;
 use gateway_runtime::{
     ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, GatewayTelemetry, Generation,
     GenerationTracker, HealthProbes, JwksRefreshers, Level, Loaded, PLUGIN_UNAVAILABLE,
@@ -594,7 +595,7 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
     let queue_store = Arc::clone(&store);
     metrics.register_gauge(
         "plugin_queue_depth",
-        "Lua invocations waiting for an executor thread.",
+        "Lua plugin invocations waiting for an executor thread (Lua only).",
         move || {
             queue_store
                 .load()
@@ -602,6 +603,7 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
                 .map_or(0, PluginSet::queue_depth) as f64
         },
     );
+    register_python_server_metrics(&metrics, &store);
     let hooks = ServerHooks {
         telemetry,
         metrics: Some(metrics),
@@ -755,13 +757,93 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
     )
 }
 
+/// Whether a series is a gauge or a counter.
+enum SeriesKind {
+    Gauge,
+    Counter,
+}
+
+type StatusValue = fn(&ServerStatus) -> f64;
+type Series = (&'static str, &'static str, SeriesKind, StatusValue);
+
+/// The scrape-time families of the Python plugin servers (C4 spec 11.1).
+fn python_server_series() -> [Series; 6] {
+    [
+        (
+            "plugin_server_up",
+            "1 when the plugin server is connected and handshaken, else 0, in the active generation.",
+            SeriesKind::Gauge,
+            |s| if s.up { 1.0 } else { 0.0 },
+        ),
+        (
+            "plugin_server_in_flight",
+            "Calls in flight to the plugin server, in the active generation.",
+            SeriesKind::Gauge,
+            |s| s.in_flight as f64,
+        ),
+        (
+            "plugin_server_queue_depth",
+            "Calls waiting for a free slot of the plugin server, in the active generation.",
+            SeriesKind::Gauge,
+            |s| s.queue_depth as f64,
+        ),
+        (
+            "plugin_circuit_state",
+            "Circuit of the plugin server: 0 closed, 1 half-open, 2 open, in the active generation.",
+            SeriesKind::Gauge,
+            |s| s.circuit.gauge(),
+        ),
+        (
+            "plugin_circuit_opens_total",
+            "Times the circuit of the plugin server opened (restarts from 0 when a reload replaces the server's client).",
+            SeriesKind::Counter,
+            |s| s.circuit_opens as f64,
+        ),
+        (
+            "plugin_server_reconnects_total",
+            "Reconnects to the plugin server after the first connection (restarts from 0 when a reload replaces the server's client).",
+            SeriesKind::Counter,
+            |s| s.reconnects as f64,
+        ),
+    ]
+}
+
+/// One `(server id, value)` row per plugin server of `set`; none without one.
+fn python_rows(set: Option<&PythonSet>, value: StatusValue) -> Vec<(String, f64)> {
+    set.map(|set| {
+        set.status()
+            .iter()
+            .map(|s| (s.id.clone(), value(s)))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Registers the Python plugin server families. Each is read from the active
+/// generation of `store` at scrape time, so a reload that publishes a new
+/// snapshot is followed without registering again, and a server whose client
+/// a reload replaced starts its counters from 0 (a Prometheus counter reset).
+/// Rows are `server` ids; there are none when no route binds a Python entry.
+fn register_python_server_metrics(metrics: &Metrics, store: &Arc<SnapshotStore>) {
+    for (name, help, kind, value) in python_server_series() {
+        let source = Arc::clone(store);
+        let read = move || python_rows(source.load().python(), value);
+        let added = match kind {
+            SeriesKind::Gauge => metrics.register_labelled_gauge(name, help, "server", read),
+            SeriesKind::Counter => metrics.register_labelled_counter(name, help, "server", read),
+        };
+        debug_assert!(added, "{name} is registered once");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gateway_distribution::client;
 
     use super::{
-        CAPABILITIES, FATAL, PLUGIN_UNAVAILABLE, Problem, connect_target, exit_code,
-        install_panic_hook, overlaps, prepare_first, safe_source_path, wait_for_listeners,
+        CAPABILITIES, FATAL, PLUGIN_UNAVAILABLE, Problem, SeriesKind, connect_target, exit_code,
+        install_panic_hook, overlaps, prepare_first, python_rows, python_server_series,
+        register_python_server_metrics, safe_source_path, wait_for_listeners,
     };
 
     fn addr(s: &str) -> std::net::SocketAddr {
@@ -1149,5 +1231,269 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
         assert!(stdout.contains("FIRST_GENERATION_OK"), "{stdout}\n{stderr}");
+    }
+    // --- Python plugin server metrics at scrape time -----------------------------
+
+    use std::sync::Arc;
+
+    use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
+    use gateway_runtime::python_plugin::circuit::State;
+    use gateway_runtime::python_plugin::client::ServerStatus;
+    use gateway_runtime::python_plugin::plugin_proto::ExecuteRequest;
+    use gateway_runtime::{PythonSet, Snapshot, SnapshotStore};
+    use gateway_telemetry::Metrics;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn no_python_set_means_no_server_rows() {
+        for (_, _, _, read) in python_server_series() {
+            assert!(python_rows(None, read).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_server_families_are_new_names() {
+        let names: Vec<&str> = python_server_series().iter().map(|s| s.0).collect();
+        assert_eq!(
+            names,
+            [
+                "plugin_server_up",
+                "plugin_server_in_flight",
+                "plugin_server_queue_depth",
+                "plugin_circuit_state",
+                "plugin_circuit_opens_total",
+                "plugin_server_reconnects_total",
+            ]
+        );
+    }
+
+    #[test]
+    fn each_family_reads_its_own_field_of_the_status() {
+        let status = ServerStatus {
+            id: "enrich".into(),
+            state: "connected",
+            circuit: State::HalfOpen,
+            in_flight: 3,
+            queue_depth: 4,
+            last_error_code: None,
+            connected_at_ms: Some(1),
+            up: true,
+            circuit_opens: 7,
+            reconnects: 9,
+        };
+        let values: Vec<(&str, f64)> = python_server_series()
+            .iter()
+            .map(|(name, _, _, read)| (*name, read(&status)))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("plugin_server_up", 1.0),
+                ("plugin_server_in_flight", 3.0),
+                ("plugin_server_queue_depth", 4.0),
+                ("plugin_circuit_state", 1.0),
+                ("plugin_circuit_opens_total", 7.0),
+                ("plugin_server_reconnects_total", 9.0),
+            ]
+        );
+        let down = ServerStatus {
+            up: false,
+            circuit: State::Open,
+            ..status.clone()
+        };
+        assert_eq!(python_server_series()[0].3(&down), 0.0);
+        assert_eq!(python_server_series()[3].3(&down), 2.0);
+        let closed = ServerStatus {
+            circuit: State::Closed,
+            ..status
+        };
+        assert_eq!(python_server_series()[3].3(&closed), 0.0);
+    }
+
+    #[test]
+    fn counters_are_counters_and_gauges_are_gauges() {
+        let kinds: Vec<bool> = python_server_series()
+            .iter()
+            .map(|(_, _, kind, _)| matches!(kind, SeriesKind::Counter))
+            .collect();
+        assert_eq!(kinds, [false, false, false, false, true, true]);
+    }
+
+    /// `gateway-python.json` with only the fail-open entry bound, so an absent
+    /// server starts the gateway (spec 9.6), a failure threshold of 1 so one
+    /// failed call opens the circuit, and `tweak` applied last.
+    fn scrape_config(tweak: impl FnOnce(&mut Value)) -> CompiledConfig {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-python.json"
+        );
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let server = &mut doc["spec"]["plugin_servers"][0];
+        server["socket_path"] = json!("/nonexistent-zaaf-plugin-dir/enrich.sock");
+        server["circuit"]["failure_threshold"] = json!(1);
+        doc["spec"]["routes"][0]["plugin_ids"] = json!(["tier-enrich"]);
+        tweak(&mut doc);
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        compile_config(native, &CompileContext::standalone()).unwrap()
+    }
+
+    /// A snapshot of `config`, its Python set prepared the way a reload does:
+    /// against the set of the generation that is active (`previous`).
+    fn snapshot(config: CompiledConfig, generation: u64, previous: Option<&Snapshot>) -> Snapshot {
+        let (python, _) =
+            PythonSet::prepare(&config, previous.and_then(|snapshot| snapshot.python())).unwrap();
+        Snapshot::prepare(config, generation)
+            .unwrap()
+            .with_python(python.map(Arc::new))
+    }
+
+    /// The sample of `name{server="id"}` in a scrape, if any.
+    fn sample(text: &str, name: &str, id: &str) -> Option<f64> {
+        let key = format!("gatewayd_{name}{{server=\"{id}\"}} ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&key))
+            .map(|value| value.parse().unwrap())
+    }
+
+    fn scrape(store: &Arc<SnapshotStore>) -> String {
+        let metrics = Metrics::new("test");
+        register_python_server_metrics(&metrics, store);
+        metrics.render()
+    }
+
+    #[test]
+    fn the_families_have_help_type_and_no_rows_without_a_python_entry() {
+        let minimal = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let native = parse_config(&std::fs::read(minimal).unwrap()).unwrap();
+        let config = compile_config(native, &CompileContext::standalone()).unwrap();
+        let store = Arc::new(SnapshotStore::new(snapshot(config, 1, None)));
+        let text = scrape(&store);
+        for (name, _, kind, _) in python_server_series() {
+            let kind = match kind {
+                SeriesKind::Gauge => "gauge",
+                SeriesKind::Counter => "counter",
+            };
+            assert!(
+                text.contains(&format!("# TYPE gatewayd_{name} {kind}\n")),
+                "{name}: {text}"
+            );
+            assert!(text.contains(&format!("# HELP gatewayd_{name} ")), "{name}");
+            assert!(
+                !text.contains(&format!("gatewayd_{name}{{")),
+                "{name} has a row without a server: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_scrape_reads_the_active_generation_and_a_replaced_client_starts_from_zero() {
+        // Generation 1: the circuit of `enrich` opens (one failed call, no
+        // connection).
+        let first = snapshot(scrape_config(|_| {}), 1, None);
+        let step = first.python().unwrap().step("tier-enrich").unwrap();
+        let (client, binding) = (Arc::clone(&step.client), Arc::clone(&step.binding));
+        let failed = gateway_runtime::python_plugin::block_on(async move {
+            client.call(&binding, ExecuteRequest::default(), None).await
+        });
+        assert!(failed.is_err());
+        let store = Arc::new(SnapshotStore::new(first));
+        let metrics = Metrics::new("test");
+        register_python_server_metrics(&metrics, &store);
+        let before = metrics.render();
+        assert_eq!(
+            sample(&before, "plugin_circuit_opens_total", "enrich"),
+            Some(1.0),
+            "{before}"
+        );
+        assert_eq!(sample(&before, "plugin_circuit_state", "enrich"), Some(2.0));
+        assert_eq!(sample(&before, "plugin_server_up", "enrich"), Some(0.0));
+        assert_eq!(
+            sample(&before, "plugin_server_in_flight", "enrich"),
+            Some(0.0)
+        );
+        assert_eq!(
+            sample(&before, "plugin_server_queue_depth", "enrich"),
+            Some(0.0)
+        );
+        assert_eq!(
+            sample(&before, "plugin_server_reconnects_total", "enrich"),
+            Some(0.0)
+        );
+
+        // Generation 2 changes only an entry's deadline: the server's client
+        // is carried over, so its counters and its open circuit are too.
+        let kept = snapshot(
+            scrape_config(|doc| doc["spec"]["plugins"][1]["deadline_ms"] = json!(30)),
+            2,
+            Some(&store.load()),
+        );
+        store.publish(kept).unwrap();
+        let carried = metrics.render();
+        assert_eq!(
+            sample(&carried, "plugin_circuit_opens_total", "enrich"),
+            Some(1.0),
+            "{carried}"
+        );
+        assert_eq!(
+            sample(&carried, "plugin_circuit_state", "enrich"),
+            Some(2.0)
+        );
+
+        // Generation 3 changes the server's definition: a new client. The
+        // same registered metrics now read it, with the counters back at 0.
+        let replaced = snapshot(
+            scrape_config(|doc| {
+                doc["spec"]["plugin_servers"][0]["max_in_flight"] = json!(63);
+            }),
+            3,
+            Some(&store.load()),
+        );
+        store.publish(replaced).unwrap();
+        let after = metrics.render();
+        assert_eq!(
+            sample(&after, "plugin_circuit_opens_total", "enrich"),
+            Some(0.0),
+            "{after}"
+        );
+        assert_eq!(sample(&after, "plugin_circuit_state", "enrich"), Some(0.0));
+
+        // Generation 4 binds another server id: the first id's rows are gone
+        // from the scrape (they read the active generation, not a remembered one).
+        let third = snapshot(
+            scrape_config(|doc| {
+                doc["spec"]["plugin_servers"][0]["id"] = json!("other");
+                doc["spec"]["plugins"][0]["server"] = json!("other");
+                doc["spec"]["plugins"][1]["server"] = json!("other");
+            }),
+            4,
+            Some(&store.load()),
+        );
+        store.publish(third).unwrap();
+        let last = metrics.render();
+        assert_eq!(sample(&last, "plugin_server_up", "enrich"), None, "{last}");
+        assert_eq!(
+            sample(&last, "plugin_server_up", "other"),
+            Some(0.0),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn a_server_no_route_binds_has_no_row() {
+        let config = scrape_config(|doc| doc["spec"]["routes"][0]["plugin_ids"] = json!([]));
+        let store = Arc::new(SnapshotStore::new(snapshot(config, 1, None)));
+        let text = scrape(&store);
+        assert_eq!(sample(&text, "plugin_server_up", "enrich"), None, "{text}");
+    }
+
+    #[test]
+    fn the_lua_queue_help_says_lua_only() {
+        let source = include_str!("serve.rs");
+        let at = source.find("\"plugin_queue_depth\",").expect("registered");
+        let help = &source[at..source[at..].find(',').map_or(at, |_| at + 200)];
+        assert!(help.contains("(Lua only)"), "{help}");
     }
 }

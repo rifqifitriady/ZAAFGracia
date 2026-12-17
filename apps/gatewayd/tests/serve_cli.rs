@@ -124,14 +124,21 @@ fn serve_checks_plugin_config_against_the_bundle_schema() {
 
 #[test]
 fn serve_refuses_an_unreachable_plugin_server_before_binding_anything() {
+    // The socket directory is never created, at the filesystem root, so a
+    // plugin server running on the host cannot answer.
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway-python.json")).unwrap()).unwrap();
+    doc["spec"]["plugin_servers"][0]["socket_path"] =
+        json!("/nonexistent-zaaf-plugin-dir/enrich.sock");
+    let path = temp_config("python-absent-server.json", &doc);
     let out = gatewayd_with_timeout(&[
         "serve",
         "--config",
-        &example("gateway-python.json"),
+        path.to_str().unwrap(),
         "--output",
         "json",
     ]);
-    // D7: the handshake finds no socket at /run/gateway-plugin/enrich.sock.
+    // D7: the handshake finds no socket at the configured path.
     assert_eq!(out.status.code(), Some(3));
     let errors = stdout_json(&out)["errors"].clone();
     assert_eq!(errors.as_array().unwrap().len(), 1);

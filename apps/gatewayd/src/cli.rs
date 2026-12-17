@@ -43,6 +43,10 @@ pub struct CheckArgs {
     /// with no network access.
     #[arg(long)]
     pub managed: Option<PathBuf>,
+    /// Also connect to the plugin servers that routes bind and run the
+    /// handshake (needs the sockets to exist; plain `check` opens none).
+    #[arg(long, conflicts_with = "managed")]
+    pub probe_plugins: bool,
     #[arg(long, value_enum, default_value_t)]
     pub output: Output,
 }
