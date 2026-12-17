@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -30,6 +31,9 @@ POST_ROUTE = Route("POST", "/sets/{set}/echo", "/deployment-sets/{set}/echo", ti
 PUT_ROUTE = Route("PUT", "/sets/{set}/draft", "/deployment-sets/{set}/draft")
 SLOW_GET = Route("GET", "/slow", "/slow", timeout=0.05)
 SLOW_PUT = Route("PUT", "/slow", "/slow", timeout=0.05)
+# A peer that "never answers" in these tests answers after LATE seconds with something no assertion expects, so a
+# deadline that went missing ends in a failed assertion within seconds and not in a test that hangs.
+LATE = 3.0
 HEADERS = {"Origin": ORIGIN, "X-ZAAF-Console": "1", "Content-Type": "application/json"}
 METHODS = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"]
 
@@ -497,8 +501,8 @@ def test_a_body_that_never_arrives_is_408_and_gives_its_slot_back(bare: Stack, m
         reads += 1
         if reads == 1:
             return {"type": "http.request", "body": b"{", "more_body": True}
-        await asyncio.Event().wait()  # the client went quiet
-        raise AssertionError("unreachable")
+        await asyncio.sleep(LATE)  # the client went quiet; a missing deadline lets it finish the body after LATE
+        return {"type": "http.request", "body": b"}", "more_body": False}
 
     sent: list[dict[str, Any]] = []
 
@@ -514,7 +518,9 @@ def test_a_body_that_never_arrives_is_408_and_gives_its_slot_back(bare: Stack, m
         await task
         return held
 
+    started = time.monotonic()
     held = asyncio.run(run())
+    assert time.monotonic() - started < LATE / 2, "the body read ran into the end of the quiet client: no deadline"
     assert held == 1
     assert sent[0]["status"] == 408 and json.loads(sent[1]["body"])["code"] == "request_invalid"
     assert reads == 2 and bare.cp.calls == []
@@ -727,12 +733,14 @@ def test_a_mutation_that_cannot_reach_the_control_plane_is_not_retried(idp: Fake
 
 def test_a_control_plane_that_never_answers_ends_in_504_at_the_routes_deadline(idp: FakeIdp, clock: FakeClock) -> None:
     async def never(request: httpx2.Request) -> httpx2.Response:
-        await asyncio.Event().wait()
-        raise AssertionError("unreachable")
+        await asyncio.sleep(LATE)  # cut off at 50 ms; without the deadline this late answer is what the user gets
+        return httpx2.Response(200, json={"answered": "too late"})
 
     with build_stack(idp, clock, routes=(SLOW_GET, SLOW_PUT), transport=httpx2.MockTransport(never)) as stack:
         for method, extra in (("GET", {}), ("PUT", {"content": b"{}", "headers": HEADERS})):
+            started = time.monotonic()
             response = stack.client.request(method, "/api/managed/slow", **extra)
+            assert time.monotonic() - started < LATE / 2, "the answer came only after the late peer: no deadline"
             assert response.status_code == 504 and code_of(response) == "control_plane_timeout"
         assert stack.plane._in_flight == 0 and stack.session.in_flight == 0  # noqa: SLF001
 
@@ -1053,8 +1061,8 @@ def test_reachable_is_false_when_the_connection_fails_or_hangs(idp: FakeIdp, clo
         raise httpx2.ConnectError("refused")
 
     async def hang(request: httpx2.Request) -> httpx2.Response:
-        await asyncio.Event().wait()
-        raise AssertionError("unreachable")
+        await asyncio.sleep(LATE)  # a missing probe deadline would find the control plane "reachable" after LATE
+        return httpx2.Response(200, json={})
 
     monkeypatch.setattr(forward, "REACHABLE_TIMEOUT_SECONDS", 0.05)
     for handler in (refuse, hang):
