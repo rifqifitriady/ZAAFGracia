@@ -1,6 +1,7 @@
 //! The Unix socket of a plugin server: path and peer checks (D13, spec §5.2),
 //! the connection, and close detection.
 
+use std::future::Future;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
@@ -80,20 +81,50 @@ pub fn peer_allowed(actual: u32, expected: Option<u32>, owner: u32) -> bool {
     actual == expected.unwrap_or(owner)
 }
 
+/// What to do with a connected peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerVerdict {
+    /// The peer's uid is acceptable.
+    pub allowed: bool,
+    /// An accepted peer runs as root: allowed, but worth a warning. Never set
+    /// for a refused peer.
+    pub warn_root: bool,
+}
+
+/// Decides on a peer's uid. Root is refused like any other uid unless it is
+/// the configured `peer_uid` or, without one, the socket owner.
+pub fn judge_peer(actual: u32, expected: Option<u32>, owner: u32) -> PeerVerdict {
+    let allowed = peer_allowed(actual, expected, owner);
+    PeerVerdict {
+        allowed,
+        warn_root: allowed && actual == 0,
+    }
+}
+
+/// Runs a connect and maps its outcome: no answer within `limit` is
+/// `TimedOut`, any other failure is judged by `io_fault`.
+async fn bounded<F>(limit: Duration, connect: F) -> Result<UnixStream, Fault>
+where
+    F: Future<Output = io::Result<UnixStream>>,
+{
+    tokio::time::timeout(limit, connect)
+        .await
+        .map_err(|_| Fault::TimedOut)?
+        .map_err(|e| io_fault(&e))
+}
+
 /// Checks the path, connects within `connect_timeout_ms` and checks the
 /// peer's credentials. A peer running as root is accepted but warned about.
 pub async fn open(def: &CompiledPluginServer) -> Result<UnixStream, Fault> {
     let owner = check_path(Path::new(&def.socket_path))?;
     let limit = Duration::from_millis(u64::from(def.connect_timeout_ms));
-    let stream = tokio::time::timeout(limit, UnixStream::connect(&def.socket_path))
-        .await
-        .map_err(|_| Fault::TimedOut)?
-        .map_err(|e| io_fault(&e))?;
+    let stream = bounded(limit, UnixStream::connect(&def.socket_path)).await?;
     let cred = stream.peer_cred().map_err(|_| Fault::Unsafe)?;
-    if !peer_allowed(cred.uid(), def.peer_uid, owner) {
+    let verdict = judge_peer(cred.uid(), def.peer_uid, owner);
+    if !verdict.allowed {
         return Err(Fault::Unsafe);
     }
-    if cred.uid() == 0 {
+    if verdict.warn_root {
         emit(
             Level::Warn,
             "plugin_server_root_peer",
@@ -297,6 +328,93 @@ mod tests {
         assert_eq!(
             check_path(&s.dir.join("no/such/dir/s.sock")),
             Err(Fault::Unreachable)
+        );
+    }
+
+    #[test]
+    fn a_regular_file_as_the_parent_directory_is_unsafe() {
+        // The parent exists but is not a directory: refused as unsafe, not
+        // reported as a missing socket.
+        let s = sock(0o750, 0o660);
+        let file = s.dir.join("plain");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(check_path(&file.join("s.sock")), Err(Fault::Unsafe));
+    }
+
+    #[test]
+    fn a_root_peer_is_accepted_only_as_the_configured_uid_or_the_owner() {
+        // (actual, configured, owner) -> (allowed, warn)
+        let cases = [
+            // Root as the socket owner or as the configured uid: allowed, warned.
+            (0, None, 0, true, true),
+            (0, Some(0), 0, true, true),
+            (0, Some(0), 1000, true, true),
+            // Root against a non-root owner or another configured uid: refused,
+            // and no warning for a refused peer.
+            (0, None, 1000, false, false),
+            (0, Some(1000), 1000, false, false),
+            (0, Some(1000), 0, false, false),
+            // A non-root peer never warns.
+            (1000, None, 1000, true, false),
+            (1000, Some(1000), 0, true, false),
+            (1000, Some(0), 1000, false, false),
+            (1001, None, 1000, false, false),
+        ];
+        for (actual, expected, owner, allowed, warn_root) in cases {
+            assert_eq!(
+                judge_peer(actual, expected, owner),
+                PeerVerdict { allowed, warn_root },
+                "peer {actual}, configured {expected:?}, owner {owner}"
+            );
+            assert_eq!(peer_allowed(actual, expected, owner), allowed);
+        }
+        assert!(peer_allowed(0, None, 0));
+    }
+
+    #[test]
+    fn only_a_timeout_error_is_a_timeout() {
+        assert_eq!(
+            io_fault(&io::Error::from(io::ErrorKind::TimedOut)),
+            Fault::TimedOut
+        );
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            assert_eq!(
+                io_fault(&io::Error::from(kind)),
+                Fault::Unreachable,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connect_that_never_answers_times_out_within_the_limit() {
+        // A connect that never completes stands in for a listener whose
+        // backlog is full: that case is EAGAIN or ECONNREFUSED depending on
+        // the OS, so it cannot pin the timeout branch deterministically.
+        let started = std::time::Instant::now();
+        let result = bounded(Duration::from_millis(30), std::future::pending()).await;
+        assert_eq!(result.unwrap_err(), Fault::TimedOut);
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(25), "{took:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_connect_that_fails_is_unreachable_not_a_timeout() {
+        let refused = async { Err(io::Error::from(io::ErrorKind::ConnectionRefused)) };
+        assert_eq!(
+            bounded(Duration::from_secs(5), refused).await.unwrap_err(),
+            Fault::Unreachable
+        );
+        let slow = async { Err(io::Error::from(io::ErrorKind::TimedOut)) };
+        assert_eq!(
+            bounded(Duration::from_secs(5), slow).await.unwrap_err(),
+            Fault::TimedOut
         );
     }
 
