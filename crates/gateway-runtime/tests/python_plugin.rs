@@ -15,10 +15,16 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use gateway_config::{CompiledPluginServer, CompiledPythonPlugin, FailureMode};
+use gateway_runtime::python_plugin::circuit::State;
 use gateway_runtime::python_plugin::client::{PythonPluginClient, VerifyError};
 use gateway_runtime::python_plugin::describe::Bound;
+use gateway_runtime::python_plugin::error::CallError;
+use gateway_runtime::python_plugin::output::{Decision, decide};
 use gateway_runtime::python_plugin::plugin_proto::plugin_service_client::PluginServiceClient;
-use gateway_runtime::python_plugin::plugin_proto::{DescribeRequest, ExecuteRequest, Phase};
+use gateway_runtime::python_plugin::plugin_proto::{
+    DescribeRequest, ExecuteRequest, ExecuteResponse, Phase,
+};
+use gateway_runtime::python_plugin::request::build_request;
 use gateway_runtime::python_plugin::socket;
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
@@ -626,4 +632,238 @@ async fn a_server_that_accepts_and_never_speaks_times_out_the_handshake() {
     assert_eq!(client.status().state, "connecting");
     drop(client);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One call of `b` with a fixed request: GET /, header `x-user: 42`.
+async fn run(
+    client: &PythonPluginClient,
+    b: &CompiledPythonPlugin,
+    route_left: Option<Duration>,
+) -> Result<ExecuteResponse, CallError> {
+    let request = build_request(
+        b,
+        32768,
+        "route",
+        "rid-1",
+        "GET",
+        "/",
+        [("x-user", "42")].into_iter(),
+    )?;
+    client.call(b, request, route_left).await
+}
+
+fn started(fake: &Fake, tweak: impl FnOnce(&mut CompiledPluginServer)) -> PythonPluginClient {
+    let mut def = server_def(fake);
+    tweak(&mut def);
+    PythonPluginClient::start(def)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn a_call_sends_the_request_and_returns_validated_mutations() {
+    let mut fake = Fake::start(&[]);
+    let client = started(&fake, |_| {});
+    let b = binding("enrich", r#"{"k":1}"#);
+    assert!(until(5, || client.status().up).await);
+    fake.say(r#"mutate [{"op": "set", "name": "x-tier", "values": ["gold"]}]"#);
+    let response = run(&client, &b, None).await.unwrap();
+    let Decision::Continue(mutations) = decide(response, &b).unwrap() else {
+        panic!("expected continue")
+    };
+    assert_eq!(
+        (mutations[0].name.as_str(), mutations[0].values.as_slice()),
+        ("x-tier", ["gold".to_string()].as_slice())
+    );
+    let event = fake.wait("execute", 5);
+    assert_eq!(event["plugin_id"], "enrich");
+    assert_eq!(event["route_id"], "route");
+    assert_eq!(event["request_id"], "rid-1");
+    assert_eq!(event["path"], "/");
+    assert_eq!(event["headers"], serde_json::json!({ "x-user": ["42"] }));
+    assert_eq!(event["config"], serde_json::json!({ "k": 1 }));
+    assert_eq!(event["remaining_timeout_ms"], 199);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn a_slow_plugin_times_out_within_the_deadline_and_is_cancelled() {
+    let mut fake = Fake::start(&[]);
+    let client = started(&fake, |_| {});
+    let mut b = binding("enrich", "{}");
+    b.deadline_ms = 100;
+    assert!(until(5, || client.status().up).await);
+    fake.say("mode slow 2000");
+    let began = Instant::now();
+    assert_eq!(
+        run(&client, &b, None).await.unwrap_err(),
+        CallError::TIMEOUT
+    );
+    assert!(
+        began.elapsed() < Duration::from_millis(250),
+        "{:?}",
+        began.elapsed()
+    );
+    fake.wait("cancelled", 5);
+    // The route's own deadline caps the budget.
+    let began = Instant::now();
+    assert_eq!(
+        run(&client, &b, Some(Duration::from_millis(30)))
+            .await
+            .unwrap_err(),
+        CallError::TIMEOUT
+    );
+    assert!(
+        began.elapsed() < Duration::from_millis(80),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn counted_failures_open_the_circuit_and_a_probe_closes_it() {
+    let mut fake = Fake::start(&[]);
+    let client = started(&fake, |d| {
+        d.circuit_failure_threshold = 2;
+        d.circuit_open_ms = 300;
+    });
+    let b = binding("enrich", "{}");
+    assert!(until(5, || client.status().up).await);
+    fake.say("mode status INTERNAL");
+    for _ in 0..2 {
+        assert_eq!(
+            run(&client, &b, None).await.unwrap_err().error,
+            "grpc_internal"
+        );
+    }
+    assert_eq!(client.status().circuit, State::Open);
+    assert_eq!(client.status().circuit_opens, 1);
+    // Open: fails at once and sends nothing.
+    let began = Instant::now();
+    assert_eq!(
+        run(&client, &b, None).await.unwrap_err(),
+        CallError::UNAVAILABLE
+    );
+    assert!(began.elapsed() < Duration::from_millis(20));
+    fake.say("mode ok");
+    // After open_ms the background Describe closes it.
+    assert!(until(5, || client.status().circuit == State::Closed).await);
+    assert!(run(&client, &b, None).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn a_full_server_refuses_at_once_and_resource_exhausted_is_not_counted() {
+    let mut fake = Fake::start(&[]);
+    let client = std::sync::Arc::new(started(&fake, |d| {
+        d.max_in_flight = 1;
+        d.queue_capacity = 0;
+        d.circuit_failure_threshold = 1;
+    }));
+    let mut b = binding("enrich", "{}");
+    // Longer than the fake's delay: the first call must finish, not time out.
+    b.deadline_ms = 2000;
+    assert!(until(5, || client.status().up).await);
+    fake.say("mode slow 400");
+    let first = {
+        let (client, b) = (client.clone(), b.clone());
+        tokio::spawn(async move { run(&client, &b, None).await })
+    };
+    fake.wait("execute", 5);
+    assert_eq!(client.status().in_flight, 1);
+    let began = Instant::now();
+    assert_eq!(
+        run(&client, &b, None).await.unwrap_err(),
+        CallError::OVERLOADED
+    );
+    assert!(began.elapsed() < Duration::from_millis(50));
+    assert!(first.await.unwrap().is_ok());
+    assert_eq!(client.status().in_flight, 0);
+    // A server that answers RESOURCE_EXHAUSTED is overloaded, not broken.
+    fake.say("mode exhausted");
+    assert_eq!(
+        run(&client, &b, None).await.unwrap_err(),
+        CallError::OVERLOADED
+    );
+    assert_eq!(client.status().circuit, State::Closed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn dropping_the_call_cancels_it_and_frees_the_slot() {
+    let mut fake = Fake::start(&[]);
+    let client = std::sync::Arc::new(started(&fake, |_| {}));
+    let mut b = binding("enrich", "{}");
+    // Far longer than the waits below: only the drop can end this call early.
+    b.deadline_ms = 10_000;
+    assert!(until(5, || client.status().up).await);
+    fake.say("mode hang");
+    let call = {
+        let (client, b) = (client.clone(), b.clone());
+        tokio::spawn(async move { run(&client, &b, None).await })
+    };
+    fake.wait("execute", 5);
+    assert_eq!(client.status().in_flight, 1);
+    call.abort();
+    fake.wait("cancelled", 3);
+    assert!(until(3, || client.status().in_flight == 0).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn an_oversize_reply_and_a_dead_server_are_mapped() {
+    let mut fake = Fake::start(&[]);
+    let client = started(&fake, |d| d.max_response_bytes = 1024);
+    let b = binding("enrich", "{}");
+    assert!(until(5, || client.status().up).await);
+    fake.say("mode oversize 40000");
+    let e = run(&client, &b, None).await.unwrap_err();
+    assert_eq!(
+        (e.code, e.error, e.counted),
+        ("plugin_failed", "grpc_other", false)
+    );
+    fake.kill();
+    assert!(until(5, || !client.status().up).await);
+    assert_eq!(
+        run(&client, &b, None).await.unwrap_err(),
+        CallError::UNAVAILABLE
+    );
+}
+
+/// The circuit opens on a server that was killed (a call with no connection
+/// counts), and closes by itself once a new server answers the probe over the
+/// reconnected channel. Nothing here sends a request to heal it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn a_restarted_server_closes_the_circuit_through_the_probe() {
+    let mut fake = Fake::start(&[]);
+    let client = started(&fake, |d| {
+        d.circuit_failure_threshold = 2;
+        d.circuit_open_ms = 100;
+    });
+    let b = binding("enrich", "{}");
+    assert!(until(5, || client.status().up).await);
+    fake.kill();
+    assert!(until(5, || !client.status().up).await);
+    // Calls against the dead server are counted failures until it opens.
+    let mut opened = false;
+    for _ in 0..4 {
+        assert_eq!(
+            run(&client, &b, None).await.unwrap_err(),
+            CallError::UNAVAILABLE
+        );
+        if client.status().circuit != State::Closed {
+            opened = true;
+            break;
+        }
+    }
+    assert!(opened, "{:?}", client.status());
+    assert_eq!(client.status().circuit_opens, 1);
+    fake.restart();
+    // The manager reconnects with backoff, then a probe on the live channel
+    // closes the circuit; poll with a generous bound.
+    assert!(until(20, || client.status().circuit == State::Closed).await);
+    assert!(client.status().up);
+    assert_eq!(client.status().circuit_opens, 1);
+    assert!(run(&client, &b, None).await.is_ok());
 }

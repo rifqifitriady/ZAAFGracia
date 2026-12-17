@@ -3,14 +3,16 @@
 //! background probe; the request path only reads the published channel.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gateway_config::{CompiledPluginServer, Problem};
+use gateway_config::{CompiledPluginServer, CompiledPythonPlugin, Problem};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 use tonic::Status;
 use tonic::transport::Channel;
 
@@ -18,10 +20,12 @@ use crate::events::{Level, emit};
 use crate::plugin_step::PLUGIN_INVALID;
 use crate::python_plugin::circuit::{Backoff, Change, Circuit, State, jitter_unit};
 use crate::python_plugin::describe::{Bound, PROTOCOL_VERSION, check_bindings};
-use crate::python_plugin::error::map_status;
-use crate::python_plugin::gate::Gate;
+use crate::python_plugin::error::{CallError, map_status};
+use crate::python_plugin::gate::{Gate, Permit};
 use crate::python_plugin::plugin_proto::plugin_service_client::PluginServiceClient;
-use crate::python_plugin::plugin_proto::{DescribeRequest, DescribeResponse};
+use crate::python_plugin::plugin_proto::{
+    DescribeRequest, DescribeResponse, ExecuteRequest, ExecuteResponse,
+};
 use crate::python_plugin::runtime;
 use crate::python_plugin::socket::{self, Closed, Fault};
 
@@ -525,7 +529,6 @@ impl PythonPluginClient {
         Self { shared, manager }
     }
 
-    #[allow(dead_code)] // used by the request path of the next task
     pub(crate) fn shared(&self) -> &Arc<Shared> {
         &self.shared
     }
@@ -577,6 +580,122 @@ fn verdict(
             )])),
             None => Ok(()),
         },
+    }
+}
+
+/// The RPC carries the budget plus this; the local timer fires first and is
+/// the authority (it drops the call, which cancels it on the server).
+const HEADER_MARGIN: Duration = Duration::from_millis(5);
+
+/// A spawned task that is aborted when this future is dropped: the request
+/// future ending (client gone, deadline) cancels the RPC.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = Result<T, JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The RPC itself, on the plugin runtime. The permit lives as long as the
+/// task, so an aborted call frees its slot.
+async fn execute(
+    channel: Channel,
+    request: ExecuteRequest,
+    budget: Duration,
+    max_response_bytes: usize,
+    permit: Permit,
+) -> Result<ExecuteResponse, CallError> {
+    let _permit = permit;
+    let mut client =
+        PluginServiceClient::new(channel).max_decoding_message_size(max_response_bytes);
+    let mut request = tonic::Request::new(request);
+    request.set_timeout(budget + HEADER_MARGIN);
+    match tokio::time::timeout(budget, client.execute(request)).await {
+        Err(_) => Err(CallError::TIMEOUT),
+        Ok(Err(status)) => Err(map_status(&status)),
+        Ok(Ok(reply)) => Ok(reply.into_inner()),
+    }
+}
+
+impl PythonPluginClient {
+    /// One `Execute` (spec 9.2 to 9.5). The checks run in this order: an open
+    /// circuit or a missing connection fails at once `UNAVAILABLE`; the gate
+    /// admits or fails `OVERLOADED`; the budget is the binding's deadline
+    /// capped by what the route has left. Dropping the returned future
+    /// cancels the RPC on the server and frees the slot. The caller applies
+    /// `output::decide` to the answer.
+    ///
+    /// The request path never handshakes or asks for a probe: the manager owns
+    /// both, and a call only reports its outcome to the circuit.
+    pub async fn call(
+        &self,
+        binding: &CompiledPythonPlugin,
+        mut request: ExecuteRequest,
+        route_left: Option<Duration>,
+    ) -> Result<ExecuteResponse, CallError> {
+        let shared = self.shared();
+        let began = Instant::now();
+        if !shared.lock_circuit().allows() {
+            return Err(CallError::UNAVAILABLE);
+        }
+        let Some(channel) = shared.channel.borrow().clone() else {
+            let failed = Err(CallError::UNAVAILABLE);
+            self.settle(&failed);
+            return failed;
+        };
+        let queue_timeout = Duration::from_millis(u64::from(shared.def.queue_timeout_ms));
+        let permit = shared
+            .gate
+            .acquire(queue_timeout)
+            .await
+            .map_err(|_| CallError::OVERLOADED)?;
+        let mut budget = Duration::from_millis(u64::from(binding.deadline_ms));
+        if let Some(left) = route_left {
+            budget = budget.min(left.saturating_sub(began.elapsed()));
+        }
+        let budget = budget.max(Duration::from_millis(1));
+        request.remaining_timeout_ms = (budget.as_millis() as u32).saturating_sub(1);
+        let task = runtime().spawn(execute(
+            channel,
+            request,
+            budget,
+            shared.def.max_response_bytes as usize,
+            permit,
+        ));
+        let result = match AbortOnDrop(task).await {
+            Ok(result) => result,
+            // The task panicked: nothing is known about the server.
+            Err(_) => Err(CallError::failed("grpc_other", false)),
+        };
+        self.settle(&result);
+        result
+    }
+
+    /// Feeds the circuit: a counted failure counts; any other answer (even
+    /// a refusal such as `RESOURCE_EXHAUSTED`) resets the consecutive count.
+    fn settle(&self, result: &Result<ExecuteResponse, CallError>) {
+        let change = {
+            let mut circuit = self.shared.lock_circuit();
+            match result {
+                Err(e) if e.counted => circuit.record_failure(Instant::now()),
+                _ => {
+                    circuit.record_success();
+                    None
+                }
+            }
+        };
+        if let Some(change) = change {
+            self.shared.circuit_event(change);
+        }
     }
 }
 

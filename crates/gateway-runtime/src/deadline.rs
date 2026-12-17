@@ -51,6 +51,12 @@ impl Deadline {
         }
     }
 
+    /// The time left, `None` when no deadline applies; zero once it passed.
+    pub fn remaining(&self) -> Option<Duration> {
+        self.at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
     /// Called before the response head and before each body chunk.
     pub fn check(&self) -> Result<()> {
         if self.expired() {
@@ -89,5 +95,18 @@ mod tests {
         let e = d.check().unwrap_err();
         assert_eq!(e.etype(), &ErrorType::Custom(DEADLINE_EXCEEDED));
         assert_eq!(d.cap(Duration::from_secs(5)), Duration::from_millis(1));
+    }
+
+    #[test]
+    fn remaining_is_none_without_a_deadline_and_counts_down_with_one() {
+        assert_eq!(Deadline::none().remaining(), None);
+        assert_eq!(Deadline::start(Instant::now(), 0).remaining(), None);
+        let left = Deadline::start(Instant::now(), 1000).remaining().unwrap();
+        assert!(left <= Duration::from_millis(1000) && left > Duration::from_millis(500));
+        let past = Instant::now() - Duration::from_secs(5);
+        assert_eq!(
+            Deadline::start(past, 1000).remaining(),
+            Some(Duration::ZERO)
+        );
     }
 }
