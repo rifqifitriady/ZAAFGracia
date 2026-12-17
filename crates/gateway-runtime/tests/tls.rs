@@ -137,7 +137,11 @@ fn garbage_key_is_invalid_and_never_echoed() {
         "cert.pem",
         &certificate(&k, -60, 86_400).to_pem().unwrap(),
     );
-    let key = write(&dir, "key.pem", concat!("-----BEGIN PRI", "VATE KEY-----\nc2VjcmV0\n").as_bytes());
+    let key = write(
+        &dir,
+        "key.pem",
+        concat!("-----BEGIN PRI", "VATE KEY-----\nc2VjcmV0\n").as_bytes(),
+    );
     let problem = listener_problem(&cert, &key);
     assert_eq!(problem.code, TLS_INVALID);
     assert_eq!(problem.pointer, "/spec/listeners/0/tls/private_key_file");
