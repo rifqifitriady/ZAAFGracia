@@ -605,6 +605,23 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// The least route time worth an RPC. A call whose route has less left than
+/// this fails at once as an uncounted timeout instead of sending a request
+/// that cannot be answered (and `remaining_timeout_ms`, which is the budget
+/// less 1 ms, stays above zero).
+const MIN_BUDGET: Duration = Duration::from_millis(2);
+
+fn route_spent(route_left: Option<Duration>) -> bool {
+    route_left.is_some_and(|left| left < MIN_BUDGET)
+}
+
+/// The RPC with its timeout header: the budget plus `HEADER_MARGIN`.
+fn rpc_request(request: ExecuteRequest, budget: Duration) -> tonic::Request<ExecuteRequest> {
+    let mut request = tonic::Request::new(request);
+    request.set_timeout(budget + HEADER_MARGIN);
+    request
+}
+
 /// The RPC itself, on the plugin runtime. The permit lives as long as the
 /// task, so an aborted call frees its slot.
 async fn execute(
@@ -617,8 +634,7 @@ async fn execute(
     let _permit = permit;
     let mut client =
         PluginServiceClient::new(channel).max_decoding_message_size(max_response_bytes);
-    let mut request = tonic::Request::new(request);
-    request.set_timeout(budget + HEADER_MARGIN);
+    let request = rpc_request(request, budget);
     match tokio::time::timeout(budget, client.execute(request)).await {
         Err(_) => Err(CallError::TIMEOUT),
         Ok(Err(status)) => Err(map_status(&status)),
@@ -626,16 +642,107 @@ async fn execute(
     }
 }
 
+impl Shared {
+    /// A slot and the RPC budget for one call, or why there is none. Nothing
+    /// here reports to the circuit.
+    ///
+    /// The wait for a slot is at most `queue_timeout_ms` and at most what the
+    /// route has left. A wait that ends because the route ran out is an
+    /// uncounted timeout; one that ends at `queue_timeout_ms` (or finds the
+    /// queue full) is `OVERLOADED`. The budget is `deadline` capped by the
+    /// route time left after the wait. The circuit is looked at again once
+    /// the slot is held: a call that queued before the circuit opened must
+    /// not send anything now.
+    async fn admit(
+        &self,
+        deadline: Duration,
+        route_left: Option<Duration>,
+    ) -> Result<(Permit, Duration), CallError> {
+        let began = tokio::time::Instant::now();
+        let queue_timeout = Duration::from_millis(u64::from(self.def.queue_timeout_ms));
+        let wait = route_left.map_or(queue_timeout, |left| queue_timeout.min(left));
+        let Ok(permit) = self.gate.acquire(wait).await else {
+            let route_ended =
+                route_left.is_some_and(|left| left <= queue_timeout) && began.elapsed() >= wait;
+            return Err(if route_ended {
+                CallError::ROUTE_TIMEOUT
+            } else {
+                CallError::OVERLOADED
+            });
+        };
+        if !self.lock_circuit().allows() {
+            return Err(CallError::UNAVAILABLE);
+        }
+        let mut budget = deadline;
+        if let Some(left) = route_left {
+            let left = left.saturating_sub(began.elapsed());
+            if route_spent(Some(left)) {
+                return Err(CallError::ROUTE_TIMEOUT);
+            }
+            budget = budget.min(left);
+        }
+        Ok((permit, budget))
+    }
+
+    /// Awaits the spawned call; dropping this future aborts it. The outcome
+    /// of a call that ran is reported to the circuit. A task that panicked
+    /// or was cancelled says nothing about the server, so it reports nothing
+    /// and leaves the consecutive count as it is.
+    async fn finish(
+        &self,
+        task: JoinHandle<Result<ExecuteResponse, CallError>>,
+    ) -> Result<ExecuteResponse, CallError> {
+        match AbortOnDrop(task).await {
+            Ok(result) => {
+                self.settle(&result);
+                result
+            }
+            Err(_) => {
+                self.event(
+                    Level::Error,
+                    "plugin_client_fault",
+                    json!({ "server": self.def.id }),
+                );
+                Err(CallError::failed("grpc_other", false))
+            }
+        }
+    }
+
+    /// Feeds the circuit: a counted failure counts and a success resets the
+    /// consecutive count. Any other failure (an overloaded server, a refused
+    /// request, invalid output) neither counts nor resets it.
+    fn settle(&self, result: &Result<ExecuteResponse, CallError>) {
+        let change = {
+            let mut circuit = self.lock_circuit();
+            match result {
+                Ok(_) => {
+                    circuit.record_success();
+                    None
+                }
+                Err(e) if e.counted => circuit.record_failure(Instant::now()),
+                Err(_) => None,
+            }
+        };
+        if let Some(change) = change {
+            self.circuit_event(change);
+        }
+    }
+}
+
 impl PythonPluginClient {
     /// One `Execute` (spec 9.2 to 9.5). The checks run in this order: an open
-    /// circuit or a missing connection fails at once `UNAVAILABLE`; the gate
-    /// admits or fails `OVERLOADED`; the budget is the binding's deadline
-    /// capped by what the route has left. Dropping the returned future
-    /// cancels the RPC on the server and frees the slot. The caller applies
+    /// circuit fails at once `UNAVAILABLE`; a route with no time left fails
+    /// at once `plugin_timeout`, uncounted; no connection fails
+    /// `UNAVAILABLE`; the gate admits (waiting no longer than the route has
+    /// left) or fails `OVERLOADED`; the budget is the binding's deadline
+    /// capped by the route time left. Dropping the returned future cancels
+    /// the RPC on the server and frees the slot. The caller applies
     /// `output::decide` to the answer.
     ///
-    /// The request path never handshakes or asks for a probe: the manager owns
-    /// both, and a call only reports its outcome to the circuit.
+    /// Only a call that reached the server (or found no connection) reports
+    /// to the circuit; every refusal made here is left out, and the error it
+    /// returns is not to be fed back. The request path never handshakes or
+    /// asks for a probe: the manager owns both.
     pub async fn call(
         &self,
         binding: &CompiledPythonPlugin,
@@ -643,26 +750,19 @@ impl PythonPluginClient {
         route_left: Option<Duration>,
     ) -> Result<ExecuteResponse, CallError> {
         let shared = self.shared();
-        let began = Instant::now();
         if !shared.lock_circuit().allows() {
             return Err(CallError::UNAVAILABLE);
         }
+        if route_spent(route_left) {
+            return Err(CallError::ROUTE_TIMEOUT);
+        }
         let Some(channel) = shared.channel.borrow().clone() else {
             let failed = Err(CallError::UNAVAILABLE);
-            self.settle(&failed);
+            shared.settle(&failed);
             return failed;
         };
-        let queue_timeout = Duration::from_millis(u64::from(shared.def.queue_timeout_ms));
-        let permit = shared
-            .gate
-            .acquire(queue_timeout)
-            .await
-            .map_err(|_| CallError::OVERLOADED)?;
-        let mut budget = Duration::from_millis(u64::from(binding.deadline_ms));
-        if let Some(left) = route_left {
-            budget = budget.min(left.saturating_sub(began.elapsed()));
-        }
-        let budget = budget.max(Duration::from_millis(1));
+        let deadline = Duration::from_millis(u64::from(binding.deadline_ms));
+        let (permit, budget) = shared.admit(deadline, route_left).await?;
         request.remaining_timeout_ms = (budget.as_millis() as u32).saturating_sub(1);
         let task = runtime().spawn(execute(
             channel,
@@ -671,31 +771,7 @@ impl PythonPluginClient {
             shared.def.max_response_bytes as usize,
             permit,
         ));
-        let result = match AbortOnDrop(task).await {
-            Ok(result) => result,
-            // The task panicked: nothing is known about the server.
-            Err(_) => Err(CallError::failed("grpc_other", false)),
-        };
-        self.settle(&result);
-        result
-    }
-
-    /// Feeds the circuit: a counted failure counts; any other answer (even
-    /// a refusal such as `RESOURCE_EXHAUSTED`) resets the consecutive count.
-    fn settle(&self, result: &Result<ExecuteResponse, CallError>) {
-        let change = {
-            let mut circuit = self.shared.lock_circuit();
-            match result {
-                Err(e) if e.counted => circuit.record_failure(Instant::now()),
-                _ => {
-                    circuit.record_success();
-                    None
-                }
-            }
-        };
-        if let Some(change) = change {
-            self.shared.circuit_event(change);
-        }
+        shared.finish(task).await
     }
 }
 
@@ -1367,5 +1443,226 @@ mod tests {
             .into_iter()
             .find(|l| l["event"] == "plugin_server_disconnected" && l["reason"] == "shutdown");
         assert!(line.is_some(), "{:?}", lines(&shared));
+    }
+
+    // ---- the call path -------------------------------------------------
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// One slot, a queue of four, the given queue timeout and threshold.
+    fn call_def(queue_timeout_ms: u32, threshold: u32) -> CompiledPluginServer {
+        CompiledPluginServer {
+            max_in_flight: 1,
+            queue_capacity: 4,
+            queue_timeout_ms,
+            circuit_failure_threshold: threshold,
+            ..def(10_000)
+        }
+    }
+
+    fn plugin_binding() -> CompiledPythonPlugin {
+        CompiledPythonPlugin {
+            id: "p".into(),
+            server: "s".into(),
+            server_index: 0,
+            plugin: "enrich".into(),
+            config_json: b"{}".to_vec(),
+            input_headers: Vec::new(),
+            owned_headers: Vec::new(),
+            deadline_ms: 200,
+            failure_mode: gateway_config::FailureMode::Closed,
+            allow_reject: false,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_call_waits_no_longer_than_the_route_has_left() {
+        let shared = Shared::new(call_def(1000, 1));
+        let _held = shared.gate.acquire(Duration::ZERO).await.unwrap();
+        let began = tokio::time::Instant::now();
+        let e = shared.admit(ms(200), Some(ms(30))).await.unwrap_err();
+        assert_eq!(e, CallError::ROUTE_TIMEOUT);
+        assert_eq!(began.elapsed(), ms(30));
+        // Not the server's fault: nothing was counted.
+        assert_eq!(shared.lock_circuit().state(), State::Closed);
+        assert_eq!(shared.gate.queue_depth(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_that_ends_at_the_queue_timeout_is_overloaded() {
+        let shared = Shared::new(call_def(50, 1));
+        let _held = shared.gate.acquire(Duration::ZERO).await.unwrap();
+        for route_left in [None, Some(ms(5000))] {
+            let began = tokio::time::Instant::now();
+            let e = shared.admit(ms(200), route_left).await.unwrap_err();
+            assert_eq!(e, CallError::OVERLOADED, "{route_left:?}");
+            assert_eq!(began.elapsed(), ms(50), "{route_left:?}");
+        }
+        assert_eq!(shared.lock_circuit().state(), State::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_queue_is_overloaded_at_once_even_with_a_short_route() {
+        let shared = Shared::new(CompiledPluginServer {
+            queue_capacity: 0,
+            ..call_def(1000, 1)
+        });
+        let _held = shared.gate.acquire(Duration::ZERO).await.unwrap();
+        let began = tokio::time::Instant::now();
+        let e = shared.admit(ms(200), Some(ms(30))).await.unwrap_err();
+        assert_eq!(e, CallError::OVERLOADED);
+        assert_eq!(began.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_call_that_gets_its_slot_uses_only_the_budget_left() {
+        for (route_left, expected) in [
+            (Some(ms(100)), ms(80)),
+            (Some(ms(1000)), ms(200)),
+            (None, ms(200)),
+        ] {
+            let shared = Shared::new(call_def(1000, 1));
+            let held = shared.gate.acquire(Duration::ZERO).await.unwrap();
+            let waiter = {
+                let shared = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    shared
+                        .admit(ms(200), route_left)
+                        .await
+                        .map(|(_permit, budget)| budget)
+                })
+            };
+            tokio::time::sleep(ms(20)).await;
+            drop(held);
+            assert_eq!(waiter.await.unwrap().unwrap(), expected, "{route_left:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slot_that_comes_when_the_route_is_spent_is_a_route_timeout() {
+        let shared = Shared::new(call_def(1000, 1));
+        let held = shared.gate.acquire(Duration::ZERO).await.unwrap();
+        let waiter = {
+            let shared = Arc::clone(&shared);
+            tokio::spawn(async move { shared.admit(ms(200), Some(ms(30))).await.map(|_| ()) })
+        };
+        // 1 ms of the route is left: less than any RPC is worth.
+        tokio::time::sleep(ms(29)).await;
+        drop(held);
+        assert_eq!(waiter.await.unwrap().unwrap_err(), CallError::ROUTE_TIMEOUT);
+        assert_eq!(shared.gate.in_flight(), 0);
+        assert_eq!(shared.lock_circuit().state(), State::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_queued_before_the_circuit_opened_sends_nothing_once_it_has_a_slot() {
+        let shared = Shared::new(call_def(1000, 1));
+        let held = shared.gate.acquire(Duration::ZERO).await.unwrap();
+        let waiter = {
+            let shared = Arc::clone(&shared);
+            tokio::spawn(async move { shared.admit(ms(200), None).await.map(|_| ()) })
+        };
+        tokio::time::sleep(ms(10)).await;
+        shared.lock_circuit().record_failure(Instant::now());
+        assert_eq!(shared.lock_circuit().state(), State::Open);
+        drop(held);
+        assert_eq!(waiter.await.unwrap().unwrap_err(), CallError::UNAVAILABLE);
+        assert_eq!(shared.gate.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_route_with_no_time_left_fails_at_once_and_touches_nothing() {
+        let client = PythonPluginClient::start(call_def(5, 1));
+        let b = plugin_binding();
+        for left in [Duration::ZERO, ms(1)] {
+            let e = client
+                .call(&b, ExecuteRequest::default(), Some(left))
+                .await
+                .unwrap_err();
+            assert_eq!(e, CallError::ROUTE_TIMEOUT, "{left:?}");
+        }
+        assert_eq!(client.status().circuit, State::Closed);
+        assert_eq!(client.status().in_flight, 0);
+        // With time left but no connection the call is a counted failure.
+        let e = client
+            .call(&b, ExecuteRequest::default(), Some(ms(100)))
+            .await
+            .unwrap_err();
+        assert_eq!(e, CallError::UNAVAILABLE);
+        assert_eq!(client.status().circuit, State::Open);
+    }
+
+    #[tokio::test]
+    async fn only_a_success_resets_the_count_and_an_uncounted_failure_leaves_it() {
+        let ok = Ok(ExecuteResponse::default());
+        let counted = Err(CallError::TIMEOUT);
+        let refused = Err(CallError::OVERLOADED);
+        let invalid = Err(CallError::failed("grpc_other", false));
+
+        let shared = Shared::new(call_def(5, 2));
+        shared.settle(&counted);
+        shared.settle(&refused);
+        shared.settle(&invalid);
+        assert_eq!(shared.lock_circuit().state(), State::Closed);
+        shared.settle(&counted);
+        assert_eq!(shared.lock_circuit().state(), State::Open);
+
+        let shared = Shared::new(call_def(5, 2));
+        shared.settle(&counted);
+        shared.settle(&ok);
+        shared.settle(&counted);
+        assert_eq!(shared.lock_circuit().state(), State::Closed);
+    }
+
+    fn logged(shared: &Shared, event: &str) -> usize {
+        shared
+            .written
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line["event"] == event)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_task_that_panicked_or_was_cancelled_reports_nothing_to_the_circuit() {
+        type Task = JoinHandle<Result<ExecuteResponse, CallError>>;
+        let shared = Shared::new(call_def(5, 2));
+        shared.settle(&Err(CallError::TIMEOUT));
+
+        let panicked: Task = runtime().spawn(async {
+            let numbers: Vec<u8> = Vec::new();
+            // Out of bounds on purpose: the call task panics.
+            let _ = numbers[std::hint::black_box(1)];
+            Ok(ExecuteResponse::default())
+        });
+        let e = shared.finish(panicked).await.unwrap_err();
+        assert_eq!(
+            (e.code, e.error, e.counted),
+            ("plugin_failed", "grpc_other", false)
+        );
+        assert_eq!(logged(&shared, "plugin_client_fault"), 1);
+
+        let cancelled: Task = runtime().spawn(std::future::pending());
+        cancelled.abort();
+        assert!(shared.finish(cancelled).await.is_err());
+        assert_eq!(logged(&shared, "plugin_client_fault"), 2);
+
+        // Neither reset the count of the first failure: one more opens it.
+        assert_eq!(shared.lock_circuit().state(), State::Closed);
+        shared.settle(&Err(CallError::TIMEOUT));
+        assert_eq!(shared.lock_circuit().state(), State::Open);
+    }
+
+    #[test]
+    fn the_rpc_header_carries_the_budget_plus_five_milliseconds() {
+        let sent = rpc_request(ExecuteRequest::default(), ms(200));
+        let mut expected = tonic::Request::new(());
+        expected.set_timeout(ms(205));
+        let header = sent.metadata().get("grpc-timeout");
+        assert!(header.is_some());
+        assert_eq!(header, expected.metadata().get("grpc-timeout"));
     }
 }

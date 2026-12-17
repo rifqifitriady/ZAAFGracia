@@ -216,7 +216,7 @@ Generation: `tools/proto-gen` compiles `plugin.proto` too and writes `crates/gat
 
 ### 9.3 Deadline
 
-The call budget is queue wait (at most `queue_timeout_ms`) plus the RPC deadline `deadline_ms`, further capped by what the route's total deadline has left. The client wraps the whole call in a local timer of exactly the call's RPC budget, so a server that ignores the header cannot hold the request; the RPC carries `grpc-timeout` of that budget plus 5 ms, so the local timer fires first and the cancel to the server is deterministic. When the timer fires the call is aborted (cancel to the server) and the outcome is `plugin_timeout`. The client answer is therefore sent within `queue_timeout_ms + deadline_ms` of reaching row 10 (plus scheduling time).
+The call budget is queue wait (at most `queue_timeout_ms`) plus the RPC deadline `deadline_ms`, further capped by what the route's total deadline has left. The queue wait is bounded by `queue_timeout_ms` and by the route time left, whichever is shorter; the RPC budget is `deadline_ms` capped by the route time left after the wait. A call whose route has less than 2 ms left, before or after the wait, fails at once as `plugin_timeout` without sending anything, and the circuit does not count it (the server was never asked). The client wraps the RPC (not the queue wait, which has its own bound) in a local timer of exactly the call's RPC budget, so a server that ignores the header cannot hold the request; the RPC carries `grpc-timeout` of that budget plus 5 ms, so the local timer fires first and the cancel to the server is deterministic. When the timer fires the call is aborted (cancel to the server) and the outcome is `plugin_timeout`. The client answer is therefore sent within `queue_timeout_ms + deadline_ms` of reaching row 10 (plus scheduling time).
 
 ### 9.4 Input and output
 
@@ -225,7 +225,7 @@ The call budget is queue wait (at most `queue_timeout_ms`) plus the RPC deadline
 
 ### 9.5 Circuit breaker (per server)
 
-Counted failures are `plugin_timeout`, `plugin_unavailable` and the gRPC statuses UNKNOWN, INTERNAL and UNIMPLEMENTED (the table in §11.1 is the full list; any other status is reported but not counted). `plugin_overloaded`, invalid output and input-too-large are not counted (they say nothing about server health). After `failure_threshold` consecutive counted failures the circuit opens for `open_ms`: every call fails at once without I/O (`plugin_unavailable`, or bypass for fail-open) and no request reaches the socket. When `open_ms` has passed the circuit is half-open; a background `Describe` (D12) with a 1 s deadline decides: success closes it, failure re-opens it for another `open_ms`. A success of any call resets the consecutive count. State changes log `plugin_circuit_open` and `plugin_circuit_closed` once each. A reload that keeps the client keeps the state.
+Counted failures are `plugin_timeout`, `plugin_unavailable` and the gRPC statuses UNKNOWN, INTERNAL and UNIMPLEMENTED (the table in §11.1 is the full list; any other status is reported but not counted). `plugin_overloaded`, invalid output and input-too-large are not counted (they say nothing about server health). After `failure_threshold` consecutive counted failures the circuit opens for `open_ms`: every call fails at once without I/O (`plugin_unavailable`, or bypass for fail-open) and no request reaches the socket. When `open_ms` has passed the circuit is half-open; a background `Describe` (D12) with a 1 s deadline decides: success closes it, failure re-opens it for another `open_ms`. Only a successful call resets the consecutive count; an uncounted failure (for example `RESOURCE_EXHAUSTED`, invalid output) neither counts nor resets it, and a call refused before it was sent (circuit open, queue full, route time spent) touches nothing. State changes log `plugin_circuit_open` and `plugin_circuit_closed` once each. A reload that keeps the client keeps the state.
 
 ### 9.6 Handshake (prepare, D7)
 
@@ -254,7 +254,7 @@ Body is the gateway's usual `{"code": ..., "request_id": ...}`.
 |---|---|---|---|
 | `plugin_failed` (existing) | 500 | Invalid or oversize output, protected or not-owned header, invalid reject, empty response, input too large, plugin application error (gRPC `UNKNOWN`, `INTERNAL`, `INVALID_ARGUMENT`, `UNIMPLEMENTED`, `PERMISSION_DENIED`) | `UNKNOWN`, `INTERNAL`, `UNIMPLEMENTED` only |
 | `plugin_overloaded` (existing) | 503 | In-flight full and queue full, queue timeout, server `RESOURCE_EXHAUSTED` | no |
-| `plugin_timeout` (new) | 503 | The RPC deadline or the local timer elapsed | yes |
+| `plugin_timeout` (new) | 503 | The RPC deadline or the local timer elapsed; or the route's own deadline ran out before the RPC was sent (§9.3) | yes, except when the route ran out |
 | `plugin_unavailable` (new) | 503 | No connection, socket unsafe, circuit open, `UNAVAILABLE`, server shutting down | yes |
 | `plugin_rejected` (new, log and metric only) | the plugin's 4xx | A valid `RejectAction` | no |
 
@@ -281,7 +281,7 @@ Fail-open bindings turn every row except `plugin_rejected` into a bypass (the re
 
 ### 11.4 Event lines (through the access-log queue)
 
-`plugin_server_connected` (`server`), `plugin_server_disconnected` (`server`, `reason` closed enum: `eof`, `reset`, `timeout`, `socket_unsafe`, `shutdown`; `retry_in_ms`), `plugin_server_incompatible` (`server`, `code`), `plugin_server_root_peer` (`warn`), `plugin_circuit_open`, `plugin_circuit_closed`. One line per state change, never per request. Reconnect backoff 100 ms doubling to 5 s with jitter, reset by a handshake that stays up for 10 s.
+`plugin_server_connected` (`server`), `plugin_server_disconnected` (`server`, `reason` closed enum: `eof`, `reset`, `timeout`, `socket_unsafe`, `shutdown`; `retry_in_ms`), `plugin_server_incompatible` (`server`, `code`), `plugin_server_root_peer` (`warn`), `plugin_circuit_open`, `plugin_circuit_closed`, and `plugin_client_fault` (`error` level, `server`) when a call task panics or is cancelled, which is a client bug and is not reported to the circuit. One line per state change, never per request. Reconnect backoff 100 ms doubling to 5 s with jitter, reset by a handshake that stays up for 10 s.
 
 ## 12. Managed mode
 
@@ -411,7 +411,7 @@ After C4a nothing changes for users; after C4b the gateway can call a server; af
 | R1 | One stuck handler takes the whole server down (watchdog restart) and all its routes fail for that time | One server per criticality class; circuit makes failure fast; C4e removes it for CPU-bound code |
 | R2 | A fail-closed plugin is a new single point of failure for its routes | Documented; `plugin_server_up` metric and alert guidance; fail-open only where the enrichment is optional |
 | R3 | The 20 ms default deadline is tight for plugins that do I/O | Per-binding `deadline_ms` up to 1000; the profile reports the real cost; a warning above 100 ms in the runbook |
-| R4 | tonic over UDS and its timeout semantics differ from what is assumed | §21 verification before coding; a local timer guards the call |
+| R4 | tonic over UDS and its timeout semantics differ from what is assumed | §21 verification before coding. The spike showed tonic enforces `grpc-timeout` itself; the local timer is kept so the cancel to the server is deterministic |
 | R5 | Header sets large enough to exceed `max_request_bytes` make fail-closed requests fail | `PLUGIN_PAYLOAD_RISK`, `input_too_large` code, operator sizing in the runbook |
 | R6 | D7 makes `gatewayd` fail to start when its plugin server is down | `After=` ordering, systemd restart, fail-open-only servers only warn; documented |
 | R7 | Noisy neighbour among routes sharing a server | Separate servers; per-server metrics |
@@ -426,7 +426,7 @@ Everything in the second table of §1, plus: retrying a failed plugin call (a pl
 
 ## 21. Verify before coding
 
-- tonic 0.14.9 with only `channel` and `codegen` features can connect over a UDS (a `tower` connector returning `TokioIo<UnixStream>`) and enforces `Endpoint::timeout` locally; if it only sets `grpc-timeout`, the local `deadline_ms + 5 ms` timer is mandatory.
+- tonic 0.14.9 with only `channel` and `codegen` features can connect over a UDS (a `tower` connector returning `TokioIo<UnixStream>`) and enforces `grpc-timeout` itself (verified by the spike: `Cancelled "Timeout expired"` with a `TimeoutExpired` source). The local timer (budget, with the header carrying budget plus 5 ms) is kept as the deterministic cancel, not as a requirement.
 - Dropping the spawned call's join handle (abort guard) sends `RST_STREAM(CANCEL)` and a `grpc.aio` handler sees `CancelledError`.
 - A dedicated tokio runtime thread for the client coexists with Pingora's runtime, with the janitor drop and with the existing `jwks-refresh` thread; shutdown joins it within the drain budget.
 - `protox` and `tonic-prost-build` produce client-only code for `plugin.proto` with the flags used for `control.proto`; `grpc_tools.protoc` produces importable Python modules with the same path mapping.

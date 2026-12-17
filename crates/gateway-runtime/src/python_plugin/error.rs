@@ -18,6 +18,10 @@ pub struct CallError {
 impl CallError {
     pub const OVERLOADED: Self = Self::new(503, "plugin_overloaded", "overloaded", false);
     pub const TIMEOUT: Self = Self::new(503, "plugin_timeout", "timeout", true);
+    /// The route's own deadline ran out before the RPC could be sent, or while
+    /// the call waited for a slot. The server was never given a chance, so
+    /// this says nothing about its health and the circuit does not count it.
+    pub const ROUTE_TIMEOUT: Self = Self::new(503, "plugin_timeout", "timeout", false);
     pub const UNAVAILABLE: Self = Self::new(503, "plugin_unavailable", "unavailable", true);
     pub const INPUT_TOO_LARGE: Self = Self::failed("input_too_large", false);
     pub const EMPTY_RESPONSE: Self = Self::failed("empty_response", false);
@@ -178,6 +182,26 @@ mod tests {
         status.set_source(std::sync::Arc::new(tonic::TimeoutExpired(())));
         assert!(status.source().is_some());
         assert_eq!(mapped(status), (503, "plugin_timeout", "timeout", true));
+    }
+
+    #[test]
+    fn a_route_timeout_looks_like_a_timeout_but_is_not_counted() {
+        assert_eq!(
+            (
+                CallError::ROUTE_TIMEOUT.status,
+                CallError::ROUTE_TIMEOUT.code,
+                CallError::ROUTE_TIMEOUT.error
+            ),
+            (
+                CallError::TIMEOUT.status,
+                CallError::TIMEOUT.code,
+                CallError::TIMEOUT.error
+            )
+        );
+        assert_eq!(
+            (CallError::TIMEOUT.counted, CallError::ROUTE_TIMEOUT.counted),
+            (true, false)
+        );
     }
 
     #[test]

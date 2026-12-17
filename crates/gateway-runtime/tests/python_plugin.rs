@@ -867,3 +867,105 @@ async fn a_restarted_server_closes_the_circuit_through_the_probe() {
     assert_eq!(client.status().circuit_opens, 1);
     assert!(run(&client, &b, None).await.is_ok());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn the_route_time_caps_the_budget_the_plugin_is_told() {
+    let mut fake = Fake::start(&[]);
+    let client = started(&fake, |_| {});
+    let mut b = binding("enrich", "{}");
+    b.deadline_ms = 1000;
+    assert!(until(5, || client.status().up).await);
+    fake.say("mode ok");
+    // A route with 100 ms left: the plugin hears less than that, not 999.
+    assert!(
+        run(&client, &b, Some(Duration::from_millis(100)))
+            .await
+            .is_ok()
+    );
+    let told = fake.wait("execute", 5)["remaining_timeout_ms"]
+        .as_u64()
+        .unwrap();
+    assert!((1..=99).contains(&told), "{told}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn a_spent_route_sends_nothing_and_does_not_count_against_the_server() {
+    let mut fake = Fake::start(&[]);
+    let client = started(&fake, |d| d.circuit_failure_threshold = 1);
+    let b = binding("enrich", "{}");
+    assert!(until(5, || client.status().up).await);
+    fake.say("mode ok");
+    for _ in 0..3 {
+        let began = Instant::now();
+        assert_eq!(
+            run(&client, &b, Some(Duration::ZERO)).await.unwrap_err(),
+            CallError::ROUTE_TIMEOUT
+        );
+        assert!(began.elapsed() < Duration::from_millis(50));
+    }
+    assert!(!fake.sees("execute", 200));
+    assert_eq!(client.status().circuit, State::Closed);
+    assert!(run(&client, &b, None).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn a_queued_call_runs_with_the_budget_left_after_its_wait() {
+    let mut fake = Fake::start(&[]);
+    let client = std::sync::Arc::new(started(&fake, |d| {
+        d.max_in_flight = 1;
+        d.queue_capacity = 1;
+        d.queue_timeout_ms = 1000;
+    }));
+    let mut b = binding("enrich", "{}");
+    b.deadline_ms = 2000;
+    assert!(until(5, || client.status().up).await);
+    fake.say("mode slow 300");
+    let calls: Vec<_> = (0..2)
+        .map(|_| {
+            let (client, b) = (client.clone(), b.clone());
+            tokio::spawn(async move { run(&client, &b, Some(Duration::from_millis(1500))).await })
+        })
+        .collect();
+    for call in calls {
+        assert!(call.await.unwrap().is_ok());
+    }
+    let first = fake.wait("execute", 5)["remaining_timeout_ms"]
+        .as_u64()
+        .unwrap();
+    let second = fake.wait("execute", 5)["remaining_timeout_ms"]
+        .as_u64()
+        .unwrap();
+    // The first had the route's 1500 ms; the second waited at least the
+    // 300 ms the first one took, so it has at most 1200 ms.
+    assert!((1000..=1499).contains(&first), "{first}");
+    assert!((1..=1200).contains(&second), "{second}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn an_uncounted_failure_between_counted_ones_does_not_reset_the_count() {
+    let mut fake = Fake::start(&[]);
+    let client = started(&fake, |d| d.circuit_failure_threshold = 2);
+    let b = binding("enrich", "{}");
+    assert!(until(5, || client.status().up).await);
+    fake.say("mode status INTERNAL");
+    assert_eq!(
+        run(&client, &b, None).await.unwrap_err().error,
+        "grpc_internal"
+    );
+    fake.say("mode exhausted");
+    assert_eq!(
+        run(&client, &b, None).await.unwrap_err(),
+        CallError::OVERLOADED
+    );
+    assert_eq!(client.status().circuit, State::Closed);
+    fake.say("mode status INTERNAL");
+    assert_eq!(
+        run(&client, &b, None).await.unwrap_err().error,
+        "grpc_internal"
+    );
+    assert_eq!(client.status().circuit, State::Open);
+}

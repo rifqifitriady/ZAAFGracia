@@ -57,12 +57,18 @@ pub fn build_request<'a>(
         path: path.into(),
         allowed_headers: allowed,
         plugin_config_json: binding.config_json.clone(),
-        remaining_timeout_ms: 0,
+        // The call sets the real value later, at most `deadline_ms - 1`; the
+        // size check counts that largest value, so a request that passes here
+        // still fits once it is set.
+        remaining_timeout_ms: binding.deadline_ms.saturating_sub(1),
     };
     if request.encoded_len() > max_request_bytes as usize {
         return Err(CallError::INPUT_TOO_LARGE);
     }
-    Ok(request)
+    Ok(ExecuteRequest {
+        remaining_timeout_ms: 0,
+        ..request
+    })
 }
 
 #[cfg(test)]
@@ -188,11 +194,37 @@ mod tests {
     fn a_request_of_exactly_max_request_bytes_is_sent_and_one_byte_less_room_is_not() {
         let b = binding(&["x-user"]);
         let headers = [("x-user", "value")];
-        let size = build(&b, u32::MAX, "/", &headers).unwrap().encoded_len();
+        let built = build(&b, u32::MAX, "/", &headers).unwrap();
+        // What goes on the wire once the call has set its largest timeout.
+        let on_the_wire = ExecuteRequest {
+            remaining_timeout_ms: b.deadline_ms - 1,
+            ..built
+        };
+        let size = on_the_wire.encoded_len();
         assert!(build(&b, size as u32, "/", &headers).is_ok());
         assert_eq!(
             build(&b, size as u32 - 1, "/", &headers).unwrap_err(),
             CallError::INPUT_TOO_LARGE
         );
+    }
+
+    #[test]
+    fn the_size_check_leaves_room_for_the_timeout_the_call_sets_later() {
+        // A deadline of 1000 ms needs a two-byte timeout field value; the
+        // request returned has none yet.
+        let mut b = binding(&["x-user"]);
+        b.deadline_ms = 1000;
+        let headers = [("x-user", "value")];
+        let bare = build(&b, u32::MAX, "/", &headers).unwrap();
+        assert_eq!(bare.remaining_timeout_ms, 0);
+        let mut sent = bare.clone();
+        sent.remaining_timeout_ms = 999;
+        assert!(sent.encoded_len() > bare.encoded_len());
+        // Room for the bare request only is not enough.
+        assert_eq!(
+            build(&b, bare.encoded_len() as u32, "/", &headers).unwrap_err(),
+            CallError::INPUT_TOO_LARGE
+        );
+        assert!(build(&b, sent.encoded_len() as u32, "/", &headers).is_ok());
     }
 }
