@@ -4,7 +4,7 @@ import { createBrowserRouter, RouterProvider } from 'react-router';
 import { ApiProvider } from './api/ApiContext';
 import { createHttpConsoleApi } from './api/client';
 import { discoverMode } from './managed/discovery';
-import { managedStrings } from './i18n/managed';
+import { bootStrings } from './i18n/boot';
 import { AuthLayout } from './local/AuthLayout';
 import authStyles from './local/AuthPage.module.css';
 import { appRoutes } from './routes';
@@ -35,11 +35,11 @@ async function loadManagedChunk(): Promise<ManagedModules> {
 }
 
 function BootLoading() {
-  const t = managedStrings.signIn;
+  const t = bootStrings;
   return (
-    <AuthLayout note={t.bootNote}>
+    <AuthLayout note={t.note}>
       <div className={authStyles.card} aria-busy="true">
-        <h1 className={authStyles.title}>{t.bootTitle}</h1>
+        <h1 className={authStyles.title}>{t.title}</h1>
         <p role="status" className={authStyles.intro}>
           {t.checking}
         </p>
@@ -49,9 +49,9 @@ function BootLoading() {
 }
 
 function BootFailed({ message, onRetry }: { message: string; onRetry: () => void }) {
-  const t = managedStrings.signIn;
+  const t = bootStrings;
   return (
-    <AuthLayout note={t.bootNote}>
+    <AuthLayout note={t.note}>
       <div className={authStyles.card}>
         <h1 className={authStyles.title}>{t.failedTitle}</h1>
         <p role="alert" className={authStyles.error}>
@@ -86,14 +86,14 @@ async function start(root: Root, deps: BootDeps): Promise<void> {
     await boot(root, deps, retry);
   } catch {
     // Anything that throws after the look (a route table, a router, the API object) must not leave the loading panel up for good.
-    root.render(<BootFailed message={managedStrings.problems.unknown('unexpected')} onRetry={retry} />);
+    root.render(<BootFailed message={bootStrings.unknown('unexpected')} onRetry={retry} />);
   }
 }
 
 async function boot(root: Root, deps: BootDeps, retry: () => void): Promise<void> {
   const found = await discoverMode(deps.fetch);
   if (found.mode === 'unreachable') {
-    root.render(<BootFailed message={managedStrings.problems.noAnswer} onRetry={retry} />);
+    root.render(<BootFailed message={bootStrings.noAnswer} onRetry={retry} />);
     return;
   }
   if (found.mode === 'managed') {
@@ -102,7 +102,7 @@ async function boot(root: Root, deps: BootDeps, retry: () => void): Promise<void
       // The managed console is its own chunk: local and example mode never download it.
       modules = await (deps.loadManaged ?? loadManagedChunk)();
     } catch {
-      root.render(<BootFailed message={managedStrings.signIn.chunkFailed} onRetry={retry} />);
+      root.render(<BootFailed message={bootStrings.chunkFailed} onRetry={retry} />);
       return;
     }
     const { routes, basename } = modules.managedRouting(deps.pathname ?? window.location.pathname);

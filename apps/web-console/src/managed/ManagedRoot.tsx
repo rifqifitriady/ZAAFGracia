@@ -21,6 +21,7 @@ import type { ReadOptions } from './ManagedApi';
 import { describeProblem, isRetryable, isSessionEnded } from './managedErrors';
 import { rootNavigation, setNavigation } from './managedNav';
 import { LOGIN_PATH, safeLoginUrl, safeLogoutUrl, setHref } from './safeUrl';
+import { roleName } from '../pages/managed/roleLabel';
 import { cleanText, UntrustedText } from './untrusted';
 import type { ManagedRole, ManagedSession, Me, SetSummary } from './types';
 import styles from './Managed.module.css';
@@ -113,13 +114,14 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
   }, [load]);
 
   const refreshAccess = useCallback(
-    async (options?: ReadOptions) => {
+    async (options?: ReadOptions): Promise<boolean> => {
       lastRefetch.set(Date.now());
       try {
         const access = await loadAccess(env, options);
         accessFailures.set(0);
         setAccessError(null);
         setMode((m) => (m.kind === 'ready' ? { ...m, ...access } : m));
+        return true;
       } catch (error) {
         // Only a 401 ends the session. A 503 from an identity provider that is down, or a control plane that
         // cannot be reached, keeps the page and its data: the roles are fetched again below.
@@ -128,6 +130,7 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
           accessFailures.set(accessFailures.get() + 1);
           setAccessError(error);
         }
+        return false;
       }
     },
     [env, lastRefetch, accessFailures],
@@ -357,7 +360,7 @@ function SetNotFoundPage({ name }: { name: string }) {
 }
 
 function ManagedHeader({ value, onOpenMenu, signingOut }: { value: ManagedSessionValue; onOpenMenu: () => void; signingOut: boolean }) {
-  const roleText = value.role ? t.roles[value.role] : t.roles.none;
+  const roleText = value.role ? roleName(value.role) : t.roles.none;
   const navigate = useNavigate();
   const onAction = (key: Key) => {
     // My access is a page of the set the user is in (or of the root): the router's basename already says which.

@@ -3,7 +3,6 @@
  * later without touching components. Strings marked VERBATIM come from the spec/design docs.
  */
 import { gatewaysMenu } from './gatewaysMenu';
-import { managedStrings } from './managed';
 
 /** `new` is part of the console's own create URLs (see src/paths.ts). */
 const RESERVED_ID = 'The ID "new" is reserved by the console. Choose another ID.';
@@ -891,7 +890,6 @@ export const strings = {
   },
 
   gatewaysMenu,
-  managed: managedStrings,
 
   notFound: 'Page not found.',
 } as const;

@@ -15,17 +15,19 @@ const t = managedStrings.access;
 /** Settings › My access: who you are and what you may do, read-only (D15: the console edits no roles). */
 export function MyAccessPage() {
   const session = useRequiredManaged();
-  const [state, setState] = useState<'idle' | 'busy' | 'done'>('idle');
+  // The outcome is the one of the click that asked for it: a later failure of a background refresh must not rewrite it.
+  const [state, setState] = useState<'idle' | 'busy' | 'refreshed' | 'failed'>('idle');
   const { me } = session;
   // The answer of `/me` is the server's: a list that is not a list shows as "no role", never as a failure of the page.
   const setRoles = Array.isArray(me.set_roles) ? me.set_roles.filter(isRecord) : [];
   const refresh = async () => {
     setState('busy');
+    let worked = false;
     try {
       // The user's own read: no poll mark.
-      await session.refreshAccess();
+      worked = await session.refreshAccess();
     } finally {
-      setState('done');
+      setState(worked ? 'refreshed' : 'failed');
     }
   };
   return (
@@ -87,7 +89,7 @@ export function MyAccessPage() {
           <Button variant="secondary" isDisabled={state === 'busy'} onPress={() => void refresh()}>
             {state === 'busy' ? t.refreshing : t.refresh}
           </Button>
-          <span role="status">{state === 'done' ? (session.accessError ? t.refreshFailed : t.refreshed) : ''}</span>
+          <span role="status">{state === 'refreshed' ? t.refreshed : state === 'failed' ? t.refreshFailed : ''}</span>
         </div>
       </section>
     </>

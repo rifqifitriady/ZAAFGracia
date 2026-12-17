@@ -55,15 +55,28 @@ const SECRET_KEY = /secret|token|password|passwd|api_?key|key|credential|authori
 /** Marker that replaces a masked value; there is no reveal control (D21). */
 export const MASKED = '••• masked';
 
+/** A credential by its shape: an `Authorization` style `Bearer <token>`, or a JWT (three dot-separated base64url segments). */
+const BEARER = /\bbearer\s+\S/i;
+const JWT_HEADER = /^eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/;
+const THREE_SEGMENTS = /^[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$/;
+
+/** True when the text looks like a bearer credential or a JWT, whatever key it is under. */
+export function looksLikeCredential(text: string): boolean {
+  const trimmed = text.trim();
+  return BEARER.test(trimmed) || JWT_HEADER.test(trimmed) || THREE_SEGMENTS.test(trimmed);
+}
+
 /**
  * A deep copy in which every value under a key that looks secret is replaced by MASKED (a null or
- * missing value has nothing to hide and stays). A heuristic: it masks by the key's name only.
+ * missing value has nothing to hide and stays). A heuristic: it masks by the key's name and, with
+ * `byValue`, also a text that looks like a credential (`Bearer ...`, a JWT) under any key, nested too.
  */
-export function maskSecrets(value: unknown, key = ''): unknown {
+export function maskSecrets(value: unknown, key = '', byValue = false): unknown {
   if (key && SECRET_KEY.test(key) && value !== null && value !== undefined) return MASKED;
-  if (Array.isArray(value)) return value.map((entry) => maskSecrets(entry, ''));
+  if (byValue && typeof value === 'string' && looksLikeCredential(value)) return MASKED;
+  if (Array.isArray(value)) return value.map((entry) => maskSecrets(entry, '', byValue));
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, maskSecrets(v, k)]));
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, maskSecrets(v, k, byValue)]));
   }
   return value;
 }

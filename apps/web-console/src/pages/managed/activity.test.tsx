@@ -169,6 +169,21 @@ describe('Activity', () => {
     expect(screen.queryByRole('button', { name: 'Apply filters' })).toBeNull();
   });
 
+  it('keeps a Refresh button in the no-access state, and shows the trail once a role has been granted', async () => {
+    let granted = false;
+    const api = fakeManagedApi({
+      listAudit: async () => (granted ? { items: [auditItem(9)], next_before: null } : Promise.reject(new ApiError(403, 'forbidden', 'x', { required_role: 'viewer' }))),
+    });
+    const { user } = renderManaged('/activity', api);
+    expect(await screen.findByText(/has no access to any deployment set, so there is no activity/)).toBeInTheDocument();
+    const calls = api.listAudit.mock.calls.length;
+    granted = true;
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByRole('table', { name: 'Audit trail, newest first' })).toBeInTheDocument();
+    expect(api.listAudit.mock.calls.length).toBeGreaterThan(calls);
+    expect(screen.queryByText(/has no access to any deployment set, so there is no activity/)).toBeNull();
+  });
+
   it('shows a 403 with another code, and any other failure, as a problem card with the request id', async () => {
     renderManaged('/activity', fakeManagedApi({ listAudit: async () => Promise.reject(new ApiError(403, 'step_up_required', 'x', { request_id: 'rq-4' })) }));
     expect(await screen.findByRole('alert')).toHaveTextContent('rq-4');
@@ -248,6 +263,18 @@ describe('Activity', () => {
     expect(dialog.textContent).not.toContain('sekrit');
     await user.click(within(dialog).getByRole('button', { name: 'Close' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('closes the drawer with Escape and puts the focus back on the Details button that opened it', async () => {
+    const { user } = renderManaged('/sets/payments/activity', fakeManagedApi());
+    const button = await screen.findByRole('button', { name: 'Details of Revision published' });
+    await user.click(button);
+    const dialog = await screen.findByRole('dialog', { name: 'Audit entry' });
+    // The drawer takes the focus when it opens: the Close button.
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Details of Revision published' })).toHaveFocus());
   });
 
   it('follows a link to a revision of this set inside the page, without leaving it', async () => {
@@ -371,6 +398,50 @@ describe('My access', () => {
     expect(screen.queryByText('Your access was refreshed.')).toBeNull();
   });
 
+  it('keeps the outcome of the click: a later background failure does not turn "refreshed" into "could not be refreshed"', async () => {
+    let down = false;
+    const api = fakeManagedApi({
+      getMe: async () => {
+        if (down) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
+        return meWith('viewer');
+      },
+    });
+    const { user } = renderManaged('/settings', api);
+    await screen.findByRole('heading', { name: 'My access' });
+    await user.click(screen.getByRole('button', { name: 'Refresh my access' }));
+    expect(await screen.findByText('Your access was refreshed.')).toBeInTheDocument();
+    // Five minutes later the window gets focus again and the roles are read in the background: this time it fails.
+    down = true;
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now');
+    clock.mockReturnValue(now);
+    act(() => void window.dispatchEvent(new Event('blur')));
+    clock.mockReturnValue(now + 6 * 60_000);
+    act(() => void window.dispatchEvent(new Event('focus')));
+    expect(await screen.findByText('Your access information may be out of date. Retrying…')).toBeInTheDocument();
+    expect(screen.getByText('Your access was refreshed.')).toBeInTheDocument();
+    expect(screen.queryByText(/could not be refreshed/)).toBeNull();
+    clock.mockRestore();
+  });
+
+  it('says it could not refresh when the click itself failed, and says refreshed after a later click that worked', async () => {
+    let down = true;
+    const api = fakeManagedApi({
+      getMe: async () => {
+        if (down && api.getMe.mock.calls.length > 1) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
+        return meWith('viewer');
+      },
+    });
+    const { user } = renderManaged('/settings', api);
+    await screen.findByRole('heading', { name: 'My access' });
+    await user.click(screen.getAllByRole('button', { name: 'Refresh my access' }).at(-1)!);
+    expect(await screen.findByText(/could not be refreshed/)).toBeInTheDocument();
+    down = false;
+    await user.click(screen.getAllByRole('button', { name: 'Refresh my access' }).at(-1)!);
+    expect(await screen.findByText('Your access was refreshed.')).toBeInTheDocument();
+    expect(screen.queryByText(/could not be refreshed/)).toBeNull();
+  });
+
   it('opens from the account menu, inside a set and outside one', async () => {
     const inside = renderManaged('/sets/payments/', fakeManagedApi());
     await inside.user.click(await screen.findByRole('button', { name: /Vera Viewer/ }));
@@ -385,7 +456,7 @@ describe('My access', () => {
   });
 
   it('is reachable from the sidebar of the root and of a set, and so is Activity', async () => {
-    const root = renderManaged('/', fakeManagedApi());
+    renderManaged('/', fakeManagedApi());
     const nav = await screen.findByRole('navigation', { name: 'Main navigation' });
     expect(within(nav).getByRole('link', { name: 'Activity' })).toHaveAttribute('href', '/activity');
     expect(within(nav).getByRole('link', { name: 'Settings' })).toHaveAttribute('href', '/settings');
@@ -394,7 +465,6 @@ describe('My access', () => {
     const setNav = await screen.findByRole('navigation', { name: 'Main navigation' });
     expect(within(setNav).getByRole('link', { name: 'Activity' })).toHaveAttribute('href', '/sets/payments/activity');
     expect(within(setNav).getByRole('link', { name: 'Settings' })).toHaveAttribute('href', '/sets/payments/settings');
-    expect(root.router).toBeDefined();
   });
 });
 
@@ -416,5 +486,39 @@ describe('Activity: nothing here is polled', () => {
     await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
     expect(api.listAudit).toHaveBeenCalledTimes(2);
     expect(api.listAudit.mock.calls.every((call) => call.length === 1)).toBe(true);
+  });
+});
+
+describe('audit details: values that look like credentials', () => {
+  const JWT = 'eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ2ZXJhIn0.c2lnbmF0dXJlc2lnbmF0dXJl';
+  const masked = (details: unknown) => Object.fromEntries(detailEntries(details).map((e) => [e.key, e.value]));
+
+  it('masks a bearer string and a JWT under a harmless key, and keeps ordinary text', () => {
+    const shown = masked({ note: 'Bearer abc', header: 'authorization: bearer xyz', session: JWT, host: 'gateway-internal.example.org', version: '1.2.3', reason: 'looks fine' });
+    expect(shown.note).toEqual({ kind: 'text', text: '••• masked' });
+    expect(shown.header).toEqual({ kind: 'text', text: '••• masked' });
+    expect(shown.session).toEqual({ kind: 'text', text: '••• masked' });
+    expect(shown.host).toEqual({ kind: 'text', text: 'gateway-internal.example.org' });
+    expect(shown.version).toEqual({ kind: 'text', text: '1.2.3' });
+    expect(shown.reason).toEqual({ kind: 'text', text: 'looks fine' });
+  });
+
+  it('masks them nested in objects and lists too, and unknown keys stay displayed', () => {
+    const shown = masked({ request: { headers: ['accept', 'Bearer abc'], proof: { jwt: 'eyJhbGciOiJub25lIn0.eyJhIjoxfQ.' } }, unknown_detail: 'plain value' });
+    expect(JSON.stringify(shown.request)).toContain('••• masked');
+    expect(JSON.stringify(shown.request)).not.toMatch(/abc|eyJ/);
+    expect(JSON.stringify(shown.request)).toContain('accept');
+    expect(shown.unknown_detail).toEqual({ kind: 'text', text: 'plain value' });
+    expect(detailEntries({ unknown_detail: 'x' })[0]).toMatchObject({ label: 'unknown_detail', known: false });
+  });
+
+  it('shows the masked marker, not the credential, in the drawer', async () => {
+    const api = fakeManagedApi({ listAudit: async () => ({ items: [auditItem(7, { details: { note: 'Bearer abc.def', session: JWT } })], next_before: null }) });
+    const { user } = renderManaged('/activity', api);
+    await user.click(await screen.findByRole('button', { name: /Details of/ }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getAllByText('••• masked')).toHaveLength(2);
+    expect(dialog).not.toHaveTextContent('abc.def');
+    expect(dialog).not.toHaveTextContent('eyJ');
   });
 });

@@ -157,6 +157,15 @@ describe('deriveFleetState (spec section 10)', () => {
     expect(closed.detail).toBe('Waiting for 2 canary nodes to be connected and on generation 5.');
   });
 
+  it.each([{ x: 1 }, 'two', -1, null, Number.NaN])('does not word the closed gate with a cohort count that is not a count (%j)', (bad) => {
+    const closed = deriveFleetState(base({ rollout: { ...promoted, state: 'canary' }, gateSince: null, nodes: nodes([node('a', { cohort: true, connected: false })], { cohort: bad as never }) }));
+    expect(closed.key).toBe('unknown');
+    expect(closed.detail).not.toMatch(/object|NaN|null|undefined|two/);
+    // An open gate does not use the count, so it is still read.
+    const open = deriveFleetState(base({ rollout: { ...promoted, state: 'canary' }, gateSince: '2026-12-16T11:50:00Z', nodes: nodes([node('a', { cohort: true })], { cohort: bad as never }) }));
+    expect(open.key).toBe('canarySoak');
+  });
+
   it('derives the gate from the nodes when the rollout detail is not known', () => {
     const canary = { ...promoted, state: 'canary' } as const;
     expect(deriveFleetState(base({ rollout: canary, nodes: nodes([node('a', { cohort: true })]) })).key).toBe('canarySoak');

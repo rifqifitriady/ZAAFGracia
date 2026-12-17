@@ -182,6 +182,8 @@ export function deriveFleetState(input: FleetInput): FleetState {
     if (open) {
       return make('canarySoak', 'primary', f.canarySoak.detail(input.gateSince ? time(input.gateSince) : null, input.promoteAfter ? time(input.promoteAfter) : null));
     }
+    // The count of canary nodes is worded into the text: a value that is not a count is a doubt, not "[object Object]".
+    if (!isCount(nodes.summary.cohort)) return make('unknown', 'neutral', f.unknown.unreadable);
     return make('canaryGateClosed', 'warning', f.canaryGateClosed.detail(nodes.summary.cohort, target));
   }
 

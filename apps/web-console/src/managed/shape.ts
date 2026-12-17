@@ -35,3 +35,13 @@ export function nodeCounts(nodes: unknown): NodeCounts | null {
     converged: isCount(summary.converged) ? summary.converged : null,
   };
 }
+
+/**
+ * The set a page works with: the polled answer of `GET /deployment-sets/<id>` when it is a readable summary of at
+ * least the generation already known, otherwise the set the page started with. An answer without a text id and
+ * name, or with a generation that is not a number (`{}`, plain text, a list), is not a set and never reaches a page.
+ */
+export function currentSet<T extends { generation: number }>(answer: unknown, known: T): T {
+  if (!isRecord(answer) || typeof answer.id !== 'string' || typeof answer.name !== 'string' || typeof answer.generation !== 'number') return known;
+  return answer.generation >= known.generation ? (answer as unknown as T) : known;
+}

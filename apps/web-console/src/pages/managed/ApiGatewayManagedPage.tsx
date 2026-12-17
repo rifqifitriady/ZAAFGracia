@@ -3,8 +3,7 @@ import { managedStrings } from '../../i18n/managed';
 import { useManagedSet } from '../../managed/ManagedContext';
 import styles from '../../managed/Managed.module.css';
 import { rolloutPath } from '../../managed/managedPaths';
-import { isCount, isRecord, numberText } from '../../managed/shape';
-import type { SetSummary } from '../../managed/types';
+import { currentSet, isCount, isRecord, numberText } from '../../managed/shape';
 import { Announcer, FleetBadge, Skeleton, StaleBanner } from '../../managed/ui';
 import { cleanShort } from '../../managed/untrusted';
 import { usePolled } from '../../managed/usePolled';
@@ -44,9 +43,8 @@ export function ApiGatewayManagedPage() {
   const { session, set: known } = useManagedSet();
   // The set's own summary is polled, so a newer generation (a publish by someone else) restarts the readings.
   const live = usePolled((options) => session.api.getSet(known.id, options), `set:${known.id}`, { intervalMs: FLEET_POLL_MS });
-  const answer: SetSummary | null = isRecord(live.data) ? live.data : null;
   // A record without a text id is not this set's answer: it must not reach the nodes panel or the readings.
-  const set = answer !== null && typeof answer.id === 'string' && typeof answer.generation === 'number' && answer.generation >= known.generation ? answer : known;
+  const set = currentSet(live.data, known);
   const { fleet, data, error, stale, updatedAt } = useSetFleet(session.api, set);
   const asOf = stale && updatedAt !== null ? localTime(new Date(updatedAt).toISOString()) : null;
   const rollout = data && isRecord(data.rollout) ? data.rollout : null;

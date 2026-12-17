@@ -44,12 +44,12 @@ export interface DetailEntry {
 
 /**
  * The details of an audit row as labelled values. Generation and rollout ids become links in the page;
- * everything else is text. Values under secret-looking keys are masked first (D21). Details that are not an
+ * everything else is text. Values under secret-looking keys, and texts that look like a bearer token or a JWT under any key, are masked first (D21). Details that are not an
  * object have no entries.
  */
 export function detailEntries(details: unknown): DetailEntry[] {
   if (!isRecord(details)) return [];
-  const masked = maskSecrets(details) as Record<string, unknown>;
+  const masked = maskSecrets(details, '', true) as Record<string, unknown>;
   return Object.entries(masked).map(([key, value]) => {
     let shown: DetailValue = { kind: 'text', text: plain(value) };
     if ((key === 'generation' || key === 'rollback_of') && typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {

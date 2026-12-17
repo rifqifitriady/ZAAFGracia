@@ -159,3 +159,10 @@ describe('maskSecrets', () => {
     expect(MASKED).toBe('••• masked');
   });
 });
+
+describe('maskSecrets by value', () => {
+  it('masks only by key unless asked to look at the values', () => {
+    expect(maskSecrets({ note: 'Bearer abc' })).toEqual({ note: 'Bearer abc' });
+    expect(maskSecrets({ note: 'Bearer abc', list: ['x.y.z'] }, '', true)).toEqual({ note: MASKED, list: ['x.y.z'] });
+  });
+});

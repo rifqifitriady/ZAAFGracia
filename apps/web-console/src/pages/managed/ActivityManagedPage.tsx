@@ -61,7 +61,14 @@ export function ActivityManagedPage() {
       <section className={`${card.card} ${styles.stack}`} aria-label={t.title}>
         <p className={styles.muted}>{t.notInLog}</p>
         {noAccess ? (
-          <p role="status">{t.noAccess}</p>
+          <>
+            <p role="status">{t.noAccess}</p>
+            <div className={styles.row}>
+              <Button variant="quiet" onPress={paged.refresh}>
+                {managedStrings.common.refresh}
+              </Button>
+            </div>
+          </>
         ) : (
           <>
             <form className={`${styles.row} ${styles.filters}`} onSubmit={submit} aria-label={t.filters}>

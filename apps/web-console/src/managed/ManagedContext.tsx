@@ -33,8 +33,8 @@ export interface ManagedSessionValue {
   /** The role on the selected set; at the root, the global role. Null: no role. */
   role: ManagedRole | null;
   isGlobalAdmin: boolean;
-  /** Refetches `/me` and the set list (after a 403, on focus after 5 minutes, "Refresh my access"). */
-  refreshAccess: () => Promise<void>;
+  /** Refetches `/me` and the set list (after a 403, on focus after 5 minutes, "Refresh my access"). True when the roles were read. */
+  refreshAccess: () => Promise<boolean>;
   /** The data of the last access refresh failed: shown as stale. */
   accessError: unknown;
   assign: (url: string) => void;

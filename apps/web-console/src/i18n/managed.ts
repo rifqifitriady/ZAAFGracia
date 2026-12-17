@@ -1,6 +1,9 @@
+import { bootStrings } from './boot';
+
 /**
- * Copy of the managed console (English only; spec section 16). Merged into `strings` as `strings.managed`,
- * the same way `gatewaysMenu.ts` is, so a later translation touches no component.
+ * Copy of the managed console (English only; spec section 16). Kept out of `strings.ts` on purpose:
+ * `strings` is in the main chunk of every console, and these words are loaded only with the managed console's own chunk.
+ * A later translation touches no component.
  * Words: Publish, Roll back, Halt, Promote, Rollout, Deployment set, Generation, Node. Never Apply or Runtime.
  */
 export const managedStrings = {
@@ -79,13 +82,13 @@ export const managedStrings = {
     intro: 'Sign in with your organisation account to manage deployment sets.',
     button: 'Sign in with your organisation account',
     panelNote: 'Managed console, signed in through your identity provider',
-    checking: 'Loading the console…',
-    bootTitle: 'Opening the console',
-    bootNote: 'Checking which console answers on this address',
-    chunkFailed: 'The console files could not be loaded.',
-    failedTitle: 'The console could not load',
-    loadFailed: (message: string) => `The console could not load: ${message}`,
-    retry: 'Try again',
+    checking: bootStrings.checking,
+    bootTitle: bootStrings.title,
+    bootNote: bootStrings.note,
+    chunkFailed: bootStrings.chunkFailed,
+    failedTitle: bootStrings.failedTitle,
+    loadFailed: bootStrings.loadFailed,
+    retry: bootStrings.retry,
     errors: {
       state_invalid: 'The sign-in attempt expired or did not match this browser. Try again.',
       idp_unavailable: 'Your identity provider is not reachable. Try again in a moment.',
@@ -511,10 +514,10 @@ export const managedStrings = {
     forbidden_origin: 'The request came from an origin the console does not accept.',
     forbidden_host: 'The console does not accept this address. Ask your administrator.',
     method_not_allowed: 'The console does not accept that kind of request.',
-    unknown: (code: string) => `The request failed (code ${code}).`,
+    unknown: bootStrings.unknown,
     requestId: 'Request id',
     tryAgain: 'Try again',
-    noAnswer: 'The console server did not answer.',
+    noAnswer: bootStrings.noAnswer,
     badAnswer: 'The console server sent an answer the console cannot read.',
     /** The message of an error whose answer was not JSON (a proxy's page). Never says "local". */
     httpError: (status: number) => `The console server answered with HTTP ${status}.`,
