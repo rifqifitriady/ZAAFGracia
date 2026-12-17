@@ -5,6 +5,7 @@ import { ApiError, NoAnswer } from '../api/client';
 import { ManagedEnvProvider, useRequiredManaged } from './ManagedContext';
 import { ManagedRoot } from './ManagedRoot';
 import { fakeManagedApi, meWith } from '../test/fakeManagedApi';
+import { noticeStatuses } from '../test/notices';
 import { renderManaged } from '../test/renderManaged';
 import { ACCESS_REFETCH_AFTER_MS, loginHref } from './ManagedRoot';
 
@@ -146,7 +147,8 @@ describe('an identity provider that is down', () => {
     blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
     await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
     expect(api.getMe).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole('status')).toHaveTextContent('Your identity provider is not reachable. You stay signed in until your access expires.');
+    expect(noticeStatuses()).toHaveLength(1);
+    expect(noticeStatuses()[0]).toHaveTextContent('Your identity provider is not reachable. You stay signed in until your access expires.');
     expect(screen.queryByRole('heading', { name: 'Your session ended' })).toBeNull();
     expect(screen.getByRole('heading', { name: 'Deployment sets' })).toBeVisible();
 
@@ -157,8 +159,9 @@ describe('an identity provider that is down', () => {
     // A timer is a poll: it carries the mark; the call the user made on focus did not.
     expect(api.getMe.mock.calls[1]).toEqual([]);
     expect(api.getMe.mock.calls[2]).toEqual([{ poll: true }]);
-    expect(api.listSets.mock.calls[2]).toEqual([{ poll: true }]);
-    expect(screen.queryByRole('status')).toBeNull();
+    // (The Deployment sets page reads the list once by itself when it opens, so the retry is the last call, not the third.)
+    expect(api.listSets.mock.calls.at(-1)).toEqual([{ poll: true }]);
+    expect(noticeStatuses()).toHaveLength(0);
     expect(screen.getByRole('heading', { name: 'Deployment sets' })).toBeVisible();
   });
 
@@ -186,9 +189,10 @@ describe('an identity provider that is down', () => {
     const { user } = renderManaged('/', api);
     await screen.findByRole('heading', { name: 'Deployment sets' });
     blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
-    const status = await screen.findByRole('status');
+    await waitFor(() => expect(noticeStatuses()).toHaveLength(1));
+    const status = noticeStatuses()[0]!;
     await user.click(within(status).getByRole('button', { name: 'Refresh my access' }));
-    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+    await waitFor(() => expect(noticeStatuses()).toHaveLength(0));
     expect(api.getMe).toHaveBeenCalledTimes(3);
     expect(api.getMe.mock.calls[2]).toEqual([]);
   });
@@ -217,7 +221,7 @@ describe('a retry that waits for a visible tab', () => {
     await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
     expect(api.getMe).toHaveBeenCalledTimes(3);
     expect(api.getMe.mock.calls[2]).toEqual([{ poll: true }]);
-    expect(screen.queryByRole('status')).toBeNull();
+    expect(noticeStatuses()).toHaveLength(0);
   });
 });
 

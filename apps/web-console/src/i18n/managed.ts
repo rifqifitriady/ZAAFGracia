@@ -140,7 +140,12 @@ export const managedStrings = {
     tableLabel: 'Deployment sets you can see',
     noMatch: 'No deployment set matches the search.',
     nothingPublished: 'Nothing published',
-    columns: { name: 'Name', id: 'ID', role: 'Your role', generation: 'Generation', draft: 'Draft version' },
+    columns: { name: 'Name', id: 'ID', role: 'Your role', generation: 'Generation', draft: 'Draft version', nodes: 'Nodes connected', fleet: 'Fleet state', rollout: 'Open rollout' },
+    cellLoading: 'Loading…',
+    noRollout: 'None open',
+    nodesOf: (connected: string, registered: string) => `${connected} of ${registered}`,
+    nodesUnknown: '—',
+    announce: (name: string, state: string) => `${name}: ${state}`,
   },
 
   overview: {
@@ -151,6 +156,14 @@ export const managedStrings = {
     created: 'Created',
     yourRole: 'Your role on this set',
     signedInAs: 'Signed in as',
+    fleetTitle: 'Fleet',
+    loadingFleet: 'Loading the fleet state…',
+    openRollout: 'Newest rollout',
+    noRollout: 'This set has no rollout yet.',
+    viewRollout: 'View rollout',
+    rolloutLine: (state: string, mode: string, generation: string) => `${state} (${mode}) for generation ${generation}`,
+    nodes: (registered: string, connected: string, converged: string) =>
+      `${registered} registered, ${connected} connected, ${converged} on the desired revision`,
   },
 
   problems: {

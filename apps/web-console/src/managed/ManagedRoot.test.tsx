@@ -2,6 +2,7 @@ import { act, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api/client';
 import { fakeManagedApi, meWith, session } from '../test/fakeManagedApi';
+import { noticeStatuses } from '../test/notices';
 import { renderManaged } from '../test/renderManaged';
 import { ACCESS_REFETCH_AFTER_MS, loginHref } from './ManagedRoot';
 
@@ -163,7 +164,7 @@ describe('session lifecycle', () => {
     blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
     await waitFor(() => expect(api.getMe).toHaveBeenCalledTimes(2));
     // The refresh has failed and its state is applied before "nothing happened" is asserted.
-    await screen.findByRole('status');
+    await waitFor(() => expect(noticeStatuses()).toHaveLength(1));
     expect(screen.queryByRole('heading', { name: 'Your session ended' })).toBeNull();
     expect(screen.getByRole('heading', { name: 'Deployment sets' })).toBeVisible();
   });

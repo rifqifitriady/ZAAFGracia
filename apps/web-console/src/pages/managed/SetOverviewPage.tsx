@@ -1,19 +1,60 @@
+import { Link } from 'react-router';
 import { managedStrings } from '../../i18n/managed';
+import styles from '../../managed/Managed.module.css';
 import { useManagedSet } from '../../managed/ManagedContext';
-import { UntrustedText } from '../../managed/untrusted';
+import { rolloutPath } from '../../managed/managedPaths';
+import { Announcer, FleetBadge, ProblemCard, Skeleton, StaleBanner, UpdatedAgo } from '../../managed/ui';
+import { FLEET_POLL_MS, useSetFleet } from '../../managed/useSetFleet';
+import { usePolled } from '../../managed/usePolled';
+import { cleanText, UntrustedText } from '../../managed/untrusted';
 import card from '../../ui/Card.module.css';
 import view from '../../ui/DataView.module.css';
 import { PageHeader } from '../../ui/PageHeader';
+import { localTime } from './format';
 import { Time } from './Time';
 
 const t = managedStrings.overview;
 
-/** `/sets/<name>/`: what this deployment set is. The fleet state and the open rollout are added by the nodes panel task. */
+const count = (value: unknown) => cleanText(String(value));
+
+/** `/sets/<name>/`: what this deployment set is, its fleet state (spec section 10) and its newest rollout. */
 export function SetOverviewPage() {
-  const { set, session } = useManagedSet();
+  const { set: known, session } = useManagedSet();
+  // The set's own summary is polled, so a newer generation (a publish by someone else) restarts the fleet reading.
+  const live = usePolled((read) => session.api.getSet(known.id, read), `set:${known.id}`, { intervalMs: FLEET_POLL_MS });
+  const set = live.data ?? known;
+  const { fleet, data, error, stale, updatedAt, refresh } = useSetFleet(session.api, set);
+  const asOf = stale && updatedAt !== null ? localTime(new Date(updatedAt).toISOString()) : null;
   return (
     <>
-      <PageHeader title={set.name} />
+      <PageHeader title={set.name} badges={fleet ? <FleetBadge fleet={fleet} asOf={asOf} /> : undefined} />
+      <StaleBanner stale={stale} />
+      <Announcer text={fleet ? fleet.label : ''} />
+      <section className={card.card} aria-label={t.fleetTitle}>
+        <h2 className={card.cardTitle}>{t.fleetTitle}</h2>
+        {!fleet && error === null && <Skeleton label={t.loadingFleet} />}
+        {error !== null && !data && <ProblemCard error={error} onRetry={() => void refresh()} />}
+        {fleet && <p>{fleet.detail}</p>}
+        {data && (
+          <p className={styles.muted}>
+            {t.nodes(count(data.nodes.summary.registered), count(data.nodes.summary.connected), count(data.nodes.summary.converged))}
+          </p>
+        )}
+        {data && (
+          <p>
+            {data.rollout ? (
+              <>
+                {t.openRollout}:{' '}
+                {t.rolloutLine(cleanText(data.rollout.state), cleanText(data.rollout.mode), count(data.rollout.target_generation))}{' '}
+                <Link to={rolloutPath(data.rollout.id)}>{t.viewRollout}</Link>
+              </>
+            ) : (
+              t.noRollout
+            )}
+          </p>
+        )}
+        <UpdatedAgo at={updatedAt} />
+      </section>
       <section className={card.card} aria-label={t.facts}>
         <dl className={view.facts}>
           <div>

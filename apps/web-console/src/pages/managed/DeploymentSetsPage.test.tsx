@@ -35,7 +35,9 @@ describe('DeploymentSetsPage', () => {
     expect(screen.getByRole('link', { name: 'search' })).toBeInTheDocument();
     await user.clear(screen.getByRole('searchbox'));
     await user.type(screen.getByRole('searchbox'), 'zzz');
-    expect(screen.getByRole('status')).toHaveTextContent('No deployment set matches the search.');
+    // The page also has its own, empty, announcement region: the notice is the one inside the table's region.
+    const region = screen.getByRole('region', { name: 'Deployment sets you can see' });
+    expect(within(region).getByRole('status')).toHaveTextContent('No deployment set matches the search.');
   });
 
   it('renders a hostile set name as text, and encodes it in the link', async () => {

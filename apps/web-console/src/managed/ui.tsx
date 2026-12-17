@@ -1,0 +1,145 @@
+import { CircleCheck, CircleHelp, Info, OctagonX, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { managedStrings } from '../i18n/managed';
+import { Badge, type BadgeTone } from '../ui/Badge';
+import { Button } from '../ui/Button';
+import type { FleetState } from './fleet';
+import { describeProblem } from './managedErrors';
+import styles from './Managed.module.css';
+import { UntrustedText } from './untrusted';
+
+const ICONS: Record<BadgeTone, LucideIcon> = {
+  success: CircleCheck,
+  danger: OctagonX,
+  warning: TriangleAlert,
+  primary: Info,
+  neutral: CircleHelp,
+};
+
+/** A status pill with an icon: colour is never the only signal. */
+export function StatusBadge({ tone, children }: { tone: BadgeTone; children: ReactNode }) {
+  const Icon = ICONS[tone];
+  return (
+    <Badge tone={tone} icon={<Icon aria-hidden="true" />}>
+      {children}
+    </Badge>
+  );
+}
+
+/** The derived fleet state as a badge; `asOf` marks a stale view ("as of T"). */
+export function FleetBadge({ fleet, asOf }: { fleet: FleetState; asOf?: string | null }) {
+  return (
+    <StatusBadge tone={fleet.tone}>
+      {fleet.label}
+      {asOf ? ` · ${managedStrings.fleet.asOf(asOf)}` : ''}
+    </StatusBadge>
+  );
+}
+
+/**
+ * Calls `onChange(text)` when `text` goes from one non-empty value to another. The first value is a starting
+ * point, not a change, and an empty text means "not known right now" (a view that restarts): it is skipped,
+ * so the next value is compared with the last one that was known. A poll that brings the same text says nothing.
+ */
+export function useAnnounceChange(text: string, onChange: (text: string) => void): void {
+  const known = useRef<string | null>(null);
+  useEffect(() => {
+    if (text === '') return;
+    if (known.current !== null && known.current !== text) onChange(text);
+    known.current = text;
+  }, [text, onChange]);
+}
+
+interface Announcement {
+  id: number;
+  text: string;
+}
+
+/** The messages of one polite status region. Only the last few are kept. */
+export function useAnnouncements(): { messages: Announcement[]; announce: (text: string) => void } {
+  const [messages, setMessages] = useState<Announcement[]>([]);
+  const counter = useRef(0);
+  const announce = useCallback((text: string) => {
+    counter.current += 1;
+    const id = counter.current;
+    setMessages((previous) => [...previous.slice(-4), { id, text }]);
+  }, []);
+  return { messages, announce };
+}
+
+/** The one polite `role="status"` region of a page (spec section 15). Empty until something changes. */
+export function AnnouncementRegion({ messages }: { messages: Announcement[] }) {
+  return (
+    <div role="status" className="visually-hidden">
+      {messages.map((message) => (
+        <p key={message.id}>{message.text}</p>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * Announces a change of `text` once, politely, and nothing on first render, when it stays the same or when it
+ * is empty (spec section 15: a badge transition is announced, the polling tick is not).
+ */
+export function Announcer({ text }: { text: string }) {
+  const { messages, announce } = useAnnouncements();
+  useAnnounceChange(text, announce);
+  return <AnnouncementRegion messages={messages} />;
+}
+
+/** A problem from the console server or the control plane: our text, the code, the request id and Try again. */
+export function ProblemCard({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
+  const problem = describeProblem(error);
+  const p = managedStrings.problems;
+  return (
+    <div role="alert" className={styles.problem}>
+      <p>{problem.text}</p>
+      <p className={styles.muted}>
+        <code>{problem.code}</code>
+        {problem.requestId && (
+          <>
+            {' · '}
+            {p.requestId}: <UntrustedText value={problem.requestId} code />
+          </>
+        )}
+      </p>
+      {onRetry && (
+        <Button variant="secondary" onPress={onRetry}>
+          {p.tryAgain}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/** "Status may be out of date. Retrying…" above the page when the view is stale (spec section 14). */
+export function StaleBanner({ stale }: { stale: boolean }) {
+  if (!stale) return null;
+  return (
+    <div role="status" className={styles.banner}>
+      <TriangleAlert aria-hidden="true" width={18} height={18} />
+      <span>{managedStrings.polling.mayBeOutOfDate}</span>
+    </div>
+  );
+}
+
+/** Placeholder text while the first answer is on its way. */
+export function Skeleton({ label }: { label: string }) {
+  return (
+    <p role="status" aria-busy="true" className={styles.muted}>
+      {label}
+    </p>
+  );
+}
+
+/** "Updated N s ago": plain text, not a live region, so the tick is never announced (spec section 15). */
+export function UpdatedAgo({ at }: { at: number | null }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  if (at === null) return null;
+  return <p className={styles.muted}>{managedStrings.polling.updatedAgo(Math.max(0, Math.floor((now - at) / 1000)))}</p>;
+}
