@@ -52,7 +52,9 @@ const delayAfter = (intervalMs: number, failures: number) =>
  * count a poll as activity and restart the idle timer.
  *
  * The newest request wins: `refresh()` always starts a new request, even when a poll is in flight, and the
- * answer of an older request never replaces a newer one. Nothing is applied after unmount or a key change.
+ * answer of an older request never replaces a newer one, and the promise of `refresh()` resolves when the newest
+ * request settles. A failed `refresh()` counts as a missed poll; only an answer clears the count. Nothing is applied
+ * after unmount or a key change.
  * `fetcher` is read through a ref: pass a new function when its inputs change and use `key` to restart.
  */
 export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key: string, options: PolledOptions<T>): Polled<T> {
@@ -78,7 +80,13 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
     let finished = false;
     let sequence = 0;
     let inFlight = 0;
+    // The first load found the tab hidden: it is made as soon as the tab is shown, not one interval later.
+    let loadWhenShown = false;
+    // The newest request started, so a superseded `refresh()` can wait for the answer that replaced it.
+    let newest: Promise<void> = Promise.resolve();
 
+    // Exactly one timer is armed whenever polling is live and no request is the newest one in flight:
+    // the newest request arms it when it settles, a tick that finds a request out arms it again.
     const schedule = () => {
       clearTimeout(timer);
       if (!alive || finished) return;
@@ -86,32 +94,38 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
     };
 
     // `initial` and `poll` wait for a visible tab and for a free line; `refresh` is the user's and never waits.
-    const run = async (mode: 'initial' | 'poll' | 'refresh'): Promise<void> => {
+    const execute = async (mode: 'initial' | 'poll' | 'refresh'): Promise<void> => {
       if (!alive || (finished && mode !== 'refresh')) return;
       if (mode !== 'refresh') {
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          if (mode === 'initial') loadWhenShown = true;
+          else schedule();
+          return;
+        }
+        // A request is out: look again after another interval rather than overlap it.
+        if (inFlight > 0) {
           schedule();
           return;
         }
-        // A request is out: it schedules the next one when it settles.
-        if (inFlight > 0) return;
       }
-      if (mode === 'refresh') {
-        failures = 0;
-        finished = false;
-      }
+      loadWhenShown = false;
+      // Only a refresh can get here after the polling finished (a terminal answer or a 401): it starts again.
+      // `failures` is not reset: a failed refresh counts like a failed poll, only an answer clears the count.
+      finished = false;
       clearTimeout(timer);
       const mine = ++sequence;
       inFlight += 1;
       try {
         const data = await latest.current.fetcher(mode === 'poll' ? { poll: true } : {});
         if (!alive || mine !== sequence) return;
+        startedKey.current = key;
         failures = 0;
         const at = (latest.current.now ?? Date.now)();
         setState({ key, data, error: null, loading: false, updatedAt: at, failures: 0, ended: false });
         if (latest.current.done?.(data)) finished = true;
       } catch (error) {
         if (!alive || mine !== sequence) return;
+        startedKey.current = key;
         if (isSessionEnded(error)) {
           finished = true;
           setState((s) => (s.key === key ? { ...s, error, loading: false, ended: true } : s));
@@ -126,15 +140,28 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
       if (mine === sequence) schedule();
     };
 
-    runner.current = () => run('refresh');
+    const run = (mode: 'initial' | 'poll' | 'refresh'): Promise<void> => {
+      const before = sequence;
+      const request = execute(mode);
+      if (sequence !== before) newest = request;
+      return request;
+    };
+
+    runner.current = async () => {
+      let waiting = run('refresh');
+      await waiting;
+      // A newer request may have replaced this one: the caller wants the answer that is shown.
+      while (newest !== waiting) {
+        waiting = newest;
+        await waiting;
+      }
+    };
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void run('poll');
+      if (document.visibilityState === 'visible') void run(loadWhenShown ? 'initial' : 'poll');
     };
     document.addEventListener('visibilitychange', onVisible);
     // The first load of a key is the user's own (they navigated); a restart on the same key is a background read.
-    const mode = startedKey.current === key ? 'poll' : 'initial';
-    startedKey.current = key;
-    void run(mode);
+    void run(startedKey.current === key ? 'poll' : 'initial');
     return () => {
       alive = false;
       clearTimeout(timer);

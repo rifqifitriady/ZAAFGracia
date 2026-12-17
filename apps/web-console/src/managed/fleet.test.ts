@@ -340,4 +340,25 @@ describe('deriveFleetState (spec section 10)', () => {
   it('says "node" for a single node that is Active', () => {
     expect(deriveFleetState(base({ nodes: nodes([node('a')]) })).detail).toBe('Active on 1 of 1 node (reported by the nodes).');
   });
+  it('reaches Active when the caller and the nodes response both say promoted', () => {
+    const both = { ...nodes([node('a'), node('b')]), rollout: { id: 'r', state: 'promoted', mode: 'canary', target_generation: 5, baseline_generation: 4 } } as const;
+    expect(deriveFleetState(base({ nodes: both })).key).toBe('active');
+  });
+
+  it('counts the items it was given when they outnumber the summary', () => {
+    const page = nodes([node('a'), node('b'), node('c', { active: null })], { registered: 2, connected: 3 });
+    expect(deriveFleetState(base({ nodes: page })).detail).toBe('2 of 3 nodes run generation 5.');
+  });
+
+  it('treats a stale_after it cannot read as passed', () => {
+    expect(deriveFleetState(base({ nodes: nodes([node('a'), node('b', { stale_after: 'not a time' })]) })).key).toBe('stale');
+  });
+
+  it('counts no node on the target on a partial page when the desired content is unknown', () => {
+    const page = {
+      ...nodes([node('a')], { registered: 4, connected: 4, generations: [{ epoch: 1, generation: 5, nodes: 4 }] }),
+      desired: { set_id: 's', epoch: 1, generation: 5, content_sha256: null },
+    };
+    expect(deriveFleetState(base({ nodes: page })).key).toBe('pending');
+  });
 });

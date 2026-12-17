@@ -339,4 +339,123 @@ describe('usePolled', () => {
     await tick(0);
     expect(fetcher.mock.calls.map(([o]) => o)).toEqual([{}, { poll: true }, {}]);
   });
+  describe('the timer survives a refresh that overtook a slow poll', () => {
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => (resolve = res));
+      return { promise, resolve };
+    };
+
+    it('keeps polling after the superseded poll settles', async () => {
+      const pending: ReturnType<typeof deferred<string>>[] = [];
+      const fetcher = vi.fn(() => {
+        const d = deferred<string>();
+        pending.push(d);
+        return d.promise;
+      });
+      const { result } = renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+      await tick(0);
+      pending[0]?.resolve('first');
+      await tick(5000); // poll 2 starts and stays out
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      act(() => void result.current.refresh());
+      pending[2]?.resolve('refreshed');
+      await tick(0);
+      await tick(5000); // the timer fires while poll 2 is still out
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      pending[1]?.resolve('late');
+      await tick(0);
+      expect(result.current.data).toBe('refreshed');
+      await tick(5000);
+      expect(fetcher).toHaveBeenCalledTimes(4);
+      pending[3]?.resolve('again');
+      await tick(0);
+      await tick(5000);
+      expect(fetcher).toHaveBeenCalledTimes(5);
+      expect(vi.getTimerCount()).toBe(0);
+      pending[4]?.resolve('more');
+      await tick(0);
+      expect(vi.getTimerCount()).toBe(1);
+    });
+
+    it('arms no timer after unmount while a superseded poll is out', async () => {
+      const pending: ReturnType<typeof deferred<string>>[] = [];
+      const fetcher = vi.fn(() => {
+        const d = deferred<string>();
+        pending.push(d);
+        return d.promise;
+      });
+      const { result, unmount } = renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+      await tick(0);
+      pending[0]?.resolve('first');
+      await tick(5000);
+      act(() => void result.current.refresh());
+      unmount();
+      pending[1]?.resolve('late');
+      pending[2]?.resolve('refreshed');
+      await tick(0);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('resolves a superseded refresh when the newest request settles', async () => {
+      const pending: ReturnType<typeof deferred<string>>[] = [];
+      const fetcher = vi.fn(() => {
+        const d = deferred<string>();
+        pending.push(d);
+        return d.promise;
+      });
+      const { result } = renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+      await tick(0);
+      pending[0]?.resolve('first');
+      await tick(0);
+      let firstDone = false;
+      act(() => void result.current.refresh().then(() => (firstDone = true)));
+      act(() => void result.current.refresh());
+      pending[1]?.resolve('older');
+      await tick(0);
+      expect(firstDone).toBe(false);
+      pending[2]?.resolve('newest');
+      await tick(0);
+      expect(firstDone).toBe(true);
+      expect(result.current.data).toBe('newest');
+    });
+  });
+
+  it('does not clear the failure count when a refresh fails, so a stale view stays stale', async () => {
+    let fail = false;
+    const fetcher = vi.fn(async () => {
+      if (fail) throw new ApiError(500, 'internal', 'x', {});
+      return 'ok';
+    });
+    const { result } = renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+    await tick(0);
+    fail = true;
+    await tick(5000);
+    await tick(10_000);
+    expect(result.current).toMatchObject({ failures: 2, stale: true });
+    await act(async () => void (await result.current.refresh()));
+    expect(result.current).toMatchObject({ data: 'ok', failures: 3, stale: true });
+    fail = false;
+    await act(async () => void (await result.current.refresh()));
+    expect(result.current).toMatchObject({ failures: 0, stale: false });
+  });
+
+  it('loads the moment a tab that was hidden at mount is shown, as the user\'s own call', async () => {
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    const fetcher = vi.fn<(options: ReadOptions) => Promise<number>>(async () => 1);
+    renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+    await tick(30_000);
+    expect(fetcher).not.toHaveBeenCalled();
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
+    expect(fetcher.mock.calls).toEqual([[{}]]);
+  });
+
+  it('sends the first load as the user\'s own even when the effect runs twice on mount', async () => {
+    const fetcher = vi.fn<(options: ReadOptions) => Promise<number>>(async () => 1);
+    renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }), { reactStrictMode: true });
+    await tick(0);
+    expect(fetcher.mock.calls.length).toBeGreaterThan(0);
+    expect(fetcher.mock.calls.every(([o]) => o.poll === undefined)).toBe(true);
+  });
 });

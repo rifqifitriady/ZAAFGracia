@@ -56,6 +56,12 @@ export const TEMPORARY_CODES: readonly string[] = ['RELOAD_BUSY', 'PREPARE_TIMEO
 
 const isoTime = (iso: string) => iso;
 
+/** An estimate that cannot be read counts as passed: a doubt about a node is never shown as health. */
+const lapsedAt = (staleAfter: string, now: number) => {
+  const at = Date.parse(staleAfter);
+  return Number.isNaN(at) || at <= now;
+};
+
 /** Node-supplied text is cleaned and cut: one node must not be able to make the badge detail huge. */
 const MAX_PART = 64;
 const MAX_LISTED = 5;
@@ -115,6 +121,8 @@ export function deriveFleetState(input: FleetInput): FleetState {
   const registered = nodes.summary.registered;
   // Only a page that is the whole list lets the items speak for every node.
   const complete = nodes.next_after === null && nodes.items.length >= registered;
+  // The summary and the items can be read a moment apart: never count fewer nodes than were seen.
+  const total = Math.max(registered, nodes.items.length);
 
   // A node is on the target only when its epoch, generation and content all equal the set's desired revision.
   const desired = nodes.desired;
@@ -173,11 +181,11 @@ export function deriveFleetState(input: FleetInput): FleetState {
   }
 
   if (onTargetCount === 0) return make('pending', 'primary', f.pending.detail());
-  if (onTargetCount < registered) return make('partial', 'warning', f.partial.detail(onTargetCount, registered, target));
+  if (onTargetCount < total) return make('partial', 'warning', f.partial.detail(onTargetCount, total, target));
 
   const disconnected = nodes.items.filter((node) => !node.connected);
-  const notConnected = Math.max(registered - nodes.summary.connected, disconnected.length);
-  const lapsed = nodes.items.filter((node) => node.stale_after !== null && Date.parse(node.stale_after) <= input.now).length;
+  const notConnected = Math.max(total - nodes.summary.connected, disconnected.length);
+  const lapsed = nodes.items.filter((node) => node.stale_after !== null && lapsedAt(node.stale_after, input.now)).length;
   if (notConnected > 0 || lapsed > 0) {
     const since = disconnected
       .map((node) => node.last_seen_at)
@@ -187,5 +195,5 @@ export function deriveFleetState(input: FleetInput): FleetState {
   }
   // Every node is on the target and connected, but a partial page cannot show the stale_after of the nodes it hides.
   if (!complete) return make('unknown', 'neutral', f.unknown.partialPage);
-  return make('active', 'success', f.active.detail(registered));
+  return make('active', 'success', f.active.detail(total));
 }
