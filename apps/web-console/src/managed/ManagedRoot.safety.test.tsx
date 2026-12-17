@@ -1,7 +1,6 @@
-import { act, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryRouter, RouterProvider } from 'react-router';
-import { render } from '@testing-library/react';
 import { ApiError, NoAnswer } from '../api/client';
 import { ManagedEnvProvider, useRequiredManaged } from './ManagedContext';
 import { ManagedRoot } from './ManagedRoot';
@@ -219,6 +218,47 @@ describe('a retry that waits for a visible tab', () => {
     expect(api.getMe).toHaveBeenCalledTimes(3);
     expect(api.getMe.mock.calls[2]).toEqual([{ poll: true }]);
     expect(screen.queryByRole('status')).toBeNull();
+  });
+});
+
+describe('a retry that is pending when the page goes away', () => {
+  /** A page whose second roles read fails with a retryable answer, so a retry (5 s) is armed after the focus refresh. */
+  const armRetry = async () => {
+    let calls = 0;
+    const api = fakeManagedApi({
+      getMe: async () => {
+        calls += 1;
+        if (calls === 2) throw new ApiError(503, 'idp_unavailable', 'x', {}, 5);
+        return meWith('viewer');
+      },
+    });
+    const view = renderManaged('/', api);
+    await screen.findByRole('heading', { name: 'Deployment sets' });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    expect(api.getMe).toHaveBeenCalledTimes(2);
+    return { api, ...view };
+  };
+
+  it('clears its timer on unmount', async () => {
+    const { api, unmount } = await armRetry();
+    unmount();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(120_000)));
+    expect(api.getMe).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('removes its visibility listener on unmount', async () => {
+    const { api, unmount } = await armRetry();
+    // The tab is hidden when the timer fires, so the retry is only marked due and waits for the tab to be shown.
+    const hidden = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    await act(async () => void (await vi.advanceTimersByTimeAsync(5_000)));
+    expect(api.getMe).toHaveBeenCalledTimes(2);
+    unmount();
+    hidden.mockReturnValue('visible');
+    await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
+    expect(api.getMe).toHaveBeenCalledTimes(2);
   });
 });
 

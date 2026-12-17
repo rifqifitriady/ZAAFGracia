@@ -121,6 +121,29 @@ describe('mountConsole: the managed chunk does not load', () => {
     expect(loadManaged).toHaveBeenCalledTimes(2);
   });
 
+  it('shows the failure panel, not a Loading panel for good, when something throws after the look', async () => {
+    const real = await import('./managed/ManagedApi');
+    const context = await import('./managed/ManagedContext');
+    const routes = await import('./managed/managedRoutes');
+    let broken = true;
+    const loadManaged = vi.fn(
+      async (): Promise<ManagedModules> => ({
+        createManagedHttpApi: real.createManagedHttpApi,
+        ManagedEnvProvider: context.ManagedEnvProvider,
+        managedRouting: (pathname) => {
+          if (broken) throw new Error('route table failed');
+          return routes.managedRouting(pathname);
+        },
+      }),
+    );
+    await mount({ fetch: managedAnswer, pathname: '/', loadManaged });
+    expect(await screen.findByRole('alert')).toHaveTextContent('The console could not load: The request failed (code unexpected).');
+    expect(screen.queryByText('Loading the console…')).toBeNull();
+    broken = false;
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('link', { name: 'Sign in with your organisation account' })).toBeInTheDocument();
+  });
+
   it('shows Loading again while Try again is out', async () => {
     let answer!: (response: Response) => void;
     let calls = 0;

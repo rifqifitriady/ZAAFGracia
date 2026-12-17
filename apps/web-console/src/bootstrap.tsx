@@ -82,6 +82,15 @@ export async function mountConsole(container: HTMLElement, deps: BootDeps = {}):
 async function start(root: Root, deps: BootDeps): Promise<void> {
   const retry = () => void start(root, deps);
   root.render(<BootLoading />);
+  try {
+    await boot(root, deps, retry);
+  } catch {
+    // Anything that throws after the look (a route table, a router, the API object) must not leave the loading panel up for good.
+    root.render(<BootFailed message={managedStrings.problems.unknown('unexpected')} onRetry={retry} />);
+  }
+}
+
+async function boot(root: Root, deps: BootDeps, retry: () => void): Promise<void> {
   const found = await discoverMode(deps.fetch);
   if (found.mode === 'unreachable') {
     root.render(<BootFailed message={managedStrings.problems.noAnswer} onRetry={retry} />);
