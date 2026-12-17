@@ -1976,6 +1976,12 @@ mod tests {
         doc["spec"]["plugins"][0]["failure_mode"] = json!("open");
         doc["spec"]["routes"][0]["policy_ids"] = json!([]);
         doc["spec"]["policies"] = json!([]);
+        // A second route that binds no plugin, so owned headers differ per route.
+        let mut plain = doc["spec"]["routes"][0].clone();
+        plain["id"] = json!("plain");
+        plain["hostnames"] = json!(["plain.localhost"]);
+        plain["plugin_ids"] = json!([]);
+        doc["spec"]["routes"].as_array_mut().unwrap().push(plain);
         if let Some(filters) = filters {
             doc["spec"]["routes"][0]["filters"] = filters;
         }
@@ -2077,6 +2083,12 @@ mod tests {
         let snapshot = python_snapshot(None, true);
         let upstream = shaped(&snapshot, None, &[]);
         assert_eq!(values(&upstream, "x-tier"), ["client"]);
+        // Owned headers are those of the matched route, not of the set.
+        assert_eq!(snapshot.python().unwrap().owned_headers(1).len(), 0);
+        let upstream = shaped(&snapshot, Some(1), &[]);
+        assert_eq!(values(&upstream, "x-tier"), ["client"]);
+        let upstream = shaped(&snapshot, Some(0), &[]);
+        assert!(values(&upstream, "x-tier").is_empty());
     }
 
     #[test]

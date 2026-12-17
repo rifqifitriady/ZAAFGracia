@@ -934,6 +934,16 @@ mod tests {
             run.calls.iter().map(|c| c.plugin_id.as_str()).collect()
         }
 
+        /// The row-10 time covers every call it made.
+        fn assert_stage_covers_calls(run: &PluginRun) {
+            let calls: Duration = run.calls.iter().map(|c| c.duration).sum();
+            let stage = run.stage.expect("the route binds a Python plugin");
+            assert!(
+                stage >= calls,
+                "stage {stage:?} is shorter than its calls {calls:?}"
+            );
+        }
+
         fn error_stop(run: &PluginRun) -> Option<(u16, &'static str)> {
             match run.stop {
                 Some(Stop::Error { status, code }) => Some((status, code)),
@@ -1081,6 +1091,27 @@ mod tests {
         }
 
         #[test]
+        fn a_lua_failure_before_the_python_entry_still_reports_the_stage() {
+            let root = Root::new("lua-before");
+            root.broken("broken");
+            let rig = Rig::new(
+                config(
+                    &[&nowhere()],
+                    vec![entry("py-a", 0, "x-a", "open", false)],
+                    &["broken"],
+                    &["broken", "py-a"],
+                    Some(&root),
+                    |_| {},
+                ),
+                Some(&root),
+            );
+            let run = rig.go();
+            assert_eq!(error_stop(&run), Some((500, "plugin_failed")));
+            assert!(run.calls.is_empty(), "the Python entry never ran");
+            assert!(run.stage.is_some(), "the route still binds a Python plugin");
+        }
+
+        #[test]
         #[ignore = "needs ZAAF_INTEROP_PYTHON"]
         fn python_and_lua_entries_run_in_plugin_ids_order() {
             let root = Root::new("order");
@@ -1127,7 +1158,7 @@ mod tests {
                 assert!(run.stop.is_none() && run.plugin_id.is_none());
                 assert!(run.plugin_error.is_none());
                 assert_eq!(run.outcome, Some(PluginOutcome::Applied));
-                assert!(run.stage.is_some());
+                assert_stage_covers_calls(&run);
             }
         }
 
@@ -1235,7 +1266,7 @@ mod tests {
                 assert_eq!(run.plugin_id.as_deref(), Some("py-b"), "{label}");
                 assert_eq!(run.plugin_error, Some(error), "{label}");
                 assert_eq!(called(&run), ["py-a", "py-b"], "{label}");
-                assert!(run.stage.is_some());
+                assert_stage_covers_calls(&run);
                 assert!(
                     c.saw("execute", 150).is_none(),
                     "{label}: the next entry ran"
