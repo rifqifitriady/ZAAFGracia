@@ -359,6 +359,10 @@ test.describe('navigation', () => {
       const nav = page.getByRole('navigation', { name: 'Main navigation' });
       await expandGroups(nav);
       await nav.locator(`a[href="${href}"]`).click();
+      // The address changes first and the page of the new route renders after it: wait for both before looking at the page,
+      // or the page that was there before the click is the one that gets checked.
+      await page.waitForURL((url) => url.pathname === href || url.pathname === `${href}/`);
+      await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
       await expect(page.getByRole('main'), `${label} (${href})`).toBeVisible();
       await expect(page.getByRole('heading', { level: 1 }).first(), `${label} (${href})`).toBeVisible();
       await expect(page.getByText('Page not found.'), `${label} (${href}) lands on Not found`).toHaveCount(0);
