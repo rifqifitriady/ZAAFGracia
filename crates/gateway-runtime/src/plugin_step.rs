@@ -1483,6 +1483,89 @@ mod tests {
 
         #[test]
         #[ignore = "needs ZAAF_INTEROP_PYTHON"]
+        fn a_spent_route_is_bypassed_by_a_fail_open_entry_and_the_circuit_stays_untouched() {
+            let mut a = Server::start();
+            a.set(X_A);
+            let rig = Rig::new(
+                config(
+                    &[a.path()],
+                    vec![entry("py-a", 0, "x-a", "open", false)],
+                    &[],
+                    &["py-a"],
+                    None,
+                    |_| {},
+                ),
+                None,
+            );
+            let spent = Deadline::start(Instant::now() - Duration::from_secs(1), 1);
+            a.forget();
+            // More often than the circuit's threshold of 5.
+            for _ in 0..8 {
+                let run = rig.go_with("/api/x", &[], &spent);
+                assert!(run.stop.is_none(), "a bypass lets the request go on");
+                assert!(run.mutations.is_empty());
+                assert_eq!(
+                    run.outcome,
+                    Some(PluginOutcome::Bypassed {
+                        code: "plugin_timeout"
+                    })
+                );
+                assert_eq!(run.plugin_id.as_deref(), Some("py-a"));
+                assert_eq!(run.plugin_error, Some(PluginError::Timeout));
+            }
+            assert!(a.saw("execute", 200).is_none(), "nothing was sent");
+            assert_eq!(rig.circuit(0), (State::Closed, 0));
+            let run = rig.go();
+            assert_eq!(names(&run), ["x-a"], "the server is still used");
+            assert_eq!(run.outcome, Some(PluginOutcome::Applied));
+        }
+
+        #[test]
+        #[ignore = "needs ZAAF_INTEROP_PYTHON"]
+        fn an_open_circuit_bypasses_a_fail_open_entry_without_calling_the_server() {
+            let mut a = Server::start();
+            let rig = Rig::new(
+                config(
+                    &[a.path()],
+                    vec![entry("py-a", 0, "x-a", "open", false)],
+                    &[],
+                    &["py-a"],
+                    None,
+                    |doc| {
+                        doc["spec"]["plugin_servers"][0]["circuit"]["failure_threshold"] = json!(2)
+                    },
+                ),
+                None,
+            );
+            a.say("mode status INTERNAL");
+            for _ in 0..2 {
+                let run = rig.go();
+                assert_eq!(run.plugin_error, Some(PluginError::GrpcInternal));
+            }
+            assert_eq!(rig.circuit(0), (State::Open, 1));
+            a.forget();
+            for _ in 0..3 {
+                let run = rig.go();
+                assert!(run.stop.is_none(), "a bypass lets the request go on");
+                assert_eq!(
+                    run.outcome,
+                    Some(PluginOutcome::Bypassed {
+                        code: "plugin_unavailable"
+                    })
+                );
+                assert_eq!(run.plugin_id.as_deref(), Some("py-a"));
+                assert_eq!(run.plugin_error, Some(PluginError::Unavailable));
+            }
+            assert!(a.saw("execute", 150).is_none(), "the server was not called");
+            assert_eq!(
+                rig.circuit(0),
+                (State::Open, 1),
+                "a refusal is not fed back"
+            );
+        }
+
+        #[test]
+        #[ignore = "needs ZAAF_INTEROP_PYTHON"]
         fn the_circuit_counts_each_failure_once_and_never_an_uncounted_one() {
             let mut a = Server::start();
             let rig = Rig::new(
