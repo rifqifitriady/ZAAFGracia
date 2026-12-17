@@ -74,6 +74,34 @@ describe('safeLogoutUrl', () => {
   });
 });
 
+describe('control characters and the scheme in any case', () => {
+  const controls = ['\u0000', '\u0008', '\u000b', '\u001f', '\u007f', '\u0085', '\u009f'];
+
+  it.each(controls)('refuses a sign-out address with the character U+%#x inside', (character) => {
+    expect(safeLogoutUrl(`https://idp.example/a${character}b`)).toEqual({ ok: false });
+    expect(safeLogoutUrl(`${character}https://idp.example/`)).toEqual({ ok: false });
+    expect(safeLogoutUrl(`https://idp.example/${character}`)).toEqual({ ok: false });
+  });
+
+  it.each(controls)('refuses a sign-in address with the character U+%#x inside', (character) => {
+    expect(safeLoginUrl(`/auth/login${character}`, ORIGIN)).toBeNull();
+    expect(safeLoginUrl(`/auth${character}/login`, ORIGIN)).toBeNull();
+  });
+
+  it('accepts an upper-case scheme and host for https, and refuses an upper-case script scheme', () => {
+    expect(safeLogoutUrl('HTTPS://IDP.EXAMPLE/logout')).toEqual({ ok: true, url: 'HTTPS://IDP.EXAMPLE/logout' });
+    expect(safeLogoutUrl('JAVASCRIPT:alert(1)')).toEqual({ ok: false });
+    expect(safeLogoutUrl('Data:text/html,x')).toEqual({ ok: false });
+    expect(safeLogoutUrl('HTTP://IDP.EXAMPLE/logout')).toEqual({ ok: false });
+    expect(safeLogoutUrl('HTTP://LOCALHOST:8080/logout')).toEqual({ ok: true, url: 'HTTP://LOCALHOST:8080/logout' });
+  });
+
+  it('does not take an upper-case spelling of the sign-in path or of this origin', () => {
+    expect(safeLoginUrl('/AUTH/LOGIN', ORIGIN)).toBeNull();
+    expect(safeLoginUrl('HTTPS://CONSOLE.EXAMPLE/auth/login', ORIGIN)).toBeNull();
+  });
+});
+
 describe('setHref', () => {
   it('encodes the name as one path segment', () => {
     expect(setHref('payments')).toBe('/sets/payments/');

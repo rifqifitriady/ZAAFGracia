@@ -22,6 +22,20 @@ describe('guardManaged', () => {
     expect(h.onSessionEnded).not.toHaveBeenCalled();
   });
 
+  it('says whether the call that got the 403 was a background read', async () => {
+    const h = hooks();
+    const api = guardManaged(fakeManagedApi({ getPolicy: async () => Promise.reject(new ApiError(403, 'forbidden', 'x', {})), listAudit: async () => Promise.reject(new ApiError(403, 'forbidden', 'x', {})) }), h);
+    await expect(api.getPolicy('s', { poll: true })).rejects.toBeDefined();
+    expect(h.onForbidden).toHaveBeenLastCalledWith({ poll: true });
+    await expect(api.getPolicy('s')).rejects.toBeDefined();
+    expect(h.onForbidden).toHaveBeenLastCalledWith({ poll: false });
+    // The paging or query object is not the options: only `poll: true` in the last argument counts.
+    await expect(api.listAudit({ limit: 5 })).rejects.toBeDefined();
+    expect(h.onForbidden).toHaveBeenLastCalledWith({ poll: false });
+    await expect(api.listAudit({ limit: 5 }, { poll: true })).rejects.toBeDefined();
+    expect(h.onForbidden).toHaveBeenLastCalledWith({ poll: true });
+  });
+
   it('does nothing for other failures, and passes arguments and results through', async () => {
     const h = hooks();
     const base = fakeManagedApi({ listNodes: async () => Promise.reject(new NoAnswer()) });

@@ -162,6 +162,8 @@ describe('session lifecycle', () => {
     down = true;
     blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
     await waitFor(() => expect(api.getMe).toHaveBeenCalledTimes(2));
+    // The refresh has failed and its state is applied before "nothing happened" is asserted.
+    await screen.findByRole('status');
     expect(screen.queryByRole('heading', { name: 'Your session ended' })).toBeNull();
     expect(screen.getByRole('heading', { name: 'Deployment sets' })).toBeVisible();
   });

@@ -5,6 +5,7 @@ import { gatewayRoutes } from '../pages/gateways/routes';
 import { NotFoundPage } from '../pages/NotFoundPage';
 import { PlannedPage } from '../pages/PlannedPage';
 import { plannedItems } from '../shell/nav';
+import { basenameFor, setNameOf } from './discovery';
 import { useManagedEnv } from './ManagedContext';
 import { ManagedRoot } from './ManagedRoot';
 
@@ -49,4 +50,17 @@ export function setRoutes(setName: string): RouteObject[] {
       ],
     },
   ];
+}
+
+/**
+ * The route table and the router basename for the page at `pathname`: the one place that derives them, used
+ * by the browser start-up and by the test renderer. `/sets/<name>` is the basename inside a set. A set
+ * segment that cannot be decoded (`/sets/%E0`) is still a set URL: it gets the set routes, so the page says
+ * "not found" instead of showing the set list under a basename that no URL matches.
+ */
+export function managedRouting(pathname: string): { routes: RouteObject[]; basename: string } {
+  const basename = basenameFor(pathname);
+  if (basename === '') return { routes: rootRoutes(), basename };
+  const name = setNameOf(basename) ?? basename.slice('/sets/'.length);
+  return { routes: setRoutes(name), basename };
 }

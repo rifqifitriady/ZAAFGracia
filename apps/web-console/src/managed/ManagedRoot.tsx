@@ -20,7 +20,7 @@ import type { ReadOptions } from './ManagedApi';
 import { describeProblem, isRetryable, isSessionEnded } from './managedErrors';
 import { rootNavigation, setNavigation } from './managedNav';
 import { LOGIN_PATH, safeLoginUrl, safeLogoutUrl, setHref } from './safeUrl';
-import { UntrustedText } from './untrusted';
+import { cleanText, UntrustedText } from './untrusted';
 import type { ManagedRole, ManagedSession, Me, SetSummary } from './types';
 import styles from './Managed.module.css';
 
@@ -138,13 +138,33 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
     const asked = accessError instanceof ApiError && accessError.retryAfter !== null ? accessError.retryAfter * 1000 : 0;
     const backoff = ACCESS_RETRY_BASE_MS * 2 ** Math.min(Math.max(accessFailures.get() - 1, 0), 4);
     const wait = Math.min(Math.max(asked, backoff), ACCESS_RETRY_MAX_MS);
-    const timer = setTimeout(() => void refreshAccess({ poll: true }), wait);
-    return () => clearTimeout(timer);
+    // Like every poll, the retry waits for a visible tab: a hidden tab tries once it is shown again.
+    let due = false;
+    const fire = () => {
+      if (document.visibilityState === 'hidden') due = true;
+      else void refreshAccess({ poll: true });
+    };
+    const onVisible = () => {
+      if (due && document.visibilityState === 'visible') {
+        due = false;
+        void refreshAccess({ poll: true });
+      }
+    };
+    const timer = setTimeout(fire, wait);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [accessError, ended, refreshAccess, accessFailures]);
 
-  const onForbidden = useCallback(() => {
-    if (Date.now() - lastRefetch.get() > FORBIDDEN_REFETCH_GAP_MS) void refreshAccess();
-  }, [refreshAccess, lastRefetch]);
+  const onForbidden = useCallback(
+    ({ poll }: { poll: boolean }) => {
+      // A 403 that answered a background read is followed by a background read: the refetch must not count as activity.
+      if (Date.now() - lastRefetch.get() > FORBIDDEN_REFETCH_GAP_MS) void refreshAccess(poll ? { poll: true } : undefined);
+    },
+    [refreshAccess, lastRefetch],
+  );
   const onSessionEnded = useCallback(() => setEnded(true), []);
   const guarded = useMemo(() => guardManaged(env.api, { onSessionEnded, onForbidden }), [env.api, onSessionEnded, onForbidden]);
 
@@ -192,7 +212,7 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
     return (
       <AuthLayout note={t.signIn.panelNote}>
         <div className={authStyles.card} aria-busy="true">
-          <h1 className={authStyles.title}>{strings.local.checkingTitle}</h1>
+          <h1 className={authStyles.title}>{t.signIn.bootTitle}</h1>
           <p role="status" className={authStyles.intro}>
             {t.signIn.checking}
           </p>
@@ -204,7 +224,7 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
   if (mode.kind === 'failed') return <FailedPage message={mode.message} onRetry={retry} />;
 
   const selected = setName === null ? null : (mode.sets.find((s) => s.name === setName) ?? null);
-  if (setName !== null && !selected) return <SetNotFoundPage name={setName} />;
+  if (setName !== null && !selected) return ended ? <SessionEndedPanel /> : <SetNotFoundPage name={setName} />;
   const role: ManagedRole | null = selected ? roleOn(mode.me, selected.id) : mode.me.global_role;
 
   const value: ManagedSessionValue = {
@@ -234,7 +254,7 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
             header={(onOpenMenu) => <ManagedHeader value={value} onOpenMenu={onOpenMenu} signingOut={signingOut} />}
             banners={
               <>
-                {accessError !== null && <AccessStaleBanner onRefresh={() => void refreshAccess()} />}
+                {accessError !== null && <AccessStaleBanner error={accessError} onRefresh={() => void refreshAccess()} />}
                 {signOutFailed && (
                   <p role="alert" className={styles.problem}>
                     {t.signIn.signOutFailed}
@@ -249,10 +269,12 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
   );
 }
 
-function AccessStaleBanner({ onRefresh }: { onRefresh: () => void }) {
+function AccessStaleBanner({ error, onRefresh }: { error: unknown; onRefresh: () => void }) {
+  // The identity provider being down has its own sentence (spec section 6.6); the page stays and the roles are retried.
+  const idpDown = error instanceof ApiError && error.code === 'idp_unavailable';
   return (
     <div role="status" className={styles.banner}>
-      <span>{t.shell.accessStale}</span>
+      <span>{idpDown ? t.problems.idp_unavailable : t.shell.accessStale}</span>
       <Button variant="secondary" onPress={onRefresh}>
         {t.shell.refreshAccess}
       </Button>
@@ -323,7 +345,8 @@ function SetNotFoundPage({ name }: { name: string }) {
     <AuthLayout note={t.signIn.panelNote}>
       <div className={authStyles.card}>
         <h1 className={authStyles.title}>{t.shell.setNotFoundTitle}</h1>
-        <p className={authStyles.intro}>{t.shell.setNotFound(name)}</p>
+        {/* The name came from the address bar: control and bidirectional characters are replaced, and it is cut. */}
+        <p className={authStyles.intro}>{t.shell.setNotFound([...cleanText(name)].slice(0, 100).join(''))}</p>
         <a className={styles.signInLink} href="/">
           {t.shell.backToSets}
         </a>

@@ -3,27 +3,59 @@ import { createRoot, type Root } from 'react-dom/client';
 import { createBrowserRouter, RouterProvider } from 'react-router';
 import { ApiProvider } from './api/ApiContext';
 import { createHttpConsoleApi } from './api/client';
-import { basenameFor, discoverMode, setNameOf } from './managed/discovery';
+import { discoverMode } from './managed/discovery';
 import { managedStrings } from './i18n/managed';
 import { AuthLayout } from './local/AuthLayout';
 import authStyles from './local/AuthPage.module.css';
 import { appRoutes } from './routes';
 import { Button } from './ui/Button';
 
+/** What the managed console needs, loaded together from its own chunk. */
+export interface ManagedModules {
+  createManagedHttpApi: typeof import('./managed/ManagedApi').createManagedHttpApi;
+  ManagedEnvProvider: typeof import('./managed/ManagedContext').ManagedEnvProvider;
+  managedRouting: typeof import('./managed/managedRoutes').managedRouting;
+}
+
 export interface BootDeps {
   fetch?: typeof fetch;
   pathname?: string;
   assign?: (url: string) => void;
+  /** Loads the managed chunk; tests replace it. Called only when the managed console server answers. */
+  loadManaged?: () => Promise<ManagedModules>;
 }
 
-function BootFailed({ onRetry }: { onRetry: () => void }) {
+async function loadManagedChunk(): Promise<ManagedModules> {
+  const [api, context, routes] = await Promise.all([
+    import('./managed/ManagedApi'),
+    import('./managed/ManagedContext'),
+    import('./managed/managedRoutes'),
+  ]);
+  return { createManagedHttpApi: api.createManagedHttpApi, ManagedEnvProvider: context.ManagedEnvProvider, managedRouting: routes.managedRouting };
+}
+
+function BootLoading() {
+  const t = managedStrings.signIn;
+  return (
+    <AuthLayout note={t.bootNote}>
+      <div className={authStyles.card} aria-busy="true">
+        <h1 className={authStyles.title}>{t.bootTitle}</h1>
+        <p role="status" className={authStyles.intro}>
+          {t.checking}
+        </p>
+      </div>
+    </AuthLayout>
+  );
+}
+
+function BootFailed({ message, onRetry }: { message: string; onRetry: () => void }) {
   const t = managedStrings.signIn;
   return (
     <AuthLayout note={t.bootNote}>
       <div className={authStyles.card}>
         <h1 className={authStyles.title}>{t.failedTitle}</h1>
         <p role="alert" className={authStyles.error}>
-          {t.loadFailed(managedStrings.problems.noAnswer)}
+          {t.loadFailed(message)}
         </p>
         <Button variant="primary" onPress={onRetry}>
           {t.retry}
@@ -36,8 +68,10 @@ function BootFailed({ onRetry }: { onRetry: () => void }) {
 /**
  * Starts the console. One look at `GET /api/auth/session` says whether the managed console server is behind
  * this origin; if so the router gets `/sets/<name>` as its basename and the managed routes. Otherwise it is
- * the local console or example mode, exactly as before. When the look gets no usable answer (no network, a
- * server error, a busy answer) the page says so and offers Try again: it never guesses a console.
+ * the local console or example mode, exactly as before. While the look is out the page says it is loading.
+ * When it gets no usable answer (no network, a server error, a busy answer), or the managed chunk cannot be
+ * loaded, the page says so and offers Try again: it never guesses a console and never stays blank, so this
+ * promise does not reject.
  */
 export async function mountConsole(container: HTMLElement, deps: BootDeps = {}): Promise<Root> {
   const root = createRoot(container);
@@ -46,34 +80,37 @@ export async function mountConsole(container: HTMLElement, deps: BootDeps = {}):
 }
 
 async function start(root: Root, deps: BootDeps): Promise<void> {
+  const retry = () => void start(root, deps);
+  root.render(<BootLoading />);
   const found = await discoverMode(deps.fetch);
   if (found.mode === 'unreachable') {
-    root.render(<BootFailed onRetry={() => void start(root, deps)} />);
+    root.render(<BootFailed message={managedStrings.problems.noAnswer} onRetry={retry} />);
     return;
   }
   if (found.mode === 'managed') {
-    // The managed console is its own chunk: local and example mode never download it.
-    const [{ createManagedHttpApi }, { ManagedEnvProvider }, { rootRoutes, setRoutes }] = await Promise.all([
-      import('./managed/ManagedApi'),
-      import('./managed/ManagedContext'),
-      import('./managed/managedRoutes'),
-    ]);
-    const basename = basenameFor(deps.pathname ?? window.location.pathname);
-    const name = setNameOf(basename);
-    const router = createBrowserRouter(name === null ? rootRoutes() : setRoutes(name), { basename });
-    const env = { api: createManagedHttpApi(deps.fetch), assign: deps.assign ?? ((url: string) => window.location.assign(url)) };
+    let modules: ManagedModules;
+    try {
+      // The managed console is its own chunk: local and example mode never download it.
+      modules = await (deps.loadManaged ?? loadManagedChunk)();
+    } catch {
+      root.render(<BootFailed message={managedStrings.signIn.chunkFailed} onRetry={retry} />);
+      return;
+    }
+    const { routes, basename } = modules.managedRouting(deps.pathname ?? window.location.pathname);
+    const router = createBrowserRouter(routes, { basename });
+    const env = { api: modules.createManagedHttpApi(deps.fetch), assign: deps.assign ?? ((url: string) => window.location.assign(url)) };
     root.render(
       <StrictMode>
-        <ManagedEnvProvider env={env}>
+        <modules.ManagedEnvProvider env={env}>
           <RouterProvider router={router} />
-        </ManagedEnvProvider>
+        </modules.ManagedEnvProvider>
       </StrictMode>,
     );
     return;
   }
   root.render(
     <StrictMode>
-      <ApiProvider api={createHttpConsoleApi()}>
+      <ApiProvider api={createHttpConsoleApi(deps.fetch)}>
         <RouterProvider router={createBrowserRouter(appRoutes)} />
       </ApiProvider>
     </StrictMode>,

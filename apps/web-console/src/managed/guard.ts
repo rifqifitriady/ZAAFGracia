@@ -1,13 +1,22 @@
 import { ApiError } from '../api/client';
-import type { ManagedApi } from './ManagedApi';
+import type { ManagedApi, ReadOptions } from './ManagedApi';
 import { isSessionEnded } from './managedErrors';
 
 export interface GuardHooks {
   /** The console server answered 401: the session is gone. */
   onSessionEnded: () => void;
-  /** The control plane answered 403: the role may have changed, refetch `/me`. */
-  onForbidden: () => void;
+  /**
+   * The control plane answered 403: the role may have changed, refetch `/me`. `poll` says the failing call was
+   * a background read, so the refetch must carry the poll mark too (it must not restart the idle timer).
+   */
+  onForbidden: (call: { poll: boolean }) => void;
 }
+
+/** The read options are the last argument of every call; `poll: true` there marks a background read. */
+const isPoll = (args: unknown[]): boolean => {
+  const last = args[args.length - 1];
+  return typeof last === 'object' && last !== null && (last as ReadOptions).poll === true;
+};
 
 /**
  * Wraps every call that needs a session. Only a 401 from the console server ends the session; a 403
@@ -22,7 +31,7 @@ export function guardManaged(api: ManagedApi, hooks: GuardHooks): ManagedApi {
         return await call(...args);
       } catch (error) {
         if (isSessionEnded(error)) hooks.onSessionEnded();
-        else if (error instanceof ApiError && error.status === 403) hooks.onForbidden();
+        else if (error instanceof ApiError && error.status === 403) hooks.onForbidden({ poll: isPoll(args) });
         throw error;
       }
     };

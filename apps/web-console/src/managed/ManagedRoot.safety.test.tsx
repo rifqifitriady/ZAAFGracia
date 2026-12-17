@@ -1,6 +1,10 @@
 import { act, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createMemoryRouter, RouterProvider } from 'react-router';
+import { render } from '@testing-library/react';
 import { ApiError, NoAnswer } from '../api/client';
+import { ManagedEnvProvider, useRequiredManaged } from './ManagedContext';
+import { ManagedRoot } from './ManagedRoot';
 import { fakeManagedApi, meWith } from '../test/fakeManagedApi';
 import { renderManaged } from '../test/renderManaged';
 import { ACCESS_REFETCH_AFTER_MS, loginHref } from './ManagedRoot';
@@ -143,7 +147,7 @@ describe('an identity provider that is down', () => {
     blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
     await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
     expect(api.getMe).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole('status')).toHaveTextContent('Your access information may be out of date. Retrying…');
+    expect(screen.getByRole('status')).toHaveTextContent('Your identity provider is not reachable. You stay signed in until your access expires.');
     expect(screen.queryByRole('heading', { name: 'Your session ended' })).toBeNull();
     expect(screen.getByRole('heading', { name: 'Deployment sets' })).toBeVisible();
 
@@ -190,3 +194,91 @@ describe('an identity provider that is down', () => {
     expect(api.getMe.mock.calls[2]).toEqual([]);
   });
 });
+
+describe('a retry that waits for a visible tab', () => {
+  it('does not fire while the tab is hidden, and fires once, marked as a poll, when it is shown again', async () => {
+    let calls = 0;
+    const api = fakeManagedApi({
+      getMe: async () => {
+        calls += 1;
+        if (calls === 2) throw new ApiError(503, 'idp_unavailable', 'x', {}, 5);
+        return meWith('viewer');
+      },
+    });
+    renderManaged('/', api);
+    await screen.findByRole('heading', { name: 'Deployment sets' });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    expect(api.getMe).toHaveBeenCalledTimes(2);
+    const hidden = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    await act(async () => void (await vi.advanceTimersByTimeAsync(60_000)));
+    expect(api.getMe).toHaveBeenCalledTimes(2);
+    hidden.mockReturnValue('visible');
+    await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
+    expect(api.getMe).toHaveBeenCalledTimes(3);
+    expect(api.getMe.mock.calls[2]).toEqual([{ poll: true }]);
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+});
+
+describe('a 403 after a read', () => {
+  /** A page inside the managed root that makes one guarded read, the way a polling panel will. */
+  const renderProbe = (options: { poll?: boolean }) => {
+    const api = fakeManagedApi({ getPolicy: async () => Promise.reject(new ApiError(403, 'forbidden', 'x', {})) });
+    function Probe() {
+      const session = useRequiredManaged();
+      return (
+        <button type="button" onClick={() => void session.api.getPolicy('s', options.poll ? { poll: true } : undefined).catch(() => undefined)}>
+          read
+        </button>
+      );
+    }
+    const router = createMemoryRouter([{ element: <ManagedRoot env={{ api, assign: () => undefined }} setName={null} />, children: [{ index: true, element: <Probe /> }] }]);
+    render(
+      <ManagedEnvProvider env={{ api, assign: () => undefined }}>
+        <RouterProvider router={router} />
+      </ManagedEnvProvider>,
+    );
+    return api;
+  };
+
+  it('refetches the roles as a poll when a poll got it, so it never restarts the idle timer', async () => {
+    const api = renderProbe({ poll: true });
+    (await screen.findByRole('button', { name: 'read' })).click();
+    await waitFor(() => expect(api.getMe).toHaveBeenCalledTimes(2));
+    expect(api.getMe.mock.calls[1]).toEqual([{ poll: true }]);
+    expect(api.listSets.mock.calls[1]).toEqual([{ poll: true }]);
+  });
+
+  it('refetches the roles as the user\'s own read when the user got it', async () => {
+    const api = renderProbe({});
+    (await screen.findByRole('button', { name: 'read' })).click();
+    await waitFor(() => expect(api.getMe).toHaveBeenCalledTimes(2));
+    expect(api.getMe.mock.calls[1]).toEqual([]);
+  });
+});
+
+describe('a set that is not visible', () => {
+  it('shows the session-ended panel when the session ends behind the not-found page', async () => {
+    let expired = false;
+    const api = fakeManagedApi({
+      getMe: async () => {
+        if (expired) throw new ApiError(401, 'session_expired', 'x', { code: 'session_expired' });
+        return meWith('viewer');
+      },
+    });
+    renderManaged('/sets/nope/', api);
+    await screen.findByRole('heading', { name: 'Deployment set not found' });
+    expired = true;
+    blurAndFocusAfter(ACCESS_REFETCH_AFTER_MS);
+    expect(await screen.findByRole('heading', { name: 'Your session ended' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Deployment set not found' })).toBeNull();
+  });
+
+  it('shows a name from the address without its control and bidirectional characters', async () => {
+    renderManaged('/sets/a%E2%80%AEb%00c/', fakeManagedApi());
+    expect(await screen.findByText(/There is no deployment set named/)).toHaveTextContent('There is no deployment set named "a\ufffdb\ufffdc" that you can see.');
+  });
+});
+
