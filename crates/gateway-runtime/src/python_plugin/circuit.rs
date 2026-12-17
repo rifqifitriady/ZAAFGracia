@@ -75,7 +75,10 @@ impl Circuit {
         self.state == State::Closed
     }
 
-    /// A call the server answered without a counted failure.
+    /// A call that succeeded. Only a successful call reaches here: a refused,
+    /// overloaded or invalid-output call neither counts nor resets, and
+    /// nothing is reported for a local refusal, a panicked or a cancelled
+    /// task. Resets the consecutive failure count while the circuit is closed.
     pub fn record_success(&mut self) {
         if self.state == State::Closed {
             self.failures = 0;

@@ -38,7 +38,7 @@ pub fn unavailable_capabilities(config: &CompiledConfig) -> Vec<Problem> {
         .collect()
 }
 
-fn is_bound(config: &CompiledConfig, plugin_id: &str) -> bool {
+pub(crate) fn is_bound(config: &CompiledConfig, plugin_id: &str) -> bool {
     config
         .routes
         .iter()

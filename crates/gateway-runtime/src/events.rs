@@ -137,7 +137,7 @@ pub trait Telemetry: Send + Sync {
     /// `internal`). A `busy` answer is not a reload that ran and is never
     /// reported here.
     fn reload_result(&self, _result: &'static str) {}
-    /// Per-config state of `kind` (`rate_limit`, `jwks`, `lua_pool`) with
+    /// Per-config state of `kind` (`rate_limit`, `jwks`, `lua_pool`, `plugin_server`) with
     /// this id was reset by a reload.
     fn state_reset(&self, _kind: &'static str, _id: &str) {}
     /// Every request pinned to `generation` has finished.

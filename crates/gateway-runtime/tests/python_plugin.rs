@@ -14,7 +14,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
-use gateway_config::{CompiledPluginServer, CompiledPythonPlugin, FailureMode};
+use gateway_config::{
+    CompileContext, CompiledConfig, CompiledPluginServer, CompiledPythonPlugin, FailureMode,
+    compile_config, parse_config,
+};
+use gateway_runtime::PythonSet;
 use gateway_runtime::python_plugin::circuit::State;
 use gateway_runtime::python_plugin::client::{PythonPluginClient, VerifyError};
 use gateway_runtime::python_plugin::describe::Bound;
@@ -27,7 +31,7 @@ use gateway_runtime::python_plugin::plugin_proto::{
 use gateway_runtime::python_plugin::request::build_request;
 use gateway_runtime::python_plugin::socket;
 use hyper_util::rt::TokioIo;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::net::UnixStream;
 use tonic::codegen::http::Uri;
 use tonic::transport::{Channel, Endpoint};
@@ -968,4 +972,204 @@ async fn an_uncounted_failure_between_counted_ones_does_not_reset_the_count() {
         "grpc_internal"
     );
     assert_eq!(client.status().circuit, State::Open);
+}
+
+/// `gateway-python.json` with the `enrich` server on the fake's socket.
+fn config_for(fake: &Fake, tweak: impl FnOnce(&mut Value)) -> CompiledConfig {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/standalone/gateway-python.json"
+    );
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    doc["spec"]["plugin_servers"][0]["socket_path"] = json!(fake.socket.to_str().unwrap());
+    tweak(&mut doc);
+    let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+    compile_config(native, &CompileContext::standalone()).unwrap()
+}
+
+/// The prepare calls block, so they run off the test's async runtime.
+async fn prepare(
+    config: CompiledConfig,
+    previous: Option<std::sync::Arc<PythonSet>>,
+) -> Result<(Option<PythonSet>, Vec<gateway_runtime::PythonReset>), gateway_config::Problem> {
+    tokio::task::spawn_blocking(move || PythonSet::prepare(&config, previous.as_deref()))
+        .await
+        .unwrap()
+}
+
+const SCHEMA: &str =
+    r#"add-header={"type":"object","required":["value"],"properties":{"value":{"type":"string"}}}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn prepare_verifies_the_bound_entries_against_the_server() {
+    let fake = Fake::start(&["--plugin", SCHEMA, "--plugin", "tier"]);
+    let (set, resets) = prepare(config_for(&fake, |_| {}), None).await.unwrap();
+    let set = set.unwrap();
+    assert!(resets.is_empty());
+    assert!(set.step("add-gateway-header").is_some() && set.step("tier-enrich").is_some());
+    assert_eq!(set.status()[0].state, "connected");
+    assert_eq!(
+        set.owned_headers(0),
+        ["x-gateway".to_string(), "x-tier".to_string()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn a_missing_plugin_and_a_refused_config_are_plugin_invalid() {
+    // `add-header` (bound by the fail-closed entry 0) is not loaded.
+    let fake = Fake::start(&["--plugin", "tier"]);
+    let problem = prepare(config_for(&fake, |_| {}), None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        (problem.code, problem.pointer.as_str()),
+        ("PLUGIN_INVALID", "/spec/plugins/0/plugin")
+    );
+    // `tier` (the fail-open entry 1) missing only warns.
+    let fake = Fake::start(&["--plugin", SCHEMA]);
+    let (set, _) = prepare(config_for(&fake, |_| {}), None).await.unwrap();
+    assert!(set.is_some());
+    let fake = Fake::start(&["--plugin", SCHEMA, "--plugin", "tier"]);
+    let bad = config_for(&fake, |doc| {
+        doc["spec"]["plugins"][0]["config"] = json!({ "value": 7 });
+    });
+    let problem = prepare(bad, None).await.err().unwrap();
+    assert_eq!(
+        (problem.code, problem.pointer.as_str()),
+        // The pointer names the value the schema refused (spec section 9.6).
+        ("PLUGIN_INVALID", "/spec/plugins/0/config/value")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn an_unchanged_server_is_carried_over_without_a_new_handshake_and_a_changed_one_is_reset() {
+    let fake = Fake::start(&["--plugin", SCHEMA, "--plugin", "tier"]);
+    let (first, _) = prepare(config_for(&fake, |_| {}), None).await.unwrap();
+    let first = std::sync::Arc::new(first.unwrap());
+    assert!(fake.sees("describe", 2000));
+    // Same server definition, one binding's config changed: the client and
+    // its connection are reused, and no new `Describe` is sent.
+    let changed_config = config_for(&fake, |doc| {
+        doc["spec"]["plugins"][0]["config"] = json!({ "value": "other" });
+    });
+    let (second, resets) = prepare(changed_config, Some(first.clone())).await.unwrap();
+    let second = second.unwrap();
+    assert!(resets.is_empty());
+    assert!(std::sync::Arc::ptr_eq(
+        &first.step("tier-enrich").unwrap().client,
+        &second.step("tier-enrich").unwrap().client
+    ));
+    assert_eq!(
+        second
+            .step("add-gateway-header")
+            .unwrap()
+            .binding
+            .config_json,
+        br#"{"value":"other"}"#
+    );
+    assert!(!fake.sees("describe", 300));
+    // A changed server definition gets a new client and is reported.
+    let second = std::sync::Arc::new(second);
+    let changed_server = config_for(&fake, |doc| {
+        doc["spec"]["plugin_servers"][0]["max_in_flight"] = json!(32);
+    });
+    let (third, resets) = prepare(changed_server, Some(second.clone())).await.unwrap();
+    assert_eq!(
+        resets,
+        [gateway_runtime::PythonReset {
+            server: "enrich".into()
+        }]
+    );
+    assert!(!std::sync::Arc::ptr_eq(
+        &second.step("tier-enrich").unwrap().client,
+        &third.unwrap().step("tier-enrich").unwrap().client
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn a_server_that_is_down_at_reload_is_fine_when_it_is_unchanged() {
+    let mut fake = Fake::start(&["--plugin", SCHEMA, "--plugin", "tier"]);
+    let (first, _) = prepare(config_for(&fake, |_| {}), None).await.unwrap();
+    let first = std::sync::Arc::new(first.unwrap());
+    fake.kill();
+    assert!(until(5, || !first.status()[0].up).await);
+    let (second, resets) = prepare(config_for(&fake, |_| {}), Some(first.clone()))
+        .await
+        .unwrap();
+    assert!(second.is_some() && resets.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn a_server_no_route_binds_any_more_is_dropped_with_its_client() {
+    let fake = Fake::start(&["--plugin", SCHEMA, "--plugin", "tier"]);
+    let (first, _) = prepare(config_for(&fake, |_| {}), None).await.unwrap();
+    let first = std::sync::Arc::new(first.unwrap());
+    let client = std::sync::Arc::clone(&first.step("tier-enrich").unwrap().client);
+    let unbound = config_for(&fake, |doc| {
+        doc["spec"]["routes"][0]["plugin_ids"] = json!([]);
+    });
+    let (second, resets) = prepare(unbound, Some(first.clone())).await.unwrap();
+    assert!(second.is_none() && resets.is_empty());
+    // Once the old generation lets go, nothing else holds the client.
+    drop(first);
+    assert_eq!(std::sync::Arc::strong_count(&client), 1);
+}
+
+/// A configuration that binds only the fail-open entry, with the server's
+/// socket pointing nowhere: it prepares (with a warning) without any server.
+fn open_only_config(tweak: impl FnOnce(&mut Value)) -> CompiledConfig {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/standalone/gateway-python.json"
+    );
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    doc["spec"]["plugin_servers"][0]["socket_path"] = json!("/tmp/zaaf-py-absent/enrich.sock");
+    doc["spec"]["routes"][0]["plugin_ids"] = json!(["tier-enrich"]);
+    tweak(&mut doc);
+    let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+    compile_config(native, &CompileContext::standalone()).unwrap()
+}
+
+#[test]
+fn a_generation_carries_the_python_set_and_reports_a_changed_server() {
+    use gateway_runtime::{Snapshot, prepare_generation};
+    let dir = std::path::Path::new(".");
+    let first = Snapshot::prepare(open_only_config(|_| {}), 1).unwrap();
+    let (set, _) = PythonSet::prepare(first.config(), None).unwrap();
+    let first = std::sync::Arc::new(first.with_python(set.map(std::sync::Arc::new)));
+    assert!(first.python().is_some());
+    // The same definition: one client, no reset.
+    let same = prepare_generation(open_only_config(|_| {}), 2, dir, &first).unwrap();
+    assert!(same.resets.iter().all(|r| r.kind != "plugin_server"));
+    let carried = &same.generation.snapshot;
+    assert!(std::sync::Arc::ptr_eq(
+        &first.python().unwrap().step("tier-enrich").unwrap().client,
+        &carried
+            .python()
+            .unwrap()
+            .step("tier-enrich")
+            .unwrap()
+            .client
+    ));
+    // A changed definition: a new client and a `plugin_server` reset.
+    let changed = prepare_generation(
+        open_only_config(|doc| doc["spec"]["plugin_servers"][0]["max_in_flight"] = json!(32)),
+        3,
+        dir,
+        &first,
+    )
+    .unwrap();
+    let resets: Vec<_> = changed
+        .resets
+        .iter()
+        .filter(|r| r.kind == "plugin_server")
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_eq!(resets, ["enrich"]);
 }

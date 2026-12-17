@@ -15,6 +15,7 @@ use serde_json::json;
 
 use crate::events::{Level, Telemetry, emit};
 use crate::plugin_step::PluginSet;
+use crate::python_set::PythonSet;
 use crate::snapshot::Snapshot;
 
 /// Retired generations kept without a drain deadline.
@@ -42,9 +43,9 @@ impl Generation {
 /// Per-config state a reload replaced instead of carrying it over (V6b, E3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reset {
-    /// `rate_limit`, `jwks`, `lua_pool` or `upstream_health`.
+    /// `rate_limit`, `jwks`, `lua_pool`, `plugin_server` or `upstream_health`.
     pub kind: &'static str,
-    /// The policy id, `lua_executor`, or the backend id.
+    /// The policy id, `lua_executor`, the plugin server id, or the backend id.
     pub id: String,
     /// The endpoint's configured address; `upstream_health` only.
     pub endpoint: Option<String>,
@@ -62,7 +63,10 @@ pub struct Prepared {
 /// (V6b). The Lua executor is shared when the bundle list and the executor
 /// configuration are unchanged; otherwise a new one starts and a `lua_pool`
 /// reset is reported. Endpoint health state is carried over by endpoint key
-/// (E3); a replaced one is an upstream_health reset.
+/// (E3); a replaced one is an upstream_health reset. A Python plugin server
+/// whose definition is unchanged keeps its client (connection and circuit
+/// state) and skips the handshake; a changed one gets a new client and a
+/// `plugin_server` reset, and a removed one is dropped.
 pub fn prepare_generation(
     config: CompiledConfig,
     generation: u64,
@@ -71,9 +75,12 @@ pub fn prepare_generation(
 ) -> Result<Prepared, Problem> {
     let (plugins, lua_replaced) =
         PluginSet::prepare_after(&config, config_dir, previous.plugins())?;
+    let (python, python_resets) = PythonSet::prepare(&config, previous.python())?;
     let (snapshot, policy_resets, health_resets) =
         Snapshot::prepare_after(config, generation, previous)?;
-    let snapshot = snapshot.with_plugins(plugins.map(Arc::new));
+    let snapshot = snapshot
+        .with_plugins(plugins.map(Arc::new))
+        .with_python(python.map(Arc::new));
     let mut resets: Vec<Reset> = policy_resets
         .into_iter()
         .map(|r| Reset {
@@ -89,6 +96,11 @@ pub fn prepare_generation(
             endpoint: None,
         });
     }
+    resets.extend(python_resets.into_iter().map(|r| Reset {
+        kind: "plugin_server",
+        id: r.server,
+        endpoint: None,
+    }));
     resets.extend(health_resets.into_iter().map(|r| Reset {
         kind: "upstream_health",
         id: r.backend,

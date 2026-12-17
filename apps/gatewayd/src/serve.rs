@@ -10,10 +10,10 @@ use gateway_distribution::client;
 use gateway_runtime::{
     ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, GatewayTelemetry, Generation,
     GenerationTracker, HealthProbes, JwksRefreshers, Level, Loaded, PLUGIN_UNAVAILABLE,
-    PREPARE_TIMEOUT, PluginSet, Reloader, ReloaderParts, ServerHooks, Snapshot, SnapshotStore,
-    TLS_UNAVAILABLE, build_server, emit_lifecycle, install_pingora_log, install_sink, listener_tls,
-    prepare_generation, run_args, set_level, spawn_janitor, startup_warnings,
-    unavailable_capabilities,
+    PREPARE_TIMEOUT, PluginSet, PythonSet, Reloader, ReloaderParts, ServerHooks, Snapshot,
+    SnapshotStore, TLS_UNAVAILABLE, build_server, emit_lifecycle, install_pingora_log,
+    install_sink, listener_tls, prepare_generation, run_args, set_level, spawn_janitor,
+    startup_warnings, unavailable_capabilities,
 };
 use gateway_telemetry::{Metrics, MetricsServer};
 use pingora::listeners::tls::TlsSettings;
@@ -378,7 +378,7 @@ impl FirstGeneration {
 
 /// The startup steps before any socket is handed to Pingora, in order:
 /// `listener_tls`, `PluginSet::prepare` (plugin roots resolve against
-/// `config_dir`), the panic hook, `probe_listeners`, `Snapshot::prepare`.
+/// `config_dir`), `PythonSet::prepare`, the panic hook, `probe_listeners`, `Snapshot::prepare`.
 /// Standalone `serve` and the first managed snapshot share it.
 pub(crate) fn prepare_first(
     config: CompiledConfig,
@@ -389,6 +389,10 @@ pub(crate) fn prepare_first(
     // Plugin bundles are read and compiled, and the Lua executor started,
     // before any socket is bound.
     let plugins = PluginSet::prepare(&config, config_dir)?.map(Arc::new);
+    // The same for Python plugin servers: an unreachable or mismatched server
+    // refuses the start (exit 3 / 1) before any socket is bound.
+    let (python, _) = PythonSet::prepare(&config, None)?;
+    let python = python.map(Arc::new);
     install_panic_hook();
     // Fail fast with a clear error if a listener address cannot be bound.
     // Every probe socket stays open until all listeners are checked, so
@@ -402,7 +406,9 @@ pub(crate) fn prepare_first(
         .iter()
         .map(|l| json!({ "id": l.id, "address": l.address.to_string(), "http2": l.http2 }))
         .collect();
-    let snapshot = Snapshot::prepare(config, 1)?.with_plugins(plugins);
+    let snapshot = Snapshot::prepare(config, 1)?
+        .with_plugins(plugins)
+        .with_python(python);
     Ok(FirstGeneration {
         snapshot,
         tls,
@@ -753,7 +759,8 @@ mod tests {
     use gateway_distribution::client;
 
     use super::{
-        FATAL, connect_target, install_panic_hook, overlaps, safe_source_path, wait_for_listeners,
+        FATAL, connect_target, exit_code, install_panic_hook, overlaps, prepare_first,
+        safe_source_path, wait_for_listeners,
     };
 
     fn addr(s: &str) -> std::net::SocketAddr {
@@ -1040,5 +1047,56 @@ mod tests {
             Duration::from_millis(300)
         ));
         assert!(start.elapsed() >= Duration::from_millis(300));
+    }
+
+    /// `gateway-python.json` on a free listener, its server socket pointing
+    /// nowhere, with the given routes binding Python entries.
+    fn python_config(plugin_ids: serde_json::Value) -> gateway_config::CompiledConfig {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-python.json"
+        );
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        doc["spec"]["listeners"][0]["address"] = serde_json::json!(format!("127.0.0.1:{port}"));
+        doc["spec"]["plugin_servers"][0]["socket_path"] =
+            serde_json::json!("/tmp/zaaf-serve-test/absent.sock");
+        doc["spec"]["routes"][0]["plugin_ids"] = plugin_ids;
+        let native = gateway_config::parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        gateway_config::compile_config(native, &gateway_config::CompileContext::standalone())
+            .unwrap()
+    }
+
+    #[test]
+    fn the_first_generation_carries_the_python_set_and_refuses_an_unreachable_server() {
+        let dir = std::path::Path::new(".");
+        // A fail-closed entry on a server nobody listens on refuses the start
+        // with exit code 3.
+        let Err(error) = prepare_first(
+            python_config(serde_json::json!(["add-gateway-header"])),
+            dir,
+        ) else {
+            panic!("the start was not refused");
+        };
+        assert_eq!(error.code, super::PLUGIN_UNAVAILABLE);
+        assert_eq!(exit_code(&error), 3);
+        // A fail-open entry only warns, and the snapshot carries the set.
+        let first = prepare_first(python_config(serde_json::json!(["tier-enrich"])), dir)
+            .expect("prepared");
+        assert!(first.snapshot.python().is_some());
+        // The first generation holds its listener probe until it is dropped.
+        drop(first);
+        // No Python entry bound: no set.
+        let none = prepare_first(python_config(serde_json::json!([])), dir).expect("prepared");
+        assert!(none.snapshot.python().is_none());
+        // `prepare_first` installs the process-wide panic hook; put the
+        // default one back so later tests in this process report normally.
+        FATAL.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(std::panic::take_hook());
     }
 }
