@@ -38,7 +38,7 @@ jobs:
         # Same image as control-plane.yml: postgres:17 (17.12), digest of the multi-arch index.
         image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
         env:
-          POSTGRES_PASSWORD: CI_DB_PASSWORD
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports:
           - 5432:5432
         options: >-
@@ -82,7 +82,7 @@ jobs:
           .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r ../../tests/integration/requirements.lock
       - name: 30-minute control-plane outage
         env:
-          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres password=CI_DB_PASSWORD dbname=postgres"
+          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres dbname=postgres"
           GATEWAYD_BIN: ${{ github.workspace }}/target/release/gatewayd
           # A failed test copies its node, Admin API and distributor logs here (control_plane.py).
           ZAAF_E2E_LOGS: ${{ runner.temp }}/e2e-logs

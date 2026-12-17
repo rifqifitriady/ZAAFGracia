@@ -212,9 +212,13 @@ describe('runtime state when answers are missing or old (Task 8 M3, M6, M7)', ()
       const header = await screen.findByRole('banner');
       const ready = await within(header).findByText('Gateway ready');
       expect(ready.className).toMatch(/success/);
+      // Polling starts only once a page that shows runtime state has mounted, and /gateways is a lazy
+      // chunk behind a redirect. The header badge answers before it: advancing the clock now would let
+      // the 15 s pass with nobody polling, and the failed poll would come after the assertion instead.
+      await screen.findByRole('button', { name: 'Refresh' });
       api.getRuntime.mockRejectedValue(new Error('offline'));
       await act(async () => void (await vi.advanceTimersByTimeAsync(RUNTIME_STALE_MS + 1)));
-      expect(within(header).getByText('Status unavailable')).toBeInTheDocument();
+      expect(await within(header).findByText('Status unavailable')).toBeInTheDocument();
       expect(within(header).getByText('Gateway ready').className).toMatch(/neutral/);
     } finally {
       vi.useRealTimers();

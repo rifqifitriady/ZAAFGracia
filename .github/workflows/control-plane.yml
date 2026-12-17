@@ -56,7 +56,7 @@ jobs:
         # postgres:17 (17.12), image built 2026-11-24; digest of the multi-arch index, re-checked 2026-12-14.
         image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
         env:
-          POSTGRES_PASSWORD: CI_DB_PASSWORD
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports:
           - 5432:5432
         options: >-
@@ -113,12 +113,12 @@ jobs:
       - name: Tests (PostgreSQL 17, real gatewayd)
         working-directory: python/control-plane
         env:
-          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres password=CI_DB_PASSWORD dbname=postgres"
+          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres dbname=postgres"
           ZAAF_GATEWAYD: ${{ github.workspace }}/target/release/gatewayd
         run: .venv/bin/python -m pytest -q
       - name: End-to-end managed-mode tests (real gatewayd --managed, Admin API, distributor)
         env:
-          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres password=CI_DB_PASSWORD dbname=postgres"
+          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres dbname=postgres"
           GATEWAYD_BIN: ${{ github.workspace }}/target/release/gatewayd
           # A failed test copies its node, Admin API and distributor logs here (control_plane.py).
           ZAAF_E2E_LOGS: ${{ runner.temp }}/e2e-logs
