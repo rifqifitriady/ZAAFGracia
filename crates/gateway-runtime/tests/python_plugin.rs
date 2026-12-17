@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
-use gateway_config::CompiledPluginServer;
+use gateway_config::{CompiledPluginServer, CompiledPythonPlugin, FailureMode};
+use gateway_runtime::python_plugin::client::{PythonPluginClient, VerifyError};
+use gateway_runtime::python_plugin::describe::Bound;
 use gateway_runtime::python_plugin::plugin_proto::plugin_service_client::PluginServiceClient;
 use gateway_runtime::python_plugin::plugin_proto::{DescribeRequest, ExecuteRequest, Phase};
 use gateway_runtime::python_plugin::socket;
@@ -383,4 +385,238 @@ async fn a_socket_with_world_access_is_refused_before_any_byte_is_sent() {
         socket::Fault::Unsafe
     );
     assert!(!fake.sees("describe", 300));
+}
+
+fn binding(plugin: &str, config: &str) -> CompiledPythonPlugin {
+    CompiledPythonPlugin {
+        id: "enrich-binding".into(),
+        server: "enrich".into(),
+        server_index: 0,
+        plugin: plugin.into(),
+        config_json: config.as_bytes().to_vec(),
+        input_headers: vec!["x-user".into()],
+        owned_headers: vec!["x-tier".into(), "x-extra".into()],
+        deadline_ms: 200,
+        failure_mode: FailureMode::Closed,
+        allow_reject: false,
+    }
+}
+
+/// Polls `check` every 20 ms for up to `secs` seconds. The bound is generous
+/// on purpose: a loaded machine slows the child process, and the tests only
+/// need the condition to come true, not to come true quickly.
+async fn until(secs: u64, mut check: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        if check() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn the_client_connects_and_verifies_the_bound_entries() {
+    let fake = Fake::start(&[]);
+    let client = PythonPluginClient::start(server_def(&fake));
+    let b = binding("enrich", "{}");
+    client
+        .verify(
+            &[Bound {
+                spec_index: 0,
+                binding: &b,
+            }],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let status = client.status();
+    assert_eq!(
+        (status.state, status.up, status.reconnects),
+        ("connected", true, 0)
+    );
+    assert!(status.connected_at_ms.is_some());
+    assert_eq!(status.last_error_code, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn a_plugin_the_server_does_not_list_is_invalid() {
+    let fake = Fake::start(&[]);
+    let client = PythonPluginClient::start(server_def(&fake));
+    let b = binding("absent", "{}");
+    match client
+        .verify(
+            &[Bound {
+                spec_index: 3,
+                binding: &b,
+            }],
+            Duration::from_secs(5),
+        )
+        .await
+    {
+        Err(VerifyError::Invalid(problems)) => {
+            assert_eq!(
+                (problems[0].code, problems[0].pointer.as_str()),
+                ("PLUGIN_INVALID", "/spec/plugins/3/plugin")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn another_protocol_is_incompatible() {
+    let mut fake = Fake::start(&[]);
+    // `say` returns once the fake has taken the command.
+    fake.say("describe_protocol gateway.plugin/v9");
+    let client = PythonPluginClient::start(server_def(&fake));
+    let b = binding("enrich", "{}");
+    assert!(matches!(
+        client
+            .verify(
+                &[Bound {
+                    spec_index: 0,
+                    binding: &b
+                }],
+                Duration::from_secs(5)
+            )
+            .await,
+        Err(VerifyError::Invalid(_))
+    ));
+    assert_eq!(client.status().state, "incompatible");
+    assert_eq!(client.status().last_error_code, Some("incompatible"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn a_socket_nobody_listens_on_is_unavailable_and_an_unsafe_one_is_unsafe() {
+    let fake = Fake::start(&[]);
+    let mut def = server_def(&fake);
+    def.socket_path = fake.dir.join("absent.sock").to_string_lossy().into_owned();
+    let client = PythonPluginClient::start(def);
+    let b = binding("enrich", "{}");
+    let bound = [Bound {
+        spec_index: 0,
+        binding: &b,
+    }];
+    assert!(matches!(
+        client.verify(&bound, Duration::from_secs(5)).await,
+        Err(VerifyError::Unavailable(socket::Fault::Unreachable))
+    ));
+    let unsafe_fake = Fake::start(&["--chmod", "666"]);
+    let client = PythonPluginClient::start(server_def(&unsafe_fake));
+    assert!(matches!(
+        client.verify(&bound, Duration::from_secs(5)).await,
+        Err(VerifyError::Unavailable(socket::Fault::Unsafe))
+    ));
+    assert_eq!(client.status().state, "unsafe");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn a_describe_the_server_fails_is_unavailable() {
+    let mut fake = Fake::start(&[]);
+    fake.say("describe_fail");
+    let client = PythonPluginClient::start(server_def(&fake));
+    let b = binding("enrich", "{}");
+    assert!(matches!(
+        client
+            .verify(
+                &[Bound {
+                    spec_index: 0,
+                    binding: &b
+                }],
+                Duration::from_secs(5)
+            )
+            .await,
+        Err(VerifyError::Unavailable(socket::Fault::Unreachable))
+    ));
+    assert!(!client.status().up);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn the_client_notices_a_dead_server_and_reconnects_to_a_new_one() {
+    let mut fake = Fake::start(&[]);
+    let client = PythonPluginClient::start(server_def(&fake));
+    assert!(until(10, || client.status().up).await);
+    fake.kill();
+    assert!(
+        until(10, || !client.status().up).await,
+        "the close is noticed"
+    );
+    assert_eq!(client.status().last_error_code, Some("unreachable"));
+    fake.restart();
+    assert!(
+        until(30, || client.status().up).await,
+        "the client reconnects"
+    );
+    assert_eq!(client.status().reconnects, 1);
+}
+
+/// A server that accepts the connection and never says a word. The HTTP/2
+/// setup of the channel does not wait for the server, so this only shows at
+/// `Describe`; it needs no Python.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_accepts_and_never_speaks_times_out_the_handshake() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let dir = PathBuf::from(format!(
+        "/tmp/zaaf-py-mute-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::DirBuilder::new().mode(0o750).create(&dir).unwrap();
+    let path = dir.join("mute.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+    // Accepts and keeps the connections open without reading or writing; the
+    // thread ends with the process.
+    std::thread::spawn(move || {
+        let mut streams = Vec::new();
+        while let Ok((stream, _)) = listener.accept() {
+            streams.push(stream);
+        }
+    });
+    let def = CompiledPluginServer {
+        id: "mute".into(),
+        socket_path: path.to_string_lossy().into_owned(),
+        max_in_flight: 4,
+        queue_capacity: 4,
+        queue_timeout_ms: 5,
+        max_request_bytes: 32768,
+        max_response_bytes: 16384,
+        connect_timeout_ms: 200,
+        circuit_failure_threshold: 5,
+        circuit_open_ms: 10000,
+        peer_uid: None,
+    };
+    let client = PythonPluginClient::start(def);
+    let b = binding("enrich", "{}");
+    // Generous limit: the 1 s Describe deadline ends the attempt, not this.
+    let result = client
+        .verify(
+            &[Bound {
+                spec_index: 0,
+                binding: &b,
+            }],
+            Duration::from_secs(20),
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(VerifyError::Unavailable(socket::Fault::TimedOut))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(client.status().last_error_code, Some("timeout"));
+    assert_eq!(client.status().state, "connecting");
+    drop(client);
+    let _ = std::fs::remove_dir_all(&dir);
 }
