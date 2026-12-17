@@ -701,6 +701,36 @@ def test_a_missing_asset_is_a_404_not_the_shell(client: TestClient) -> None:
         assert response.status_code == 404 and problem_code(response) == "not_found", path
 
 
+@pytest.mark.parametrize(
+    "path",
+    ["/assets//app.js", "/assets/./app.js", "/assets///app.js", "/assets/app.js/", "/assets/./", "/assets//", "/assets/.hidden.js", "/assets/sub//x.js"],
+)
+def test_an_asset_has_one_spelling_only_empty_dot_and_dotfile_segments_are_a_404(hostile_tree: Path, path: str) -> None:
+    """`/assets//app.js` resolves to the very file `/assets/app.js` on disk: serving it would give a file a second, cacheable URL."""
+    app = make_app(hostile_tree)
+    raw = run_asgi(app, "GET", path)
+    assert raw.status == 404 and b"console.log" not in raw.body and b"TOPSECRET" not in raw.body, path
+    assert b"not_found" in raw.body
+    expect_headers(raw)
+    if "/./" not in path:  # an HTTP client folds `/./` away before it sends the request
+        response = TestClient(app, base_url=ORIGIN).get(path)
+        assert response.status_code == 404 and "console.log" not in response.text and problem_code(response) == "not_found", path
+
+
+def test_the_one_spelling_of_an_asset_is_still_served(hostile_tree: Path) -> None:
+    raw = run_asgi(make_app(hostile_tree), "GET", "/assets/app.js")
+    assert raw.status == 200 and b"console.log" in raw.body
+
+
+def test_empty_and_dot_segments_outside_assets_are_the_shell_never_a_file(hostile_tree: Path) -> None:
+    (hostile_tree / "robots.txt").write_text("User-agent: *")
+    app = make_app(hostile_tree)
+    shell = (hostile_tree / "index.html").read_text()
+    for path in ("//robots.txt", "/./robots.txt", "/sets//x", "/robots.txt/", "/.env/", "/sets/./x"):
+        raw = run_asgi(app, "GET", path)
+        assert raw.status == 200 and raw.body.decode() == shell and dict(raw.headers)["cache-control"] == "no-store", path
+
+
 def test_only_get_reaches_the_static_files(client: TestClient) -> None:
     response = client.post("/", headers=CSRF)
     assert response.status_code == 405 and problem_code(response) == "method_not_allowed"
