@@ -48,6 +48,16 @@ pub struct Observation<'a> {
     pub jwt_policy: Option<&'a str>,
     pub policy: Option<PolicyOutcome>,
     pub plugin: Option<PluginOutcome>,
+    /// The Python plugin binding that decided a failed, rejected, bypassed
+    /// or overloaded outcome (`plugins[].id`).
+    pub plugin_id: Option<&'a str>,
+    /// Closed `plugin_error` value of the access log (spec §11.3).
+    pub plugin_error: Option<&'static str>,
+    /// The whole row-10 time (all plugins), set when the route binds a
+    /// Python plugin.
+    pub plugin_stage: Option<Duration>,
+    /// One entry per Python call made for this request.
+    pub python_calls: &'a [PythonCall],
     /// The request was sent a second time, on a new try, after a reused
     /// pooled upstream connection closed before answering (the gateway's
     /// only retry). The fields above describe the final try.
@@ -98,15 +108,23 @@ impl PolicyOutcome {
     }
 }
 
-/// Result of the route's Lua plugins (V5). Codes are a closed set.
+/// Result of the route's plugins (V5 Lua, C4 Python). Codes are a closed set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginOutcome {
     Applied,
-    /// The plugin failed; `code` is a fixed code such as `plugin_failed`.
+    /// The plugin failed; `code` is a fixed code such as `plugin_failed`,
+    /// `plugin_timeout` or `plugin_unavailable`.
     Failed {
         code: &'static str,
     },
     Overloaded,
+    /// A Python plugin answered with a valid reject.
+    Rejected,
+    /// A fail-open Python binding failed (`code` as for `Failed`) and the
+    /// request continued without it.
+    Bypassed {
+        code: &'static str,
+    },
 }
 
 impl PluginOutcome {
@@ -115,8 +133,18 @@ impl PluginOutcome {
             PluginOutcome::Applied => "applied",
             PluginOutcome::Failed { .. } => "failed",
             PluginOutcome::Overloaded => "overloaded",
+            PluginOutcome::Rejected => "rejected",
+            PluginOutcome::Bypassed { .. } => "bypassed",
         }
     }
+}
+
+/// One Python plugin call: the binding and the time from admission to the
+/// answer, queue wait included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PythonCall {
+    pub plugin_id: String,
+    pub duration: Duration,
 }
 
 /// CORS result of one request on a route that binds a `cors` policy (E1a).

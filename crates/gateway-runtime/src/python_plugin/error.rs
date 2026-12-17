@@ -209,4 +209,68 @@ mod tests {
         let e = map_status(&Status::new(Code::Internal, "secret-canary"));
         assert!(!format!("{e:?}").contains("secret-canary"));
     }
+
+    /// The `plugin_error` of the access log is a closed set (spec section
+    /// 11.3): every value a call can report must be inside it.
+    #[test]
+    fn every_reported_plugin_error_is_in_the_closed_log_set() {
+        const CLOSED: [&str; 13] = [
+            "timeout",
+            "unavailable",
+            "overloaded",
+            "input_too_large",
+            "protected_header",
+            "not_owned",
+            "invalid_mutation",
+            "invalid_reject",
+            "empty_response",
+            "grpc_internal",
+            "grpc_unknown",
+            "grpc_unimplemented",
+            "grpc_other",
+        ];
+        let named = [
+            CallError::OVERLOADED,
+            CallError::TIMEOUT,
+            CallError::ROUTE_TIMEOUT,
+            CallError::UNAVAILABLE,
+            CallError::INPUT_TOO_LARGE,
+            CallError::EMPTY_RESPONSE,
+            CallError::PROTECTED_HEADER,
+            CallError::NOT_OWNED,
+            CallError::INVALID_MUTATION,
+            CallError::INVALID_REJECT,
+        ];
+        for e in named {
+            assert!(CLOSED.contains(&e.error), "{}", e.error);
+        }
+        for code in [
+            Code::Ok,
+            Code::Cancelled,
+            Code::Unknown,
+            Code::InvalidArgument,
+            Code::DeadlineExceeded,
+            Code::NotFound,
+            Code::AlreadyExists,
+            Code::PermissionDenied,
+            Code::ResourceExhausted,
+            Code::FailedPrecondition,
+            Code::Aborted,
+            Code::OutOfRange,
+            Code::Unimplemented,
+            Code::Internal,
+            Code::Unavailable,
+            Code::DataLoss,
+            Code::Unauthenticated,
+        ] {
+            for status in [Status::new(code, "text"), {
+                let mut s = Status::new(code, "text");
+                s.set_source(std::sync::Arc::new(std::io::Error::other("reset")));
+                s
+            }] {
+                let e = map_status(&status);
+                assert!(CLOSED.contains(&e.error), "{code:?} -> {}", e.error);
+            }
+        }
+    }
 }

@@ -667,6 +667,10 @@ impl ProxyHttp for GatewayProxy {
             jwt_policy: ctx.identity.as_ref().map(|i| i.policy_id.as_str()),
             policy: ctx.policy_outcome,
             plugin: ctx.plugin_outcome,
+            plugin_id: None,
+            plugin_error: None,
+            plugin_stage: None,
+            python_calls: &[],
             retried: ctx.retried,
             rewrite: route_filters.is_some_and(|f| f.rewrite.is_some()).then(|| {
                 RewriteObservation {
