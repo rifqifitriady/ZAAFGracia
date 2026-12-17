@@ -24,6 +24,7 @@ export const managedStrings = {
     unknown: {
       label: 'Status unavailable',
       detail: () => 'The control plane could not be read and the console has no earlier data.',
+      unreadable: 'The answer about the nodes could not be read, so the state cannot be confirmed.',
       noRollout: 'The newest rollout of this set is not known yet, so the state cannot be confirmed.',
       inconsistent: 'The set, its rollout and its nodes were read at different times. Waiting for the next update.',
       partialPage: 'Only some of the nodes are loaded, so the console cannot confirm that every node runs this revision.',
@@ -398,6 +399,7 @@ export const managedStrings = {
     activeHelp: 'What the nodes report they run (reported by the nodes).',
     activeText: (on: string, of: string, generation: string) => `${on} of ${of} nodes on generation ${generation}`,
     activeNone: 'No node reports a revision.',
+    activeNotYet: (generation: string) => `No node runs generation ${generation} yet.`,
     activeUnknown: 'Not known: the nodes could not be read.',
     rollout: 'Newest rollout',
   },

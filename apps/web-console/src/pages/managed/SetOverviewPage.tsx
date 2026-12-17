@@ -3,6 +3,7 @@ import { managedStrings } from '../../i18n/managed';
 import styles from '../../managed/Managed.module.css';
 import { useManagedSet } from '../../managed/ManagedContext';
 import { rolloutPath } from '../../managed/managedPaths';
+import { countText, nodeCounts } from '../../managed/shape';
 import { Announcer, FleetBadge, ProblemCard, Skeleton, StaleBanner, UpdatedAgo } from '../../managed/ui';
 import { FLEET_POLL_MS, useSetFleet } from '../../managed/useSetFleet';
 import { usePolled } from '../../managed/usePolled';
@@ -24,6 +25,8 @@ export function SetOverviewPage() {
   const live = usePolled((read) => session.api.getSet(known.id, read), `set:${known.id}`, { intervalMs: FLEET_POLL_MS });
   const set = live.data ?? known;
   const { fleet, data, error, stale, updatedAt, refresh } = useSetFleet(session.api, set);
+  // A nodes answer without a readable summary is said to be unreadable; the page does not guess at the counts.
+  const counts = nodeCounts(data?.nodes);
   const asOf = stale && updatedAt !== null ? localTime(new Date(updatedAt).toISOString()) : null;
   return (
     <>
@@ -36,9 +39,7 @@ export function SetOverviewPage() {
         {error !== null && !data && <ProblemCard error={error} onRetry={() => void refresh()} />}
         {fleet && <p>{fleet.detail}</p>}
         {data && (
-          <p className={styles.muted}>
-            {t.nodes(count(data.nodes.summary.registered), count(data.nodes.summary.connected), count(data.nodes.summary.converged))}
-          </p>
+          <p className={styles.muted}>{counts ? t.nodes(String(counts.registered), countText(counts.connected), countText(counts.converged)) : managedStrings.nodes.unreadable}</p>
         )}
         {data && (
           <p>

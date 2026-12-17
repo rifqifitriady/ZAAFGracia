@@ -118,6 +118,24 @@ describe('deriveFleetState (spec section 10)', () => {
     expect(deriveFleetState(base({ nodes: nodes([node('a'), old]) })).key).toBe('active');
   });
 
+  it.each([
+    ['connected is missing', { connected: undefined }],
+    ['connected is null', { connected: null }],
+    ['connected is negative', { connected: -1 }],
+    ['connected is NaN', { connected: Number.NaN }],
+    ['nacked is text', { nacked: 'none' }],
+    ['registered is text', { registered: 'many' }],
+  ])('is Unknown, never Active, when the summary says it in a way that is not a count (%s)', (_name, over) => {
+    const state = deriveFleetState(base({ nodes: nodes([node('a'), node('b')], over as never) }));
+    expect(state.key).toBe('unknown');
+    expect(state.success).toBe(false);
+  });
+
+  it('is Unknown when the summary is not an object', () => {
+    const answer = { ...nodes([node('a')]), summary: null } as never;
+    expect(deriveFleetState(base({ nodes: answer })).key).toBe('unknown');
+  });
+
   it('falls back to the summary when the page of nodes shows no refusal', () => {
     expect(deriveFleetState(base({ nodes: nodes([node('a')], { nacked: 2, registered: 3 }) })).key).toBe('refused');
   });

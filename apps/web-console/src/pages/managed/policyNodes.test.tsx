@@ -128,11 +128,50 @@ describe('API Gateway page and nodes panel', () => {
     expect(within(columns).getByRole('link', { name: 'View rollout' })).toHaveAttribute('href', '/sets/payments/configuration/rollouts/33333333-3333-4333-8333-333333333333');
   });
 
-  it('counts the nodes of the desired epoch only, and says nothing about a generation no node runs', async () => {
+  it('counts the nodes of the desired epoch only, and says no node runs the desired generation yet', async () => {
     const other = answer([node('a'), node('b')], { generations: [{ epoch: 2, generation: 5, nodes: 2 }] });
     renderManaged(PATH, fakeManagedApi({ listNodes: async () => other }));
-    expect(await screen.findByText('No node reports a revision.')).toBeInTheDocument();
+    expect(await screen.findByText('No node runs generation 5 yet.')).toBeInTheDocument();
     expect(screen.queryByText(/nodes on generation 5/)).toBeNull();
+    expect(screen.queryByText('No node reports a revision.')).toBeNull();
+  });
+
+  it('says no node runs the desired generation when every node runs another one', async () => {
+    const older = answer([node('a', { active: { epoch: 1, generation: 4, content_sha256: SHA }, converged: false })], { generations: [{ epoch: 1, generation: 4, nodes: 1 }] });
+    renderManaged(PATH, fakeManagedApi({ listNodes: async () => older }));
+    expect(await screen.findByText('No node runs generation 5 yet.')).toBeInTheDocument();
+    expect(screen.queryByText('No node reports a revision.')).toBeNull();
+  });
+
+  it('says no node reports a revision only when no node has an active revision at all', async () => {
+    const none = answer([node('a', { active: null, converged: false })], { generations: [{ epoch: null, generation: null, nodes: 1 }] });
+    renderManaged(PATH, fakeManagedApi({ listNodes: async () => none }));
+    expect(await screen.findByText('No node reports a revision.')).toBeInTheDocument();
+    expect(screen.queryByText(/No node runs generation/)).toBeNull();
+  });
+
+  it('says no node reports a revision when no node is registered', async () => {
+    renderManaged(PATH, fakeManagedApi({ listNodes: async () => answer([], { generations: [] }) }));
+    expect(await screen.findByText('No node reports a revision.')).toBeInTheDocument();
+  });
+
+  it('does not say who runs what when the generations of the summary are not a list', async () => {
+    renderManaged(PATH, fakeManagedApi({ listNodes: async () => answer([node('a')], { generations: 'x' as never }) }));
+    const columns = await screen.findByLabelText('Draft, desired and active');
+    expect(await within(columns).findByText('Not known: the nodes could not be read.')).toBeInTheDocument();
+  });
+
+  it('does not take a set answer without a text id for the set', async () => {
+    const api = fakeManagedApi({ getSet: async () => ({ generation: 7, draft_version: 9 }) as never });
+    renderManaged(PATH, api);
+    const columns = await screen.findByLabelText('Draft, desired and active');
+    await waitFor(() => expect(api.getSet).toHaveBeenCalled());
+    await waitFor(() => expect(api.listNodes).toHaveBeenCalled());
+    await act(async () => undefined);
+    expect(within(columns).getByText('Draft version 3')).toBeInTheDocument();
+    expect(within(columns).getByText('Generation 5')).toBeInTheDocument();
+    expect(api.listNodes.mock.calls.every((call) => call[0] === SET_ID)).toBe(true);
+    expect(api.listRollouts.mock.calls.every((call) => call[0] === SET_ID)).toBe(true);
   });
 
   it('says the nodes could not be read, not that none reports a revision, while nothing was read', async () => {
@@ -493,10 +532,28 @@ describe('Nodes panel: text from the nodes and answers that are not what they sh
     expect(headerBadges().queryByText('Active')).toBeNull();
   });
 
-  it('shows a summary with counts that are not numbers as text, not as a count of nodes', async () => {
-    const api = fakeManagedApi({ listNodes: async () => answer([node('a')], { registered: 'many' as never, connected: null as never, converged: -1, nacked: undefined as never }) });
+  it.each([
+    ['text', 'many'],
+    ['negative', -1],
+    ['missing', undefined],
+    ['null', null],
+  ])('says the nodes could not be read when the registered count is %s', async (_name, registered) => {
+    const api = fakeManagedApi({ listNodes: async () => answer([node('a')], { registered: registered as never }) });
     renderManaged(PATH, api);
     expect(await screen.findByText('The nodes could not be read.')).toBeInTheDocument();
+    expect(screen.queryByText(/registered, /)).toBeNull();
+  });
+
+  it.each([
+    ['null', null],
+    ['negative', -1],
+    ['missing', undefined],
+    ['text', '7'],
+  ])('shows a dash for a connected, converged and refused count that is %s, never a number', async (_name, value) => {
+    const api = fakeManagedApi({ listNodes: async () => answer([node('a')], { connected: value as never, converged: value as never, nacked: value as never }) });
+    renderManaged(PATH, api);
+    const panel = await screen.findByRole('region', { name: 'Nodes' });
+    expect(await within(panel).findByText('1 registered, — connected, — converged, — refused')).toBeInTheDocument();
   });
 });
 
@@ -585,5 +642,41 @@ describe('Nodes panel: polling', () => {
     await tick(0);
     // The first load is the user's; the tick and the restart that the new generation causes are polls.
     expect(panelCalls(api).map(flag)).toEqual([false, true, true]);
+  });
+});
+
+describe('Policy tab: polling', () => {
+  beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] }));
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+  const tick = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+
+  it('reads the policy as the user on opening, and every tick after it carries the poll mark', async () => {
+    const api = fakeManagedApi();
+    renderManaged('/sets/payments/configuration/policy', api);
+    await tick(0);
+    expect(api.getPolicy.mock.calls.map(flag)).toEqual([false]);
+    await tick(60_000);
+    expect(api.getPolicy.mock.calls.map(flag)).toEqual([false, true]);
+    await tick(60_000);
+    expect(api.getPolicy.mock.calls.map(flag)).toEqual([false, true, true]);
+  });
+
+  it('reads the policy again on Try again as the user', async () => {
+    let down = true;
+    const api = fakeManagedApi({
+      getPolicy: async () => {
+        if (down) throw new ApiError(503, 'database_unavailable', 'x', {});
+        return policy();
+      },
+    });
+    renderManaged('/sets/payments/configuration/policy', api);
+    await tick(0);
+    down = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await tick(0);
+    expect(api.getPolicy.mock.calls.map(flag)).toEqual([false, false]);
   });
 });

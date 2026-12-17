@@ -12,3 +12,26 @@ export function numberText(value: unknown, max = 20): string {
   if (typeof value === 'string') return cleanShort(value, max);
   return '—';
 }
+
+/** A count as text; anything that is not a count (null, negative, text, missing) is a dash. */
+export const countText = (value: unknown): string => (isCount(value) ? String(value) : '—');
+
+/** The counts of a nodes answer that can be read; `registered` is required, the others are null when they are not counts. */
+export interface NodeCounts {
+  registered: number;
+  connected: number | null;
+  converged: number | null;
+}
+
+/** The node counts of a nodes answer, or null when the answer has no readable summary (the caller says "unknown"). */
+export function nodeCounts(nodes: unknown): NodeCounts | null {
+  if (!isRecord(nodes) || !isRecord(nodes.summary)) return null;
+  const { summary } = nodes;
+  const registered = summary.registered;
+  if (!isCount(registered)) return null;
+  return {
+    registered,
+    connected: isCount(summary.connected) ? summary.connected : null,
+    converged: isCount(summary.converged) ? summary.converged : null,
+  };
+}

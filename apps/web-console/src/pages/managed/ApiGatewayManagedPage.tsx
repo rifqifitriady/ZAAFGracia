@@ -19,19 +19,24 @@ const n = managedStrings.nodes;
 
 /**
  * What the Active column says: how many of the registered nodes report the desired revision (epoch and
- * generation), "none" when no node does, and "unknown" when the answer cannot be read.
+ * generation); when none does, either that no node reports a revision at all or that none runs the desired
+ * generation yet; and "unknown" when the answer cannot be read.
  */
 function activeLine(snapshot: FleetSnapshot): string {
   const nodes: unknown = snapshot.nodes;
-  if (!isRecord(nodes) || !isRecord(nodes.summary) || !isRecord(nodes.desired) || !isCount(nodes.summary.registered)) return t.activeUnknown;
+  if (!isRecord(nodes) || !isRecord(nodes.summary) || !isRecord(nodes.desired)) return t.activeUnknown;
   const { desired, summary } = nodes;
-  const entries = Array.isArray(summary.generations) ? summary.generations : [];
-  const on = entries.reduce<number>(
-    (sum, entry) => (isRecord(entry) && isCount(entry.nodes) && entry.generation === desired.generation && entry.epoch === desired.epoch ? sum + entry.nodes : sum),
-    0,
-  );
-  if (on === 0 || summary.registered === 0) return t.activeNone;
-  return t.activeText(String(on), String(summary.registered), numberText(desired.generation));
+  const registered = summary.registered;
+  const entries = summary.generations;
+  if (!isCount(registered) || !Array.isArray(entries)) return t.activeUnknown;
+  const counted = (entries as unknown[]).filter((entry): entry is Record<string, unknown> => isRecord(entry) && isCount(entry.nodes) && entry.nodes > 0);
+  const on = counted.reduce((sum, entry) => (entry.generation === desired.generation && entry.epoch === desired.epoch ? sum + (entry.nodes as number) : sum), 0);
+  if (on > 0 && registered > 0) return t.activeText(String(on), String(registered), numberText(desired.generation));
+  // Nobody runs the desired revision. If some node runs another one, say that; the "no revision" wording is for
+  // a fleet in which no node has an active revision at all (or no node is registered).
+  const someRevision = counted.some((entry) => entry.generation !== null && entry.generation !== undefined);
+  if (registered === 0 || !someRevision || desired.generation === 0) return t.activeNone;
+  return t.activeNotYet(numberText(desired.generation));
 }
 
 /** Gateways › API Gateway for a managed set: draft, desired and active side by side, then the nodes (spec sections 10 and 12). */
@@ -40,7 +45,8 @@ export function ApiGatewayManagedPage() {
   // The set's own summary is polled, so a newer generation (a publish by someone else) restarts the readings.
   const live = usePolled((options) => session.api.getSet(known.id, options), `set:${known.id}`, { intervalMs: FLEET_POLL_MS });
   const answer: SetSummary | null = isRecord(live.data) ? live.data : null;
-  const set = answer !== null && typeof answer.generation === 'number' && answer.generation >= known.generation ? answer : known;
+  // A record without a text id is not this set's answer: it must not reach the nodes panel or the readings.
+  const set = answer !== null && typeof answer.id === 'string' && typeof answer.generation === 'number' && answer.generation >= known.generation ? answer : known;
   const { fleet, data, error, stale, updatedAt } = useSetFleet(session.api, set);
   const asOf = stale && updatedAt !== null ? localTime(new Date(updatedAt).toISOString()) : null;
   const rollout = data && isRecord(data.rollout) ? data.rollout : null;

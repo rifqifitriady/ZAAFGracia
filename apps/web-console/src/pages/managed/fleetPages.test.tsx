@@ -2,7 +2,12 @@ import { screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../../api/client';
 import { fakeManagedApi, node, nodesResponse, rolloutDetail, rolloutSummary } from '../../test/fakeManagedApi';
+import type { NodesResponse } from '../../managed/types';
 import { renderManaged } from '../../test/renderManaged';
+
+/** A nodes answer whose summary is laid over the default one for one node (a malformed answer for the tests). */
+const withSummary = (summary: unknown): NodesResponse => ({ ...nodesResponse([node('a')]), summary: summary as never });
+const goodSummary = nodesResponse([node('a')]).summary;
 
 describe('Deployment sets: fleet columns', () => {
   it('shows nodes connected of registered, the derived fleet state and the open rollout per row', async () => {
@@ -64,6 +69,29 @@ describe('Deployment sets: fleet columns', () => {
     expect(peak).toBe(2);
   });
 
+  it('shows Unknown in the nodes cell, and does not fail, when the summary of the nodes answer is null', async () => {
+    renderManaged('/', fakeManagedApi({ listNodes: async () => withSummary(null) }));
+    const row = (await screen.findByRole('link', { name: 'payments' })).closest('tr')!;
+    const cell = () => within(row).getAllByRole('cell')[4]!;
+    await waitFor(() => expect(cell()).toHaveTextContent('Unknown'));
+    expect(cell()).not.toHaveTextContent(/ of /);
+    expect(within(row).queryByText('Active')).toBeNull();
+  });
+
+  it.each([
+    ['registered is text', { ...goodSummary, registered: 'many' }],
+    ['connected is null', { ...goodSummary, connected: null }],
+    ['connected is negative', { ...goodSummary, connected: -1 }],
+    ['connected is missing', { ...goodSummary, connected: undefined }],
+  ])('shows Unknown, not a count, in the nodes cell when %s', async (_name, summary) => {
+    renderManaged('/', fakeManagedApi({ listNodes: async () => withSummary(summary) }));
+    const row = (await screen.findByRole('link', { name: 'payments' })).closest('tr')!;
+    const cell = () => within(row).getAllByRole('cell')[4]!;
+    await waitFor(() => expect(cell()).toHaveTextContent('Unknown'));
+    expect(cell()).not.toHaveTextContent(/ of /);
+    expect(within(row).queryByText('Active')).toBeNull();
+  });
+
   it('shows Unknown, never a success, when the first read of a row fails', async () => {
     const api = fakeManagedApi({ listNodes: async () => Promise.reject(new ApiError(502, 'control_plane_unreachable', 'x', {})) });
     renderManaged('/', api);
@@ -100,5 +128,28 @@ describe('Set overview', () => {
     expect(alert).toHaveTextContent('That deployment set does not exist, or you cannot see it.');
     expect(alert).toHaveTextContent('req-9');
     expect(within(alert).getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+  });
+
+  it('says the nodes could not be read, and does not fail, when the summary of the nodes answer is null', async () => {
+    renderManaged('/sets/payments/', fakeManagedApi({ listNodes: async () => withSummary(null) }));
+    expect(await screen.findByText('The nodes could not be read.')).toBeInTheDocument();
+    expect(screen.queryByText(/registered, /)).toBeNull();
+    expect(screen.getByRole('heading', { level: 1, name: 'payments' })).toBeInTheDocument();
+    expect(screen.queryByText('Active')).toBeNull();
+  });
+
+  it.each([
+    ['registered is text', { ...goodSummary, registered: 'many' }],
+    ['registered is negative', { ...goodSummary, registered: -1 }],
+    ['registered is null', { ...goodSummary, registered: null }],
+  ])('says the nodes could not be read when %s', async (_name, summary) => {
+    renderManaged('/sets/payments/', fakeManagedApi({ listNodes: async () => withSummary(summary) }));
+    expect(await screen.findByText('The nodes could not be read.')).toBeInTheDocument();
+    expect(screen.queryByText(/registered, /)).toBeNull();
+  });
+
+  it('shows a dash for a connected or converged count that is not a count, and keeps the registered one', async () => {
+    renderManaged('/sets/payments/', fakeManagedApi({ listNodes: async () => withSummary({ ...goodSummary, registered: 3, connected: null, converged: -1 }) }));
+    expect(await screen.findByText('3 registered, — connected, — on the desired revision')).toBeInTheDocument();
   });
 });

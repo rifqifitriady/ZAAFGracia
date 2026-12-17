@@ -1,6 +1,7 @@
 import { managedStrings } from '../i18n/managed';
 import type { BadgeTone } from '../ui/Badge';
 import type { ActiveRevision, FleetNode, NodesResponse, RolloutMode, RolloutState } from './types';
+import { isCount, isRecord } from './shape';
 import { cleanText } from './untrusted';
 
 const f = managedStrings.fleet;
@@ -98,6 +99,10 @@ export function deriveFleetState(input: FleetInput): FleetState {
   const { nodes } = input;
   if (!nodes) return make('unknown', 'neutral', f.unknown.detail());
   if (input.generation === 0) return make('unpublished', 'neutral', f.unpublished.detail());
+  // The counts of the summary decide Partial, Stale and Refused: a count that is missing or is not a count
+  // (so that a sum with it is NaN) is a doubt, and a doubt is never Active.
+  const summary: unknown = nodes.summary;
+  if (!isRecord(summary) || !isCount(summary.registered) || !isCount(summary.connected) || !isCount(summary.nacked)) return make('unknown', 'neutral', f.unknown.unreadable);
 
   // The newest rollout comes from the caller and from the nodes' own snapshot. Neither may be missing, and
   // the two reads (and the set's generation) must name the same target: they come from separate requests.

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { managedStrings } from '../../i18n/managed';
 import styles from '../../managed/Managed.module.css';
 import type { ManagedApi } from '../../managed/ManagedApi';
-import { isCount, isRecord, numberText } from '../../managed/shape';
+import { countText, isCount, isRecord, numberText } from '../../managed/shape';
 import { ProblemCard, Skeleton, StatusBadge, UpdatedAgo } from '../../managed/ui';
 import { cleanShort, UntrustedText } from '../../managed/untrusted';
 import { useNow } from '../../managed/useNow';
@@ -151,10 +151,10 @@ function readListing(answer: unknown): Listing | null {
   const rollout = answer.rollout;
   return {
     registered,
-    connected: numberText(summary.connected),
-    converged: numberText(summary.converged),
-    refused: numberText(summary.nacked),
-    cohort: numberText(summary.cohort),
+    connected: countText(summary.connected),
+    converged: countText(summary.converged),
+    refused: countText(summary.nacked),
+    cohort: countText(summary.cohort),
     rollout: isRecord(rollout) ? { id: cleanShort(rollout.id, 40), state: cleanShort(rollout.state) } : null,
     items: answer.items.map(readNode).filter((n): n is NodeView => n !== null),
     next: asNext(answer.next_after),

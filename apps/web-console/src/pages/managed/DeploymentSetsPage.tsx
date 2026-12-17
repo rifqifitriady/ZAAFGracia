@@ -5,6 +5,7 @@ import { useRequiredManaged } from '../../managed/ManagedContext';
 import { DisabledWithReason } from '../../managed/DisabledWithReason';
 import styles from '../../managed/Managed.module.css';
 import type { ManagedApi } from '../../managed/ManagedApi';
+import { nodeCounts } from '../../managed/shape';
 import type { SetSummary } from '../../managed/types';
 import { AnnouncementRegion, FleetBadge, ProblemCard, StaleBanner, UpdatedAgo, useAnnounceChange, useAnnouncements } from '../../managed/ui';
 import { FLEET_POLL_MS, useSetFleet } from '../../managed/useSetFleet';
@@ -24,8 +25,6 @@ export const ROW_READS_AT_ONCE = 2;
 
 /** A name from the server, cleaned and cut, for a spoken message. */
 const spoken = (name: string) => [...cleanText(name)].slice(0, 100).join('');
-
-const count = (value: unknown) => cleanShort(String(value));
 
 /** The "no value" cell: the dash is for the eye, the word for a screen reader. */
 function Unknown() {
@@ -63,6 +62,8 @@ function FleetCells({
   onRow: (id: string, state: RowState | null) => void;
 }) {
   const { fleet, data, error, stale, updatedAt } = useSetFleet(api, set, { limiter });
+  // A summary that cannot be read is Unknown, never a count.
+  const counts = nodeCounts(data?.nodes);
   const open = data?.rollout && ['canary', 'blocked', 'halted'].includes(data.rollout.state) ? data.rollout : null;
   const asOf = stale && updatedAt !== null ? localTime(new Date(updatedAt).toISOString()) : null;
   useAnnounceChange(fleet ? t.announce(spoken(set.name), fleet.label) : '', onAnnounce, shown);
@@ -78,7 +79,7 @@ function FleetCells({
   }, [onRow, set.id, stale, updatedAt, since]);
   return (
     <>
-      <td>{data ? t.nodesOf(count(data.nodes.summary.connected), count(data.nodes.summary.registered)) : <Unknown />}</td>
+      <td>{counts && counts.connected !== null ? t.nodesOf(String(counts.connected), String(counts.registered)) : <Unknown />}</td>
       <td>{fleet ? <FleetBadge fleet={fleet} asOf={asOf} /> : error === null ? t.cellLoading : <Unknown />}</td>
       <td>{open ? `${cleanShort(open.state)} (${cleanShort(open.mode)})` : data ? t.noRollout : <Unknown />}</td>
     </>
