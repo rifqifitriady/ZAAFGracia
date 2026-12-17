@@ -533,6 +533,32 @@ def test_return_path_rejects_a_slash_hidden_under_any_depth_of_encoding(rounds: 
     assert safe_return_path("/" + backslash + "evil.example.com") == "/"
 
 
+def _encoded_again(value: str, times: int) -> str:
+    for _ in range(times):
+        value = value.replace("%", "%25")
+    return value
+
+
+def test_a_benign_double_encoded_query_is_kept_as_sent() -> None:
+    assert safe_return_path("/sets?q=a%2520b") == "/sets?q=a%2520b"  # an encoded space, encoded once more by a proxy
+
+
+@pytest.mark.parametrize("times", [0, 1, 2, 3])
+def test_a_benign_value_that_needs_up_to_four_decodings_is_kept_as_sent(times: int) -> None:
+    value = "/sets?q=a" + _encoded_again("%20", times) + "b"  # `times` + 1 rounds of decoding until nothing changes
+    assert safe_return_path(value) == value
+
+
+@pytest.mark.parametrize("times", [4, 5, 9])
+def test_a_value_that_is_still_changing_after_four_decodings_is_refused(times: int) -> None:
+    assert safe_return_path("/sets?q=a" + _encoded_again("%20", times) + "b") == "/"
+
+
+@pytest.mark.parametrize("value", ["/%25252fevil.example.com", "/%25255cevil.example.com", "/%25252f%25252fevil.example.com"])
+def test_a_triple_encoded_slash_or_backslash_is_refused(value: str) -> None:
+    assert safe_return_path(value) == "/"
+
+
 def test_return_path_length_limit_counts_the_whole_value() -> None:
     assert RETURN_PATH_MAX == 512
     assert safe_return_path("/" + "a" * 511) == "/" + "a" * 511  # 512 characters
