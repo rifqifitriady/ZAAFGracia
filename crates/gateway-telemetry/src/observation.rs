@@ -52,7 +52,7 @@ pub struct Observation<'a> {
     /// or overloaded outcome (`plugins[].id`).
     pub plugin_id: Option<&'a str>,
     /// Closed `plugin_error` value of the access log (spec §11.3).
-    pub plugin_error: Option<&'static str>,
+    pub plugin_error: Option<PluginError>,
     /// The whole row-10 time (all plugins), set when the route binds a
     /// Python plugin.
     pub plugin_stage: Option<Duration>,
@@ -139,6 +139,62 @@ impl PluginOutcome {
     }
 }
 
+/// The `plugin_error` value of the access log (spec section 11.3). The set is
+/// closed by type: a value outside it cannot be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginError {
+    Timeout,
+    Unavailable,
+    Overloaded,
+    InputTooLarge,
+    ProtectedHeader,
+    NotOwned,
+    InvalidMutation,
+    InvalidReject,
+    EmptyResponse,
+    GrpcInternal,
+    GrpcUnknown,
+    GrpcUnimplemented,
+    GrpcOther,
+}
+
+impl PluginError {
+    /// Every value, for tests that check a set against the spec.
+    pub const ALL: [PluginError; 13] = [
+        PluginError::Timeout,
+        PluginError::Unavailable,
+        PluginError::Overloaded,
+        PluginError::InputTooLarge,
+        PluginError::ProtectedHeader,
+        PluginError::NotOwned,
+        PluginError::InvalidMutation,
+        PluginError::InvalidReject,
+        PluginError::EmptyResponse,
+        PluginError::GrpcInternal,
+        PluginError::GrpcUnknown,
+        PluginError::GrpcUnimplemented,
+        PluginError::GrpcOther,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PluginError::Timeout => "timeout",
+            PluginError::Unavailable => "unavailable",
+            PluginError::Overloaded => "overloaded",
+            PluginError::InputTooLarge => "input_too_large",
+            PluginError::ProtectedHeader => "protected_header",
+            PluginError::NotOwned => "not_owned",
+            PluginError::InvalidMutation => "invalid_mutation",
+            PluginError::InvalidReject => "invalid_reject",
+            PluginError::EmptyResponse => "empty_response",
+            PluginError::GrpcInternal => "grpc_internal",
+            PluginError::GrpcUnknown => "grpc_unknown",
+            PluginError::GrpcUnimplemented => "grpc_unimplemented",
+            PluginError::GrpcOther => "grpc_other",
+        }
+    }
+}
+
 /// One Python plugin call: the binding and the time from admission to the
 /// answer, queue wait included.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +223,58 @@ impl CorsOutcome {
             CorsOutcome::PreflightDenied => "preflight_denied",
             CorsOutcome::Allowed => "allowed",
             CorsOutcome::OriginNotAllowed => "origin_not_allowed",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_error_is_exactly_the_thirteen_spec_values_in_order() {
+        let spelled: Vec<&str> = PluginError::ALL.iter().map(|e| e.as_str()).collect();
+        assert_eq!(
+            spelled,
+            [
+                "timeout",
+                "unavailable",
+                "overloaded",
+                "input_too_large",
+                "protected_header",
+                "not_owned",
+                "invalid_mutation",
+                "invalid_reject",
+                "empty_response",
+                "grpc_internal",
+                "grpc_unknown",
+                "grpc_unimplemented",
+                "grpc_other",
+            ]
+        );
+    }
+
+    #[test]
+    fn all_lists_every_variant_once() {
+        // An exhaustive match: adding a variant stops this compiling until
+        // the arm, and then `ALL`, are updated.
+        for e in PluginError::ALL {
+            let index = match e {
+                PluginError::Timeout => 0,
+                PluginError::Unavailable => 1,
+                PluginError::Overloaded => 2,
+                PluginError::InputTooLarge => 3,
+                PluginError::ProtectedHeader => 4,
+                PluginError::NotOwned => 5,
+                PluginError::InvalidMutation => 6,
+                PluginError::InvalidReject => 7,
+                PluginError::EmptyResponse => 8,
+                PluginError::GrpcInternal => 9,
+                PluginError::GrpcUnknown => 10,
+                PluginError::GrpcUnimplemented => 11,
+                PluginError::GrpcOther => 12,
+            };
+            assert_eq!(PluginError::ALL[index], e);
         }
     }
 }

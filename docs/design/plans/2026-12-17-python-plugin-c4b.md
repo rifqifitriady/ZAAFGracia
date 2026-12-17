@@ -5528,6 +5528,8 @@ Expected: all pass, including the four new tests and the existing `check_*` test
 
 - [ ] **Step 3: Scrape-time server metrics**
 
+In the same step change the help text of the existing `gatewayd_plugin_queue_depth` registration to say `Lua only` (for example "Lua plugin invocations waiting for an executor thread (Lua only)."), as spec 11.2 asks.
+
 In `apps/gatewayd/src/serve.rs` add `PythonSet` to the `gateway_runtime` import if it is not there (Task 7 added it), `use gateway_runtime::python_plugin::client::ServerStatus;`, and next to the existing `plugin_queue_depth` registration in `serve_generation` add:
 
 ```rust
@@ -6327,6 +6329,8 @@ Replace the `Known limit with nodes older than C4a:` bullet (line 22) with:
 | `gatewayd_plugin_circuit_state` | gauge | `server` | 0 closed, 1 half-open, 2 open. |
 | `gatewayd_plugin_circuit_opens_total`, `gatewayd_plugin_server_reconnects_total` | counter | `server` | Times the circuit opened and connections re-established since the server's client was created (a reload that replaces the client restarts them from 0). |
 ```
+
+Add one sentence after the table: a plugin removed from the configuration keeps its `gatewayd_plugin_call_seconds` series until the process restarts, and every plugin id ever seen takes one slot of the shared 1024-series cap, so an operator who renames plugin ids on reloads sees stale series.
 
 The `gatewayd_plugin_queue_depth` row stays as it is (it is the Lua executor's; the per-server gauge is `plugin_server_queue_depth`). In the label sentence (line 70) add `plugin id, server id` to the closed ids list: `Labels are configuration ids (route, backend, JWT policy, listener, plugin, plugin server) or closed enums ...`.
 

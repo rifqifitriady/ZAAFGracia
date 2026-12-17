@@ -2072,4 +2072,84 @@ mod tests {
         }
         assert_eq!(BUILT_IN.len(), 24);
     }
+
+    #[test]
+    fn the_call_histogram_has_exactly_the_eleven_edges_and_the_new_families_have_help_and_type() {
+        let m = Metrics::new("t");
+        let calls = [PythonCall {
+            plugin_id: "tier-enrich".into(),
+            duration: Duration::from_millis(2),
+        }];
+        m.observe(&Observation {
+            plugin: Some(PluginOutcome::Bypassed {
+                code: "plugin_timeout",
+            }),
+            python_calls: &calls,
+            ..obs(Some("api"), 200)
+        });
+        m.observe(&Observation {
+            plugin: Some(PluginOutcome::Rejected),
+            ..obs(Some("api"), 403)
+        });
+        m.observe(&Observation {
+            plugin: Some(PluginOutcome::Overloaded),
+            ..obs(Some("api"), 503)
+        });
+        let text = m.render();
+        let edges: Vec<&str> = text
+            .lines()
+            .filter_map(|l| {
+                l.strip_prefix("gatewayd_plugin_call_seconds_bucket{plugin=\"tier-enrich\",le=\"")
+            })
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                "0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25",
+                "0.5", "1", "+Inf"
+            ]
+        );
+        for line in [
+            "# HELP gatewayd_plugin_failures_total Lua and Python plugin failures by route and code.",
+            "# TYPE gatewayd_plugin_failures_total counter",
+            "# HELP gatewayd_plugin_bypassed_total Fail-open Python plugin bindings that let the request continue without the plugin, by route and code.",
+            "# TYPE gatewayd_plugin_bypassed_total counter",
+            "# HELP gatewayd_plugin_rejections_total Valid Python plugin rejects by route.",
+            "# TYPE gatewayd_plugin_rejections_total counter",
+            "# HELP gatewayd_plugin_call_seconds Python plugin call time from admission to the validated answer, queue wait included, by plugin.",
+            "# TYPE gatewayd_plugin_call_seconds histogram",
+        ] {
+            assert!(text.lines().any(|l| l == line), "missing: {line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn bypassed_and_rejected_routes_overflow_to_other_under_the_cap() {
+        let m = Metrics::new("t");
+        for i in 0..2 * MAX_SERIES {
+            let route = leak(format!("r{i}"));
+            m.observe(&Observation {
+                plugin: Some(PluginOutcome::Bypassed {
+                    code: "plugin_timeout",
+                }),
+                ..obs(Some(route), 200)
+            });
+            m.observe(&Observation {
+                plugin: Some(PluginOutcome::Rejected),
+                ..obs(Some(route), 403)
+            });
+        }
+        assert!(m.series() <= MAX_SERIES, "{}", m.series());
+        let text = m.render();
+        assert!(
+            text.contains(
+                "gatewayd_plugin_bypassed_total{route=\"_other\",code=\"plugin_timeout\"}"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("gatewayd_plugin_rejections_total{route=\"_other\"}"));
+        assert!(!text.contains("plugin_bypassed_total{route=\"r2047\""));
+        assert!(!text.contains("plugin_rejections_total{route=\"r2047\""));
+    }
 }

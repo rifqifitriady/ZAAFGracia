@@ -183,7 +183,7 @@ mod tests {
     }
 
     fn error(response: ExecuteResponse, b: &CompiledPythonPlugin) -> &'static str {
-        decide(response, b).unwrap_err().error
+        decide(response, b).unwrap_err().error.as_str()
     }
 
     #[test]

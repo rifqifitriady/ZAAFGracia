@@ -30,6 +30,7 @@ use gateway_runtime::python_plugin::plugin_proto::{
 };
 use gateway_runtime::python_plugin::request::build_request;
 use gateway_runtime::python_plugin::socket;
+use gateway_telemetry::PluginError;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
@@ -737,7 +738,7 @@ async fn counted_failures_open_the_circuit_and_a_probe_closes_it() {
     for _ in 0..2 {
         assert_eq!(
             run(&client, &b, None).await.unwrap_err().error,
-            "grpc_internal"
+            PluginError::GrpcInternal
         );
     }
     assert_eq!(client.status().circuit, State::Open);
@@ -824,7 +825,7 @@ async fn an_oversize_reply_and_a_dead_server_are_mapped() {
     let e = run(&client, &b, None).await.unwrap_err();
     assert_eq!(
         (e.code, e.error, e.counted),
-        ("plugin_failed", "grpc_other", false)
+        ("plugin_failed", PluginError::GrpcOther, false)
     );
     fake.kill();
     assert!(until(5, || !client.status().up).await);
@@ -958,7 +959,7 @@ async fn an_uncounted_failure_between_counted_ones_does_not_reset_the_count() {
     fake.say("mode status INTERNAL");
     assert_eq!(
         run(&client, &b, None).await.unwrap_err().error,
-        "grpc_internal"
+        PluginError::GrpcInternal
     );
     fake.say("mode exhausted");
     assert_eq!(
@@ -969,7 +970,7 @@ async fn an_uncounted_failure_between_counted_ones_does_not_reset_the_count() {
     fake.say("mode status INTERNAL");
     assert_eq!(
         run(&client, &b, None).await.unwrap_err().error,
-        "grpc_internal"
+        PluginError::GrpcInternal
     );
     assert_eq!(client.status().circuit, State::Open);
 }

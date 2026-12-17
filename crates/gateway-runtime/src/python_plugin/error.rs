@@ -3,6 +3,7 @@
 
 use std::error::Error as _;
 
+use gateway_telemetry::PluginError;
 use tonic::{Code, Status};
 
 /// How one failed call is reported: the client status and code, the closed
@@ -11,26 +12,28 @@ use tonic::{Code, Status};
 pub struct CallError {
     pub status: u16,
     pub code: &'static str,
-    pub error: &'static str,
+    pub error: PluginError,
     pub counted: bool,
 }
 
 impl CallError {
-    pub const OVERLOADED: Self = Self::new(503, "plugin_overloaded", "overloaded", false);
-    pub const TIMEOUT: Self = Self::new(503, "plugin_timeout", "timeout", true);
+    pub const OVERLOADED: Self =
+        Self::new(503, "plugin_overloaded", PluginError::Overloaded, false);
+    pub const TIMEOUT: Self = Self::new(503, "plugin_timeout", PluginError::Timeout, true);
     /// The route's own deadline ran out before the RPC could be sent, or while
     /// the call waited for a slot. The server was never given a chance, so
     /// this says nothing about its health and the circuit does not count it.
-    pub const ROUTE_TIMEOUT: Self = Self::new(503, "plugin_timeout", "timeout", false);
-    pub const UNAVAILABLE: Self = Self::new(503, "plugin_unavailable", "unavailable", true);
-    pub const INPUT_TOO_LARGE: Self = Self::failed("input_too_large", false);
-    pub const EMPTY_RESPONSE: Self = Self::failed("empty_response", false);
-    pub const PROTECTED_HEADER: Self = Self::failed("protected_header", false);
-    pub const NOT_OWNED: Self = Self::failed("not_owned", false);
-    pub const INVALID_MUTATION: Self = Self::failed("invalid_mutation", false);
-    pub const INVALID_REJECT: Self = Self::failed("invalid_reject", false);
+    pub const ROUTE_TIMEOUT: Self = Self::new(503, "plugin_timeout", PluginError::Timeout, false);
+    pub const UNAVAILABLE: Self =
+        Self::new(503, "plugin_unavailable", PluginError::Unavailable, true);
+    pub const INPUT_TOO_LARGE: Self = Self::failed(PluginError::InputTooLarge, false);
+    pub const EMPTY_RESPONSE: Self = Self::failed(PluginError::EmptyResponse, false);
+    pub const PROTECTED_HEADER: Self = Self::failed(PluginError::ProtectedHeader, false);
+    pub const NOT_OWNED: Self = Self::failed(PluginError::NotOwned, false);
+    pub const INVALID_MUTATION: Self = Self::failed(PluginError::InvalidMutation, false);
+    pub const INVALID_REJECT: Self = Self::failed(PluginError::InvalidReject, false);
 
-    const fn new(status: u16, code: &'static str, error: &'static str, counted: bool) -> Self {
+    const fn new(status: u16, code: &'static str, error: PluginError, counted: bool) -> Self {
         Self {
             status,
             code,
@@ -40,7 +43,7 @@ impl CallError {
     }
 
     /// A 500 `plugin_failed` with this `plugin_error`.
-    pub const fn failed(error: &'static str, counted: bool) -> Self {
+    pub const fn failed(error: PluginError, counted: bool) -> Self {
         Self::new(500, "plugin_failed", error, counted)
     }
 }
@@ -79,10 +82,10 @@ pub fn map_status(status: &Status) -> CallError {
         Code::Unavailable => CallError::UNAVAILABLE,
         _ if is_transport(status) => CallError::UNAVAILABLE,
         Code::ResourceExhausted => CallError::OVERLOADED,
-        Code::Unknown => CallError::failed("grpc_unknown", true),
-        Code::Internal => CallError::failed("grpc_internal", true),
-        Code::Unimplemented => CallError::failed("grpc_unimplemented", true),
-        _ => CallError::failed("grpc_other", false),
+        Code::Unknown => CallError::failed(PluginError::GrpcUnknown, true),
+        Code::Internal => CallError::failed(PluginError::GrpcInternal, true),
+        Code::Unimplemented => CallError::failed(PluginError::GrpcUnimplemented, true),
+        _ => CallError::failed(PluginError::GrpcOther, false),
     }
 }
 
@@ -92,7 +95,7 @@ mod tests {
 
     fn mapped(status: Status) -> (u16, &'static str, &'static str, bool) {
         let e = map_status(&status);
-        (e.status, e.code, e.error, e.counted)
+        (e.status, e.code, e.error.as_str(), e.counted)
     }
 
     #[test]
@@ -190,12 +193,12 @@ mod tests {
             (
                 CallError::ROUTE_TIMEOUT.status,
                 CallError::ROUTE_TIMEOUT.code,
-                CallError::ROUTE_TIMEOUT.error
+                CallError::ROUTE_TIMEOUT.error.as_str()
             ),
             (
                 CallError::TIMEOUT.status,
                 CallError::TIMEOUT.code,
-                CallError::TIMEOUT.error
+                CallError::TIMEOUT.error.as_str()
             )
         );
         assert_eq!(
@@ -211,10 +214,11 @@ mod tests {
     }
 
     /// The `plugin_error` of the access log is a closed set (spec section
-    /// 11.3): every value a call can report must be inside it.
+    /// 11.3). `PluginError` closes it by type; this checks the spelling of the
+    /// 13 values and that every mapped status stays inside the set.
     #[test]
     fn every_reported_plugin_error_is_in_the_closed_log_set() {
-        const CLOSED: [&str; 13] = [
+        const SPEC: [&str; 13] = [
             "timeout",
             "unavailable",
             "overloaded",
@@ -229,6 +233,8 @@ mod tests {
             "grpc_unimplemented",
             "grpc_other",
         ];
+        let spelled: Vec<&str> = PluginError::ALL.iter().map(|e| e.as_str()).collect();
+        assert_eq!(spelled, SPEC);
         let named = [
             CallError::OVERLOADED,
             CallError::TIMEOUT,
@@ -242,7 +248,7 @@ mod tests {
             CallError::INVALID_REJECT,
         ];
         for e in named {
-            assert!(CLOSED.contains(&e.error), "{}", e.error);
+            assert!(PluginError::ALL.contains(&e.error), "{:?}", e.error);
         }
         for code in [
             Code::Ok,
@@ -269,7 +275,7 @@ mod tests {
                 s
             }] {
                 let e = map_status(&status);
-                assert!(CLOSED.contains(&e.error), "{code:?} -> {}", e.error);
+                assert!(PluginError::ALL.contains(&e.error), "{code:?}");
             }
         }
     }

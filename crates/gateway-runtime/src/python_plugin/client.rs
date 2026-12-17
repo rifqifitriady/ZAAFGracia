@@ -28,6 +28,7 @@ use crate::python_plugin::plugin_proto::{
 };
 use crate::python_plugin::runtime;
 use crate::python_plugin::socket::{self, Closed, Fault};
+use gateway_telemetry::PluginError;
 
 /// How long one handshake may take once the socket is connected: the HTTP/2
 /// setup plus `Describe` share this budget (spec §9.6: 1 s per server).
@@ -703,7 +704,7 @@ impl Shared {
                     "plugin_client_fault",
                     json!({ "server": self.def.id }),
                 );
-                Err(CallError::failed("grpc_other", false))
+                Err(CallError::failed(PluginError::GrpcOther, false))
             }
         }
     }
@@ -1599,7 +1600,7 @@ mod tests {
         let ok = Ok(ExecuteResponse::default());
         let counted = Err(CallError::TIMEOUT);
         let refused = Err(CallError::OVERLOADED);
-        let invalid = Err(CallError::failed("grpc_other", false));
+        let invalid = Err(CallError::failed(PluginError::GrpcOther, false));
 
         let shared = Shared::new(call_def(5, 2));
         shared.settle(&counted);
@@ -1641,7 +1642,7 @@ mod tests {
         let e = shared.finish(panicked).await.unwrap_err();
         assert_eq!(
             (e.code, e.error, e.counted),
-            ("plugin_failed", "grpc_other", false)
+            ("plugin_failed", PluginError::GrpcOther, false)
         );
         assert_eq!(logged(&shared, "plugin_client_fault"), 1);
 
