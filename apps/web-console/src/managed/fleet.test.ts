@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { deriveFleetState, type FleetInput, type FleetStateKey } from './fleet';
+import { deriveFleetState, TEMPORARY_CODES, type FleetInput, type FleetStateKey } from './fleet';
 import type { FleetNode, NodesResponse } from './types';
 
 const SHA = 'a'.repeat(64);
@@ -132,10 +132,6 @@ describe('deriveFleetState (spec section 10)', () => {
     expect(deriveFleetState(base({ nodes: nodes([node('a'), lapsed]) })).key).toBe('stale');
   });
 
-  it('treats a set with no rollout as promoted at the desired generation', () => {
-    expect(deriveFleetState(base({ rollout: null })).key).toBe('active');
-  });
-
   it('words the canary rows with the gate time and the nodes it waits for', () => {
     const soak = deriveFleetState(base({ rollout: { ...promoted, state: 'canary' }, gateSince: '2026-12-16T11:50:00Z', promoteAfter: '2026-12-16T12:20:00Z', nodes: nodes([node('a', { cohort: true })]) }));
     expect(soak.detail).toBe('Canary gate open since 2026-12-16T11:50:00Z; promotes after 2026-12-16T12:20:00Z if it holds.');
@@ -171,5 +167,177 @@ describe('deriveFleetState (spec section 10)', () => {
   it('cleans node-supplied refusal codes', () => {
     const state = deriveFleetState(base({ nodes: nodes([node('a', nack('A‮B'))]) }));
     expect(state.detail).toBe('Refused by 1 node: A\ufffdB.');
+  });
+  describe('the newest rollout and the set must agree', () => {
+    const snapshot = (state: 'promoted' | 'canary' | 'halted' | 'superseded', target = 5) =>
+      ({ id: 'r', state, mode: 'canary', target_generation: target, baseline_generation: 4 }) as const;
+    const withRollout = (rollout: ReturnType<typeof snapshot>, items = [node('a'), node('b')]) => ({ ...nodes(items), rollout });
+
+    it('is not Active without a rollout: a set with no known rollout is Unknown', () => {
+      expect(deriveFleetState(base({ rollout: null })).key).toBe('unknown');
+    });
+
+    it('uses the rollout the nodes response carries when the caller has none', () => {
+      expect(deriveFleetState(base({ rollout: null, nodes: withRollout(snapshot('promoted')) })).key).toBe('active');
+      expect(deriveFleetState(base({ rollout: null, nodes: withRollout(snapshot('halted')) })).key).toBe('halted');
+    });
+
+    it('shows the least reassuring state when the two reads disagree, never Active', () => {
+      expect(deriveFleetState(base({ nodes: withRollout(snapshot('canary')) })).key).not.toBe('active');
+      expect(deriveFleetState(base({ nodes: withRollout(snapshot('halted')) })).key).toBe('halted');
+      expect(deriveFleetState(base({ rollout: { ...promoted, state: 'canary' }, nodes: withRollout(snapshot('promoted')) })).key).toBe('canaryGateClosed');
+    });
+
+    it('is Unknown when the rollout, the nodes and the set name different generations', () => {
+      expect(deriveFleetState(base({ nodes: withRollout(snapshot('promoted', 6)) })).key).toBe('unknown');
+      expect(deriveFleetState(base({ generation: 6 })).key).toBe('unknown');
+      const skewed = { ...nodes([node('a'), node('b')]), desired: { set_id: 's', epoch: 1, generation: 6, content_sha256: SHA } };
+      expect(deriveFleetState(base({ nodes: skewed })).key).toBe('unknown');
+    });
+
+    it('is Unknown when the newest rollout is superseded (a newer one exists)', () => {
+      expect(deriveFleetState(base({ rollout: { ...promoted, state: 'superseded' } })).key).toBe('unknown');
+    });
+  });
+
+  describe('Active needs the target revision exactly', () => {
+    it('does not count a node whose epoch differs, even at the same generation', () => {
+      const otherEpoch = node('b', { active: { epoch: 2, generation: 5, content_sha256: SHA } });
+      expect(deriveFleetState(base({ nodes: nodes([node('a'), otherEpoch]) })).detail).toBe('1 of 2 nodes run generation 5.');
+    });
+
+    it('is not Active when the desired content is unknown', () => {
+      const unknown = { ...nodes([node('a'), node('b')]), desired: { set_id: 's', epoch: 1, generation: 5, content_sha256: null } };
+      expect(deriveFleetState(base({ nodes: unknown })).key).toBe('pending');
+    });
+
+    it('does not count histogram entries of another epoch on a partial page', () => {
+      const page = nodes([node('a')], {
+        registered: 4,
+        connected: 4,
+        generations: [
+          { epoch: 2, generation: 5, nodes: 3 },
+          { epoch: 1, generation: 5, nodes: 1 },
+        ],
+      });
+      expect(deriveFleetState(base({ nodes: page })).detail).toBe('1 of 4 nodes run generation 5.');
+    });
+
+    it('notices a node that is not connected even when the summary says all are', () => {
+      const page = nodes([node('a'), node('b', { connected: false })], { connected: 2 });
+      expect(deriveFleetState(base({ nodes: page })).key).toBe('stale');
+    });
+
+    it('stays Active when a node has a stale_after that has not passed yet', () => {
+      expect(deriveFleetState(base({ nodes: nodes([node('a'), node('b', { stale_after: '2026-12-16T13:00:00Z' })]) })).key).toBe('active');
+    });
+
+    it('does not say Active from a partial page, even when the summary shows every node on the target', () => {
+      const partialPage = { ...nodes([node('a')], { registered: 2, connected: 2, generations: [{ epoch: 1, generation: 5, nodes: 2 }] }) };
+      const state = deriveFleetState(base({ nodes: partialPage }));
+      expect(state.key).toBe('unknown');
+      expect(state.success).toBe(false);
+      const more = { ...nodes([node('a'), node('b')]), next_after: 'b' };
+      expect(deriveFleetState(base({ nodes: more })).success).toBe(false);
+    });
+
+    it('uses the summary to count a refusal the page does not show, net of the NACKs the page does show', () => {
+      const oldNack = node('a', { last_result: { status: 'nack', epoch: 1, generation: 4, at: null, errors: [] } });
+      const page = nodes([oldNack], { registered: 3, connected: 3, nacked: 2 });
+      expect(deriveFleetState(base({ nodes: page })).detail).toBe('Refused by 1 node.');
+      const covered = nodes([oldNack], { registered: 3, connected: 3, nacked: 1 });
+      expect(deriveFleetState(base({ nodes: covered })).key).not.toBe('refused');
+    });
+  });
+
+  describe('a NACK is never Active', () => {
+    const onTarget = (last_result: FleetNode['last_result']) => node('b', { last_result });
+    const result = (errors: { code: string }[], generation: number | null = 5): FleetNode['last_result'] => ({
+      status: 'nack',
+      epoch: 1,
+      generation,
+      at: null,
+      errors: errors.map((e) => ({ ...e, pointer: '', message: '' })),
+    });
+
+    it('shows a temporary NACK on a node that is on the target as Pending, retrying', () => {
+      const state = deriveFleetState(base({ nodes: nodes([node('a'), onTarget(result([{ code: 'RELOAD_BUSY' }]))]) }));
+      expect(state).toMatchObject({ key: 'pending', retrying: true, success: false, tone: 'primary' });
+    });
+
+    it('treats a NACK that names no revision as a NACK for the desired one', () => {
+      expect(deriveFleetState(base({ nodes: nodes([node('a'), onTarget(result([{ code: 'RELOAD_BUSY' }], null))]) })).key).toBe('pending');
+      expect(deriveFleetState(base({ nodes: nodes([node('a'), onTarget(result([{ code: 'SCHEMA_INVALID' }], null))]) })).key).toBe('refused');
+    });
+
+    it('treats a NACK with no error as permanent', () => {
+      const state = deriveFleetState(base({ nodes: nodes([node('a'), onTarget(result([]))]) }));
+      expect(state).toMatchObject({ key: 'refused', retrying: false, success: false });
+      expect(state.detail).toBe('Refused by 1 node.');
+    });
+
+    it('knows all three temporary codes and no others', () => {
+      expect([...TEMPORARY_CODES]).toEqual(['RELOAD_BUSY', 'PREPARE_TIMEOUT', 'NOT_READY']);
+      for (const code of TEMPORARY_CODES) {
+        expect(deriveFleetState(base({ nodes: nodes([node('a', nack(code)), node('b', nack(code))]) }))).toMatchObject({ key: 'pending', retrying: true });
+      }
+      expect(deriveFleetState(base({ nodes: nodes([node('a', nack('RELOAD_BUSY_2'))]) })).key).toBe('refused');
+    });
+  });
+
+  describe('first match wins (spec section 10)', () => {
+    const permanentNack = node('n', nack('SCHEMA_INVALID'));
+    const incompatibleNode = node('i', { compatibility: 'incompatible', missing_capabilities: ['c'] });
+    const PRECEDENCE: [string, FleetStateKey, FleetInput][] = [
+      ['unknown over unpublished', 'unknown', base({ generation: 0, nodes: null })],
+      ['unpublished over halted', 'unpublished', base({ generation: 0, rollout: { ...promoted, state: 'halted' }, nodes: nodes([]) })],
+      ['halted over refused', 'halted', base({ rollout: { ...promoted, state: 'halted' }, nodes: nodes([permanentNack]) })],
+      ['blocked over refused', 'blocked', base({ rollout: { ...promoted, state: 'blocked' }, nodes: nodes([permanentNack]) })],
+      ['refused over incompatible', 'refused', base({ nodes: nodes([permanentNack, incompatibleNode]) })],
+      ['a temporary NACK (Pending) over incompatible', 'pending', base({ nodes: nodes([node('t', nack('RELOAD_BUSY')), incompatibleNode]) })],
+      ['incompatible over no nodes', 'incompatible', base({ nodes: nodes([incompatibleNode], { registered: 0 }) })],
+      ['no nodes over the canary rows', 'noNodes', base({ rollout: { ...promoted, state: 'canary' }, gateSince: null, nodes: nodes([]) })],
+      ['the canary rows over partial', 'canaryGateClosed', base({ rollout: { ...promoted, state: 'canary' }, nodes: nodes([node('a'), node('b', { active: null })]) })],
+      ['partial over stale', 'partial', base({ nodes: nodes([node('a'), node('b', { active: null }), node('c', { connected: false })]) })],
+      ['stale over active', 'stale', base({ nodes: nodes([node('a'), node('b', { connected: false })]) })],
+    ];
+    it.each(PRECEDENCE)('%s', (_name, key, input) => {
+      expect(deriveFleetState(input).key).toBe(key);
+    });
+  });
+
+  describe('tone, retrying and success of every state', () => {
+    const EXPECTED: Record<FleetStateKey, string> = {
+      unknown: 'neutral',
+      unpublished: 'neutral',
+      halted: 'danger',
+      blocked: 'warning',
+      refused: 'danger',
+      incompatible: 'warning',
+      noNodes: 'warning',
+      canarySoak: 'primary',
+      canaryGateClosed: 'warning',
+      partial: 'warning',
+      pending: 'primary',
+      stale: 'warning',
+      active: 'success',
+    };
+    it.each(CASES)('row %s', (_name, key, input) => {
+      expect(deriveFleetState(input)).toMatchObject({ key, tone: EXPECTED[key], retrying: false, success: key === 'active' });
+    });
+  });
+
+  describe('text from nodes is bounded', () => {
+    it('cuts long codes and lists at most five distinct ones', () => {
+      const many = Array.from({ length: 8 }, (_, i) => node(`n${i}`, nack(`CODE_${i}_${'x'.repeat(100)}`)));
+      const detail = deriveFleetState(base({ nodes: nodes(many) })).detail;
+      expect(detail).toContain('and 3 more');
+      expect(detail).toContain(`CODE_0_${'x'.repeat(57)}…`);
+      expect(detail.length).toBeLessThan(500);
+    });
+  });
+
+  it('says "node" for a single node that is Active', () => {
+    expect(deriveFleetState(base({ nodes: nodes([node('a')]) })).detail).toBe('Active on 1 of 1 node (reported by the nodes).');
   });
 });

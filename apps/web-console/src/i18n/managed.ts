@@ -21,7 +21,13 @@ export const managedStrings = {
   fleet: {
     heading: 'Fleet state',
     reportedByNodes: '(reported by the nodes)',
-    unknown: { label: 'Status unavailable', detail: () => 'The control plane could not be read and the console has no earlier data.' },
+    unknown: {
+      label: 'Status unavailable',
+      detail: () => 'The control plane could not be read and the console has no earlier data.',
+      noRollout: 'The newest rollout of this set is not known yet, so the state cannot be confirmed.',
+      inconsistent: 'The set, its rollout and its nodes were read at different times. Waiting for the next update.',
+      partialPage: 'Only some of the nodes are loaded, so the console cannot confirm that every node runs this revision.',
+    },
     unpublished: { label: 'Nothing published', detail: () => 'No revision has been published for this deployment set.' },
     halted: { label: 'Held', detail: () => 'A canary node refused it or a publisher halted it. Nothing was reverted.' },
     blocked: { label: 'Blocked', detail: () => 'Waiting for a node restart (restart-required change).' },
@@ -56,7 +62,8 @@ export const managedStrings = {
       detail: (count: number, since: string | null) =>
         `Last known state; ${count} node${count === 1 ? '' : 's'} not connected${since ? ` since ${since}` : ''}.`,
     },
-    active: { label: 'Active', detail: (n: number) => `Active on ${n} of ${n} nodes (reported by the nodes).` },
+    active: { label: 'Active', detail: (n: number) => `Active on ${n} of ${n} node${n === 1 ? '' : 's'} (reported by the nodes).` },
+    andMore: (count: number) => `and ${count} more`,
     asOf: (time: string) => `as of ${time}`,
   },
 

@@ -30,36 +30,44 @@ export interface PolledOptions<T> {
   now?: () => number;
 }
 
+type CoreState<T> = Omit<Polled<T>, 'refresh' | 'stale'> & { key: string };
+
+function fresh<T>(key: string): CoreState<T> {
+  return { key, data: null, error: null, loading: true, updatedAt: null, failures: 0, ended: false };
+}
+
+/** The wait before the next attempt: the interval while healthy, then x2 per failure, never past 60 s. */
+const delayAfter = (intervalMs: number, failures: number) =>
+  failures === 0 ? intervalMs : Math.max(intervalMs, Math.min(intervalMs * 2 ** failures, MAX_BACKOFF_MS));
+
 /**
  * Loads `fetcher` now and then every `intervalMs`. It pauses while the tab is hidden, backs off by x2 up to
- * 60 s after a failure, keeps the last good data on screen, never moves focus, and stops on a 401 only: a 503
- * (the identity provider is down, the control plane is unreachable) is an ordinary failure that is retried.
+ * 60 s after a failure (an interval the caller sets above 60 s is kept), keeps the last good data on screen,
+ * never moves focus, and stops on a 401 only: a 503 (the identity provider is down, the control plane is
+ * unreachable) is an ordinary failure that is retried.
  *
- * The fetcher is called with `{ poll: true }` for every background refresh (a timer tick, a tab shown again)
- * and with `{}` for the load on mount and for `refresh()`, which are the user's own: pass the options on to the
- * API call so the console server does not count a poll as activity and restart the idle timer.
+ * The fetcher is called with `{ poll: true }` for every background read (a timer tick, a tab shown again,
+ * a restart caused by a changed interval or `enabled`) and with `{}` for the first load of a key and for
+ * `refresh()`, which are the user's own: pass the options on to the API call so the console server does not
+ * count a poll as activity and restart the idle timer.
  *
+ * The newest request wins: `refresh()` always starts a new request, even when a poll is in flight, and the
+ * answer of an older request never replaces a newer one. Nothing is applied after unmount or a key change.
  * `fetcher` is read through a ref: pass a new function when its inputs change and use `key` to restart.
  */
 export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key: string, options: PolledOptions<T>): Polled<T> {
   const { intervalMs, enabled = true } = options;
-  const [state, setState] = useState<Omit<Polled<T>, 'refresh' | 'stale'>>({
-    data: null,
-    error: null,
-    loading: true,
-    updatedAt: null,
-    failures: 0,
-    ended: false,
-  });
+  const [state, setState] = useState<CoreState<T>>(() => fresh<T>(key));
   const latest = useRef({ fetcher, done: options.done, now: options.now });
   useEffect(() => {
     latest.current = { fetcher, done: options.done, now: options.now };
   });
   const runner = useRef<() => Promise<void>>(() => Promise.resolve());
+  const startedKey = useRef<string | null>(null);
 
   useEffect(() => {
     // A new key is a new subject: forget the old data instead of showing it under the new heading.
-    setState({ data: null, error: null, loading: true, updatedAt: null, failures: 0, ended: false });
+    setState(fresh<T>(key));
   }, [key]);
 
   useEffect(() => {
@@ -68,63 +76,75 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
     let timer: ReturnType<typeof setTimeout> | undefined;
     let failures = 0;
     let finished = false;
-    let inFlight = false;
+    let sequence = 0;
+    let inFlight = 0;
 
     const schedule = () => {
       clearTimeout(timer);
       if (!alive || finished) return;
-      const delay = Math.min(intervalMs * 2 ** failures, MAX_BACKOFF_MS);
-      timer = setTimeout(() => void run(true), delay);
+      timer = setTimeout(() => void run('poll'), delayAfter(intervalMs, failures));
     };
 
-    const run = async (poll: boolean) => {
-      if (!alive || finished || inFlight) return;
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        schedule();
-        return;
+    // `initial` and `poll` wait for a visible tab and for a free line; `refresh` is the user's and never waits.
+    const run = async (mode: 'initial' | 'poll' | 'refresh'): Promise<void> => {
+      if (!alive || (finished && mode !== 'refresh')) return;
+      if (mode !== 'refresh') {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          schedule();
+          return;
+        }
+        // A request is out: it schedules the next one when it settles.
+        if (inFlight > 0) return;
       }
-      inFlight = true;
+      if (mode === 'refresh') {
+        failures = 0;
+        finished = false;
+      }
+      clearTimeout(timer);
+      const mine = ++sequence;
+      inFlight += 1;
       try {
-        const data = await latest.current.fetcher(poll ? { poll: true } : {});
-        if (!alive) return;
+        const data = await latest.current.fetcher(mode === 'poll' ? { poll: true } : {});
+        if (!alive || mine !== sequence) return;
         failures = 0;
         const at = (latest.current.now ?? Date.now)();
-        setState({ data, error: null, loading: false, updatedAt: at, failures: 0, ended: false });
+        setState({ key, data, error: null, loading: false, updatedAt: at, failures: 0, ended: false });
         if (latest.current.done?.(data)) finished = true;
       } catch (error) {
-        if (!alive) return;
+        if (!alive || mine !== sequence) return;
         if (isSessionEnded(error)) {
           finished = true;
-          setState((s) => ({ ...s, error, loading: false, ended: true }));
+          setState((s) => (s.key === key ? { ...s, error, loading: false, ended: true } : s));
           return;
         }
         failures += 1;
-        setState((s) => ({ ...s, error, loading: false, failures }));
+        const count = failures;
+        setState((s) => (s.key === key ? { ...s, error, loading: false, failures: count } : s));
       } finally {
-        inFlight = false;
+        inFlight -= 1;
       }
-      schedule();
+      if (mine === sequence) schedule();
     };
 
-    runner.current = async () => {
-      failures = 0;
-      finished = false;
-      clearTimeout(timer);
-      await run(false);
-    };
+    runner.current = () => run('refresh');
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void run(true);
+      if (document.visibilityState === 'visible') void run('poll');
     };
     document.addEventListener('visibilitychange', onVisible);
-    void run(false);
+    // The first load of a key is the user's own (they navigated); a restart on the same key is a background read.
+    const mode = startedKey.current === key ? 'poll' : 'initial';
+    startedKey.current = key;
+    void run(mode);
     return () => {
       alive = false;
       clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisible);
+      runner.current = () => Promise.resolve();
     };
   }, [key, intervalMs, enabled]);
 
   const refresh = useCallback(() => runner.current(), []);
-  const stale = state.failures >= STALE_AFTER_FAILURES || (state.error !== null && isUnreachable(state.error));
-  return { ...state, stale, refresh };
+  const view = state.key === key ? state : fresh<T>(key);
+  const stale = view.failures >= STALE_AFTER_FAILURES || (view.error !== null && isUnreachable(view.error));
+  return { data: view.data, error: view.error, loading: view.loading, updatedAt: view.updatedAt, failures: view.failures, ended: view.ended, stale, refresh };
 }

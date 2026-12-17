@@ -23,13 +23,16 @@ export type FleetStateKey =
 export interface FleetInput {
   /** The set's newest generation (from the set summary); 0 means nothing is published. */
   generation: number;
-  /** The newest rollout, or null when the set has none (published before rollouts existed). */
+  /**
+   * The newest rollout, or null when it is not loaded. Every published set has one, so null is not "promoted":
+   * the nodes response's own `rollout` is used instead, and with neither the state is Unknown.
+   */
   rollout: { state: RolloutState; mode: RolloutMode; target_generation: number } | null;
   /** `gate_since` from the rollout detail when it is known. Undefined: derived from the nodes. */
   gateSince?: string | null;
   promoteAfter?: string | null;
   nodes: NodesResponse | null;
-  /** The last fetch failed (with `nodes` null this is row 1, Unknown). */
+  /** The last fetch failed. Informational: row 1 (Unknown) is chosen whenever `nodes` is null. */
   failed?: boolean;
   /** Epoch ms of the time of the last successful fetch; used for `stale_after`. */
   now: number;
@@ -53,11 +56,28 @@ export const TEMPORARY_CODES: readonly string[] = ['RELOAD_BUSY', 'PREPARE_TIMEO
 
 const isoTime = (iso: string) => iso;
 
+/** Node-supplied text is cleaned and cut: one node must not be able to make the badge detail huge. */
+const MAX_PART = 64;
+const MAX_LISTED = 5;
+const part = (value: unknown) => {
+  const chars = [...cleanText(value)];
+  return chars.length > MAX_PART ? `${chars.slice(0, MAX_PART).join('')}…` : chars.join('');
+};
+const listOf = (values: string[]) => {
+  const distinct = [...new Set(values)];
+  const shown = distinct.slice(0, MAX_LISTED).join(', ');
+  return distinct.length > MAX_LISTED ? `${shown} ${f.andMore(distinct.length - MAX_LISTED)}` : shown;
+};
+
+/** Rollout states from the least to the most reassuring; two reads that disagree show the least. */
+const STATE_ORDER: RolloutState[] = ['halted', 'blocked', 'canary', 'superseded', 'promoted'];
+
 /**
  * The derived fleet state of a deployment set (spec section 10; the first matching row wins). A pure
  * function of what the control plane said. "Active" needs a promoted rollout, every registered node
  * connected, every node's `active` equal to the target `(epoch, generation, content_sha256)` and no
- * refusal, and it says the nodes reported it.
+ * NACK, and it says the nodes reported it. Every input that is missing, partial or at odds with another
+ * ends in Unknown, Pending or Refused, never in Active.
  */
 export function deriveFleetState(input: FleetInput): FleetState {
   const time = input.formatTime ?? isoTime;
@@ -69,44 +89,65 @@ export function deriveFleetState(input: FleetInput): FleetState {
     retrying,
     success: key === 'active',
   });
-  const { nodes, rollout } = input;
+  const { nodes } = input;
   if (!nodes) return make('unknown', 'neutral', f.unknown.detail());
   if (input.generation === 0) return make('unpublished', 'neutral', f.unpublished.detail());
 
-  const state = rollout?.state ?? 'promoted';
-  const target = rollout?.target_generation ?? nodes.desired.generation;
+  // The newest rollout comes from the caller and from the nodes' own snapshot. Neither may be missing, and
+  // the two reads (and the set's generation) must name the same target: they come from separate requests.
+  const known = [input.rollout, nodes.rollout].filter((r): r is NonNullable<typeof r> => r !== null);
+  const first = known[0];
+  if (!first) return make('unknown', 'neutral', f.unknown.noRollout);
+  const target = first.target_generation;
+  if (
+    known.some((r) => r.target_generation !== target) ||
+    input.generation !== target ||
+    nodes.desired.generation !== target
+  ) {
+    return make('unknown', 'neutral', f.unknown.inconsistent);
+  }
+  const state = known.map((r) => r.state).sort((a, b) => STATE_ORDER.indexOf(a) - STATE_ORDER.indexOf(b))[0] ?? first.state;
+  // A superseded newest rollout means a newer one exists that this read has not seen.
+  if (state === 'superseded') return make('unknown', 'neutral', f.unknown.inconsistent);
   if (state === 'halted') return make('halted', 'danger', f.halted.detail());
   if (state === 'blocked') return make('blocked', 'warning', f.blocked.detail());
 
   const registered = nodes.summary.registered;
-  const complete = nodes.items.length >= registered;
+  // Only a page that is the whole list lets the items speak for every node.
+  const complete = nodes.next_after === null && nodes.items.length >= registered;
 
-  // The set's desired revision is the newest rollout's target, so its epoch and content are known
-  // whenever the target is that generation; a node must match all three, not the generation alone.
+  // A node is on the target only when its epoch, generation and content all equal the set's desired revision.
   const desired = nodes.desired;
-  const isTarget = (active: ActiveRevision | null): boolean => {
-    if (!active || active.generation !== target) return false;
-    if (target !== desired.generation) return true;
-    return active.epoch === desired.epoch && (desired.content_sha256 === null || active.content_sha256 === desired.content_sha256);
-  };
+  const isTarget = (active: ActiveRevision | null): boolean =>
+    active !== null &&
+    desired.content_sha256 !== null &&
+    active.generation === target &&
+    active.epoch === desired.epoch &&
+    active.content_sha256 === desired.content_sha256;
 
+  // A NACK counts for the node's desired revision; one that does not say which revision it answers counts too.
   const desiredGeneration = (node: FleetNode) => node.desired?.generation ?? desired.generation;
-  const refusals = nodes.items.filter((node) => node.last_result?.status === 'nack' && node.last_result.generation === desiredGeneration(node));
-  const codes = [...new Set(refusals.flatMap((node) => node.last_result?.errors.map((e) => cleanText(e.code)) ?? []))];
-  const permanent = refusals.filter((node) => (node.last_result?.errors ?? []).some((e) => !TEMPORARY_CODES.includes(e.code)));
-  // A NACK the page of nodes does not show: the summary counts the whole set, so when the page is partial
-  // the NACKs beyond the ones on the page are counted as refusals (never shown as success).
+  const refusals = nodes.items.filter(
+    (node) => node.last_result?.status === 'nack' && (node.last_result.generation === null || node.last_result.generation === desiredGeneration(node)),
+  );
+  const errorsOf = (node: FleetNode) => node.last_result?.errors ?? [];
+  // A refusal with no error at all has an unknown cause: it is permanent, not one the control plane retries.
+  const permanent = refusals.filter((node) => errorsOf(node).length === 0 || errorsOf(node).some((e) => !TEMPORARY_CODES.includes(e.code)));
+  // A NACK the page of nodes does not show: the summary counts the whole set, so the NACKs beyond the ones on
+  // the page are counted as refusals (never shown as success).
   const nackedOnPage = nodes.items.filter((node) => node.last_result?.status === 'nack').length;
   const unseen = complete ? 0 : Math.max(0, nodes.summary.nacked - nackedOnPage);
   const refusedCount = permanent.length + unseen;
   if (refusedCount > 0) {
-    return make('refused', 'danger', f.refused.detail(refusedCount, codes.join(', ')));
+    const codes = listOf(refusals.flatMap((node) => errorsOf(node).map((e) => part(e.code))));
+    return make('refused', 'danger', f.refused.detail(refusedCount, codes));
   }
-  const onlyTemporary = refusals.length > 0;
+  // Row 5: a NACK whose codes are all temporary is Pending, retrying, wherever the node runs.
+  if (refusals.length > 0) return make('pending', 'primary', f.pending.retrying, true);
 
   const incompatible = nodes.items.filter((node) => node.compatibility === 'incompatible');
   if (incompatible.length > 0) {
-    const missing = [...new Set(incompatible.flatMap((node) => node.missing_capabilities.map(cleanText)))].join(', ');
+    const missing = listOf(incompatible.flatMap((node) => node.missing_capabilities.map(part)));
     return make('incompatible', 'warning', f.incompatible.detail(incompatible.length, missing));
   }
   if (registered === 0) return make('noNodes', 'warning', f.noNodes.detail());
@@ -115,9 +156,11 @@ export function deriveFleetState(input: FleetInput): FleetState {
   // histogram over the whole set, which has the epoch and generation only.
   const onTargetCount = complete
     ? nodes.items.filter((node) => isTarget(node.active)).length
-    : nodes.summary.generations
-        .filter((entry) => entry.generation === target && (target !== desired.generation || entry.epoch === desired.epoch))
-        .reduce((sum, entry) => sum + entry.nodes, 0);
+    : desired.content_sha256 === null
+      ? 0
+      : nodes.summary.generations
+          .filter((entry) => entry.generation === target && entry.epoch === desired.epoch)
+          .reduce((sum, entry) => sum + entry.nodes, 0);
 
   if (state === 'canary') {
     const cohort = nodes.items.filter((node) => node.cohort);
@@ -129,18 +172,20 @@ export function deriveFleetState(input: FleetInput): FleetState {
     return make('canaryGateClosed', 'warning', f.canaryGateClosed.detail(nodes.summary.cohort, target));
   }
 
-  if (onTargetCount === 0) return onlyTemporary ? make('pending', 'primary', f.pending.retrying, true) : make('pending', 'primary', f.pending.detail());
+  if (onTargetCount === 0) return make('pending', 'primary', f.pending.detail());
   if (onTargetCount < registered) return make('partial', 'warning', f.partial.detail(onTargetCount, registered, target));
 
-  const notConnected = registered - nodes.summary.connected;
+  const disconnected = nodes.items.filter((node) => !node.connected);
+  const notConnected = Math.max(registered - nodes.summary.connected, disconnected.length);
   const lapsed = nodes.items.filter((node) => node.stale_after !== null && Date.parse(node.stale_after) <= input.now).length;
   if (notConnected > 0 || lapsed > 0) {
-    const since = nodes.items
-      .filter((node) => !node.connected)
+    const since = disconnected
       .map((node) => node.last_seen_at)
       .filter((value): value is string => value !== null)
       .sort()[0];
     return make('stale', 'warning', f.stale.detail(Math.max(notConnected, lapsed), since ? time(since) : null));
   }
+  // Every node is on the target and connected, but a partial page cannot show the stale_after of the nodes it hides.
+  if (!complete) return make('unknown', 'neutral', f.unknown.partialPage);
   return make('active', 'success', f.active.detail(registered));
 }

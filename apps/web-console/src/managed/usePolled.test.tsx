@@ -153,4 +153,190 @@ describe('usePolled', () => {
     expect(result.current).toMatchObject({ data: 'ok', failures: 0, ended: false, stale: false });
     expect(fetcher).toHaveBeenCalledTimes(4);
   });
+  it('is not stale after the first miss, only after the second', async () => {
+    let fail = false;
+    const fetcher = vi.fn(async () => {
+      if (fail) throw new ApiError(500, 'internal', 'x', {});
+      return 'ok';
+    });
+    const { result } = renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+    await tick(0);
+    fail = true;
+    await tick(5000);
+    expect(result.current).toMatchObject({ failures: 1, stale: false });
+    await tick(10_000);
+    expect(result.current).toMatchObject({ failures: 2, stale: true });
+  });
+
+  it('waits exactly 60 s once the backoff has reached the cap', async () => {
+    const fetcher = vi.fn(async () => {
+      throw new NoAnswer();
+    });
+    renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+    await tick(0);
+    await tick(10_000);
+    await tick(20_000);
+    await tick(40_000);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    for (let round = 1; round <= 3; round++) {
+      await tick(59_999);
+      expect(fetcher).toHaveBeenCalledTimes(3 + round);
+      await tick(1);
+      expect(fetcher).toHaveBeenCalledTimes(4 + round);
+    }
+  });
+
+  it('does not shorten an interval the caller set above 60 s', async () => {
+    const fetcher = vi.fn(async () => 1);
+    renderHook(() => usePolled(fetcher, 'k', { intervalMs: 90_000 }));
+    await tick(0);
+    await tick(89_999);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await tick(1);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the data and stops polling when a later poll gets a 401', async () => {
+    let ended = false;
+    const fetcher = vi.fn(async () => {
+      if (ended) throw new ApiError(401, 'session_expired', 'x', {});
+      return 'good';
+    });
+    const { result } = renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+    await tick(0);
+    ended = true;
+    await tick(5000);
+    expect(result.current).toMatchObject({ data: 'good', ended: true });
+    await tick(120_000);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  describe('overlapping requests', () => {
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      let reject!: (error: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    it('starts a refresh even while a poll is in flight, and the refresh answer wins', async () => {
+      const pending: ReturnType<typeof deferred<string>>[] = [];
+      const fetcher = vi.fn(() => {
+        const d = deferred<string>();
+        pending.push(d);
+        return d.promise;
+      });
+      const { result } = renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+      await tick(0);
+      pending[0]?.resolve('first');
+      await tick(0);
+      await tick(5000); // a poll is now in flight
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      let refreshed = false;
+      act(() => void result.current.refresh().then(() => (refreshed = true)));
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      expect(fetcher.mock.calls[2]).toEqual([{}]);
+      pending[2]?.resolve('after the change');
+      await tick(0);
+      expect(refreshed).toBe(true);
+      expect(result.current.data).toBe('after the change');
+      pending[1]?.resolve('older');
+      await tick(0);
+      expect(result.current.data).toBe('after the change');
+    });
+
+    it('does not let an older failure replace newer data', async () => {
+      const pending: ReturnType<typeof deferred<string>>[] = [];
+      const fetcher = vi.fn(() => {
+        const d = deferred<string>();
+        pending.push(d);
+        return d.promise;
+      });
+      const { result } = renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+      await tick(0);
+      act(() => void result.current.refresh());
+      pending[1]?.resolve('new');
+      await tick(0);
+      pending[0]?.reject(new NoAnswer());
+      await tick(0);
+      expect(result.current).toMatchObject({ data: 'new', failures: 0, error: null });
+    });
+
+    it('does not start a second poll while one is in flight, not even when the tab is shown again', async () => {
+      const fetcher = vi.fn(() => new Promise<string>(() => undefined));
+      renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+      await tick(0);
+      await tick(60_000);
+      await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('unmount', () => {
+    it('stops the timer and the visibility listener', async () => {
+      const remove = vi.spyOn(document, 'removeEventListener');
+      const fetcher = vi.fn(async () => 1);
+      const { unmount } = renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+      await tick(0);
+      expect(vi.getTimerCount()).toBe(1);
+      unmount();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(remove).toHaveBeenCalledWith('visibilitychange', expect.any(Function));
+      await tick(60_000);
+      await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+
+    it('ignores an answer that arrives after unmount, and a refresh after unmount does nothing', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      let resolve!: (value: number) => void;
+      const fetcher = vi.fn(() => new Promise<number>((res) => (resolve = res)));
+      const { result, unmount } = renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+      await tick(0);
+      const refresh = result.current.refresh;
+      unmount();
+      resolve(7);
+      await tick(10_000);
+      await act(async () => void (await refresh()));
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(error).not.toHaveBeenCalled();
+    });
+  });
+
+  it('never renders the old data under a new key, not even for one render', async () => {
+    const fetcher = vi.fn(async () => 1);
+    const seen: [string, number | null][] = [];
+    const { rerender } = renderHook(
+      ({ k }) => {
+        const polled = usePolled(fetcher, k, { intervalMs: 5000 });
+        seen.push([k, polled.data]);
+        return polled;
+      },
+      { initialProps: { k: 'a' } },
+    );
+    await tick(0);
+    seen.length = 0;
+    rerender({ k: 'b' });
+    await tick(0);
+    expect(seen.filter(([k]) => k === 'b')[0]).toEqual(['b', null]);
+    expect(seen.some(([k, data]) => k === 'b' && data === null)).toBe(true);
+    expect(seen.at(-1)).toEqual(['b', 1]);
+    const firstWithData = seen.findIndex(([, data]) => data === 1);
+    expect(seen.slice(0, firstWithData).every(([, data]) => data === null)).toBe(true);
+  });
+
+  it('marks a restart on the same key (a changed interval) as a poll, and a new key as a user call', async () => {
+    const fetcher = vi.fn<(options: ReadOptions) => Promise<number>>(async () => 1);
+    const { rerender } = renderHook(({ ms, k }) => usePolled(fetcher, k, { intervalMs: ms }), { initialProps: { ms: 5000, k: 'a' } });
+    await tick(0);
+    rerender({ ms: 8000, k: 'a' });
+    await tick(0);
+    rerender({ ms: 8000, k: 'b' });
+    await tick(0);
+    expect(fetcher.mock.calls.map(([o]) => o)).toEqual([{}, { poll: true }, {}]);
+  });
 });
