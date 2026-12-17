@@ -498,12 +498,12 @@ def test_a_reject_that_breaks_the_limits_is_a_failure(start_gateway, echo, port,
     assert entry["plugin"] == "failed"
 
 
-# ---- the two bypass counts the metric wording leaves open ------------------------
+# ---- the bypass count: once per request, under the first bypass ---------------
 def test_the_bypass_metric_counts_one_per_request_and_a_later_reject_drops_it(start_gateway, echo, port, fake):
-    """Documents what the gateway does today, not what the spec's wording
-    ("bindings that continued") might ask for: one bypass is counted per
-    request, for the first fail-open binding that continued, and a request
-    that a later binding rejects counts none."""
+    """The metric counts requests that continued after at least one fail-open
+    binding went without its plugin, once per request and under the code of
+    the first such binding; a request that a later binding rejects or fails
+    is counted under that outcome only (spec 11.2)."""
     first, second = fake(), fake()
     first.command("mode exhausted")
     second.command("mode exhausted")

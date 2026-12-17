@@ -225,7 +225,8 @@ fn path_prefix_obeys_segment_boundary() {
 **Consumes:** plugin.proto dan header mutation validator V5. **Produces:** before_upstream RPC bounded dengan fail policy.
 
 - [x] Test deadline, queue saturation, malformed output, protected header, plugin crash dan cancelled work.
-- [x] Implementasikan UDS transport, persistent connection, max payload/in-flight/queue; plugin process tidak mendapat CP credential.
+- [x] Implementasikan UDS transport, persistent connection, max payload/in-flight/queue.
+- [ ] Plugin process tidak mendapat CP credential (user terpisah dan hardening unit; belum ada, direncanakan di C4c/C4d pada runner Linux root).
 - [ ] Uji fail-open hanya untuk optional enrichment; default fail-closed; CPU-heavy process termination terdokumentasi.
 - [ ] Jalankan E2E dan simpan p95/p99 profil plugin terpisah; breakpoint `feat: add optional external Python plugins`.
 
