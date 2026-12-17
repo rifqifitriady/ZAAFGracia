@@ -1472,11 +1472,14 @@ mod tests {
     }
 
     #[test]
-    fn tonics_own_timeout_message_is_a_timeout() {
-        assert_eq!(
-            mapped(Status::cancelled("Timeout expired")),
-            (503, "plugin_timeout", "timeout", true)
-        );
+    fn tonics_own_timeout_is_a_timeout_even_though_it_carries_a_source() {
+        // tonic reports its client timer as `Cancelled "Timeout expired"` and
+        // keeps the `TimeoutExpired` error as the status source, so it looks
+        // like a transport failure unless it is recognised first.
+        let mut status = Status::cancelled("Timeout expired");
+        status.set_source(std::sync::Arc::new(tonic::TimeoutExpired(())));
+        assert!(status.source().is_some());
+        assert_eq!(mapped(status), (503, "plugin_timeout", "timeout", true));
     }
 
     #[test]
@@ -1533,10 +1536,25 @@ impl CallError {
     }
 }
 
+/// True when tonic's own client timer expired: the status source chain holds
+/// a `tonic::TimeoutExpired`. Checked before `is_transport`, because that
+/// status is `Cancelled` and carries a source.
+fn is_client_timeout(status: &Status) -> bool {
+    let mut source = status.source();
+    while let Some(error) = source {
+        if error.is::<tonic::TimeoutExpired>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 /// True when the status describes the connection, not the plugin: tonic
 /// keeps the transport error as the status source, while a status the server
 /// sent (or a reply that did not decode) has none. This is the one place that
-/// relies on it (verified by the spike in `tests/python_plugin.rs`).
+/// relies on it (verified by the spike in `tests/python_plugin.rs`). A client
+/// timeout is excluded by the caller, which tests `is_client_timeout` first.
 fn is_transport(status: &Status) -> bool {
     matches!(
         status.code(),
@@ -1544,14 +1562,13 @@ fn is_transport(status: &Status) -> bool {
     ) && status.source().is_some()
 }
 
-/// The §11.1 table. The status message is never read except for tonic's own
-/// client timer text, which names no plugin data.
+/// The §11.1 table. The status message is never read.
 pub fn map_status(status: &Status) -> CallError {
     match status.code() {
         Code::DeadlineExceeded => CallError::TIMEOUT,
+        _ if is_client_timeout(status) => CallError::TIMEOUT,
         Code::Unavailable => CallError::UNAVAILABLE,
         _ if is_transport(status) => CallError::UNAVAILABLE,
-        Code::Cancelled if status.message() == "Timeout expired" => CallError::TIMEOUT,
         Code::ResourceExhausted => CallError::OVERLOADED,
         Code::Unknown => CallError::failed("grpc_unknown", true),
         Code::Internal => CallError::failed("grpc_internal", true),
