@@ -218,14 +218,14 @@ fn path_prefix_obeys_segment_boundary() {
 
 ### C4 — Python external plugin opt-in
 
-**Dekomposisi (spec `docs/design/specs/2026-12-16-python-plugin-c4-design.md` §18):** C4a kontrak, konfigurasi dan tooling statis (plugin.proto + `proto-gen`, schema `plugin_servers`, compile, `check`/`explain`, capability `python_plugins` di control plane; `serve` menolak plugin Python dengan `CAPABILITY_UNAVAILABLE`); C4b klien runtime Rust; C4c plugin server, SDK dan packaging; C4d integrasi managed dan profil. Rencana C4a: `docs/design/plans/2026-12-16-python-plugin-c4a.md`.
+**Dekomposisi (spec `docs/design/specs/2026-12-16-python-plugin-c4-design.md` §18):** C4a kontrak, konfigurasi dan tooling statis (plugin.proto + `proto-gen`, schema `plugin_servers`, compile, `check`/`explain`, capability `python_plugins` di control plane); C4b klien runtime Rust; C4c plugin server, SDK dan packaging; C4d integrasi managed dan profil. Rencana C4a: `docs/design/plans/2026-12-16-python-plugin-c4a.md`. C4b (klien runtime Rust, handshake, circuit breaker, validasi output, telemetri, reload, `check --probe-plugins`) selesai; rencana: `docs/design/plans/2026-12-17-python-plugin-c4b.md`. Node managed menolak `plugin_servers` dengan `PLUGIN_MANAGED_UNSUPPORTED` sampai C4d.
 
 **Files:** `python/plugin-server/pyproject.toml`, source plugin server sesuai PROJECT_STRUCTURE, `crates/gateway-runtime/src/python_plugin.rs`, `tests/integration/test_python_plugin.py`.
 
 **Consumes:** plugin.proto dan header mutation validator V5. **Produces:** before_upstream RPC bounded dengan fail policy.
 
-- [ ] Test deadline, queue saturation, malformed output, protected header, plugin crash dan cancelled work.
-- [ ] Implementasikan UDS transport, persistent connection, max payload/in-flight/queue; plugin process tidak mendapat CP credential.
+- [x] Test deadline, queue saturation, malformed output, protected header, plugin crash dan cancelled work.
+- [x] Implementasikan UDS transport, persistent connection, max payload/in-flight/queue; plugin process tidak mendapat CP credential.
 - [ ] Uji fail-open hanya untuk optional enrichment; default fail-closed; CPU-heavy process termination terdokumentasi.
 - [ ] Jalankan E2E dan simpan p95/p99 profil plugin terpisah; breakpoint `feat: add optional external Python plugins`.
 
