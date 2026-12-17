@@ -350,6 +350,32 @@ describe('deriveFleetState (spec section 10)', () => {
     expect(deriveFleetState(base({ nodes: page })).detail).toBe('2 of 3 nodes run generation 5.');
   });
 
+  it('counts a stale_after equal to now as passed: the estimate is reached, and a doubt is never health', () => {
+    const equal = node('b', { stale_after: new Date(NOW).toISOString() });
+    expect(deriveFleetState(base({ nodes: nodes([node('a'), equal]) })).key).toBe('stale');
+    const justAfter = node('b', { stale_after: new Date(NOW + 1).toISOString() });
+    expect(deriveFleetState(base({ nodes: nodes([node('a'), justAfter]) })).key).toBe('active');
+  });
+
+  it('counts the nodes it saw when the summary registered fewer, never fewer than were seen', () => {
+    const items = [node('a'), node('b'), node('c')];
+    // The summary was read a moment earlier: it knows two registered and two connected, the page has three nodes.
+    const state = deriveFleetState(base({ nodes: nodes(items, { registered: 2, connected: 2 }) }));
+    expect(state.key).toBe('stale');
+    expect(state.detail).toContain('1 node not connected');
+  });
+
+  it('counts the larger of the summary and the disconnected rows as not connected', () => {
+    const items = [node('a'), node('b', { connected: false }), node('c')];
+    // The summary says every node is connected, the rows show one is not: the rows win.
+    const state = deriveFleetState(base({ nodes: nodes(items, { connected: 3 }) }));
+    expect(state.key).toBe('stale');
+    expect(state.detail).toContain('1 node not connected');
+    // And the summary wins when it says more nodes are not connected than the page lists.
+    const wider = deriveFleetState(base({ nodes: nodes([node('a'), node('b')], { registered: 4, connected: 1 }) }));
+    expect(wider.key).toBe('partial');
+  });
+
   it('treats a stale_after it cannot read as passed', () => {
     expect(deriveFleetState(base({ nodes: nodes([node('a'), node('b', { stale_after: 'not a time' })]) })).key).toBe('stale');
   });

@@ -53,7 +53,8 @@ const delayAfter = (intervalMs: number, failures: number) =>
  *
  * The newest request wins: `refresh()` always starts a new request, even when a poll is in flight, and the
  * answer of an older request never replaces a newer one, and the promise of `refresh()` resolves when the newest
- * request settles. A failed `refresh()` counts as a missed poll; only an answer clears the count. Nothing is applied
+ * request settles. A failed `refresh()` counts as a missed poll; only an answer clears the count, and the count survives
+ * a restart on the same key (a changed interval, `enabled` switched off and on). Nothing is applied
  * after unmount or a key change.
  * `fetcher` is read through a ref: pass a new function when its inputs change and use `key` to restart.
  */
@@ -66,6 +67,9 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
   });
   const runner = useRef<() => Promise<void>>(() => Promise.resolve());
   const startedKey = useRef<string | null>(null);
+  // The missed polls of the current key. It lives here and not in the effect, so a restart caused by a changed
+  // interval or `enabled` continues the count that the state (and its stale mark) already shows.
+  const missed = useRef<{ key: string; count: number }>({ key, count: 0 });
 
   useEffect(() => {
     // A new key is a new subject: forget the old data instead of showing it under the new heading.
@@ -76,7 +80,12 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
     if (!enabled) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let failures = 0;
+    if (missed.current.key !== key) missed.current = { key, count: 0 };
+    let failures = missed.current.count;
+    const setFailures = (count: number) => {
+      failures = count;
+      missed.current = { key, count };
+    };
     let finished = false;
     let sequence = 0;
     let inFlight = 0;
@@ -119,7 +128,7 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
         const data = await latest.current.fetcher(mode === 'poll' ? { poll: true } : {});
         if (!alive || mine !== sequence) return;
         startedKey.current = key;
-        failures = 0;
+        setFailures(0);
         const at = (latest.current.now ?? Date.now)();
         setState({ key, data, error: null, loading: false, updatedAt: at, failures: 0, ended: false });
         if (latest.current.done?.(data)) finished = true;
@@ -128,16 +137,19 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
         startedKey.current = key;
         if (isSessionEnded(error)) {
           finished = true;
+          // A tick that found this request out may have armed a timer: nothing is polled after a 401.
+          clearTimeout(timer);
           setState((s) => (s.key === key ? { ...s, error, loading: false, ended: true } : s));
           return;
         }
-        failures += 1;
-        const count = failures;
+        const count = failures + 1;
+        setFailures(count);
         setState((s) => (s.key === key ? { ...s, error, loading: false, failures: count } : s));
       } finally {
         inFlight -= 1;
       }
-      if (mine === sequence) schedule();
+      // Every path that reaches this line is the newest request: the others returned above.
+      schedule();
     };
 
     const run = (mode: 'initial' | 'poll' | 'refresh'): Promise<void> => {

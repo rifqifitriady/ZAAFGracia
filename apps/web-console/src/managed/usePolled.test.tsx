@@ -458,4 +458,90 @@ describe('usePolled', () => {
     expect(fetcher.mock.calls.length).toBeGreaterThan(0);
     expect(fetcher.mock.calls.every(([o]) => o.poll === undefined)).toBe(true);
   });
+
+  describe('a restart on the same key', () => {
+    it('keeps counting the missed polls, so a changed interval does not clear the stale mark', async () => {
+      const fetcher = vi.fn(async () => {
+        throw new NoAnswer();
+      });
+      const { result, rerender } = renderHook(({ ms }) => usePolled(fetcher, 'k', { intervalMs: ms }), { initialProps: { ms: 5000 } });
+      await tick(0);
+      await tick(10_000);
+      expect(result.current).toMatchObject({ failures: 2, stale: true });
+      rerender({ ms: 8000 });
+      await tick(0);
+      // The first failing poll after the restart is the third miss, not the first one.
+      expect(result.current).toMatchObject({ failures: 3, stale: true });
+    });
+
+    it('keeps counting across a pause and a resume of the same key', async () => {
+      const fetcher = vi.fn(async () => {
+        throw new NoAnswer();
+      });
+      const { result, rerender } = renderHook(({ enabled }) => usePolled(fetcher, 'k', { intervalMs: 5000, enabled }), { initialProps: { enabled: true } });
+      await tick(0);
+      await tick(10_000);
+      expect(result.current.stale).toBe(true);
+      rerender({ enabled: false });
+      rerender({ enabled: true });
+      await tick(0);
+      expect(result.current).toMatchObject({ failures: 3, stale: true });
+    });
+
+    it('starts from zero for a new key, and clears the count with the first answer', async () => {
+      let fail = true;
+      const fetcher = vi.fn(async () => {
+        if (fail) throw new ApiError(500, 'internal', 'x', {});
+        return 'ok';
+      });
+      const { result, rerender } = renderHook(({ k }) => usePolled(fetcher, k, { intervalMs: 5000 }), { initialProps: { k: 'a' } });
+      await tick(0);
+      await tick(10_000);
+      expect(result.current.failures).toBe(2);
+      rerender({ k: 'b' });
+      await tick(0);
+      expect(result.current).toMatchObject({ failures: 1, stale: false });
+      fail = false;
+      await tick(10_000);
+      expect(result.current).toMatchObject({ data: 'ok', failures: 0, stale: false });
+    });
+  });
+
+  it('leaves no timer armed after a 401 that arrives while a read found the request still out', async () => {
+    let reject!: (error: unknown) => void;
+    const fetcher = vi.fn(
+      () =>
+        new Promise<number>((_, rej) => {
+          reject = rej;
+        }),
+    );
+    const { result } = renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+    await tick(0);
+    // The tab is shown again while the first request is still out: that read finds the line busy and arms a timer.
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
+    expect(vi.getTimerCount()).toBe(1);
+    await act(async () => reject(new ApiError(401, 'session_expired', 'x', {})));
+    expect(result.current.ended).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  describe('while the tab is hidden', () => {
+    it('a refresh is the user\'s own and goes out at once, without waiting for the tab', async () => {
+      let calls = 0;
+      const fetcher = vi.fn<(options: ReadOptions) => Promise<number>>(async () => ++calls);
+      const { result } = renderHook(() => usePolled(fetcher, 'k', { intervalMs: 5000 }));
+      await tick(0);
+      vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+      await act(async () => void (await result.current.refresh()));
+      expect(fetcher.mock.calls.map(([o]) => o)).toEqual([{}, {}]);
+      expect(result.current.data).toBe(2);
+      // The ticks that follow still wait for the tab.
+      await tick(60_000);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+      await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
+      expect(fetcher).toHaveBeenCalledTimes(3);
+    });
+  });
 });
