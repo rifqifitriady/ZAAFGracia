@@ -141,6 +141,35 @@ mod tests {
     }
 
     #[test]
+    fn every_code_of_the_transport_list_is_unavailable_with_a_source_and_not_without() {
+        for code in [
+            Code::Unknown,
+            Code::Internal,
+            Code::Cancelled,
+            Code::Unavailable,
+        ] {
+            let mut with_source = Status::new(code, "closed");
+            with_source.set_source(std::sync::Arc::new(std::io::Error::other("reset")));
+            assert!(is_transport(&with_source), "{code:?} with a source");
+            assert_eq!(
+                mapped(with_source),
+                (503, "plugin_unavailable", "unavailable", true),
+                "{code:?}"
+            );
+            // The server sent this status: no source, so it is not transport.
+            assert!(
+                !is_transport(&Status::new(code, "from the plugin")),
+                "{code:?}"
+            );
+        }
+        // A code outside the list is never transport, source or not.
+        let mut other = Status::new(Code::InvalidArgument, "x");
+        other.set_source(std::sync::Arc::new(std::io::Error::other("reset")));
+        assert!(!is_transport(&other));
+        assert_eq!(mapped(other), (500, "plugin_failed", "grpc_other", false));
+    }
+
+    #[test]
     fn tonics_own_timeout_is_a_timeout_even_though_it_carries_a_source() {
         // tonic reports its client timer as `Cancelled "Timeout expired"` and
         // keeps the `TimeoutExpired` error as the status source, so it looks

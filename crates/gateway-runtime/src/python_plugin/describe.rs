@@ -63,28 +63,66 @@ pub fn check_bindings(info: &DescribeResponse, bound: &[Bound<'_>]) -> Vec<Probl
             ));
             continue;
         }
-        if let Err(message) = check_config(&plugin.config_schema_json, &b.binding.config_json) {
-            problems.push(Problem::new(PLUGIN_INVALID, at("config"), message));
+        if let Err(refusal) = check_config(&plugin.config_schema_json, &b.binding.config_json) {
+            problems.push(Problem::new(
+                PLUGIN_INVALID,
+                format!("{}{}", at("config"), refusal.sub_pointer),
+                refusal.message,
+            ));
         }
     }
     problems
 }
 
-fn check_config(schema_json: &[u8], config_json: &[u8]) -> Result<(), String> {
+/// The longest sub-pointer (below `/config`) a problem carries; a plugin
+/// chooses the names in its schema, so the pointer is bounded.
+const MAX_SUB_POINTER_BYTES: usize = 128;
+
+/// Why a config was refused: a fixed message, and where inside the config the
+/// schema stopped (empty for the whole config).
+struct Refusal {
+    message: &'static str,
+    sub_pointer: String,
+}
+
+impl Refusal {
+    fn of(message: &'static str) -> Self {
+        Self {
+            message,
+            sub_pointer: String::new(),
+        }
+    }
+}
+
+fn check_config(schema_json: &[u8], config_json: &[u8]) -> Result<(), Refusal> {
     let schema: Map<String, Value> = if schema_json.is_empty() {
         Map::new()
     } else {
         match serde_json::from_slice(schema_json) {
             Ok(Value::Object(map)) => map,
-            _ => return Err("the plugin's config schema is not a JSON object".into()),
+            _ => {
+                return Err(Refusal::of(
+                    "the plugin's config schema is not a JSON object",
+                ));
+            }
         }
     };
     gateway_lua::check_config_schema(&schema).map_err(|_| {
-        "the plugin's config schema uses an unsupported JSON Schema feature".to_string()
+        Refusal::of("the plugin's config schema uses an unsupported JSON Schema feature")
     })?;
     let config: Value =
-        serde_json::from_slice(config_json).map_err(|_| "the config is not JSON".to_string())?;
-    gateway_lua::validate_config_schema(&schema, &config)
+        serde_json::from_slice(config_json).map_err(|_| Refusal::of("the config is not JSON"))?;
+    gateway_lua::validate_config_schema(&schema, &config).map_err(|mut pointer| {
+        let mut end = pointer.len().min(MAX_SUB_POINTER_BYTES);
+        while !pointer.is_char_boundary(end) {
+            end -= 1;
+        }
+        pointer.truncate(end);
+        Refusal {
+            message: "the config does not match the plugin's config schema",
+            sub_pointer: pointer,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -221,7 +259,7 @@ mod tests {
         );
         assert_eq!(
             pointers(&problems),
-            ["PLUGIN_INVALID /spec/plugins/7/config"]
+            ["PLUGIN_INVALID /spec/plugins/7/config/k"]
         );
         assert!(!problems[0].message.contains("canary-value"));
         let good = binding("enrich", r#"{"k":1}"#);
@@ -250,6 +288,55 @@ mod tests {
         assert_eq!(
             pointers(&problems),
             ["PLUGIN_INVALID /spec/plugins/0/config"]
+        );
+    }
+
+    #[test]
+    fn a_name_the_plugin_chose_never_reaches_the_message_and_the_pointer_is_bounded() {
+        let name = format!("canary-{}", "n".repeat(300));
+        let schema = format!(r#"{{"type":"object","required":["{name}"]}}"#);
+        let b = binding("enrich", "{}");
+        let problems = check_bindings(
+            &info(&schema),
+            &[Bound {
+                spec_index: 3,
+                binding: &b,
+            }],
+        );
+        assert_eq!(problems.len(), 1);
+        assert!(!problems[0].message.contains("canary"));
+        assert_eq!(
+            problems[0].message,
+            "the config does not match the plugin's config schema"
+        );
+        assert!(
+            problems[0]
+                .pointer
+                .starts_with("/spec/plugins/3/config/canary-")
+        );
+        assert_eq!(
+            problems[0].pointer.len(),
+            "/spec/plugins/3/config".len() + MAX_SUB_POINTER_BYTES
+        );
+    }
+
+    #[test]
+    fn a_schema_that_is_not_an_object_is_a_problem_at_config() {
+        let b = binding("enrich", "{}");
+        let problems = check_bindings(
+            &info("[1]"),
+            &[Bound {
+                spec_index: 2,
+                binding: &b,
+            }],
+        );
+        assert_eq!(
+            pointers(&problems),
+            ["PLUGIN_INVALID /spec/plugins/2/config"]
+        );
+        assert_eq!(
+            problems[0].message,
+            "the plugin's config schema is not a JSON object"
         );
     }
 }

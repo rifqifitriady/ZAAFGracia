@@ -11,6 +11,9 @@ use crate::python_plugin::plugin_proto::{
 };
 
 pub const MAX_REJECT_BODY_BYTES: usize = 4096;
+/// The spec's cap. Only three names are allowed and none may repeat, so the
+/// name rules already bound the list at three; this keeps the stated limit
+/// as a cheap first check.
 pub const MAX_REJECT_HEADERS: usize = 8;
 pub const MAX_REJECT_HEADER_VALUE_BYTES: usize = 1024;
 /// The values a reject may give `content-type`.
@@ -277,6 +280,35 @@ mod tests {
     }
 
     #[test]
+    fn exactly_the_mutation_limit_is_accepted_and_one_more_is_refused() {
+        let b = binding(&["x-tier"], false);
+        let many = |n: usize| {
+            cont(
+                (0..n)
+                    .map(|_| wire(MutationOperation::Set, "x-tier", &["v"]))
+                    .collect(),
+            )
+        };
+        assert_eq!(MAX_MUTATIONS, 32);
+        let Decision::Continue(m) = decide(many(MAX_MUTATIONS), &b).unwrap() else {
+            panic!("expected continue")
+        };
+        assert_eq!(m.len(), MAX_MUTATIONS);
+        assert_eq!(error(many(MAX_MUTATIONS + 1), &b), "invalid_mutation");
+    }
+
+    #[test]
+    fn an_unknown_operation_number_is_invalid_mutation() {
+        let b = binding(&["x-tier"], false);
+        let unknown = Wire {
+            operation: 99,
+            name: "x-tier".into(),
+            values: vec![b"v".to_vec()],
+        };
+        assert_eq!(error(cont(vec![unknown]), &b), "invalid_mutation");
+    }
+
+    #[test]
     fn errors_never_carry_a_header_name_or_value() {
         let b = binding(&["x-tier"], false);
         let e = decide(
@@ -324,8 +356,39 @@ mod tests {
             "invalid_reject"
         );
         assert!(decide(reject(403, &vec![b'a'; 4096], &[]), &b).is_ok());
-        let nine: Vec<(&str, &str)> = vec![("retry-after", "1"); 9];
+        // The count bound (`MAX_REJECT_HEADERS`) is a second guard: with three
+        // allowed names and duplicates refused, no list longer than three
+        // passes, so exactly eight headers cannot be built to test it.
+        let nine: Vec<(&str, &str)> = vec![
+            ("content-type", "application/json"),
+            ("retry-after", "1"),
+            ("www-authenticate", "Basic"),
+            ("x-a", "1"),
+            ("x-b", "2"),
+            ("x-c", "3"),
+            ("x-d", "4"),
+            ("x-e", "5"),
+            ("x-f", "6"),
+        ];
         assert_eq!(error(reject(429, b"", &nine), &b), "invalid_reject");
+        // The value limit is exactly 1024 bytes.
+        assert!(decide(reject(429, b"", &[("retry-after", &"1".repeat(1024))]), &b).is_ok());
+        assert_eq!(
+            error(reject(429, b"", &[("retry-after", &"1".repeat(1025))]), &b),
+            "invalid_reject"
+        );
+        // A header with two values is refused.
+        let two_values = ExecuteResponse {
+            action: Some(Action::RejectAction(RejectAction {
+                http_status: 429,
+                body: Vec::new(),
+                headers: vec![Header {
+                    name: "retry-after".into(),
+                    values: vec![b"1".to_vec(), b"2".to_vec()],
+                }],
+            })),
+        };
+        assert_eq!(error(two_values, &b), "invalid_reject");
         assert_eq!(
             error(reject(403, b"", &[("set-cookie", "a=b")]), &b),
             "invalid_reject"

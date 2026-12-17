@@ -174,4 +174,25 @@ mod tests {
             CallError::INPUT_TOO_LARGE
         );
     }
+
+    #[test]
+    fn a_request_header_name_matches_whatever_its_case() {
+        let b = binding(&["x-user"]);
+        let r = build(&b, 32768, "/", &[("X-User", "1"), ("x-USER", "2")]).unwrap();
+        assert_eq!(r.allowed_headers.len(), 1);
+        assert_eq!(r.allowed_headers[0].name, "x-user");
+        assert_eq!(r.allowed_headers[0].values, [b"1".to_vec(), b"2".to_vec()]);
+    }
+
+    #[test]
+    fn a_request_of_exactly_max_request_bytes_is_sent_and_one_byte_less_room_is_not() {
+        let b = binding(&["x-user"]);
+        let headers = [("x-user", "value")];
+        let size = build(&b, u32::MAX, "/", &headers).unwrap().encoded_len();
+        assert!(build(&b, size as u32, "/", &headers).is_ok());
+        assert_eq!(
+            build(&b, size as u32 - 1, "/", &headers).unwrap_err(),
+            CallError::INPUT_TOO_LARGE
+        );
+    }
 }
