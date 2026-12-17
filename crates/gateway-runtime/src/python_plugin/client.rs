@@ -4,7 +4,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,6 +22,7 @@ use crate::python_plugin::circuit::{Backoff, Change, Circuit, State, jitter_unit
 use crate::python_plugin::describe::{Bound, PROTOCOL_VERSION, check_bindings};
 use crate::python_plugin::error::{CallError, map_status};
 use crate::python_plugin::gate::{Gate, Permit};
+use crate::python_plugin::output::{Decision, decide};
 use crate::python_plugin::plugin_proto::plugin_service_client::PluginServiceClient;
 use crate::python_plugin::plugin_proto::{
     DescribeRequest, DescribeResponse, ExecuteRequest, ExecuteResponse,
@@ -148,6 +149,9 @@ pub(crate) struct Shared {
     kick: Notify,
     opens: AtomicU64,
     reconnects: AtomicU64,
+    /// `plugin_client_fault` was written for this client: one line per
+    /// client, never one per request (spec 11.4).
+    fault_logged: AtomicBool,
     /// The event lines this server wrote, for the tests.
     #[cfg(test)]
     written: Mutex<Vec<Value>>,
@@ -206,6 +210,7 @@ impl Shared {
             kick: Notify::new(),
             opens: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
+            fault_logged: AtomicBool::new(false),
             #[cfg(test)]
             written: Mutex::new(Vec::new()),
             def,
@@ -685,34 +690,40 @@ impl Shared {
         Ok((permit, budget))
     }
 
-    /// Awaits the spawned call; dropping this future aborts it. The outcome
-    /// of a call that ran is reported to the circuit. A task that panicked
-    /// or was cancelled says nothing about the server, so it reports nothing
-    /// and leaves the consecutive count as it is.
+    /// Awaits the spawned call and validates its answer; dropping this future
+    /// aborts the call. The decided outcome of a call that ran is reported to
+    /// the circuit: a valid answer resets the consecutive count, a counted
+    /// failure counts, and everything else (an overloaded server, a refused
+    /// request, invalid output) neither counts nor resets it. A task that
+    /// panicked or was cancelled says nothing about the server, so it reports
+    /// nothing and leaves the count as it is.
     async fn finish(
         &self,
         task: JoinHandle<Result<ExecuteResponse, CallError>>,
-    ) -> Result<ExecuteResponse, CallError> {
+        binding: &CompiledPythonPlugin,
+    ) -> Result<Decision, CallError> {
         match AbortOnDrop(task).await {
             Ok(result) => {
-                self.settle(&result);
-                result
+                let decided = result.and_then(|response| decide(response, binding));
+                self.settle(&decided);
+                decided
             }
             Err(_) => {
-                self.event(
-                    Level::Error,
-                    "plugin_client_fault",
-                    json!({ "server": self.def.id }),
-                );
+                // A fault repeats for every call; the line is written once.
+                if !self.fault_logged.swap(true, Ordering::AcqRel) {
+                    self.event(
+                        Level::Error,
+                        "plugin_client_fault",
+                        json!({ "server": self.def.id }),
+                    );
+                }
                 Err(CallError::failed(PluginError::GrpcOther, false))
             }
         }
     }
 
-    /// Feeds the circuit: a counted failure counts and a success resets the
-    /// consecutive count. Any other failure (an overloaded server, a refused
-    /// request, invalid output) neither counts nor resets it.
-    fn settle(&self, result: &Result<ExecuteResponse, CallError>) {
+    /// Feeds the circuit with the decided outcome of a call.
+    fn settle(&self, result: &Result<Decision, CallError>) {
         let change = {
             let mut circuit = self.lock_circuit();
             match result {
@@ -730,6 +741,27 @@ impl Shared {
     }
 }
 
+/// What `PythonPluginClient::call` came to.
+#[derive(Debug)]
+pub struct Answer {
+    /// The validated answer, or why there is none. The error is not to be fed
+    /// back to the circuit: the call already reported what concerns it.
+    pub result: Result<Decision, CallError>,
+    /// From reaching the gate (queue wait included) to the validated answer,
+    /// when an RPC was attempted. `None` for a refusal made without one: an
+    /// open circuit, a spent route, no connection, a full or timed out queue.
+    pub took: Option<Duration>,
+}
+
+impl Answer {
+    fn refused(error: CallError) -> Self {
+        Answer {
+            result: Err(error),
+            took: None,
+        }
+    }
+}
+
 impl PythonPluginClient {
     /// One `Execute` (spec 9.2 to 9.5). The checks run in this order: an open
     /// circuit fails at once `UNAVAILABLE`; a route with no time left fails
@@ -737,8 +769,8 @@ impl PythonPluginClient {
     /// `UNAVAILABLE`; the gate admits (waiting no longer than the route has
     /// left) or fails `OVERLOADED`; the budget is the binding's deadline
     /// capped by the route time left. Dropping the returned future cancels
-    /// the RPC on the server and frees the slot. The caller applies
-    /// `output::decide` to the answer.
+    /// the RPC on the server and frees the slot. The answer is validated here
+    /// (`output::decide`, all or nothing) before the circuit hears of it.
     ///
     /// Only a call that reached the server (or found no connection) reports
     /// to the circuit; every refusal made here is left out, and the error it
@@ -749,21 +781,28 @@ impl PythonPluginClient {
         binding: &CompiledPythonPlugin,
         mut request: ExecuteRequest,
         route_left: Option<Duration>,
-    ) -> Result<ExecuteResponse, CallError> {
+    ) -> Answer {
         let shared = self.shared();
         if !shared.lock_circuit().allows() {
-            return Err(CallError::UNAVAILABLE);
+            return Answer::refused(CallError::UNAVAILABLE);
         }
         if route_spent(route_left) {
-            return Err(CallError::ROUTE_TIMEOUT);
+            return Answer::refused(CallError::ROUTE_TIMEOUT);
         }
         let Some(channel) = shared.channel.borrow().clone() else {
             let failed = Err(CallError::UNAVAILABLE);
             shared.settle(&failed);
-            return failed;
+            return Answer {
+                result: failed,
+                took: None,
+            };
         };
         let deadline = Duration::from_millis(u64::from(binding.deadline_ms));
-        let (permit, budget) = shared.admit(deadline, route_left).await?;
+        let began = Instant::now();
+        let (permit, budget) = match shared.admit(deadline, route_left).await {
+            Ok(admitted) => admitted,
+            Err(error) => return Answer::refused(error),
+        };
         request.remaining_timeout_ms = (budget.as_millis() as u32).saturating_sub(1);
         let task = runtime().spawn(execute(
             channel,
@@ -772,7 +811,11 @@ impl PythonPluginClient {
             shared.def.max_response_bytes as usize,
             permit,
         ));
-        shared.finish(task).await
+        let result = shared.finish(task, binding).await;
+        Answer {
+            result,
+            took: Some(began.elapsed()),
+        }
     }
 }
 
@@ -1581,6 +1624,7 @@ mod tests {
             let e = client
                 .call(&b, ExecuteRequest::default(), Some(left))
                 .await
+                .result
                 .unwrap_err();
             assert_eq!(e, CallError::ROUTE_TIMEOUT, "{left:?}");
         }
@@ -1590,6 +1634,7 @@ mod tests {
         let e = client
             .call(&b, ExecuteRequest::default(), Some(ms(100)))
             .await
+            .result
             .unwrap_err();
         assert_eq!(e, CallError::UNAVAILABLE);
         assert_eq!(client.status().circuit, State::Open);
@@ -1597,7 +1642,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_success_resets_the_count_and_an_uncounted_failure_leaves_it() {
-        let ok = Ok(ExecuteResponse::default());
+        let ok = Ok(Decision::Continue(Vec::new()));
         let counted = Err(CallError::TIMEOUT);
         let refused = Err(CallError::OVERLOADED);
         let invalid = Err(CallError::failed(PluginError::GrpcOther, false));
@@ -1639,7 +1684,10 @@ mod tests {
             let _ = numbers[std::hint::black_box(1)];
             Ok(ExecuteResponse::default())
         });
-        let e = shared.finish(panicked).await.unwrap_err();
+        let e = shared
+            .finish(panicked, &plugin_binding())
+            .await
+            .unwrap_err();
         assert_eq!(
             (e.code, e.error, e.counted),
             ("plugin_failed", PluginError::GrpcOther, false)
@@ -1648,8 +1696,9 @@ mod tests {
 
         let cancelled: Task = runtime().spawn(std::future::pending());
         cancelled.abort();
-        assert!(shared.finish(cancelled).await.is_err());
-        assert_eq!(logged(&shared, "plugin_client_fault"), 2);
+        assert!(shared.finish(cancelled, &plugin_binding()).await.is_err());
+        // A fault repeats for every call: the line is written once per client.
+        assert_eq!(logged(&shared, "plugin_client_fault"), 1);
 
         // Neither reset the count of the first failure: one more opens it.
         assert_eq!(shared.lock_circuit().state(), State::Closed);

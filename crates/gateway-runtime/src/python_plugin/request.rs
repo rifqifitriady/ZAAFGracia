@@ -37,11 +37,11 @@ pub fn build_request<'a>(
         })
         .collect();
     for (name, value) in headers {
-        let visible = value.bytes().all(|b| (0x20..=0x7e).contains(&b));
+        // The values are scanned only for a header the binding asked for.
         if let Some(h) = allowed
             .iter_mut()
             .find(|h| h.name.eq_ignore_ascii_case(name))
-            && visible
+            && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
         {
             h.values.push(value.as_bytes().to_vec());
         }

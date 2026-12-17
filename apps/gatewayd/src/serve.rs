@@ -1405,7 +1405,7 @@ mod tests {
         let failed = gateway_runtime::python_plugin::block_on(async move {
             client.call(&binding, ExecuteRequest::default(), None).await
         });
-        assert!(failed.is_err());
+        assert!(failed.result.is_err());
         let store = Arc::new(SnapshotStore::new(first));
         let metrics = Metrics::new("test");
         register_python_server_metrics(&metrics, &store);

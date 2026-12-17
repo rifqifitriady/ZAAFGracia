@@ -23,11 +23,9 @@ use gateway_runtime::python_plugin::circuit::State;
 use gateway_runtime::python_plugin::client::{PythonPluginClient, VerifyError};
 use gateway_runtime::python_plugin::describe::Bound;
 use gateway_runtime::python_plugin::error::CallError;
-use gateway_runtime::python_plugin::output::{Decision, decide};
+use gateway_runtime::python_plugin::output::Decision;
 use gateway_runtime::python_plugin::plugin_proto::plugin_service_client::PluginServiceClient;
-use gateway_runtime::python_plugin::plugin_proto::{
-    DescribeRequest, ExecuteRequest, ExecuteResponse, Phase,
-};
+use gateway_runtime::python_plugin::plugin_proto::{DescribeRequest, ExecuteRequest, Phase};
 use gateway_runtime::python_plugin::request::build_request;
 use gateway_runtime::python_plugin::socket;
 use gateway_telemetry::PluginError;
@@ -644,7 +642,7 @@ async fn run(
     client: &PythonPluginClient,
     b: &CompiledPythonPlugin,
     route_left: Option<Duration>,
-) -> Result<ExecuteResponse, CallError> {
+) -> Result<Decision, CallError> {
     let request = build_request(
         b,
         32768,
@@ -654,7 +652,7 @@ async fn run(
         "/",
         [("x-user", "42")].into_iter(),
     )?;
-    client.call(b, request, route_left).await
+    client.call(b, request, route_left).await.result
 }
 
 fn started(fake: &Fake, tweak: impl FnOnce(&mut CompiledPluginServer)) -> PythonPluginClient {
@@ -671,8 +669,7 @@ async fn a_call_sends_the_request_and_returns_validated_mutations() {
     let b = binding("enrich", r#"{"k":1}"#);
     assert!(until(5, || client.status().up).await);
     fake.say(r#"mutate [{"op": "set", "name": "x-tier", "values": ["gold"]}]"#);
-    let response = run(&client, &b, None).await.unwrap();
-    let Decision::Continue(mutations) = decide(response, &b).unwrap() else {
+    let Decision::Continue(mutations) = run(&client, &b, None).await.unwrap() else {
         panic!("expected continue")
     };
     assert_eq!(
@@ -951,6 +948,47 @@ async fn a_queued_call_runs_with_the_budget_left_after_its_wait() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn the_call_record_runs_from_the_gate_and_only_for_an_admitted_call() {
+    let mut fake = Fake::start(&[]);
+    let client = std::sync::Arc::new(started(&fake, |d| {
+        d.max_in_flight = 1;
+        d.queue_capacity = 1;
+        d.queue_timeout_ms = 1000;
+    }));
+    let mut b = binding("enrich", "{}");
+    b.deadline_ms = 2000;
+    assert!(until(5, || client.status().up).await);
+    fake.say("mode slow 300");
+    let call = |client: std::sync::Arc<PythonPluginClient>, b: CompiledPythonPlugin| async move {
+        let request =
+            build_request(&b, 32768, "route", "rid-1", "GET", "/", std::iter::empty()).unwrap();
+        client.call(&b, request, None).await
+    };
+    let first = tokio::spawn(call(client.clone(), b.clone()));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let second = tokio::spawn(call(client.clone(), b.clone()));
+    let (first, second) = (first.await.unwrap(), second.await.unwrap());
+    assert!(first.result.is_ok() && second.result.is_ok());
+    // The second call waited for the first one's slot (about 250 ms) and
+    // then ran for 300 ms: its record includes the wait.
+    let (first, second) = (first.took.unwrap(), second.took.unwrap());
+    assert!(first >= Duration::from_millis(280), "{first:?}");
+    assert!(second >= Duration::from_millis(500), "{second:?}");
+    // A queue that is full refuses at once and is not a call.
+    fake.say("mode slow 600");
+    let held = tokio::spawn(call(client.clone(), b.clone()));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let queued = tokio::spawn(call(client.clone(), b.clone()));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let refused = call(client.clone(), b.clone()).await;
+    assert_eq!(refused.result.unwrap_err(), CallError::OVERLOADED);
+    assert!(refused.took.is_none());
+    held.abort();
+    queued.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
 async fn an_uncounted_failure_between_counted_ones_does_not_reset_the_count() {
     let mut fake = Fake::start(&[]);
     let client = started(&fake, |d| d.circuit_failure_threshold = 2);
@@ -972,6 +1010,60 @@ async fn an_uncounted_failure_between_counted_ones_does_not_reset_the_count() {
         run(&client, &b, None).await.unwrap_err().error,
         PluginError::GrpcInternal
     );
+    assert_eq!(client.status().circuit, State::Open);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn an_invalid_answer_between_counted_failures_does_not_reset_the_count() {
+    let mut fake = Fake::start(&[]);
+    let client = started(&fake, |d| d.circuit_failure_threshold = 2);
+    let b = binding("enrich", "{}");
+    assert!(until(5, || client.status().up).await);
+    fake.say("mode status INTERNAL");
+    assert_eq!(
+        run(&client, &b, None).await.unwrap_err().error,
+        PluginError::GrpcInternal
+    );
+    // The server answers, but with a header the binding does not own, and
+    // then with nothing at all: neither counts and neither resets.
+    fake.say("mode ok");
+    fake.say(r#"mutate [{"op": "set", "name": "x-other", "values": ["1"]}]"#);
+    assert_eq!(
+        run(&client, &b, None).await.unwrap_err(),
+        CallError::NOT_OWNED
+    );
+    fake.say("mode empty");
+    assert_eq!(
+        run(&client, &b, None).await.unwrap_err(),
+        CallError::EMPTY_RESPONSE
+    );
+    assert_eq!(client.status().circuit, State::Closed);
+    fake.say("mode status INTERNAL");
+    assert_eq!(
+        run(&client, &b, None).await.unwrap_err().error,
+        PluginError::GrpcInternal
+    );
+    assert_eq!(client.status().circuit, State::Open);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+async fn an_invalid_answer_does_not_reset_a_count_of_one() {
+    let mut fake = Fake::start(&[]);
+    let client = started(&fake, |d| d.circuit_failure_threshold = 2);
+    let b = binding("enrich", "{}");
+    assert!(until(5, || client.status().up).await);
+    fake.say("mode status INTERNAL");
+    assert!(run(&client, &b, None).await.is_err());
+    fake.say("mode ok");
+    fake.say(r#"mutate [{"op": "set", "name": "host", "values": ["1"]}]"#);
+    assert_eq!(
+        run(&client, &b, None).await.unwrap_err(),
+        CallError::PROTECTED_HEADER
+    );
+    fake.say("mode status INTERNAL");
+    assert!(run(&client, &b, None).await.is_err());
     assert_eq!(client.status().circuit, State::Open);
 }
 

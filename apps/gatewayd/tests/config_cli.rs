@@ -1220,6 +1220,34 @@ fn check_probe_plugins_reports_a_missing_plugin_as_invalid_without_a_word_from_t
     assert!(!body.to_string().contains("leak-canary"), "{body}");
 }
 
+#[test]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+fn a_control_character_in_a_plugin_chosen_name_never_reaches_the_text_output() {
+    // The plugin's schema requires a property whose name holds an escape
+    // sequence and a newline; the config of `add-gateway-header` lacks it.
+    let schema = r#"add-header={"type":"object","required":["\u001b[31mred\nline"]}"#;
+    let fake = Fake::start("control", &[schema, "tier"]);
+    let path = python_config("probe-control.json", &python_doc(&fake.socket()));
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        path.to_str().unwrap(),
+        "--probe-plugins",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("error[PLUGIN_INVALID] /spec/plugins/0/config/\\u{1b}[31mred\\u{a}line"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains('\u{1b}'),
+        "no escape character in the output: {stderr:?}"
+    );
+    let errors = stderr.lines().filter(|l| l.starts_with("error[")).count();
+    assert_eq!(errors, 1, "{stderr:?}");
+}
+
 /// The example with a second server for `tier-enrich`; `first` serves
 /// `add-gateway-header`, `second` serves `tier-enrich`.
 fn two_servers(first: &Path, second: &Path) -> Value {

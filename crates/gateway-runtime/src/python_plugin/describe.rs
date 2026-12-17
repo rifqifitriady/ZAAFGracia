@@ -112,7 +112,14 @@ fn check_config(schema_json: &[u8], config_json: &[u8]) -> Result<(), Refusal> {
     })?;
     let config: Value =
         serde_json::from_slice(config_json).map_err(|_| Refusal::of("the config is not JSON"))?;
-    gateway_lua::validate_config_schema(&schema, &config).map_err(|mut pointer| {
+    gateway_lua::validate_config_schema(&schema, &config).map_err(|pointer| {
+        // The plugin chose these names. The schema validator already writes a
+        // control character as `\u{..}`; this keeps a raw one out of a printed
+        // pointer even if that ever changes, and runs before the cut.
+        let mut pointer: String = pointer
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect();
         let mut end = pointer.len().min(MAX_SUB_POINTER_BYTES);
         while !pointer.is_char_boundary(end) {
             end -= 1;
@@ -316,6 +323,31 @@ mod tests {
         );
         assert_eq!(
             problems[0].pointer.len(),
+            "/spec/plugins/3/config".len() + MAX_SUB_POINTER_BYTES
+        );
+    }
+
+    #[test]
+    fn a_control_character_in_a_chosen_name_never_reaches_the_pointer() {
+        // An escape sequence and a newline, then enough text to be cut.
+        let name = format!("\u{1b}[31mred\nline-{}", "n".repeat(300));
+        let schema = serde_json::json!({"type": "object", "required": [name]}).to_string();
+        let b = binding("enrich", "{}");
+        let problems = check_bindings(
+            &info(&schema),
+            &[Bound {
+                spec_index: 3,
+                binding: &b,
+            }],
+        );
+        let pointer = &problems[0].pointer;
+        assert!(
+            pointer.starts_with("/spec/plugins/3/config/\\u{1b}[31mred\\u{a}line-"),
+            "{pointer:?}"
+        );
+        assert!(!pointer.chars().any(char::is_control), "{pointer:?}");
+        assert_eq!(
+            pointer.len(),
             "/spec/plugins/3/config".len() + MAX_SUB_POINTER_BYTES
         );
     }

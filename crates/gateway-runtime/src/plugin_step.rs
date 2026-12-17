@@ -17,7 +17,7 @@ use pingora::http::RequestHeader;
 
 use crate::deadline::Deadline;
 use crate::python_plugin::error::CallError;
-use crate::python_plugin::output::{Decision, Rejection, decide};
+use crate::python_plugin::output::{Decision, Rejection};
 use crate::python_plugin::request::build_request;
 use crate::python_set::PythonSet;
 use crate::rewrite::{self, Rewrite};
@@ -327,19 +327,21 @@ pub(crate) async fn run(
             );
             let result = match built {
                 Ok(message) => {
-                    let began = Instant::now();
-                    // The client reports to the circuit itself; an error it
-                    // returns is never fed back.
+                    // The client validates the answer and reports to the
+                    // circuit itself; an error it returns is never fed back.
                     let answer = step
                         .client
                         .call(&step.binding, message, deadline.remaining())
                         .await;
-                    let decided = answer.and_then(|response| decide(response, &step.binding));
-                    out.calls.push(PythonCall {
-                        plugin_id: id.clone(),
-                        duration: began.elapsed(),
-                    });
-                    decided
+                    // Only a call that was admitted has a duration (spec
+                    // 11.2): a refusal made without I/O is not observed.
+                    if let Some(duration) = answer.took {
+                        out.calls.push(PythonCall {
+                            plugin_id: id.clone(),
+                            duration,
+                        });
+                    }
+                    answer.result
                 }
                 Err(error) => Err(error),
             };
@@ -1058,7 +1060,8 @@ mod tests {
             );
             assert_eq!(run.plugin_id.as_deref(), Some("py-a"));
             assert_eq!(run.plugin_error, Some(PluginError::Unavailable));
-            assert_eq!(called(&run), ["py-a"]);
+            // Refused without a connection: no call was made, so none is observed.
+            assert!(called(&run).is_empty());
             assert!(run.stage.is_some());
         }
 
@@ -1086,7 +1089,8 @@ mod tests {
                 })
             );
             assert!(run.plugin_id.is_none() && run.plugin_error.is_none());
-            assert_eq!(called(&run), ["py-a"]);
+            // The bypassed entry had no connection: no call to observe.
+            assert!(called(&run).is_empty());
             assert!(run.stage.is_some(), "the route binds a Python plugin");
         }
 
@@ -1605,6 +1609,71 @@ mod tests {
             assert_eq!(run.plugin_error, Some(PluginError::Unavailable));
             assert!(a.saw("execute", 150).is_none());
             assert_eq!(rig.circuit(0).1, 1);
+        }
+
+        #[test]
+        #[ignore = "needs ZAAF_INTEROP_PYTHON"]
+        fn an_invalid_answer_between_counted_failures_leaves_the_count_alone() {
+            let mut a = Server::start();
+            let rig = Rig::new(
+                config(
+                    &[a.path()],
+                    vec![entry("py-a", 0, "x-a", "closed", false)],
+                    &[],
+                    &["py-a"],
+                    None,
+                    |doc| {
+                        doc["spec"]["plugin_servers"][0]["circuit"]["failure_threshold"] = json!(2)
+                    },
+                ),
+                None,
+            );
+            a.say("mode status INTERNAL");
+            assert_eq!(rig.go().plugin_error, Some(PluginError::GrpcInternal));
+            a.say("mode ok");
+            a.say(r#"mutate [{"op":"set","name":"x-other","values":["1"]}]"#);
+            assert_eq!(rig.go().plugin_error, Some(PluginError::NotOwned));
+            a.say("mode empty");
+            assert_eq!(rig.go().plugin_error, Some(PluginError::EmptyResponse));
+            assert_eq!(rig.circuit(0), (State::Closed, 0));
+            a.say("mode status INTERNAL");
+            assert_eq!(rig.go().plugin_error, Some(PluginError::GrpcInternal));
+            assert_eq!(rig.circuit(0), (State::Open, 1));
+        }
+
+        #[test]
+        #[ignore = "needs ZAAF_INTEROP_PYTHON"]
+        fn a_refusal_made_without_a_call_is_not_a_python_call_record() {
+            let mut a = Server::start();
+            a.set(X_A);
+            let rig = Rig::new(
+                config(
+                    &[a.path()],
+                    vec![entry("py-a", 0, "x-a", "closed", false)],
+                    &[],
+                    &["py-a"],
+                    None,
+                    |doc| {
+                        doc["spec"]["plugin_servers"][0]["circuit"]["failure_threshold"] = json!(1)
+                    },
+                ),
+                None,
+            );
+            // A call that reached the server is recorded.
+            let run = rig.go();
+            assert_eq!(called(&run), ["py-a"]);
+            // A route with no time left is refused without I/O.
+            let spent = Deadline::start(Instant::now() - Duration::from_secs(1), 1);
+            let run = rig.go_with("/api/x", &[], &spent);
+            assert!(run.stop.is_some() && run.calls.is_empty());
+            // So is an open circuit.
+            a.say("mode status INTERNAL");
+            assert_eq!(called(&rig.go()), ["py-a"]);
+            assert_eq!(rig.circuit(0).0, State::Open);
+            let run = rig.go();
+            assert_eq!(run.plugin_error, Some(PluginError::Unavailable));
+            assert!(run.calls.is_empty(), "no call was made");
+            assert!(run.stage.is_some(), "the row still took time");
         }
 
         #[test]

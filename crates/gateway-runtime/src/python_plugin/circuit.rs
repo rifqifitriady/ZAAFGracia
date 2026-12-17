@@ -75,7 +75,7 @@ impl Circuit {
         self.state == State::Closed
     }
 
-    /// A call that succeeded. Only a successful call reaches here: a refused,
+    /// A call whose answer was valid. Only that reaches here: a refused,
     /// overloaded or invalid-output call neither counts nor resets, and
     /// nothing is reported for a local refusal, a panicked or a cancelled
     /// task. Resets the consecutive failure count while the circuit is closed.
