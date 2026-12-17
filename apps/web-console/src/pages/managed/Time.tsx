@@ -1,10 +1,10 @@
 import { localTime, utcTime } from './format';
 
-/** A time: local text, UTC in the title, machine-readable `dateTime`. */
+/** A time: local text, UTC in the title, machine-readable `dateTime`. A value that is not a time shows a dash. */
 export function Time({ value }: { value: string | null | undefined }) {
-  if (!value) return <span>—</span>;
+  if (typeof value !== 'string' || utcTime(value) === '') return <span>—</span>;
   return (
-    <time dateTime={value} title={utcTime(value)}>
+    <time dateTime={new Date(value).toISOString()} title={utcTime(value)}>
       {localTime(value)}
     </time>
   );

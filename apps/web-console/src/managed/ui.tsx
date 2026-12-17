@@ -1,4 +1,4 @@
-import { CircleCheck, CircleHelp, Info, OctagonX, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { CircleCheck, CircleHelp, Copy, Info, OctagonX, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { managedStrings } from '../i18n/managed';
 import { Badge, type BadgeTone } from '../ui/Badge';
@@ -144,4 +144,46 @@ export function UpdatedAgo({ at }: { at: number | null }) {
   }, []);
   if (at === null) return null;
   return <p className={styles.muted}>{managedStrings.polling.updatedAgo(Math.max(0, Math.floor((now - at) / 1000)))}</p>;
+}
+
+/** A value shown shortened with a button that copies the whole of it. The outcome is announced. */
+export function CopyValue({ value, shown, label }: { value: string; shown?: string; label: string }) {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const t = managedStrings.common;
+  const copy = async () => {
+    // Empty first, so a second copy is announced again.
+    setState('idle');
+    try {
+      await navigator.clipboard.writeText(value);
+      setState('copied');
+    } catch {
+      setState('failed');
+    }
+  };
+  return (
+    <span className={styles.row}>
+      <code title={value}>{shown ?? value}</code>
+      <Button variant="quiet" aria-label={t.copy(label)} onPress={() => void copy()}>
+        <Copy aria-hidden="true" />
+      </Button>
+      <span role="status" className="visually-hidden">
+        {state === 'copied' ? t.copied : state === 'failed' ? t.copyFailed : ''}
+      </span>
+    </span>
+  );
+}
+
+/** "Load more" below a paged table; a failure keeps the rows and says so. */
+export function LoadMore({ paged }: { paged: { next: number | null; loadingMore: boolean; moreError: unknown; loadMore: () => Promise<void> } }) {
+  if (paged.next === null && paged.moreError === null) return null;
+  return (
+    <div className={styles.stack}>
+      {paged.moreError !== null && <ProblemCard error={paged.moreError} />}
+      {paged.next !== null && (
+        <Button variant="secondary" isDisabled={paged.loadingMore} onPress={() => void paged.loadMore()}>
+          {paged.loadingMore ? managedStrings.common.loadingMore : managedStrings.common.loadMore}
+        </Button>
+      )}
+    </div>
+  );
 }

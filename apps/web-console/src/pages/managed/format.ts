@@ -9,7 +9,10 @@ export function localTime(iso: string | null | undefined): string {
 }
 
 export function utcTime(iso: string | null | undefined): string {
-  return iso ? new Date(iso).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC') : '';
+  if (!iso) return '';
+  const date = new Date(iso);
+  // A value the server sent that is not a time has no UTC form (and `toISOString` would throw on it).
+  return Number.isNaN(date.getTime()) ? '' : date.toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
 }
 
 /** "about 5 minutes", "1 h 30 min": a human reading of a duration in seconds. */

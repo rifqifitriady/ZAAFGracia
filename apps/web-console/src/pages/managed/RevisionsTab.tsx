@@ -1,0 +1,95 @@
+import { Link } from 'react-router';
+import { managedStrings } from '../../i18n/managed';
+import { useManagedSet } from '../../managed/ManagedContext';
+import styles from '../../managed/Managed.module.css';
+import { revisionPath } from '../../managed/managedPaths';
+import type { RevisionSummary } from '../../managed/types';
+import { cleanShort, UntrustedText } from '../../managed/untrusted';
+import { CopyValue, LoadMore, ProblemCard, Skeleton } from '../../managed/ui';
+import { usePaged } from '../../managed/usePaged';
+import { usePolled } from '../../managed/usePolled';
+import { Button } from '../../ui/Button';
+import card from '../../ui/Card.module.css';
+import { Time } from './Time';
+import { copyHash, isCurrentRevision, kindText, limitText, readCurrent, shortHash } from './revisionView';
+
+const t = managedStrings.revisions;
+const PAGE = 50;
+
+/** Revisions, newest first (list only; the actions come with U3m-b and U3m-c). Read on open and on demand. */
+export function RevisionsTab() {
+  const { session, set } = useManagedSet();
+  const paged = usePaged<RevisionSummary>((before) => session.api.listRevisions(set.id, { before, limit: PAGE }), `revisions:${set.id}`, (r) => r.generation);
+  // What decides the Current mark: read with the list, again on Refresh, and retried quietly while it fails.
+  const current = usePolled((read) => readCurrent(session.api, set.id, read), `current:${set.id}`, {
+    intervalMs: 60_000,
+    done: (data) => data.desired !== null,
+  });
+  const refresh = () => {
+    paged.refresh();
+    void current.refresh();
+  };
+  return (
+    <section className={`${card.card} ${styles.stack}`} aria-label={t.title}>
+      <div className={styles.row}>
+        <Button variant="secondary" onPress={refresh}>
+          {managedStrings.common.refresh}
+        </Button>
+      </div>
+      {paged.loading && paged.error === null && <Skeleton label={t.loading} />}
+      {paged.error !== null && <ProblemCard error={paged.error} onRetry={paged.refresh} />}
+      {paged.stale && paged.updatedAt !== null && (
+        <p className={styles.muted}>
+          {managedStrings.common.asOf} <Time value={new Date(paged.updatedAt).toISOString()} />
+        </p>
+      )}
+      {!paged.loading && paged.error === null && paged.items.length === 0 && <p>{t.empty}</p>}
+      {paged.items.length > 0 && (
+        <div className={styles.region} tabIndex={0} role="region" aria-label={t.tableLabel}>
+          <table className={styles.table}>
+            <caption className="visually-hidden">{t.tableLabel}</caption>
+            <thead>
+              <tr>
+                <th scope="col">{t.columns.generation}</th>
+                <th scope="col">{t.columns.kind}</th>
+                <th scope="col">{t.columns.by}</th>
+                <th scope="col">{t.columns.at}</th>
+                <th scope="col">{t.columns.hash}</th>
+                <th scope="col">{t.columns.stale}</th>
+                <th scope="col">{t.columns.draft}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {paged.items.map((revision) => {
+                const generation = cleanShort(String(revision.generation), 20);
+                return (
+                  <tr key={revision.generation}>
+                    <th scope="row">
+                      <Link to={revisionPath(revision.generation)} aria-label={t.open(generation)}>
+                        {generation}
+                      </Link>
+                      {isCurrentRevision(revision, current.data) && <> ({t.current})</>}
+                    </th>
+                    <td>{kindText(revision.kind, revision.rollback_of)}</td>
+                    <td>
+                      <UntrustedText value={revision.published_by} />
+                    </td>
+                    <td>
+                      <Time value={revision.published_at} />
+                    </td>
+                    <td>
+                      <CopyValue value={copyHash(revision.content_sha256)} shown={shortHash(revision.content_sha256)} label={managedStrings.revision.hash} />
+                    </td>
+                    <td>{limitText(revision.max_stale_seconds)}</td>
+                    <td>{cleanShort(String(revision.draft_version))}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <LoadMore paged={paged} />
+    </section>
+  );
+}

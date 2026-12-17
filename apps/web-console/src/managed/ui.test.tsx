@@ -1,6 +1,8 @@
 import { render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
-import { Announcer, AnnouncementRegion, useAnnounceChange, useAnnouncements } from './ui';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { NoAnswer } from '../api/client';
+import { Announcer, AnnouncementRegion, CopyValue, LoadMore, useAnnounceChange, useAnnouncements } from './ui';
 
 describe('Announcer', () => {
   it('says nothing on the first render, and nothing while the text stays the same', () => {
@@ -63,5 +65,47 @@ describe('Announcer: only what is shown is spoken', () => {
     expect(screen.getByRole('status')).toHaveTextContent('');
     rerender(<Row text="payments: Active" shown />);
     expect(screen.getByRole('status')).toHaveTextContent('payments: Active');
+  });
+});
+
+describe('CopyValue', () => {
+  it('shows the short form, copies the whole value and says it was copied', async () => {
+    const user = userEvent.setup();
+    render(<CopyValue value={'ab'.repeat(32)} shown="abababababab" label="content hash" />);
+    expect(screen.getByText('abababababab')).toHaveAttribute('title', 'ab'.repeat(32));
+    await user.click(screen.getByRole('button', { name: 'Copy content hash' }));
+    expect(await navigator.clipboard.readText()).toBe('ab'.repeat(32));
+    expect(await screen.findByText('Copied')).toBeInTheDocument();
+  });
+
+  it('says so when copying did not work', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValue(new Error('denied'));
+    render(<CopyValue value="abc" label="content hash" />);
+    await user.click(screen.getByRole('button', { name: 'Copy content hash' }));
+    expect(await screen.findByText('Copy failed')).toBeInTheDocument();
+    vi.restoreAllMocks();
+  });
+});
+
+describe('LoadMore', () => {
+  const base = { next: null, loadingMore: false, moreError: null, loadMore: async () => undefined };
+
+  it('shows nothing when there is no further page and no failure', () => {
+    const { container } = render(<LoadMore paged={base} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it('offers the button, disabled while a page is on its way', () => {
+    const { rerender } = render(<LoadMore paged={{ ...base, next: 4 }} />);
+    expect(screen.getByRole('button', { name: 'Load more' })).toBeEnabled();
+    rerender(<LoadMore paged={{ ...base, next: 4, loadingMore: true }} />);
+    expect(screen.getByRole('button', { name: 'Loading…' })).toBeDisabled();
+  });
+
+  it('says what failed and keeps the button to try again', () => {
+    render(<LoadMore paged={{ ...base, next: 4, moreError: new NoAnswer() }} />);
+    expect(screen.getByRole('alert')).toHaveTextContent('The console server did not answer.');
+    expect(screen.getByRole('button', { name: 'Load more' })).toBeInTheDocument();
   });
 });
