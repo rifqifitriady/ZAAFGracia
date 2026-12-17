@@ -159,6 +159,27 @@ def test_nacks_keep_the_old_config_and_show_their_pointer(
     assert upstream(port) == "echo-a"
 
 
+def test_a_managed_snapshot_with_plugin_servers_is_refused_until_the_managed_profile_exists(
+    cp: ControlPlane, start_node: Callable[..., ManagedNode], echo: Any
+) -> None:
+    """C4b keeps managed nodes off plugin servers (the managed `allowed_roots`
+    check for `socket_path` arrives with C4d): the node lists `python_plugins`,
+    so the control plane distributes the document, and the node answers with a
+    permanent NACK at `/spec/plugin_servers`."""
+    set_id = enrolled(cp, "edge-1")
+    node = start_node()
+    port = free_port()
+    config = document(port, node.socket, [backend("echo-a", echo("echo-a").address)])
+    config["spec"]["plugin_servers"] = [{"id": "enrich", "socket_path": "/run/gateway-plugin/enrich.sock"}]
+    cp.publish(set_id, config)
+    wait_for(lambda: (cp.node(set_id, "edge-1")["last_result"] or {}).get("status") == "nack", 15, "the NACK")
+    error = cp.node(set_id, "edge-1")["last_result"]["errors"][0]
+    assert (error["code"], error["pointer"]) == ("PLUGIN_MANAGED_UNSUPPORTED", "/spec/plugin_servers")
+    assert node.proc.poll() is None
+    # The node keeps waiting for a usable snapshot.
+    assert node.request("GET", "/health/ready")[1]["reasons"] == ["no_snapshot"]
+
+
 def test_a_listener_change_is_restart_required_until_the_node_restarts(
     cp: ControlPlane, start_node: Callable[..., ManagedNode], echo: Any
 ) -> None:
