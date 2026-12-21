@@ -15,7 +15,6 @@ export const managedStrings = {
     publisher: 'Publisher',
     admin: 'Admin',
     none: 'No role',
-    globalAdmin: 'Global admin',
     /** "Requires publisher role. Your role on this set: editor." */
     requires: (required: string, current: string) => `Requires ${required} role. Your role on this set: ${current}.`,
     requiresGlobalAdmin: 'Requires the global admin role.',
@@ -23,7 +22,6 @@ export const managedStrings = {
 
   fleet: {
     heading: 'Fleet state',
-    reportedByNodes: '(reported by the nodes)',
     unknown: {
       label: 'Status unavailable',
       detail: () => 'The control plane could not be read and the console has no earlier data.',
@@ -74,7 +72,6 @@ export const managedStrings = {
   polling: {
     updatedAgo: (seconds: number) => (seconds < 5 ? 'Updated just now' : `Updated ${seconds} s ago`),
     mayBeOutOfDate: 'Status may be out of date. Retrying…',
-    unreachableBlock: 'The control plane is not reachable. Configuration changes are not live.',
   },
 
   signIn: {
@@ -84,7 +81,6 @@ export const managedStrings = {
     panelNote: 'Managed console, signed in through your identity provider',
     checking: bootStrings.checking,
     bootTitle: bootStrings.title,
-    bootNote: bootStrings.note,
     chunkFailed: bootStrings.chunkFailed,
     failedTitle: bootStrings.failedTitle,
     loadFailed: bootStrings.loadFailed,
