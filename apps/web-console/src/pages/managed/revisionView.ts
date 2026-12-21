@@ -50,7 +50,18 @@ function bounded(value: unknown): unknown {
     return chars.length > MAX_VALUE ? `${chars.slice(0, MAX_VALUE).join('')}… (${chars.length - MAX_VALUE} more characters)` : text;
   }
   if (Array.isArray(value)) return value.map(bounded);
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [cleanShort(k, 200), bounded(v)]));
+  if (value && typeof value === 'object') {
+    // Two keys that clean or cut to the same text stay two entries: the second is numbered, so no value drops out of the view.
+    const used = new Set<string>();
+    const entries = Object.entries(value).map(([k, v]): [string, unknown] => {
+      const base = cleanShort(k, 200);
+      let key = base;
+      for (let n = 2; used.has(key); n += 1) key = `${base} (${n})`;
+      used.add(key);
+      return [key, bounded(v)];
+    });
+    return Object.fromEntries(entries);
+  }
   return value;
 }
 

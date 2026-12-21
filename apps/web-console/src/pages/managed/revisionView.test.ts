@@ -70,6 +70,13 @@ describe('maskedJson', () => {
     expect(out.text).not.toContain(String.fromCharCode(1));
   });
 
+  it('keeps two keys that clean or cut to the same text apart, so no value of the document is lost from the view', () => {
+    const long = 'k'.repeat(260);
+    const text = maskedJson({ [`${long}a`]: 1, [`${long}b`]: 2, plain: 3, 'plain\u202e': 4 })!.text;
+    const parsed = JSON.parse(text) as Record<string, number>;
+    expect(Object.values(parsed).sort()).toEqual([1, 2, 3, 4]);
+  });
+
   it('returns null for a document it cannot write', () => {
     const loop: Record<string, unknown> = {};
     loop.self = loop;
