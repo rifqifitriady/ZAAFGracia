@@ -31,6 +31,8 @@ message ExecuteRequest {
   string sdk_version = 1;
   string request_id = 2;
   string route_id = 3;
+  // The plugin's name inside the server (the `plugin` field of the `plugins[]`
+  // entry), as listed by `Describe`; the server picks the handler by it.
   string plugin_id = 4;
   Phase phase = 5;
   string method = 6;

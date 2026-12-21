@@ -342,9 +342,9 @@ you do that, restrict the port as described under [Exposing the distributor](#ex
   - `route_filters` when a route has a `filters` list, even an empty one;
   - `managed_staleness` when the revision carries a `max_stale_seconds` limit (see
     [Set policy](#set-policy));
-  - `python_plugins` when a plugin has `kind: "python"` or the document has a non-empty
-    `plugin_servers`. `gatewayd` does not list it until C4b, so such a document is shown
-    `incompatible` with every node until then.
+  - `python_plugins` when a plugin has `kind: "python"` or the document has a `plugin_servers`
+    list (even an empty one). `gatewayd` lists it since C4b; a node that does not (an older one) is
+    shown `incompatible` with such a document.
 
   The names are emitted in the order of `NAMES` in `distributor/capabilities.py`.
 

@@ -12,8 +12,8 @@ use gateway_config::{
 };
 use gateway_policy::{Identity, Rejection};
 use gateway_telemetry::{
-    CorsOutcome, Observation, PluginOutcome, PolicyOutcome, RewriteObservation, StreamGuard,
-    access_line,
+    CorsOutcome, Observation, PluginError, PluginOutcome, PolicyOutcome, PythonCall,
+    RewriteObservation, StreamGuard, access_line,
 };
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::protocols::{ALPN, Digest};
@@ -30,8 +30,10 @@ use crate::events::{self, Telemetry};
 use crate::health::{self, Cause, HealthTicket, NO_HEALTHY_UPSTREAM, PassiveOutcome};
 use crate::lifecycle::Lifecycle;
 use crate::limits::{InFlight, InFlightPermit, request_head_bytes};
-use crate::plugin_step;
+use crate::plugin_step::{self, Stop};
 use crate::policy_step;
+use crate::python_plugin::output::Rejection as PluginRejection;
+use crate::python_set::PythonSet;
 use crate::rewrite::{self, Rewrite};
 use crate::serve_gate::{CONFIG_STALE, serve_gate};
 use crate::snapshot::{Snapshot, SnapshotStore};
@@ -100,8 +102,16 @@ pub struct RequestCtx {
     identity: Option<Identity>,
     /// What the route's native policies decided; `None` when it binds none.
     policy_outcome: Option<PolicyOutcome>,
-    /// What the route's Lua plugins did; `None` when it binds none.
+    /// What the route's plugins did; `None` when it binds none.
     plugin_outcome: Option<PluginOutcome>,
+    /// The Python binding that decided a failure, reject or bypass.
+    plugin_id: Option<String>,
+    /// Its closed `plugin_error` (spec §11.3).
+    plugin_error: Option<PluginError>,
+    /// The whole row-10 time, set when the route binds a Python plugin.
+    plugin_stage: Option<Duration>,
+    /// One entry per Python call of this request.
+    python_calls: Vec<PythonCall>,
     /// Reload drain checks (V6).
     lifecycle: Lifecycle,
     /// Total request deadline (V7).
@@ -154,6 +164,10 @@ impl RequestCtx {
             identity: None,
             policy_outcome: None,
             plugin_outcome: None,
+            plugin_id: None,
+            plugin_error: None,
+            plugin_stage: None,
+            python_calls: Vec::new(),
             lifecycle,
             deadline: Deadline::none(),
             pre_upstream: None,
@@ -338,25 +352,28 @@ impl ProxyHttp for GatewayProxy {
             }
         }
 
-        // Lua plugins run last, after routing and policies (spec V5 §2).
-        let plugins = plugin_step::run(
+        // Plugins run last, after routing and policies (V5 spec §2, C4 §10).
+        let run = plugin_step::run(
             snapshot.plugins(),
+            snapshot.python(),
             route,
             session.req_header(),
             &ctx.request_id,
             ctx.rewrite.as_ref(),
+            &ctx.deadline,
         )
         .await;
-        if !route.plugin_ids.is_empty() {
-            ctx.plugin_outcome = Some(match &plugins {
-                Ok(_) => PluginOutcome::Applied,
-                Err((_, "plugin_overloaded")) => PluginOutcome::Overloaded,
-                Err((_, code)) => PluginOutcome::Failed { code },
-            });
-        }
-        match plugins {
-            Ok(mutations) => ctx.header_mutations = mutations,
-            Err((status, code)) => return respond(session, ctx, status, code).await,
+        ctx.plugin_outcome = run.outcome;
+        ctx.plugin_id = run.plugin_id;
+        ctx.plugin_error = run.plugin_error;
+        ctx.plugin_stage = run.stage;
+        ctx.python_calls = run.calls;
+        match run.stop {
+            None => ctx.header_mutations = run.mutations,
+            Some(Stop::Error { status, code }) => return respond(session, ctx, status, code).await,
+            Some(Stop::Reject(rejection)) => {
+                return respond_rejection(session, ctx, rejection).await;
+            }
         }
         Ok(false)
     }
@@ -474,15 +491,14 @@ impl ProxyHttp for GatewayProxy {
             None => peer_ip(session).map(|ip| ip.to_string()),
         };
         sanitize_forwarding_headers(upstream_request, forwarded_for.as_deref())?;
-        // Route filters (§5.6): request header modifier, then URL and host
-        // rewrite; Lua mutations come after, so a plugin can re-set a
-        // header the filter removed.
-        if let Some(index) = ctx.route_index {
-            let route = &ctx.snapshot.config().routes[index];
-            rewrite::apply(route, ctx.rewrite.as_ref(), upstream_request)?;
-        }
-        plugin_step::apply(upstream_request, &ctx.header_mutations)?;
-        upstream_request.insert_header("x-request-id", ctx.request_id.as_str())
+        shape_upstream_request(
+            &ctx.snapshot,
+            ctx.route_index,
+            ctx.rewrite.as_ref(),
+            &ctx.header_mutations,
+            &ctx.request_id,
+            upstream_request,
+        )
     }
 
     async fn upstream_response_filter(
@@ -667,6 +683,10 @@ impl ProxyHttp for GatewayProxy {
             jwt_policy: ctx.identity.as_ref().map(|i| i.policy_id.as_str()),
             policy: ctx.policy_outcome,
             plugin: ctx.plugin_outcome,
+            plugin_id: ctx.plugin_id.as_deref(),
+            plugin_error: ctx.plugin_error,
+            plugin_stage: ctx.plugin_stage,
+            python_calls: &ctx.python_calls,
             retried: ctx.retried,
             rewrite: route_filters.is_some_and(|f| f.rewrite.is_some()).then(|| {
                 RewriteObservation {
@@ -1042,6 +1062,93 @@ async fn respond_with(
         .write_response_header(Box::new(response), head_only)
         .await?;
     if !head_only {
+        session.write_response_body(Some(body), true).await?;
+    }
+    Ok(true)
+}
+
+/// The rest of the upstream request, after the forwarding headers were
+/// sanitised: first every header a Python plugin of the route owns is
+/// removed, so a client's value never reaches the upstream (spec §10, T8) in
+/// any outcome (applied, bypassed, or a plugin that did not write it); then
+/// the route filters (§5.6), the request header modifier and the URL and
+/// host rewrite, so that only what the administrator's filter or the plugin
+/// sets can be seen; then the plugin mutations, which can re-set a header the
+/// filter removed; `x-request-id` last.
+fn shape_upstream_request(
+    snapshot: &Snapshot,
+    route_index: Option<usize>,
+    rewrite: Option<&Rewrite>,
+    mutations: &[gateway_lua::HeaderMutation],
+    request_id: &str,
+    upstream_request: &mut RequestHeader,
+) -> Result<()> {
+    if let Some(index) = route_index {
+        if let Some(python) = snapshot.python() {
+            strip_owned_headers(python, index, upstream_request);
+        }
+        let route = &snapshot.config().routes[index];
+        rewrite::apply(route, rewrite, upstream_request)?;
+    }
+    plugin_step::apply(upstream_request, mutations)?;
+    upstream_request.insert_header("x-request-id", request_id)
+}
+
+/// Removes the headers the route's Python entries own.
+fn strip_owned_headers(python: &PythonSet, route_index: usize, request: &mut RequestHeader) {
+    for name in python.owned_headers(route_index) {
+        request.remove_header(name.as_str());
+    }
+}
+
+/// The response head of a valid Python plugin reject (spec §8, §10): the
+/// plugin's status and at most the three allowed headers. The gateway adds
+/// `content-length`, `cache-control: no-store`, `x-request-id`,
+/// `x-content-type-options: nosniff`, the route's CORS headers, and a
+/// `content-type: text/plain; charset=utf-8` when there is a body and the
+/// plugin set none.
+fn rejection_head(
+    rejection: &PluginRejection,
+    request_id: &str,
+    cors: Option<&CorsState>,
+) -> Result<ResponseHeader> {
+    let mut response = ResponseHeader::build(rejection.status, Some(8))?;
+    let mut typed = false;
+    for (name, value) in &rejection.headers {
+        typed |= *name == "content-type";
+        response.insert_header(*name, value.as_str())?;
+    }
+    if !rejection.body.is_empty() && !typed {
+        response.insert_header("content-type", "text/plain; charset=utf-8")?;
+    }
+    response.insert_header("x-content-type-options", "nosniff")?;
+    response.insert_header("content-length", rejection.body.len().to_string())?;
+    response.insert_header("cache-control", "no-store")?;
+    response.insert_header("x-request-id", request_id)?;
+    if let Some(state) = cors {
+        state.apply(&mut response)?;
+    }
+    Ok(response)
+}
+
+/// Answers a valid Python plugin reject: see `rejection_head`. The access log
+/// carries `error: plugin_rejected`.
+async fn respond_rejection(
+    session: &mut Session,
+    ctx: &mut RequestCtx,
+    rejection: PluginRejection,
+) -> Result<bool> {
+    ctx.error = Some("plugin_rejected");
+    let head_only = session.req_header().method == "HEAD";
+    let response = rejection_head(&rejection, &ctx.request_id, ctx.cors.as_ref())?;
+    let body = Bytes::from(rejection.body);
+    // The request body may be unread; never reuse the connection.
+    session.set_keepalive(None);
+    let no_body = head_only || body.is_empty();
+    session
+        .write_response_header(Box::new(response), no_body)
+        .await?;
+    if !no_body {
         session.write_response_body(Some(body), true).await?;
     }
     Ok(true)
@@ -1853,5 +1960,232 @@ mod tests {
         assert!(snapshot.pick(route).is_err(), "the only unit is taken");
         drop(ctx);
         assert!(snapshot.pick(route).is_ok(), "the unit came back");
+    }
+
+    /// A snapshot of the Python example whose entries have no server (both
+    /// fail-open, so the configuration is still prepared), owning `x-gateway`
+    /// and `x-tier`. `filters` replaces the route's filters when given.
+    fn python_snapshot(filters: Option<Value>, with_python: bool) -> Arc<Snapshot> {
+        use crate::python_set::PythonSet;
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-python.json"
+        );
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        doc["spec"]["plugin_servers"][0]["socket_path"] = json!("/tmp/zaaf-proxy-nowhere/s.sock");
+        doc["spec"]["plugins"][0]["failure_mode"] = json!("open");
+        doc["spec"]["routes"][0]["policy_ids"] = json!([]);
+        doc["spec"]["policies"] = json!([]);
+        // A second route that binds no plugin, so owned headers differ per route.
+        let mut plain = doc["spec"]["routes"][0].clone();
+        plain["id"] = json!("plain");
+        plain["hostnames"] = json!(["plain.localhost"]);
+        plain["plugin_ids"] = json!([]);
+        doc["spec"]["routes"].as_array_mut().unwrap().push(plain);
+        if let Some(filters) = filters {
+            doc["spec"]["routes"][0]["filters"] = filters;
+        }
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let config = compile_config(native, &CompileContext::standalone()).unwrap();
+        let python = PythonSet::prepare(&config, None).unwrap().0.unwrap();
+        let snapshot = Snapshot::prepare(config, 1).unwrap();
+        Arc::new(snapshot.with_python(with_python.then(|| Arc::new(python))))
+    }
+
+    fn client_request() -> RequestHeader {
+        let mut request = RequestHeader::build("GET", b"/api/x", None).unwrap();
+        for (name, value) in [
+            ("x-tier", "client"),
+            ("x-gateway", "client"),
+            ("x-keep", "yes"),
+            ("x-request-id", "client-id"),
+        ] {
+            request.append_header(name, value).unwrap();
+        }
+        request
+    }
+
+    fn values(request: &RequestHeader, name: &str) -> Vec<String> {
+        request
+            .headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn mutation(
+        op: gateway_lua::MutationOp,
+        name: &str,
+        values: &[&str],
+    ) -> gateway_lua::HeaderMutation {
+        gateway_lua::HeaderMutation {
+            op,
+            name: name.into(),
+            values: values.iter().map(|v| v.to_string()).collect(),
+        }
+    }
+
+    fn shaped(
+        snapshot: &Snapshot,
+        route_index: Option<usize>,
+        mutations: &[gateway_lua::HeaderMutation],
+    ) -> RequestHeader {
+        let original = client_request();
+        let rewrite = route_index
+            .and_then(|i| crate::rewrite::compute(&snapshot.config().routes[i], 0, &original));
+        let mut upstream = original.clone();
+        super::shape_upstream_request(
+            snapshot,
+            route_index,
+            rewrite.as_ref(),
+            mutations,
+            "gw-id",
+            &mut upstream,
+        )
+        .unwrap();
+        upstream
+    }
+
+    #[test]
+    fn a_client_can_never_pass_an_owned_header_through() {
+        let snapshot = python_snapshot(None, true);
+        // The plugin never ran or was bypassed: nothing to apply.
+        let upstream = shaped(&snapshot, Some(0), &[]);
+        assert!(values(&upstream, "x-tier").is_empty());
+        assert!(values(&upstream, "x-gateway").is_empty());
+        assert_eq!(values(&upstream, "x-keep"), ["yes"]);
+        assert_eq!(values(&upstream, "x-request-id"), ["gw-id"]);
+        // Applied: only the plugin's value is there, even for an append.
+        use gateway_lua::MutationOp::{Append, Remove, Set};
+        let upstream = shaped(
+            &snapshot,
+            Some(0),
+            &[
+                mutation(Set, "x-tier", &["gold"]),
+                mutation(Append, "x-gateway", &["gw"]),
+            ],
+        );
+        assert_eq!(values(&upstream, "x-tier"), ["gold"]);
+        assert_eq!(values(&upstream, "x-gateway"), ["gw"]);
+        // A remove leaves the header absent, not the client's.
+        let upstream = shaped(&snapshot, Some(0), &[mutation(Remove, "x-tier", &[])]);
+        assert!(values(&upstream, "x-tier").is_empty());
+    }
+
+    #[test]
+    fn only_a_route_with_python_entries_strips_anything() {
+        // The set is not attached: the client's headers pass as for Lua.
+        let snapshot = python_snapshot(None, false);
+        let upstream = shaped(&snapshot, Some(0), &[]);
+        assert_eq!(values(&upstream, "x-tier"), ["client"]);
+        // No matched route: nothing to strip either.
+        let snapshot = python_snapshot(None, true);
+        let upstream = shaped(&snapshot, None, &[]);
+        assert_eq!(values(&upstream, "x-tier"), ["client"]);
+        // Owned headers are those of the matched route, not of the set.
+        assert_eq!(snapshot.python().unwrap().owned_headers(1).len(), 0);
+        let upstream = shaped(&snapshot, Some(1), &[]);
+        assert_eq!(values(&upstream, "x-tier"), ["client"]);
+        let upstream = shaped(&snapshot, Some(0), &[]);
+        assert!(values(&upstream, "x-tier").is_empty());
+    }
+
+    #[test]
+    fn owned_headers_are_stripped_before_the_route_filter_and_the_plugin() {
+        use gateway_lua::MutationOp::{Append, Set};
+        let filters = json!([{
+            "type": "request_header_modifier",
+            "set": [{ "name": "x-tier", "value": "filter" }]
+        }]);
+        let snapshot = python_snapshot(Some(filters), true);
+        // What the administrator's filter sets is seen; the client's is not.
+        let upstream = shaped(&snapshot, Some(0), &[]);
+        assert_eq!(values(&upstream, "x-tier"), ["filter"]);
+        // The plugin's mutation comes after the filter.
+        let upstream = shaped(&snapshot, Some(0), &[mutation(Set, "x-tier", &["plugin"])]);
+        assert_eq!(values(&upstream, "x-tier"), ["plugin"]);
+        let upstream = shaped(
+            &snapshot,
+            Some(0),
+            &[mutation(Append, "x-tier", &["plugin"])],
+        );
+        assert_eq!(values(&upstream, "x-tier"), ["filter", "plugin"]);
+    }
+
+    fn rejection(
+        status: u16,
+        body: &[u8],
+        headers: &[(&'static str, &str)],
+    ) -> super::PluginRejection {
+        super::PluginRejection {
+            status,
+            body: body.to_vec(),
+            headers: headers.iter().map(|(n, v)| (*n, v.to_string())).collect(),
+        }
+    }
+
+    fn head_values(head: &pingora::http::ResponseHeader, name: &str) -> Vec<String> {
+        head.headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_reject_is_the_plugins_status_and_headers_with_the_gateways_own() {
+        let head = super::rejection_head(
+            &rejection(
+                403,
+                b"{\"no\":1}",
+                &[("content-type", "application/json"), ("retry-after", "7")],
+            ),
+            "gw-id",
+            None,
+        )
+        .unwrap();
+        assert_eq!(head.status.as_u16(), 403);
+        assert_eq!(head_values(&head, "content-type"), ["application/json"]);
+        assert_eq!(head_values(&head, "retry-after"), ["7"]);
+        assert_eq!(head_values(&head, "content-length"), ["8"]);
+        assert_eq!(head_values(&head, "cache-control"), ["no-store"]);
+        assert_eq!(head_values(&head, "x-content-type-options"), ["nosniff"]);
+        assert_eq!(head_values(&head, "x-request-id"), ["gw-id"]);
+        // A body without a type gets the plain one; no body gets none.
+        let head = super::rejection_head(&rejection(401, b"no", &[]), "gw-id", None).unwrap();
+        assert_eq!(
+            head_values(&head, "content-type"),
+            ["text/plain; charset=utf-8"]
+        );
+        let head = super::rejection_head(&rejection(401, b"", &[]), "gw-id", None).unwrap();
+        assert!(head_values(&head, "content-type").is_empty());
+        assert_eq!(head_values(&head, "content-length"), ["0"]);
+    }
+
+    #[test]
+    fn a_reject_carries_the_routes_cors_headers() {
+        use gateway_config::{AllowedOrigins, CompiledCors, Method};
+        let state = crate::cors::CorsState::Actual {
+            cors: Arc::new(CompiledCors {
+                policy_id: "c".into(),
+                origins: AllowedOrigins::List(["https://app.example.com".to_string()].into()),
+                methods: vec![Method::GET],
+                allow_methods: "GET".into(),
+                allow_headers: Vec::new(),
+                allow_headers_value: None,
+                expose_headers_value: None,
+                credentials: false,
+                max_age: None,
+            }),
+            allow_origin: Some("https://app.example.com".into()),
+        };
+        let head =
+            super::rejection_head(&rejection(403, b"no", &[]), "gw-id", Some(&state)).unwrap();
+        assert_eq!(
+            head_values(&head, "access-control-allow-origin"),
+            ["https://app.example.com"]
+        );
+        assert_eq!(head_values(&head, "vary"), ["Origin"]);
     }
 }

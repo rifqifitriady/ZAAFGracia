@@ -97,6 +97,12 @@ jobs:
           python3 -m venv .venv-e2e
           .venv-e2e/bin/pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r tests/integration/requirements.lock
           ZAAF_INTEROP_PYTHON="$PWD/.venv-e2e/bin/python" cargo "+$RUST_TOOLCHAIN" test --locked -p gateway-distribution --test interop -- --ignored
+          # The tests below start the fake plugin server of tests/integration/plugin_servers.py and are
+          # ignored without ZAAF_INTEROP_PYTHON: the client against the fake, the request path's plugin
+          # step, and the probes of `gatewayd check`.
+          ZAAF_INTEROP_PYTHON="$PWD/.venv-e2e/bin/python" cargo "+$RUST_TOOLCHAIN" test --locked -p gateway-runtime --test python_plugin -- --ignored
+          ZAAF_INTEROP_PYTHON="$PWD/.venv-e2e/bin/python" cargo "+$RUST_TOOLCHAIN" test --locked -p gateway-runtime --lib -- --include-ignored plugin_step::
+          ZAAF_INTEROP_PYTHON="$PWD/.venv-e2e/bin/python" cargo "+$RUST_TOOLCHAIN" test --locked -p gatewayd --test config_cli -- --ignored
           # The managed-mode files need PostgreSQL or the control plane and run in control-plane.yml;
           # the 30-minute outage runs in nightly.yml.
           .venv-e2e/bin/python -m pytest tests/integration -q \

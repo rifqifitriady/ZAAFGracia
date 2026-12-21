@@ -15,6 +15,7 @@ use gateway_policy::{PolicySet, StateReset};
 use crate::health::{EndpointState, HealthReset, HealthTicket, ProbeTarget, UpstreamHealth};
 use crate::lifecycle::Drain;
 use crate::plugin_step::PluginSet;
+use crate::python_set::PythonSet;
 use crate::tls::{CaBundle, backend_cas};
 use crate::weighted::WeightedCursor;
 
@@ -37,6 +38,9 @@ pub struct Snapshot {
     pool_keys: Vec<u64>,
     /// Bound Lua plugins and their executor; `None` when no route binds one.
     plugins: Option<Arc<PluginSet>>,
+    /// Bound Python plugin entries and their clients; `None` when no route
+    /// binds one.
+    python: Option<Arc<PythonSet>>,
     /// State of every policy bound to a route (JWKS caches, rate-limit
     /// buckets). Owned by the snapshot, never process-global.
     policies: Arc<PolicySet>,
@@ -153,6 +157,7 @@ impl Snapshot {
                 cas,
                 pool_keys,
                 plugins: None,
+                python: None,
                 policies,
                 health,
                 drain: Arc::new(Drain::default()),
@@ -170,6 +175,17 @@ impl Snapshot {
 
     pub fn plugins(&self) -> Option<&PluginSet> {
         self.plugins.as_deref()
+    }
+
+    /// Attaches the Python plugin set prepared for this configuration
+    /// (`PythonSet::prepare`).
+    pub fn with_python(mut self, python: Option<Arc<PythonSet>>) -> Self {
+        self.python = python;
+        self
+    }
+
+    pub fn python(&self) -> Option<&PythonSet> {
+        self.python.as_deref()
     }
 
     pub fn generation(&self) -> u64 {

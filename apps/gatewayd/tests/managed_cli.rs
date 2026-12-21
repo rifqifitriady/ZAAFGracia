@@ -361,13 +361,21 @@ fn before_the_first_snapshot_the_node_waits_sends_ready_and_stops_on_sigterm() {
     assert_eq!(status["managed"]["state"], "waiting_for_snapshot");
     assert_eq!(status["managed"]["node_id"], "edge-1");
     assert_eq!(status["managed"]["identity"]["serial"], "7");
-    assert_eq!(status["capabilities"].as_array().unwrap().len(), 18);
+    assert_eq!(status["capabilities"].as_array().unwrap().len(), 19);
     assert!(
         status["capabilities"]
             .as_array()
             .unwrap()
             .contains(&json!("managed_staleness"))
     );
+    assert!(
+        status["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("python_plugins"))
+    );
+    // Before the first snapshot there is no generation, so no plugin server.
+    assert_eq!(status["python_plugins"], json!([]));
     assert_eq!(
         status["managed"]["startup"],
         json!({ "wait_seconds": 15, "source": null })

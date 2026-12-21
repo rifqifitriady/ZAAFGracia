@@ -12,7 +12,7 @@ ALWAYS = ("routing", "managed")
 # Every name this module can require. Each is one gatewayd lists (checked end to end, the whole list in
 # tests/integration/test_distribution.py), `managed_staleness` (the node-side staleness limit, C3b) included.
 # A node that does not list it is shown incompatible for a revision that carries a limit. `python_plugins`
-# is not listed by gatewayd until C4b (test_distribution.py subtracts it until then).
+# is listed by gatewayd since C4b.
 NAMES = (
     *ALWAYS, "https_listeners", "upstream_tls", "jwt", "local_rate_limit", "lua_plugins", "upstream_health",
     "client_ip", "ip_access", "cors", "route_filters", "managed_staleness", "python_plugins",
@@ -57,9 +57,9 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
         required.append("route_filters")
     if max_stale_seconds:
         required.append("managed_staleness")
-    # C4a: Python entries and `plugin_servers` are fields an older node rejects at parse time. The name
-    # is listed by gatewayd from C4b on; until then every node is shown incompatible with such a document.
-    # Each branch that merges after another re-appends its name at the end of NAMES, so this stays last.
-    if any(plugin.get("kind") == "python" for plugin in plugins) or _objects(spec.get("plugin_servers")):
+    # C4: Python entries and `plugin_servers` are fields an older node rejects at parse time, even an empty
+    # list (as for `filters`), so a list is enough to require the name. Each branch that merges after another
+    # re-appends its name at the end of NAMES, so this stays last.
+    if any(plugin.get("kind") == "python" for plugin in plugins) or isinstance(spec.get("plugin_servers"), list):
         required.append("python_plugins")
     return required

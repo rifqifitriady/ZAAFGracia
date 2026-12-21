@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 
 use gateway_config::{CompiledConfig, CompiledListener, Problem, codes};
 use gateway_distribution::client;
+use gateway_runtime::python_plugin::client::ServerStatus;
 use gateway_runtime::{
     ACCESS_LOG_THREAD, AccessLog, ENDPOINT_UNRESOLVED, GatewayTelemetry, Generation,
     GenerationTracker, HealthProbes, JwksRefreshers, Level, Loaded, PLUGIN_UNAVAILABLE,
-    PREPARE_TIMEOUT, PluginSet, Reloader, ReloaderParts, ServerHooks, Snapshot, SnapshotStore,
-    TLS_UNAVAILABLE, build_server, emit_lifecycle, install_pingora_log, install_sink, listener_tls,
-    prepare_generation, run_args, set_level, spawn_janitor, startup_warnings,
-    unavailable_capabilities,
+    PREPARE_TIMEOUT, PluginSet, PythonSet, Reloader, ReloaderParts, ServerHooks, Snapshot,
+    SnapshotStore, TLS_UNAVAILABLE, build_server, emit_lifecycle, install_pingora_log,
+    install_sink, listener_tls, prepare_generation, run_args, set_level, spawn_janitor,
+    startup_warnings, unavailable_capabilities,
 };
 use gateway_telemetry::{Metrics, MetricsServer};
 use pingora::listeners::tls::TlsSettings;
@@ -31,7 +32,7 @@ const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced (and a managed node sends in
 /// `Hello`).
-pub(crate) const CAPABILITIES: [&str; 18] = [
+pub(crate) const CAPABILITIES: [&str; 19] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -50,6 +51,7 @@ pub(crate) const CAPABILITIES: [&str; 18] = [
     "cors",
     "route_filters",
     "managed_staleness",
+    "python_plugins",
 ];
 
 /// Access log queue length; entries beyond it are dropped and counted.
@@ -378,7 +380,7 @@ impl FirstGeneration {
 
 /// The startup steps before any socket is handed to Pingora, in order:
 /// `listener_tls`, `PluginSet::prepare` (plugin roots resolve against
-/// `config_dir`), the panic hook, `probe_listeners`, `Snapshot::prepare`.
+/// `config_dir`), `PythonSet::prepare`, the panic hook, `probe_listeners`, `Snapshot::prepare`.
 /// Standalone `serve` and the first managed snapshot share it.
 pub(crate) fn prepare_first(
     config: CompiledConfig,
@@ -389,6 +391,10 @@ pub(crate) fn prepare_first(
     // Plugin bundles are read and compiled, and the Lua executor started,
     // before any socket is bound.
     let plugins = PluginSet::prepare(&config, config_dir)?.map(Arc::new);
+    // The same for Python plugin servers: an unreachable or mismatched server
+    // refuses the start (exit 3 / 1) before any socket is bound.
+    let (python, _) = PythonSet::prepare(&config, None)?;
+    let python = python.map(Arc::new);
     install_panic_hook();
     // Fail fast with a clear error if a listener address cannot be bound.
     // Every probe socket stays open until all listeners are checked, so
@@ -402,7 +408,9 @@ pub(crate) fn prepare_first(
         .iter()
         .map(|l| json!({ "id": l.id, "address": l.address.to_string(), "http2": l.http2 }))
         .collect();
-    let snapshot = Snapshot::prepare(config, 1)?.with_plugins(plugins);
+    let snapshot = Snapshot::prepare(config, 1)?
+        .with_plugins(plugins)
+        .with_python(python);
     Ok(FirstGeneration {
         snapshot,
         tls,
@@ -584,17 +592,8 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
         ("backend", "endpoint"),
         move || health_store.load().health().gauge(Instant::now()),
     );
-    let queue_store = Arc::clone(&store);
-    metrics.register_gauge(
-        "plugin_queue_depth",
-        "Lua invocations waiting for an executor thread.",
-        move || {
-            queue_store
-                .load()
-                .plugins()
-                .map_or(0, PluginSet::queue_depth) as f64
-        },
-    );
+    register_lua_queue_depth(&metrics, &store);
+    register_python_server_metrics(&metrics, &store);
     let hooks = ServerHooks {
         telemetry,
         metrics: Some(metrics),
@@ -748,12 +747,110 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
     )
 }
 
+/// The Lua executor's queue gauge. It predates the Python plugin servers and
+/// stays Lua only; a Python server's queue is `plugin_server_queue_depth`.
+fn register_lua_queue_depth(metrics: &Metrics, store: &Arc<SnapshotStore>) {
+    let queue_store = Arc::clone(store);
+    metrics.register_gauge(
+        "plugin_queue_depth",
+        "Lua plugin invocations waiting for an executor thread (Lua only).",
+        move || {
+            queue_store
+                .load()
+                .plugins()
+                .map_or(0, PluginSet::queue_depth) as f64
+        },
+    );
+}
+
+/// Whether a series is a gauge or a counter.
+enum SeriesKind {
+    Gauge,
+    Counter,
+}
+
+type StatusValue = fn(&ServerStatus) -> f64;
+type Series = (&'static str, &'static str, SeriesKind, StatusValue);
+
+/// The scrape-time families of the Python plugin servers (C4 spec 11.1).
+fn python_server_series() -> [Series; 6] {
+    [
+        (
+            "plugin_server_up",
+            "1 when the plugin server is connected and handshaken, else 0, in the active generation.",
+            SeriesKind::Gauge,
+            |s| if s.up { 1.0 } else { 0.0 },
+        ),
+        (
+            "plugin_server_in_flight",
+            "Calls in flight to the plugin server, in the active generation.",
+            SeriesKind::Gauge,
+            |s| s.in_flight as f64,
+        ),
+        (
+            "plugin_server_queue_depth",
+            "Calls waiting for a free slot of the plugin server, in the active generation.",
+            SeriesKind::Gauge,
+            |s| s.queue_depth as f64,
+        ),
+        (
+            "plugin_circuit_state",
+            "Circuit of the plugin server: 0 closed, 1 half-open, 2 open, in the active generation.",
+            SeriesKind::Gauge,
+            |s| s.circuit.gauge(),
+        ),
+        (
+            "plugin_circuit_opens_total",
+            "Times the circuit of the plugin server opened (restarts from 0 when a reload replaces the server's client).",
+            SeriesKind::Counter,
+            |s| s.circuit_opens as f64,
+        ),
+        (
+            "plugin_server_reconnects_total",
+            "Reconnects to the plugin server after the first connection (restarts from 0 when a reload replaces the server's client).",
+            SeriesKind::Counter,
+            |s| s.reconnects as f64,
+        ),
+    ]
+}
+
+/// One `(server id, value)` row per plugin server of `set`; none without one.
+fn python_rows(set: Option<&PythonSet>, value: StatusValue) -> Vec<(String, f64)> {
+    set.map(|set| {
+        set.status()
+            .iter()
+            .map(|s| (s.id.clone(), value(s)))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Registers the Python plugin server families. Each is read from the active
+/// generation of `store` at scrape time, so a reload that publishes a new
+/// snapshot is followed without registering again, and a server whose client
+/// a reload replaced starts its counters from 0 (a Prometheus counter reset).
+/// Rows are `server` ids; there are none when no route binds a Python entry.
+fn register_python_server_metrics(metrics: &Metrics, store: &Arc<SnapshotStore>) {
+    for (name, help, kind, value) in python_server_series() {
+        let source = Arc::clone(store);
+        let read = move || python_rows(source.load().python(), value);
+        let added = match kind {
+            SeriesKind::Gauge => metrics.register_labelled_gauge(name, help, "server", read),
+            SeriesKind::Counter => metrics.register_labelled_counter(name, help, "server", read),
+        };
+        debug_assert!(added, "{name} is registered once");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gateway_distribution::client;
 
     use super::{
-        FATAL, connect_target, install_panic_hook, overlaps, safe_source_path, wait_for_listeners,
+        CAPABILITIES, FATAL, PLUGIN_UNAVAILABLE, Problem, SeriesKind, connect_target, exit_code,
+        install_panic_hook, overlaps, prepare_first, python_rows, python_server_series,
+        register_lua_queue_depth, register_python_server_metrics, safe_source_path,
+        wait_for_listeners,
     };
 
     fn addr(s: &str) -> std::net::SocketAddr {
@@ -1023,6 +1120,16 @@ mod tests {
     }
 
     #[test]
+    fn the_capability_list_is_unique_and_ends_with_python_plugins() {
+        let mut names = CAPABILITIES.to_vec();
+        assert_eq!(names.len(), 19);
+        assert_eq!(names.last(), Some(&"python_plugins"));
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 19, "a capability is listed twice");
+    }
+
+    #[test]
     fn readiness_waits_for_every_listener() {
         use std::time::Duration;
         let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1040,5 +1147,372 @@ mod tests {
             Duration::from_millis(300)
         ));
         assert!(start.elapsed() >= Duration::from_millis(300));
+    }
+
+    /// `gateway-python.json` on a free listener, its server socket pointing
+    /// nowhere, with the given routes binding Python entries.
+    fn python_config(plugin_ids: serde_json::Value) -> gateway_config::CompiledConfig {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-python.json"
+        );
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        doc["spec"]["listeners"][0]["address"] = serde_json::json!(format!("127.0.0.1:{port}"));
+        doc["spec"]["plugin_servers"][0]["socket_path"] =
+            serde_json::json!("/tmp/zaaf-serve-test/absent.sock");
+        doc["spec"]["routes"][0]["plugin_ids"] = plugin_ids;
+        let native = gateway_config::parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        gateway_config::compile_config(native, &gateway_config::CompileContext::standalone())
+            .unwrap()
+    }
+
+    /// The first start of a Python plugin config maps to the exit codes the
+    /// plan promises: an unreachable server is an I/O failure, a mismatch a
+    /// configuration one. A pure function: no panic hook is involved.
+    #[test]
+    fn python_plugin_problems_have_their_exit_codes() {
+        let unavailable = Problem::new(
+            PLUGIN_UNAVAILABLE,
+            "/spec/plugin_servers/0/socket_path",
+            "x",
+        );
+        assert_eq!(exit_code(&unavailable), 3);
+        let invalid = Problem::new(
+            gateway_runtime::PLUGIN_INVALID,
+            "/spec/plugins/0/plugin",
+            "x",
+        );
+        assert_eq!(exit_code(&invalid), 1);
+    }
+
+    /// Re-exec helper: `prepare_first` installs the process-wide panic hook
+    /// (and sets `FATAL`), so its assertions run in a child process only.
+    #[test]
+    #[ignore = "re-exec helper for the_first_generation_carries_the_python_set"]
+    fn python_first_generation_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        let dir = std::path::Path::new(".");
+        // A fail-closed entry on a server nobody listens on refuses the start.
+        match prepare_first(
+            python_config(serde_json::json!(["add-gateway-header"])),
+            dir,
+        ) {
+            Err(error) => {
+                child_check!(
+                    error.code == PLUGIN_UNAVAILABLE,
+                    "unexpected code {}",
+                    error.code
+                );
+                child_check!(exit_code(&error) == 3, "exit code {}", exit_code(&error));
+            }
+            Ok(_) => child_fail!("the start was not refused"),
+        }
+        // A fail-open entry only warns, and the snapshot carries the set.
+        let Ok(first) = prepare_first(python_config(serde_json::json!(["tier-enrich"])), dir)
+        else {
+            child_fail!("a fail-open entry refused the start");
+        };
+        child_check!(first.snapshot.python().is_some(), "no set on the snapshot");
+        // The first generation holds its listener probe until it is dropped.
+        drop(first);
+        // No Python entry bound: no set.
+        let Ok(none) = prepare_first(python_config(serde_json::json!([])), dir) else {
+            child_fail!("a config without Python entries refused the start");
+        };
+        child_check!(none.snapshot.python().is_none(), "a set without entries");
+        println!("FIRST_GENERATION_OK");
+    }
+
+    #[test]
+    fn the_first_generation_carries_the_python_set() {
+        let out = run_child("serve::tests::python_first_generation_child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+        assert!(stdout.contains("FIRST_GENERATION_OK"), "{stdout}\n{stderr}");
+    }
+    // --- Python plugin server metrics at scrape time -----------------------------
+
+    use std::sync::Arc;
+
+    use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
+    use gateway_runtime::python_plugin::circuit::State;
+    use gateway_runtime::python_plugin::client::ServerStatus;
+    use gateway_runtime::python_plugin::plugin_proto::ExecuteRequest;
+    use gateway_runtime::{PythonSet, Snapshot, SnapshotStore};
+    use gateway_telemetry::Metrics;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn no_python_set_means_no_server_rows() {
+        for (_, _, _, read) in python_server_series() {
+            assert!(python_rows(None, read).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_server_families_are_new_names() {
+        let names: Vec<&str> = python_server_series().iter().map(|s| s.0).collect();
+        assert_eq!(
+            names,
+            [
+                "plugin_server_up",
+                "plugin_server_in_flight",
+                "plugin_server_queue_depth",
+                "plugin_circuit_state",
+                "plugin_circuit_opens_total",
+                "plugin_server_reconnects_total",
+            ]
+        );
+    }
+
+    #[test]
+    fn each_family_reads_its_own_field_of_the_status() {
+        let status = ServerStatus {
+            id: "enrich".into(),
+            state: "connected",
+            circuit: State::HalfOpen,
+            in_flight: 3,
+            queue_depth: 4,
+            last_error_code: None,
+            connected_at_ms: Some(1),
+            up: true,
+            circuit_opens: 7,
+            reconnects: 9,
+        };
+        let values: Vec<(&str, f64)> = python_server_series()
+            .iter()
+            .map(|(name, _, _, read)| (*name, read(&status)))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("plugin_server_up", 1.0),
+                ("plugin_server_in_flight", 3.0),
+                ("plugin_server_queue_depth", 4.0),
+                ("plugin_circuit_state", 1.0),
+                ("plugin_circuit_opens_total", 7.0),
+                ("plugin_server_reconnects_total", 9.0),
+            ]
+        );
+        let down = ServerStatus {
+            up: false,
+            circuit: State::Open,
+            ..status.clone()
+        };
+        assert_eq!(python_server_series()[0].3(&down), 0.0);
+        assert_eq!(python_server_series()[3].3(&down), 2.0);
+        let closed = ServerStatus {
+            circuit: State::Closed,
+            ..status
+        };
+        assert_eq!(python_server_series()[3].3(&closed), 0.0);
+    }
+
+    #[test]
+    fn counters_are_counters_and_gauges_are_gauges() {
+        let kinds: Vec<bool> = python_server_series()
+            .iter()
+            .map(|(_, _, kind, _)| matches!(kind, SeriesKind::Counter))
+            .collect();
+        assert_eq!(kinds, [false, false, false, false, true, true]);
+    }
+
+    /// `gateway-python.json` with only the fail-open entry bound, so an absent
+    /// server starts the gateway (spec 9.6), a failure threshold of 1 so one
+    /// failed call opens the circuit, and `tweak` applied last.
+    fn scrape_config(tweak: impl FnOnce(&mut Value)) -> CompiledConfig {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-python.json"
+        );
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let server = &mut doc["spec"]["plugin_servers"][0];
+        server["socket_path"] = json!("/nonexistent-zaaf-plugin-dir/enrich.sock");
+        server["circuit"]["failure_threshold"] = json!(1);
+        doc["spec"]["routes"][0]["plugin_ids"] = json!(["tier-enrich"]);
+        tweak(&mut doc);
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        compile_config(native, &CompileContext::standalone()).unwrap()
+    }
+
+    /// A snapshot of `config`, its Python set prepared the way a reload does:
+    /// against the set of the generation that is active (`previous`).
+    fn snapshot(config: CompiledConfig, generation: u64, previous: Option<&Snapshot>) -> Snapshot {
+        let (python, _) =
+            PythonSet::prepare(&config, previous.and_then(|snapshot| snapshot.python())).unwrap();
+        Snapshot::prepare(config, generation)
+            .unwrap()
+            .with_python(python.map(Arc::new))
+    }
+
+    /// The sample of `name{server="id"}` in a scrape, if any.
+    fn sample(text: &str, name: &str, id: &str) -> Option<f64> {
+        let key = format!("gatewayd_{name}{{server=\"{id}\"}} ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&key))
+            .map(|value| value.parse().unwrap())
+    }
+
+    fn scrape(store: &Arc<SnapshotStore>) -> String {
+        let metrics = Metrics::new("test");
+        register_python_server_metrics(&metrics, store);
+        metrics.render()
+    }
+
+    #[test]
+    fn the_families_have_help_type_and_no_rows_without_a_python_entry() {
+        let minimal = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let native = parse_config(&std::fs::read(minimal).unwrap()).unwrap();
+        let config = compile_config(native, &CompileContext::standalone()).unwrap();
+        let store = Arc::new(SnapshotStore::new(snapshot(config, 1, None)));
+        let text = scrape(&store);
+        for (name, _, kind, _) in python_server_series() {
+            let kind = match kind {
+                SeriesKind::Gauge => "gauge",
+                SeriesKind::Counter => "counter",
+            };
+            assert!(
+                text.contains(&format!("# TYPE gatewayd_{name} {kind}\n")),
+                "{name}: {text}"
+            );
+            assert!(text.contains(&format!("# HELP gatewayd_{name} ")), "{name}");
+            assert!(
+                !text.contains(&format!("gatewayd_{name}{{")),
+                "{name} has a row without a server: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_scrape_reads_the_active_generation_and_a_replaced_client_starts_from_zero() {
+        // Generation 1: the circuit of `enrich` opens (one failed call, no
+        // connection).
+        let first = snapshot(scrape_config(|_| {}), 1, None);
+        let step = first.python().unwrap().step("tier-enrich").unwrap();
+        let (client, binding) = (Arc::clone(&step.client), Arc::clone(&step.binding));
+        let failed = gateway_runtime::python_plugin::block_on(async move {
+            client.call(&binding, ExecuteRequest::default(), None).await
+        });
+        assert!(failed.result.is_err());
+        let store = Arc::new(SnapshotStore::new(first));
+        let metrics = Metrics::new("test");
+        register_python_server_metrics(&metrics, &store);
+        let before = metrics.render();
+        assert_eq!(
+            sample(&before, "plugin_circuit_opens_total", "enrich"),
+            Some(1.0),
+            "{before}"
+        );
+        assert_eq!(sample(&before, "plugin_circuit_state", "enrich"), Some(2.0));
+        assert_eq!(sample(&before, "plugin_server_up", "enrich"), Some(0.0));
+        assert_eq!(
+            sample(&before, "plugin_server_in_flight", "enrich"),
+            Some(0.0)
+        );
+        assert_eq!(
+            sample(&before, "plugin_server_queue_depth", "enrich"),
+            Some(0.0)
+        );
+        assert_eq!(
+            sample(&before, "plugin_server_reconnects_total", "enrich"),
+            Some(0.0)
+        );
+
+        // Generation 2 changes only an entry's deadline: the server's client
+        // is carried over, so its counters and its open circuit are too.
+        let kept = snapshot(
+            scrape_config(|doc| doc["spec"]["plugins"][1]["deadline_ms"] = json!(30)),
+            2,
+            Some(&store.load()),
+        );
+        store.publish(kept).unwrap();
+        let carried = metrics.render();
+        assert_eq!(
+            sample(&carried, "plugin_circuit_opens_total", "enrich"),
+            Some(1.0),
+            "{carried}"
+        );
+        assert_eq!(
+            sample(&carried, "plugin_circuit_state", "enrich"),
+            Some(2.0)
+        );
+
+        // Generation 3 changes the server's definition: a new client. The
+        // same registered metrics now read it, with the counters back at 0.
+        let replaced = snapshot(
+            scrape_config(|doc| {
+                doc["spec"]["plugin_servers"][0]["max_in_flight"] = json!(63);
+            }),
+            3,
+            Some(&store.load()),
+        );
+        store.publish(replaced).unwrap();
+        let after = metrics.render();
+        assert_eq!(
+            sample(&after, "plugin_circuit_opens_total", "enrich"),
+            Some(0.0),
+            "{after}"
+        );
+        assert_eq!(sample(&after, "plugin_circuit_state", "enrich"), Some(0.0));
+
+        // Generation 4 binds another server id: the first id's rows are gone
+        // from the scrape (they read the active generation, not a remembered one).
+        let third = snapshot(
+            scrape_config(|doc| {
+                doc["spec"]["plugin_servers"][0]["id"] = json!("other");
+                doc["spec"]["plugins"][0]["server"] = json!("other");
+                doc["spec"]["plugins"][1]["server"] = json!("other");
+            }),
+            4,
+            Some(&store.load()),
+        );
+        store.publish(third).unwrap();
+        let last = metrics.render();
+        assert_eq!(sample(&last, "plugin_server_up", "enrich"), None, "{last}");
+        assert_eq!(
+            sample(&last, "plugin_server_up", "other"),
+            Some(0.0),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn a_server_no_route_binds_has_no_row() {
+        let config = scrape_config(|doc| doc["spec"]["routes"][0]["plugin_ids"] = json!([]));
+        let store = Arc::new(SnapshotStore::new(snapshot(config, 1, None)));
+        let text = scrape(&store);
+        assert_eq!(sample(&text, "plugin_server_up", "enrich"), None, "{text}");
+    }
+
+    #[test]
+    fn the_lua_queue_help_says_lua_only() {
+        let minimal = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let native = parse_config(&std::fs::read(minimal).unwrap()).unwrap();
+        let config = compile_config(native, &CompileContext::standalone()).unwrap();
+        let store = Arc::new(SnapshotStore::new(snapshot(config, 1, None)));
+        let metrics = Metrics::new("test");
+        register_lua_queue_depth(&metrics, &store);
+        let text = metrics.render();
+        let help = text
+            .lines()
+            .find(|line| line.starts_with("# HELP gatewayd_plugin_queue_depth "))
+            .unwrap_or_else(|| panic!("no help line: {text}"));
+        assert!(help.ends_with("(Lua only)."), "{help}");
+        assert!(text.contains("gatewayd_plugin_queue_depth 0\n"), "{text}");
     }
 }

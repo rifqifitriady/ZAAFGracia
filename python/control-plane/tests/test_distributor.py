@@ -359,11 +359,11 @@ def test_a_node_without_an_edge_capability_still_gets_a_document_that_does_not_u
 def test_a_node_without_python_plugins_is_incompatible_with_a_python_document(
     start_distributor: Start, connect_node: Connect, database: str, payments: str
 ) -> None:
-    """C4a: gatewayd lists `python_plugins` from C4b on, so until then (and on any older node) a
-    document with a Python entry or a plugin server is shown incompatible, never NACKed at parse time."""
+    """A node that does not list `python_plugins` (an older node) is shown incompatible with a document
+    that has a Python entry or a plugin server, never NACKed at parse time."""
     running = start_distributor()
-    node = connect_node(running)
-    assert "python_plugins" not in fake_gatewayd_capabilities()
+    node = connect_node(running, capabilities=tuple(c for c in fake_gatewayd_capabilities() if c != "python_plugins"))
+    assert "python_plugins" in fake_gatewayd_capabilities()
     spec = {
         "plugins": [{"id": "p", "kind": "python", "server": "s", "plugin": "x", "config": {}, "owned_headers": ["x-a"]}],
         "plugin_servers": [{"id": "s", "socket_path": "/run/gateway-plugin/s.sock"}],
@@ -379,7 +379,7 @@ def test_a_node_with_python_plugins_gets_a_python_document_that_needs_no_lua(
     start_distributor: Start, connect_node: Connect, database: str, payments: str
 ) -> None:
     running = start_distributor()
-    node = connect_node(running, capabilities=(*fake_gatewayd_capabilities(), "python_plugins"))
+    node = connect_node(running, capabilities=fake_gatewayd_capabilities())
     spec = {"plugins": [{"id": "p", "kind": "python"}], "plugin_servers": [{"id": "s"}]}
     publish_document(database, payments, {**DOCUMENT, "spec": spec})
     assert list(node.snapshot().required_capabilities) == ["routing", "managed", "python_plugins"]

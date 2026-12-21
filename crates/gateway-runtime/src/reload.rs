@@ -594,14 +594,14 @@ mod tests {
     }
 
     #[test]
-    fn a_managed_snapshot_that_binds_a_python_plugin_is_refused() {
-        // Same `run_loaded` path as a file reload: nothing calls a plugin
-        // server yet, so a bound Python plugin must not be served.
+    fn a_managed_snapshot_that_binds_an_unreachable_plugin_server_is_refused() {
+        // Same `run_loaded` path as a file reload: the D7 handshake runs in
+        // the prepare, so a server nobody listens on refuses the snapshot.
         let reloader = Reloader::new_managed(parts(), Box::new(compile));
         let python = include_bytes!("../../../examples/standalone/gateway-python.json");
         let ReloadOutcome::Invalid(problems) = reloader.apply_bytes(Trigger::Managed, python)
         else {
-            panic!("a bound Python plugin must be refused")
+            panic!("an unreachable plugin server must refuse the snapshot")
         };
         let seen: Vec<(&str, &str)> = problems
             .iter()
@@ -609,10 +609,7 @@ mod tests {
             .collect();
         assert_eq!(
             seen,
-            [
-                ("CAPABILITY_UNAVAILABLE", "/spec/plugins/0"),
-                ("CAPABILITY_UNAVAILABLE", "/spec/plugins/1"),
-            ]
+            [("PLUGIN_UNAVAILABLE", "/spec/plugin_servers/0/socket_path")]
         );
         assert_eq!(reloader.active().generation, 1, "the active one is kept");
         let last = reloader.last().unwrap();

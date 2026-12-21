@@ -5,10 +5,18 @@
 - Tambah `python/managed-console` (`zaaf-console-managed`: OIDC code flow + PKCE, session in-memory, forwarder allow-list ke control plane) dan view managed read-only di `apps/web-console` (sets, state fleet, revisi, rollout, policy, node, activity, My access). Publish, rollback, kebijakan rollout, buat set dan step-up (U3m-b/c) belum ada.
 - Diselaraskan: IMPLEMENTATION_PLAN U3/U4, PROJECT_STRUCTURE, OPERATIONS, WEB_CONSOLE_DESIGN §8, spec U3 lokal (pointer X2), ACCEPTANCE_MATRIX (bukti), README control plane. Bukti browser terpisah dari konsep di `docs/evidence/console-u3-managed/`.
 
+## C4b — 17 Desember 2026
+
+- Klien runtime plugin Python (C4b): `gatewayd` memanggil plugin server lewat Unix socket (gRPC `gateway.plugin.v1`) dengan koneksi persisten, batas in-flight dan antrean per server, deadline per panggilan, circuit breaker, validasi output (header milik plugin saja, reject terbatas) dan mode fail-closed/fail-open per entri. `serve` dan reload memverifikasi server (`PLUGIN_UNAVAILABLE`, `PLUGIN_INVALID`); `CAPABILITY_UNAVAILABLE` untuk plugin Python dihapus.
+- Observability: outcome access log `rejected` dan `bypassed`, field `plugin_id`, `plugin_error`, `stage_ms.plugin`; metrik `plugin_bypassed_total`, `plugin_rejections_total`, `plugin_call_seconds` dan metrik per server (`plugin_server_up`, `plugin_circuit_state`, dan lainnya); `/v1/status` menampilkan `python_plugins`.
+- `gatewayd check --probe-plugins` (D11); `gatewayd` mengiklankan capability `python_plugins` (19 nama). Node managed menolak snapshot dengan `plugin_servers` (`PLUGIN_MANAGED_UNSUPPORTED`) sampai C4d.
+- Pemutusan koneksi klien tidak membatalkan panggilan plugin yang sedang berjalan; panggilan dibatasi `deadline_ms` (paling lama 1000 ms) serta batas in-flight dan antrean server.
+- Test: fake server Python di `tests/integration/plugin_servers.py`, skenario E2E di `tests/integration/test_python_plugin.py`, dan test integrasi Rust `crates/gateway-runtime/tests/python_plugin.rs` (dijalankan CI dengan `--ignored`).
+
 ## C4a — 16 Desember 2026
 
 - Kontrak plugin Python (C4a): `plugin.proto` menambah `MUTATION_OPERATION_APPEND` dan RPC `Describe`; `proto-gen` kini menghasilkan pohon Rust plugin dan `python/plugin-server` menghasilkan pohon Python (keduanya di-commit, drift diperiksa CI).
-- Schema `native-v1alpha1` menambah `plugin_servers` dan bentuk plugin `kind: "python"`; `check`/`explain` menampilkan server dan plugin Python secara statis; `serve` menolak plugin Python dengan `CAPABILITY_UNAVAILABLE` sampai runtime klien (C4b). Contoh `examples/standalone/gateway-python.json`.
+- Schema `native-v1alpha1` menambah `plugin_servers` dan bentuk plugin `kind: "python"`; `check`/`explain` menampilkan server dan plugin Python secara statis; klien runtime untuk memanggil plugin server ditambahkan pada C4b (lihat di atas). Contoh `examples/standalone/gateway-python.json`.
 - Kasus paritas konfigurasi plugin (`contracts/config/test-vectors/plugin-config-parity-v1.json`) dipakai bersama oleh schema JSON dan parser Rust; kasus yang vonisnya berbeda wajib menuliskan alasannya.
 
 ## C3b — 15 Desember 2026

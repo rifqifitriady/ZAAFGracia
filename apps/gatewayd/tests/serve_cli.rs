@@ -123,25 +123,105 @@ fn serve_checks_plugin_config_against_the_bundle_schema() {
 }
 
 #[test]
-fn serve_refuses_a_python_plugin_before_binding_anything() {
+fn serve_refuses_an_unreachable_plugin_server_before_binding_anything() {
+    // The socket directory is never created, at the filesystem root, so a
+    // plugin server running on the host cannot answer.
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway-python.json")).unwrap()).unwrap();
+    doc["spec"]["plugin_servers"][0]["socket_path"] =
+        json!("/nonexistent-zaaf-plugin-dir/enrich.sock");
+    let path = temp_config("python-absent-server.json", &doc);
     let out = gatewayd_with_timeout(&[
         "serve",
         "--config",
-        &example("gateway-python.json"),
+        path.to_str().unwrap(),
         "--output",
         "json",
     ]);
-    assert_eq!(out.status.code(), Some(1));
+    // D7: the handshake finds no socket at the configured path.
+    assert_eq!(out.status.code(), Some(3));
     let errors = stdout_json(&out)["errors"].clone();
-    assert_eq!(errors[0]["code"], "CAPABILITY_UNAVAILABLE");
-    assert_eq!(errors[0]["pointer"], "/spec/plugins/0");
-    assert_eq!(errors[1]["code"], "CAPABILITY_UNAVAILABLE");
-    assert_eq!(errors[1]["pointer"], "/spec/plugins/1");
+    assert_eq!(errors.as_array().unwrap().len(), 1);
+    assert_eq!(errors[0]["code"], "PLUGIN_UNAVAILABLE");
+    assert_eq!(errors[0]["pointer"], "/spec/plugin_servers/0/socket_path");
     // Nothing was started: the refusal comes before any listener or socket.
     assert!(
         !String::from_utf8_lossy(&out.stderr).contains("\"event\":\"starting\""),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `gateway-python.json` served on a free listener with its plugin server
+/// socket beside the admin socket, where nothing listens, and only the
+/// fail-open entry bound.
+fn fail_open_python_doc(admin_socket: &str) -> Value {
+    let mut doc = serving_doc(admin_socket);
+    let python: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway-python.json")).unwrap()).unwrap();
+    for key in ["plugins", "plugin_servers"] {
+        doc["spec"][key] = python["spec"][key].clone();
+    }
+    doc["spec"]["plugin_servers"][0]["socket_path"] = json!(
+        Path::new(admin_socket)
+            .with_file_name("enrich.sock")
+            .to_string_lossy()
+    );
+    doc["spec"]["routes"][0]["plugin_ids"] = json!(["tier-enrich"]);
+    doc
+}
+
+#[test]
+fn a_fail_open_python_entry_on_an_absent_server_starts_and_is_reported() {
+    let gateway = Gateway::start_with("python-fail-open", fail_open_python_doc);
+    assert!(gateway.ready(), "{}", gateway.log());
+
+    // The start is not refused, and says why the server is unverified: a
+    // warning with the closed code and the configuration location, never the
+    // socket path.
+    let log = gateway.log();
+    let lines: Vec<Value> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["event"] == "plugin_server_unverified")
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert_eq!(lines[0]["level"], "warn");
+    assert_eq!(lines[0]["server"], "enrich");
+    assert_eq!(lines[0]["code"], "PLUGIN_UNAVAILABLE");
+    assert_eq!(lines[0]["pointer"], "/spec/plugin_servers/0/socket_path");
+    assert!(!log.contains("enrich.sock"), "a socket path was logged");
+
+    // `/v1/status` lists the server as not connected, with its closed fields
+    // only and no socket path.
+    let status = gateway.status();
+    let servers = status["python_plugins"].as_array().unwrap();
+    assert_eq!(servers.len(), 1, "{status}");
+    let server = servers[0].as_object().unwrap();
+    let mut keys: Vec<&str> = server.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "circuit",
+            "connected_at_ms",
+            "id",
+            "in_flight",
+            "last_error_code",
+            "queue_depth",
+            "state"
+        ]
+    );
+    assert_eq!(server["id"], "enrich");
+    assert_eq!(server["state"], "connecting");
+    assert_eq!(server["circuit"], "closed");
+    assert_eq!(server["connected_at_ms"], Value::Null);
+    assert!(!status.to_string().contains("enrich.sock"));
+    assert!(
+        status["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("python_plugins"))
     );
 }
 
@@ -417,6 +497,12 @@ struct Gateway {
 
 impl Gateway {
     fn start(name: &str) -> Gateway {
+        Gateway::start_with(name, serving_doc)
+    }
+
+    /// Starts `serve` on the document `doc` builds for a fresh admin socket
+    /// path, retrying when the free listener port was taken in between.
+    fn start_with(name: &str, doc: impl Fn(&str) -> Value) -> Gateway {
         let stderr = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join("serve_cli")
             .join(format!("{name}.stderr"));
@@ -424,7 +510,7 @@ impl Gateway {
             // A fresh socket directory per attempt: dropping a failed attempt
             // removes its directory.
             let socket = private_admin_socket();
-            let config = temp_config(&format!("{name}.json"), &serving_doc(&socket));
+            let config = temp_config(&format!("{name}.json"), &doc(&socket));
             std::fs::create_dir_all(stderr.parent().unwrap()).unwrap();
             let child = Command::new(env!("CARGO_BIN_EXE_gatewayd"))
                 .args(["serve", "--config", config.to_str().unwrap()])

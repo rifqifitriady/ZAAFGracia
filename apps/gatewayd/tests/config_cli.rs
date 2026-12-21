@@ -596,9 +596,11 @@ fn check_text_names_servers_and_python_plugins() {
 
 #[test]
 fn check_never_opens_the_plugin_socket() {
-    // The socket path in the example does not exist; a static check must not care.
-    assert!(!Path::new("/run/gateway-plugin/enrich.sock").exists());
-    let out = gatewayd(&["check", "--config", &example("gateway-python.json")]);
+    // The socket path does not exist; a static check must not care.
+    let socket = absent_socket();
+    assert!(!socket.exists());
+    let path = python_config("static-absent-socket.json", &python_doc(&socket));
+    let out = gatewayd(&["check", "--config", path.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(0));
 }
 
@@ -831,4 +833,507 @@ fn check_and_explain_handle_a_lua_and_python_mix() {
         2
     );
     assert!(!text.contains("lua-first"), "{text}");
+}
+
+// --- C4b: check --probe-plugins -------------------------------------------------
+
+/// A plugin server socket that cannot exist: its directory is never created
+/// and sits at the filesystem root, where no test or service makes one.
+fn absent_socket() -> PathBuf {
+    PathBuf::from("/nonexistent-zaaf-plugin-dir/enrich.sock")
+}
+
+/// A second socket that cannot exist, for a second server.
+fn other_absent_socket() -> PathBuf {
+    PathBuf::from("/nonexistent-zaaf-plugin-dir/other.sock")
+}
+
+/// `gateway-python.json` with the plugin server socket at `socket`.
+fn python_doc(socket: &Path) -> Value {
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway-python.json")).unwrap()).unwrap();
+    doc["spec"]["plugin_servers"][0]["socket_path"] = json!(socket.to_string_lossy());
+    doc
+}
+
+fn python_config(name: &str, doc: &Value) -> PathBuf {
+    temp_file(name, doc.to_string().as_bytes())
+}
+
+/// `check --probe-plugins --output json` on a document.
+fn probe(name: &str, doc: &Value) -> Output {
+    let path = python_config(name, doc);
+    gatewayd(&[
+        "check",
+        "--config",
+        path.to_str().unwrap(),
+        "--probe-plugins",
+        "--output",
+        "json",
+    ])
+}
+
+#[test]
+fn check_probe_plugins_reports_an_unreachable_plugin_server() {
+    let out = probe("probe-absent.json", &python_doc(&absent_socket()));
+    assert_eq!(out.status.code(), Some(3));
+    let body = stdout_json(&out);
+    assert_eq!(body["valid"], false);
+    assert_eq!(body["errors"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["errors"][0]["code"], "PLUGIN_UNAVAILABLE");
+    assert_eq!(
+        body["errors"][0]["pointer"],
+        "/spec/plugin_servers/0/socket_path"
+    );
+    // The socket path is configuration, never echoed.
+    assert!(!body.to_string().contains("enrich.sock"), "{body}");
+}
+
+#[test]
+fn check_probe_plugins_text_names_the_code_and_the_location_on_stderr() {
+    let path = python_config("probe-absent-text.json", &python_doc(&absent_socket()));
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        path.to_str().unwrap(),
+        "--probe-plugins",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("error[PLUGIN_UNAVAILABLE] /spec/plugin_servers/0/socket_path:"),
+        "{stderr}"
+    );
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn check_probe_plugins_without_a_python_plugin_probes_nothing_and_passes() {
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        &example("gateway-minimal.json"),
+        "--probe-plugins",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let body = stdout_json(&out);
+    assert_eq!(body["validation_scope"], "static+plugin_servers");
+    assert_eq!(body["plugin_servers_probed"], 0);
+}
+
+#[test]
+fn check_probe_plugins_text_says_how_many_servers_were_probed() {
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        &example("gateway-minimal.json"),
+        "--probe-plugins",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("valid (static check, 0 plugin server(s) probed):"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn check_without_probe_plugins_stays_static_and_opens_no_socket() {
+    // The socket of the document does not exist, and the check still passes.
+    let path = python_config("static-no-probe.json", &python_doc(&absent_socket()));
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        path.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let body = stdout_json(&out);
+    assert_eq!(body["validation_scope"], "static");
+    assert!(body.get("plugin_servers_probed").is_none(), "{body}");
+}
+
+#[test]
+fn probe_plugins_needs_a_config_file() {
+    let out = gatewayd(&[
+        "check",
+        "--managed",
+        "/nonexistent/bootstrap.json",
+        "--probe-plugins",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn a_server_no_route_binds_is_not_probed() {
+    // Defined and unreachable, but no route binds a plugin that uses it.
+    let mut doc = python_doc(&absent_socket());
+    doc["spec"]["routes"][0]["plugin_ids"] = json!([]);
+    let out = probe("probe-unbound.json", &doc);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_json(&out));
+    assert_eq!(stdout_json(&out)["plugin_servers_probed"], 0);
+}
+
+#[test]
+fn a_server_with_only_fail_open_entries_warns_and_the_check_passes_as_the_start_does() {
+    // Spec 9.6: such a server logs the problem as a warning and does not stop
+    // the start, and the probe runs the same code, so it passes too. The
+    // warning is the report: a closed code and the location, no socket path.
+    let mut doc = python_doc(&absent_socket());
+    doc["spec"]["routes"][0]["plugin_ids"] = json!(["tier-enrich"]);
+    let out = probe("probe-fail-open.json", &doc);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_json(&out));
+    let body = stdout_json(&out);
+    assert_eq!(body["plugin_servers_probed"], 1);
+    // The report is on stdout too: a count and the id, never the socket path.
+    assert_eq!(body["plugin_servers_unverified"], 1, "{body}");
+    assert_eq!(body["plugin_servers_unverified_ids"], json!(["enrich"]));
+    assert!(!body.to_string().contains("enrich.sock"), "{body}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let event: Value = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event["event"] == "plugin_server_unverified")
+        .unwrap_or_else(|| panic!("no warning on stderr: {stderr}"));
+    assert_eq!(event["level"], "warn");
+    assert_eq!(event["server"], "enrich");
+    assert_eq!(event["code"], "PLUGIN_UNAVAILABLE");
+    assert_eq!(event["pointer"], "/spec/plugin_servers/0/socket_path");
+    assert!(!stderr.contains("enrich.sock"), "{stderr}");
+}
+
+#[test]
+fn a_fail_open_only_failure_is_named_in_the_text_line_and_the_exit_stays_0() {
+    let mut doc = python_doc(&absent_socket());
+    doc["spec"]["routes"][0]["plugin_ids"] = json!(["tier-enrich"]);
+    let path = python_config("probe-fail-open-text.json", &doc);
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        path.to_str().unwrap(),
+        "--probe-plugins",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains(
+            "valid (static check, 1 plugin server(s) probed, 1 unverified (enrich; see stderr)):"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("enrich.sock"), "{stdout}");
+}
+
+#[test]
+fn unverified_servers_are_counted_and_listed_sorted_by_id() {
+    // Two absent servers, both bound by fail-open entries only; the document
+    // lists `zeta` first.
+    let mut doc = two_servers(&absent_socket(), &other_absent_socket());
+    doc["spec"]["plugin_servers"][0]["id"] = json!("zeta");
+    doc["spec"]["plugin_servers"][1]["id"] = json!("alpha");
+    doc["spec"]["plugins"][0]["server"] = json!("zeta");
+    doc["spec"]["plugins"][1]["server"] = json!("alpha");
+    doc["spec"]["plugins"][0]["failure_mode"] = json!("open");
+    let out = probe("probe-two-unverified.json", &doc);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_json(&out));
+    let body = stdout_json(&out);
+    assert_eq!(body["plugin_servers_probed"], 2);
+    assert_eq!(body["plugin_servers_unverified"], 2);
+    assert_eq!(
+        body["plugin_servers_unverified_ids"],
+        json!(["alpha", "zeta"])
+    );
+}
+
+#[test]
+fn a_probe_with_nothing_unverified_says_zero_and_adds_no_text_clause() {
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        &example("gateway-minimal.json"),
+        "--probe-plugins",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let body = stdout_json(&out);
+    assert_eq!(body["plugin_servers_unverified"], 0);
+    assert!(
+        body.get("plugin_servers_unverified_ids").is_none(),
+        "{body}"
+    );
+    let text = gatewayd(&[
+        "check",
+        "--config",
+        &example("gateway-minimal.json"),
+        "--probe-plugins",
+    ]);
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert!(!stdout.contains("unverified"), "{stdout}");
+}
+
+#[test]
+fn without_the_flag_the_json_has_no_probe_fields() {
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        &example("gateway-minimal.json"),
+        "--output",
+        "json",
+    ]);
+    let body = stdout_json(&out);
+    assert!(body.get("plugin_servers_unverified").is_none(), "{body}");
+}
+
+#[test]
+fn a_fail_closed_failure_beside_an_unverified_fail_open_server_still_exits_3() {
+    // `enrich` is bound by a fail-closed entry (absent: refused, exit 3), and
+    // a second fail-open server is absent too.
+    let doc = two_servers(&absent_socket(), &other_absent_socket());
+    let out = probe("probe-closed-and-open.json", &doc);
+    assert_eq!(out.status.code(), Some(3), "{}", stdout_json(&out));
+    let body = stdout_json(&out);
+    assert_eq!(body["valid"], false);
+    assert!(body.get("plugin_servers_unverified").is_none(), "{body}");
+}
+
+#[test]
+fn the_probe_gives_up_on_an_unreachable_server_well_inside_its_budget() {
+    let started = std::time::Instant::now();
+    let out = probe("probe-fast.json", &python_doc(&absent_socket()));
+    assert_eq!(out.status.code(), Some(3));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+// The live-server probes need the fake plugin server and `$ZAAF_INTEROP_PYTHON`
+// (a Python with grpcio); run them with `--ignored`.
+
+/// The fake plugin server (`tests/integration/plugin_servers.py`) as a child.
+struct Fake {
+    child: std::process::Child,
+    dir: PathBuf,
+    /// The event names the fake has printed, in order.
+    events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Fake {
+    fn start(name: &str, plugins: &[&str]) -> Fake {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::DirBuilderExt;
+        // Short and private: a unix socket path is limited to 104 bytes.
+        let dir = PathBuf::from(format!("/tmp/zaaf-probe-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o750).create(&dir).unwrap();
+        let python = std::env::var("ZAAF_INTEROP_PYTHON")
+            .expect("ZAAF_INTEROP_PYTHON points at a Python with grpcio");
+        let mut command = Command::new(python);
+        command
+            .arg(format!(
+                "{}/../../tests/integration/plugin_servers.py",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .arg("--socket")
+            .arg(dir.join("enrich.sock"));
+        for plugin in plugins {
+            command.arg("--plugin").arg(plugin);
+        }
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("the fake plugin server starts");
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let first = lines.next().expect("the fake speaks").unwrap();
+        assert!(first.contains("listening"), "{first}");
+        // Keep draining so the fake never blocks on a full pipe.
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&events);
+        std::thread::spawn(move || {
+            for line in lines.map_while(Result::ok) {
+                if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                    seen.lock().unwrap().push(event["event"].to_string());
+                }
+            }
+        });
+        Fake { child, dir, events }
+    }
+
+    /// How many events of this kind the fake has printed so far.
+    fn count(&self, kind: &str) -> usize {
+        let wanted = json!(kind).to_string();
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| **e == wanted)
+            .count()
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.dir.join("enrich.sock")
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+fn check_probe_plugins_passes_against_a_live_server_and_counts_it() {
+    let fake = Fake::start("pass", &["add-header", "tier"]);
+    let out = probe("probe-live.json", &python_doc(&fake.socket()));
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_json(&out));
+    let body = stdout_json(&out);
+    assert_eq!(body["valid"], true);
+    assert_eq!(body["validation_scope"], "static+plugin_servers");
+    assert_eq!(body["plugin_servers_probed"], 1);
+    assert_eq!(body["plugin_servers_unverified"], 0);
+    assert!(
+        body.get("plugin_servers_unverified_ids").is_none(),
+        "{body}"
+    );
+    // One `Describe`, and nothing else is called: no `Execute`.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(fake.count("describe"), 1);
+    assert_eq!(fake.count("execute"), 0);
+}
+
+#[test]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+fn check_probe_plugins_reports_a_missing_plugin_as_invalid_without_a_word_from_the_server() {
+    // The server lists other plugins than the entries bind.
+    let fake = Fake::start("missing", &["leak-canary-one", "leak-canary-two"]);
+    let out = probe("probe-missing.json", &python_doc(&fake.socket()));
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_json(&out));
+    let body = stdout_json(&out);
+    assert_eq!(body["valid"], false);
+    assert_eq!(body["errors"][0]["code"], "PLUGIN_INVALID");
+    assert_eq!(body["errors"][0]["pointer"], "/spec/plugins/0/plugin");
+    assert!(!body.to_string().contains("leak-canary"), "{body}");
+}
+
+#[test]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+fn a_control_character_in_a_plugin_chosen_name_never_reaches_the_text_output() {
+    // The plugin's schema requires a property whose name holds an escape
+    // sequence and a newline; the config of `add-gateway-header` lacks it.
+    let schema = r#"add-header={"type":"object","required":["\u001b[31mred\nline"]}"#;
+    let fake = Fake::start("control", &[schema, "tier"]);
+    let path = python_config("probe-control.json", &python_doc(&fake.socket()));
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        path.to_str().unwrap(),
+        "--probe-plugins",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("error[PLUGIN_INVALID] /spec/plugins/0/config/\\u{1b}[31mred\\u{a}line"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains('\u{1b}'),
+        "no escape character in the output: {stderr:?}"
+    );
+    let errors = stderr.lines().filter(|l| l.starts_with("error[")).count();
+    assert_eq!(errors, 1, "{stderr:?}");
+}
+
+/// The example with a second server for `tier-enrich`; `first` serves
+/// `add-gateway-header`, `second` serves `tier-enrich`.
+fn two_servers(first: &Path, second: &Path) -> Value {
+    let mut doc = python_doc(first);
+    let mut other = doc["spec"]["plugin_servers"][0].clone();
+    other["id"] = json!("second");
+    other["socket_path"] = json!(second.to_string_lossy());
+    doc["spec"]["plugin_servers"]
+        .as_array_mut()
+        .unwrap()
+        .push(other);
+    doc["spec"]["plugins"][1]["server"] = json!("second");
+    doc
+}
+
+#[test]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+fn every_bound_server_is_probed_not_only_the_first() {
+    let first = Fake::start("first", &["add-header"]);
+    // The second server is bound by a fail-closed entry and absent.
+    let mut doc = two_servers(&first.socket(), &absent_socket());
+    doc["spec"]["plugins"][1]["failure_mode"] = json!("closed");
+    let out = probe("probe-second-absent.json", &doc);
+    assert_eq!(out.status.code(), Some(3), "{}", stdout_json(&out));
+    assert_eq!(
+        stdout_json(&out)["errors"][0]["pointer"],
+        "/spec/plugin_servers/1/socket_path"
+    );
+}
+
+#[test]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+fn two_live_servers_are_both_counted() {
+    let first = Fake::start("count-a", &["add-header"]);
+    let second = Fake::start("count-b", &["tier"]);
+    let out = probe(
+        "probe-two.json",
+        &two_servers(&first.socket(), &second.socket()),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_json(&out));
+    assert_eq!(stdout_json(&out)["plugin_servers_probed"], 2);
+}
+
+#[test]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+fn an_unbound_absent_server_beside_a_live_bound_one_is_not_probed() {
+    let live = Fake::start("bound", &["add-header", "tier"]);
+    let mut doc = python_doc(&live.socket());
+    let mut idle = doc["spec"]["plugin_servers"][0].clone();
+    idle["id"] = json!("idle");
+    idle["socket_path"] = json!(absent_socket().to_string_lossy());
+    doc["spec"]["plugin_servers"]
+        .as_array_mut()
+        .unwrap()
+        .push(idle);
+    let out = probe("probe-idle.json", &doc);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_json(&out));
+    assert_eq!(stdout_json(&out)["plugin_servers_probed"], 1);
+}
+
+#[test]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+fn only_the_server_that_failed_open_is_listed_as_unverified() {
+    let live = Fake::start("mixed", &["add-header"]);
+    // `second` serves the fail-open `tier-enrich` and is absent.
+    let doc = two_servers(&live.socket(), &absent_socket());
+    let out = probe("probe-mixed.json", &doc);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_json(&out));
+    let body = stdout_json(&out);
+    assert_eq!(body["plugin_servers_probed"], 2);
+    assert_eq!(body["plugin_servers_unverified"], 1);
+    assert_eq!(body["plugin_servers_unverified_ids"], json!(["second"]));
+}
+
+#[test]
+#[ignore = "needs ZAAF_INTEROP_PYTHON"]
+fn a_fail_open_entry_whose_plugin_the_server_lacks_is_unverified_not_refused() {
+    let first = Fake::start("lacks-a", &["add-header"]);
+    // `second` answers, but does not list the plugin `tier-enrich` binds.
+    let second = Fake::start("lacks-b", &["something-else"]);
+    let out = probe(
+        "probe-lacks.json",
+        &two_servers(&first.socket(), &second.socket()),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_json(&out));
+    let body = stdout_json(&out);
+    assert_eq!(body["plugin_servers_unverified_ids"], json!(["second"]));
+    assert!(!body.to_string().contains("something-else"), "{body}");
 }

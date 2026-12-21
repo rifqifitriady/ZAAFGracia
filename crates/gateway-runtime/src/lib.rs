@@ -16,6 +16,8 @@ mod pingora_log;
 mod plugin_step;
 mod policy_step;
 mod proxy;
+pub mod python_plugin;
+mod python_set;
 mod reload;
 mod restart;
 mod rewrite;
@@ -52,6 +54,7 @@ pub use limits::{InFlight, InFlightPermit, request_head_bytes};
 pub use pingora_log::install_pingora_log;
 pub use plugin_step::{PLUGIN_INVALID, PLUGIN_UNAVAILABLE, PluginSet};
 pub use proxy::{GatewayProxy, RequestCtx, classify};
+pub use python_set::{PythonReset, PythonSet, PythonStep};
 pub use reload::{
     ActiveInfo, BytesLoader, JWKS_PREFETCH, Loaded, Loader, PREPARE_TIMEOUT, PrepareFn,
     ReloadOutcome, ReloadReport, Reloader, ReloaderParts, RestartCheck, Trigger,

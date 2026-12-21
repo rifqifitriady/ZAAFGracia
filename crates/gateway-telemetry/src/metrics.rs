@@ -38,6 +38,10 @@ const DURATION_BUCKETS: [f64; 12] = [
 const STAGE_BUCKETS: [f64; 10] = [
     0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1,
 ];
+/// Python plugin calls: 0.5 ms to 1 s (the deadline of a binding is at most 1 s).
+const PLUGIN_CALL_BUCKETS: [f64; 11] = [
+    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+];
 /// Most buckets of any histogram: counts are a fixed array, so copying a
 /// histogram for a scrape allocates nothing.
 const MAX_BUCKETS: usize = 12;
@@ -124,6 +128,9 @@ struct Inner {
     cors_preflights: BTreeMap<(String, &'static str), u64>,
     client_ip_fallbacks: BTreeMap<(String, &'static str), u64>,
     plugin_failures: BTreeMap<(String, &'static str), u64>,
+    plugin_bypassed: BTreeMap<(String, &'static str), u64>,
+    plugin_rejections: BTreeMap<String, u64>,
+    plugin_call: BTreeMap<String, Histogram>,
     upstream_ejections: BTreeMap<(String, &'static str), u64>,
     upstream_probes: BTreeMap<(String, &'static str), u64>,
     probe_duration: BTreeMap<String, Histogram>,
@@ -157,7 +164,7 @@ impl HealthBackends {
 }
 
 /// Family names `render` writes itself (without `PREFIX`).
-const BUILT_IN: [&str; 21] = [
+const BUILT_IN: [&str; 24] = [
     "build_info",
     "requests_total",
     "request_duration_seconds",
@@ -179,6 +186,9 @@ const BUILT_IN: [&str; 21] = [
     "cors_preflights_total",
     "client_ip_fallbacks_total",
     "plugin_failures_total",
+    "plugin_bypassed_total",
+    "plugin_rejections_total",
+    "plugin_call_seconds",
 ];
 
 /// Values read at scrape time. A separate lock: they are copied (cheap
@@ -283,6 +293,11 @@ impl Metrics {
         let fallback = obs
             .client_ip_fallback
             .map(|reason| (obs.listener_id.to_string(), reason));
+        let python_calls: Vec<(String, Duration)> = obs
+            .python_calls
+            .iter()
+            .map(|c| (c.plugin_id.clone(), c.duration))
+            .collect();
         let other = || OTHER.to_string();
         let mut inner = self.lock();
         let Inner {
@@ -300,6 +315,9 @@ impl Metrics {
             cors_preflights,
             client_ip_fallbacks,
             plugin_failures,
+            plugin_bypassed,
+            plugin_rejections,
+            plugin_call,
             ..
         } = &mut *inner;
         if let Some(count) = slot(
@@ -387,6 +405,29 @@ impl Metrics {
         {
             *count += 1;
         }
+        if let Some(PluginOutcome::Bypassed { code }) = obs.plugin
+            && let Some(count) = slot(
+                plugin_bypassed,
+                (route.clone(), code),
+                || (other(), code),
+                series,
+                || 0,
+            )
+        {
+            *count += 1;
+        }
+        if matches!(obs.plugin, Some(PluginOutcome::Rejected))
+            && let Some(count) = slot(plugin_rejections, route.clone(), other, series, || 0)
+        {
+            *count += 1;
+        }
+        for (plugin, duration) in python_calls {
+            if let Some(h) = slot(plugin_call, plugin, other, series, || {
+                Histogram::new(&PLUGIN_CALL_BUCKETS)
+            }) {
+                h.observe(duration);
+            }
+        }
         let failure = match obs.plugin {
             Some(PluginOutcome::Failed { code }) => Some(code),
             Some(PluginOutcome::Overloaded) => Some("plugin_overloaded"),
@@ -436,7 +477,9 @@ impl Metrics {
             + inner.rate_limited.len()
             + inner.ip_denied.len()
             + inner.cors_preflights.len()
-            + inner.plugin_failures.len();
+            + inner.plugin_failures.len()
+            + inner.plugin_bypassed.len()
+            + inner.plugin_rejections.len();
         inner.requests.retain(|(r, _, _), _| kept(r));
         inner.request_duration.retain(|r, _| kept(r));
         inner.auth_rejections.retain(|(r, _), _| kept(r));
@@ -444,13 +487,17 @@ impl Metrics {
         inner.ip_denied.retain(|r, _| kept(r));
         inner.cors_preflights.retain(|(r, _), _| kept(r));
         inner.plugin_failures.retain(|(r, _), _| kept(r));
+        inner.plugin_bypassed.retain(|(r, _), _| kept(r));
+        inner.plugin_rejections.retain(|r, _| kept(r));
         let after = inner.requests.len()
             + inner.request_duration.len()
             + inner.auth_rejections.len()
             + inner.rate_limited.len()
             + inner.ip_denied.len()
             + inner.cors_preflights.len()
-            + inner.plugin_failures.len();
+            + inner.plugin_failures.len()
+            + inner.plugin_bypassed.len()
+            + inner.plugin_rejections.len();
         inner.series -= before - after;
     }
 
@@ -913,12 +960,39 @@ impl Metrics {
         labelled_counters(
             &mut out,
             "plugin_failures_total",
-            "Lua plugin failures by route and code.",
+            "Lua and Python plugin failures by route and code.",
             &inner
                 .plugin_failures
                 .iter()
                 .map(|((r, code), v)| (format!("route=\"{}\",code=\"{code}\"", label_value(r)), *v))
                 .collect::<Vec<_>>(),
+        );
+        labelled_counters(
+            &mut out,
+            "plugin_bypassed_total",
+            "Fail-open Python plugin bindings that let the request continue without the plugin, by route and code.",
+            &inner
+                .plugin_bypassed
+                .iter()
+                .map(|((r, code), v)| (format!("route=\"{}\",code=\"{code}\"", label_value(r)), *v))
+                .collect::<Vec<_>>(),
+        );
+        labelled_counters(
+            &mut out,
+            "plugin_rejections_total",
+            "Valid Python plugin rejects by route.",
+            &inner
+                .plugin_rejections
+                .iter()
+                .map(|(r, v)| (format!("route=\"{}\"", label_value(r)), *v))
+                .collect::<Vec<_>>(),
+        );
+        histograms(
+            &mut out,
+            "plugin_call_seconds",
+            "Python plugin call time from admission to the validated answer, queue wait included, by plugin.",
+            "plugin",
+            &inner.plugin_call,
         );
         for source in &sources.plain {
             header(&mut out, source.name, source.help, source.kind);
@@ -1125,6 +1199,7 @@ fn process_metrics() -> Vec<(&'static str, &'static str, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observation::PythonCall;
 
     fn obs(route: Option<&'static str>, status: u16) -> Observation<'static> {
         Observation {
@@ -1872,5 +1947,209 @@ mod tests {
                 assert!(seen.insert(series.to_string()), "repeated: {line}");
             }
         }
+    }
+
+    #[test]
+    fn python_plugin_outcomes_have_their_own_families() {
+        let m = Metrics::new("t");
+        let calls = [PythonCall {
+            plugin_id: "tier-enrich".into(),
+            duration: Duration::from_millis(2),
+        }];
+        m.observe(&Observation {
+            plugin: Some(PluginOutcome::Bypassed {
+                code: "plugin_timeout",
+            }),
+            python_calls: &calls,
+            ..obs(Some("api"), 200)
+        });
+        m.observe(&Observation {
+            plugin: Some(PluginOutcome::Rejected),
+            ..obs(Some("api"), 403)
+        });
+        m.observe(&Observation {
+            plugin: Some(PluginOutcome::Failed {
+                code: "plugin_timeout",
+            }),
+            ..obs(Some("api"), 503)
+        });
+        let text = m.render();
+        for line in [
+            "gatewayd_plugin_bypassed_total{route=\"api\",code=\"plugin_timeout\"} 1",
+            "gatewayd_plugin_rejections_total{route=\"api\"} 1",
+            "gatewayd_plugin_failures_total{route=\"api\",code=\"plugin_timeout\"} 1",
+            "gatewayd_plugin_call_seconds_bucket{plugin=\"tier-enrich\",le=\"0.001\"} 0",
+            "gatewayd_plugin_call_seconds_bucket{plugin=\"tier-enrich\",le=\"0.0025\"} 1",
+            "gatewayd_plugin_call_seconds_count{plugin=\"tier-enrich\"} 1",
+            "# HELP gatewayd_plugin_failures_total Lua and Python plugin failures by route and code.",
+        ] {
+            assert!(text.contains(line), "missing: {line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn pruning_routes_drops_the_route_keyed_python_series_only() {
+        let m = Metrics::new("t");
+        let calls = [PythonCall {
+            plugin_id: "tier-enrich".into(),
+            duration: Duration::from_millis(2),
+        }];
+        m.observe(&Observation {
+            plugin: Some(PluginOutcome::Bypassed {
+                code: "plugin_timeout",
+            }),
+            python_calls: &calls,
+            ..obs(Some("gone"), 200)
+        });
+        m.observe(&Observation {
+            plugin: Some(PluginOutcome::Rejected),
+            ..obs(Some("gone"), 403)
+        });
+        m.retain_routes(&|_| false);
+        let text = m.render();
+        assert!(!text.contains("plugin_bypassed_total{route=\"gone\""));
+        assert!(!text.contains("plugin_rejections_total{route=\"gone\""));
+        // The plugin-id series is bounded by the series cap and kept (O8).
+        assert!(text.contains("gatewayd_plugin_call_seconds_count{plugin=\"tier-enrich\"} 1"));
+    }
+
+    #[test]
+    fn the_python_families_count_toward_the_series_cap_and_the_prune_frees_them() {
+        let m = Metrics::new("t");
+        let before = m.series();
+        let calls = [PythonCall {
+            plugin_id: "p".into(),
+            duration: Duration::from_millis(1),
+        }];
+        m.observe(&Observation {
+            plugin: Some(PluginOutcome::Bypassed {
+                code: "plugin_timeout",
+            }),
+            python_calls: &calls,
+            ..obs(Some("r"), 200)
+        });
+        // requests + request_duration + bypassed + call histogram
+        assert_eq!(m.series() - before, 4);
+        m.observe(&Observation {
+            plugin: Some(PluginOutcome::Rejected),
+            ..obs(Some("r"), 403)
+        });
+        // requests (403) + rejections
+        assert_eq!(m.series() - before, 6);
+        m.retain_routes(&|_| false);
+        // Only the plugin-id histogram stays.
+        assert_eq!(m.series() - before, 1);
+    }
+
+    #[test]
+    fn many_plugin_ids_stay_under_the_series_cap() {
+        let m = Metrics::new("t");
+        for i in 0..2 * MAX_SERIES {
+            let calls = [PythonCall {
+                plugin_id: format!("p{i}"),
+                duration: Duration::from_millis(1),
+            }];
+            m.observe(&Observation {
+                python_calls: &calls,
+                ..obs(Some("api"), 200)
+            });
+        }
+        assert!(m.series() <= MAX_SERIES, "{}", m.series());
+        let text = m.render();
+        assert!(text.contains("gatewayd_plugin_call_seconds_count{plugin=\"_other\"}"));
+        assert!(!text.contains("plugin=\"p2047\""));
+    }
+
+    #[test]
+    fn the_python_family_names_are_reserved_against_scrape_time_sources() {
+        let sources = Sources::default();
+        for name in [
+            "plugin_bypassed_total",
+            "plugin_rejections_total",
+            "plugin_call_seconds",
+        ] {
+            assert!(sources.taken(name), "{name}");
+        }
+        assert_eq!(BUILT_IN.len(), 24);
+    }
+
+    #[test]
+    fn the_call_histogram_has_exactly_the_eleven_edges_and_the_new_families_have_help_and_type() {
+        let m = Metrics::new("t");
+        let calls = [PythonCall {
+            plugin_id: "tier-enrich".into(),
+            duration: Duration::from_millis(2),
+        }];
+        m.observe(&Observation {
+            plugin: Some(PluginOutcome::Bypassed {
+                code: "plugin_timeout",
+            }),
+            python_calls: &calls,
+            ..obs(Some("api"), 200)
+        });
+        m.observe(&Observation {
+            plugin: Some(PluginOutcome::Rejected),
+            ..obs(Some("api"), 403)
+        });
+        m.observe(&Observation {
+            plugin: Some(PluginOutcome::Overloaded),
+            ..obs(Some("api"), 503)
+        });
+        let text = m.render();
+        let edges: Vec<&str> = text
+            .lines()
+            .filter_map(|l| {
+                l.strip_prefix("gatewayd_plugin_call_seconds_bucket{plugin=\"tier-enrich\",le=\"")
+            })
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                "0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25",
+                "0.5", "1", "+Inf"
+            ]
+        );
+        for line in [
+            "# HELP gatewayd_plugin_failures_total Lua and Python plugin failures by route and code.",
+            "# TYPE gatewayd_plugin_failures_total counter",
+            "# HELP gatewayd_plugin_bypassed_total Fail-open Python plugin bindings that let the request continue without the plugin, by route and code.",
+            "# TYPE gatewayd_plugin_bypassed_total counter",
+            "# HELP gatewayd_plugin_rejections_total Valid Python plugin rejects by route.",
+            "# TYPE gatewayd_plugin_rejections_total counter",
+            "# HELP gatewayd_plugin_call_seconds Python plugin call time from admission to the validated answer, queue wait included, by plugin.",
+            "# TYPE gatewayd_plugin_call_seconds histogram",
+        ] {
+            assert!(text.lines().any(|l| l == line), "missing: {line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn bypassed_and_rejected_routes_overflow_to_other_under_the_cap() {
+        let m = Metrics::new("t");
+        for i in 0..2 * MAX_SERIES {
+            let route = leak(format!("r{i}"));
+            m.observe(&Observation {
+                plugin: Some(PluginOutcome::Bypassed {
+                    code: "plugin_timeout",
+                }),
+                ..obs(Some(route), 200)
+            });
+            m.observe(&Observation {
+                plugin: Some(PluginOutcome::Rejected),
+                ..obs(Some(route), 403)
+            });
+        }
+        assert!(m.series() <= MAX_SERIES, "{}", m.series());
+        let text = m.render();
+        assert!(
+            text.contains(
+                "gatewayd_plugin_bypassed_total{route=\"_other\",code=\"plugin_timeout\"}"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("gatewayd_plugin_rejections_total{route=\"_other\"}"));
+        assert!(!text.contains("plugin_bypassed_total{route=\"r2047\""));
+        assert!(!text.contains("plugin_rejections_total{route=\"r2047\""));
     }
 }

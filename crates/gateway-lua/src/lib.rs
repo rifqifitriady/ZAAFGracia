@@ -29,3 +29,6 @@ pub use output::{
     MAX_VALUES_PER_MUTATION, MutationOp, OutputError, RawMutation, is_protected, validate,
 };
 pub use pool::{DetachReporter, set_detach_reporter};
+/// The JSON Schema subset checker and validator, shared with the Python
+/// plugin handshake (a plugin's `config_schema_json` is the same subset).
+pub use schema::{check_schema as check_config_schema, validate as validate_config_schema};

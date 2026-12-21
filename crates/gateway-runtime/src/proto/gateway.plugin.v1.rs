@@ -15,6 +15,8 @@ pub struct ExecuteRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub route_id: ::prost::alloc::string::String,
+    /// The plugin's name inside the server (the `plugin` field of the `plugins\[\]`
+    /// entry), as listed by `Describe`; the server picks the handler by it.
     #[prost(string, tag = "4")]
     pub plugin_id: ::prost::alloc::string::String,
     #[prost(enumeration = "Phase", tag = "5")]

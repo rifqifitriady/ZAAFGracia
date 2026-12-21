@@ -39,6 +39,7 @@ api-gateway-mvp/
 ├── deploy/kubernetes/
 ├── tests/{contract,integration,protocol,kubernetes}/README.md
 ├── tests/integration/{managed_cache.py,fake_control_plane.py,requirements.lock,test_cp_outage*.py,test_secret_bootstrap.py}  # C3b
+├── tests/integration/{plugin_servers.py,test_plugin_servers.py,test_python_plugin.py}  # C4b: fake server Python (stdlib + grpcio) dan skenario E2E plugin Python
 ├── tools/{check_blueprint.py,proto-gen/}
 ├── scripts/check-tls-backend.sh
 ├── artifacts/README.md
@@ -73,7 +74,7 @@ Semua path berikut relatif terhadap root project. Path ini adalah peta target ke
 | Binary | `apps/gatewayd/Cargo.toml`, `apps/gatewayd/src/{main,cli,lifecycle,admin}.rs` | Wiring dan proses; algoritma routing tidak berada di CLI |
 | Config | `crates/gateway-config/Cargo.toml`, `crates/gateway-config/src/{lib,model,error,parse,compile,route,runtime_ir}.rs` | Native config → compiled/runtime model; bebas Pingora/Lua |
 | Policy | `crates/gateway-policy/Cargo.toml`, `crates/gateway-policy/src/{lib,identity,jwt,jwks,rate_limit,decision}.rs` | Native policy dan state; JWT fetcher terpisah dari pure evaluation |
-| Runtime | `crates/gateway-runtime/Cargo.toml`, `crates/gateway-runtime/src/{lib,proxy,context,snapshot,upstream,tls,distribution,python_plugin}.rs` | Adapter Pingora, resource registry dan bounded I/O |
+| Runtime | `crates/gateway-runtime/Cargo.toml`, `crates/gateway-runtime/src/{lib,proxy,context,snapshot,upstream,tls,distribution,plugin_step,python_set,python_plugin}.rs`, `crates/gateway-runtime/src/python_plugin/{circuit,client,describe,error,gate,output,request,socket}.rs` | Adapter Pingora, resource registry dan bounded I/O |
 | Distribution | `crates/gateway-distribution/src/{bootstrap,identity,connector,client,envelope,fence,backoff,status}.rs`, `apps/gatewayd/src/managed.rs` | C2: managed node; tonic over the OpenSSL connector, no Pingora; applies snapshots through the `Apply` trait |
 | Offline and staleness | `crates/gateway-distribution/src/{cache,clock,staleness,paths}.rs`, `crates/gateway-runtime/src/serve_gate.rs`, `crates/gateway-telemetry/src/server.rs` | C3b: disk cache and persisted fencing, startup wait and cache fallback, staleness limit and 503 `config_stale`, allowed roots, readiness endpoint on the metrics server's handler |
 | Lua | `crates/gateway-lua/Cargo.toml`, `crates/gateway-lua/src/{lib,manifest,executor,capability,output}.rs` | Executor, budget, SDK output; tanpa route mutation |

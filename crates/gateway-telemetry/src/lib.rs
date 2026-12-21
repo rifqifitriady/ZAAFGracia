@@ -13,6 +13,9 @@ mod server;
 
 pub use logs::{LogLevel, access_line, should_log};
 pub use metrics::{MAX_SERIES, Metrics, OTHER, StreamGuard, UNMATCHED};
-pub use observation::{CorsOutcome, Observation, PluginOutcome, PolicyOutcome, RewriteObservation};
+pub use observation::{
+    CorsOutcome, Observation, PluginError, PluginOutcome, PolicyOutcome, PythonCall,
+    RewriteObservation,
+};
 pub use redaction::{MAX_LOGGED_PATH_BYTES, log_path};
 pub use server::{Handler, HttpServer, METRICS_THREAD, MetricsServer, Reply};

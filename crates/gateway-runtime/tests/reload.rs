@@ -134,13 +134,18 @@ fn invalid_and_restart_required_reloads_keep_the_active_generation() {
 }
 
 #[test]
-fn a_reload_that_binds_a_python_plugin_is_invalid_and_keeps_the_generation() {
+fn a_reload_that_binds_an_unreachable_plugin_server_is_invalid_and_keeps_the_generation() {
     let f = fixture();
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../examples/standalone/gateway-python.json"
     );
-    *f.next.lock().unwrap() = Ok(serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap());
+    let mut python: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    // A directory that is never created, at the filesystem root, so a plugin
+    // server running on the host cannot answer.
+    python["spec"]["plugin_servers"][0]["socket_path"] =
+        json!("/nonexistent-zaaf-plugin-dir/enrich.sock");
+    *f.next.lock().unwrap() = Ok(python);
     let outcome = f.reloader.reload(Trigger::Admin, false);
     assert_eq!(outcome.result(), "invalid");
     let problems: Vec<(&str, &str)> = outcome
@@ -148,12 +153,10 @@ fn a_reload_that_binds_a_python_plugin_is_invalid_and_keeps_the_generation() {
         .iter()
         .map(|p| (p.code, p.pointer.as_str()))
         .collect();
+    // D7: the handshake finds no socket at the configured path.
     assert_eq!(
         problems,
-        [
-            ("CAPABILITY_UNAVAILABLE", "/spec/plugins/0"),
-            ("CAPABILITY_UNAVAILABLE", "/spec/plugins/1"),
-        ]
+        [("PLUGIN_UNAVAILABLE", "/spec/plugin_servers/0/socket_path")]
     );
     // The old configuration stays live and the failure is reported.
     assert_eq!(f.store.load().generation(), 1);

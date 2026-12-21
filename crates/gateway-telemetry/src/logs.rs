@@ -78,6 +78,17 @@ pub fn access_line(level: LogLevel, obs: &Observation<'_>) -> Option<Value> {
     if let Some(cors) = obs.cors {
         map.insert("cors".into(), Value::from(cors.as_str()));
     }
+    if let Some(id) = obs.plugin_id {
+        map.insert("plugin_id".into(), Value::from(id));
+    }
+    if let Some(error) = obs.plugin_error {
+        map.insert("plugin_error".into(), Value::from(error.as_str()));
+    }
+    if let Some(stage) = obs.plugin_stage
+        && let Some(stages) = map.get_mut("stage_ms").and_then(Value::as_object_mut)
+    {
+        stages.insert("plugin".into(), Value::from(ms(stage)));
+    }
     if let Some(rewrite) = obs.rewrite {
         for (key, value) in [
             ("original_path", rewrite.original_path),
@@ -102,7 +113,7 @@ pub fn access_line(level: LogLevel, obs: &Observation<'_>) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observation::RewriteObservation;
+    use crate::observation::{PluginError, PluginOutcome, PythonCall, RewriteObservation};
 
     fn obs(status: Option<u16>, error: Option<&'static str>) -> Observation<'static> {
         Observation {
@@ -333,5 +344,90 @@ mod tests {
         let line = access_line(LogLevel::Info, &o).unwrap();
         assert_eq!(line["path_truncated"], true);
         assert_eq!(line["path"].as_str().unwrap().len(), 512);
+    }
+
+    #[test]
+    fn a_python_plugin_outcome_adds_its_fields_and_the_stage() {
+        let calls = [PythonCall {
+            plugin_id: "tier-enrich".into(),
+            duration: std::time::Duration::from_millis(3),
+        }];
+        let line = access_line(
+            LogLevel::Info,
+            &Observation {
+                plugin: Some(PluginOutcome::Bypassed {
+                    code: "plugin_timeout",
+                }),
+                plugin_id: Some("tier-enrich"),
+                plugin_error: Some(PluginError::Timeout),
+                plugin_stage: Some(std::time::Duration::from_millis(7)),
+                python_calls: &calls,
+                ..obs(Some(200), None)
+            },
+        )
+        .unwrap();
+        assert_eq!(line["plugin"], "bypassed");
+        assert_eq!(line["plugin_id"], "tier-enrich");
+        assert_eq!(line["plugin_error"], "timeout");
+        assert!((line["stage_ms"]["plugin"].as_f64().unwrap() - 7.0).abs() < 1e-6);
+        let rejected = access_line(
+            LogLevel::Info,
+            &Observation {
+                plugin: Some(PluginOutcome::Rejected),
+                error: Some("plugin_rejected"),
+                ..obs(Some(403), Some("plugin_rejected"))
+            },
+        )
+        .unwrap();
+        assert_eq!(rejected["plugin"], "rejected");
+        assert_eq!(rejected["error"], "plugin_rejected");
+    }
+
+    #[test]
+    fn a_request_without_a_python_plugin_has_none_of_the_new_fields() {
+        let line = access_line(LogLevel::Info, &obs(Some(200), None)).unwrap();
+        let map = line.as_object().unwrap();
+        assert!(!map.contains_key("plugin_id") && !map.contains_key("plugin_error"));
+        assert!(!line["stage_ms"].as_object().unwrap().contains_key("plugin"));
+    }
+
+    #[test]
+    fn the_calls_of_a_request_never_reach_the_access_line() {
+        let calls = [PythonCall {
+            plugin_id: "canary-plugin-id".into(),
+            duration: std::time::Duration::from_millis(3),
+        }];
+        let with = access_line(
+            LogLevel::Info,
+            &Observation {
+                python_calls: &calls,
+                ..obs(Some(200), None)
+            },
+        )
+        .unwrap();
+        let without = access_line(LogLevel::Info, &obs(Some(200), None)).unwrap();
+        let mut a = with.clone();
+        let mut b = without.clone();
+        // Only the timestamp differs between two lines.
+        a.as_object_mut().unwrap().remove("ts_ms");
+        b.as_object_mut().unwrap().remove("ts_ms");
+        assert_eq!(a, b);
+        assert!(!with.to_string().contains("canary-plugin-id"));
+        assert!(with.get("python_calls").is_none());
+    }
+
+    #[test]
+    fn every_plugin_error_is_written_as_its_spec_string() {
+        for error in PluginError::ALL {
+            let line = access_line(
+                LogLevel::Info,
+                &Observation {
+                    plugin_error: Some(error),
+                    ..obs(Some(500), Some("plugin_failed"))
+                },
+            )
+            .unwrap();
+            assert_eq!(line["plugin_error"], error.as_str());
+        }
     }
 }

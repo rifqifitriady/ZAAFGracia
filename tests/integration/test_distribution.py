@@ -159,6 +159,27 @@ def test_nacks_keep_the_old_config_and_show_their_pointer(
     assert upstream(port) == "echo-a"
 
 
+def test_a_managed_snapshot_with_plugin_servers_is_refused_until_the_managed_profile_exists(
+    cp: ControlPlane, start_node: Callable[..., ManagedNode], echo: Any
+) -> None:
+    """C4b keeps managed nodes off plugin servers (the managed `allowed_roots`
+    check for `socket_path` arrives with C4d): the node lists `python_plugins`,
+    so the control plane distributes the document, and the node answers with a
+    permanent NACK at `/spec/plugin_servers`."""
+    set_id = enrolled(cp, "edge-1")
+    node = start_node()
+    port = free_port()
+    config = document(port, node.socket, [backend("echo-a", echo("echo-a").address)])
+    config["spec"]["plugin_servers"] = [{"id": "enrich", "socket_path": "/run/gateway-plugin/enrich.sock"}]
+    cp.publish(set_id, config)
+    wait_for(lambda: (cp.node(set_id, "edge-1")["last_result"] or {}).get("status") == "nack", 15, "the NACK")
+    error = cp.node(set_id, "edge-1")["last_result"]["errors"][0]
+    assert (error["code"], error["pointer"]) == ("PLUGIN_MANAGED_UNSUPPORTED", "/spec/plugin_servers")
+    assert node.proc.poll() is None
+    # The node keeps waiting for a usable snapshot.
+    assert node.request("GET", "/health/ready")[1]["reasons"] == ["no_snapshot"]
+
+
 def test_a_listener_change_is_restart_required_until_the_node_restarts(
     cp: ControlPlane, start_node: Callable[..., ManagedNode], echo: Any
 ) -> None:
@@ -228,9 +249,7 @@ def test_mixed_capabilities(
     node = start_node()
     lacking = fake_nodes("edge-2", capabilities=("routing", "managed", "reload"))
     wait_for(lambda: cp.nodes(set_id)["summary"]["connected"] == 2, 15, "two connected nodes")
-    # gatewayd lists `python_plugins` from C4b on (the runtime client); C4b deletes this subtraction and the next assertion.
-    assert set(NAMES) - {"python_plugins"} <= set(node.status()["capabilities"])
-    assert "python_plugins" not in node.status()["capabilities"]
+    assert set(NAMES) <= set(node.status()["capabilities"])
     port = free_port()
     lua = json.loads((REPO / "examples" / "standalone" / "gateway-lua.json").read_text())
     config = document(port, node.socket, [backend("echo-a", echo("echo-a").address)])

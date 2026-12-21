@@ -1,8 +1,8 @@
 use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
 use gateway_runtime::{
-    CAPABILITY_UNAVAILABLE, ENDPOINT_UNRESOLVED, METRICS_EXPOSED, NOT_ENFORCED,
-    PLUGIN_PAYLOAD_RISK, PLUGIN_SERVER_CAPACITY, Snapshot, SnapshotStore, StaleGeneration,
-    admin_warnings, startup_warnings, telemetry_warnings, unavailable_capabilities,
+    ENDPOINT_UNRESOLVED, METRICS_EXPOSED, NOT_ENFORCED, PLUGIN_PAYLOAD_RISK,
+    PLUGIN_SERVER_CAPACITY, Snapshot, SnapshotStore, StaleGeneration, admin_warnings,
+    startup_warnings, telemetry_warnings, unavailable_capabilities,
 };
 use serde_json::{Value, json};
 
@@ -38,6 +38,7 @@ fn every_example_is_servable() {
         "gateway-health.json",
         "gateway-edge.json",
         "gateway-versioning.json",
+        "gateway-python.json",
     ] {
         let unavailable = unavailable_capabilities(&compile(&example(name)));
         assert!(
@@ -204,7 +205,7 @@ fn store_only_moves_generations_forward() {
     );
 }
 
-// --- C4a: Python plugins are refused until the runtime can call them ---------
+// --- C4b: Python plugins are served, so nothing is refused for them -------
 
 fn codes_and_pointers(problems: &[gateway_config::Problem]) -> Vec<(&str, &str)> {
     problems
@@ -214,34 +215,19 @@ fn codes_and_pointers(problems: &[gateway_config::Problem]) -> Vec<(&str, &str)>
 }
 
 #[test]
-fn a_bound_python_plugin_is_refused_never_served_unprotected() {
-    // `every_example_is_servable` does not list gateway-python.json: C4b moves it there.
-    let unavailable = unavailable_capabilities(&compile(&example("gateway-python.json")));
-    assert_eq!(
-        codes_and_pointers(&unavailable),
-        [
-            (CAPABILITY_UNAVAILABLE, "/spec/plugins/0"),
-            (CAPABILITY_UNAVAILABLE, "/spec/plugins/1"),
-        ]
-    );
-    // The message never carries a value of the document.
-    for problem in &unavailable {
-        assert_eq!(
-            problem.message,
-            "Python plugins are not available in this build; unbind the plugin from its routes"
-        );
-    }
+fn a_bound_python_plugin_is_not_a_capability_problem() {
+    // The runtime calls plugin servers since C4b; a server that cannot be
+    // reached is `PythonSet::prepare`'s problem, not a refusal of the document.
+    let config = compile(&example("gateway-python.json"));
+    assert!(unavailable_capabilities(&config).is_empty());
 }
 
 #[test]
-fn only_the_python_entries_that_a_route_binds_are_refused() {
+fn an_unbound_python_entry_only_warns() {
     let mut doc = example("gateway-python.json");
     doc["spec"]["routes"][0]["plugin_ids"] = json!(["tier-enrich"]);
     let config = compile(&doc);
-    assert_eq!(
-        codes_and_pointers(&unavailable_capabilities(&config)),
-        [(CAPABILITY_UNAVAILABLE, "/spec/plugins/1")]
-    );
+    assert!(unavailable_capabilities(&config).is_empty());
     // The entry no route binds is not loaded, so it only warns.
     let warnings = startup_warnings(&config);
     assert_eq!(
@@ -276,12 +262,9 @@ fn a_lua_plugin_beside_python_ones_is_still_served() {
     doc["spec"]["lua_executor"] = lua["spec"]["lua_executor"].clone();
     doc["spec"]["routes"][0]["plugin_ids"] = json!(["lua-header", "tier-enrich"]);
     let config = compile(&doc);
-    // Only the bound Python entry (index 2) is refused: the Lua entry (index 0)
-    // is still enforced and the unbound Python entry (index 1) only warns.
-    assert_eq!(
-        codes_and_pointers(&unavailable_capabilities(&config)),
-        [(CAPABILITY_UNAVAILABLE, "/spec/plugins/2")]
-    );
+    // Nothing is refused: the Lua entry (index 0) and the bound Python entry
+    // (index 2) are both served; the unbound Python entry (index 1) only warns.
+    assert!(unavailable_capabilities(&config).is_empty());
     let warnings = startup_warnings(&config);
     assert!(pointers(&warnings).contains(&"/spec/plugins/1"));
     assert!(!pointers(&warnings).contains(&"/spec/plugins/0"));
