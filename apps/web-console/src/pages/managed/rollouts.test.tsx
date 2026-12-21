@@ -109,9 +109,10 @@ describe('progress steps', () => {
     expect(steps({ state: 'superseded' })).toEqual({ published: 'done', soak: 'done', promoted: 'done', active: 'pending' });
   });
 
-  it('is settled when superseded, halted, or promoted with everything on the target', () => {
+  it('is settled when superseded, or promoted with everything on the target, and not when held', () => {
     expect(isSettled(rolloutDetail({ state: 'superseded' }))).toBe(true);
-    expect(isSettled(rolloutDetail({ state: 'halted' }))).toBe(true);
+    // A held rollout can still be promoted by an admin: it is not settled.
+    expect(isSettled(rolloutDetail({ state: 'halted' }))).toBe(false);
     expect(isSettled(rolloutDetail({ state: 'promoted', counts: { on_target: 2, on_baseline: 0, other: 0, none: 0 } }))).toBe(true);
     expect(isSettled(rolloutDetail({ state: 'promoted', counts: { on_target: 1, on_baseline: 1, other: 0, none: 0 } }))).toBe(false);
     expect(isSettled(rolloutDetail({ state: 'promoted', counts: { on_target: 1, on_baseline: 0, other: 1, none: 0 } }))).toBe(false);
@@ -434,19 +435,47 @@ describe('Rollout detail: polling', () => {
     expect(api.getRollout.mock.calls[0]!.slice(0, 2)).toEqual([SET_ID, ID]);
   });
 
-  it('stops reading once the rollout is settled, and reads it once more at the transition', async () => {
+  it('stops reading once the rollout is replaced, and reads it once more at the transition', async () => {
     let state: RolloutDetail['state'] = 'canary';
     const api = fakeManagedApi({ getRollout: async () => ({ rollout: rolloutDetail({ state }), etag: null, serverNow: Date.now() }) });
     renderManaged(PATH, api);
     await tick(0);
     await tick(ROLLOUT_POLL_MS);
     expect(api.getRollout).toHaveBeenCalledTimes(2);
-    state = 'halted';
+    state = 'superseded';
     await tick(ROLLOUT_POLL_MS);
     expect(api.getRollout).toHaveBeenCalledTimes(3);
-    expect(screen.getByText(/Nothing was reverted/)).toBeInTheDocument();
+    expect(screen.getByText('Replaced by a newer publish or rollback.')).toBeInTheDocument();
     await tick(ROLLOUT_POLL_MS * 6);
     expect(api.getRollout).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps reading a held rollout, so a promotion made elsewhere is seen without Refresh', async () => {
+    let state: RolloutDetail['state'] = 'halted';
+    const api = fakeManagedApi({ getRollout: async () => ({ rollout: rolloutDetail({ state }), etag: null, serverNow: Date.now() }) });
+    renderManaged(PATH, api);
+    await tick(0);
+    expect(screen.getByText(/Nothing was reverted/)).toBeInTheDocument();
+    await tick(ROLLOUT_POLL_MS * 3);
+    expect(api.getRollout).toHaveBeenCalledTimes(4);
+    state = 'promoted';
+    await tick(ROLLOUT_POLL_MS);
+    expect(screen.queryByText(/Nothing was reverted/)).toBeNull();
+    expect(screen.getByRole('heading', { name: 'Rollout of generation 5' })).toBeInTheDocument();
+  });
+
+  it('never takes a set answer that is not a set: a generation as text or a missing id leaves the rollout read as it was', async () => {
+    for (const answer of [{ generation: '9' }, { name: 'payments', generation: 9 }, { id: SET_ID, name: 'payments', generation: '9' }]) {
+      const api = fakeManagedApi({ getSet: async () => answer as never, getRollout: read({ state: 'canary' }) });
+      const view = renderManaged(PATH, api);
+      await tick(0);
+      await tick(FLEET_POLL_MS);
+      await tick(ROLLOUT_POLL_MS * 2);
+      expect(screen.queryByRole('heading', { name: 'Rollout not found' })).toBeNull();
+      expect(api.getRollout.mock.calls.every((call) => call[0] === SET_ID)).toBe(true);
+      expect(screen.getByRole('heading', { name: 'Rollout of generation 5' })).toBeInTheDocument();
+      view.unmount();
+    }
   });
 
   it('keeps reading a promoted rollout until every node is on the target, then stops', async () => {
@@ -466,11 +495,11 @@ describe('Rollout detail: polling', () => {
     let generation = 5;
     const api = fakeManagedApi({
       getSet: async () => setSummary({ generation }),
-      getRollout: async () => ({ rollout: rolloutDetail({ state: generation === 5 ? 'halted' : 'superseded' }), etag: null, serverNow: Date.now() }),
+      getRollout: async () => ({ rollout: rolloutDetail({ state: generation === 5 ? 'promoted' : 'superseded' }), etag: null, serverNow: Date.now() }),
     });
     renderManaged(PATH, api);
     await tick(0);
-    expect(screen.getByText(/Nothing was reverted/)).toBeInTheDocument();
+    expect(screen.getByText('Every node was told to run generation 5.')).toBeInTheDocument();
     await tick(ROLLOUT_POLL_MS * 3);
     expect(api.getRollout).toHaveBeenCalledTimes(1);
     generation = 6;

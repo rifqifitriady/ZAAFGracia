@@ -3,10 +3,10 @@ import { managedStrings } from '../../i18n/managed';
 import styles from '../../managed/Managed.module.css';
 import { useManagedSet } from '../../managed/ManagedContext';
 import { rolloutPath } from '../../managed/managedPaths';
-import { countText, currentSet, nodeCounts } from '../../managed/shape';
+import { countText, nodeCounts } from '../../managed/shape';
 import { Announcer, FleetBadge, ProblemCard, Skeleton, StaleBanner, UpdatedAgo } from '../../managed/ui';
-import { FLEET_POLL_MS, useSetFleet } from '../../managed/useSetFleet';
-import { usePolled } from '../../managed/usePolled';
+import { useLiveSet } from '../../managed/useLiveSet';
+import { useSetFleet } from '../../managed/useSetFleet';
 import { cleanShort, UntrustedText } from '../../managed/untrusted';
 import card from '../../ui/Card.module.css';
 import view from '../../ui/DataView.module.css';
@@ -23,8 +23,7 @@ const count = (value: unknown) => cleanShort(String(value));
 export function SetOverviewPage() {
   const { set: known, session } = useManagedSet();
   // The set's own summary is polled, so a newer generation (a publish by someone else) restarts the fleet reading.
-  const live = usePolled((read) => session.api.getSet(known.id, read), `set:${known.id}`, { intervalMs: FLEET_POLL_MS });
-  const set = currentSet(live.data, known);
+  const { set } = useLiveSet(session.api, known);
   const { fleet, data, error, stale, updatedAt, refresh } = useSetFleet(session.api, set);
   // A nodes answer without a readable summary is said to be unreadable; the page does not guess at the counts.
   const counts = nodeCounts(data?.nodes);

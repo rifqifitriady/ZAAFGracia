@@ -10,7 +10,8 @@ import { UntrustedText } from '../../managed/untrusted';
 import { Announcer, FleetBadge, ProblemCard, Skeleton, StaleBanner, StatusBadge, UpdatedAgo } from '../../managed/ui';
 import { useNow } from '../../managed/useNow';
 import { usePolled } from '../../managed/usePolled';
-import { FLEET_POLL_MS, useSetFleet } from '../../managed/useSetFleet';
+import { useLiveSet } from '../../managed/useLiveSet';
+import { useSetFleet } from '../../managed/useSetFleet';
 import { Button } from '../../ui/Button';
 import card from '../../ui/Card.module.css';
 import view from '../../ui/DataView.module.css';
@@ -38,9 +39,12 @@ function readCounts(rollout: RolloutDetail): Counts | null {
   return counts as Counts;
 }
 
-/** No longer worth polling every 5 s: replaced, held, or promoted with every node on the target. */
+/**
+ * No longer worth polling every 5 s: replaced, or promoted with every node on the target. A held (halted) rollout
+ * is not settled: an admin can still promote it, and a view that stopped reading would go on saying "Held".
+ */
 export function isSettled(rollout: RolloutDetail): boolean {
-  if (rollout.state === 'superseded' || rollout.state === 'halted') return true;
+  if (rollout.state === 'superseded') return true;
   if (rollout.state !== 'promoted') return false;
   const counts = readCounts(rollout);
   // Counts that cannot be read never end the polling: there is nothing to say that the nodes arrived.
@@ -168,10 +172,9 @@ export function RolloutDetailPage() {
   const { rolloutId } = useParams();
   const { session, set: known } = useManagedSet();
   const valid = UUID.test(rolloutId ?? '');
-  // The set's own summary is polled, so a newer generation (a publish by someone else) is seen even when this
-  // rollout is settled and its own reading has stopped: it restarts below, and the fleet reading restarts with it.
-  const live = usePolled((options) => session.api.getSet(known.id, options), `set:${known.id}`, { intervalMs: FLEET_POLL_MS, enabled: valid });
-  const set = live.data && live.data.generation >= known.generation ? live.data : known;
+  // A newer generation (a publish by someone else) is seen even when this rollout is settled and its own reading
+  // has stopped: it restarts below, and the fleet reading restarts with it.
+  const { set } = useLiveSet(session.api, known, { enabled: valid });
   // The key is the rollout of the address plus the generation of the set. Opening another rollout is the user's own
   // read; a new generation of the same rollout is a background restart (it is made as a poll), so it names the subject.
   const read = usePolled((options) => session.api.getRollout(set.id, rolloutId!, options), `rollout:${set.id}:${rolloutId}:${set.generation}`, {
