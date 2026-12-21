@@ -1,5 +1,10 @@
 # Changelog dokumentasi
 
+## U3-managed, bagian a — 21 Desember 2026
+
+- Tambah `python/managed-console` (`zaaf-console-managed`: OIDC code flow + PKCE, session in-memory, forwarder allow-list ke control plane) dan view managed read-only di `apps/web-console` (sets, state fleet, revisi, rollout, policy, node, activity, My access). Publish, rollback, kebijakan rollout, buat set dan step-up (U3m-b/c) belum ada.
+- Diselaraskan: IMPLEMENTATION_PLAN U3/U4, PROJECT_STRUCTURE, OPERATIONS, WEB_CONSOLE_DESIGN §8, spec U3 lokal (pointer X2), ACCEPTANCE_MATRIX (bukti), README control plane. Bukti browser terpisah dari konsep di `docs/evidence/console-u3-managed/`.
+
 ## C4a — 16 Desember 2026
 
 - Kontrak plugin Python (C4a): `plugin.proto` menambah `MUTATION_OPERATION_APPEND` dan RPC `Describe`; `proto-gen` kini menghasilkan pohon Rust plugin dan `python/plugin-server` menghasilkan pohon Python (keduanya di-commit, drift diperiksa CI).

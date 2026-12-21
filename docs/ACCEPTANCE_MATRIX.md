@@ -124,6 +124,8 @@ BC IDs dipertahankan: BC-03→FR-54/E12, BC-04→FR-43/44/45/E8, lifecycle/hoste
 
 U1–U4, E1–E13 dan R1–R8 seluruhnya planned. BC-01 edge Basic/Digest kini FR-83/R4 dan BC-05 gRPC-Web subset kini FR-79/R7; general legacy/mediation tetap E6. BC-09–14 menambah discovery APIM/graph/events/AI/plugin ABI pada E6; bukan fitur runtime. F0/F1/V1 lokal tetap 39 Rust tests dan 14 wire probes pada laporan historis; tidak ada klaim feature baru sudah diuji runtime dalam pembaruan dokumentasi ini.
 
+Bukti U3-managed, bagian a (U3m-a, console server + OIDC + view managed read-only; FR-25, FR-41, FR-58, NFR-08, NFR-11): `python/managed-console/tests` (unit, fake IdP dan fake control plane; real-stack `ZAAF_MANAGED_REAL=1`), `apps/web-console` Vitest, Playwright `test:e2e:managed-fake` (empat lebar, axe WCAG 2.2 AA, tanpa pelanggaran CSP) dan `test:e2e:managed` (stack nyata), screenshot dan perintah di `docs/evidence/console-u3-managed/README.md`. Publish, rollback, kebijakan rollout, buat set dan step-up (U3m-b/c) tetap planned; CI GitHub Actions untuk workflow ini belum berjalan (billing).
+
 ## Pemeriksaan paket desain yang dapat dijalankan sekarang
 
 `python3 tools/check_blueprint.py` memeriksa seluruh vocabulary JSON Schema yang dipakai paket ini, config fixtures, manifest/plugin config, referensi lokal, keterlacakan requirement/task, serta negative mutations. Pemeriksa bukan validator universal seluruh JSON Schema dan bukan pengganti compiler Rust.

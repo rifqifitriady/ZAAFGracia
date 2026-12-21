@@ -405,6 +405,14 @@ The bootstrap ([contracts/config/managed-bootstrap-v1alpha1.schema.json](../cont
   None of them carries a payload, a key or a certificate.
 - **One TLS library.** The control-plane client uses OpenSSL like the data plane. `scripts/check-tls-backend.sh` fails CI if another TLS stack enters the dependency tree of `gatewayd` or `gateway-distribution`.
 
+## Managed console server (U3m-a)
+
+`zaaf-console-managed` serves the web console for a control plane, signs users in through the organisation's OpenID Connect provider (authorization code with PKCE) and forwards an allow-list of read calls to the control plane with the user's own access token. It keeps sessions in memory (a restart signs everyone out), sets `__Host-zaaf_session` (`HttpOnly; Secure; SameSite=Strict`) and a Content-Security-Policy that allows only its own scripts and styles.
+
+- Run it as its own unprivileged user, read-only, behind your TLS terminator or with its own certificate (`listen.tls_cert_file`, `listen.tls_key_file`; a non-loopback listener without one refuses to start). `public_origin` is the exact `https://` origin users type and the only `Host` and `Origin` it accepts; `http://127.0.0.1` and `http://localhost` are accepted for trials and use `zaaf_session` without `Secure`.
+- Register an OIDC client with the redirect URI `<public_origin>/auth/callback` and the post-logout redirect `<public_origin>/`. Map the control plane's audience and roles claim into the access token (an audience mapper in Keycloak) and add `offline_access` to `oidc.scopes` if the provider needs it to issue a refresh token. Roles come from the control plane (`GET /api/v1/me`), never from the console.
+- Install, configuration keys, the Keycloak example, the cookie and CSP rules and the open risks are in [python/managed-console/README.md](../python/managed-console/README.md).
+
 ## Known limitations
 
 - Release v0.1.0 was not checked with the 5-user usability test (NFR-01), a 24-hour soak (NFR-10) or the 1,000 req/s performance baseline (NFR-02/03; `tests/performance/baseline.py` was not run on the lab VM). A 10-minute soak per architecture runs in CI and its reports are attached to the release.

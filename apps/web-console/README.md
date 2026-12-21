@@ -22,6 +22,8 @@ pnpm test:e2e       # Playwright at 1440/1024/768/390 px with axe checks (exampl
 pnpm test:e2e:local # Playwright against zaaf-console + gatewayd (needs both built; see below)
 ZAAF_E2E_APPLY=1 pnpm test:e2e:apply # Playwright for Apply against zaaf-console + a gatewayd with an admin socket
 pnpm test:e2e:traffic # live traffic against a running gatewayd with loopback metrics (see below)
+ZAAF_E2E_MANAGED_FAKE=1 pnpm test:e2e:managed-fake # managed console against a scripted fake stack, four widths (see below)
+ZAAF_E2E_MANAGED=1 pnpm test:e2e:managed # managed console against the real control plane and gatewayd, one width (see below)
 pnpm gen:types      # regenerate src/contract/native-config.ts after a schema change
 ```
 
@@ -108,3 +110,15 @@ On CI a failed run is retried once on the same server, so the tests never assume
 sign-in accepts the password an earlier attempt set, the gateway is put back on its first configuration
 (the file restored, `POST /v1/reload` on its admin socket, Adopt live file) before the applies, and Activity
 is checked against this attempt's own audit records. `--repeat-each=2` runs that path locally.
+
+`pnpm test:e2e:managed-fake` (U3m-a) builds the console and runs `scripts/managed-fake-stack.py`: the real
+`zaaf-console-managed` server on 127.0.0.1:8094 serving the build under its Content-Security-Policy, a fake identity
+provider, a scripted fake control plane (8194) and a stack-control server (8196). It needs
+`python/managed-console/.venv` (override with `ZAAF_CONSOLE_MANAGED_PYTHON`). The screenshots of a run go to
+`test-results/managed-fake/`; only with `ZAAF_E2E_EVIDENCE=1` are they written to `docs/evidence/console-u3-managed/screenshots/`,
+the committed evidence (see its README), so an ordinary run never rewrites those files.
+
+`pnpm test:e2e:managed` (U3m-a) builds the console and runs `scripts/managed-real-stack.py`: PostgreSQL 17 (a throwaway
+cluster), the real control plane and a real `gatewayd` behind the real console server on 127.0.0.1:8095, and a fake
+identity provider. It needs `PG_BIN` (the PostgreSQL 17 bin directory, or `GATEWAY_CONTROL_TEST_DSN`), `ZAAF_GATEWAYD`
+(or `target/release/gatewayd`) and the control plane installed in the console server's environment.

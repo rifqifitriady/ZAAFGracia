@@ -20,7 +20,8 @@
     "test:e2e:local": "playwright test --config playwright.local.config.ts",
     "test:e2e:apply": "playwright test --config playwright.apply.config.ts",
     "test:e2e:traffic": "playwright test --config playwright.traffic.config.ts",
-    "test:e2e:managed-fake": "playwright test --config playwright.managed-fake.config.ts"
+    "test:e2e:managed-fake": "playwright test --config playwright.managed-fake.config.ts",
+    "test:e2e:managed": "playwright test --config playwright.managed.config.ts"
   },
   "dependencies": {
     "ajv": "8.20.0",

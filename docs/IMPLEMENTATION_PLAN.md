@@ -320,13 +320,14 @@ Semua checkbox di sini belum selesai. Acuan wajib: [spesifikasi UI/UX](ui/WEB_CO
 
 - [ ] Pisahkan active/desired/draft; pending/partial/NACK/stale dan konflik revision tidak ditampilkan sebagai sukses.
 - [ ] Terapkan admin auth/RBAC/CSRF, audit dan cookie policy; larang token admin di localStorage dan raw secret di tabel/log.
+- [ ] Managed dibagi menurut `docs/design/specs/2026-12-16-console-u3-managed-design.md`: **U3m-a** console server + OIDC + view read-only (sets, fleet state, revisions, rollouts, policy, nodes, activity, My access; plan `plans/2026-12-16-console-u3m-a.md`), **U3m-b** editor + validate + diff + publish, **U3m-c** rollback, kebijakan rollout, buat set, step-up. C3b bukan dependensi.
 - [ ] E2E publish/rollback/authz serta restart/outage; screenshot nyata dan bukti browser disimpan terpisah dari konsep.
 
 ### U4 — managed dan Kubernetes operational views
 
 **Depends:** U3+C2/C3; view K8s memerlukan K2/K3. **Produces:** node inventory, source provenance dan telemetry yang nyata.
 
-- [ ] Tampilkan observed/active revision, ACK/NACK, source owner, freshness, granularity telemetry dan no-data.
+- [ ] Tampilkan observed/active revision, ACK/NACK, source owner, freshness, granularity telemetry dan no-data. (Panel per-set — state fleet, rollout, node — dibuat di U3m, bukan U4; U4 menambah inventory lintas set, K8s dan telemetry.)
 - [ ] View node lintas deployment set (fleet-wide `/nodes`); C3 hanya menyediakan `GET /deployment-sets/{id}/nodes` per set.
 - [ ] Resource Kubernetes read-only; jangan mengubah source of truth melalui form CP. Tampilkan namespace/name/UID/generation dan conditions yang benar.
 - [ ] Uji no permission, deleted resource, stale event, multi-node partial apply, telemetry outage dan responsive/a11y pada view tersebut.

@@ -18,7 +18,7 @@ The screenshots are written to this folder only when `ZAAF_E2E_EVIDENCE=1` is se
 that running the suite never changes the files committed here. Re-run with the variable only to refresh the evidence,
 and commit the images that changed for a reason (a screen that changed), not the ones that only differ by a pixel or two.
 
-Date: 2026-12-17. Playwright 1.65.1 with Chromium (headless shell build 1255), Node 24.16.0, Python 3.15.0,
+Date: 2026-12-21 (the images of states that did not change were taken on 2026-12-17 and are kept as they are). Playwright 1.65.1 with Chromium (headless shell build 1255), Node 24.16.0, Python 3.15.0,
 `@axe-core/playwright` with the WCAG 2.2 AA tags. The commit is the one that stored this folder
 (`git log -1 --format=%H -- docs/evidence/console-u3-managed`). The Playwright reports and traces of a run are not
 stored: this folder keeps the images, and the command, the date and the versions above are what a reader needs to
@@ -65,10 +65,21 @@ of Configuration kept the DOM id of the first tab, so `aria-controls` pointed at
 390 px the page scrolled sideways (visually hidden text inside a table escaped its scroll region, and a grid column
 grew with a wide child).
 
+## Real stack smoke
+
+`ZAAF_E2E_MANAGED=1 PG_BIN=<postgresql 17 bin> ZAAF_GATEWAYD=<gatewayd> pnpm test:e2e:managed` (port 8095, one width) signs in
+against PostgreSQL 17, the real control plane and a real `gatewayd`, with the same console server and the fake identity
+provider: a viewer reads the set list, the revisions and the audit trail (axe finds nothing), a user with no role is told
+so, and an admin sees the editor family disabled and signs out. It stores no screenshots. It was run on 2026-12-21: 3 passed,
+and the 4 tests of `python/managed-console/tests/test_real_control_plane.py` passed with `ZAAF_MANAGED_REAL=1`. The
+`gatewayd` used was a debug build from an earlier revision of the repository, not one built from the commit that stored
+this folder; the workflow `managed-console.yml` builds it from the commit, but GitHub Actions has not run it (billing), so
+no CI result is claimed.
+
 ## Not covered here
 
 Publish, rollback, the rollout policy editor, set creation and step-up (U3m-b, U3m-c); a real identity provider
-(Keycloak); the real control plane (the real-stack run is a separate task); and the iOS Safari scroll lock of modal
+(Keycloak); and the iOS Safari scroll lock of modal
 dialogs, which react-aria injects as a style element that the policy blocks.
 
 The manual part of NFR-11 (keyboard only, a screen reader, 200 % and 400 % zoom) has not been done. When someone does

@@ -2,7 +2,7 @@
 
 Date: 2026-12-13. Status: decisions taken by the owner (2026-12-13) and controller; to be reviewed by the controller.
 Builds on: U2 (merged: `python/local-console`, `apps/web-console/src/local`), V6 (atomic reload and admin socket, specced in `2026-12-13-core-v6-v7-v8-design.md` §3, plan `plans/2026-12-13-core-gateway-v6.md`) and V7 (optional: status and metrics). Sources: `docs/IMPLEMENTATION_PLAN.md` U3, `docs/ui/WEB_CONSOLE_DESIGN.md` §6, §9, §11, §12, `docs/TECHNICAL_DESIGN.md` §8, §9, §16, §17, ADR-004/005/017, `docs/PRD.md` FR-15/18/25/27, NFR-08/11.
-Scope: U3 targets **local mode only** (one `zaaf-console` and one `gatewayd` on the same host). Managed publish, rollout and RBAC are U4 and the C-series; U3 defines the UI contract (states, result card) that they reuse. U3 builds nothing in the Rust gateway and changes no config schema.
+Scope: U3 targets **local mode only** (one `zaaf-console` and one `gatewayd` on the same host). Managed publish, rollout and RBAC are specified in `2026-12-16-console-u3-managed-design.md` (U3-managed) and built on the C-series; U3 defines the UI contract (states, result card) that they reuse. U3 builds nothing in the Rust gateway and changes no config schema.
 
 ## 1. Decisions
 
@@ -17,7 +17,7 @@ Scope: U3 targets **local mode only** (one `zaaf-console` and one `gatewayd` on 
 | Apply enablement | Off unless the console is started with both `--config FILE` (the file gatewayd serves) and `--admin-socket PATH`. Neither path is ever accepted from an HTTP request. Without them U2 behaviour is unchanged. |
 | Transport | A minimal HTTP/1.1 client over `asyncio.open_unix_connection` (no new dependency) with three fixed requests. No generic proxy, no shelling out to `gatewayd reload` (its exit codes merge 409/422 and 503/504, which the UI must tell apart). |
 | ACK | "Active" is shown only after `GET /v1/status` returns `config_sha256` equal to the sha of the bytes written and a generation equal to the one the reload answered. The reload response alone is not an ACK. A "request sent" toast is never shown as success. |
-| Out of scope | RBAC, managed publish, health-based auto-rollback, restarting the service, telemetry views (U4). |
+| Out of scope | RBAC, managed publish (U3-managed, `2026-12-16-console-u3-managed-design.md`), health-based auto-rollback, restarting the service, telemetry views (U4). |
 
 ## 2. Shared integration contract
 

@@ -1,0 +1,195 @@
+name: managed-console
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "python/managed-console/**"
+      - "python/control-plane/**"
+      - "apps/web-console/**"
+      - "apps/gatewayd/**"
+      - "crates/**"
+      - "contracts/**"
+      - "examples/standalone/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/managed-console.yml"
+  pull_request:
+    paths:
+      - "python/managed-console/**"
+      - "python/control-plane/**"
+      - "apps/web-console/**"
+      - "apps/gatewayd/**"
+      - "crates/**"
+      - "contracts/**"
+      - "examples/standalone/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/managed-console.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: managed-console-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  OPENSSL_NO_VENDOR: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  server:
+    name: Console server (unit tests, fake IdP and control plane)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the console server (hash-checked)
+        working-directory: python/managed-console
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements.lock
+          .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+      - name: Tests (warnings are errors)
+        working-directory: python/managed-console
+        run: .venv/bin/python -W error -m pytest -q
+
+  fake-e2e:
+    name: Browser tests against the scripted fake (four widths)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: apps/web-console/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/web-console/pnpm-lock.yaml
+      - name: Install the console server (hash-checked)
+        working-directory: python/managed-console
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements.lock
+          .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+      - name: Install the web console
+        working-directory: apps/web-console
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+      - name: Playwright (managed fake stack)
+        working-directory: apps/web-console
+        env:
+          CI: "true"
+          ZAAF_E2E_MANAGED_FAKE: "1"
+        run: pnpm test:e2e:managed-fake
+      - name: Upload screenshots and report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: managed-console-fake-e2e
+          path: |
+            apps/web-console/test-results/managed-fake/
+            apps/web-console/playwright-report/managed-fake/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  real-stack:
+    name: Real control plane (PostgreSQL 17, gatewayd), pytest and browser smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        # postgres:17 (17.12), image built 2026-11-24; digest of the multi-arch index, re-checked 2026-12-14.
+        image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+        env:
+          POSTGRES_PASSWORD: CI_DB_PASSWORD
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake libssl-dev pkg-config python3-venv
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustc "+$RUST_TOOLCHAIN" -Vv
+      - name: Cache cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: control-plane-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            control-plane-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Build gatewayd
+        run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: apps/web-console/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/web-console/pnpm-lock.yaml
+      - name: Install the console server and the control plane (hash-checked)
+        working-directory: python/managed-console
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements.lock
+          .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+          .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r ../control-plane/requirements.lock
+          .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e ../control-plane
+      - name: Real-stack tests (control plane behind the console server)
+        working-directory: python/managed-console
+        env:
+          ZAAF_MANAGED_REAL: "1"
+          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres password=CI_DB_PASSWORD dbname=postgres"
+          ZAAF_GATEWAYD: ${{ github.workspace }}/target/release/gatewayd
+        run: .venv/bin/python -W error -m pytest -q tests/test_real_control_plane.py
+      - name: Install the web console
+        working-directory: apps/web-console
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+      - name: Playwright (real stack smoke)
+        working-directory: apps/web-console
+        env:
+          CI: "true"
+          ZAAF_E2E_MANAGED: "1"
+          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres password=CI_DB_PASSWORD dbname=postgres"
+          ZAAF_GATEWAYD: ${{ github.workspace }}/target/release/gatewayd
+        run: pnpm test:e2e:managed
+      - name: Upload report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: managed-console-real-e2e
+          path: |
+            apps/web-console/test-results/managed/
+            apps/web-console/playwright-report/managed/
+          if-no-files-found: ignore
+          retention-days: 14
