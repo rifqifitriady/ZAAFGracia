@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gateway-plugin-server"
-version = "0.2.0"
+version = "0.3.0"
 description = "ZAAF Gracia optional external Python plugin server and SDK (UDS, BEFORE_UPSTREAM)"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -23,8 +23,14 @@ codegen = [
   "grpcio-tools==1.85.4",
 ]
 
+[project.scripts]
+gateway-plugin-server = "gateway_plugin_server.main:run"
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+gateway_plugin_server = ["schemas/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
