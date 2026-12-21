@@ -213,7 +213,13 @@ location / {
   The ID token is checked for signature, `iss`, `aud`, `azp`, `nonce`, `exp`, `iat` and `sub`. Every failure
   redirects to `/signin?error=<fixed code>` (`state_invalid`, `idp_unavailable`, `login_cancelled`,
   `access_denied`, `login_failed`, `too_many_sessions`); IdP text is never echoed. `return` is a same-origin
-  path only.
+  path only. Each failure also writes one `sign_in_failed` line to the log with a fixed `reason` (the check that
+  failed, such as `login_cookie_mismatch` or `id_token_nonce_mismatch`, or `IdpRejected` for a token endpoint that
+  said no), which is where to look when every user lands on `login_failed`. Never a token, code or state.
+- **Sign-out.** `POST /api/auth/logout` ends the session and answers with the IdP's logout URL, which carries the
+  ID token as `id_token_hint` (the IdP needs it to end its own session). It is the one response that holds a token,
+  and it goes only to the user whose session it was. `GET /api/auth/session` also reports `step_up_until`; nothing
+  uses it until step-up exists (U3m-c).
 - **Session.** 256-bit id in `__Host-zaaf_session` (`HttpOnly; Secure; SameSite=Strict; Path=/`, no `Domain`;
   a loopback `http` origin uses `zaaf_session` without `Secure`). In memory: a restart signs everyone out and
   there is no sharing between instances (E9). The access token is refreshed 60 s before it ends, one refresh at
