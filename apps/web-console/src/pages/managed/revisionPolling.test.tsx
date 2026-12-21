@@ -1,7 +1,8 @@
-import { act, screen } from '@testing-library/react';
+import { act, fireEvent, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../../api/client';
-import { fakeManagedApi, nodesResponse, revision, SET_ID } from '../../test/fakeManagedApi';
+import { fakeManagedApi, nodesResponse, revision, rolloutSummary, SET_ID, setSummary } from '../../test/fakeManagedApi';
+import { FLEET_POLL_MS } from '../../managed/useSetFleet';
 import { renderManaged } from '../../test/renderManaged';
 
 const timers = ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] as const;
@@ -29,7 +30,8 @@ describe('Revisions: the retry of a failed read is a background read', () => {
     expect(screen.getByRole('table')).toBeInTheDocument();
     expect(screen.queryByText('(Current)', { exact: false })).toBeNull();
     failing = false;
-    await tick(60_000);
+    // A failed read is retried after twice the interval.
+    await tick(FLEET_POLL_MS * 2);
     expect(api.getSet.mock.calls.map(flag)).toEqual([false, true]);
     expect(api.listNodes.mock.calls.map(flag)).toEqual([false, true]);
     expect(screen.getAllByText('(Current)', { exact: false })).toHaveLength(1);
@@ -51,14 +53,65 @@ describe('Revisions: a nodes read that failed is read again', () => {
     await tick(0);
     expect(screen.queryByText('(Current)', { exact: false })).toBeNull();
     failing = false;
-    await tick(60_000);
+    await tick(FLEET_POLL_MS);
     expect(api.listNodes.mock.calls.map(flag)).toEqual([false, true]);
     expect(screen.getAllByText('(Current)', { exact: false })).toHaveLength(1);
   });
 });
 
+describe('Revisions: what is current is read again, and the age of the list is shown', () => {
+  it('drops the Current mark when a newer revision is published, and when the read of it fails', async () => {
+    let generation = 5;
+    let failing = false;
+    const api = fakeManagedApi({
+      getSet: async () => {
+        if (failing) throw unreachable();
+        return setSummary({ generation });
+      },
+      listNodes: async () => nodesResponse([], { desired: { set_id: SET_ID, epoch: 1, generation, content_sha256: revision(generation).content_sha256 } }),
+    });
+    renderManaged('/sets/payments/configuration/revisions', api);
+    await tick(0);
+    expect(screen.getAllByText('(Current)', { exact: false })).toHaveLength(1);
+    // Someone publishes generation 6: the list on screen does not have it, so no row is the current one.
+    generation = 6;
+    await tick(FLEET_POLL_MS);
+    expect(screen.queryByText('(Current)', { exact: false })).toBeNull();
+    // Back to a state in which the list is right, then the read fails: the mark goes (fail closed).
+    generation = 5;
+    await tick(FLEET_POLL_MS);
+    expect(screen.getAllByText('(Current)', { exact: false })).toHaveLength(1);
+    failing = true;
+    await tick(FLEET_POLL_MS);
+    expect(screen.queryByText('(Current)', { exact: false })).toBeNull();
+    expect(api.getSet.mock.calls.slice(1).every(flag)).toBe(true);
+  });
+
+  it('says how old the list is', async () => {
+    renderManaged('/sets/payments/configuration/revisions', fakeManagedApi());
+    await tick(0);
+    expect(screen.getByText('Updated just now')).toBeInTheDocument();
+    await tick(30_000);
+    expect(screen.getByText('Updated 30 s ago')).toBeInTheDocument();
+  });
+});
+
+describe('Rollouts list: the age of what it shows', () => {
+  it('says how old the list is, and the Refresh button reads it again', async () => {
+    const api = fakeManagedApi({ listRollouts: async () => ({ items: [rolloutSummary({ state: 'canary' })], next_before: null }) });
+    renderManaged('/sets/payments/configuration/rollouts', api);
+    await tick(0);
+    await tick(30_000);
+    expect(screen.getByText('Updated 30 s ago')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await tick(0);
+    expect(api.listRollouts).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('Updated just now')).toBeInTheDocument();
+  });
+});
+
 describe('Revision viewer: the retry of a failed read is a background read', () => {
-  it('marks every call of the retry as a poll, and every call of the first read as the user\'s own', async () => {
+  it('marks every call after the first load as a poll, and reads the revision itself no more once it answered', async () => {
     let failing = true;
     const api = fakeManagedApi({
       getRevision: async (_id, generation) => {
@@ -72,15 +125,46 @@ describe('Revision viewer: the retry of a failed read is a background read', () 
     failing = false;
     await tick(60_000);
     expect(screen.getByText('Routes: 1')).toBeInTheDocument();
-    const calls = [...api.getRevision.mock.calls, ...api.getSet.mock.calls, ...api.listNodes.mock.calls];
-    const marked = calls.filter(flag);
-    // First read: getRevision 4, getSet, listNodes (unmarked). Retry: the same three plus the current revision (marked).
-    expect(calls.length - marked.length).toBe(3);
-    expect(marked).toHaveLength(4);
-    expect(api.getRevision.mock.calls.filter(flag).map((c) => c[1])).toEqual([4, 5]);
-    // Reading stops once the revision answered: nothing more a minute later.
-    await tick(120_000);
-    expect(api.getRevision.mock.calls.length).toBe(3);
+    // Only the first call of each read is the user's own: everything after it is a background read.
+    for (const mock of [api.getSet, api.listNodes]) expect(mock.mock.calls.slice(1).every(flag)).toBe(true);
+    const ofRevision = (generation: number) => api.getRevision.mock.calls.filter((c) => c[1] === generation);
+    expect(flag(ofRevision(4)[0]!)).toBe(false);
+    expect(ofRevision(4).slice(1).every(flag)).toBe(true);
+    expect(ofRevision(5).length).toBeGreaterThan(0);
+    // Reading the revision stops once it answered; what decides "current" goes on every 10 s.
+    const revisionReads = api.getRevision.mock.calls.length;
+    const setReads = api.getSet.mock.calls.length;
+    await tick(FLEET_POLL_MS * 3);
+    expect(api.getRevision.mock.calls.length).toBe(revisionReads);
+    expect(api.getSet.mock.calls.length).toBe(setReads + 3);
+  });
+
+  it('says a revision is current only while the set says so, and fails closed when the read of it fails', async () => {
+    let generation = 5;
+    let failing = false;
+    const api = fakeManagedApi({
+      getSet: async () => {
+        if (failing) throw unreachable();
+        return setSummary({ generation });
+      },
+      listNodes: async () => nodesResponse([], { desired: { set_id: SET_ID, epoch: 1, generation, content_sha256: revision(generation).content_sha256 } }),
+    });
+    renderManaged('/sets/payments/configuration/revisions/5', api);
+    await tick(0);
+    expect(screen.getByText('This is the current revision.')).toBeInTheDocument();
+    expect(screen.getByText('Updated just now')).toBeInTheDocument();
+    generation = 6;
+    await tick(FLEET_POLL_MS);
+    await tick(0);
+    expect(screen.queryByText('This is the current revision.')).toBeNull();
+    // It now reads the newer revision to compare with.
+    expect(api.getRevision.mock.calls.map((c) => c[1])).toContain(6);
+    generation = 5;
+    await tick(FLEET_POLL_MS);
+    expect(screen.getByText('This is the current revision.')).toBeInTheDocument();
+    failing = true;
+    await tick(FLEET_POLL_MS);
+    expect(screen.queryByText('This is the current revision.')).toBeNull();
   });
 
   it('does not keep asking for a revision that does not exist, and reads again only when the user asks', async () => {
@@ -89,7 +173,8 @@ describe('Revision viewer: the retry of a failed read is a background read', () 
     await tick(0);
     expect(screen.getByRole('alert')).toHaveTextContent('That revision does not exist.');
     await tick(600_000);
-    expect(api.getRevision).toHaveBeenCalledTimes(1);
+    // Nothing more is asked about it, nor about the set it would be compared with.
+    expect(api.getRevision.mock.calls.filter((c) => c[1] === 99)).toHaveLength(1);
     expect(api.getSet).toHaveBeenCalledTimes(1);
   });
 });

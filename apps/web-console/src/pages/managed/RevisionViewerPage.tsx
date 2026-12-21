@@ -5,8 +5,9 @@ import { managedStrings } from '../../i18n/managed';
 import styles from '../../managed/Managed.module.css';
 import { useManagedSet } from '../../managed/ManagedContext';
 import { revisionsTabPath } from '../../managed/managedPaths';
-import { CopyValue, ProblemCard, Skeleton } from '../../managed/ui';
+import { CopyValue, ProblemCard, Skeleton, UpdatedAgo } from '../../managed/ui';
 import { cleanShort, UntrustedText } from '../../managed/untrusted';
+import { FLEET_POLL_MS } from '../../managed/useSetFleet';
 import { usePolled } from '../../managed/usePolled';
 import { Button } from '../../ui/Button';
 import card from '../../ui/Card.module.css';
@@ -24,33 +25,41 @@ export function RevisionViewerPage() {
   const { generation: raw } = useParams();
   const { session, set } = useManagedSet();
   const generation = /^[1-9]\d{0,14}$/.test(raw ?? '') ? Number(raw) : null;
-  // The key holds the revision the user chose and names no `subject`: choosing another revision is the user's own read.
-  const read = usePolled(
-    async (options) => {
-      const [revision, live] = await Promise.all([
-        session.api.getRevision(set.id, generation!, options),
-        readCurrent(session.api, set.id, options).catch(() => null),
-      ]);
-      const current =
-        live && live.generation !== 0 && live.generation !== generation ? await session.api.getRevision(set.id, live.generation, options).catch(() => null) : null;
-      return { revision, live, current };
-    },
-    `revision:${set.id}:${generation}`,
-    { intervalMs: 60_000, enabled: generation !== null, done: () => true, stopOnError: isDefinitive },
-  );
+  // The revision the user chose cannot change, so it is read once (a failure is retried quietly). Choosing another revision
+  // is the user's own read: no subject. The newest revision, to compare with, is read again when its number changes by
+  // itself (someone publishes), as a background read; the page keeps showing the chosen revision meanwhile.
+  const read = usePolled((options) => session.api.getRevision(set.id, generation!, options).then((revision) => ({ revision })), `revision:${set.id}:${generation}`, {
+    intervalMs: 60_000,
+    enabled: generation !== null,
+    done: () => true,
+    stopOnError: isDefinitive,
+  });
+  // What decides "current" is read every 10 s on its own: only the newest revision's number can change, and the
+  // revision the user chose cannot. A failed read says nothing (fail closed): `live` is null until one succeeds.
+  const liveRead = usePolled((options) => readCurrent(session.api, set.id, options), `current:${set.id}`, { intervalMs: FLEET_POLL_MS, enabled: generation !== null && !(read.error !== null && isDefinitive(read.error)) });
+  const live = liveRead.error === null ? liveRead.data : null;
+  const newest = live && live.generation !== 0 && live.generation !== generation ? live.generation : null;
+  const newestRead = usePolled((options) => session.api.getRevision(set.id, newest!, options), `newest:${set.id}:${newest}`, {
+    intervalMs: 60_000,
+    subject: `newest:${set.id}`,
+    enabled: generation !== null && newest !== null,
+    done: () => true,
+    stopOnError: isDefinitive,
+  });
+  const newestDocument = newest !== null && newestRead.error === null ? newestRead.data : null;
   const data = read.data;
   const config = useMemo(() => (data ? asConfig(data.revision.document) : null), [data]);
   const json = useMemo(() => (data && config ? maskedJson(data.revision.document) : null), [data, config]);
   const against = useMemo(() => {
-    const base = data?.current ? asConfig(data.current.document) : null;
+    const base = newestDocument ? asConfig(newestDocument.document) : null;
     return config && base ? changesAgainst(base, config) : null;
-  }, [config, data]);
+  }, [config, newestDocument]);
 
   if (generation === null) return <ProblemCard error={new ApiError(404, 'revision_not_found', '', {})} />;
-  const isCurrent = data ? isCurrentRevision(data.revision, data.live) : false;
-  const sameAsNewest = data?.live?.generation === generation;
+  const isCurrent = data ? isCurrentRevision(data.revision, live) : false;
+  const sameAsNewest = live?.generation === generation;
   // "The current revision" is said only when the same facts that mark a revision Current hold for the newest one.
-  const newestConfirmed = data?.current && data.live ? isCurrentRevision(data.current, data.live) : false;
+  const newestConfirmed = newestDocument && live ? isCurrentRevision(newestDocument, live) : false;
   return (
     <section className={`${card.card} ${styles.stack}`} aria-label={t.title(generation)}>
       <div className={styles.row}>
@@ -62,6 +71,7 @@ export function RevisionViewerPage() {
       {data && (
         <>
           {isCurrent && <p>{t.isCurrent}</p>}
+          <UpdatedAgo at={liveRead.updatedAt} />
           <dl className={view.facts}>
             <div>
               <dt>{t.kind}</dt>
@@ -112,7 +122,7 @@ export function RevisionViewerPage() {
               {!sameAsNewest && against && (
                 <>
                   <h3>{t.changes}</h3>
-                  <p className={styles.muted}>{newestConfirmed ? t.changesIntro(data.live!.generation) : t.changesIntroNewest(data.live!.generation)}</p>
+                  <p className={styles.muted}>{newestConfirmed ? t.changesIntro(live!.generation) : t.changesIntroNewest(live!.generation)}</p>
                   {against.length === 0 ? (
                     <p>{t.noChanges}</p>
                   ) : (
@@ -129,7 +139,7 @@ export function RevisionViewerPage() {
               {!sameAsNewest && !against && (
                 <div className={styles.row}>
                   <p className={styles.muted}>{t.noComparison}</p>
-                  <Button variant="secondary" onPress={() => void read.refresh()}>
+                  <Button variant="secondary" onPress={() => void Promise.all([read.refresh(), liveRead.refresh(), newestRead.refresh()])}>
                     {managedStrings.problems.tryAgain}
                   </Button>
                 </div>

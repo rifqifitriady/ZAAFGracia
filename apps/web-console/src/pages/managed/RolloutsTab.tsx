@@ -5,7 +5,7 @@ import { useManagedSet } from '../../managed/ManagedContext';
 import { rolloutPath } from '../../managed/managedPaths';
 import type { RolloutSummary } from '../../managed/types';
 import { cleanShort, UntrustedText } from '../../managed/untrusted';
-import { LoadMore, ProblemCard, Skeleton } from '../../managed/ui';
+import { LoadMore, ProblemCard, Skeleton, UpdatedAgo } from '../../managed/ui';
 import { usePaged } from '../../managed/usePaged';
 import { Button } from '../../ui/Button';
 import card from '../../ui/Card.module.css';
@@ -15,7 +15,7 @@ import { Time } from './Time';
 const t = managedStrings.rollouts;
 const PAGE = 50;
 
-/** Rollouts, newest first by target generation. A row is a link to the rollout. Read on open and on demand. */
+/** Rollouts, newest first by target generation. A row is a link to the rollout. Read on open and on demand, and says how old it is. */
 export function RolloutsTab() {
   const { session, set } = useManagedSet();
   const paged = usePaged<RolloutSummary>((before) => session.api.listRollouts(set.id, { before, limit: PAGE }), `rollouts:${set.id}`, (r) => r.id);
@@ -33,6 +33,7 @@ export function RolloutsTab() {
           {managedStrings.common.asOf} <Time value={new Date(paged.updatedAt).toISOString()} />
         </p>
       )}
+      <UpdatedAgo at={paged.updatedAt} />
       {!paged.loading && paged.error === null && paged.items.length === 0 && <p>{t.empty}</p>}
       {paged.items.length > 0 && (
         <div className={styles.region} tabIndex={0} role="region" aria-label={t.tableLabel}>

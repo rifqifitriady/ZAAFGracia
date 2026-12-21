@@ -5,8 +5,9 @@ import styles from '../../managed/Managed.module.css';
 import { revisionPath } from '../../managed/managedPaths';
 import type { RevisionSummary } from '../../managed/types';
 import { cleanShort, UntrustedText } from '../../managed/untrusted';
-import { CopyValue, LoadMore, ProblemCard, Skeleton } from '../../managed/ui';
+import { CopyValue, LoadMore, ProblemCard, Skeleton, UpdatedAgo } from '../../managed/ui';
 import { usePaged } from '../../managed/usePaged';
+import { FLEET_POLL_MS } from '../../managed/useSetFleet';
 import { usePolled } from '../../managed/usePolled';
 import { Button } from '../../ui/Button';
 import card from '../../ui/Card.module.css';
@@ -16,15 +17,16 @@ import { copyHash, isCurrentRevision, kindText, limitText, readCurrent, shortHas
 const t = managedStrings.revisions;
 const PAGE = 50;
 
-/** Revisions, newest first (list only; the actions come with U3m-b and U3m-c). Read on open and on demand. */
+/**
+ * Revisions, newest first (list only; the actions come with U3m-b and U3m-c). The list is read on open and on demand and
+ * says how old it is; what decides the Current mark is read again every 10 s, like the other pages.
+ */
 export function RevisionsTab() {
   const { session, set } = useManagedSet();
   const paged = usePaged<RevisionSummary>((before) => session.api.listRevisions(set.id, { before, limit: PAGE }), `revisions:${set.id}`, (r) => r.generation);
-  // What decides the Current mark: read with the list, again on Refresh, and retried quietly while it fails.
-  const current = usePolled((read) => readCurrent(session.api, set.id, read), `current:${set.id}`, {
-    intervalMs: 60_000,
-    done: (data) => data.desired !== null,
-  });
+  // What decides the Current mark: read with the list, again on Refresh and every 10 s, so a revision published by
+  // someone else takes the mark away at once (the list itself stays as read; its age is shown).
+  const current = usePolled((read) => readCurrent(session.api, set.id, read), `current:${set.id}`, { intervalMs: FLEET_POLL_MS });
   // Only a read that succeeded last speaks: after a failed read the old answer is out of date, and a list that
   // shows a newer revision than the read knows about is newer than the read.
   const known = current.error === null ? current.data : null;
@@ -47,6 +49,7 @@ export function RevisionsTab() {
           {managedStrings.common.asOf} <Time value={new Date(paged.updatedAt).toISOString()} />
         </p>
       )}
+      <UpdatedAgo at={paged.updatedAt} />
       {!paged.loading && paged.error === null && paged.items.length === 0 && <p>{t.empty}</p>}
       {paged.items.length > 0 && (
         <div className={styles.region} tabIndex={0} role="region" aria-label={t.tableLabel}>
