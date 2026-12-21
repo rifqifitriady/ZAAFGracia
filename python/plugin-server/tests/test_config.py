@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -85,3 +86,70 @@ def test_the_grpc_options_carry_the_message_limits() -> None:
     assert options["grpc.max_receive_message_length"] == 2048
     assert options["grpc.max_send_message_length"] >= 1 << 20  # a Describe answer must fit
     assert options["grpc.so_reuseport"] == 0
+
+
+def test_a_duplicate_key_in_the_file_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "server.json"
+    path.write_text('{"socket_path": "/a.sock", "plugin_dir": "/p", "plugin_dir": "/q"}')
+    with pytest.raises(ConfigError, match="duplicate"):
+        load_config(path)
+
+
+def test_a_very_deeply_nested_file_is_refused_as_not_valid_json(tmp_path: Path) -> None:
+    path = tmp_path / "server.json"
+    path.write_text("[" * 60000)
+    with pytest.raises(ConfigError, match="not valid JSON"):
+        load_config(path)
+
+
+def test_an_unknown_key_is_not_echoed_without_a_bound() -> None:
+    with pytest.raises(ConfigError) as caught:
+        parse_config({**MINIMAL, "k" * 5000: 1})
+    assert len(str(caught.value)) < 200
+    assert "unknown configuration key" in str(caught.value)
+    with pytest.raises(ConfigError) as short:
+        parse_config({**MINIMAL, "extra": 1})
+    assert "'extra'" in str(short.value)
+
+
+def test_a_path_that_cannot_be_encoded_or_holds_a_nul_is_a_config_error(tmp_path: Path) -> None:
+    for key in ("socket_path", "plugin_dir"):
+        with pytest.raises(ConfigError):
+            parse_config({**MINIMAL, key: "/run/\ud800.sock"})
+    with pytest.raises(ConfigError):
+        load_config("/run/a\0b.json")
+    with pytest.raises(ConfigError):
+        load_config("/run/\ud800.json")
+    path = tmp_path / "server.json"
+    path.write_text('{"socket_path": "/a\\ud800.sock", "plugin_dir": "/p"}')
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+def test_the_bounds_are_inclusive_at_both_ends() -> None:
+    config = parse_config({**MINIMAL, "max_in_flight": 1, "max_response_bytes": 256})
+    assert (config.max_in_flight, config.max_response_bytes) == (1, 256)
+    with pytest.raises(ConfigError):
+        parse_config({**MINIMAL, "max_response_bytes": 1048577})
+
+
+def test_the_socket_path_limit_counts_bytes_not_characters() -> None:
+    assert parse_config({**MINIMAL, "socket_path": "/" + "a" * 99}).socket_path == "/" + "a" * 99
+    # 1 + 50 two-byte characters + 1 one-byte = 102 bytes in 52 characters.
+    with pytest.raises(ConfigError):
+        parse_config({**MINIMAL, "socket_path": "/" + "\u00e9" * 50 + "a"})
+    # 1 + 49 two-byte characters + 1 one-byte = 100 bytes exactly.
+    assert parse_config({**MINIMAL, "socket_path": "/" + "\u00e9" * 49 + "a"})
+
+
+@pytest.mark.parametrize("key", ["max_in_flight", "max_request_bytes", "max_response_bytes"])
+@pytest.mark.parametrize("value", [64.0, 1e3, None])
+def test_an_integer_field_refuses_a_float_or_null(key: str, value: object) -> None:
+    with pytest.raises(ConfigError):
+        parse_config({**MINIMAL, key: value})
+
+
+def test_the_call_budget_survives_odd_gRPC_remainders() -> None:
+    assert 0.0 <= call_budget(0, math.nan) <= MAX_CALL_SECONDS
+    assert call_budget(0, math.inf) == MAX_CALL_SECONDS
+    assert call_budget(-5, None) == MAX_CALL_SECONDS  # a negative value counts as not set

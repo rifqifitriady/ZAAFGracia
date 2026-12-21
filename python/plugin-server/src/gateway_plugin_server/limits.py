@@ -17,8 +17,9 @@ MAX_DESCRIBE_BYTES = 1 << 20
 
 def call_budget(remaining_timeout_ms: int, grpc_remaining: float | None) -> float:
     """Seconds a handler may run: the smallest of the request's own
-    `remaining_timeout_ms` (0 means not set), the time left on the gRPC deadline
-    and `MAX_CALL_SECONDS`. A deadline already passed gives 0."""
+    `remaining_timeout_ms` (0 or a negative value means not set), the time left on the
+    gRPC deadline and `MAX_CALL_SECONDS`. A deadline already passed gives 0. A NaN
+    gRPC remainder is ignored (it never lowers the budget) and +inf is no bound."""
     budgets = [MAX_CALL_SECONDS]
     if remaining_timeout_ms > 0:
         budgets.append(remaining_timeout_ms / 1000)
