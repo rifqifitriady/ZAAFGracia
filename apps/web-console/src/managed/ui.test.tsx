@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { NoAnswer } from '../api/client';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { Announcer, AnnouncementRegion, CopyValue, LoadMore, useAnnounceChange, useAnnouncements } from './ui';
+import { Announcer, AnnouncementRegion, CopyValue, FleetBadge, LoadMore, useAnnounceChange, useAnnouncements } from './ui';
+import type { FleetState } from './fleet';
 
 describe('Announcer', () => {
   it('says nothing on the first render, and nothing while the text stays the same', () => {
@@ -146,5 +147,23 @@ describe('LoadMore', () => {
     render(<LoadMore paged={{ ...base, next: 4, moreError: new NoAnswer() }} />);
     expect(screen.getByRole('alert')).toHaveTextContent('The console server did not answer.');
     expect(screen.getByRole('button', { name: 'Load more' })).toBeInTheDocument();
+  });
+});
+
+describe('FleetBadge', () => {
+  const fleet = (tone: FleetState['tone']) => ({ key: 'active', label: 'Active', tone, detail: '', retrying: false, success: tone === 'success' }) as FleetState;
+
+  it('keeps its tone when the view is current, and does not keep the success tone of one that is out of date', () => {
+    const { rerender } = render(<FleetBadge fleet={fleet('success')} />);
+    const badge = () => screen.getByText('Active', { exact: false }).closest('span')!;
+    const fresh = badge().className;
+    rerender(<FleetBadge fleet={fleet('success')} asOf="16 Dec 2026, 11:00" />);
+    expect(screen.getByText(/as of/i)).toBeInTheDocument();
+    expect(badge().className).not.toBe(fresh);
+    // A warning or an error stays one when old: bad news does not become calm with age.
+    rerender(<FleetBadge fleet={fleet('danger')} asOf="16 Dec 2026, 11:00" />);
+    const danger = badge().className;
+    rerender(<FleetBadge fleet={fleet('danger')} />);
+    expect(badge().className).toBe(danger);
   });
 });

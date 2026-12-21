@@ -214,13 +214,16 @@ export function RolloutDetailPage() {
   const newest = rollout !== null && isRecord(rollout.target) && rollout.target.generation === set.generation && fleet.data?.rollout?.id === rollout.id;
   const fleetState = newest ? fleet.fleet : null;
   const fleetActive = fleetState !== null && !fleet.stale && fleetState.key === 'active';
-  // The countdown is the promotion time less the server's own clock: the time its Date header gave, moved on by
-  // the time since that answer. Without that header, or when the view is out of date, there is no countdown.
+  // The countdown is the promotion time less the server's own clock. The server's clock is ours plus a fixed offset,
+  // taken once from the newest answer (the time its Date header gave, less our clock when it arrived); `now` is only
+  // the 15 s tick that redraws, and never counts as earlier than that answer. Without the header, or when the view is
+  // out of date, there is no countdown.
   const serverNow = read.data?.serverNow ?? null;
+  const offset = serverNow !== null && read.updatedAt !== null ? serverNow - read.updatedAt : null;
   const promoteAt = rollout?.promote_after ? Date.parse(rollout.promote_after) : NaN;
   const minutesLeft =
-    rollout?.state === 'canary' && serverNow !== null && read.updatedAt !== null && !read.stale && Number.isFinite(promoteAt)
-      ? Math.round((promoteAt - (serverNow + Math.max(0, now - read.updatedAt))) / 60_000)
+    rollout?.state === 'canary' && offset !== null && read.updatedAt !== null && !read.stale && Number.isFinite(promoteAt)
+      ? Math.round((promoteAt - (Math.max(now, read.updatedAt) + offset)) / 60_000)
       : null;
 
   return (

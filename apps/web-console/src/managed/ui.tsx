@@ -27,10 +27,13 @@ export function StatusBadge({ tone, children }: { tone: BadgeTone; children: Rea
   );
 }
 
-/** The derived fleet state as a badge; `asOf` marks a stale view ("as of T"). */
+/**
+ * The derived fleet state as a badge; `asOf` marks a stale view ("as of T"). A view that is out of date does not keep
+ * the success tone (nothing is confirmed now); a warning, an error or a state in progress keeps its tone.
+ */
 export function FleetBadge({ fleet, asOf }: { fleet: FleetState; asOf?: string | null }) {
   return (
-    <StatusBadge tone={fleet.tone}>
+    <StatusBadge tone={asOf && fleet.tone === 'success' ? 'neutral' : fleet.tone}>
       {fleet.label}
       {asOf ? ` · ${managedStrings.fleet.asOf(asOf)}` : ''}
     </StatusBadge>

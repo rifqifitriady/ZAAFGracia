@@ -18,9 +18,19 @@ export function cleanShort(value: unknown, max = 32): string {
   return chars.length > max ? `${chars.slice(0, max).join('')}…` : chars.join('');
 }
 
-/** Replaces control and bidirectional-override characters with U+FFFD. Tabs and newlines are kept. */
+/**
+ * Replaces control and bidirectional-override characters with U+FFFD. Tabs and newlines are kept. A value that cannot
+ * be turned into text (an object whose `toString` is not a function or throws, one with no prototype) is empty text:
+ * a broken answer must not throw while a page renders.
+ */
 export function cleanText(value: unknown): string {
-  return String(value ?? '').replace(UNSAFE, '\ufffd');
+  let text: string;
+  try {
+    text = String(value ?? '');
+  } catch {
+    text = '';
+  }
+  return text.replace(UNSAFE, '\ufffd');
 }
 
 /**

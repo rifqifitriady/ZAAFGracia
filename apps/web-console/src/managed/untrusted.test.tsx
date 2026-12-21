@@ -40,6 +40,19 @@ describe('cleanText', () => {
   });
 });
 
+describe('cleanText: values that cannot be turned into text', () => {
+  it('does not throw for an object with a toString that is not a function, one that throws, or no prototype', () => {
+    const bad = JSON.parse('{"toString":"x"}') as unknown;
+    const throwing = { toString: () => { throw new Error('no'); } };
+    expect(() => cleanText(bad)).not.toThrow();
+    expect(() => cleanText(throwing)).not.toThrow();
+    expect(() => cleanText(Object.create(null))).not.toThrow();
+    expect(() => cleanText(Symbol('s'))).not.toThrow();
+    expect(cleanShort(bad)).toBe('');
+    expect(cleanText('fine \u202e')).toBe('fine \ufffd');
+  });
+});
+
 describe('UntrustedText', () => {
   it('renders markup, javascript: strings and RTL text as plain text, never as elements or links', () => {
     const hostile = '<img src=x onerror="window.pwned=1"> javascript:alert(1) \u202egnp.exe';
