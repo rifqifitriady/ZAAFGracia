@@ -1,0 +1,130 @@
+"""The manifest contract (C4 spec section 14)."""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+
+import pytest
+
+from gateway_plugin_server.manifest import MAX_MANIFEST_BYTES, Manifest, ManifestError, manifest_schema, parse_manifest
+
+REPO = Path(__file__).resolve().parents[3]
+CONTRACT = REPO / "contracts/config/python-plugin-v1.schema.json"
+PACKAGED = REPO / "python/plugin-server/src/gateway_plugin_server/schemas/python-plugin-v1.schema.json"
+GOOD = {
+    "id": "add-header",
+    "version": "0.1.0",
+    "sdk_version": "gateway.python/v1",
+    "entrypoint": "plugin.py",
+    "hooks": ["before_upstream"],
+    "capabilities": ["request.headers.write"],
+    "config_schema": {"type": "object", "properties": {"value": {"type": "string", "minLength": 1}}, "required": ["value"]},
+}
+
+
+def encode(document: object) -> bytes:
+    return json.dumps(document).encode()
+
+
+def test_the_packaged_schema_is_the_contract_file() -> None:
+    assert PACKAGED.read_bytes() == CONTRACT.read_bytes()
+    assert manifest_schema() == json.loads(CONTRACT.read_text("utf-8"))
+
+
+def test_the_contract_differs_from_the_lua_one_only_where_intended() -> None:
+    lua = json.loads((REPO / "contracts/config/lua-plugin-v1.schema.json").read_text("utf-8"))
+    python = manifest_schema()
+    assert python["properties"]["sdk_version"] == {"const": "gateway.python/v1"}
+    assert python["properties"]["entrypoint"] == {"const": "plugin.py"}
+    assert "limits" not in python["properties"]
+    assert "limits" not in python["required"]
+    for key in ("id", "version", "hooks", "capabilities", "config_schema"):
+        assert python["properties"][key] == lua["properties"][key]
+    assert python["additionalProperties"] is False
+
+
+def test_a_good_manifest_is_accepted() -> None:
+    manifest = parse_manifest(encode(GOOD))
+    assert manifest == Manifest("add-header", "0.1.0", GOOD["config_schema"])
+
+
+@pytest.mark.parametrize(
+    ("change", "pointer"),
+    [
+        (lambda m: m.pop("id"), "/id"),
+        (lambda m: m.update(id="Bad_Id"), "/id"),
+        (lambda m: m.update(id="abc\n"), "/id"),
+        (lambda m: m.update(id="a" * 64), "/id"),
+        (lambda m: m.update(version="1.0"), "/version"),
+        (lambda m: m.update(version="1.0.0\n"), "/version"),
+        (lambda m: m.update(sdk_version="gateway.lua/v1"), "/sdk_version"),
+        (lambda m: m.update(entrypoint="main.py"), "/entrypoint"),
+        (lambda m: m.update(hooks=[]), "/hooks"),
+        (lambda m: m.update(hooks=["before_upstream", "before_upstream"]), "/hooks"),
+        (lambda m: m.update(hooks=["after_response"]), "/hooks/0"),
+        (lambda m: m.update(capabilities=["network"]), "/capabilities/0"),
+        (lambda m: m.update(limits={}), "/limits"),
+        (lambda m: m.update(config_schema=[]), "/config_schema"),
+        (lambda m: m.pop("config_schema"), "/config_schema"),
+    ],
+)
+def test_a_manifest_that_breaks_the_schema_names_the_location(change, pointer: str) -> None:
+    document = copy.deepcopy(GOOD)
+    change(document)
+    with pytest.raises(ManifestError, match=f"at {pointer}$"):
+        parse_manifest(encode(document))
+
+
+def test_a_manifest_that_is_not_an_object_is_refused_at_the_root() -> None:
+    with pytest.raises(ManifestError, match="at /$"):
+        parse_manifest(b"[]")
+
+
+def test_a_manifest_that_is_not_json_or_too_large_is_refused() -> None:
+    with pytest.raises(ManifestError, match="not valid JSON"):
+        parse_manifest(b"{")
+    with pytest.raises(ManifestError, match="larger than"):
+        parse_manifest(b" " * (MAX_MANIFEST_BYTES + 1))
+    assert MAX_MANIFEST_BYTES == 65536
+
+
+def test_the_size_limit_is_inclusive() -> None:
+    padded = encode(GOOD) + b" " * (MAX_MANIFEST_BYTES - len(encode(GOOD)))
+    assert len(padded) == MAX_MANIFEST_BYTES
+    assert parse_manifest(padded).id == "add-header"
+
+
+def test_bytes_that_are_not_text_or_too_deep_are_refused_as_not_json() -> None:
+    for data in (b"\xff\xfe\x00", b"[" * 60000):
+        with pytest.raises(ManifestError, match="not valid JSON"):
+            parse_manifest(data)
+
+
+def test_a_duplicate_key_or_a_non_finite_number_is_refused() -> None:
+    text = encode(GOOD).decode()
+    with pytest.raises(ManifestError, match="not valid JSON"):
+        parse_manifest(text.replace('"id": "add-header"', '"id": "add-header", "id": "other"').encode())
+    with pytest.raises(ManifestError, match="not valid JSON"):
+        parse_manifest(text.replace('"minLength": 1', '"minLength": NaN').encode())
+    with pytest.raises(ManifestError, match="not valid JSON"):
+        parse_manifest(text.replace('"minLength": 1', '"minimum": Infinity').encode())
+
+
+def test_the_error_never_echoes_a_long_or_odd_key() -> None:
+    document = copy.deepcopy(GOOD)
+    document["k" * 5000 + "\n"] = 1
+    with pytest.raises(ManifestError) as caught:
+        parse_manifest(encode(document))
+    message = str(caught.value)
+    assert len(message) < 300
+    assert "\n" not in message
+
+
+def test_a_config_schema_outside_the_subset_is_refused() -> None:
+    for schema in ({"oneOf": []}, {"type": "null"}, {"properties": {"a": {"pattern": "x"}}}, {"additionalProperties": {}}):
+        document = copy.deepcopy(GOOD)
+        document["config_schema"] = schema
+        with pytest.raises(ManifestError, match="unsupported JSON Schema feature"):
+            parse_manifest(encode(document))

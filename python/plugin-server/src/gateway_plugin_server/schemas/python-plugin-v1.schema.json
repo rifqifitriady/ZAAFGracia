@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gateway.example.org/schemas/python-plugin-v1.schema.json",
+  "title": "Python plugin SDK v1 manifest",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,62}$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "sdk_version": {
+      "const": "gateway.python/v1"
+    },
+    "entrypoint": {
+      "const": "plugin.py"
+    },
+    "hooks": {
+      "type": "array",
+      "items": {
+        "const": "before_upstream"
+      },
+      "minItems": 1,
+      "maxItems": 1,
+      "uniqueItems": true
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "const": "request.headers.write"
+      },
+      "minItems": 1,
+      "maxItems": 1,
+      "uniqueItems": true
+    },
+    "config_schema": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "id",
+    "version",
+    "sdk_version",
+    "entrypoint",
+    "hooks",
+    "capabilities",
+    "config_schema"
+  ],
+  "additionalProperties": false
+}
