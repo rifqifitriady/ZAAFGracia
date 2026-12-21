@@ -10,7 +10,8 @@ the fake control plane answers and what the identity provider does, so every sta
     POST /cp      {"up": false}           stops (or starts) the control plane's listener
 
 The control server only answers a program on this host: a request carrying an Origin header is refused (403), and
-an unknown path, an unknown key or a body that is not an object is a 400.
+an unknown path, an unknown key or a body that is not an object is a 400. `path_faults` makes one path under a set
+(for example `nodes`) answer with a status while the rest of the control plane works.
 
 The fake control plane decodes the `sub` of the Bearer token (the identity provider signs it; nothing is
 verified here, the real control plane does that in the real-stack suite) and answers per user: `users`
@@ -139,6 +140,8 @@ def default_state() -> dict:
              "request_id": "44444444-4444-4444-8444-444444444441", "details": {}},
         ],
         "fault": None,
+        # Faults of single paths under a deployment set, by path ("nodes", "rollouts"): {"status": 500, "body": {...}}.
+        "path_faults": {},
     }
 
 
@@ -213,6 +216,9 @@ class ControlPlane(BaseHTTPRequestHandler):
             if not role_on(target):
                 return self.problem(403, "forbidden", required_role="viewer")
             rest = parts_[2:]
+            fault = state["path_faults"].get("/".join(rest))
+            if fault:
+                return self.send_json(fault["status"], fault.get("body", {"code": "internal"}))
             if not rest:
                 return self.send_json(200, target)
             if rest == ["revisions"]:

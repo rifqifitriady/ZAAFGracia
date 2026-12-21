@@ -26,6 +26,16 @@ const canary = (state = 'canary') => rolloutRow({ state, promoted_at: null });
 
 /** Spec section 10: one scenario per row of the derived fleet state, the words the page must show. */
 const FLEET: { name: string; text: string | RegExp; build: () => Record<string, unknown> }[] = [
+  {
+    name: 'unknown',
+    text: 'The control plane could not be read and the console has no earlier data.',
+    build: () => ({ path_faults: { nodes: { status: 500, body: { code: 'internal' } } } }),
+  },
+  {
+    name: 'unknown-unreadable',
+    text: 'The answer about the nodes could not be read, so the state cannot be confirmed.',
+    build: () => ({ nodes: { [PAYMENTS]: { ...nodes([node('node-a'), node('node-b')]), summary: 'garbage' } } }),
+  },
   { name: 'active', text: 'Active on 2 of 2 nodes (reported by the nodes).', build: () => ({}) },
   {
     name: 'canary-soak',
@@ -155,6 +165,7 @@ test.describe('fleet state (spec section 10)', () => {
       await stack.state(scenario.build());
       await signIn(page, 'vera', '/sets/payments/');
       await expect(page.getByText(scenario.text).first()).toBeVisible();
+      if (scenario.name.startsWith('unknown')) await expect(page.getByText('Status unavailable').first()).toBeVisible();
       if (scenario.name !== 'active') await expect(page.getByText('(reported by the nodes)')).toHaveCount(0);
       await checkPage(page, `fleet-${scenario.name}`, testInfo);
     });
