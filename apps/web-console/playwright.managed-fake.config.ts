@@ -8,7 +8,8 @@ import { defineConfig, devices } from '@playwright/test';
  *
  * Skipped unless ZAAF_E2E_MANAGED_FAKE=1. Port 8094 (the console server), 8194 (fake control plane) and 8196
  * (stack control). One worker; every test starts from `POST /reset`. The four projects are the four widths of
- * the responsive rules (1440, 1024, 768, 390); each one saves its screenshots to docs/evidence/console-u3-managed.
+ * the responsive rules (1440, 1024, 768, 390). Screenshots go to test-results/managed-fake; with ZAAF_E2E_EVIDENCE=1
+ * each project saves them to docs/evidence/console-u3-managed instead.
  */
 const widths = [
   { name: 'w1440', width: 1440, height: 900 },

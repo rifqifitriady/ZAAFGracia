@@ -10,12 +10,19 @@ every name, id, hash and node in them comes from the scripted fake stack (`apps/
 cd apps/web-console
 pnpm install --frozen-lockfile
 pnpm exec playwright install chromium
-ZAAF_E2E_MANAGED_FAKE=1 pnpm test:e2e:managed-fake     # all four widths, 144 tests: 36 per width, 33 screenshots per width
+ZAAF_E2E_EVIDENCE=1 ZAAF_E2E_MANAGED_FAKE=1 pnpm test:e2e:managed-fake     # all four widths, 152 tests: 38 per width, 35 screenshots per width
 ```
+
+The screenshots are written to this folder only when `ZAAF_E2E_EVIDENCE=1` is set. A run without it (the ordinary
+`ZAAF_E2E_MANAGED_FAKE=1 pnpm test:e2e:managed-fake`) writes them to `apps/web-console/test-results/managed-fake/`, so
+that running the suite never changes the files committed here. Re-run with the variable only to refresh the evidence,
+and commit the images that changed for a reason (a screen that changed), not the ones that only differ by a pixel or two.
 
 Date: 2026-12-17. Playwright 1.65.1 with Chromium (headless shell build 1255), Node 24.16.0, Python 3.15.0,
 `@axe-core/playwright` with the WCAG 2.2 AA tags. The commit is the one that stored this folder
-(`git log -1 --format=%H -- docs/evidence/console-u3-managed`).
+(`git log -1 --format=%H -- docs/evidence/console-u3-managed`). The Playwright reports and traces of a run are not
+stored: this folder keeps the images, and the command, the date and the versions above are what a reader needs to
+repeat the run.
 
 The stack is the real console server (`zaaf-console-managed`) serving the built console under its
 Content-Security-Policy, a fake OpenID Connect identity provider (the same one the server's own tests use) and a
@@ -43,7 +50,7 @@ the server's own tests) is lifted, because the suite signs in about 150 times fr
 | `sign-in`, `sign-in-denied`, `session-ended` | Signed out, identity provider denied, session ended with a sign-in panel |
 | `deployment-sets`, `no-access` | Set list with fleet state, a user with no role |
 | `role-viewer`, `role-editor`, `role-publisher` | Disabled editor entries and Publish with the reason for each role |
-| `fleet-active`, `fleet-canary-soak`, `fleet-canary-gate-closed`, `fleet-halted`, `fleet-blocked`, `fleet-refused`, `fleet-retrying`, `fleet-incompatible`, `fleet-no-nodes`, `fleet-partial`, `fleet-pending`, `fleet-stale`, `fleet-unpublished` | The fleet states of the overview card |
+| `fleet-unknown`, `fleet-unknown-unreadable`, `fleet-active`, `fleet-canary-soak`, `fleet-canary-gate-closed`, `fleet-halted`, `fleet-blocked`, `fleet-refused`, `fleet-retrying`, `fleet-incompatible`, `fleet-no-nodes`, `fleet-partial`, `fleet-pending`, `fleet-stale`, `fleet-unpublished` | The fleet states of the overview card |
 | `revisions`, `revision-viewer`, `rollouts`, `rollout-canary`, `rollout-halted`, `policy` | Configuration tabs |
 | `api-gateway-nodes`, `untrusted-text` | Nodes panel, hostile node text shown as text |
 | `activity`, `activity-drawer`, `my-access`, `control-plane-down` | Activity, entry drawer, My access, outage card |

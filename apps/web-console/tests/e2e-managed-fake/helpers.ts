@@ -11,7 +11,11 @@ export const PAYMENTS = '11111111-1111-4111-8111-111111111111';
 export const ROLLOUT = '33333333-3333-4333-8333-333333333333';
 export const SHA = 'ab'.repeat(32);
 
-/** Where screenshots go: docs/evidence/console-u3-managed/screenshots/<width>/<name>.png (D22). */
+/**
+ * Where the evidence screenshots go when ZAAF_E2E_EVIDENCE=1: docs/evidence/console-u3-managed/screenshots/<width>/<name>.png
+ * (D22). Without it the screenshots go to the output directory of the test (test-results/managed-fake), so an ordinary run
+ * never rewrites the committed files.
+ */
 const EVIDENCE = join(process.cwd(), '..', '..', 'docs', 'evidence', 'console-u3-managed', 'screenshots');
 
 async function post(path: string, body: unknown = {}) {
@@ -57,14 +61,21 @@ export async function watchCsp(page: Page) {
 }
 
 /**
- * The page-level checks every state gets: axe (WCAG 2.2 AA), no horizontal page scroll, and a screenshot saved
- * as evidence under the width of the project that is running.
+ * The page-level checks every state gets: axe (WCAG 2.2 AA), no horizontal page scroll, and a screenshot: the
+ * evidence file under the width of the project that is running when ZAAF_E2E_EVIDENCE=1, else a file in the
+ * output directory of the test.
  */
 export async function checkPage(page: Page, name: string, testInfo: TestInfo) {
   await checkAccessible(page);
+  await page.screenshot({ path: screenshotPath(name, testInfo), fullPage: true });
+}
+
+/** Where one screenshot goes: the committed evidence folder only when ZAAF_E2E_EVIDENCE=1. */
+export function screenshotPath(name: string, testInfo: TestInfo): string {
+  if (process.env.ZAAF_E2E_EVIDENCE !== '1') return testInfo.outputPath(`${name}.png`);
   const directory = join(EVIDENCE, testInfo.project.name);
   mkdirSync(directory, { recursive: true });
-  await page.screenshot({ path: join(directory, `${name}.png`), fullPage: true });
+  return join(directory, `${name}.png`);
 }
 
 /** The same checks without a screenshot: axe (WCAG 2.2 AA) and no horizontal page scroll. */
