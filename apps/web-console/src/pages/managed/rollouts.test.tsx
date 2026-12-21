@@ -34,6 +34,17 @@ describe('Rollouts tab', () => {
     expect(within(rows[2]!).getByText('None')).toBeInTheDocument();
   });
 
+  it.each(['__proto__', 'constructor'])('shows a rollout state and mode named %s as plain short text', async (word) => {
+    const api = fakeManagedApi({
+      listRollouts: async () => ({ items: [rolloutSummary({ state: word as never, mode: word as never })], next_before: null }),
+    });
+    renderManaged('/sets/payments/configuration/rollouts', api);
+    const table = await screen.findByRole('table', { name: 'Rollouts, newest first' });
+    const row = within(table).getAllByRole('row')[1]!;
+    // The word is shown twice (state badge and mode cell), as text and not as an object or a function.
+    expect(within(row).getAllByText(word)).toHaveLength(2);
+  });
+
   it('shows the empty state and a problem card', async () => {
     renderManaged('/sets/payments/configuration/rollouts', fakeManagedApi({ listRollouts: async () => ({ items: [], next_before: null }) }));
     expect(await screen.findByText('No rollouts yet.')).toBeInTheDocument();

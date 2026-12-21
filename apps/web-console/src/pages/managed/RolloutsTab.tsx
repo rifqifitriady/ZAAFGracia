@@ -64,7 +64,7 @@ export function RolloutsTab() {
                     <td>
                       <RolloutStateBadge state={rollout.state} />
                     </td>
-                    <td>{t.modes[rollout.mode] ?? cleanShort(rollout.mode)}</td>
+                    <td>{Object.hasOwn(t.modes, rollout.mode) ? t.modes[rollout.mode] : cleanShort(rollout.mode)}</td>
                     <td>{rollout.baseline_generation === null ? t.noBaseline : cleanShort(String(rollout.baseline_generation), 20)}</td>
                     <td>{cleanShort(String(rollout.cohort_size), 20)}</td>
                     <td>
