@@ -1,0 +1,87 @@
+"""The server configuration and the server-side limits (C4 spec sections 6.1 and 14)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from gateway_plugin_server.config import ConfigError, ServerConfig, load_config, parse_config
+from gateway_plugin_server.limits import MAX_CALL_SECONDS, call_budget, grpc_options
+
+MINIMAL = {"socket_path": "/run/gateway-plugin/enrich.sock", "plugin_dir": "/opt/plugins"}
+
+
+def test_the_defaults_are_the_gateway_defaults() -> None:
+    assert parse_config(MINIMAL) == ServerConfig(
+        socket_path="/run/gateway-plugin/enrich.sock",
+        plugin_dir="/opt/plugins",
+        max_in_flight=64,
+        max_request_bytes=32768,
+        max_response_bytes=16384,
+    )
+
+
+def test_every_field_can_be_set_inside_its_bounds() -> None:
+    config = parse_config({**MINIMAL, "max_in_flight": 1024, "max_request_bytes": 1024, "max_response_bytes": 1048576})
+    assert (config.max_in_flight, config.max_request_bytes, config.max_response_bytes) == (1024, 1024, 1048576)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"socket_path": "relative.sock"},
+        {"socket_path": "/" + "a" * 100},
+        {"socket_path": "/run/a\0b"},
+        {"socket_path": 7},
+        {"plugin_dir": "plugins"},
+        {"max_in_flight": 0},
+        {"max_in_flight": 1025},
+        {"max_in_flight": True},
+        {"max_in_flight": "64"},
+        {"max_request_bytes": 1023},
+        {"max_request_bytes": 1048577},
+        {"max_response_bytes": 255},
+        {"unknown": 1},
+    ],
+)
+def test_a_value_outside_the_bounds_is_refused(change: dict) -> None:
+    with pytest.raises(ConfigError):
+        parse_config({**MINIMAL, **change})
+
+
+def test_missing_required_fields_and_non_objects_are_refused() -> None:
+    for raw in ([], "x", {}, {"socket_path": "/a.sock"}, {"plugin_dir": "/p"}):
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+
+
+def test_a_file_is_read_and_its_problems_are_reported_without_values(tmp_path: Path) -> None:
+    path = tmp_path / "server.json"
+    path.write_text(json.dumps(MINIMAL))
+    assert load_config(path).plugin_dir == "/opt/plugins"
+    path.write_text("{")
+    with pytest.raises(ConfigError, match="not valid JSON"):
+        load_config(path)
+    path.write_text(" " * 70000)
+    with pytest.raises(ConfigError, match="larger than"):
+        load_config(path)
+    with pytest.raises(ConfigError, match="cannot read"):
+        load_config(tmp_path / "missing.json")
+
+
+def test_the_call_budget_is_the_smallest_known_bound() -> None:
+    assert call_budget(0, None) == MAX_CALL_SECONDS
+    assert call_budget(20, None) == 0.02
+    assert call_budget(20, 0.5) == 0.02
+    assert call_budget(500, 0.01) == 0.01
+    assert call_budget(5000, None) == MAX_CALL_SECONDS
+    assert call_budget(20, -1.0) == 0.0
+
+
+def test_the_grpc_options_carry_the_message_limits() -> None:
+    options = dict(grpc_options(ServerConfig("/a.sock", "/p", max_request_bytes=2048, max_response_bytes=512)))
+    assert options["grpc.max_receive_message_length"] == 2048
+    assert options["grpc.max_send_message_length"] >= 1 << 20  # a Describe answer must fit
+    assert options["grpc.so_reuseport"] == 0
