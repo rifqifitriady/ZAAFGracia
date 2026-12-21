@@ -73,15 +73,37 @@ def test_a_secret_file_that_goes_away_after_the_check_is_exit_3(
     settings = load_settings(write_config(tmp_path, oidc={"issuer": "https://idp.invalid/realms/zaaf", "client_id": "zaaf-console",
                                                           "client_secret_file": str(secret)}))
     secret.unlink()
-    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: pytest.fail("the server must not start"))
+    monkeypatch.setattr("uvicorn.Server", lambda *args, **kwargs: pytest.fail("the server must not start"))
     assert run_serve(settings) == 3
     err = capsys.readouterr().err
     assert "oidc.client_secret_file" in err and "s3cret" not in err
 
 
+def fake_uvicorn(monkeypatch: pytest.MonkeyPatch, seen: dict[str, Any]) -> None:
+    """Record what the serve command builds uvicorn with, and do not start a server."""
+    class FakeConfig:
+        ssl = None
+
+        def __init__(self, app: Any, **kwargs: Any) -> None:
+            seen.update(app=app, **kwargs)
+
+        def load(self) -> None:
+            pass
+
+    class FakeServer:
+        def __init__(self, config: Any) -> None:
+            pass
+
+        def run(self) -> None:
+            pass
+
+    monkeypatch.setattr("uvicorn.Config", FakeConfig)
+    monkeypatch.setattr("uvicorn.Server", FakeServer)
+
+
 def test_serve_hands_the_settings_to_uvicorn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
-    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: seen.update(app=app, **kwargs))
+    fake_uvicorn(monkeypatch, seen)
     assert main(["serve", "--config", str(write_config(tmp_path))]) == 0
     assert (seen["host"], seen["port"]) == ("127.0.0.1", 18480)
     assert seen["log_config"] is None and seen["access_log"] is False and seen["proxy_headers"] is False and seen["server_header"] is False
@@ -93,7 +115,7 @@ def test_serve_hands_the_settings_to_uvicorn(tmp_path: Path, monkeypatch: pytest
 
 def test_serve_hands_over_the_hardening_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
-    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: seen.update(app=app, **kwargs))
+    fake_uvicorn(monkeypatch, seen)
     assert main(["serve", "--config", str(write_config(tmp_path))]) == 0
     # One process, no reload: the sessions live in this process, so a second worker would sign half the users out.
     assert seen["workers"] == 1 and seen["reload"] is False
@@ -122,8 +144,7 @@ def test_the_tls_floor_is_1_2_for_the_context_uvicorn_builds(tmp_path: Path, tes
     issued = test_ca.issue("console", ["127.0.0.1"])
     settings = load_settings(write_config(tmp_path, listen={"address": "127.0.0.1:18480", "tls_cert_file": str(issued.cert_file),
                                                             "tls_key_file": str(issued.key_file)}))
-    config = uvicorn.Config(lambda *_: None, **cli.server_options(settings))
-    config.load()
+    config = cli.server_config(lambda *_: None, settings)
     assert config.ssl is not None
     assert config.ssl.minimum_version >= ssl.TLSVersion.TLSv1_2
 
@@ -131,7 +152,7 @@ def test_the_tls_floor_is_1_2_for_the_context_uvicorn_builds(tmp_path: Path, tes
 def test_a_tls_listener_hands_over_the_certificate_and_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, test_ca: Any) -> None:
     issued = test_ca.issue("console", ["127.0.0.1"])
     seen: dict[str, Any] = {}
-    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: seen.update(app=app, **kwargs))
+    fake_uvicorn(monkeypatch, seen)
     config = write_config(tmp_path, listen={"address": "127.0.0.1:18480", "tls_cert_file": str(issued.cert_file),
                                              "tls_key_file": str(issued.key_file)})
     assert main(["serve", "--config", str(config)]) == 0

@@ -69,7 +69,7 @@ def server_options(settings: Settings) -> dict[str, Any]:
         "port": settings.port,
         "ssl_certfile": str(settings.tls_cert_file) if settings.tls_cert_file else None,
         "ssl_keyfile": str(settings.tls_key_file) if settings.tls_key_file else None,
-        "ssl_version": ssl.PROTOCOL_TLS_SERVER,  # with Python >= 3.10 this context has a TLS 1.2 floor; a test pins that
+        "ssl_version": ssl.PROTOCOL_TLS_SERVER,  # the TLS 1.2 floor is set in server_config(), not left to the platform
         # log_config=None: uvicorn installs no plain-text handlers, so its records go through
         # library_logs_as_json(). access_log=False: the app's `request` event is the only request log.
         "log_config": None,
@@ -89,6 +89,19 @@ def server_options(settings: Settings) -> dict[str, Any]:
     }
 
 
+def server_config(app: Any, settings: Settings) -> Any:
+    """The uvicorn configuration, loaded, with the TLS 1.2 floor set on the context. Python does not give
+    every build that floor (a distribution's `ssl` can report MINIMUM_SUPPORTED and lean on the system
+    OpenSSL policy), so it is set here and a test pins it."""
+    import uvicorn
+
+    config = uvicorn.Config(app, **server_options(settings))
+    config.load()
+    if config.ssl is not None:
+        config.ssl.minimum_version = ssl.TLSVersion.TLSv1_2
+    return config
+
+
 def run_serve(settings: Settings) -> int:
     import uvicorn
 
@@ -100,7 +113,7 @@ def run_serve(settings: Settings) -> int:
         _error(str(error))
         return EXIT_UNUSABLE
     with library_logs_as_json():
-        uvicorn.run(app, **server_options(settings))
+        uvicorn.Server(server_config(app, settings)).run()
     return EXIT_OK
 
 
