@@ -326,6 +326,36 @@ def test_idp_down_before_the_first_login(idp: FakeIdp, clock: FakeClock, static_
         assert "location" in response.headers and not response.headers["location"].startswith("http")
 
 
+def sign_in_failures(capsys: pytest.CaptureFixture[str]) -> list[dict[str, Any]]:
+    records = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.strip()]
+    return [r for r in records if r["event"] == "sign_in_failed"]
+
+
+def test_a_failing_callback_logs_its_reason_and_nothing_secret(console: Console, capsys: pytest.CaptureFixture[str]) -> None:
+    console.idp.id_overrides = {"aud": "someone-else"}
+    callback, binder = start(console)
+    response = console.client.get("/auth/callback", params=callback, follow_redirects=False)
+    assert location_error(response) == "login_failed"
+    failures = sign_in_failures(capsys)
+    assert len(failures) == 1 and failures[0]["level"] == "warn" and failures[0]["reason"]
+    # The log carries a fixed reason only: never the code, state, nonce, binder or a token.
+    assert all(secret not in json.dumps(failures) for secret in (callback["code"], callback["state"], binder, "someone-else"))
+
+
+def test_every_sign_in_failure_names_its_reason(console: Console, capsys: pytest.CaptureFixture[str]) -> None:
+    callback, _ = start(console)
+    console.client.get("/auth/callback", params={**callback, "code": "forged"}, follow_redirects=False)
+    callback, _ = start(console)
+    console.client.get("/auth/callback", params={**callback, "state": "unknown"}, follow_redirects=False)
+    start(console)
+    console.client.get("/auth/callback", params={"error": "access_denied"}, follow_redirects=False)
+    callback, _ = start(console)
+    console.idp.available = False
+    console.client.get("/auth/callback", params=callback, follow_redirects=False)
+    reasons = [r["reason"] for r in sign_in_failures(capsys)]
+    assert reasons == ["IdpRejected", "state_unknown", "access_denied", "IdpUnavailable"]
+
+
 TRANSPORT_TEXT = ("127.0.0.1", "Errno", "CERTIFICATE", "certificate", "refused", "Connect", "SSL", "Traceback")
 
 
@@ -353,7 +383,7 @@ def test_an_unreachable_idp_leaks_no_transport_text_into_the_sign_in_answer_or_t
     err = capfd.readouterr().err
     assert_no_transport_text(response.headers["location"], response.text, str(dict(response.headers)), ready.text, port=port)
     records = [json.loads(line) for line in err.splitlines()]
-    assert {(record["event"], record["reason"]) for record in records if "reason" in record} == {("oidc_fetch_failed", "unreachable")}
+    assert {(record["event"], record["reason"]) for record in records if "reason" in record} == {("oidc_fetch_failed", "unreachable"), ("sign_in_failed", "IdpUnavailable")}
     assert_no_transport_text(*(json.dumps({k: v for k, v in record.items() if k != "reason"}) for record in records), port=port)
 
 

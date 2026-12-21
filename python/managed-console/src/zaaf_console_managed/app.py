@@ -122,7 +122,11 @@ def create_app(
     def clear(response: Response, name: str, *, samesite: str) -> None:
         response.delete_cookie(name, path="/", secure=settings.secure, httponly=True, samesite=samesite)  # type: ignore[arg-type]
 
-    def sign_in_failed(code: str) -> Response:
+    def sign_in_failed(request: Request, code: str, reason: str) -> Response:
+        # The browser sees only `code`. The log gets a fixed `reason` (a check that failed, or an exception class
+        # name), so an operator can tell a wrong client secret from a wrong audience. Never a token, code,
+        # state, nonce or anything the IdP or the browser sent.
+        log("sign_in_failed", level="warn", request_id=getattr(request.state, "request_id", None), code=code, reason=reason)
         response = RedirectResponse(f"/signin?error={code}", status_code=302)
         clear(response, services.login_cookie, samesite="lax")
         return response
@@ -141,7 +145,7 @@ def create_app(
         try:
             url = await oidc.authorization_url(state=pending.state, nonce=pending.nonce, challenge=pkce_challenge(pending.verifier))
         except IdpUnavailable:
-            return sign_in_failed("idp_unavailable")
+            return sign_in_failed(request, "idp_unavailable", "IdpUnavailable")
         response = RedirectResponse(url, status_code=302)
         response.set_cookie(
             services.login_cookie, pending.binder, max_age=LOGIN_COOKIE_SECONDS, path="/", secure=settings.secure,
@@ -156,28 +160,36 @@ def create_app(
         state = query.get("state", "")
         pending = services.logins.take(state) if state else None  # used up whatever happens next
         if "error" in query:
-            return sign_in_failed("access_denied" if query["error"] == "access_denied" else "login_cancelled")
-        if (
-            pending is None
-            or binder is None
-            or not hmac.compare_digest(binder.encode(), pending.binder.encode())
-            or ("iss" in query and query["iss"] != settings.oidc.issuer)
-            or not query.get("code")
-        ):
-            return sign_in_failed("state_invalid")
+            denied = query["error"] == "access_denied"
+            return sign_in_failed(request, "access_denied" if denied else "login_cancelled", "access_denied" if denied else "idp_error")
+        if pending is None:
+            return sign_in_failed(request, "state_invalid", "state_unknown")
+        if binder is None:
+            return sign_in_failed(request, "state_invalid", "login_cookie_missing")
+        if not hmac.compare_digest(binder.encode(), pending.binder.encode()):
+            return sign_in_failed(request, "state_invalid", "login_cookie_mismatch")
+        if "iss" in query and query["iss"] != settings.oidc.issuer:
+            return sign_in_failed(request, "state_invalid", "iss_mismatch")
+        if not query.get("code"):
+            return sign_in_failed(request, "state_invalid", "code_missing")
         try:
             tokens, identity = await oidc.exchange_code(query["code"], pending.verifier, pending.nonce)
         except IdpUnavailable:
-            return sign_in_failed("idp_unavailable")
-        except (IdpRejected, IdTokenInvalid):
-            return sign_in_failed("login_failed")
+            return sign_in_failed(request, "idp_unavailable", "IdpUnavailable")
+        except IdpRejected:
+            return sign_in_failed(request, "login_failed", "IdpRejected")
+        except IdTokenInvalid as error:
+            return sign_in_failed(request, "login_failed", f"id_token_{error.reason}")
+        # A new sign-in never reuses a session id. The browser sends the old session cookie only when the IdP is
+        # on the same site as the console (the cookie is SameSite=Strict, so a cross-site redirect back from the
+        # IdP carries none): then the old session is deleted here. Otherwise it ends by its idle timeout.
         previous = request.cookies.get(services.session_cookie)
         if previous is not None:
-            services.sessions.delete(previous)  # a new sign-in never reuses, or leaves behind, a session id
+            services.sessions.delete(previous)
         try:
             session = services.sessions.create(identity, tokens)
         except TooManySessions:
-            return sign_in_failed("too_many_sessions")
+            return sign_in_failed(request, "too_many_sessions", "TooManySessions")
         response = RedirectResponse(pending.return_path, status_code=302)
         response.set_cookie(
             services.session_cookie, session.id, max_age=settings.session.absolute_seconds, path="/", secure=settings.secure,
