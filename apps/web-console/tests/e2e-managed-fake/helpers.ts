@@ -110,7 +110,7 @@ export const node = (id: string, over: Record<string, unknown> = {}) => ({
   capabilities: ['managed_staleness'],
   compatibility: 'compatible',
   missing_capabilities: [],
-  certificate: { serial: '01', not_after: '2030-12-16T00:00:00Z' },
+  certificate: { serial: '01', not_after: '2099-12-16T00:00:00Z' },
   active: { epoch: 1, generation: 5, content_sha256: SHA },
   desired: { epoch: 1, generation: 5, content_sha256: SHA },
   converged: true,

@@ -38,7 +38,8 @@ export default defineConfig({
           reuseExistingServer: false,
           timeout: 180_000,
           stdout: 'ignore',
-          stderr: 'ignore',
+          // A start that fails (a build error, a port in use) must show why; the stack itself is silent unless ZAAF_E2E_STACK_LOG=1.
+          stderr: 'pipe',
           gracefulShutdown: { signal: 'SIGTERM', timeout: 15_000 },
         }
       : undefined,

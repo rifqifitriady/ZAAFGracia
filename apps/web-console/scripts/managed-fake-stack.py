@@ -9,6 +9,9 @@ the fake control plane answers and what the identity provider does, so every sta
     POST /idp     {"login_as": "vera", "deny": null, "available": true, "fail_refresh": false}
     POST /cp      {"up": false}           stops (or starts) the control plane's listener
 
+The control server only answers a program on this host: a request carrying an Origin header is refused (403), and
+an unknown path, an unknown key or a body that is not an object is a 400.
+
 The fake control plane decodes the `sub` of the Bearer token (the identity provider signs it; nothing is
 verified here, the real control plane does that in the real-stack suite) and answers per user: `users`
 maps a subject to `{"global": role|null, "sets": {set name: role}}`.
@@ -71,7 +74,7 @@ def default_state() -> dict:
         "node_id": name, "description": None, "canary": False, "cohort": False, "connected": True,
         "connected_at": "2026-12-16T10:00:00Z", "last_seen_at": "2026-12-16T11:59:30Z", "runtime_version": "1.0.0",
         "capabilities": ["managed_staleness"], "compatibility": "compatible", "missing_capabilities": [],
-        "certificate": {"serial": "01", "not_after": "2030-12-16T00:00:00Z"},
+        "certificate": {"serial": "01", "not_after": "2099-12-16T00:00:00Z"},
         "active": {"epoch": 1, "generation": 5, "content_sha256": SHA}, "desired": {"epoch": 1, "generation": 5, "content_sha256": SHA},
         "converged": True, "stale_after": None,
         "last_result": {"status": "ack", "epoch": 1, "generation": 5, "at": "2026-12-16T11:00:00Z", "errors": []}, **over,
@@ -239,34 +242,57 @@ class ControlPlane(BaseHTTPRequestHandler):
         self.send_json(200, {"items": out, "next_before": out[-1][key] if (more and key) else None}, headers)
 
 
+IDP_KEYS = {"login_as", "deny", "available", "fail_refresh", "delay"}
+
+
 class Control(BaseHTTPRequestHandler):
+    """The stack-control server. Only a program on this host posts to it: any request that carries an Origin header
+    (a web page, from any site) is refused, an unknown path or key is a 400, and nothing but the keys listed above is set."""
+
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         pass
 
+    def reply(self, status: int) -> None:
+        self.send_response(status)
+        self.send_header("content-length", "0")
+        self.end_headers()
+
     def do_POST(self) -> None:  # noqa: N802
         global STATE
-        body = json.loads(self.rfile.read(int(self.headers.get("content-length", "0")) or 0) or b"{}")
+        if self.headers.get("origin") is not None:
+            return self.reply(403)
+        try:
+            raw = self.rfile.read(int(self.headers.get("content-length", "0")) or 0) or b"{}"
+            body = json.loads(raw)
+        except (ValueError, TypeError):
+            return self.reply(400)
+        if not isinstance(body, dict):
+            return self.reply(400)
         if self.path == "/state":
+            if not set(body) <= set(default_state()):
+                return self.reply(400)
             with LOCK:
                 STATE.update(body)
         elif self.path == "/reset":
+            if body:
+                return self.reply(400)
             with LOCK:
                 STATE = default_state()
             reset_idp()
             set_cp(True)
         elif self.path == "/idp":
             assert IDP is not None
+            if not set(body) <= IDP_KEYS:
+                return self.reply(400)
             for key, value in body.items():
                 setattr(IDP, key, value)
         elif self.path == "/cp":
-            set_cp(bool(body["up"]))
+            if set(body) != {"up"} or not isinstance(body["up"], bool):
+                return self.reply(400)
+            set_cp(body["up"])
         else:
-            self.send_response(404)
-            self.send_header("content-length", "0")
-            self.end_headers()
-            return
-        self.send_response(204)
-        self.end_headers()
+            return self.reply(404)
+        self.reply(204)
 
 
 class Server(ThreadingHTTPServer):
@@ -316,9 +342,13 @@ def main() -> int:
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
+    status = 0
     try:
         while not stop.is_set() and console.poll() is None:
             time.sleep(0.2)
+        # The console server ending on its own is a failure of the stack, whatever code it gave.
+        if not stop.is_set() and console.returncode is not None:
+            status = console.returncode or 1
     finally:
         console.terminate()
         try:
@@ -331,7 +361,7 @@ def main() -> int:
         import shutil
 
         shutil.rmtree(work, ignore_errors=True)
-    return 0
+    return status
 
 
 if __name__ == "__main__":

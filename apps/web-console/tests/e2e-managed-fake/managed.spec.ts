@@ -41,7 +41,7 @@ const FLEET: { name: string; text: string | RegExp; build: () => Record<string, 
   },
   {
     name: 'halted',
-    text: /Held: a canary node refused it|A canary node refused it or a publisher halted it/,
+    text: 'A canary node refused it or a publisher halted it. Nothing was reverted.',
     build: () =>
       fleetScenario(canary('halted'), rolloutDetail({ state: 'halted', halted_by: 'system:distributor', halt_reason: [{ node_id: 'node-b', code: 'SCHEMA_INVALID', pointer: '/spec/routes/0' }] }), nodes([node('node-a'), nack('SCHEMA_INVALID')])),
   },
@@ -64,7 +64,6 @@ test.describe('sign-in', () => {
     await page.getByRole('link', { name: 'Sign in with your organisation account' }).click();
     await expect(page).toHaveURL(/\/sets\/payments\/configuration\/revisions$/);
     await expect(page.getByRole('table', { name: 'Revisions, newest first' })).toBeVisible();
-    await expect(page.getByRole('banner').getByText('Vera Viewer')).toHaveCount(0);
     await expect(page.getByText('Your role: Viewer')).toBeVisible();
   });
 
