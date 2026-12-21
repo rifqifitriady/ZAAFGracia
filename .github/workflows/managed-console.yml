@@ -51,6 +51,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the system Python venv module
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y python3-venv
       - name: Install the console server (hash-checked)
         working-directory: python/managed-console
         run: |
@@ -69,6 +73,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the system Python venv module
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y python3-venv
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: apps/web-console/package.json
@@ -114,7 +122,7 @@ jobs:
         # postgres:17 (17.12), image built 2026-11-24; digest of the multi-arch index, re-checked 2026-12-14.
         image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
         env:
-          POSTGRES_PASSWORD: CI_DB_PASSWORD
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports:
           - 5432:5432
         options: >-
@@ -167,7 +175,7 @@ jobs:
         working-directory: python/managed-console
         env:
           ZAAF_MANAGED_REAL: "1"
-          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres password=CI_DB_PASSWORD dbname=postgres"
+          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres dbname=postgres"
           ZAAF_GATEWAYD: ${{ github.workspace }}/target/release/gatewayd
         run: .venv/bin/python -W error -m pytest -q tests/test_real_control_plane.py
       - name: Install the web console
@@ -180,7 +188,7 @@ jobs:
         env:
           CI: "true"
           ZAAF_E2E_MANAGED: "1"
-          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres password=CI_DB_PASSWORD dbname=postgres"
+          GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres dbname=postgres"
           ZAAF_GATEWAYD: ${{ github.workspace }}/target/release/gatewayd
         run: pnpm test:e2e:managed
       - name: Upload report

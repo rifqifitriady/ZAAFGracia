@@ -7,7 +7,8 @@ A small stack-control server on 8197 changes who the browser signs in as:
 
     POST /idp   {"login_as": "vera"}
 
-Needs PG_BIN (the PostgreSQL 17 bin directory) and ZAAF_GATEWAYD (or target/release/gatewayd). Runs until
+Needs PostgreSQL 17 (PG_BIN, the bin directory of a local install, for a throwaway cluster; or GATEWAY_CONTROL_TEST_DSN, a
+server to create databases on, as in CI) and ZAAF_GATEWAYD (or target/release/gatewayd). Runs until
 SIGTERM or SIGINT. Rollout, policy and node-detail endpoints exist only once C3a is merged: this stack covers
 what C1/C2 provide (sets, revisions, audit, roles).
 """

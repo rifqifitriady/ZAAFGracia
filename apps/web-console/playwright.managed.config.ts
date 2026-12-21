@@ -5,7 +5,7 @@ import { defineConfig, devices } from '@playwright/test';
  * a fake identity provider and the real console server on port 8095 (scripts/managed-real-stack.py). One
  * viewport (1440): the responsive and every-state checks run against the scripted fake (playwright.managed-fake).
  *
- * Skipped unless ZAAF_E2E_MANAGED=1. Needs PG_BIN and ZAAF_GATEWAYD (see scripts/managed-real-stack.py).
+ * Skipped unless ZAAF_E2E_MANAGED=1. Needs PostgreSQL 17 (PG_BIN or GATEWAY_CONTROL_TEST_DSN) and ZAAF_GATEWAYD (see scripts/managed-real-stack.py).
  */
 export default defineConfig({
   testDir: './tests/e2e-managed',
