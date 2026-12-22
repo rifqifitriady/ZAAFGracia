@@ -20,6 +20,7 @@ from .limits import MAX_DESCRIBE_BYTES, call_budget, new_server
 from .loader import LoadedPlugin
 from .proto.gateway.plugin.v1 import plugin_pb2 as pb
 from .proto.gateway.plugin.v1 import plugin_pb2_grpc as rpc
+from .strict_json import fits_gateway_parser, loads_strict
 
 log = logging.getLogger("gateway_plugin_server.server")
 
@@ -167,9 +168,11 @@ class PluginServicer(rpc.PluginServiceServicer):
         cached = self._configs.get(key)
         if cached is not None:
             return cached
-        value = json.loads(raw) if raw else {}
+        value = loads_strict(raw) if raw else {}
         if not isinstance(value, dict):
             raise ValueError("the plugin config is not an object")
+        if not fits_gateway_parser(value):
+            raise ValueError("the plugin config nests deeper than the gateway ever sends")
         frozen = freeze(value)
         if len(self._configs) >= _CONFIG_CACHE_LIMIT:
             self._configs.clear()

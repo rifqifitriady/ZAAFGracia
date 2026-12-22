@@ -305,3 +305,46 @@ def test_the_socket_is_private_and_removed_on_stop() -> None:
         assert not os.path.exists(path)
 
     run(scenario())
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        b'{"a":' * 4000 + b"1" + b"}" * 4000,  # nested far deeper than the gateway ever sends
+        b'{"a": NaN}',
+        b'{"a": 1, "a": 2}',
+        b"\xef\xbb\xbf{}",
+        b"\xff",
+    ],
+)
+def test_a_config_that_is_not_one_clean_json_object_is_invalid_argument(config: bytes) -> None:
+    @before_upstream
+    async def handler(request: Request) -> Continue:
+        return Continue()
+
+    async def scenario() -> None:
+        async with running({"demo": make_plugin(handler)}) as server:
+            await expect_status(server.stub.Execute(execute_request(plugin_config_json=config)), grpc.StatusCode.INVALID_ARGUMENT)
+
+    run(scenario())
+
+
+def test_a_config_nested_as_deep_as_the_gateway_allows_is_served() -> None:
+    seen: list[Request] = []
+
+    @before_upstream
+    async def handler(request: Request) -> Continue:
+        seen.append(request)
+        return Continue()
+
+    deep = b'{"a":' * 126 + b"1" + b"}" * 126
+
+    async def scenario() -> None:
+        async with running({"demo": make_plugin(handler)}) as server:
+            await server.stub.Execute(execute_request(plugin_config_json=deep))
+        node = seen[0].config
+        for _ in range(126):
+            node = node["a"]
+        assert node == 1
+
+    run(scenario())

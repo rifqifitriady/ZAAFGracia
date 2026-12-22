@@ -320,6 +320,7 @@ def test_the_bound_socket_answers_with_this_users_credentials(directory: str) ->
     import struct
 
     path = os.path.join(directory, "a.sock")
+    layout = "iII"  # struct ucred: pid_t, uid_t, gid_t
 
     async def run() -> tuple[int, int, int]:
         server = grpc.aio.server()
@@ -329,12 +330,235 @@ def test_the_bound_socket_answers_with_this_users_credentials(directory: str) ->
             client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 client.connect(path)
-                raw = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                raw = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize(layout))
             finally:
                 client.close()
         finally:
             await server.stop(None)
-        return struct.unpack("3i", raw)
+        return struct.unpack(layout, raw)
 
-    _pid, uid, _gid = asyncio.run(run())
+    _pid, uid, gid = asyncio.run(run())
     assert uid == os.geteuid()
+    assert gid == os.getegid()
+    assert stat.S_IMODE(os.lstat(path).st_mode) == 0o660
+
+
+def real_bind(path: str) -> None:
+    """Binds a real server at `path` and stops it again."""
+
+    async def run() -> None:
+        server = grpc.aio.server()
+        uds.bind(server, path)
+        await server.start()
+        await server.stop(None)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("name", ["p%41.sock", "p%.sock", "p%2541.sock", "a b.sock", "a#b.sock", "a?b.sock", "%%.sock"])
+def test_bind_creates_the_exact_path_even_with_characters_a_uri_treats_specially(directory: str, name: str) -> None:
+    path = os.path.join(directory, name)
+    real_bind(path)
+    assert os.listdir(directory) == [name]  # grpc stop removes its socket; only the exact name may ever exist
+    uds.prepare_socket_path(path)
+
+
+@pytest.mark.parametrize("name", ["p%41.sock", "p%.sock"])
+def test_bind_verifies_and_leaves_the_exact_path_with_a_percent(directory: str, name: str) -> None:
+    path = os.path.join(directory, name)
+
+    async def run() -> list[str]:
+        server = grpc.aio.server()
+        uds.bind(server, path)
+        names = os.listdir(directory)
+        await server.start()
+        await server.stop(None)
+        return names
+
+    assert asyncio.run(run()) == [name]
+
+
+def test_a_live_server_behind_a_path_with_a_percent_is_not_taken_over(directory: str) -> None:
+    path = os.path.join(directory, "p%41.sock")
+    sock = listen(path)
+    try:
+        with pytest.raises(uds.SocketError, match="another process is listening"):
+            uds.prepare_socket_path(path)
+        assert os.listdir(directory) == ["p%41.sock"]
+    finally:
+        sock.close()
+
+
+def test_a_failed_bind_does_not_carry_the_path_in_its_cause(directory: str) -> None:
+    path = os.path.join(directory, "secret-name.sock")
+    Path(path).write_text("data")
+
+    async def run() -> None:
+        server = grpc.aio.server()
+        with pytest.raises(uds.SocketError) as caught:
+            uds.bind(server, path)
+        assert caught.value.__cause__ is None
+        assert caught.value.__suppress_context__
+
+    asyncio.run(run())
+
+
+def test_a_path_over_the_platform_limit_is_a_socket_error_and_creates_nothing(directory: str) -> None:
+    path = os.path.join(directory, "a" * 120 + ".sock")  # past 104 (macOS) and 108 (Linux)
+    uds.prepare_socket_path(path)  # nothing exists, so there is nothing to probe
+
+    async def run() -> None:
+        server = grpc.aio.server()
+        with pytest.raises(uds.SocketError, match="cannot be bound"):
+            uds.bind(server, path)
+
+    asyncio.run(run())
+    assert os.listdir(directory) == []
+
+
+def test_a_path_of_the_configured_maximum_of_100_bytes_binds(directory: str) -> None:
+    name = "a" * (100 - len(directory) - 1)
+    path = os.path.join(directory, name)
+    assert len(path.encode()) == 100
+    real_bind(path)
+    assert os.listdir(directory) == [name]
+
+
+def test_a_failed_check_after_a_bind_removes_the_socket_that_was_just_created(
+    directory: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = os.path.join(directory, "a.sock")
+
+    def refuse(_path: str) -> None:
+        assert os.path.exists(path)
+        raise uds.SocketError("the socket mode is 0666, not 0660")
+
+    monkeypatch.setattr(uds, "verify_socket", refuse)
+
+    async def run() -> None:
+        server = grpc.aio.server()
+        with pytest.raises(uds.SocketError, match="mode is 0666"):
+            uds.bind(server, path)
+
+    asyncio.run(run())
+    assert os.listdir(directory) == []
+
+
+def test_a_failed_check_after_a_bind_leaves_a_file_that_is_no_longer_ours(
+    directory: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = os.path.join(directory, "a.sock")
+    keep: list[socket.socket] = []
+
+    def swap_then_refuse(_path: str) -> None:
+        os.unlink(path)
+        keep.append(listen(path))  # another server took the name after our bind
+        raise uds.SocketError("the socket mode is 0666, not 0660")
+
+    monkeypatch.setattr(uds, "verify_socket", swap_then_refuse)
+
+    async def run() -> None:
+        server = grpc.aio.server()
+        with pytest.raises(uds.SocketError):
+            uds.bind(server, path)
+
+    try:
+        asyncio.run(run())
+        assert os.listdir(directory) == ["a.sock"]
+    finally:
+        for sock in keep:
+            sock.close()
+
+
+class ProbeHook(socket.socket):
+    """A client socket whose connect first runs `before_connect` and may then fail."""
+
+    before_connect = None
+    after_connect = None
+    error: BaseException | None = None
+
+    def connect(self, address) -> None:  # type: ignore[no-untyped-def,override]
+        if ProbeHook.before_connect is not None:
+            ProbeHook.before_connect(address)
+        if ProbeHook.error is not None:
+            raise ProbeHook.error
+        try:
+            super().connect(address)
+        finally:
+            if ProbeHook.after_connect is not None:
+                ProbeHook.after_connect(address)
+
+
+@pytest.fixture
+def probe_hook(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[ProbeHook]]:
+    ProbeHook.before_connect = ProbeHook.after_connect = None
+    ProbeHook.error = None
+    monkeypatch.setattr(uds.socket, "socket", ProbeHook)
+    yield ProbeHook
+    ProbeHook.before_connect = ProbeHook.after_connect = None
+    ProbeHook.error = None
+
+
+def test_a_socket_swapped_for_another_between_the_probe_and_the_removal_is_left_alone(
+    directory: str, probe_hook: type[ProbeHook]
+) -> None:
+    path = os.path.join(directory, "a.sock")
+    stale_socket(path)
+    before = os.lstat(path).st_ino
+
+    def swap(_address) -> None:  # type: ignore[no-untyped-def]
+        os.unlink(path)
+        stale_socket(path)  # a new file under the same name, possibly a live server's
+
+    probe_hook.after_connect = swap
+    with pytest.raises(uds.SocketError, match="changed while it was checked"):
+        uds.prepare_socket_path(path)
+    assert os.path.exists(path)
+    del before
+
+
+def test_a_socket_replaced_by_a_file_between_the_probe_and_the_removal_is_left_alone(
+    directory: str, probe_hook: type[ProbeHook]
+) -> None:
+    path = os.path.join(directory, "a.sock")
+    stale_socket(path)
+
+    def replace(_address) -> None:  # type: ignore[no-untyped-def]
+        os.unlink(path)
+        Path(path).write_text("data")
+
+    probe_hook.after_connect = replace
+    with pytest.raises(uds.SocketError, match="changed while it was checked"):
+        uds.prepare_socket_path(path)
+    assert Path(path).read_text() == "data"
+
+
+def test_a_socket_that_vanishes_before_the_probe_or_before_the_removal_needs_no_cleanup(
+    directory: str, probe_hook: type[ProbeHook]
+) -> None:
+    path = os.path.join(directory, "a.sock")
+    stale_socket(path)
+    probe_hook.before_connect = lambda _address: os.unlink(path)
+    uds.prepare_socket_path(path)
+    assert os.listdir(directory) == []
+
+    stale_socket(path)
+    probe_hook.before_connect = None
+    probe_hook.after_connect = lambda _address: os.unlink(path)
+    uds.prepare_socket_path(path)
+    assert os.listdir(directory) == []
+
+
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError("timed out"), PermissionError(13, "Permission denied"), BlockingIOError(11, "try again")],
+)
+def test_a_probe_that_cannot_tell_stale_from_live_refuses_and_keeps_the_socket(
+    directory: str, probe_hook: type[ProbeHook], error: BaseException
+) -> None:
+    path = os.path.join(directory, "a.sock")
+    stale_socket(path)
+    probe_hook.error = error
+    with pytest.raises(uds.SocketError, match="cannot be probed"):
+        uds.prepare_socket_path(path)
+    assert os.path.exists(path)
