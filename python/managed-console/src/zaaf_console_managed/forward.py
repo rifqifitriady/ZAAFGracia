@@ -6,7 +6,7 @@ a request cannot reach another control-plane path. The call carries the signed-i
 token; the browser's `Cookie`, `Authorization` and `Host` are never forwarded, and only `ETag`,
 `Retry-After` and `Content-Type` come back. Redirects are not followed.
 
-Later parts of U3-managed (U3m-b, U3m-c) add routes to `ALLOW_LIST`; nothing else here changes.
+U3m-b appended the draft, validate, publish and set-creation rows; U3m-c appends the sensitive ones and replaces the publish body guard with the step-up check.
 
 Everything runs on the event loop thread, so the in-flight counters and the session fields need no
 lock; the only awaits that matter are the control-plane call and the token refresh.
@@ -90,6 +90,8 @@ class Route:
     target: str  # under /api/v1, with the same placeholders
     query: tuple[QueryParam, ...] = ()
     timeout: float = READ_TIMEOUT_SECONDS
+    # Called with the whole request body before anything is sent; raises Problem to refuse (see publish_body_guard).
+    body_guard: Callable[[bytes], None] | None = None
 
     def __post_init__(self) -> None:
         names = _PLACEHOLDER.findall(self.path)
@@ -107,11 +109,33 @@ class Route:
             raise ValueError(f"malformed route {self.method} {self.path}")
 
 
+def publish_body_guard(body: bytes) -> None:
+    """Publish is canary-only until U3m-c (plan decision 1).
+
+    The control plane accepts `rollout.mode = "immediate"` from an admin. Spec D5 puts that behind a fresh
+    sign-in check that this console version does not have, so the body may carry the reviewed draft version
+    and nothing else: a `rollout` key is refused here, and a body of any other shape never reaches the
+    control plane. U3m-c replaces this function with the step-up check."""
+    try:
+        document = json.loads(body.decode("utf-8"), parse_constant=_no_constant)
+    except (ValueError, RecursionError):
+        raise Problem(400, "request_invalid", "The request is not valid.") from None
+    if isinstance(document, dict) and "rollout" in document:
+        raise Problem(403, "step_up_required", "Skipping the canary needs a step-up check, which this console does not have yet.")
+    version = document.get("draft_version") if isinstance(document, dict) else None
+    if not (isinstance(document, dict) and set(document) == {"draft_version"} and type(version) is int and 0 <= version <= BIGINT_MAX):
+        raise Problem(422, "request_invalid", "The request is not valid.")
+
+
+def _no_constant(_: str) -> None:
+    raise ValueError  # NaN and Infinity are not JSON
+
+
 PAGING = (QueryParam("before", "int"), QueryParam("limit", "limit"))
 SET = "/sets/{set}"
 CP_SET = "/deployment-sets/{set}"
 
-# Phase a (read-only). U3m-b and U3m-c append their entries here.
+# Phase a (read-only), then phase b (U3m-b): create a set, read and write the draft, validate, publish. U3m-c appends its entries here.
 ALLOW_LIST: tuple[Route, ...] = (
     Route("GET", "/me", "/me"),
     Route("GET", "/sets", "/deployment-sets"),
@@ -128,6 +152,11 @@ ALLOW_LIST: tuple[Route, ...] = (
         (QueryParam("set_id", "uuid"), QueryParam("action", "text", 64), QueryParam("actor", "text", 255),
          QueryParam("result", "text", 16), QueryParam("before", "int"), QueryParam("limit", "limit")),
     ),
+    Route("POST", "/sets", "/deployment-sets", timeout=WRITE_TIMEOUT_SECONDS),
+    Route("GET", SET + "/draft", CP_SET + "/draft"),
+    Route("PUT", SET + "/draft", CP_SET + "/draft", timeout=WRITE_TIMEOUT_SECONDS),
+    Route("POST", SET + "/draft/validate", CP_SET + "/draft/validate", timeout=WRITE_TIMEOUT_SECONDS),
+    Route("POST", SET + "/publish", CP_SET + "/publish", timeout=WRITE_TIMEOUT_SECONDS, body_guard=publish_body_guard),
 )
 
 
@@ -291,6 +320,8 @@ class ControlPlane:
         try:
             body = await self._read_body(request) if route.method in BODY_METHODS else None
             if body is not None:
+                if route.body_guard is not None:
+                    route.body_guard(body)
                 headers["Content-Type"] = "application/json"
             return await self._call(request, session, route, target, query, headers, body, on_session_end)
         finally:

@@ -28,7 +28,6 @@ ORIGIN = "https://console.example.com"
 SET = "0b0f4a4e-2d63-4c52-9d7e-6a1f0c0e9a11"
 ROLLOUT = "7c2a64f0-0e1c-4c59-8f55-4f6d1c1f2b33"
 POST_ROUTE = Route("POST", "/sets/{set}/echo", "/deployment-sets/{set}/echo", timeout=20.0)
-PUT_ROUTE = Route("PUT", "/sets/{set}/draft", "/deployment-sets/{set}/draft")
 SLOW_GET = Route("GET", "/slow", "/slow", timeout=0.05)
 SLOW_PUT = Route("PUT", "/slow", "/slow", timeout=0.05)
 # A peer that "never answers" in these tests answers after LATE seconds with something no assertion expects, so a
@@ -98,7 +97,7 @@ def build_stack(
 
 @pytest.fixture
 def stack(idp: FakeIdp, clock: FakeClock) -> Iterator[Stack]:
-    with build_stack(idp, clock, routes=(*ALLOW_LIST, POST_ROUTE, PUT_ROUTE)) as built:
+    with build_stack(idp, clock, routes=(*ALLOW_LIST, POST_ROUTE)) as built:
         built.cp.script_real_shapes(SET, ROLLOUT)
         yield built
 
@@ -106,7 +105,7 @@ def stack(idp: FakeIdp, clock: FakeClock) -> Iterator[Stack]:
 @pytest.fixture
 def bare(idp: FakeIdp, clock: FakeClock) -> Iterator[Stack]:
     """The forwarder without the security middleware: what it enforces on its own."""
-    with build_stack(idp, clock, routes=(*ALLOW_LIST, POST_ROUTE, PUT_ROUTE), security=False) as built:
+    with build_stack(idp, clock, routes=(*ALLOW_LIST, POST_ROUTE), security=False) as built:
         built.cp.script_real_shapes(SET, ROLLOUT)
         yield built
 
@@ -185,16 +184,26 @@ def test_every_get_route_forwards_with_the_users_token(stack: Stack, browser: st
     assert call.headers["host"] == "control.internal:8470" and call.body == b""
 
 
-def test_the_ten_phase_a_routes_are_exactly_these() -> None:
-    assert [(r.method, r.path, r.target) for r in ALLOW_LIST] == [
-        ("GET", "/me", "/me"), ("GET", "/sets", "/deployment-sets"), ("GET", "/sets/{set}", "/deployment-sets/{set}"),
-        ("GET", "/sets/{set}/revisions", "/deployment-sets/{set}/revisions"),
-        ("GET", "/sets/{set}/revisions/{generation}", "/deployment-sets/{set}/revisions/{generation}"),
-        ("GET", "/sets/{set}/rollouts", "/deployment-sets/{set}/rollouts"),
-        ("GET", "/sets/{set}/rollouts/{rollout}", "/deployment-sets/{set}/rollouts/{rollout}"),
-        ("GET", "/sets/{set}/policy", "/deployment-sets/{set}/policy"),
-        ("GET", "/sets/{set}/nodes", "/deployment-sets/{set}/nodes"), ("GET", "/audit", "/audit"),
-    ]
+PHASE_A = [
+    ("GET", "/me", "/me"), ("GET", "/sets", "/deployment-sets"), ("GET", "/sets/{set}", "/deployment-sets/{set}"),
+    ("GET", "/sets/{set}/revisions", "/deployment-sets/{set}/revisions"),
+    ("GET", "/sets/{set}/revisions/{generation}", "/deployment-sets/{set}/revisions/{generation}"),
+    ("GET", "/sets/{set}/rollouts", "/deployment-sets/{set}/rollouts"),
+    ("GET", "/sets/{set}/rollouts/{rollout}", "/deployment-sets/{set}/rollouts/{rollout}"),
+    ("GET", "/sets/{set}/policy", "/deployment-sets/{set}/policy"),
+    ("GET", "/sets/{set}/nodes", "/deployment-sets/{set}/nodes"), ("GET", "/audit", "/audit"),
+]
+PHASE_B = [
+    ("POST", "/sets", "/deployment-sets"),
+    ("GET", "/sets/{set}/draft", "/deployment-sets/{set}/draft"),
+    ("PUT", "/sets/{set}/draft", "/deployment-sets/{set}/draft"),
+    ("POST", "/sets/{set}/draft/validate", "/deployment-sets/{set}/draft/validate"),
+    ("POST", "/sets/{set}/publish", "/deployment-sets/{set}/publish"),
+]
+
+
+def test_the_phase_a_and_phase_b_routes_are_exactly_these() -> None:
+    assert [(r.method, r.path, r.target) for r in ALLOW_LIST] == PHASE_A + PHASE_B
     queries = {r.path: [(q.name, q.kind, q.max_len, q.maximum) for q in r.query] for r in ALLOW_LIST if r.query}
     paging = [("before", "int", 0, 200), ("limit", "limit", 0, 200)]
     assert queries == {
@@ -202,7 +211,7 @@ def test_the_ten_phase_a_routes_are_exactly_these() -> None:
         "/sets/{set}/nodes": [("after", "node", 0, 200), ("limit", "limit", 0, 500)],  # nodes.py PAGE_MAX = 500
         "/audit": [("set_id", "uuid", 0, 200), ("action", "text", 64, 200), ("actor", "text", 255, 200), ("result", "text", 16, 200),
                    ("before", "int", 0, 200), ("limit", "limit", 0, 200)],
-    }
+    }  # no phase b route takes a query parameter: the draft, validate, publish and create calls are addressed by path alone
 
 
 def test_real_control_plane_answers_pass_through_with_their_etags(stack: Stack) -> None:
@@ -216,7 +225,7 @@ def test_real_control_plane_answers_pass_through_with_their_etags(stack: Stack) 
 
 
 NOT_FOUND = [
-    ("GET", "/nothing"), ("GET", ""), ("GET", "/"), ("GET", "//sets"), ("GET", "/sets/"), ("GET", "/sets//revisions"), ("GET", f"/sets/{SET}/draft"),
+    ("GET", "/nothing"), ("GET", ""), ("GET", "/"), ("GET", "//sets"), ("GET", "/sets/"), ("GET", "/sets//revisions"),
     ("GET", f"/sets/{SET}/extra"), ("GET", f"/sets/{SET}/revisions/1/extra"), ("GET", f"/sets/{SET}/revisions/"),
     ("GET", f"/sets/%2e%2e/{SET}"), ("GET", f"/sets/{SET}%2f..%2fme"), ("GET", f"/sets/{SET}/%2e%2e/me"),
     ("GET", "/sets/not-a-uuid"), ("GET", f"/sets/{SET.upper()}"), ("GET", f"/sets/{SET.replace('-', '')}"), ("GET", f"/sets/{SET}x"),
@@ -230,7 +239,7 @@ NOT_FOUND = [
     ("GET", f"/sets/{SET}/revisions/latest"), ("GET", f"/sets/{SET}/rollouts/not-a-uuid"), ("GET", f"/sets/{SET}/rollouts/{ROLLOUT}x"),
     ("GET", f"/sets/{SET}/rollouts/{ROLLOUT.upper()}"), ("GET", "/node-identities"), ("GET", "/role-assignments"), ("GET", "/health/ready"),
     ("GET", "/me/"), ("GET", "/me%2f"), ("GET", "/ME"), ("GET", f"/Sets/{SET}"),
-    ("POST", "/sets"), ("PUT", f"/sets/{SET}/policy"), ("POST", f"/sets/{SET}/publish"), ("POST", f"/sets/{SET}/rollback"),
+    ("PUT", "/sets"), ("PUT", f"/sets/{SET}/policy"), ("PUT", f"/sets/{SET}/publish"), ("POST", f"/sets/{SET}/rollback"),
     ("POST", f"/sets/{SET}/rollouts/{ROLLOUT}/promote"), ("POST", f"/sets/{SET}/rollouts/{ROLLOUT}/halt"), ("DELETE", f"/sets/{SET}"),
     ("PATCH", f"/sets/{SET}"), ("DELETE", "/me"), ("POST", "/me"), ("HEAD", "/me"), ("POST", f"/sets/{SET}/nodes"), ("POST", "/audit"),
 ]
@@ -326,10 +335,14 @@ def test_a_malformed_route_is_refused_when_it_is_built(args: tuple[str, str, str
 
 
 def test_route_table_is_well_formed() -> None:
-    assert all(route.method == "GET" for route in ALLOW_LIST)
     assert len({(r.method, r.path) for r in ALLOW_LIST}) == len(ALLOW_LIST)
     assert all(isinstance(q, QueryParam) for route in ALLOW_LIST for q in route.query)
-    assert all(route.timeout == forward.READ_TIMEOUT_SECONDS for route in ALLOW_LIST)
+    writes = {("POST", "/sets"), ("PUT", "/sets/{set}/draft"), ("POST", "/sets/{set}/draft/validate"), ("POST", "/sets/{set}/publish")}
+    assert {(r.method, r.path) for r in ALLOW_LIST if r.method != "GET"} == writes  # every other row is a read
+    for route in ALLOW_LIST:  # 10 s for reads, 20 s for every write (plan decision 2)
+        expected = forward.WRITE_TIMEOUT_SECONDS if (route.method, route.path) in writes else forward.READ_TIMEOUT_SECONDS
+        assert route.timeout == expected, (route.method, route.path)
+    assert [r.path for r in ALLOW_LIST if r.body_guard is not None] == ["/sets/{set}/publish"]
 
 
 def test_the_limits_are_the_spec_numbers() -> None:
@@ -725,7 +738,7 @@ def test_a_mutation_that_cannot_reach_the_control_plane_is_not_retried(idp: Fake
         seen.append(request.method)
         raise httpx2.ConnectError("refused")
 
-    with build_stack(idp, clock, routes=(*ALLOW_LIST, PUT_ROUTE), transport=httpx2.MockTransport(refuse)) as stack:
+    with build_stack(idp, clock, routes=ALLOW_LIST, transport=httpx2.MockTransport(refuse)) as stack:
         assert stack.client.put(f"/api/managed/sets/{SET}/draft", content=b"{}", headers=HEADERS).status_code == 502
         assert stack.client.get("/api/managed/me").status_code == 502
     assert seen == ["PUT", "GET"]
@@ -1068,3 +1081,147 @@ def test_reachable_is_false_when_the_connection_fails_or_hangs(idp: FakeIdp, clo
     for handler in (refuse, hang):
         with build_stack(idp, clock, transport=httpx2.MockTransport(handler)) as stack:
             assert asyncio.run(stack.plane.reachable()) is False
+
+
+# --- phase b: the mutating routes of U3m-b, exercised as the real routes ---------------------------
+
+WRITE_ROUTES = [
+    ("POST", "/sets", "/api/v1/deployment-sets", {"name": "search"}),
+    ("PUT", f"/sets/{SET}/draft", f"/api/v1/deployment-sets/{SET}/draft", {"document": {"kind": "GatewayConfig"}}),
+    ("POST", f"/sets/{SET}/draft/validate", f"/api/v1/deployment-sets/{SET}/draft/validate", {}),
+    ("POST", f"/sets/{SET}/publish", f"/api/v1/deployment-sets/{SET}/publish", {"draft_version": 4}),
+]
+
+
+@pytest.mark.parametrize("method, browser, target, body", WRITE_ROUTES)
+def test_phase_b_mutations_forward_body_and_if_match_and_nothing_else(stack: Stack, method: str, browser: str, target: str, body: dict) -> None:
+    stack.cp.on_call(method, target, lambda call: (201 if method == "POST" else 200, {"echo": call.json()}, {"ETag": '"6"', "Location": "/x", "Set-Cookie": "a=1"}))
+    response = stack.client.request(
+        method, "/api/managed" + browser, content=json.dumps(body),
+        headers={**HEADERS, "If-Match": '"5"', "Cookie": "c=1", "X-Evil": "1", "Idempotency-Key": "k", "Authorization": "browser-value"},
+    )
+    assert response.status_code == (201 if method == "POST" else 200) and response.json() == {"echo": body}
+    assert response.headers["etag"] == '"6"' and "location" not in response.headers and "set-cookie" not in response.headers
+    (call,) = stack.cp.calls
+    assert (call.method, call.path, call.query) == (method, target, "")
+    assert call.headers["authorization"] == f"Bearer {stack.session.access_token}"
+    assert call.headers["if-match"] == '"5"' and call.headers["content-type"] == "application/json"
+    assert call.headers.keys() <= FORWARDED_BY_HTTP_CLIENT | {"if-match", "content-type", "content-length"}
+    assert call.json() == body
+
+
+def test_the_draft_is_read_with_the_users_token_and_its_etag_comes_back(stack: Stack) -> None:
+    target = f"/api/v1/deployment-sets/{SET}/draft"
+    stack.cp.on("GET", target, 200, {"version": 4, "document": None, "validation": None}, {"ETag": '"4"'})
+    response = stack.client.get(f"/api/managed/sets/{SET}/draft")
+    assert response.status_code == 200 and response.headers["etag"] == '"4"' and response.json()["document"] is None
+    (call,) = stack.cp.calls
+    assert call.method == "GET" and call.body == b"" and "if-match" not in call.headers
+
+
+@pytest.mark.parametrize("method, browser, target, body", WRITE_ROUTES)
+def test_phase_b_problems_keep_status_code_and_etag(stack: Stack, method: str, browser: str, target: str, body: dict) -> None:
+    stack.cp.on(method, target, 412, {"code": "version_conflict", "status": 412, "title": "The draft changed.", "request_id": "cp-req-9"}, {"ETag": '"7"'})
+    response = stack.client.request(method, "/api/managed" + browser, content=json.dumps(body), headers={**HEADERS, "If-Match": '"5"'})
+    assert response.status_code == 412 and response.json()["code"] == "version_conflict" and response.json()["request_id"] == "cp-req-9"
+    assert response.headers["etag"] == '"7"' and response.headers["content-type"] == "application/problem+json"
+
+
+@pytest.mark.parametrize("method, browser, body", [(m, b, body) for m, b, _, body in WRITE_ROUTES])
+def test_phase_b_mutations_are_never_retried_after_a_401(stack: Stack, method: str, browser: str, body: dict) -> None:
+    stack.cp.accepted_token = "some-other-token"  # every call answers 401 invalid_token
+    response = stack.client.request(method, "/api/managed" + browser, content=json.dumps(body), headers={**HEADERS, "If-Match": '"5"'})
+    assert response.status_code == 401 and response.json()["code"] == "session_expired"
+    assert len(stack.cp.calls) == 1  # one attempt, no replay of a write
+
+
+@pytest.mark.parametrize("method, browser, body", [(m, b, body) for m, b, _, body in WRITE_ROUTES])
+def test_a_phase_b_mutation_the_control_plane_never_answers_is_504_and_is_not_repeated(idp: FakeIdp, clock: FakeClock, method: str, browser: str, body: dict) -> None:
+    """The outcome of such a write is unknown to the browser; the console says only that nothing came back, and never asks again."""
+    seen: list[str] = []
+
+    async def never(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request.method)
+        await asyncio.sleep(LATE)
+        return httpx2.Response(200, json={})
+
+    fast = tuple(replace(route, timeout=0.05) if route.method != "GET" else route for route in ALLOW_LIST)
+    with build_stack(idp, clock, routes=fast, transport=httpx2.MockTransport(never)) as built:
+        response = built.client.request(method, "/api/managed" + browser, content=json.dumps(body), headers={**HEADERS, "If-Match": '"5"'})
+        assert response.status_code == 504 and code_of(response) == "control_plane_timeout"
+    assert seen == [method]
+
+
+@pytest.mark.parametrize("method, browser, body", [(m, b, body) for m, b, _, body in WRITE_ROUTES])
+def test_phase_b_mutations_need_a_json_body_within_the_cap(stack: Stack, method: str, browser: str, body: dict) -> None:
+    refused = stack.client.request(method, "/api/managed" + browser, content=b"x", headers={**HEADERS, "Content-Type": "text/plain"})
+    assert refused.status_code == 415 and refused.json()["code"] == "request_invalid"
+    big = stack.client.request(method, "/api/managed" + browser, content=b'{"document":"' + b"x" * (4 * 1024 * 1024) + b'"}', headers=HEADERS)
+    assert big.status_code == 413 and big.json()["code"] == "request_invalid"
+    assert stack.cp.calls == []
+
+
+@pytest.mark.parametrize("path", ["/sets/not-a-uuid/draft", "/sets/not-a-uuid/draft/validate", "/sets/not-a-uuid/publish", f"/sets/{SET}/draft/", f"/sets/{SET}/publish/", f"/sets/{SET}/draft/validate/x"])
+@pytest.mark.parametrize("method", ["GET", "PUT", "POST", "DELETE", "PATCH"])
+def test_malformed_phase_b_paths_are_404_and_never_reach_the_control_plane(stack: Stack, path: str, method: str) -> None:
+    response = stack.client.request(method, "/api/managed" + path, content=b"{}", headers=HEADERS)
+    assert response.status_code == 404 and response.json()["code"] == "not_found"
+    assert stack.cp.calls == []
+
+
+@pytest.mark.parametrize("method, path", [("DELETE", f"/sets/{SET}/draft"), ("GET", f"/sets/{SET}/publish"), ("PUT", f"/sets/{SET}/publish"),
+                                          ("GET", f"/sets/{SET}/draft/validate"), ("PUT", "/sets"), ("DELETE", "/sets"), ("POST", f"/sets/{SET}")])
+def test_the_other_methods_of_the_phase_b_paths_are_404(stack: Stack, method: str, path: str) -> None:
+    response = stack.client.request(method, "/api/managed" + path, content=b"{}", headers=HEADERS)
+    assert response.status_code == 404 and stack.cp.calls == []
+
+
+@pytest.mark.parametrize("query", ["limit=5", "x=1", "before=1"])
+def test_the_phase_b_routes_take_no_query(stack: Stack, query: str) -> None:
+    for method, browser, _, body in WRITE_ROUTES:
+        response = stack.client.request(method, f"/api/managed{browser}?{query}", content=json.dumps(body), headers=HEADERS)
+        assert response.status_code == 400 and response.json()["code"] == "request_invalid"
+    assert stack.cp.calls == []
+
+
+# --- the publish body guard (plan decision 1) -----------------------------------------------------
+
+
+@pytest.mark.parametrize("body", [{"draft_version": 0}, {"draft_version": 7}, {"draft_version": 2**62}])
+def test_publish_forwards_a_body_that_is_only_the_reviewed_draft_version(stack: Stack, body: dict) -> None:
+    stack.cp.on("POST", f"/api/v1/deployment-sets/{SET}/publish", 201, {"generation": 5})
+    response = stack.client.post(f"/api/managed/sets/{SET}/publish", content=json.dumps(body), headers={**HEADERS, "If-Match": '"4"'})
+    assert response.status_code == 201 and stack.cp.calls[0].json() == body
+
+
+@pytest.mark.parametrize("body", [
+    {"draft_version": 1, "rollout": {"mode": "immediate"}}, {"draft_version": 1, "rollout": {"mode": "canary"}},
+    {"draft_version": 1, "rollout": None}, {"rollout": {"mode": "immediate"}}, {"draft_version": 1, "roll\u006fut": {}},
+])
+def test_publish_refuses_any_rollout_option_until_step_up_exists(stack: Stack, body: dict) -> None:
+    response = stack.client.post(f"/api/managed/sets/{SET}/publish", content=json.dumps(body), headers={**HEADERS, "If-Match": '"4"'})
+    assert response.status_code == 403 and response.json()["code"] == "step_up_required"
+    assert stack.cp.calls == []
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"draft_version": -1}', b'{"draft_version": 1.5}', b'{"draft_version": "1"}', b'{"draft_version": true}', b'{"draft_version": null}',
+    b"{}", b'{"draft_version": 1, "extra": 1}', b"[]", b'"x"', b"3", b"null",
+])
+def test_publish_refuses_a_body_that_is_not_exactly_the_draft_version(stack: Stack, raw: bytes) -> None:
+    response = stack.client.post(f"/api/managed/sets/{SET}/publish", content=raw, headers={**HEADERS, "If-Match": '"4"'})
+    assert response.status_code == 422 and response.json()["code"] == "request_invalid"
+    assert stack.cp.calls == []
+
+
+@pytest.mark.parametrize("raw", [b"", b"{", b"\xff\xfe{}", b'{"draft_version": NaN}', b'{"draft_version": 1}{"x": 1}'])
+def test_publish_refuses_a_body_that_is_not_one_json_document(stack: Stack, raw: bytes) -> None:
+    response = stack.client.post(f"/api/managed/sets/{SET}/publish", content=raw, headers={**HEADERS, "If-Match": '"4"'})
+    assert response.status_code == 400 and response.json()["code"] == "request_invalid"
+    assert stack.cp.calls == []
+
+
+def test_a_refusal_by_the_guard_gives_its_slot_back(stack: Stack) -> None:
+    for _ in range(forward.PER_SESSION_LIMIT + 2):
+        stack.client.post(f"/api/managed/sets/{SET}/publish", content=b'{"rollout": {}}', headers=HEADERS)
+    assert stack.session.in_flight == 0 and stack.plane._in_flight == 0  # noqa: SLF001

@@ -603,6 +603,54 @@ def test_a_managed_mutation_needs_the_session_csrf_token(console: Console) -> No
     assert "x-csrf-token" not in call.headers and "origin" not in call.headers and "cookie" not in call.headers
 
 
+REAL_WRITES = [
+    ("POST", "/api/managed/sets", {"name": "search"}),
+    ("PUT", f"/api/managed/sets/{SET}/draft", {"document": {}}),
+    ("POST", f"/api/managed/sets/{SET}/draft/validate", {}),
+    ("POST", f"/api/managed/sets/{SET}/publish", {"draft_version": 1}),
+]
+
+
+@pytest.mark.parametrize("method, url, body", REAL_WRITES)
+def test_every_phase_b_write_needs_the_whole_csrf_set(console: Console, method: str, url: str, body: dict) -> None:
+    console.sign_in()
+    token = console.session()["csrf_token"]
+    good = {"Origin": ORIGIN, "X-ZAAF-Console": "1", "Content-Type": "application/json", "X-CSRF-Token": token, "If-Match": '"1"'}
+    refusals = {
+        "no csrf token": ({k: v for k, v in good.items() if k != "X-CSRF-Token"}, "csrf_invalid"),
+        "wrong csrf token": ({**good, "X-CSRF-Token": token[:-1] + ("a" if token[-1] != "a" else "b")}, "csrf_invalid"),
+        "no console header": ({k: v for k, v in good.items() if k != "X-ZAAF-Console"}, "csrf_invalid"),
+        "no origin": ({k: v for k, v in good.items() if k != "Origin"}, "forbidden_origin"),
+        "other origin": ({**good, "Origin": "https://evil.example.com"}, "forbidden_origin"),
+        "cross-site fetch": ({**good, "Sec-Fetch-Site": "cross-site"}, "forbidden_origin"),
+    }
+    console.cp.script_real_shapes(SET, "7c2a64f0-0e1c-4c59-8f55-4f6d1c1f2b33")
+    for name, (headers, code) in refusals.items():
+        response = console.client.request(method, url, content=json.dumps(body), headers=headers)
+        assert response.status_code == 403 and response.json()["code"] == code, name
+    assert console.cp.calls == []  # none of the refusals reached the control plane
+    console.cp.on(method, url.removeprefix("/api/managed").replace("/sets", "/api/v1/deployment-sets", 1), 200, {"ok": True})
+    ok = console.client.request(method, url, content=json.dumps(body), headers=good)
+    assert ok.status_code == 200 and len(console.cp.calls) == 1
+
+
+@pytest.mark.parametrize("method, url, body", REAL_WRITES)
+def test_a_phase_b_write_without_a_session_is_401_and_reaches_nothing(console: Console, method: str, url: str, body: dict) -> None:
+    response = console.client.request(method, url, content=json.dumps(body), headers={"Origin": ORIGIN, "X-ZAAF-Console": "1", "Content-Type": "application/json", "X-CSRF-Token": "x"})
+    assert response.status_code == 401 and response.json()["code"] == "unauthenticated" and console.cp.calls == []
+
+
+def test_the_publish_guard_refusal_is_logged_with_its_code_and_without_the_body(console: Console, capfd: pytest.CaptureFixture[str]) -> None:
+    console.sign_in()
+    headers = console.mutation_headers()
+    capfd.readouterr()
+    console.client.post(f"/api/managed/sets/{SET}/publish", content=b'{"draft_version": 1, "rollout": {"mode": "immediate"}}', headers={**headers, "If-Match": '"1"'})
+    lines = [json.loads(line) for line in capfd.readouterr().err.splitlines() if line.startswith("{")]
+    request = [line for line in lines if line.get("event") == "request" and line.get("code") == "step_up_required"]
+    assert len(request) == 1 and request[0]["status"] == 403 and request[0]["route"].endswith("{path:path}")
+    assert "immediate" not in json.dumps(lines)
+
+
 @pytest.mark.parametrize("method", ["HEAD", "DELETE", "PATCH", "TRACE"])
 def test_every_method_reaches_the_forwarder_which_answers_404(console: Console, method: str) -> None:
     """Not Starlette's 405: the allow-list is the only judge of what exists under /api/managed."""
