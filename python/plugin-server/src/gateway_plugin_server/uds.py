@@ -90,3 +90,49 @@ def prepare_socket_path(path: str) -> None:
         os.unlink(name, dir_fd=directory)
     finally:
         os.close(directory)
+
+
+def verify_socket(path: str) -> None:
+    """The socket the server just created is a socket, mode 0660 and owned by this user.
+
+    `lstat` is used so a link swapped in at `path` is reported, not followed.
+    """
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise SocketError(f"the socket cannot be checked ({error.strerror})") from error
+    if not stat.S_ISSOCK(info.st_mode):
+        raise SocketError("the created file is not a socket")
+    if stat.S_IMODE(info.st_mode) != SOCKET_MODE:
+        raise SocketError(f"the socket mode is {stat.S_IMODE(info.st_mode):04o}, not {SOCKET_MODE:04o}")
+    if info.st_uid != os.geteuid():
+        raise SocketError("the socket is not owned by the server's user")
+
+
+def bind(server: grpc.aio.Server, path: str) -> None:
+    """Binds `server` to `path` under `umask 0117`, so the socket never exists with wider rights.
+
+    The umask belongs to the whole process: call this at start, before other threads
+    create files. It is restored before this returns, whatever happens. The created
+    file is then verified.
+    """
+    previous = os.umask(SOCKET_UMASK)
+    try:
+        bound = server.add_insecure_port("unix:" + path)
+    except RuntimeError as error:  # grpc reports a failed bind this way
+        raise SocketError("the socket cannot be bound") from error
+    finally:
+        os.umask(previous)
+    if bound == 0:
+        raise SocketError("the socket cannot be bound")
+    verify_socket(path)
+
+
+def remove_socket(path: str) -> None:
+    """Removes the server's own socket on a clean stop; anything else at `path` is left alone."""
+    try:
+        info = os.lstat(path)
+        if stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid():
+            os.unlink(path)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
