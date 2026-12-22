@@ -5,6 +5,11 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('./i18n/managed', () => {
   throw new Error('the managed words must not be loaded by the start-up code');
 });
+// The managed publish and draft copy is managed words too (write-problem sentences, held-draft and publish text);
+// the local console's banners, which every console loads, must not import it.
+vi.mock('./i18n/managedPublish', () => {
+  throw new Error('the managed publish words must not be loaded by the start-up code');
+});
 
 describe('start-up code', () => {
   it('does not import the managed words', async () => {

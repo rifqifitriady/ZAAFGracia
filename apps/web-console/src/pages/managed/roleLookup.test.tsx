@@ -55,8 +55,12 @@ describe('set overview with a polled set answer that is not a set', () => {
     const api = fakeManagedApi({ getSet: async () => answer as never });
     renderManaged('/sets/payments/', api);
     expect(await screen.findByRole('heading', { name: 'payments' })).toBeInTheDocument();
-    await vi.waitFor(() => expect(api.getSet).toHaveBeenCalled());
-    await vi.waitFor(() => expect(api.listNodes).toHaveBeenCalled());
+    // The polled answers set state; waiting for them inside act keeps those updates from landing outside it,
+    // which React reports through console.error only when the machine is slow enough for them to arrive late.
+    await act(async () => {
+      await vi.waitFor(() => expect(api.getSet).toHaveBeenCalled());
+      await vi.waitFor(() => expect(api.listNodes).toHaveBeenCalled());
+    });
     await act(async () => undefined);
     expect(screen.getByText('Draft version').nextElementSibling).toHaveTextContent('3');
     expect(api.listNodes.mock.calls.every((call) => call[0] === SET_ID)).toBe(true);

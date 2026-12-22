@@ -1,17 +1,47 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { publishStrings } from '../i18n/managedPublish';
 import { strings } from '../i18n/strings';
 import { Button } from '../ui/Button';
 import styles from './LocalBanners.module.css';
 import { useLocalSync } from './LocalSync';
+
+/**
+ * "Replace my changes with the starting configuration", asked in two steps. It is mounted only while the conflict
+ * banner shows an unreadable server draft, so its state is gone whenever that banner goes away (Overwrite, a save that
+ * went through) and every conflict starts at the first step; a step left open cannot arm the next conflict.
+ */
+function ReplaceQuestion({ onReplace }: { onReplace: () => void }) {
+  const [confirming, setConfirming] = useState(false);
+  if (!confirming) {
+    return (
+      <Button variant="secondary" onPress={() => setConfirming(true)}>
+        {strings.sync.startFromBase}
+      </Button>
+    );
+  }
+  return (
+    <>
+      <p className={styles.question}>{strings.sync.startFromBaseWarning}</p>
+      <Button
+        variant="secondary"
+        onPress={() => {
+          setConfirming(false);
+          onReplace();
+        }}
+      >
+        {strings.sync.startFromBaseConfirm}
+      </Button>
+      <Button variant="secondary" onPress={() => setConfirming(false)}>
+        {strings.sync.keepMyEdits}
+      </Button>
+    </>
+  );
+}
 
 /** Save conflict, save failure and current Rust validation errors, above every page in local mode. */
 export function LocalBanners() {
   const local = useLocalSync();
   const headingId = useId();
   const [retrying, setRetrying] = useState(false);
-  // Only with an unreadable server draft: the user pressed "Replace my changes ..." and has not confirmed yet.
-  const [confirming, setConfirming] = useState(false);
   // After a banner action: where focus goes once the result is on screen.
   const [settled, setSettled] = useState({ count: 0, ok: false });
   const pressed = useRef<HTMLElement | null>(null);
@@ -54,34 +84,13 @@ export function LocalBanners() {
           </p>
           {resolveError && <p className={styles.failure}>{strings.sync.resolveFailed(resolveError)}</p>}
           {unreadableServerDraft && <p className={styles.failure}>{unreadableServerDraft}</p>}
-          {unreadableServerDraft && confirming && <p>{publishStrings.draft.startFromBaseWarning}</p>}
           <div className={styles.buttons}>
             {!unreadableServerDraft && (
               <Button variant="secondary" isDisabled={resolving} onPress={() => void run(local.reloadServerDraft)}>
                 {strings.sync.reload}
               </Button>
             )}
-            {unreadableServerDraft && !confirming && (
-              <Button variant="secondary" onPress={() => setConfirming(true)}>
-                {publishStrings.draft.startFromBase}
-              </Button>
-            )}
-            {unreadableServerDraft && confirming && (
-              <>
-                <Button
-                  variant="secondary"
-                  onPress={() => {
-                    setConfirming(false);
-                    void run(async () => local.startFromBase());
-                  }}
-                >
-                  {publishStrings.draft.startFromBaseConfirm}
-                </Button>
-                <Button variant="secondary" onPress={() => setConfirming(false)}>
-                  {publishStrings.draft.keepMyEdits}
-                </Button>
-              </>
-            )}
+            {unreadableServerDraft && <ReplaceQuestion onReplace={() => void run(async () => local.startFromBase())} />}
             <Button variant="primary" isDisabled={resolving} onPress={() => void run(local.overwriteServerDraft)}>
               {strings.sync.overwrite}
             </Button>

@@ -465,6 +465,11 @@ export const strings = {
     errorTitle: (message: string) => `The draft could not be saved: ${message}`,
     resolveFailed: (message: string) => `Could not load the server draft: ${message}`,
     retry: 'Retry saving',
+    // The conflict banner when the saved draft cannot be opened, so Reload cannot work (managed console).
+    startFromBase: 'Replace my changes with the starting configuration',
+    startFromBaseWarning: 'Your changes and the draft saved on the server are not kept. The current revision (or the example configuration, before the first publish) is saved in their place.',
+    startFromBaseConfirm: 'Replace and save',
+    keepMyEdits: 'Keep my changes',
   },
 
   validation: {

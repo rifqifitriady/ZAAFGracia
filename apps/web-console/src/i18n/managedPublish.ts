@@ -37,11 +37,6 @@ export const publishStrings = {
         ? 'This deployment set has no draft yet.'
         : 'The saved draft is not shaped like a gateway configuration, so the editors cannot open it.',
     explainUnavailable: 'Explain is not available in the managed console.',
-    /** The conflict banner when the saved draft cannot be opened: Reload cannot work, so this is the other way out. */
-    startFromBase: 'Replace my changes with the starting configuration',
-    startFromBaseWarning: 'Your changes and the draft saved on the server are not kept. The current revision (or the example configuration, before the first publish) is saved in their place.',
-    startFromBaseConfirm: 'Replace and save',
-    keepMyEdits: 'Keep my changes',
   },
   held: {
     title: 'You have unsaved edits from before you signed out',
