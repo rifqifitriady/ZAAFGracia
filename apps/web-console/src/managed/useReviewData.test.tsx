@@ -1,5 +1,5 @@
-import { renderHook, waitFor } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { act, renderHook, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fakeManagedApi, node, nodesResponse, SET_ID } from '../test/fakeManagedApi';
 import { readReview, useReviewData } from './useReviewData';
 
@@ -28,6 +28,23 @@ describe('readReview', () => {
     await expect(readReview(api, SET_ID, {})).resolves.toMatchObject({ canary: { kind: 'unknown' } });
   });
 
+  it('says it could not count when the pages do not agree with each other or the cursor does not advance', async () => {
+    const summary = { ...nodesResponse().summary, registered: 2 };
+    const first = nodesResponse([node('a', { canary: true })], { next_after: 'a', summary });
+    // The second page repeats the cursor it was asked for: the list is not whole, so there is no count.
+    const api = fakeManagedApi({ listNodes: async (_s, paging) => (paging?.after ? nodesResponse([node('b', { canary: true })], { next_after: 'a', summary }) : first) });
+    await expect(readReview(api, SET_ID, {})).resolves.toMatchObject({ canary: { kind: 'unknown' } });
+    expect(api.listNodes).toHaveBeenCalledTimes(2);
+  });
+
+  it('counts the canary nodes of a list read over several pages', async () => {
+    const summary = { ...nodesResponse().summary, registered: 3 };
+    const first = nodesResponse([node('a', { canary: true })], { next_after: 'a', summary });
+    const second = nodesResponse([node('b', { canary: true }), node('c')], { next_after: null, summary });
+    const api = fakeManagedApi({ listNodes: async (_s, paging) => (paging?.after ? second : first) });
+    await expect(readReview(api, SET_ID, {})).resolves.toMatchObject({ canary: { kind: 'known', count: 2 } });
+  });
+
   it('fails when the draft cannot be read (the review is of the draft)', async () => {
     const api = fakeManagedApi({ getDraft: async () => Promise.reject(new Error('nope')) });
     await expect(readReview(api, SET_ID, {})).rejects.toThrow('nope');
@@ -40,12 +57,26 @@ describe('readReview', () => {
 });
 
 describe('useReviewData', () => {
-  it('reads once and again on refresh, and never polls', async () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('reads once, never again on its own, and again on refresh', async () => {
+    vi.useFakeTimers();
     const api = fakeManagedApi();
     const { result } = renderHook(() => useReviewData(api, SET_ID));
-    await waitFor(() => expect(result.current.data).not.toBeNull());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.data).not.toBeNull();
     expect(api.getDraft).toHaveBeenCalledTimes(1);
-    await result.current.refresh();
-    await waitFor(() => expect(api.getDraft).toHaveBeenCalledTimes(2));
+    // Days pass: nothing reads the draft again.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3 * 24 * 60 * 60_000);
+    });
+    expect(api.getDraft).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(api.getDraft).toHaveBeenCalledTimes(2);
   });
 });

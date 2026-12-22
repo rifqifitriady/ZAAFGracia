@@ -56,6 +56,49 @@ describe('publishGate', () => {
     expect(publishGate(input({ saveStatus: 'conflict', liveGeneration: 9 })).reason).toBe('moved');
   });
 
+  it('says the page could not refresh, not that it is still reading, when the first read failed', () => {
+    const gate = publishGate(input({ review: null, stale: true }));
+    expect(gate.canPublish).toBe(false);
+    expect(gate.reason).toBe('stale');
+    expect(gate.text).toMatch(/could not refresh/);
+  });
+
+  it('names no role in the text when the person has none on the set', () => {
+    expect(publishGate(input({ role: null })).text).toMatch(/Your role on this set: none/);
+  });
+
+  it('walks the whole list in order: each reason is hidden behind the one before it', () => {
+    const invalid = draftRead({ validation: { valid: false, validation_scope: 'static', errors: [{ code: 'x', pointer: '', message: 'm' }], checked_at: 't' } });
+    const same = { ...revision(5, { content_sha256: SHA }), document: {} };
+    const everything = input({
+      role: 'viewer',
+      review: snapshot({ draft: draftRead({ version: 0, document: null, content_sha256: null, validation: null }) }),
+      saveStatus: 'conflict',
+      stale: true,
+      liveGeneration: 9,
+      publishing: true,
+    });
+    const steps: [string, Partial<GateInput>][] = [
+      ['role', {}],
+      ['stale', { role: 'publisher' }],
+      ['moved', { stale: false }],
+      ['draft_empty', { liveGeneration: 5 }],
+      ['conflict', { review: snapshot({ draft: invalid, revision: same }) }],
+      ['save_failed', { saveStatus: 'error' }],
+      ['unsaved', { saveStatus: 'pending' }],
+      ['no_changes', { saveStatus: 'saved' }],
+      ['not_validated', { review: snapshot({ draft: draftRead({ validation: null }) }) }],
+      ['invalid', { review: snapshot({ draft: invalid }) }],
+      ['publishing', { review: snapshot() }],
+    ];
+    let current = everything;
+    for (const [reason, change] of steps) {
+      current = { ...current, ...change };
+      expect(publishGate(current).reason).toBe(reason);
+    }
+    expect(publishGate({ ...current, publishing: false }).canPublish).toBe(true);
+  });
+
   it('lets a policy-only change through: the same content with another staleness limit is not "no changes"', () => {
     const review = snapshot({
       revision: { ...revision(5, { content_sha256: SHA, max_stale_seconds: 3600 }), document: {} },

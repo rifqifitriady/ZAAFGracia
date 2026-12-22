@@ -47,8 +47,9 @@ export function publishGate(input: GateInput): PublishGate {
   const { role, review, saveStatus, stale, liveGeneration, publishing } = input;
   const no = (reason: GateReason, text: string): PublishGate => ({ canPublish: false, reason, text });
   if (!allowed(role, 'publish')) return no('role', managedStrings.roles.requires('publisher', role ?? 'none'));
-  if (!review) return no('loading', g.loading);
+  // A failed first read leaves no review and a stale page: that is "could not refresh", not "still reading".
   if (stale) return no('stale', g.stale);
+  if (!review) return no('loading', g.loading);
   if (liveGeneration !== null && liveGeneration > review.set.generation) return no('moved', g.moved(liveGeneration));
   const { draft, revision, policy } = review;
   if (draft.document === null || draft.content_sha256 === null) return no('draft_empty', g.draft_empty);
