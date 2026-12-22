@@ -66,12 +66,16 @@ def _text(value: object, limit: int = _MAX_TEXT) -> str:
     return shown + "..." if len(text) > limit else shown
 
 
+_OWNERSHIP_RULE = "the plugin tree must be owned by root or by the server user and must not be writable by its group or by others"
+
+
 def _check_mode(info: os.stat_result, label: str, plugin: str) -> None:
-    """The owner is root or the user running the server, and nobody else can write."""
+    """The owner is root or the user running the server, and nobody else can write.
+    The message states the rule, so `--check` tells an installer what to fix."""
     if info.st_uid not in (0, os.geteuid()):
-        raise PluginLoadError(plugin, f"{label} is owned by another user")
+        raise PluginLoadError(plugin, f"{label} is owned by another user ({_OWNERSHIP_RULE})")
     if info.st_mode & 0o022:
-        raise PluginLoadError(plugin, f"{label} is writable by its group or by others")
+        raise PluginLoadError(plugin, f"{label} is writable by its group or by others ({_OWNERSHIP_RULE})")
 
 
 def _check_dir(path: str, label: str, plugin: str) -> None:

@@ -109,6 +109,21 @@ def test_a_file_or_directory_others_can_write_is_refused(tmp_path: Path) -> None
     os.chmod(tmp_path, 0o755)
 
 
+def test_an_ownership_refusal_states_the_rule_the_installer_must_meet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = make(tmp_path)
+    os.chmod(directory / "plugin.py", 0o664)
+    with pytest.raises(PluginLoadError) as writable:
+        load_plugin(str(tmp_path), "demo")
+    rule = "must be owned by root or by the server user and must not be writable by its group or by others"
+    assert rule in str(writable.value)
+    os.chmod(directory / "plugin.py", 0o644)
+    monkeypatch.setattr(loader.os, "geteuid", lambda: os.stat(tmp_path).st_uid + 1)
+    if os.stat(tmp_path).st_uid != 0:
+        with pytest.raises(PluginLoadError) as owned:
+            load_plugins(str(tmp_path))
+        assert rule in str(owned.value)
+
+
 def test_a_missing_file_or_a_directory_name_that_differs_from_the_id_is_refused(tmp_path: Path) -> None:
     directory = make(tmp_path)
     (directory / "plugin.py").unlink()
