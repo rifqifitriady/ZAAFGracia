@@ -391,3 +391,19 @@ def test_the_server_serves_again_on_the_same_path_after_a_stop() -> None:
             shutil.rmtree(directory, ignore_errors=True)
 
     run(scenario())
+
+
+def test_a_handler_that_swallows_the_budget_cancel_still_gets_a_deadline_not_a_late_answer() -> None:
+    @before_upstream
+    async def handler(request: Request) -> Continue:
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            pass  # a plugin bug: the SDK tells authors never to do this
+        return Continue([Mutation.set("x-late", "yes")])
+
+    async def scenario() -> None:
+        async with running({"demo": make_plugin(handler)}) as server:
+            await expect_status(server.stub.Execute(execute_request(remaining_timeout_ms=50)), grpc.StatusCode.DEADLINE_EXCEEDED)
+
+    run(scenario())

@@ -139,6 +139,10 @@ class PluginServicer(rpc.PluginServiceServicer):
             else:
                 log.error("handler_error plugin=%s error=%s", request.plugin_id, type(error).__name__, exc_info=error)
                 failure = (grpc.StatusCode.INTERNAL, "plugin failed")
+        else:
+            if timeout.expired():  # the handler swallowed the cancel: its answer came too late to use
+                log.warning("handler_deadline plugin=%s", request.plugin_id)
+                failure = (grpc.StatusCode.DEADLINE_EXCEEDED, "deadline exceeded")
         if failure is not None:
             await context.abort(*failure)
 
