@@ -36,6 +36,7 @@ INHERITED = ("PATH", "LANG", "LC_ALL")
 def server_environment(extra: dict[str, str] | None = None) -> dict[str, str]:
     environment = {name: os.environ[name] for name in INHERITED if name in os.environ}
     environment["PYTHONPATH"] = str(SOURCE)
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"  # no __pycache__ in the checkout, root-owned under sudo
     return {**environment, **(extra or {})}
 
 
@@ -62,30 +63,30 @@ class RealPlugin:
     def __init__(self, max_in_flight: int | None = None, env: dict[str, str] | None = None) -> None:
         # Short, private directory: Unix socket paths are limited to about 100 bytes.
         self.directory = tempfile.mkdtemp(prefix="zaaf-rp-", dir="/tmp")
-        root = Path(self.directory)
-        self.socket = str(root / "enrich.sock")
-        plugins = root / "plugins"
-        plugins.mkdir()
-        os.chmod(plugins, 0o755)
-        for source in PLUGIN_SOURCES:
-            _install_plugin(source, plugins / source.name)
-        self._control = root / "control.json"
-        self._events = root / "events.jsonl"
-        self._events.touch()
-        self.control(mode="ok")
-        settings = {"socket_path": self.socket, "plugin_dir": str(plugins)}
-        if max_in_flight:
-            settings["max_in_flight"] = max_in_flight
-        self._config = root / "server.json"
-        self._config.write_text(json.dumps(settings))
-        self._env = server_environment(env)
-        self._log_path = root / "server.log"
         self._seen = 0
         self.proc: subprocess.Popen | None = None
         try:
+            root = Path(self.directory)
+            self.socket = str(root / "enrich.sock")
+            plugins = root / "plugins"
+            plugins.mkdir()
+            os.chmod(plugins, 0o755)
+            for source in PLUGIN_SOURCES:
+                _install_plugin(source, plugins / source.name)
+            self._control = root / "control.json"
+            self._events = root / "events.jsonl"
+            self._events.touch()
+            self.control(mode="ok")
+            settings = {"socket_path": self.socket, "plugin_dir": str(plugins)}
+            if max_in_flight:
+                settings["max_in_flight"] = max_in_flight
+            self._config = root / "server.json"
+            self._config.write_text(json.dumps(settings))
+            self._env = server_environment(env)
+            self._log_path = root / "server.log"
             self._spawn()
         except BaseException:
-            self.stop()
+            self.stop()  # no directory left behind, whatever step of the setup failed
             raise
 
     @property

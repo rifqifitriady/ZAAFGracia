@@ -89,6 +89,7 @@ def test_the_server_gets_an_allow_listed_environment(monkeypatch):
         "PATH": "/usr/bin",
         "LANG": "C.UTF-8",
         "PYTHONPATH": str(real_plugin_server.SOURCE),
+        "PYTHONDONTWRITEBYTECODE": "1",
         "EXTRA": "1",
     }
 
@@ -144,3 +145,21 @@ def test_events_skips_a_line_the_plugin_is_still_writing(real):
     with path.open("a") as handle:
         handle.write('cute", "n": 2}\n')
     assert [event["n"] for event in real.events()] == [1, 2]
+
+
+def test_a_failing_setup_removes_the_directory(monkeypatch):
+    made = []
+    mkdtemp = real_plugin_server.tempfile.mkdtemp
+
+    def tracking_mkdtemp(*args, **kwargs):
+        made.append(mkdtemp(*args, **kwargs))
+        return made[-1]
+
+    def failing_install(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(real_plugin_server.tempfile, "mkdtemp", tracking_mkdtemp)
+    monkeypatch.setattr(real_plugin_server, "_install_plugin", failing_install)
+    with pytest.raises(OSError):
+        RealPlugin()
+    assert made and not os.path.exists(made[0])

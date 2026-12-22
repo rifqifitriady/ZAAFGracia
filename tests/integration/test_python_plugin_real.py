@@ -114,13 +114,13 @@ def test_a_config_the_plugins_schema_refuses_stops_the_start(echo, port, real, t
 # ---- 2. deadline and cancellation ----------------------------------------------
 def test_a_slow_real_handler_times_out_and_is_cancelled_on_the_server(start_gateway, echo, port, real):
     plugin = real()
-    plugin.control(mode="slow", ms=600)
+    plugin.control(mode="slow", ms=3000)
     gw, _ = serve(start_gateway, echo, port, plugin, [chaos(plugin, deadline_ms=50)])
 
     started = time.monotonic()
     r = get(gw, **{"x-user": "u1"})
     assert r.status_code == 503 and r.json()["code"] == "plugin_timeout", r.text
-    assert time.monotonic() - started < 0.4
+    assert time.monotonic() - started < 2.0  # far under the handler's 3 s, far over the 50 ms deadline
     entry = last_access(gw, lambda e: e.get("plugin") == "failed")
     assert (entry["plugin_id"], entry["plugin_error"]) == ("p", "timeout")
     plugin.wait_event("cancelled", 5)  # the gateway's RST_STREAM reached the handler
@@ -129,13 +129,15 @@ def test_a_slow_real_handler_times_out_and_is_cancelled_on_the_server(start_gate
 
 def test_a_handler_that_blocks_the_event_loop_still_times_out_at_the_gateway(start_gateway, echo, port, real):
     plugin = real()
-    plugin.control(mode="block", ms=400)
+    plugin.control(mode="block", ms=1500)
     gw, _ = serve(start_gateway, echo, port, plugin, [chaos(plugin, deadline_ms=100)])
     started = time.monotonic()
     r = get(gw)
     assert r.status_code == 503 and r.json()["code"] == "plugin_timeout", r.text
-    assert time.monotonic() - started < 0.35
+    assert time.monotonic() - started < 1.0  # the gateway did not wait for the blocked loop (1.5 s)
     assert get(gw, "/plain").status_code == 200
+    plugin.control(mode="ok", mutations=SET_TIER)
+    until(lambda: get(gw).status_code == 200, 15)  # the server is healthy again once the loop is free
 
 
 def test_a_fail_open_binding_is_bypassed_and_the_owned_header_is_stripped(start_gateway, echo, port, real):
@@ -151,7 +153,7 @@ def test_a_fail_open_binding_is_bypassed_and_the_owned_header_is_stripped(start_
 # ---- 3. the server's own limits and errors -------------------------------------
 def test_the_servers_concurrency_limit_is_plugin_overloaded_and_does_not_open_the_circuit(start_gateway, echo, port, real):
     plugin = real(max_in_flight=1)  # the server admits one call; the gateway's own limits are 8 and 8
-    plugin.control(mode="slow", ms=700)
+    plugin.control(mode="slow", ms=900)  # the held call; the binding deadline is capped at 1000 ms
     gw, _ = serve(start_gateway, echo, port, plugin, [chaos(plugin, deadline_ms=1000)])
     first: dict = {}
     thread = threading.Thread(target=lambda: first.setdefault("r", get(gw)))
@@ -160,6 +162,7 @@ def test_the_servers_concurrency_limit_is_plugin_overloaded_and_does_not_open_th
         plugin.wait_event("execute", 5)
         r = get(gw)
         assert r.status_code == 503 and r.json()["code"] == "plugin_overloaded", r.text
+        assert thread.is_alive()  # the refusal did not wait for the held call
         assert get(gw, "/plain").status_code == 200
     finally:
         thread.join()
@@ -196,7 +199,8 @@ def test_an_answer_the_gateway_refuses_fails_closed_and_leaks_nothing(start_gate
     r = get(gw)
     assert r.status_code == 500 and r.json()["code"] == "plugin_failed", r.text
     assert CANARY not in r.text + gw.log_path.read_text() + gw.metrics() and "evil.example" not in r.text
-    assert last_access(gw, lambda e: e.get("plugin") == "failed")["plugin_error"] == error
+    entry = last_access(gw, lambda e: e.get("plugin") == "failed")
+    assert (entry["plugin_error"], entry["backend_id"]) == (error, None)  # the upstream was never called
 
 
 def test_a_reject_is_answered_only_when_the_binding_allows_it(start_gateway, echo, port, real):
