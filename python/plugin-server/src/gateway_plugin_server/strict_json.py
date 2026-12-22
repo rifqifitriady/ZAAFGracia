@@ -4,6 +4,7 @@ plugin manifests), so both refuse the same things the gateway's own parser refus
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 
@@ -44,3 +45,32 @@ def loads_strict(data: bytes) -> Any:
         raise
     except (ValueError, RecursionError):
         raise JSONDocumentError("not valid JSON") from None
+
+
+# serde_json starts with 128 remaining levels and fails when the count reaches 0, so the
+# gateway's parser reads a document that nests arrays and objects at most 127 deep.
+MAX_GATEWAY_NESTING = 127
+
+
+def fits_gateway_parser(value: Any, max_depth: int = MAX_GATEWAY_NESTING) -> bool:
+    """True when the gateway's JSON parser (serde_json) can read `value` once it is
+    written out: nesting within `max_depth` (the value itself counts as one level when it
+    is an array or an object) and every number representable as a finite 64-bit float. A
+    Python float that is NaN or infinite, or an integer too large for a float, is not."""
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth > max_depth:
+                return False
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, depth + 1) for child in children)
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                return False
+        elif isinstance(item, int) and not isinstance(item, bool):
+            try:
+                float(item)
+            except OverflowError:
+                return False
+    return True

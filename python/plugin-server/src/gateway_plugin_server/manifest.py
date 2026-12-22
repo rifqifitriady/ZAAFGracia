@@ -9,7 +9,7 @@ from importlib import resources
 from typing import Any
 
 from .schema import check_config_schema, validate_document
-from .strict_json import JSONDocumentError, loads_strict
+from .strict_json import JSONDocumentError, fits_gateway_parser, loads_strict
 
 MAX_MANIFEST_BYTES = 65536
 _MAX_POINTER_CHARS = 96
@@ -56,4 +56,6 @@ def parse_manifest(data: bytes) -> Manifest:
         raise ManifestError(f"manifest.json does not match python-plugin-v1 at {_printable(bad) or '/'}")
     if not check_config_schema(raw["config_schema"]):
         raise ManifestError("manifest.json config_schema uses an unsupported JSON Schema feature")
+    if not fits_gateway_parser(raw["config_schema"]):
+        raise ManifestError("manifest.json config_schema holds a number out of range or nests too deeply")
     return Manifest(id=raw["id"], version=raw["version"], config_schema=raw["config_schema"])

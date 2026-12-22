@@ -152,3 +152,59 @@ def test_a_config_schema_outside_the_subset_is_refused() -> None:
         document["config_schema"] = schema
         with pytest.raises(ManifestError, match="unsupported JSON Schema feature"):
             parse_manifest(encode(document))
+
+
+def nested_enum_schema(depth: int) -> dict:
+    """A config_schema whose own nesting depth (the schema object counts as 1) is `depth`."""
+    member: object = 1
+    for _ in range(depth - 2):
+        member = [member]
+    return {"enum": [member]} if depth > 2 else {"enum": [1]}
+
+
+def depth_of(value: object) -> int:
+    if isinstance(value, dict):
+        return 1 + max((depth_of(v) for v in value.values()), default=0)
+    if isinstance(value, list):
+        return 1 + max((depth_of(v) for v in value), default=0)
+    return 0
+
+
+def test_the_nesting_helper_builds_the_depth_it_claims() -> None:
+    assert depth_of(nested_enum_schema(127)) == 127
+    assert depth_of(nested_enum_schema(128)) == 128
+
+
+def test_nesting_up_to_the_gateway_parser_limit_is_accepted_and_one_more_is_refused() -> None:
+    # serde_json starts with 128 remaining levels and fails when the count reaches 0, so a
+    # document can nest 127 arrays or objects deep; the gateway parses config_schema alone.
+    document = copy.deepcopy(GOOD)
+    document["config_schema"] = nested_enum_schema(127)
+    assert parse_manifest(encode(document)).config_schema == document["config_schema"]
+    document["config_schema"] = nested_enum_schema(128)
+    with pytest.raises(ManifestError, match="out of range or nests too deeply$"):
+        parse_manifest(encode(document))
+
+
+@pytest.mark.parametrize(
+    "schema_text",
+    [
+        '{"minimum": 1e400}',
+        '{"maximum": -1e400}',
+        '{"enum": [1e400]}',
+        '{"enum": [[1, {"a": -1e999}]]}',
+        '{"enum": [' + "9" * 400 + "]}",
+        '{"enum": [-' + "9" * 400 + "]}",
+        '{"minimum": ' + "9" * 400 + "}",
+    ],
+)
+def test_a_number_the_gateway_parser_cannot_read_is_refused(schema_text: str) -> None:
+    text = json.dumps(GOOD).replace(json.dumps(GOOD["config_schema"]), schema_text)
+    assert schema_text in text
+    with pytest.raises(ManifestError, match="out of range or nests too deeply$"):
+        parse_manifest(text.encode())
+
+
+def test_numbers_inside_the_range_are_accepted() -> None:
+    text = json.dumps(GOOD).replace(json.dumps(GOOD["config_schema"]), '{"minimum": 1e300, "enum": [-1.5, 18446744073709551615, 0]}')
+    assert parse_manifest(text.encode()).config_schema["minimum"] == 1e300
