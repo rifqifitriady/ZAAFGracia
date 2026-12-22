@@ -7,12 +7,14 @@ on:
       - "python/plugin-server/**"
       - "python/control-plane/requirements.lock"
       - "contracts/proto/**"
+      - "contracts/config/**"
       - ".github/workflows/plugin-server.yml"
   pull_request:
     paths:
       - "python/plugin-server/**"
       - "python/control-plane/requirements.lock"
       - "contracts/proto/**"
+      - "contracts/config/**"
       - ".github/workflows/plugin-server.yml"
   workflow_dispatch:
 
