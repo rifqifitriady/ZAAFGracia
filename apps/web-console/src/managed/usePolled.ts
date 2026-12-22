@@ -161,22 +161,25 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
         if (latest.current.done?.(data)) finished = true;
       } catch (error) {
         if (!alive || mine !== sequence) return;
-        if (error instanceof Aborted) return;
-        startedKey.current = key;
-        startedSubject.current = subject;
-        if (isSessionEnded(error)) {
-          finished = true;
-          // A tick that found this request out may have armed a timer: nothing is polled after a 401.
-          clearTimeout(timer);
-          setState((s) => (s.key === key ? { ...s, error, loading: false, ended: true } : s));
-          return;
-        }
-        const count = failures + 1;
-        setFailures(count);
-        setState((s) => (s.key === key ? { ...s, error, loading: false, failures: count } : s));
-        if (latest.current.stopOnError?.(error)) {
-          finished = true;
-          return;
+        // A read that ended as cancelled, while this is still the newest request of a mounted hook, is neither an
+        // answer nor a missed poll: nothing is shown or counted, and the next poll is still scheduled below.
+        if (!(error instanceof Aborted)) {
+          startedKey.current = key;
+          startedSubject.current = subject;
+          if (isSessionEnded(error)) {
+            finished = true;
+            // A tick that found this request out may have armed a timer: nothing is polled after a 401.
+            clearTimeout(timer);
+            setState((s) => (s.key === key ? { ...s, error, loading: false, ended: true } : s));
+            return;
+          }
+          const count = failures + 1;
+          setFailures(count);
+          setState((s) => (s.key === key ? { ...s, error, loading: false, failures: count } : s));
+          if (latest.current.stopOnError?.(error)) {
+            finished = true;
+            return;
+          }
         }
       } finally {
         inFlight -= 1;

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { managedStrings } from '../../i18n/managed';
 import styles from '../../managed/Managed.module.css';
-import type { ManagedApi } from '../../managed/ManagedApi';
+import { Aborted, type ManagedApi } from '../../managed/ManagedApi';
 import { ProblemCard, Skeleton, StatusBadge, UpdatedAgo } from '../../managed/ui';
 import { UntrustedText } from '../../managed/untrusted';
 import { useNow } from '../../managed/useNow';
@@ -42,8 +42,11 @@ export function NodesPanel({ api, setId, generation }: { api: ManagedApi; setId:
   const [epoch, setEpoch] = useState(0);
   const listId = `${key}#${epoch}`;
   const latest = useRef(listId);
+  // The Load more that is out: cancelled when the list it belongs to is replaced and when the panel goes away.
+  const moreRead = useRef<AbortController | null>(null);
   useEffect(() => {
     latest.current = listId;
+    return () => moreRead.current?.abort();
   }, [listId]);
   const [more, setMore] = useState<More>(() => noMore(listId));
   const [outcome, setOutcome] = useState<{ id: string; busy: boolean; error: unknown; added: string }>({ id: listId, busy: false, error: null, added: '' });
@@ -68,8 +71,10 @@ export function NodesPanel({ api, setId, generation }: { api: ManagedApi; setId:
     const mine = listId;
     setOutcome({ id: mine, busy: true, error: null, added: '' });
     try {
-      // The user's own read: no poll mark.
-      const page: unknown = await api.listNodes(setId, { after: next, limit: NODES_PAGE });
+      // The user's own read: no poll mark, but a signal.
+      const controller = new AbortController();
+      moreRead.current = controller;
+      const page: unknown = await api.listNodes(setId, { after: next, limit: NODES_PAGE }, { signal: controller.signal });
       if (latest.current !== mine) return;
       const got = readListing(page);
       if (!got) throw new Error('unreadable nodes page');
@@ -80,6 +85,7 @@ export function NodesPanel({ api, setId, generation }: { api: ManagedApi; setId:
       });
       setOutcome({ id: mine, busy: false, error: null, added: managedStrings.common.moreLoaded(got.items.length) });
     } catch (failure) {
+      if (failure instanceof Aborted) return;
       if (latest.current === mine) setOutcome({ id: mine, busy: false, error: failure, added: '' });
     }
   };

@@ -39,8 +39,9 @@ const empty = <T,>(key: string): State<T> => ({ key, items: [], next: null, erro
  * `idOf` removes a row that two overlapping pages both carry. A page that brings the cursor it was asked
  * for (or a larger one) ends the list: a server that repeats itself cannot keep "Load more" alive.
  *
- * Every read here is the user's own (opening the page, Load more, Refresh): `load` is called with the cursor
- * only, and the caller sends no poll mark.
+ * Every read here is the user's own (opening the page, Load more, Refresh): `load` is called with the cursor and
+ * `{ signal }`, and the caller passes that signal on and sends no poll mark. The signal is aborted when the
+ * subject changes, on Refresh and at unmount; a read that ends as `Aborted` is not an error.
  */
 export function usePaged<T>(load: (before: number | undefined, read: Required<Pick<ReadOptions, 'signal'>>) => Promise<Page<T>>, key: string, idOf: (item: T) => string | number, cursorOf?: (page: Page<T>) => number | null): Paged<T> {
   const [state, setState] = useState<State<T>>(() => empty<T>(''));

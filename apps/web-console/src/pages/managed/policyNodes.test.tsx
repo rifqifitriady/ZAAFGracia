@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../../api/client';
+import { Aborted } from '../../managed/ManagedApi';
 import { FLEET_POLL_MS } from '../../managed/useSetFleet';
 import type { FleetNode, NodesResponse, NodesSummary } from '../../managed/types';
 import { fakeManagedApi, node, nodesResponse, policy, rolloutSummary, SET_ID, setSummary, SHA } from '../../test/fakeManagedApi';
@@ -316,7 +317,7 @@ describe('API Gateway page and nodes panel', () => {
     // Every node is shown: nothing is said about "showing" any more.
     expect(screen.queryByText(/^Showing/)).toBeNull();
     expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
-    expect(api.listNodes).toHaveBeenCalledWith(expect.any(String), { after: 'a1', limit: 100 });
+    expect(api.listNodes).toHaveBeenCalledWith(expect.any(String), { after: 'a1', limit: 100 }, { signal: expect.any(AbortSignal) });
   });
 
   it('ends the list when a page brings back the cursor it was asked for', async () => {
@@ -585,9 +586,36 @@ describe('Nodes panel: polling', () => {
     await tick(0);
     const more = panelCalls(api).filter((c) => (c[1] as { after?: string }).after === 'a0');
     expect(more).toHaveLength(1);
-    // Two arguments only: no options, so no poll mark.
-    expect(more[0]).toHaveLength(2);
+    // The options carry the signal and no poll mark.
+    expect(more[0]).toHaveLength(3);
+    expect(more[0]![2]).toEqual({ signal: expect.any(AbortSignal) });
     expect(screen.getByText('b0', { selector: 'code' })).toBeInTheDocument();
+  });
+
+  it('cancels a Load more that is still out when the panel is refreshed or goes away, and shows no error for it', async () => {
+    const signals: AbortSignal[] = [];
+    const api = fakeManagedApi({
+      listNodes: async (_id, paging, read) => {
+        if (!paging?.after || paging.limit !== 100) return answer([node('a0')], { registered: 2 }, { next_after: paging?.limit === 100 ? 'a0' : null });
+        signals.push(read!.signal!);
+        return new Promise<never>((_, reject) => read!.signal!.addEventListener('abort', () => reject(new Aborted())));
+      },
+    });
+    const view = renderManaged(PATH, api);
+    await tick(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await tick(0);
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(false);
+    fireEvent.click(within(screen.getByRole('region', { name: 'Nodes' })).getByRole('button', { name: 'Refresh' }));
+    await tick(0);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await tick(0);
+    expect(signals).toHaveLength(2);
+    view.unmount();
+    expect(signals[1]!.aborted).toBe(true);
   });
 
   it('reads the first page again on Refresh as the user, and drops the pages it had loaded', async () => {
