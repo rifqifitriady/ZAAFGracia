@@ -2,7 +2,7 @@
 
 The Python plugin server is optional. It is a separate process, started by systemd, that runs plugins you write with a small SDK. `gatewayd` calls it over a Unix socket at one point of the request path (before the upstream is chosen), sees only the request headers the route lists, and may add, change or remove only the headers the route says the plugin owns. The gateway process never starts, stops or restarts the plugin server; only systemd does. `gatewayd.service` has `Wants=` and `After=` on the plugin unit, not `Requires=`, so a plugin server that fails does not stop `gatewayd`. If the server is down, the route's `failure_mode` decides what happens (`closed`: the request is answered 503 or 500; `open`: the request goes on without the plugin's headers).
 
-Supported: Ubuntu 24.04 LTS with systemd and `python3` 3.12 or newer with the `venv` module (`sudo apt-get install python3-venv`), amd64 or arm64. A managed node cannot use it yet (see [managed.md](managed.md)); the installer refuses `--with-python-plugins` together with `--managed` until the managed profile (C4d) exists.
+Targeted: Ubuntu 24.04 LTS with systemd and `python3` 3.12 or newer with the `venv` module (`sudo apt-get install python3-venv`), amd64 or arm64. A managed node cannot use it yet (see [managed.md](managed.md)); the installer refuses `--with-python-plugins` together with `--managed` until the managed profile (C4d) exists.
 
 The gateway side of the protocol (limits, socket checks, circuit breaker, events, metrics) is described in [OPERATIONS.md](../OPERATIONS.md). This page covers the plugin server.
 
@@ -104,7 +104,7 @@ The server logs one line and exits 78. A plugin that fails while it is loaded sh
 ERROR gateway_plugin_server plugin_error plugin 'tier': plugin.py failed to load (ValueError at line 12)
 ```
 
-The only texts shown are the module name of an `ImportError`, the message and line of a `SyntaxError`, and the SDK's own message when the handler is not an `async def` (`HandlerError: a before_upstream handler must be an `async def` ...`). To see more, run the plugin's top level code yourself on a development machine. Ownership and mode problems say so (`the plugin tree must be owned by root ... and must not be writable by its group or by others`).
+The texts shown are the module name of an `ImportError`, the message and line of a `SyntaxError` (both cut to printable ASCII; plugin code is trusted, and a plugin that builds such a message from its own data would show that data), and the SDK's own message when the handler is not an `async def` (`HandlerError: a before_upstream handler must be an `async def` ...`). To see more, run the plugin's top level code yourself on a development machine. Ownership and mode problems say so (`the plugin tree must be owned by root ... and must not be writable by its group or by others`).
 
 ## 4. Operate
 
@@ -149,7 +149,7 @@ then `sudo systemctl restart gateway-plugin`. Credentials the plugin needs come 
 
 ## 6. Security notes
 
-- The plugin user is not in group `gateway` and the unit makes `/etc/gateway`, `/var/lib/gateway` and `/run/gateway` inaccessible. The server has no credential of the gateway, the identity key or the control plane. Do not add `gateway-plugin` to the group `gateway` (the installer refuses an existing user that is in it), and do not run the server as root.
+- The plugin user is not in group `gateway` and the unit makes `/etc/gateway` and `/var/lib/gateway` inaccessible (and `/run/gateway` when it exists at the start of the plugin server: the path is listed with a `-` prefix and the plugin unit usually starts before `gatewayd` creates it). The admin socket is protected by its mode and group (0660, group `gateway`, in a 0750 `gateway:gateway` directory) and by the plugin user not being in group `gateway`. The server has no credential of the gateway, the identity key or the control plane. Do not add `gateway-plugin` to the group `gateway` (the installer refuses an existing user that is in it), and do not run the server as root.
 - `gatewayd` joins group `gateway-plugin` to reach the socket (mode 0660, directory 0750). Anyone else in that group can talk to the server: keep it to the gateway user.
 - Plugin code is trusted code. There is no sandbox inside the server. A plugin can read what `gateway-plugin` can read and can use the network only if you open it (section 5). Review plugin code like any code that runs on the host. Keep the plugin tree root-owned and not writable by group or others, so the plugin user cannot rewrite its own code and a restart never loads code someone else could write.
 - The gateway trusts the answer to be well-formed, not correct: a plugin with `allow_reject` can deny every request of its route, and a `failure_mode: open` entry is bypassed by making the plugin fail. An owned header a client sends is removed when the plugin did not answer, but the backend must still treat them as set by the gateway and never use one alone to authorize.

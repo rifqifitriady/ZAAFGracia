@@ -141,9 +141,10 @@ def _handler_of(module: types.ModuleType) -> Handler | int:
 def _describe(error: BaseException, path: str) -> str:
     """What the load error says about a plugin's own exception: its class and the line in
     plugin.py, never the message (plugin code may build it from a file it just read, as
-    `server.describe_failure` assumes too). The text stays only where the interpreter wrote it
-    and no plugin data can be in it: the module name of an ImportError, the message and
-    line of a SyntaxError and the fixed message of the SDK's own `HandlerError`."""
+    `server.describe_failure` assumes too). The text stays only where the interpreter wrote it:
+    the module name of an ImportError, the message and line of a SyntaxError and the fixed
+    message of the SDK's own `HandlerError`. Plugin code is trusted: one that raises these with
+    its own data would show that data (printable ASCII, cut short)."""
     kind = _text(type(error).__name__, 64)
     if isinstance(error, SyntaxError):
         return f"{kind}: {_text(error.msg)} at line {error.lineno}"

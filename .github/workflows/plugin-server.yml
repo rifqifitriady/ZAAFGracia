@@ -9,6 +9,7 @@ on:
       - "deploy/**"
       - "contracts/proto/**"
       - "contracts/config/**"
+      - "examples/standalone/**"
       - ".github/workflows/plugin-server.yml"
   pull_request:
     paths:
@@ -17,6 +18,7 @@ on:
       - "deploy/**"
       - "contracts/proto/**"
       - "contracts/config/**"
+      - "examples/standalone/**"
       - ".github/workflows/plugin-server.yml"
   workflow_dispatch:
 

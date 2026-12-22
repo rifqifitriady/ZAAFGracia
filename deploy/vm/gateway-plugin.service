@@ -62,7 +62,9 @@ RestrictNamespaces=yes
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 # The "-" keeps a missing path from failing the start (226/NAMESPACE): /run/gateway only exists once
-# gatewayd runs, and this unit starts before it.
+# gatewayd runs, and this unit starts before it. So /run/gateway is hidden only when it exists at the start of
+# this unit (a later restart of the plugin server); the admin socket is protected by its mode and group, and by
+# this user not being in group gateway.
 InaccessiblePaths=-/etc/gateway -/var/lib/gateway -/run/gateway
 # An enrichment plugin that needs the network gets the drop-in documented in docs/runbooks/python-plugins.md.
 RestrictAddressFamilies=AF_UNIX
