@@ -28,6 +28,7 @@ export const managedStrings = {
       unreadable: 'The answer about the nodes could not be read, so the state cannot be confirmed.',
       noRollout: 'The newest rollout of this set is not known yet, so the state cannot be confirmed.',
       inconsistent: 'The set, its rollout and its nodes were read at different times. Waiting for the next update.',
+      outOfDate: 'The last read of the control plane failed, so the console cannot say what the nodes run now.',
       partialPage: 'Only some of the nodes are loaded, so the console cannot confirm that every node runs this revision.',
     },
     unpublished: { label: 'Nothing published', detail: () => 'No revision has been published for this deployment set.' },
