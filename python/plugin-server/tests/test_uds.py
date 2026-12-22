@@ -544,3 +544,13 @@ def test_a_probe_that_cannot_tell_stale_from_live_refuses_and_keeps_the_socket(
     with pytest.raises(uds.SocketError, match="cannot be probed"):
         uds.prepare_socket_path(path)
     assert os.path.exists(path)
+
+
+def test_no_error_carries_the_path_in_its_cause(directory: str) -> None:
+    missing = os.path.join(directory, "missing", "secret-name.sock")
+    with pytest.raises(uds.SocketError) as caught:
+        uds.prepare_socket_path(missing)
+    assert caught.value.__cause__ is None
+    with pytest.raises(uds.SocketError) as caught:
+        uds.verify_socket(os.path.join(directory, "secret-name.sock"))
+    assert caught.value.__cause__ is None

@@ -34,8 +34,8 @@ def _open_parent(parent: str) -> int:
         directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
         if error.errno in (errno.ELOOP, errno.ENOTDIR):
-            raise SocketError("the socket directory is not a directory (or is a symbolic link)") from error
-        raise SocketError(f"the socket directory cannot be read ({error.strerror})") from error
+            raise SocketError("the socket directory is not a directory (or is a symbolic link)") from None
+        raise SocketError(f"the socket directory cannot be read ({error.strerror})") from None
     try:
         info = os.fstat(directory)
         if not stat.S_ISDIR(info.st_mode):
@@ -82,7 +82,7 @@ def prepare_socket_path(path: str) -> None:
             pass  # nobody is listening: a stale socket left by a crash
         except OSError as error:
             reason = "timed out" if isinstance(error, TimeoutError) else error.strerror
-            raise SocketError(f"socket_path cannot be probed ({reason})") from error
+            raise SocketError(f"socket_path cannot be probed ({reason})") from None
         else:
             raise SocketError("another process is listening on socket_path")
         finally:
@@ -106,7 +106,7 @@ def verify_socket(path: str) -> None:
     try:
         info = os.lstat(path)
     except OSError as error:
-        raise SocketError(f"the socket cannot be checked ({error.strerror})") from error
+        raise SocketError(f"the socket cannot be checked ({error.strerror})") from None
     if not stat.S_ISSOCK(info.st_mode):
         raise SocketError("the created file is not a socket")
     if stat.S_IMODE(info.st_mode) != SOCKET_MODE:
