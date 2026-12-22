@@ -22,10 +22,16 @@ if [ "$1" = is-enabled ]; then
   [ "${STUB_MANAGED_ENABLED:-0}" = 1 ]
   exit $?
 fi
+if [ "$1" = restart ] && [ "$2" = "${STUB_RESTART_FAIL:-}" ]; then
+  exit 1
+fi
 exit 0
 STUB
 cat >"$sb/stubs/runuser" <<'STUB'
 #!/bin/sh
+if [ "${STUB_NO_PY_EXEC:-0}" = 1 ] && [ "$2" = gateway-plugin ]; then
+  case "$4" in */python3) exit 126 ;; esac
+fi
 shift 3 # runuser -u gateway --
 exec "$@"
 STUB
@@ -58,6 +64,7 @@ cat >"$sb/stubs/python3" <<'STUB'
 #!/bin/sh
 echo "python3 $*" >>"$CALLS"
 if [ "$1" = -c ]; then
+  echo "${STUB_PY_TAG:-3.12}"
   [ "${STUB_PY_OLD:-0}" = 0 ]
   exit $?
 fi
@@ -69,6 +76,9 @@ fi
 exit 0
 STUB
 printf '#!/bin/sh\nshasum -a 256 "$@"\n' >"$sb/stubs/sha256sum"
+# `id -nG USER`: the groups of the plugin user (STUB_PLUGIN_GROUPS puts it into group gateway).
+# shellcheck disable=SC2016  # the stub must expand STUB_PLUGIN_GROUPS when it runs, not when it is written
+printf '#!/bin/sh\necho "${STUB_PLUGIN_GROUPS:-gateway-plugin}"\n' >"$sb/stubs/id"
 chmod +x "$sb/stubs/"*
 
 # A fake extracted release: the real install.sh and units, a stub binary that logs its arguments.
@@ -85,6 +95,8 @@ mkdir -p "$release/deploy/vm/gatewayd.service.d" "$release/python/plugin-server"
 cp "$repo/deploy/vm/gatewayd.service.d/python-plugins.conf" "$release/deploy/vm/gatewayd.service.d/"
 printf 'grpcio==0\n' >"$release/python/plugin-server/requirements.lock"
 printf '[project]\n' >"$release/python/plugin-server/pyproject.toml"
+mkdir -p "$release/python/plugin-server/src/gateway_plugin_server"
+printf 'VALUE = 1\n' >"$release/python/plugin-server/src/gateway_plugin_server/__init__.py"
 # shellcheck disable=SC2016  # \$EUID is install.sh's own text to match literally, not a variable here
 sed -e "s#/opt/zaaf-gracia#$sb/opt#g" -e "s#/etc/systemd/system#$sb/units#g" \
   -e "s#/etc/gateway#$sb/etc#g" -e "s#/var/lib/gateway#$sb/state#g" \
@@ -159,7 +171,7 @@ run python --with-python-plugins
 [[ -f "$sb/units/gatewayd.service.d/python-plugins.conf" ]] || fail "the gatewayd drop-in was not installed"
 called "python3 -m venv $sb/opt/releases/0.2.0/python/venv" || fail "no virtualenv was created"
 grep -q 'venv-python -m pip install .*--require-hashes --only-binary=:all: -r .*requirements.lock' "$CALLS" || fail "the lock was not installed hash-checked"
-grep -q 'venv-python -m pip install .*--no-deps --no-build-isolation' "$CALLS" || fail "the server package was not installed"
+grep -q 'venv-python -m pip install .*--no-deps --no-build-isolation --no-index' "$CALLS" || fail "the server package was not installed from the local sources only"
 grep -q "venv-python -I -m gateway_plugin_server.main --check --config $sb/etc-plugin/server.json --plugin-dir $sb/opt/releases/0.2.0/plugins/python" "$CALLS" || fail "the plugin check did not run against the new release"
 called "systemctl enable gateway-plugin.service" || fail "gateway-plugin.service not enabled"
 plugin_line="$(grep -nx 'systemctl restart gateway-plugin.service' "$CALLS" | cut -d: -f1)"
@@ -175,11 +187,36 @@ run python-again --with-python-plugins
 ! grep -q 'python3 -m venv' "$CALLS" || fail "the virtualenv was rebuilt for an unchanged release"
 grep -q edited "$sb/etc-plugin/server.json" || fail "server.json was overwritten"
 
-echo "== a changed lock rebuilds the virtualenv"
+echo "== the release that is current is never rebuilt: a changed lock, a changed server source or another interpreter is refused (exit 4)"
+venv_marker="$sb/opt/releases/0.2.0/python/venv/.marker"
+: >"$venv_marker"
+refused() { # refused <label> [VAR=value...]: install.sh --with-python-plugins exits 4 and leaves the running release alone
+  local label="$1" rc=0
+  shift
+  : >"$CALLS"
+  env "$@" PATH="$sb/stubs:$PATH" "$release/deploy/vm/install.sh" --with-python-plugins >"$sb/out.log" 2>&1 || rc=$?
+  [[ "$rc" -eq 4 ]] || { cat "$sb/out.log" >&2; fail "$label: exited $rc, not 4"; }
+  grep -q 'is the running release' "$sb/out.log" || fail "$label: no message about the running release"
+  [[ -e "$venv_marker" ]] || fail "$label: the virtualenv of the running release was removed"
+  ! grep -q 'python3 -m venv\|restart\|enable' "$CALLS" || fail "$label: something was rebuilt or restarted"
+}
 printf 'grpcio==1\n' >"$release/python/plugin-server/requirements.lock"
-run python-lock-changed --with-python-plugins
-called "python3 -m venv $sb/opt/releases/0.2.0/python/venv" || fail "the virtualenv was not rebuilt for a changed lock"
+refused "changed lock" STUB_X=1
 printf 'grpcio==0\n' >"$release/python/plugin-server/requirements.lock"
+printf 'VALUE = 2\n' >"$release/python/plugin-server/src/gateway_plugin_server/__init__.py"
+refused "changed source" STUB_X=1
+printf 'VALUE = 1\n' >"$release/python/plugin-server/src/gateway_plugin_server/__init__.py"
+refused "other interpreter" STUB_PY_TAG=3.13
+
+echo "== the release that is current keeps its plugin tree: a changed plugin is refused (exit 4), an unchanged tree is kept"
+printf 'new\n' >"$release/plugins/python/add-header/plugin.py"
+: >"$CALLS"
+rc=0
+PATH="$sb/stubs:$PATH" "$release/deploy/vm/install.sh" --with-python-plugins >"$sb/out.log" 2>&1 || rc=$?
+[[ "$rc" -eq 4 ]] || fail "a changed plugin tree exited $rc, not 4"
+[[ ! -e "$sb/opt/releases/0.2.0/plugins/python/add-header/plugin.py" ]] || fail "the plugin tree of the running release was replaced"
+! grep -q 'restart' "$CALLS" || fail "a service was restarted although the install was refused"
+rm -f "$release/plugins/python/add-header/plugin.py"
 
 echo "== an existing gateway-plugin.service means the upgrade refreshes the plugin server without the flag"
 printf 'stale\n' >"$sb/units/gateway-plugin.service"
@@ -192,17 +229,68 @@ run python-no-start --with-python-plugins --no-start
 called "systemctl enable gateway-plugin.service" || fail "--no-start: gateway-plugin.service not enabled"
 ! grep -q 'restart' "$CALLS" || fail "--no-start: something was restarted"
 
-echo "== a failed plugin check stops the install before current moves and before any restart"
+echo "== an upgrade to a NEW version leaves the old release as it was and moves current"
 rm -rf "${sb:?}/etc" "${sb:?}/units" "${sb:?}/opt" "${sb:?}/state" "${sb:?}/etc-plugin"
 mkdir -p "$sb/units"
+run first-release --with-python-plugins
+: >"$sb/opt/releases/0.2.0/python/venv/.old-marker"
+: >"$sb/opt/releases/0.2.0/plugins/.old-marker"
+printf '0.3.0\n' >"$release/VERSION"
+run new-release --with-python-plugins
+[[ "$(readlink "$sb/opt/current")" == "$sb/opt/releases/0.3.0" ]] || fail "current does not name the new release"
+[[ -e "$sb/opt/releases/0.2.0/python/venv/.old-marker" && -e "$sb/opt/releases/0.2.0/plugins/.old-marker" ]] || fail "the old release was touched"
+called "python3 -m venv $sb/opt/releases/0.3.0/python/venv" || fail "no virtualenv for the new release"
+called "systemctl restart gateway-plugin.service" || fail "the plugin server was not restarted on upgrade"
+
+echo "== a failed plugin check stops the upgrade: current stays on the old release, which is untouched, and nothing restarts"
+printf '0.4.0\n' >"$release/VERSION"
+printf 'stale\n' >"$sb/units/gateway-plugin.service"
 : >"$CALLS"
 rc=0
 STUB_CHECK_FAIL=1 PATH="$sb/stubs:$PATH" "$release/deploy/vm/install.sh" --with-python-plugins >"$sb/out.log" 2>&1 || rc=$?
 [[ "$rc" -eq 1 ]] || fail "a failed plugin check exited $rc, not 1"
 grep -q "plugin server check failed" "$sb/out.log" || fail "no message about the plugin check"
-[[ ! -e "$sb/opt/current" ]] || fail "current moved although the plugin check failed"
+[[ "$(readlink "$sb/opt/current")" == "$sb/opt/releases/0.3.0" ]] || fail "current moved although the plugin check failed"
+[[ -e "$sb/opt/releases/0.3.0/python/venv/.zaaf-stamp" ]] || fail "the running release lost its virtualenv"
 ! grep -q 'restart\|enable' "$CALLS" || fail "a service was touched although the plugin check failed"
-[[ ! -e "$sb/units/gateway-plugin.service" ]] || fail "the plugin unit was installed although the plugin check failed"
+[[ "$(cat "$sb/units/gateway-plugin.service")" == stale ]] || fail "the plugin unit was changed although the plugin check failed"
+printf '0.2.0\n' >"$release/VERSION"
+
+echo "== a failed plugin server restart does not skip the gatewayd restart; both are reported and the exit is non-zero"
+rm -rf "${sb:?}/etc" "${sb:?}/units" "${sb:?}/opt" "${sb:?}/state" "${sb:?}/etc-plugin"
+mkdir -p "$sb/units"
+: >"$CALLS"
+rc=0
+STUB_RESTART_FAIL=gateway-plugin.service PATH="$sb/stubs:$PATH" "$release/deploy/vm/install.sh" --with-python-plugins >"$sb/out.log" 2>&1 || rc=$?
+[[ "$rc" -eq 1 ]] || fail "a failed plugin server restart exited $rc, not 1"
+grep -q 'gateway-plugin.service failed to restart' "$sb/out.log" || fail "the failed restart was not reported"
+plugin_line="$(grep -nx 'systemctl restart gateway-plugin.service' "$CALLS" | cut -d: -f1)"
+gateway_line="$(grep -nx 'systemctl restart gatewayd.service' "$CALLS" | cut -d: -f1)"
+[[ -n "$plugin_line" && -n "$gateway_line" && "$plugin_line" -lt "$gateway_line" ]] || fail "gatewayd was not restarted after the failed plugin server restart"
+[[ "$(readlink "$sb/opt/current")" == "$sb/opt/releases/0.2.0" ]] || fail "current did not move"
+rc=0
+STUB_RESTART_FAIL=gatewayd.service PATH="$sb/stubs:$PATH" "$release/deploy/vm/install.sh" --with-python-plugins >"$sb/out.log" 2>&1 || rc=$?
+[[ "$rc" -eq 1 ]] || fail "a failed gatewayd restart exited $rc, not 1"
+grep -q 'gatewayd.service failed to restart' "$sb/out.log" || fail "the failed gatewayd restart was not reported"
+
+echo "== an existing gateway-plugin user that is in group gateway is refused (exit 3) before anything moves"
+rm -rf "${sb:?}/etc" "${sb:?}/units" "${sb:?}/opt" "${sb:?}/state" "${sb:?}/etc-plugin"
+mkdir -p "$sb/units"
+: >"$CALLS"
+rc=0
+STUB_PLUGIN_GROUPS="gateway-plugin gateway" PATH="$sb/stubs:$PATH" "$release/deploy/vm/install.sh" --with-python-plugins >"$sb/out.log" 2>&1 || rc=$?
+[[ "$rc" -eq 3 ]] || fail "a plugin user in group gateway exited $rc, not 3"
+grep -q 'must not be in group gateway' "$sb/out.log" || fail "no message about the group"
+[[ ! -e "$sb/opt/current" && ! -e "$sb/opt/releases" ]] || fail "something was installed although the plugin user is in group gateway"
+
+echo "== a python3 the plugin user cannot run is refused (exit 3) before the virtualenv is built"
+: >"$CALLS"
+rc=0
+STUB_NO_PY_EXEC=1 PATH="$sb/stubs:$PATH" "$release/deploy/vm/install.sh" --with-python-plugins >"$sb/out.log" 2>&1 || rc=$?
+[[ "$rc" -eq 3 ]] || fail "an unusable python3 exited $rc, not 3"
+grep -q 'cannot run' "$sb/out.log" || fail "no message about the interpreter"
+! grep -q 'python3 -m venv' "$CALLS" || fail "a virtualenv was built with an interpreter the plugin user cannot run"
+[[ ! -e "$sb/opt/current" ]] || fail "current moved"
 
 echo "== python3 older than 3.12 stops the install before anything moves (exit 3)"
 rm -rf "${sb:?}/etc" "${sb:?}/units" "${sb:?}/opt" "${sb:?}/state" "${sb:?}/etc-plugin"

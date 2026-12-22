@@ -21,6 +21,13 @@
 # wheelhouse), seeds /etc/gateway-plugin/server.json, checks the plugins as gateway-plugin before `current` moves,
 # installs gateway-plugin.service and the gatewayd.service drop-in, and restarts the plugin server before gatewayd.
 # Off by default; not supported together with --managed until the managed profile (C4d).
+# The virtualenv is stamped with the lock, the server sources and the python3 major.minor. The release that
+# `current` names is never rebuilt in place (the running plugin server would lose its interpreter): a changed lock,
+# changed sources, another python3 or a changed plugin tree for that release is refused with exit 4; bump VERSION
+# or remove the release directory first. python3 must be usable by gateway-plugin: the installer refuses an
+# interpreter under /root, /home or /run/user (the unit has ProtectHome=yes) and runs it once as gateway-plugin
+# through runuser. An existing gateway-plugin user that is in group gateway is refused (exit 3).
+# Exit codes: 1 a check failed or a service failed to restart, 2 usage, 3 environment or tarball, 4 running release.
 set -euo pipefail
 
 PREFIX=/opt/zaaf-gracia
@@ -87,6 +94,59 @@ if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 3
 fi
 
+release="$PREFIX/releases/$version"
+
+# Python plugin server prerequisites: everything that can refuse runs here, before anything is touched.
+if [[ $with_python -eq 1 ]]; then
+  for file in python/plugin-server/requirements.lock python/plugin-server/pyproject.toml python/plugin-server/src \
+    deploy/vm/gateway-plugin.service deploy/vm/gatewayd.service.d/python-plugins.conf deploy/vm/plugin-server.json; do
+    if [[ ! -e "$root/$file" ]]; then
+      echo "this release has no $file; it was not built with the Python plugin server" >&2
+      exit 3
+    fi
+  done
+  # ensurepip is a separate package on Debian and Ubuntu (python3-venv), and `import venv` alone does not show it is missing.
+  if ! python3 -c 'import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1; then
+    echo "--with-python-plugins needs python3 >= 3.12 with the venv module (Debian and Ubuntu: apt-get install python3-venv)" >&2
+    exit 3
+  fi
+  py_path="$(command -v python3)"
+  py_real="$(readlink -f "$py_path" 2>/dev/null || printf '%s' "$py_path")"
+  case "$py_real" in
+    /root/* | /home/* | /run/user/*)
+      echo "python3 ($py_real) is under a home directory that gateway-plugin.service cannot read; install a system python3" >&2
+      exit 3
+      ;;
+    *) ;;
+  esac
+  if getent passwd "$PLUGIN_USER" >/dev/null && [[ " $(id -nG "$PLUGIN_USER") " == *" $SERVICE_USER "* ]]; then
+    echo "$PLUGIN_USER must not be in group $SERVICE_USER (it could read the gateway configuration and key); remove it from the group first" >&2
+    exit 3
+  fi
+  py_tag="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+  # The stamp: the lock, the server sources and metadata, the interpreter and the release.
+  source_hash="$(cd "$root/python/plugin-server" && find src pyproject.toml -type f ! -path '*/__pycache__/*' -exec sha256sum {} + | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
+  lock_hash="$(sha256sum "$root/python/plugin-server/requirements.lock" | cut -d' ' -f1)"
+  stamp="$lock_hash-$source_hash-py$py_tag-$version"
+  venv="$release/python/venv"
+fi
+
+# The running release is never changed in place. A tree that would have to be replaced while `current` names this
+# release is refused before anything is touched.
+if [[ "$PREFIX/current" -ef "$release" ]]; then
+  rebuild=""
+  if [[ -d "$root/plugins" && -d "$release/plugins" ]] && ! diff -rq -x __pycache__ "$root/plugins" "$release/plugins" >/dev/null 2>&1; then
+    rebuild="the plugins"
+  fi
+  if [[ $with_python -eq 1 && -d "$release/python" && "$(cat "$venv/.zaaf-stamp" 2>/dev/null || true)" != "$stamp" ]]; then
+    rebuild="${rebuild:+$rebuild and }the Python virtualenv"
+  fi
+  if [[ -n "$rebuild" ]]; then
+    echo "zaaf-gracia $version is the running release and $rebuild would have to be replaced; bump VERSION, or remove $release first. Nothing was changed" >&2
+    exit 4
+  fi
+fi
+
 if ! getent group "$SERVICE_USER" >/dev/null; then
   groupadd --system "$SERVICE_USER"
 fi
@@ -95,29 +155,19 @@ if ! getent passwd "$SERVICE_USER" >/dev/null; then
     --shell /usr/sbin/nologin "$SERVICE_USER"
 fi
 
-release="$PREFIX/releases/$version"
 install -d -m 0755 "$PREFIX" "$PREFIX/releases" "$release"
 install -m 0755 "$binary" "$release/gatewayd"
 if [[ -d "$root/plugins" ]]; then
-  rm -rf "$release/plugins"
-  cp -R "$root/plugins" "$release/plugins"
+  # An unchanged tree is left alone (the guard above has refused a changed one for the running release).
+  if ! diff -rq -x __pycache__ "$root/plugins" "$release/plugins" >/dev/null 2>&1; then
+    rm -rf "$release/plugins"
+    cp -R "$root/plugins" "$release/plugins"
+  fi
   chmod -R u=rwX,go=rX "$release/plugins"
 fi
 
 # The Python plugin server: user, virtualenv of this release, configuration. Nothing here moves `current`.
 if [[ $with_python -eq 1 ]]; then
-  for file in python/plugin-server/requirements.lock python/plugin-server/pyproject.toml deploy/vm/gateway-plugin.service \
-    deploy/vm/gatewayd.service.d/python-plugins.conf deploy/vm/plugin-server.json; do
-    if [[ ! -e "$root/$file" ]]; then
-      echo "this release has no $file; it was not built with the Python plugin server" >&2
-      exit 3
-    fi
-  done
-  # ensurepip is a separate package on Debian and Ubuntu (python3-venv), and `import venv` alone does not show it is missing.
-  if ! python3 -c 'import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
-    echo "--with-python-plugins needs python3 >= 3.12 with the venv module (Debian and Ubuntu: apt-get install python3-venv)" >&2
-    exit 3
-  fi
   if ! getent group "$PLUGIN_USER" >/dev/null; then
     groupadd --system "$PLUGIN_USER"
   fi
@@ -125,19 +175,22 @@ if [[ $with_python -eq 1 ]]; then
     useradd --system --gid "$PLUGIN_USER" --home-dir /nonexistent --no-create-home \
       --shell /usr/sbin/nologin "$PLUGIN_USER"
   fi
-  venv="$release/python/venv"
-  stamp="$(sha256sum "$root/python/plugin-server/requirements.lock" | cut -d' ' -f1)-$version"
+  if ! runuser -u "$PLUGIN_USER" -- "$py_real" -c 'import sys' >/dev/null 2>&1; then
+    echo "python3 ($py_real) cannot run as $PLUGIN_USER; install a system python3 that every user can execute" >&2
+    exit 3
+  fi
   if [[ "$(cat "$venv/.zaaf-stamp" 2>/dev/null || true)" != "$stamp" ]]; then
     rm -rf "$release/python"
     install -d -m 0755 "$release/python"
     python3 -m venv "$venv"
     "$venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
       -r "$root/python/plugin-server/requirements.lock"
-    # Built from a copy: the build writes build/ and *.egg-info next to the sources.
+    # Built from a copy: the build writes build/ and *.egg-info next to the sources. --no-index: the project
+    # itself is never fetched from an index.
     source_copy="$(mktemp -d)"
     trap 'rm -rf "$source_copy"' EXIT
     cp -R "$root/python/plugin-server/." "$source_copy/"
-    "$venv/bin/python" -m pip install --disable-pip-version-check --no-deps --no-build-isolation "$source_copy"
+    "$venv/bin/python" -m pip install --disable-pip-version-check --no-deps --no-build-isolation --no-index "$source_copy"
     rm -rf "$source_copy"
     trap - EXIT
     printf '%s\n' "$stamp" >"$venv/.zaaf-stamp"
@@ -206,16 +259,29 @@ if [[ $with_python -eq 1 ]]; then
   install -m 0644 "$root/deploy/vm/gatewayd.service.d/python-plugins.conf" "$PLUGIN_DROPIN_DIR/python-plugins.conf"
 fi
 systemctl daemon-reload
+# A service that fails to restart is reported, and the next one is still restarted: `current` has moved, so a
+# plugin server failure must not leave gatewayd on the old binary (it fails closed on its own, spec 5.1).
+failed=0
 if [[ $with_python -eq 1 ]]; then
   systemctl enable gateway-plugin.service
   if [[ $start -eq 1 ]]; then
     # The plugin server first, so gatewayd's handshake finds it (restart: an upgrade switches to the new code).
-    systemctl restart gateway-plugin.service
+    if ! systemctl restart gateway-plugin.service; then
+      echo "gateway-plugin.service failed to restart; see: journalctl -u gateway-plugin.service" >&2
+      failed=1
+    fi
   fi
 fi
 systemctl enable gatewayd.service
 if [[ $start -eq 1 ]]; then
   # restart (not start) so an upgrade switches to the new binary.
-  systemctl restart gatewayd.service
+  if ! systemctl restart gatewayd.service; then
+    echo "gatewayd.service failed to restart; see: journalctl -u gatewayd.service" >&2
+    failed=1
+  fi
+fi
+if [[ $failed -eq 1 ]]; then
+  echo "installed zaaf-gracia $version, but a service failed to restart" >&2
+  exit 1
 fi
 echo "installed zaaf-gracia $version"
