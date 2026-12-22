@@ -19,7 +19,8 @@ The fake control plane decodes the `sub` of the Bearer token (the identity provi
 verified here, the real control plane does that in the real-stack suite) and answers per user: `users`
 maps a subject to `{"global": role|null, "sets": {set name: role}}`. It keeps a draft per set and accepts the five
 writes of the console (create a set, save the draft, validate, publish); `write_faults` makes one of them misbehave
-once (reject, drop the answer after or before applying, answer late). It follows the shapes and the order of checks
+once (reject, with optional headers such as Retry-After; drop the answer after or before applying; answer late). A malformed
+fault is a 400 when it is added. It follows the shapes and the order of checks
 of gateway_control/publish.py and simplifies on purpose: its validator refuses a route whose id starts with `bad-`
 (the real gatewayd is in the real-stack suite), and a set with no canary node publishes straight to `promoted`.
 
@@ -259,6 +260,30 @@ IDP: FakeIdp | None = None
 def subject_of(token: str) -> str:
     payload = token.split(".")[1]
     return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["sub"]
+
+
+FAULT_MODES = ("reject", "drop", "drop_uncommitted", "delay")
+FAULT_KEYS = {"match", "mode", "status", "body", "headers", "seconds"}
+
+
+def faults_valid(faults: object) -> bool:
+    """True when `write_faults` is a list of well-formed faults, so a mistake is a 400 when the fault is added and not
+    a broken write after it was consumed."""
+    def one(fault: object) -> bool:
+        if not isinstance(fault, dict) or set(fault) - FAULT_KEYS or not isinstance(fault.get("match"), str) or fault.get("mode") not in FAULT_MODES:
+            return False
+        if fault["mode"] == "reject":
+            status, headers = fault.get("status"), fault.get("headers", {})
+            return (
+                isinstance(status, int) and not isinstance(status, bool) and 400 <= status <= 599 and isinstance(fault.get("body", {}), dict)
+                and isinstance(headers, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items())
+            )
+        if fault["mode"] == "delay":
+            seconds = fault.get("seconds")
+            return isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and 0 <= seconds <= 60
+        return True
+
+    return isinstance(faults, list) and all(one(f) for f in faults)
 
 
 def refusal(status: int, code: str, headers: dict | None = None, **extra: object) -> tuple[int, dict, dict]:
@@ -609,7 +634,7 @@ class ControlPlane(BaseHTTPRequestHandler):
                 STATE["write_faults"].remove(fault)
             mode = fault["mode"] if fault else None
             if mode == "reject":
-                answer: tuple[int, dict, dict] | None = (fault["status"], fault.get("body", {"code": "internal"}), {})
+                answer: tuple[int, dict, dict] | None = (fault["status"], fault.get("body", {"code": "internal"}), fault.get("headers", {}))
             elif mode == "drop_uncommitted":
                 answer = None
             else:
@@ -682,6 +707,8 @@ class Control(BaseHTTPRequestHandler):
             return self.reply(400)
         if self.path == "/state":
             if not set(body) <= set(default_state()):
+                return self.reply(400)
+            if not faults_valid(body.get("write_faults", [])):
                 return self.reply(400)
             with LOCK:
                 STATE.update(body)

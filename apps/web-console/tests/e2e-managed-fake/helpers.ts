@@ -38,7 +38,11 @@ export const stack = {
   /** The writes the fake control plane has received, oldest first (documents are reduced to their hash). */
   calls: async (): Promise<
     { method: string; path: string; subject: string; if_match: string | null; draft_version: number | null; sha: string | null; status: number | null }[]
-  > => (await fetch(`${CONTROL}/calls`)).json() as Promise<never>,
+  > => {
+    const response = await fetch(`${CONTROL}/calls`);
+    if (!response.ok) throw new Error(`stack control /calls answered ${response.status}`);
+    return (await response.json()) as never;
+  },
 };
 
 /** Signs in as `user` through the fake identity provider and lands on `path`. */

@@ -7,6 +7,7 @@ import http.client
 import importlib.util
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -235,6 +236,119 @@ def test_the_control_server_runs_the_scenarios_and_lists_the_calls(cp):
         assert control("POST", "/scenario", {"name": "editing", "set": "missing"})[0] == 400
         assert control("POST", "/scenario", {"name": "editing", "extra": 1})[0] == 400
         assert control("POST", "/state", {"write_faults": [{"match": "PUT draft", "mode": "drop"}]})[0] == 204
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_delayed_answer_is_applied_at_once_and_does_not_block_others(cp):
+    stack.STATE["write_faults"] = [{"match": "PUT draft", "mode": "delay", "seconds": 0.6}]
+    outcome: dict = {}
+
+    def save() -> None:
+        started = time.monotonic()
+        outcome["answer"] = cp("PUT", DRAFT, "ed", edited("slow.example"), {"If-Match": '"3"'})
+        outcome["took"] = time.monotonic() - started
+
+    thread = threading.Thread(target=save)
+    thread.start()
+    time.sleep(0.2)
+    started = time.monotonic()
+    status, body, _ = cp("GET", DRAFT, "ed")
+    # The write is already applied, and the read did not wait for the late answer.
+    assert status == 200 and body["version"] == 4 and time.monotonic() - started < 0.35
+    thread.join(timeout=10)
+    assert outcome["answer"][0] == 200 and outcome["answer"][1]["version"] == 4 and outcome["took"] >= 0.55
+
+
+def test_a_request_stale_on_both_counts_gets_the_generation_error(cp):
+    cp("PUT", DRAFT, "ed", edited("both.example"), {"If-Match": '"3"'})
+    cp("POST", VALIDATE, "ed")
+    # The draft is at 4 (the request names 3) and the set is at generation 5 (the request names 4).
+    status, body, headers = cp("POST", PUBLISH, "pub", {"draft_version": 3}, {"If-Match": '"4"'})
+    assert status == 412 and body["code"] == "generation_conflict" and headers["ETag"] == '"5"'
+
+
+def test_publishing_again_during_a_canary_supersedes_it_and_keeps_its_cohort(cp):
+    cp("PUT", DRAFT, "ed", edited("one.example"), {"If-Match": '"3"'})
+    cp("POST", VALIDATE, "ed")
+    first = cp("POST", PUBLISH, "pub", {"draft_version": 4}, {"If-Match": '"5"'})[1]["rollout"]
+    assert first["state"] == "canary" and first["cohort_size"] == 1
+    # The canary node is no longer marked canary: the second rollout still takes it, as the open rollout's cohort.
+    for item in stack.STATE["nodes"][PAYMENTS]["items"]:
+        item["canary"] = False
+    cp("PUT", DRAFT, "ed", edited("two.example"), {"If-Match": '"4"'})
+    cp("POST", VALIDATE, "ed")
+    second = cp("POST", PUBLISH, "pub", {"draft_version": 5}, {"If-Match": '"6"'})[1]["rollout"]
+    assert second["mode"] == "canary" and second["state"] == "canary" and second["cohort_size"] == 1
+    rollouts = cp("GET", f"/deployment-sets/{PAYMENTS}/rollouts", "pub")[1]["items"]
+    assert [r["state"] for r in rollouts[:3]] == ["canary", "superseded", "promoted"]
+    assert rollouts[1]["id"] == first["id"] and rollouts[1]["ended_at"] is not None
+    old = cp("GET", f"/deployment-sets/{PAYMENTS}/rollouts/{first['id']}", "pub")[1]
+    assert old["state"] == "superseded" and old["ended_at"] is not None and old["version"] == 2
+    new = cp("GET", f"/deployment-sets/{PAYMENTS}/rollouts/{second['id']}", "pub")[1]
+    assert [c["node_id"] for c in new["cohort"]] == ["node-a"]
+    # The baseline is the highest promoted target (5), not the previous generation (6, still in its canary).
+    assert new["baseline"]["generation"] == 5 and rollouts[0]["baseline_generation"] == 5 and new["target"]["generation"] == 7
+
+
+def test_the_fleet_does_not_move_for_a_rollout_that_is_not_open(cp):
+    cp("PUT", DRAFT, "ed", edited("halt.example"), {"If-Match": '"3"'})
+    cp("POST", VALIDATE, "ed")
+    cp("POST", PUBLISH, "pub", {"draft_version": 4}, {"If-Match": '"5"'})
+    for newest in ("halted", "superseded"):
+        stack.STATE["rollouts"][PAYMENTS][0]["state"] = newest
+        before = json.dumps(stack.STATE["nodes"][PAYMENTS], sort_keys=True)
+        stack.advance(stack.STATE, PAYMENTS)
+        assert json.dumps(stack.STATE["nodes"][PAYMENTS], sort_keys=True) == before
+
+
+def test_a_rejection_can_carry_headers(cp):
+    stack.STATE["write_faults"] = [{"match": "POST validate", "mode": "reject", "status": 503, "body": {"code": "set_busy"}, "headers": {"Retry-After": "1"}}]
+    status, body, headers = cp("POST", VALIDATE, "ed")
+    assert status == 503 and body["code"] == "set_busy" and headers["Retry-After"] == "1"
+
+
+def test_a_malformed_fault_is_refused_when_it_is_added(cp):
+    server = stack.Server(("127.0.0.1", 0), stack.Control)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    port = server.server_address[1]
+
+    def post_faults(faults: object) -> int:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        connection.request("POST", "/state", body=json.dumps({"write_faults": faults}), headers={"content-type": "application/json"})
+        response = connection.getresponse()
+        response.read()
+        connection.close()
+        return response.status
+
+    bad: list[object] = [
+        {"match": "PUT draft", "mode": "reject", "status": 503},
+        "not a list",
+        [{"match": "PUT draft", "mode": "delayed", "seconds": 1}],
+        [{"match": "PUT draft", "mode": "reject"}],
+        [{"match": "PUT draft", "mode": "reject", "status": "503"}],
+        [{"match": "PUT draft", "mode": "reject", "status": 200}],
+        [{"match": "PUT draft", "mode": "reject", "status": 503, "headers": {"Retry-After": 1}}],
+        [{"match": "PUT draft", "mode": "reject", "status": 503, "body": "text"}],
+        [{"match": "PUT draft", "mode": "delay"}],
+        [{"match": "PUT draft", "mode": "delay", "seconds": -1}],
+        [{"match": 7, "mode": "drop"}],
+        [{"mode": "drop"}],
+        [{"match": "PUT draft", "mode": "drop", "extra": 1}],
+        ["drop"],
+    ]
+    try:
+        for faults in bad:
+            assert post_faults(faults) == 400, faults
+        assert stack.STATE["write_faults"] == []
+        good = [
+            {"match": "PUT draft", "mode": "reject", "status": 503, "body": {"code": "x"}, "headers": {"Retry-After": "1"}},
+            {"match": "POST publish", "mode": "drop"},
+            {"match": "POST publish", "mode": "drop_uncommitted"},
+            {"match": "POST publish", "mode": "delay", "seconds": 0.5},
+        ]
+        assert post_faults(good) == 204 and stack.STATE["write_faults"] == good
     finally:
         server.shutdown()
         server.server_close()
