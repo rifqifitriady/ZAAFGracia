@@ -49,6 +49,41 @@ describe('pointerDiff', () => {
     expect(changes[0]!.op).toBe('replace');
   });
 
+  it('does not overflow the stack on a subtree with 200 thousand changes, or when a 200 thousand item list is emptied', () => {
+    const many = (value: number) => ({ spec: { routes: Array.from({ length: 200_000 }, () => ({ w: value })) } });
+    expect(pointerDiff(many(1), many(2))).toHaveLength(200_000);
+    const emptied = pointerDiff({ list: Array.from({ length: 200_000 }, (_, i) => i) }, { list: [] });
+    expect(emptied).toHaveLength(200_000);
+    expect(emptied[199_999]).toEqual({ op: 'remove', pointer: '/list/199999', before: 199_999 });
+    const grown = pointerDiff({ list: [] }, { list: Array.from({ length: 200_000 }, (_, i) => i) });
+    expect(grown).toHaveLength(200_000);
+  });
+
+  it('reports no change for identical documents nested 20000 deep, and exactly one for a difference at the bottom', () => {
+    const nest = (bottom: unknown): unknown => {
+      let value: unknown = bottom;
+      for (let i = 0; i < 20_000; i += 1) value = i % 2 === 0 ? { n: value, k: [1] } : [value];
+      return value;
+    };
+    expect(pointerDiff(nest('same'), nest('same'))).toEqual([]);
+    const changes = pointerDiff(nest('before'), nest('after'));
+    expect(changes).toHaveLength(1);
+    expect(changes[0]!.op).toBe('replace');
+    expect(changes[0]!.pointer.split('/').length).toBe(201);
+  });
+
+  it('compares past the depth limit the way it does above it: key order is free, a number is not a string', () => {
+    const nest = (bottom: unknown): unknown => {
+      let value: unknown = bottom;
+      for (let i = 0; i < 300; i += 1) value = { n: value };
+      return value;
+    };
+    expect(pointerDiff(nest({ a: 1, b: [true, null] }), nest({ b: [true, null], a: 1 }))).toEqual([]);
+    expect(pointerDiff(nest({ a: 1 }), nest({ a: '1' }))).toHaveLength(1);
+    expect(pointerDiff(nest({ a: 1 }), nest({ a: 1, b: 2 }))).toHaveLength(1);
+    expect(pointerDiff(nest({ a: 1, b: 2 }), nest({ a: 1, c: 2 }))).toHaveLength(1);
+  });
+
   it('answers a 4 MiB document in well under the time a person waits', () => {
     const route = (i: number, host: string) => ({ id: `route-${i}`, hostnames: [host], match: { path: { prefix: `/v${i}/` + 'x'.repeat(120) } }, upstream: { backend: `b-${i % 50}`, weight: 100 } });
     const make = (host: (i: number) => string) => ({ spec: { routes: Array.from({ length: 16_000 }, (_, i) => route(i, host(i))) } });
@@ -119,6 +154,16 @@ describe('describeChanges and groupChanges', () => {
     const b = { spec: { routes: [{ id: 'r' }], policies: [{ id: 'p1' }, {}] } };
     const view = describeChanges(pointerDiff(a, b), a, b);
     expect(view).toEqual([{ op: 'add', pointer: '/spec/policies', after: [{ id: 'p1' }, {}], group: 'policy', label: 'p1, #1' }]);
+  });
+
+  it('cuts the label of a list added whole when its ids are long, and says how many are left out', () => {
+    const draft = { spec: { routes: Array.from({ length: 50_000 }, (_, i) => ({ id: `route-number-${i}` })) } };
+    const [only] = describeChanges(pointerDiff({ spec: {} }, draft), { spec: {} }, draft);
+    expect(only!.group).toBe('route');
+    expect(only!.label.length).toBeLessThan(260);
+    expect(only!.label).toMatch(/^route-number-0, route-number-1, .*… \(\d+ more\)$/);
+    const huge = { spec: { routes: [{ id: 'x'.repeat(100_000) }] } };
+    expect(describeChanges(pointerDiff({ spec: {} }, huge), { spec: {} }, huge)[0]!.label.length).toBeLessThan(260);
   });
 
   it('groups a document that is not shaped like a configuration as settings, and never throws', () => {

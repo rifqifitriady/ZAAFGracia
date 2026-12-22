@@ -20,7 +20,7 @@ export interface PointerChange {
 export const escapeToken = (token: string): string => token.replaceAll('~', '~0').replaceAll('/', '~1');
 export const unescapeToken = (token: string): string => token.replaceAll('~1', '/').replaceAll('~0', '~');
 
-/** Past this depth two subtrees are compared as a whole, so a hostile document cannot overflow the stack. */
+/** Past this depth two subtrees are compared as a whole (iteratively), so a hostile document cannot overflow the stack. */
 const MAX_DEPTH = 200;
 
 type Kind = 'object' | 'array' | 'null' | 'string' | 'number' | 'boolean' | 'other';
@@ -52,49 +52,80 @@ function byCodePoint(a: string, b: string): number {
 const sortedKeys = (a: Record<string, unknown>, b: Record<string, unknown>): string[] =>
   [...new Set([...Object.keys(a), ...Object.keys(b)])].sort(byCodePoint);
 
-function wholeEqual(a: unknown, b: unknown): boolean {
-  const canonical = (value: unknown) =>
-    JSON.stringify(value, (_key, inner: unknown) =>
-      kindOf(inner) === 'object' ? Object.fromEntries(Object.entries(inner as Record<string, unknown>).sort(([x], [y]) => byCodePoint(x, y))) : inner,
-    );
-  try {
-    return canonical(a) === canonical(b);
-  } catch {
-    return false;
+/**
+ * Whether two documents are the same, compared without recursion so that no depth can overflow the stack.
+ * Objects are equal when they have the same keys (in any order) with equal values; arrays by index; a number
+ * is never equal to a boolean or a string.
+ */
+function deepEqual(left: unknown, right: unknown): boolean {
+  const pending: [unknown, unknown][] = [[left, right]];
+  while (pending.length > 0) {
+    const [a, b] = pending.pop()!;
+    const kind = kindOf(a);
+    if (kind !== kindOf(b)) return false;
+    if (kind === 'array') {
+      const x = a as unknown[];
+      const y = b as unknown[];
+      if (x.length !== y.length) return false;
+      for (let i = 0; i < x.length; i += 1) pending.push([x[i], y[i]]);
+    } else if (kind === 'object') {
+      const x = a as Record<string, unknown>;
+      const y = b as Record<string, unknown>;
+      const keys = Object.keys(x);
+      if (keys.length !== Object.keys(y).length) return false;
+      for (const key of keys) {
+        if (!Object.hasOwn(y, key)) return false;
+        pending.push([x[key], y[key]]);
+      }
+    } else if (a !== b) return false;
   }
+  return true;
 }
 
-export function pointerDiff(base: unknown, draft: unknown, pointer = '', depth = 0): PointerChange[] {
+function walk(base: unknown, draft: unknown, pointer: string, depth: number, out: PointerChange[]): void {
   const kind = kindOf(base);
-  if (kind !== kindOf(draft)) return [{ op: 'replace', pointer, before: base, after: draft }];
-  if (kind === 'object' || kind === 'array') {
-    if (depth >= MAX_DEPTH) return wholeEqual(base, draft) ? [] : [{ op: 'replace', pointer, before: base, after: draft }];
+  if (kind !== kindOf(draft)) {
+    out.push({ op: 'replace', pointer, before: base, after: draft });
+    return;
+  }
+  if ((kind === 'object' || kind === 'array') && depth >= MAX_DEPTH) {
+    if (!deepEqual(base, draft)) out.push({ op: 'replace', pointer, before: base, after: draft });
+    return;
   }
   if (kind === 'object') {
     const a = base as Record<string, unknown>;
     const b = draft as Record<string, unknown>;
-    const changes: PointerChange[] = [];
     for (const key of sortedKeys(a, b)) {
       const child = `${pointer}/${escapeToken(key)}`;
-      if (!Object.hasOwn(b, key)) changes.push({ op: 'remove', pointer: child, before: a[key] });
-      else if (!Object.hasOwn(a, key)) changes.push({ op: 'add', pointer: child, after: b[key] });
-      else changes.push(...pointerDiff(a[key], b[key], child, depth + 1));
+      if (!Object.hasOwn(b, key)) out.push({ op: 'remove', pointer: child, before: a[key] });
+      else if (!Object.hasOwn(a, key)) out.push({ op: 'add', pointer: child, after: b[key] });
+      else walk(a[key], b[key], child, depth + 1, out);
     }
-    return changes;
+    return;
   }
   if (kind === 'array') {
     const a = base as unknown[];
     const b = draft as unknown[];
-    const changes: PointerChange[] = [];
     for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
       const child = `${pointer}/${index}`;
-      if (index >= b.length) changes.push({ op: 'remove', pointer: child, before: a[index] });
-      else if (index >= a.length) changes.push({ op: 'add', pointer: child, after: b[index] });
-      else changes.push(...pointerDiff(a[index], b[index], child, depth + 1));
+      if (index >= b.length) out.push({ op: 'remove', pointer: child, before: a[index] });
+      else if (index >= a.length) out.push({ op: 'add', pointer: child, after: b[index] });
+      else walk(a[index], b[index], child, depth + 1, out);
     }
-    return changes;
+    return;
   }
-  return base === draft ? [] : [{ op: 'replace', pointer, before: base, after: draft }];
+  if (base !== draft) out.push({ op: 'replace', pointer, before: base, after: draft });
+}
+
+/**
+ * The changes from `base` to `draft`. Changes are collected into one list that is passed down (never spread
+ * into a call), so the number of changes cannot overflow the stack. Below `MAX_DEPTH` two subtrees are
+ * compared as a whole, without recursion, and are reported as one replace when they differ.
+ */
+export function pointerDiff(base: unknown, draft: unknown): PointerChange[] {
+  const out: PointerChange[] = [];
+  walk(base, draft, '', 0, out);
+  return out;
 }
 
 /** The base of a set that was never published: its draft shows as additions, grouped like any other change. */
@@ -152,6 +183,24 @@ const isEmptyListNoise = (change: PointerChange): boolean => {
 
 const idOf = (entry: unknown, index: number): string => (isRecord(entry) && typeof entry.id === 'string' && entry.id !== '' ? entry.id : `#${index}`);
 
+/** The longest label of a list that was added or dropped whole; a longer list of ids is cut with a count. */
+export const MAX_LABEL = 200;
+
+function listLabel(held: unknown[]): string {
+  let label = '';
+  for (let i = 0; i < held.length; i += 1) {
+    const next = idOf(held[i], i);
+    if (label !== '' && label.length + next.length + 2 > MAX_LABEL) return `${label}, … (${held.length - i} more)`;
+    label = label === '' ? next : `${label}, ${next}`;
+  }
+  return label.length > MAX_LABEL ? `${label.slice(0, MAX_LABEL)}…` : label;
+}
+
+/**
+ * Names and groups each change. Not one to one with `pointerDiff`: a bare add or drop of an empty list is left
+ * out (a missing list and an empty one mean the same), so this can return fewer entries than it was given.
+ * Count what the page shows from this result, not from `pointerDiff`.
+ */
 export function describeChanges(changes: PointerChange[], base: unknown, draft: unknown): ViewChange[] {
   return changes
     .filter((change) => !isEmptyListNoise(change))
@@ -166,7 +215,7 @@ export function describeChanges(changes: PointerChange[], base: unknown, draft: 
       if (list !== undefined && group && tokens.length === 2) {
         // The whole list was added, dropped or replaced: name the resources it holds.
         const held: unknown = change.op === 'remove' ? change.before : change.after;
-        const label = Array.isArray(held) && held.length > 0 ? held.map(idOf).join(', ') : list;
+        const label = Array.isArray(held) && held.length > 0 ? listLabel(held) : list;
         return { ...change, group, label };
       }
       const label = tokens[0] === 'spec' && tokens[1] !== undefined ? tokens[1] : (tokens[0] ?? 'document');
