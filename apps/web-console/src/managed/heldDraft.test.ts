@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { clearHeldDraft, HOLD_MAX_AGE_MS, HOLD_MAX_CHARS, holdDraft, readHeldDraft, type HeldDraft } from './heldDraft';
+import { clearHeldDraft, HOLD_MAX_AGE_MS, HOLD_MAX_CHARS, holdDraft, purgeHeldDraft, readHeldDraft, type HeldDraft } from './heldDraft';
 
 class MemoryStorage implements Storage {
   private data = new Map<string, string>();
@@ -100,6 +100,55 @@ describe('the held draft', () => {
     expect(holdDraft(entry(), denied)).toBe('unavailable');
     expect(readHeldDraft({ subject: 'user-1', setId: 'S1', now: NOW }, denied)).toBeNull();
     expect(() => clearHeldDraft(denied)).not.toThrow();
+  });
+
+  it('treats a time in the future, a base version that is not a whole number and a draft that is not an object as malformed', () => {
+    const storage = new MemoryStorage();
+    const base = { v: 1, set_id: 'S1', subject: 'user-1', base_version: 4, saved_at: NOW, draft: {} };
+    for (const bad of [{ saved_at: NOW + 1 }, { base_version: -1 }, { base_version: 1.5 }, { draft: 'text' }, { draft: [] }, { draft: null }, { draft: 3 }]) {
+      holdDraft(entry(), storage);
+      storage.setItem(storage.key(0)!, JSON.stringify({ ...base, ...bad }));
+      expect(readHeldDraft({ subject: 'user-1', setId: 'S1', now: NOW }, storage)).toBeNull();
+      expect(storage.length).toBe(0);
+    }
+  });
+
+  it('does not report as held what it could not read back', () => {
+    const storage = new MemoryStorage();
+    expect(holdDraft(entry({ draft: undefined }), storage)).toBe('none');
+    expect(holdDraft(entry({ draft: 'text' }), storage)).toBe('none');
+    expect(holdDraft(entry({ baseVersion: -1 }), storage)).toBe('unavailable');
+    expect(holdDraft(entry({ baseVersion: 1.5 }), storage)).toBe('unavailable');
+    expect(storage.length).toBe(0);
+  });
+
+  it('purges the entry of another person, an expired one and a malformed one, and keeps the signed-in person own', () => {
+    const storage = new MemoryStorage();
+    holdDraft(entry({ subject: 'user-a' }), storage);
+    purgeHeldDraft({ subject: 'user-b', now: NOW }, storage);
+    expect(storage.length).toBe(0);
+
+    holdDraft(entry({ subject: 'user-b' }), storage);
+    purgeHeldDraft({ subject: 'user-b', now: NOW + 1000 }, storage);
+    expect(storage.length).toBe(1);
+    // Not shown or consumed: an entry of another set stays for its own set.
+    expect(readHeldDraft({ subject: 'user-b', setId: 'S1', now: NOW + 1000 }, storage)).not.toBeNull();
+
+    purgeHeldDraft({ subject: 'user-b', now: NOW + HOLD_MAX_AGE_MS }, storage);
+    expect(storage.length).toBe(0);
+
+    storage.setItem('zaaf.managed.heldDraft', 'not json');
+    purgeHeldDraft({ subject: 'user-b', now: NOW }, storage);
+    expect(storage.length).toBe(0);
+  });
+
+  it('purges without throwing when the browser denies storage', () => {
+    const denied = {
+      getItem(): string | null {
+        throw new DOMException('denied', 'SecurityError');
+      },
+    } as unknown as Storage;
+    expect(() => purgeHeldDraft({ subject: 'u' }, denied)).not.toThrow();
   });
 
   it('clears', () => {

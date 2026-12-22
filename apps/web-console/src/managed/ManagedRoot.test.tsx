@@ -122,6 +122,26 @@ describe('signed in', () => {
     expect(window.sessionStorage.length).toBe(0);
   });
 
+  it('purges edits kept for another person, and expired ones, as soon as the session is ready, and keeps the signed-in persons own', async () => {
+    window.sessionStorage.clear();
+    expect(holdDraft({ setId: 'S1', subject: 'someone-else', baseVersion: 1, savedAt: Date.now(), draft: { a: 1 } })).toBe('held');
+    const first = renderManaged('/', fakeManagedApi());
+    await screen.findByRole('button', { name: /Vera Viewer/ });
+    await waitFor(() => expect(window.sessionStorage.length).toBe(0));
+    first.unmount();
+
+    expect(holdDraft({ setId: 'S1', subject: 'user-1', baseVersion: 1, savedAt: Date.now(), draft: { a: 1 } })).toBe('held');
+    const second = renderManaged('/', fakeManagedApi());
+    await screen.findByRole('button', { name: /Vera Viewer/ });
+    expect(window.sessionStorage.length).toBe(1);
+    second.unmount();
+    window.sessionStorage.clear();
+
+    expect(holdDraft({ setId: 'S1', subject: 'user-1', baseVersion: 1, savedAt: Date.now() - 9 * 60 * 60 * 1000, draft: { a: 1 } })).toBe('held');
+    renderManaged('/', fakeManagedApi());
+    await waitFor(() => expect(window.sessionStorage.length).toBe(0));
+  });
+
   it('goes to the sign-in page when sign-out fails because the session is already gone', async () => {
     const assign = vi.fn();
     const api = fakeManagedApi({ logout: async () => Promise.reject(new ApiError(401, 'session_expired', 'x', {})) });

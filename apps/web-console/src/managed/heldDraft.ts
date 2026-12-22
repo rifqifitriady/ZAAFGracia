@@ -31,11 +31,18 @@ export function clearHeldDraft(storage?: Storage): void {
   }
 }
 
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isVersion = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
 export function holdDraft(entry: HeldDraft, storage?: Storage): HoldResult {
   try {
     const target = storage ?? defaultStorage();
     // An older entry is dropped first: after a failed write it must not be offered in place of this one.
     target.removeItem(KEY);
+    // No draft document, nothing to keep.
+    if (!isObject(entry.draft)) return 'none';
+    // What could not be read back is not reported as kept.
+    if (!isVersion(entry.baseVersion) || !Number.isFinite(entry.savedAt)) return 'unavailable';
     const text = JSON.stringify({ v: VERSION, set_id: entry.setId, subject: entry.subject, base_version: entry.baseVersion, saved_at: entry.savedAt, draft: entry.draft });
     if (text.length > HOLD_MAX_CHARS) return 'too_large';
     target.setItem(KEY, text);
@@ -45,34 +52,51 @@ export function holdDraft(entry: HeldDraft, storage?: Storage): HoldResult {
   }
 }
 
+/** The stored entry, or null when it is absent, not valid, of another person, or not from the past 8 hours. */
+function readEntry(target: Storage, subject: string, now: number): HeldDraft | null {
+  const text = target.getItem(KEY);
+  if (text === null) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!isObject(value)) return null;
+  const { v, set_id, subject: owner, base_version, saved_at, draft } = value;
+  if (v !== VERSION || typeof set_id !== 'string' || typeof owner !== 'string' || !isVersion(base_version) || typeof saved_at !== 'number' || !isObject(draft)) return null;
+  // A time in the future (a clock that moved, or an entry written by hand) would never expire.
+  if (owner !== subject || saved_at > now || now - saved_at >= HOLD_MAX_AGE_MS) return null;
+  return { setId: set_id, subject: owner, baseVersion: base_version, savedAt: saved_at, draft };
+}
+
 /**
- * The entry for this person and this set, or null. An entry of another person, an entry older than
- * `HOLD_MAX_AGE_MS` and anything that does not look like an entry are removed; an entry of another set stays.
+ * The entry for this person and this set, or null. An entry of another person, an expired one and anything that
+ * does not look like an entry are removed; an entry of another set stays.
  */
 export function readHeldDraft({ subject, setId, now = Date.now() }: { subject: string; setId: string; now?: number }, storage?: Storage): HeldDraft | null {
   try {
     const target = storage ?? defaultStorage();
-    const text = target.getItem(KEY);
-    if (text === null) return null;
-    const drop = () => {
+    const entry = readEntry(target, subject, now);
+    if (entry === null) {
       target.removeItem(KEY);
       return null;
-    };
-    let value: unknown;
-    try {
-      value = JSON.parse(text);
-    } catch {
-      return drop();
     }
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) return drop();
-    const record = value as Record<string, unknown>;
-    if (record.v !== VERSION || typeof record.set_id !== 'string' || typeof record.subject !== 'string' || typeof record.base_version !== 'number' || typeof record.saved_at !== 'number' || !('draft' in record)) {
-      return drop();
-    }
-    if (record.subject !== subject || now - record.saved_at >= HOLD_MAX_AGE_MS) return drop();
-    if (record.set_id !== setId) return null;
-    return { setId: record.set_id, subject: record.subject, baseVersion: record.base_version, savedAt: record.saved_at, draft: record.draft };
+    return entry.setId === setId ? entry : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Called when a session becomes ready: removes whatever is not this person's and still valid, whichever set it
+ * belongs to, so another person's edits do not stay in the tab until a set page happens to read them.
+ */
+export function purgeHeldDraft({ subject, now = Date.now() }: { subject: string; now?: number }, storage?: Storage): void {
+  try {
+    const target = storage ?? defaultStorage();
+    if (readEntry(target, subject, now) === null) target.removeItem(KEY);
+  } catch {
+    // Storage that cannot be reached holds nothing to purge.
   }
 }

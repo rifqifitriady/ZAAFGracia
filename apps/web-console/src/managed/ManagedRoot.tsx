@@ -6,7 +6,7 @@ import authStyles from '../local/AuthPage.module.css';
 import { AppShell } from '../shell/AppShell';
 import { Sidebar } from '../shell/Sidebar';
 import { guardManaged } from './guard';
-import { clearHeldDraft, type HoldResult } from './heldDraft';
+import { clearHeldDraft, purgeHeldDraft, type HoldResult } from './heldDraft';
 import { ManagedSessionContext, makeCanAtLeast, roleOn, type ManagedEnv, type ManagedSessionValue } from './ManagedContext';
 import type { ReadOptions } from './ManagedApi';
 import { describeProblem, isRetryable, isSessionEnded } from './managedErrors';
@@ -54,13 +54,17 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
   const [ended, setEnded] = useState(false);
   // The draft boundary (Task 9) fills this with a function that keeps unsaved edits; it is called before the page is replaced.
   // A plain object in state rather than a `useRef`: the session callbacks below read it, and they are handed to the guard during render.
+  const [endedOnce] = useState(createCell);
   const [holder] = useState<MutableRefObject<(() => HoldResult) | null>>(() => ({ current: null }));
   const [heldResult, setHeldResult] = useState<HoldResult>('none');
   /** The session is over: keep what the editors hold that the control plane does not, then replace the page. */
   const endSession = useCallback(() => {
+    // Parallel 401s (an autosave and a refresh) end the session once: the second call must not hold again.
+    if (endedOnce.get() === 1) return;
+    endedOnce.set(1);
     setHeldResult(holder.current?.() ?? 'none');
     setEnded(true);
-  }, [holder]);
+  }, [holder, endedOnce]);
   const [accessError, setAccessError] = useState<unknown>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [signOutFailed, setSignOutFailed] = useState(false);
@@ -73,6 +77,11 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
   useEffect(() => {
     modeRef.current = mode;
   });
+  // Edits kept in this tab for another person, or for too long, are removed as soon as a session is ready.
+  const readySubject = mode.kind === 'ready' ? mode.session.subject : null;
+  useEffect(() => {
+    if (readySubject !== null) purgeHeldDraft({ subject: readySubject });
+  }, [readySubject]);
 
   const load = useCallback(async (): Promise<Mode> => {
     try {

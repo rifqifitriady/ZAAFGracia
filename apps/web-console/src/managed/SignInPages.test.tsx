@@ -17,6 +17,7 @@ describe('SessionEndedPanel', () => {
   ] as const)('tells what happens to unsaved edits when the result is %s', (held, pattern) => {
     render(<SessionEndedPanel held={held} />);
     expect(screen.getByText(pattern)).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(pattern);
   });
 
   it('says nothing extra for none', () => {

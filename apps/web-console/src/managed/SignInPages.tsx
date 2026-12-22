@@ -70,7 +70,11 @@ export function SessionEndedPanel({ held = 'none' }: { held?: HoldResult }) {
         <p role="alert" className={authStyles.notice}>
           {t.signIn.sessionEnded}
         </p>
-        {held !== 'none' && <p className={authStyles.intro}>{publishStrings.held.sessionEnded[held]}</p>}
+        {held !== 'none' && (
+          <p role="status" className={authStyles.intro}>
+            {publishStrings.held.sessionEnded[held]}
+          </p>
+        )}
         <a className={styles.signInLink} href={loginHref(LOGIN_PATH, window.location)}>
           {t.signIn.signInAgain}
         </a>
