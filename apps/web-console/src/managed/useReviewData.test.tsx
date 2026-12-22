@@ -1,4 +1,4 @@
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fakeManagedApi, node, nodesResponse, SET_ID } from '../test/fakeManagedApi';
 import { readReview, useReviewData } from './useReviewData';
