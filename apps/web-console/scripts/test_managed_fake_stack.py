@@ -352,3 +352,18 @@ def test_a_malformed_fault_is_refused_when_it_is_added(cp):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("PUT", DRAFT), ("POST", VALIDATE), ("POST", PUBLISH), ("POST", "/deployment-sets")],
+)
+def test_a_write_that_is_not_json_is_refused_as_the_console_server_does(cp, method, path):
+    """The real console answers 415 to any POST or PUT without a JSON content type, an empty body included."""
+    headers = {"If-Match": '"3"', "content-type": "text/plain"}
+    status, body, _ = cp(method, path, "ed", None, headers)
+    assert status == 415 and body["code"] == "request_invalid"
+    # Nothing was written: the draft is still at version 3.
+    assert cp("GET", DRAFT, "ed")[1]["version"] == 3
+    # With the header (and an empty object) the same call is not refused for its media type.
+    assert cp(method, path, "ed", {}, {"If-Match": '"3"', "content-type": "application/json; charset=utf-8"})[0] != 415

@@ -619,6 +619,9 @@ class ControlPlane(BaseHTTPRequestHandler):
     def write(self, method: str) -> None:
         length = int(self.headers.get("content-length") or 0)
         raw = self.rfile.read(length) if length else b""
+        # The console server refuses any POST or PUT that is not JSON, an empty body included, before it forwards it.
+        if self.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+            return self.problem(415, "request_invalid", detail="The request body must be application/json.")
         auth = self.headers.get("authorization", "")
         if not auth.startswith("Bearer "):
             return self.problem(401, "authentication_required")
