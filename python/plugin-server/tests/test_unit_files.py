@@ -76,3 +76,11 @@ def test_the_unit_runs_the_installed_server_and_checks_it_first() -> None:
     assert service["ExecStart"] == [f"{start} --config /etc/gateway-plugin/server.json"]
     assert service["ExecStartPre"] == [f"{start} --check --config /etc/gateway-plugin/server.json"]
     assert service["RestartPreventExitStatus"] == ["78"]
+
+
+def test_the_gateway_drop_in_orders_and_joins_the_group_without_requiring_the_plugin() -> None:
+    sections = parse(VM / "gatewayd.service.d" / "python-plugins.conf")
+    assert sections["Unit"]["After"] == ["gateway-plugin.service"]
+    assert sections["Unit"]["Wants"] == ["gateway-plugin.service"]
+    assert "Requires" not in sections["Unit"]
+    assert sections["Service"]["SupplementaryGroups"] == ["gateway-plugin"]
