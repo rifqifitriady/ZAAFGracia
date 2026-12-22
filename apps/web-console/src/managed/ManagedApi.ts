@@ -222,7 +222,7 @@ export function createManagedHttpApi(fetchImpl: Fetch = (...args) => fetch(...ar
       ),
     validateDraft: async (csrfToken, id, version) =>
       shaped<ValidationRead>(
-        await write('POST', `${set(id)}/draft/validate`, csrfToken, undefined, version === undefined ? {} : { 'If-Match': quoted(version) }),
+        await write('POST', `${set(id)}/draft/validate`, csrfToken, {}, version === undefined ? {} : { 'If-Match': quoted(version) }),
         (d) => typeof d.valid === 'boolean' && typeof d.draft_version === 'number' && typeof d.content_sha256 === 'string' && Array.isArray(d.errors),
       ),
     publish: async (csrfToken, id, { draftVersion, generation }) =>

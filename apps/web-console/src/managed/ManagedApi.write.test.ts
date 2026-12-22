@@ -53,16 +53,42 @@ describe('the write calls', () => {
     expect(JSON.parse(call!.init.body as string)).toEqual({ document: { version: 1 } });
   });
 
-  it('validates with POST and no body; the version is sent only when given', async () => {
+  it('validates with POST and an empty JSON body, because the console server refuses a POST that is not JSON; the version is sent only when given', async () => {
     const answer = { draft_version: 4, content_sha256: 'ab'.repeat(32), valid: true, validation_scope: 'static', errors: [], checked_at: '2026-12-21T10:00:00Z' };
     const { api, calls } = recorder(() => json(answer));
     expect(await api.validateDraft('csrf-1', 'S')).toEqual(answer);
     await api.validateDraft('csrf-1', 'S', 4);
     expect(calls[0]!.url).toBe('/api/managed/sets/S/draft/validate');
     expect(calls[0]!.init.method).toBe('POST');
-    expect(calls[0]!.init.body).toBeUndefined();
-    expect(calls[0]!.init.headers).toEqual({ 'X-ZAAF-Console': '1', 'X-CSRF-Token': 'csrf-1' });
-    expect(calls[1]!.init.headers).toEqual({ 'X-ZAAF-Console': '1', 'X-CSRF-Token': 'csrf-1', 'If-Match': '"4"' });
+    expect(calls[0]!.init.body).toBe('{}');
+    expect(calls[0]!.init.headers).toEqual({ 'X-ZAAF-Console': '1', 'X-CSRF-Token': 'csrf-1', 'Content-Type': 'application/json' });
+    expect(calls[1]!.init.headers).toEqual({ 'X-ZAAF-Console': '1', 'X-CSRF-Token': 'csrf-1', 'Content-Type': 'application/json', 'If-Match': '"4"' });
+  });
+
+  it('sends every write as JSON with a body: the console server answers 415 to a POST or PUT that is not', async () => {
+    const { api, calls } = recorder((url) => (url.endsWith('/publish') ? json(REVISION, { status: 201 }) : url.endsWith('/sets') ? json({ id: 'x', name: 'n', created_at: 't', generation: 0, draft_version: 0 }, { status: 201 }) : url.endsWith('/validate') ? json({ draft_version: 1, content_sha256: 'ab'.repeat(32), valid: true, validation_scope: 'static', errors: [], checked_at: 't' }) : json(SAVED)));
+    await api.putDraft('c', 'S', {}, 1);
+    await api.validateDraft('c', 'S');
+    await api.publish('c', 'S', { draftVersion: 1, generation: 1 });
+    await api.createSet('c', 'n');
+    expect(calls).toHaveLength(4);
+    for (const call of calls) {
+      expect(['POST', 'PUT']).toContain(call.init.method);
+      expect((call.init.headers as Record<string, string>)['Content-Type']).toBe('application/json');
+      expect(typeof call.init.body).toBe('string');
+      expect(() => JSON.parse(call.init.body as string)).not.toThrow();
+    }
+  });
+
+  it('never retries a write: a failed attempt is made exactly once', async () => {
+    for (const answer of [() => Promise.reject(new TypeError('network')), () => new Response('{"code":"control_plane_unreachable"}', { status: 502, headers: { 'content-type': 'application/json' } })]) {
+      const { api, calls } = recorder(answer);
+      await expect(api.putDraft('c', 'S', {}, 1)).rejects.toBeDefined();
+      await expect(api.validateDraft('c', 'S')).rejects.toBeDefined();
+      await expect(api.publish('c', 'S', { draftVersion: 1, generation: 1 })).rejects.toBeDefined();
+      await expect(api.createSet('c', 'n')).rejects.toBeDefined();
+      expect(calls).toHaveLength(4);
+    }
   });
 
   it('publishes with the draft version in the body and the generation in If-Match, and never sends a rollout key', async () => {
