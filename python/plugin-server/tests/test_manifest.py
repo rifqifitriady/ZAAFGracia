@@ -102,6 +102,30 @@ def test_bytes_that_are_not_text_or_too_deep_are_refused_as_not_json() -> None:
             parse_manifest(data)
 
 
+def test_a_recursion_error_inside_the_json_parser_is_not_valid_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*args: object, **kwargs: object) -> object:
+        raise RecursionError
+
+    monkeypatch.setattr(json, "loads", boom)
+    with pytest.raises(ManifestError, match="not valid JSON"):
+        parse_manifest(b"{}")
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [b"\xef\xbb\xbf"],
+)
+def test_a_utf8_byte_order_mark_is_refused(prefix: bytes) -> None:
+    with pytest.raises(ManifestError, match="not valid JSON"):
+        parse_manifest(prefix + encode(GOOD))
+
+
+def test_utf16_and_utf32_text_are_refused() -> None:
+    for codec in ("utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le"):
+        with pytest.raises(ManifestError, match="not valid JSON"):
+            parse_manifest(json.dumps(GOOD).encode(codec))
+
+
 def test_a_duplicate_key_or_a_non_finite_number_is_refused() -> None:
     text = encode(GOOD).decode()
     with pytest.raises(ManifestError, match="not valid JSON"):

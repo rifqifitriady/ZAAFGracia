@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from pathlib import Path
 
 import pytest
 
-from gateway_plugin_server.config import ConfigError, ServerConfig, load_config, parse_config
+from gateway_plugin_server.config import MAX_CONFIG_BYTES, ConfigError, ServerConfig, load_config, parse_config
 from gateway_plugin_server.limits import MAX_CALL_SECONDS, call_budget, grpc_options
 
 MINIMAL = {"socket_path": "/run/gateway-plugin/enrich.sock", "plugin_dir": "/opt/plugins"}
@@ -98,6 +99,43 @@ def test_a_duplicate_key_in_the_file_is_refused(tmp_path: Path) -> None:
 def test_a_very_deeply_nested_file_is_refused_as_not_valid_json(tmp_path: Path) -> None:
     path = tmp_path / "server.json"
     path.write_text("[" * 60000)
+    with pytest.raises(ConfigError, match="not valid JSON"):
+        load_config(path)
+
+
+def test_a_file_nested_past_the_interpreter_recursion_limit_is_a_config_error(tmp_path: Path) -> None:
+    depth = sys.getrecursionlimit() + 200
+    assert depth * 2 < MAX_CONFIG_BYTES
+    path = tmp_path / "server.json"
+    path.write_text("[" * depth + "]" * depth)
+    with pytest.raises(ConfigError):  # whichever way this interpreter's parser treats the nesting
+        load_config(path)
+
+
+def test_a_recursion_error_inside_the_json_parser_is_a_config_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Some interpreters (the 3.12 used in CI among them) raise RecursionError from the parser
+    # where others raise a JSON error; force it so the test does not depend on the version.
+    def boom(*args: object, **kwargs: object) -> object:
+        raise RecursionError
+
+    path = tmp_path / "server.json"
+    path.write_text("{}")
+    monkeypatch.setattr(json, "loads", boom)
+    with pytest.raises(ConfigError, match="not valid JSON"):
+        load_config(path)
+
+
+@pytest.mark.parametrize("prefix", [b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff", b"\xff\xfe\x00\x00"])
+def test_a_byte_order_mark_is_refused(tmp_path: Path, prefix: bytes) -> None:
+    path = tmp_path / "server.json"
+    path.write_bytes(prefix + json.dumps(MINIMAL).encode("utf-16" if prefix[:1] in (b"\xff", b"\xfe") else "utf-8"))
+    with pytest.raises(ConfigError, match="not valid JSON"):
+        load_config(path)
+
+
+def test_utf16_text_without_a_mark_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "server.json"
+    path.write_bytes(json.dumps(MINIMAL).encode("utf-16-le"))
     with pytest.raises(ConfigError, match="not valid JSON"):
         load_config(path)
 

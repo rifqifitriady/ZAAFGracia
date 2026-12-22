@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
+
+from .strict_json import DuplicateKeyError, JSONDocumentError, loads_strict
 
 MAX_CONFIG_BYTES = 65536
 
@@ -51,15 +52,6 @@ def _bounded(raw: dict[str, object], key: str, default: int, bounds: tuple[int, 
     return value
 
 
-def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate key")
-        result[key] = value
-    return result
-
-
 def parse_config(raw: object) -> ServerConfig:
     """Checks a decoded JSON document; unknown keys are refused."""
     if not isinstance(raw, dict):
@@ -94,9 +86,9 @@ def load_config(path: str | Path) -> ServerConfig:
     if len(data) > MAX_CONFIG_BYTES:
         raise ConfigError(f"the configuration file is larger than {MAX_CONFIG_BYTES} bytes")
     try:
-        raw = json.loads(data, object_pairs_hook=_no_duplicate_keys)
-    except ValueError as error:
-        if str(error) == "duplicate key":
-            raise ConfigError("the configuration file has a duplicate key") from None
+        raw = loads_strict(data)
+    except DuplicateKeyError:
+        raise ConfigError("the configuration file has a duplicate key") from None
+    except JSONDocumentError as error:
         raise ConfigError("the configuration file is not valid JSON") from error
     return parse_config(raw)

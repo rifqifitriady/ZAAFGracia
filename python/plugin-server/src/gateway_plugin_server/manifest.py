@@ -9,6 +9,7 @@ from importlib import resources
 from typing import Any
 
 from .schema import check_config_schema, validate_document
+from .strict_json import JSONDocumentError, loads_strict
 
 MAX_MANIFEST_BYTES = 65536
 _MAX_POINTER_CHARS = 96
@@ -36,19 +37,6 @@ def manifest_schema() -> dict[str, Any]:
     return json.loads(_packaged_schema())
 
 
-def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate key")
-        result[key] = value
-    return result
-
-
-def _refuse_constant(name: str) -> Any:
-    raise ValueError("non-finite number")
-
-
 def _printable(pointer: str) -> str:
     """The pointer as safe text: an attacker-chosen key is cut short and anything that is
     not printable ASCII is replaced, so an error never carries a long or multi-line value."""
@@ -60,8 +48,8 @@ def parse_manifest(data: bytes) -> Manifest:
     if len(data) > MAX_MANIFEST_BYTES:
         raise ManifestError(f"manifest.json is larger than {MAX_MANIFEST_BYTES} bytes")
     try:
-        raw = json.loads(data, object_pairs_hook=_no_duplicate_keys, parse_constant=_refuse_constant)
-    except (ValueError, RecursionError) as error:
+        raw = loads_strict(data)
+    except JSONDocumentError as error:
         raise ManifestError("manifest.json is not valid JSON") from error
     bad = validate_document(manifest_schema(), raw)
     if bad is not None:
