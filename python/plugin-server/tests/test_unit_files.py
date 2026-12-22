@@ -45,7 +45,8 @@ def test_the_plugin_unit_has_the_hardening_of_the_spec() -> None:
         "RestrictSUIDSGID": "yes",
         "LockPersonality": "yes",
         "RestrictNamespaces": "yes",
-        "InaccessiblePaths": "/etc/gateway /var/lib/gateway /run/gateway",
+        # The "-" makes a missing path no error: /run/gateway only exists once gatewayd runs.
+        "InaccessiblePaths": "-/etc/gateway -/var/lib/gateway -/run/gateway",
         "RestrictAddressFamilies": "AF_UNIX",
         "IPAddressDeny": "any",
         "MemoryMax": "512M",
@@ -63,6 +64,15 @@ def test_the_plugin_unit_has_the_hardening_of_the_spec() -> None:
     for key, value in single.items():
         assert service[key] == [value], key
     assert service["SystemCallFilter"] == ["@system-service", "~@privileged @resources"]
+
+
+def test_the_plugin_unit_does_not_do_what_the_spec_rules_out() -> None:
+    sections = parse(VM / "gateway-plugin.service")
+    service = sections["Service"]
+    assert "MemoryDenyWriteExecute" not in service  # a lab-VM trial decides this later
+    assert "SupplementaryGroups" not in service  # never join group gateway
+    assert "ReadWritePaths" not in service and "ReadOnlyPaths" not in service
+    assert "After" not in sections["Unit"] or "network.target" not in sections["Unit"]["After"][0]
 
 
 def test_a_crash_loop_stops_after_ten_starts_in_a_minute() -> None:

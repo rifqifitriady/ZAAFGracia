@@ -4,7 +4,6 @@
 [Unit]
 Description=ZAAF Gracia Python plugin server
 Documentation=https://github.com/rifqifitriady/ZAAFGracia/blob/main/docs/runbooks/python-plugins.md
-After=network.target
 # A crash loop must stay visible: after 10 starts in a minute the unit stays failed.
 StartLimitIntervalSec=60
 StartLimitBurst=10
@@ -25,8 +24,10 @@ TimeoutStartSec=30
 TimeoutStopSec=10
 Restart=on-failure
 RestartSec=1
-# Exit 78 (bad configuration or plugin) will not fix itself on restart. A crash, a kill and a watchdog
-# restart still restart, up to the start limit above.
+# Exit 78 (bad configuration or plugin) of the main process will not fix itself on restart. This does not
+# cover the ExecStartPre --check run: a bad configuration found there is retried until the start limit
+# above is hit (about 10 s), then the unit stays failed. A crash, a kill and a watchdog restart still
+# restart, up to the same limit.
 RestartPreventExitStatus=78
 # The server pings sd_notify WATCHDOG=1 from its event loop every 3 s; a handler that blocks the loop
 # stops the pings and systemd kills and restarts the server (spec 5.3, D6).
@@ -52,6 +53,7 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+# ProtectProc and ProcSubset need systemd 247 or newer; an older systemd ignores them with a warning.
 ProtectProc=invisible
 ProcSubset=pid
 RestrictSUIDSGID=yes
@@ -59,7 +61,9 @@ LockPersonality=yes
 RestrictNamespaces=yes
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
-InaccessiblePaths=/etc/gateway /var/lib/gateway /run/gateway
+# The "-" keeps a missing path from failing the start (226/NAMESPACE): /run/gateway only exists once
+# gatewayd runs, and this unit starts before it.
+InaccessiblePaths=-/etc/gateway -/var/lib/gateway -/run/gateway
 # An enrichment plugin that needs the network gets the drop-in documented in docs/runbooks/python-plugins.md.
 RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any
