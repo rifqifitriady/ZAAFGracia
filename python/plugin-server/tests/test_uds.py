@@ -323,11 +323,13 @@ def test_the_bound_socket_answers_with_this_users_credentials(directory: str) ->
     path = os.path.join(directory, "a.sock")
     layout = "iII"  # struct ucred: pid_t, uid_t, gid_t
 
-    async def run() -> tuple[int, int, int]:
+    async def run() -> tuple[tuple[int, int, int], int]:
         server = grpc.aio.server()
         uds.bind(server, path)
         await server.start()
         try:
+            # Taken while the server runs: on Linux grpc removes the socket file when it stops.
+            mode = stat.S_IMODE(os.lstat(path).st_mode)
             client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 client.connect(path)
@@ -336,12 +338,12 @@ def test_the_bound_socket_answers_with_this_users_credentials(directory: str) ->
                 client.close()
         finally:
             await server.stop(None)
-        return struct.unpack(layout, raw)
+        return struct.unpack(layout, raw), mode
 
-    _pid, uid, gid = asyncio.run(run())
+    (_pid, uid, gid), mode = asyncio.run(run())
     assert uid == os.geteuid()
     assert gid == os.getegid()
-    assert stat.S_IMODE(os.lstat(path).st_mode) == 0o660
+    assert mode == 0o660
 
 
 def real_bind(path: str) -> list[str]:
@@ -491,8 +493,11 @@ def test_a_socket_swapped_for_another_between_the_probe_and_the_removal_is_left_
     stale_socket(path)
 
     def swap(_address) -> None:  # type: ignore[no-untyped-def]
-        os.unlink(path)
-        stale_socket(path)  # a new file under the same name, possibly a live server's
+        # A new socket under the same name, possibly a live server's. It is made under another
+        # name first and renamed over the old one, so both inodes exist at once: unlinking the
+        # old file first lets Linux hand its inode number straight to the new file.
+        stale_socket(path + ".new")
+        os.rename(path + ".new", path)
 
     probe_hook.after_connect = swap
     with pytest.raises(uds.SocketError, match="changed while it was checked"):
