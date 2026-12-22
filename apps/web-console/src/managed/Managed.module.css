@@ -206,3 +206,9 @@
   padding: 0 var(--space-3);
   font: inherit;
 }
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+}

@@ -4,6 +4,7 @@ import { ApiError } from '../api/client';
 import { fakeManagedApi, meWith, session } from '../test/fakeManagedApi';
 import { noticeStatuses } from '../test/notices';
 import { renderManaged } from '../test/renderManaged';
+import { holdDraft } from './heldDraft';
 import { ACCESS_REFETCH_AFTER_MS, loginHref } from './ManagedRoot';
 
 const unauthenticated = () => new ApiError(401, 'unauthenticated', 'x', { mode: 'managed', login_url: '/auth/login' });
@@ -108,6 +109,17 @@ describe('signed in', () => {
     await user.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
     await waitFor(() => expect(assign).toHaveBeenCalledWith('https://idp.example/logout?x=1'));
     expect(api.logout).toHaveBeenCalledWith('csrf-1');
+  });
+
+  it('removes the edits kept for the next sign-in when the user signs out', async () => {
+    window.sessionStorage.clear();
+    expect(holdDraft({ setId: 'S1', subject: 'user-1', baseVersion: 1, savedAt: Date.now(), draft: { a: 1 } })).toBe('held');
+    const assign = vi.fn();
+    const { user } = renderManaged('/', fakeManagedApi({ logout: async () => 'https://idp.example/logout?x=1' }), assign);
+    await user.click(await screen.findByRole('button', { name: /Vera Viewer/ }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
+    await waitFor(() => expect(assign).toHaveBeenCalled());
+    expect(window.sessionStorage.length).toBe(0);
   });
 
   it('goes to the sign-in page when sign-out fails because the session is already gone', async () => {

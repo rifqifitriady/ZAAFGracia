@@ -1,8 +1,10 @@
 import { ApiError } from '../api/client';
 import { managedStrings } from '../i18n/managed';
+import { publishStrings } from '../i18n/managedPublish';
 import { AuthLayout } from '../local/AuthLayout';
 import authStyles from '../local/AuthPage.module.css';
 import { Button } from '../ui/Button';
+import type { HoldResult } from './heldDraft';
 import { LOGIN_PATH } from './safeUrl';
 import { cleanText } from './untrusted';
 import styles from './Managed.module.css';
@@ -60,7 +62,7 @@ export function SignInPage({ loginUrl, error, onRetry }: { loginUrl: string | nu
   );
 }
 
-export function SessionEndedPanel() {
+export function SessionEndedPanel({ held = 'none' }: { held?: HoldResult }) {
   return (
     <AuthLayout note={t.signIn.panelNote}>
       <div className={authStyles.card}>
@@ -68,6 +70,7 @@ export function SessionEndedPanel() {
         <p role="alert" className={authStyles.notice}>
           {t.signIn.sessionEnded}
         </p>
+        {held !== 'none' && <p className={authStyles.intro}>{publishStrings.held.sessionEnded[held]}</p>}
         <a className={styles.signInLink} href={loginHref(LOGIN_PATH, window.location)}>
           {t.signIn.signInAgain}
         </a>

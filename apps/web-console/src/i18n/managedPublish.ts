@@ -43,6 +43,21 @@ export const publishStrings = {
     startFromBaseConfirm: 'Replace and save',
     keepMyEdits: 'Keep my changes',
   },
+  held: {
+    title: 'You have unsaved edits from before you signed out',
+    body: (changes: number, when: string, empty: boolean) =>
+      `Your session ended before these edits were saved. ${
+        empty ? 'The control plane has no saved draft for this set, so all of it is new' : `They differ from the draft the control plane holds by ${changes} ${changes === 1 ? 'change' : 'changes'}`
+      }. They were kept in this browser tab at ${when}.`,
+    restore: 'Restore my edits',
+    discard: 'Discard them',
+    note: 'Restoring puts them back in the editor and saves them again unless someone changed the draft in the meantime. In that case you choose between the two versions.',
+    sessionEnded: {
+      held: 'Your unsaved edits are kept in this browser tab. After you sign in you can restore them or discard them.',
+      too_large: 'Your unsaved edits are too large to keep in this browser tab, so they are lost when you sign in again.',
+      unavailable: 'This browser does not let the console keep your unsaved edits, so they are lost when you sign in again.',
+    },
+  },
   /**
    * What the page says when a publish got no clear answer (no answer, a timeout, a 5xx). The control plane has no
    * idempotency key, so the page reads the revisions to find out and never offers to send the publish again.

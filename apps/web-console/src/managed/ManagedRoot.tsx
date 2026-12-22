@@ -1,4 +1,4 @@
-import { Activity, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError } from '../api/client';
 import { managedStrings } from '../i18n/managed';
 import { AuthLayout } from '../local/AuthLayout';
@@ -6,6 +6,7 @@ import authStyles from '../local/AuthPage.module.css';
 import { AppShell } from '../shell/AppShell';
 import { Sidebar } from '../shell/Sidebar';
 import { guardManaged } from './guard';
+import { clearHeldDraft, type HoldResult } from './heldDraft';
 import { ManagedSessionContext, makeCanAtLeast, roleOn, type ManagedEnv, type ManagedSessionValue } from './ManagedContext';
 import type { ReadOptions } from './ManagedApi';
 import { describeProblem, isRetryable, isSessionEnded } from './managedErrors';
@@ -51,6 +52,15 @@ async function loadAccess(env: ManagedEnv, options?: ReadOptions) {
 export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string | null }) {
   const [mode, setMode] = useState<Mode>({ kind: 'checking' });
   const [ended, setEnded] = useState(false);
+  // The draft boundary (Task 9) fills this with a function that keeps unsaved edits; it is called before the page is replaced.
+  // A plain object in state rather than a `useRef`: the session callbacks below read it, and they are handed to the guard during render.
+  const [holder] = useState<MutableRefObject<(() => HoldResult) | null>>(() => ({ current: null }));
+  const [heldResult, setHeldResult] = useState<HoldResult>('none');
+  /** The session is over: keep what the editors hold that the control plane does not, then replace the page. */
+  const endSession = useCallback(() => {
+    setHeldResult(holder.current?.() ?? 'none');
+    setEnded(true);
+  }, [holder]);
   const [accessError, setAccessError] = useState<unknown>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [signOutFailed, setSignOutFailed] = useState(false);
@@ -105,7 +115,7 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
       } catch (error) {
         // Only a 401 ends the session. A 503 from an identity provider that is down, or a control plane that
         // cannot be reached, keeps the page and its data: the roles are fetched again below.
-        if (isSessionEnded(error)) setEnded(true);
+        if (isSessionEnded(error)) endSession();
         else {
           accessFailures.set(accessFailures.get() + 1);
           setAccessError(error);
@@ -113,7 +123,7 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
         return false;
       }
     },
-    [env, lastRefetch, accessFailures],
+    [env, lastRefetch, accessFailures, endSession],
   );
 
   // A failed refresh that waiting can fix is tried again by itself, as a background read.
@@ -149,7 +159,7 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
     },
     [refreshAccess, lastRefetch],
   );
-  const onSessionEnded = useCallback(() => setEnded(true), []);
+  const onSessionEnded = endSession;
   const guarded = useMemo(() => guardManaged(env.api, { onSessionEnded, onForbidden }), [env.api, onSessionEnded, onForbidden]);
 
   // Roles are refetched when the window gets focus after five minutes.
@@ -170,6 +180,8 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
 
   const csrf = mode.kind === 'ready' ? mode.session.csrf_token : '';
   const logout = useCallback(async () => {
+    // Signing out removes the edits kept for the next sign-in.
+    clearHeldDraft();
     setSigningOut(true);
     setSignOutFailed(false);
     let target = safeLogoutUrl(null);
@@ -208,7 +220,7 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
   if (mode.kind === 'failed') return <FailedPage message={mode.message} onRetry={retry} />;
 
   const selected = setName === null ? null : (mode.sets.find((s) => s.name === setName) ?? null);
-  if (setName !== null && !selected) return ended ? <SessionEndedPanel /> : <SetNotFoundPage name={setName} />;
+  if (setName !== null && !selected) return ended ? <SessionEndedPanel held={heldResult} /> : <SetNotFoundPage name={setName} />;
   const role: ManagedRole | null = selected ? roleOn(mode.me, selected.id) : mode.me.global_role;
 
   const value: ManagedSessionValue = {
@@ -231,7 +243,7 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
 
   return (
     <>
-      {ended && <SessionEndedPanel />}
+      {ended && <SessionEndedPanel held={heldResult} />}
       <Activity mode={ended ? 'hidden' : 'visible'}>
         <ManagedSessionContext.Provider value={value}>
           <AppShell
