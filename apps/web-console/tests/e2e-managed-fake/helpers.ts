@@ -10,6 +10,8 @@ export const CSP =
 export const PAYMENTS = '11111111-1111-4111-8111-111111111111';
 export const ROLLOUT = '33333333-3333-4333-8333-333333333333';
 export const SHA = 'ab'.repeat(32);
+/** The host the example configuration's first route answers for: what a test types over to make an edit. */
+export const EXAMPLE_HOST = 'api.localhost';
 
 /**
  * Where the evidence screenshots go when ZAAF_E2E_EVIDENCE=1: docs/evidence/console-u3-managed/screenshots/<width>/<name>.png
@@ -29,6 +31,14 @@ export const stack = {
   state: (keys: Record<string, unknown>) => post('/state', keys),
   idp: (settings: { login_as?: string | null; deny?: string | null; available?: boolean; fail_refresh?: boolean }) => post('/idp', settings),
   controlPlane: (up: boolean) => post('/cp', { up }),
+  /** Puts the fake control plane in a named state: `editing` (real documents, a draft equal to generation 5), or one step of the fleet / another person's save or publish. */
+  scenario: (name: 'editing' | 'advance' | 'other_saves' | 'other_publishes', set = 'payments') => post('/scenario', { name, set }),
+  /** One-shot faults of writes (see the fake stack's docstring). */
+  faults: (list: Record<string, unknown>[]) => post('/state', { write_faults: list }),
+  /** The writes the fake control plane has received, oldest first (documents are reduced to their hash). */
+  calls: async (): Promise<
+    { method: string; path: string; subject: string; if_match: string | null; draft_version: number | null; sha: string | null; status: number | null }[]
+  > => (await fetch(`${CONTROL}/calls`)).json() as Promise<never>,
 };
 
 /** Signs in as `user` through the fake identity provider and lands on `path`. */
