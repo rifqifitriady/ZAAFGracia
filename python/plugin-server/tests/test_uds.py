@@ -56,8 +56,9 @@ def test_a_socket_somebody_listens_on_is_never_removed(directory: str) -> None:
     path = os.path.join(directory, "a.sock")
     sock = listen(path)
     try:
-        with pytest.raises(uds.SocketError, match="another process is listening"):
+        with pytest.raises(uds.SocketError, match="another process is listening") as live:
             uds.prepare_socket_path(path)
+        assert not isinstance(live.value, uds.SocketDirectoryError)  # a retry can succeed
         assert os.path.exists(path)
     finally:
         sock.close()
@@ -93,7 +94,7 @@ def test_a_symbolic_link_at_the_socket_path_is_never_followed_or_removed(directo
 def test_a_directory_others_or_the_group_can_write_is_refused(directory: str) -> None:
     for mode in (0o770, 0o707, 0o777):
         os.chmod(directory, mode)
-        with pytest.raises(uds.SocketError, match="writable"):
+        with pytest.raises(uds.SocketDirectoryError, match="writable"):
             uds.prepare_socket_path(os.path.join(directory, "a.sock"))
     os.chmod(directory, 0o750)
     uds.prepare_socket_path(os.path.join(directory, "a.sock"))
@@ -104,18 +105,18 @@ def test_a_directory_that_is_a_link_or_missing_is_refused(directory: str) -> Non
     link = directory + "-link"
     os.symlink(directory, link)
     try:
-        with pytest.raises(uds.SocketError, match="not a directory"):
+        with pytest.raises(uds.SocketDirectoryError, match="not a directory"):
             uds.prepare_socket_path(os.path.join(link, "a.sock"))
     finally:
         os.unlink(link)
-    with pytest.raises(uds.SocketError, match="cannot be read"):
+    with pytest.raises(uds.SocketDirectoryError, match="cannot be read"):
         uds.prepare_socket_path(os.path.join(directory, "missing", "a.sock"))
 
 
 def test_a_directory_that_is_a_file_is_refused(directory: str) -> None:
     not_a_directory = os.path.join(directory, "file")
     Path(not_a_directory).write_text("x")
-    with pytest.raises(uds.SocketError, match="not a directory"):
+    with pytest.raises(uds.SocketDirectoryError, match="not a directory"):
         uds.prepare_socket_path(os.path.join(not_a_directory, "a.sock"))
 
 
@@ -123,7 +124,7 @@ def test_a_directory_owned_by_another_user_is_refused(
     directory: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(os, "geteuid", lambda: os.stat(directory).st_uid + 1)
-    with pytest.raises(uds.SocketError, match="owned by another user"):
+    with pytest.raises(uds.SocketDirectoryError, match="owned by another user"):
         uds.prepare_socket_path(os.path.join(directory, "a.sock"))
 
 

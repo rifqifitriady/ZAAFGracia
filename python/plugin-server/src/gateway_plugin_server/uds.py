@@ -21,6 +21,13 @@ class SocketError(Exception):
     """The socket cannot be made safely. The message names the problem, never a path."""
 
 
+class SocketDirectoryError(SocketError):
+    """The directory for the socket is unusable (not a plain directory, unreadable, owned by
+    another user or writable by others). Starting again will not change that, so the server
+    exits with the configuration code. Every other `SocketError` (a live socket, a probe that
+    failed, a bind that failed) can pass on a retry."""
+
+
 def _split(path: str) -> tuple[str, str]:
     parent, name = os.path.split(path)
     if not path.startswith("/") or not name or "\0" in path:
@@ -34,16 +41,16 @@ def _open_parent(parent: str) -> int:
         directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
         if error.errno in (errno.ELOOP, errno.ENOTDIR):
-            raise SocketError("the socket directory is not a directory (or is a symbolic link)") from None
-        raise SocketError(f"the socket directory cannot be read ({error.strerror})") from None
+            raise SocketDirectoryError("the socket directory is not a directory (or is a symbolic link)") from None
+        raise SocketDirectoryError(f"the socket directory cannot be read ({error.strerror})") from None
     try:
         info = os.fstat(directory)
         if not stat.S_ISDIR(info.st_mode):
-            raise SocketError("the socket directory is not a directory (or is a symbolic link)")
+            raise SocketDirectoryError("the socket directory is not a directory (or is a symbolic link)")
         if info.st_uid != os.geteuid():
-            raise SocketError("the socket directory is owned by another user")
+            raise SocketDirectoryError("the socket directory is owned by another user")
         if info.st_mode & 0o022:
-            raise SocketError("the socket directory is writable by its group or by others")
+            raise SocketDirectoryError("the socket directory is writable by its group or by others")
     except BaseException:
         os.close(directory)
         raise
