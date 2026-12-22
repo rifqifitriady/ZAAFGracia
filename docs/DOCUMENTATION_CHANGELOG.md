@@ -1,5 +1,14 @@
 # Changelog dokumentasi
 
+## C4c — 21 Desember 2026
+
+- Plugin server Python (C4c): paket `python/plugin-server` kini berisi server gRPC (`gateway_plugin_server`: konfigurasi, limits, loader dengan validasi manifest, socket Unix 0660 yang diverifikasi, `Describe` dan `Execute`, watchdog `sd_notify`) dan SDK `gateway_plugin_sdk` (`Request`, `Continue`, `Reject`, `Mutation`, `@before_upstream`). Handler wajib `async`; plugin dimuat sekali saat start dan ditolak bila berupa symlink atau dapat ditulis grup/others.
+- Kontrak baru `contracts/config/python-plugin-v1.schema.json`; plugin referensi `plugins/python/{add-header,tier}`.
+- Packaging: unit `gateway-plugin.service` ber-hardening (`Type=notify`, `WatchdogSec=10`, tanpa capability, `AF_UNIX` saja), drop-in `gatewayd.service.d/python-plugins.conf`, opsi `install.sh --with-python-plugins` (venv per rilis dari lock ber-hash, pemeriksaan plugin sebelum `current` berpindah), `uninstall.sh` yang hanya menghapus yang dipasangnya, dan runbook `docs/runbooks/python-plugins.md`. Node managed menolak opsi ini sampai C4d.
+- Test: `tests/integration/test_python_plugin_real.py` menjalankan skenario C4b terhadap server nyata (fault 10 dan 11 hanya di Linux root), `deploy/tests/plugin-smoke.sh` menguji instalasi di host Linux, dan CI (`plugin-server.yml`, `rust.yml`, `package.yml`) diperluas.
+- Status bukti: server, loader, watchdog (logika), paket dan skenario E2E dijalankan di macOS saja. Perilaku systemd nyata (`Type=notify`, `WatchdogSec`, urutan `InaccessiblePaths`), test batas credential `SO_PEERCRED`, `plugin-smoke.sh` dan filter path CI baru belum dijalankan di Linux; hasilnya dicatat di pull request setelah run Linux pertama.
+- Diselaraskan: OPERATIONS, README, PROJECT_STRUCTURE, IMPLEMENTATION_PLAN, ACCEPTANCE_MATRIX (FR-19, bukti belum lengkap sampai C4d), README `examples/standalone`, ADR-020. Dokumen desain teknis (§12, §17) dan baris tabel E1 tidak diubah; keduanya bergerak bersama C4d.
+
 ## U3-managed, bagian a — 21 Desember 2026
 
 - Tambah `python/managed-console` (`zaaf-console-managed`: OIDC code flow + PKCE, session in-memory, forwarder allow-list ke control plane) dan view managed read-only di `apps/web-console` (sets, state fleet, revisi, rollout, policy, node, activity, My access). Publish, rollback, kebijakan rollout, buat set dan step-up (U3m-b/c) belum ada.
