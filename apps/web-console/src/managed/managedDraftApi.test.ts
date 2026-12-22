@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { ApiError, NoAnswer } from '../api/client';
+import { ApiError, BackendUnavailable, NoAnswer } from '../api/client';
 import { loadExampleConfig } from '../draft/example';
 import { draftRead, fakeManagedApi, SET_ID, validationRead } from '../test/fakeManagedApi';
+import { ServerDraftUnreadable } from '../local/LocalSync';
+import { describeProblem } from './managedErrors';
 import { DraftNotEditable, editableConfig, managedDraftApi } from './managedDraftApi';
 
 const base = loadExampleConfig();
@@ -65,11 +67,47 @@ describe('managedDraftApi', () => {
     expect((error as ApiError).message).toContain('newer draft');
   });
 
-  it('turns no answer into plain text', async () => {
-    const { sync } = adapter({ putDraft: async () => Promise.reject(new NoAnswer()) });
+  it('turns no answer into our own text, not the local console wording of the raw error', async () => {
+    const raw = new NoAnswer();
+    const { sync } = adapter({ putDraft: async () => Promise.reject(raw) });
     const error = await sync.putDraft('{}', 1).catch((e: unknown) => e);
+    expect(error).not.toBeInstanceOf(NoAnswer);
     expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message.length).toBeGreaterThan(10);
+    expect((error as Error).message).toBe(describeProblem(new NoAnswer()).text);
+    expect((error as Error).message).not.toBe(raw.message);
+  });
+
+  it('turns an unreadable answer into our own text too', async () => {
+    const raw = new BackendUnavailable();
+    const { sync } = adapter({ validateDraft: async () => Promise.reject(raw) });
+    const error = await sync.validate().catch((e: unknown) => e);
+    expect(error).not.toBeInstanceOf(BackendUnavailable);
+    expect((error as Error).message).toBe(describeProblem(new BackendUnavailable()).text);
+    expect((error as Error).message).not.toBe(raw.message);
+  });
+
+  it('carries the version of a draft it cannot open, so a conflict can still be resolved', async () => {
+    const { sync } = adapter({ getDraft: async () => draftRead({ version: 8, document: { spec: [] } }) });
+    const error = await sync.getDraft().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ServerDraftUnreadable);
+    expect((error as ServerDraftUnreadable).version).toBe(8);
+    const empty = adapter({ getDraft: async () => draftRead({ version: 0, document: null }) });
+    expect(await empty.sync.getDraft().catch((e: unknown) => e)).toMatchObject({ version: 0, reason: 'empty' });
+  });
+
+  it('saves and reads back a secret-looking value exactly as typed, never masked', async () => {
+    const secret = { ...base, spec: { ...base.spec, backends: [{ ...base.spec.backends[0]!, auth: { password: 'p-9f3', token: 'tok-1' } }] } };
+    let stored: unknown = null;
+    const { sync } = adapter({
+      putDraft: async (_csrf: string, _set: string, document: unknown, version: number) => {
+        stored = document;
+        return { version: version + 1 };
+      },
+      getDraft: async () => draftRead({ document: stored }),
+    });
+    await sync.putDraft(JSON.stringify(secret), 1);
+    expect(stored).toEqual(secret);
+    expect((await sync.getDraft()).draft).toEqual(secret);
   });
 
   it('sends exactly the JSON it was given, parsed, and nothing else', async () => {

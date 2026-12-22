@@ -1,17 +1,24 @@
 import { act, render } from '@testing-library/react';
 import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DraftProvider } from '../draft/DraftProvider';
+import { ApiError } from '../api/client';
+import type { GatewayConfig } from '../contract/native-config';
+import { DraftProvider, useDraft } from '../draft/DraftProvider';
 import { loadExampleConfig } from '../draft/example';
 import { fakeApi } from '../test/fakeApi';
-import { AUTOSAVE_DELAY_MS, LocalSyncProvider, useLocalSync, type DraftSyncApi, type LocalSync } from './LocalSync';
+import { AUTOSAVE_DELAY_MS, LocalSyncProvider, ServerDraftUnreadable, useLocalSync, type DraftSyncApi, type LocalSync } from './LocalSync';
 
 function mount(props: { api?: DraftSyncApi; initialVersion: number; initialServerJson?: string | null; onUnsavedChange?: (unsaved: boolean) => void }) {
   let sync!: LocalSync;
+  let draft!: GatewayConfig;
+  let dispatch!: ReturnType<typeof useDraft>['dispatch'];
   const Probe = () => {
     const value = useLocalSync()!;
+    const state = useDraft();
     useEffect(() => {
       sync = value;
+      draft = state.draft;
+      dispatch = state.dispatch;
     });
     return null;
   };
@@ -25,7 +32,12 @@ function mount(props: { api?: DraftSyncApi; initialVersion: number; initialServe
     </DraftProvider>,
   );
   const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
-  return { api: mocks, now: () => sync, wait };
+  const edit = (host: string) =>
+    act(() => {
+      const route = draft.spec.routes[0]!;
+      dispatch({ type: 'upsertRoute', previousId: route.id, route: { ...route, hostnames: [host] } });
+    });
+  return { api: mocks, now: () => sync, draft: () => draft, edit, wait };
 }
 
 beforeEach(() => vi.useFakeTimers());
@@ -78,5 +90,99 @@ describe('LocalSyncProvider initialServerJson', () => {
     await wait(AUTOSAVE_DELAY_MS);
     expect(calls).toHaveLength(1);
     expect(now().saveStatus).toBe('saved');
+  });
+});
+
+describe('LocalSyncProvider with a server that holds no document', () => {
+  it('shows the conflict, keeps the edit and overwrites at the new version when a second writer got in first', async () => {
+    const api = fakeApi({
+      putDraft: vi
+        .fn<DraftSyncApi['putDraft']>()
+        .mockRejectedValueOnce(new ApiError(412, 'version_conflict', 'Someone saved a newer draft.', { code: 'version_conflict' }))
+        .mockResolvedValue({ version: 6 }),
+      getDraft: async () => ({ version: 5, draft: { ...loadExampleConfig(), metadata: { name: 'written-by-the-other-editor' } }, base: loadExampleConfig() }),
+    });
+    const { now, draft, wait } = mount({ api, initialVersion: 0, initialServerJson: null });
+    await wait(AUTOSAVE_DELAY_MS);
+    expect(now().saveStatus).toBe('conflict');
+    expect(draft()).toEqual(loadExampleConfig());
+    await act(async () => void (await now().overwriteServerDraft()));
+    expect(api.putDraft).toHaveBeenLastCalledWith(expect.any(String), 5);
+    expect(now().saveStatus).toBe('saved');
+    expect(now().serverVersion).toBe(6);
+  });
+
+  it('keeps the edit as unsaved after a failed first write and does not retry on its own', async () => {
+    const unsaved = vi.fn();
+    const api = fakeApi({ putDraft: vi.fn<DraftSyncApi['putDraft']>(async () => Promise.reject(new Error('the control plane is down'))) });
+    const { now, wait } = mount({ api, initialVersion: 0, initialServerJson: null, onUnsavedChange: unsaved });
+    await wait(AUTOSAVE_DELAY_MS);
+    expect(now().saveStatus).toBe('error');
+    expect(now().saveError).toContain('the control plane is down');
+    expect(unsaved).toHaveBeenLastCalledWith(true);
+    await wait(AUTOSAVE_DELAY_MS * 5);
+    expect(api.putDraft).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a conflict with a server draft the editors cannot open', () => {
+  const unreadable = () => new ServerDraftUnreadable(9, 'The saved draft is not shaped like a gateway configuration.');
+  const conflicted = async () => {
+    const api = fakeApi({
+      putDraft: vi
+        .fn<DraftSyncApi['putDraft']>()
+        .mockRejectedValueOnce(new ApiError(412, 'version_conflict', 'Someone saved a newer draft.', { code: 'version_conflict' }))
+        .mockResolvedValue({ version: 10 }),
+      getDraft: async () => Promise.reject(unreadable()),
+    });
+    const view = mount({ api, initialVersion: 3, initialServerJson: '{"older":true}' });
+    await view.wait(AUTOSAVE_DELAY_MS);
+    expect(view.now().saveStatus).toBe('conflict');
+    return { ...view, api };
+  };
+
+  it('lets the user overwrite it: the edits are saved against the version the server holds now', async () => {
+    const { api, now, draft, wait } = await conflicted();
+    const mine = JSON.stringify(draft());
+    await act(async () => void (await now().overwriteServerDraft()));
+    expect(api.putDraft).toHaveBeenCalledTimes(2);
+    const [json, version] = api.putDraft.mock.calls[1]!;
+    expect(version).toBe(9);
+    expect(json).toBe(mine);
+    expect(now().saveStatus).toBe('saved');
+    expect(now().serverVersion).toBe(10);
+    expect(now().unreadableServerDraft).toBeNull();
+    await wait(AUTOSAVE_DELAY_MS * 3);
+    expect(api.putDraft).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not touch the edits on Reload; it says why and offers the starting configuration instead', async () => {
+    const { api, now, draft } = await conflicted();
+    const mine = JSON.stringify(draft());
+    await act(async () => void (await now().reloadServerDraft()));
+    expect(now().saveStatus).toBe('conflict');
+    expect(now().unreadableServerDraft).toContain('not shaped like a gateway configuration');
+    expect(JSON.stringify(draft())).toBe(mine);
+    expect(api.putDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it('replaces the edits with the starting configuration only when asked, and then saves it over the server draft', async () => {
+    const { api, now, draft, edit, wait } = await conflicted();
+    await edit('typed.example.test');
+    await act(async () => void (await now().reloadServerDraft()));
+    expect(draft().spec.routes[0]!.hostnames).toEqual(['typed.example.test']);
+    await act(async () => void now().startFromBase());
+    expect(draft()).toEqual(loadExampleConfig());
+    await wait(AUTOSAVE_DELAY_MS);
+    expect(api.putDraft).toHaveBeenCalledTimes(2);
+    expect(api.putDraft.mock.calls[1]![1]).toBe(9);
+    expect(now().saveStatus).toBe('saved');
+  });
+
+  it('refuses to replace the edits when there is no unreadable server draft to start over from', async () => {
+    const { now, draft } = mount({ initialVersion: 1 });
+    const before = JSON.stringify(draft());
+    await act(async () => void now().startFromBase());
+    expect(JSON.stringify(draft())).toBe(before);
   });
 });

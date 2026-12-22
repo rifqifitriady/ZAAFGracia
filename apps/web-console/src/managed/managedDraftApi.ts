@@ -1,7 +1,7 @@
 import { ApiError, BackendUnavailable, NoAnswer } from '../api/client';
 import type { GatewayConfig } from '../contract/native-config';
 import { publishStrings } from '../i18n/managedPublish';
-import type { DraftSyncApi } from '../local/LocalSync';
+import { ServerDraftUnreadable, type DraftSyncApi } from '../local/LocalSync';
 import type { ManagedApi } from './ManagedApi';
 import { describeProblem } from './managedErrors';
 
@@ -24,9 +24,13 @@ export function editableConfig(document: unknown): GatewayConfig | null {
   return document as unknown as GatewayConfig;
 }
 
-export class DraftNotEditable extends Error {
-  constructor(readonly reason: 'empty' | 'shape') {
-    super(publishStrings.draft.notEditable(reason));
+/** The server holds no document, or one the editors cannot open. It carries the version, so a conflict can still be resolved. */
+export class DraftNotEditable extends ServerDraftUnreadable {
+  constructor(
+    readonly reason: 'empty' | 'shape',
+    version: number,
+  ) {
+    super(version, publishStrings.draft.notEditable(reason));
     this.name = 'DraftNotEditable';
   }
 }
@@ -60,9 +64,9 @@ export function managedDraftApi({ api, csrfToken, setId, base }: { api: ManagedA
   return {
     getDraft: translated(async () => {
       const read = await api.getDraft(setId);
-      if (read.document === null) throw new DraftNotEditable('empty');
+      if (read.document === null) throw new DraftNotEditable('empty', read.version);
       const draft = editableConfig(read.document);
-      if (!draft) throw new DraftNotEditable('shape');
+      if (!draft) throw new DraftNotEditable('shape', read.version);
       return { version: read.version, draft, base };
     }),
     putDraft: translated(async (json: string, version: number) => {
