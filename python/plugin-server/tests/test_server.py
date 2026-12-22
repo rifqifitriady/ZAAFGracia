@@ -407,3 +407,23 @@ def test_a_handler_that_swallows_the_budget_cancel_still_gets_a_deadline_not_a_l
             await expect_status(server.stub.Execute(execute_request(remaining_timeout_ms=50)), grpc.StatusCode.DEADLINE_EXCEEDED)
 
     run(scenario())
+
+
+def test_the_server_log_never_holds_a_header_value_or_a_config_value(caplog: pytest.LogCaptureFixture) -> None:
+    @before_upstream
+    async def handler(request: Request) -> Continue:
+        raise RuntimeError("plugin failed")
+
+    async def scenario() -> None:
+        wire = execute_request(
+            allowed_headers=[pb.Header(name="x-user", values=[b"header-sentinel"])],
+            plugin_config_json=b'{"key": "config-sentinel"}',
+        )
+        async with running({"demo": make_plugin(handler)}) as server:
+            await expect_status(server.stub.Execute(wire), grpc.StatusCode.INTERNAL)
+            await expect_status(server.stub.Execute(execute_request(plugin_config_json=b"{")), grpc.StatusCode.INVALID_ARGUMENT)
+
+    with caplog.at_level(logging.DEBUG):
+        run(scenario())
+    assert "handler_error plugin=demo" in caplog.text
+    assert "header-sentinel" not in caplog.text and "config-sentinel" not in caplog.text
