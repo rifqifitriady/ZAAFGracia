@@ -4,3 +4,4 @@ h2==4.4.1
 cryptography==50.0.2
 websockets==17.4
 grpcio==1.85.4
+protobuf==7.36.2
