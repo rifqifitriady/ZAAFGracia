@@ -15,6 +15,7 @@ from gateway_plugin_server.proto.gateway.plugin.v1 import plugin_pb2 as pb
 from gateway_plugin_server.server import (
     PROTOCOL_VERSION,
     check_describe_fits,
+    describe_failure,
     describe_response,
     encode_answer,
     freeze,
@@ -94,3 +95,38 @@ def test_anything_but_continue_or_reject_is_a_type_error(answer: object) -> None
 def test_the_describe_answer_is_valid_json_per_plugin() -> None:
     response = describe_response({"a": _plugin("a", {"type": "object", "maxProperties": 3})})
     assert json.loads(response.plugins[0].config_schema_json) == {"type": "object", "maxProperties": 3}
+
+
+def _recurse(depth: int) -> None:
+    if depth:
+        _recurse(depth - 1)
+    raise ValueError("message-sentinel")
+
+
+def test_a_failure_is_described_by_class_and_frames_without_the_message() -> None:
+    try:
+        try:
+            raise KeyError("cause-sentinel")
+        except KeyError as inner:
+            raise ValueError("message-sentinel") from inner
+    except ValueError as error:
+        text = describe_failure(error)
+    assert text.startswith("ValueError")
+    assert "KeyError" in text and "test_a_failure_is_described_by_class_and_frames_without_the_message" in text
+    assert "sentinel" not in text
+
+
+def test_the_frames_of_a_failure_are_capped_to_the_innermost_ones() -> None:
+    try:
+        _recurse(60)
+    except ValueError as error:
+        text = describe_failure(error)
+    assert text.count("in _recurse") == 20
+    assert "sentinel" not in text
+
+
+def test_a_cyclic_exception_chain_is_described_once_per_exception() -> None:
+    first, second = ValueError("a"), KeyError("b")
+    first.__context__, second.__context__ = second, first
+    text = describe_failure(first)
+    assert text.count("ValueError") == 1 and text.count("KeyError") == 1

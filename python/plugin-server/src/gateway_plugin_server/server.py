@@ -1,10 +1,18 @@
-"""The gRPC servicer and the server loop (C4 spec sections 8, 9.2 and 14)."""
+"""The gRPC servicer and the server loop (C4 spec sections 8, 9.2 and 14).
+
+What this module does not do: a handler that blocks the event loop (a long CPU loop,
+`time.sleep`) keeps the loop from running the budget timer, so its late answer is still
+sent; stopping such a server is the loop-lag watchdog's job (C4e), not the servicer's.
+The log holds the plugin id, exception class names and traceback frames, never an
+exception message, a header value or a config value (spec T13).
+"""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import traceback
 from collections.abc import Callable
 from importlib import metadata
 from types import MappingProxyType
@@ -32,6 +40,8 @@ _OPERATIONS = {
     "remove": pb.MUTATION_OPERATION_REMOVE,
 }
 _CONFIG_CACHE_LIMIT = 128
+_LOG_FRAMES = 20  # innermost frames logged per exception
+_LOG_CHAIN = 5  # exceptions logged per failure (the error and what it was raised from)
 
 
 def server_version() -> str:
@@ -39,6 +49,22 @@ def server_version() -> str:
         return metadata.version("gateway-plugin-server")
     except metadata.PackageNotFoundError:
         return "unknown"
+
+
+def describe_failure(error: BaseException) -> str:
+    """An exception for the journal: class names and traceback frames (file, line, function)
+    only. The message is left out because plugin code may build it from a header value or a
+    config value; so are locals and source lines. Chained exceptions are reduced the same way."""
+    lines: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen and len(seen) < _LOG_CHAIN:
+        seen.add(id(current))
+        lines.append(type(current).__name__ if not lines else f"caused by {type(current).__name__}")
+        frames = [(f.f_code.co_filename, number, f.f_code.co_name) for f, number in traceback.walk_tb(current.__traceback__)]
+        lines.extend(f'  File "{name}", line {number}, in {function}' for name, number, function in frames[-_LOG_FRAMES:])
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    return "\n".join(lines)
 
 
 def freeze(value: Any) -> Any:
@@ -129,15 +155,22 @@ class PluginServicer(rpc.PluginServiceServicer):
         try:
             async with timeout:
                 answer = await plugin.handler(sdk_request)
-        except asyncio.CancelledError:
-            log.debug("call_cancelled plugin=%s", request.plugin_id)
-            raise
+        except asyncio.CancelledError as error:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling() > 0:  # the client, the budget or the shutdown cancelled the call
+                log.debug("call_cancelled plugin=%s", request.plugin_id)
+                raise
+            # Nobody cancelled this call: the handler raised CancelledError itself (for example it
+            # awaited a task cancelled elsewhere). Re-raising would leave the gateway without any
+            # answer until its own timer fires, so it is a plugin error.
+            log.error("handler_error plugin=%s error=%s", request.plugin_id, describe_failure(error))
+            failure = (grpc.StatusCode.INTERNAL, "plugin failed")
         except Exception as error:
             if isinstance(error, TimeoutError) and timeout.expired():
                 log.warning("handler_deadline plugin=%s", request.plugin_id)
                 failure = (grpc.StatusCode.DEADLINE_EXCEEDED, "deadline exceeded")
             else:
-                log.error("handler_error plugin=%s error=%s", request.plugin_id, type(error).__name__, exc_info=error)
+                log.error("handler_error plugin=%s error=%s", request.plugin_id, describe_failure(error))
                 failure = (grpc.StatusCode.INTERNAL, "plugin failed")
         else:
             if timeout.expired():  # the handler swallowed the cancel: its answer came too late to use
@@ -153,7 +186,9 @@ class PluginServicer(rpc.PluginServiceServicer):
             await context.abort(grpc.StatusCode.INTERNAL, "plugin failed")
         if response.ByteSize() > self._config.max_response_bytes:
             log.error("answer_too_large plugin=%s", request.plugin_id)
-            await context.abort(grpc.StatusCode.INTERNAL, "answer too large")
+            # The gateway reads its own oversize decode as OUT_OF_RANGE, which its circuit does
+            # not count (spec 9.5, 11.1): a too-large answer is invalid output, not a sick server.
+            await context.abort(grpc.StatusCode.OUT_OF_RANGE, "answer too large")
         return response
 
     def _request(self, wire: pb.ExecuteRequest) -> Request:

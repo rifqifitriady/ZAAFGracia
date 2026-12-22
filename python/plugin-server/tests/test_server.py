@@ -154,7 +154,7 @@ def test_a_request_the_server_cannot_serve_gets_a_status_the_gateway_does_not_co
     run(scenario())
 
 
-def test_a_handler_error_is_internal_and_its_message_stays_in_the_log(caplog: pytest.LogCaptureFixture) -> None:
+def test_a_handler_error_is_internal_with_a_fixed_message_and_its_class_in_the_log(caplog: pytest.LogCaptureFixture) -> None:
     @before_upstream
     async def handler(request: Request) -> Continue:
         raise RuntimeError("detail-sentinel")
@@ -265,14 +265,14 @@ def test_a_request_over_max_request_bytes_is_refused_by_the_transport() -> None:
     run(scenario())
 
 
-def test_an_answer_over_max_response_bytes_is_a_plugin_error_not_overload() -> None:
+def test_an_answer_over_max_response_bytes_is_out_of_range_which_the_gateway_does_not_count() -> None:
     @before_upstream
     async def handler(request: Request) -> Continue:
         return Continue([Mutation.set("x-big", "a" * 300)])
 
     async def scenario() -> None:
         async with running({"demo": make_plugin(handler)}, max_response_bytes=256) as server:
-            await expect_status(server.stub.Execute(execute_request()), grpc.StatusCode.INTERNAL)
+            await expect_status(server.stub.Execute(execute_request()), grpc.StatusCode.OUT_OF_RANGE)
 
     run(scenario())
 
@@ -427,3 +427,42 @@ def test_the_server_log_never_holds_a_header_value_or_a_config_value(caplog: pyt
         run(scenario())
     assert "handler_error plugin=demo" in caplog.text
     assert "header-sentinel" not in caplog.text and "config-sentinel" not in caplog.text
+
+
+def test_the_log_holds_no_exception_message_from_plugin_code_even_in_a_chain(caplog: pytest.LogCaptureFixture) -> None:
+    @before_upstream
+    async def handler(request: Request) -> Continue:
+        user = request.headers.first("x-user")
+        try:
+            raise KeyError(request.config["key"])
+        except KeyError as inner:
+            raise ValueError(f"invalid user {user}") from inner
+
+    async def scenario() -> None:
+        wire = execute_request(
+            allowed_headers=[pb.Header(name="x-user", values=[b"header-sentinel"])],
+            plugin_config_json=b'{"key": "config-sentinel"}',
+        )
+        async with running({"demo": make_plugin(handler)}) as server:
+            await expect_status(server.stub.Execute(wire), grpc.StatusCode.INTERNAL)
+
+    with caplog.at_level(logging.DEBUG):
+        run(scenario())
+    assert "handler_error plugin=demo error=ValueError" in caplog.text
+    assert "KeyError" in caplog.text and "in handler" in caplog.text  # the chain and the frames are there
+    assert "header-sentinel" not in caplog.text and "config-sentinel" not in caplog.text
+    assert all(record.exc_info is None and record.exc_text is None for record in caplog.records)
+
+
+def test_a_cancel_the_handler_raised_itself_is_a_plugin_error_answered_at_once() -> None:
+    @before_upstream
+    async def handler(request: Request) -> Continue:
+        raise asyncio.CancelledError
+
+    async def scenario() -> None:
+        async with running({"demo": make_plugin(handler)}) as server:
+            started = time.monotonic()
+            await expect_status(server.stub.Execute(execute_request(remaining_timeout_ms=900), timeout=2), grpc.StatusCode.INTERNAL)
+            assert time.monotonic() - started < 0.5
+
+    run(scenario())
