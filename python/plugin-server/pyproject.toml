@@ -31,6 +31,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 gateway_plugin_server = ["schemas/*.json"]
+gateway_plugin_sdk = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
