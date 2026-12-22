@@ -66,7 +66,8 @@ def can_connect(path):
 async def handle(request):
     config = request.config
     answer = [can_read(config["canary_file"]), can_connect(config["admin_socket"])]
-    answer.append("env-clean" if not [k for k in os.environ if k.startswith(("GATEWAY", "ZAAF"))] else "env-leak")
+    leaked = sorted(k for k in os.environ if k.startswith(("GATEWAY", "ZAAF")))
+    answer.append("env-clean" if not leaked else "env-leak:" + "+".join(leaked))
     answer.append("uid-%d" % os.geteuid())
     return Continue([Mutation.set("x-probe", ",".join(answer))])
 '''
@@ -78,10 +79,16 @@ def require(reason: str) -> None:
     pytest.skip(reason)
 
 
+# Gateway-looking variables in the TEST process: the server must not inherit them (it gets an explicit environment).
+POLLUTION = ("ZAAF_BOUNDARY_PROBE_ENV", "GATEWAY_BOUNDARY_PROBE_ENV")
+
+
 @pytest.fixture
-def boundary():
+def boundary(monkeypatch):
     if sys.platform != "linux" or os.geteuid() != 0:
         require("needs Linux and root")
+    for name in POLLUTION:
+        monkeypatch.setenv(name, "1")
     base = tempfile.mkdtemp(prefix="zp-b-", dir="/tmp")
     os.chmod(base, 0o755)
     try:
@@ -121,8 +128,9 @@ def boundary():
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                 )
-            except subprocess.CalledProcessError:
-                require("the unprivileged user cannot run this interpreter or read the sources")
+            except subprocess.CalledProcessError as error:
+                detail = error.stderr.decode(errors="replace").strip().splitlines()[-1:] or ["no output"]
+                require(f"the unprivileged user cannot run this interpreter or read the sources ({detail[0]})")
             # A minimal environment: nothing of the gateway's (or of this test's) is inherited.
             environment = {"PATH": "/usr/bin:/bin", "PYTHONPATH": SRC, "HOME": "/nonexistent"}
             log_path = Path(base) / "server.log"  # opened by root: the unprivileged user needs no write access to base
@@ -139,10 +147,17 @@ def boundary():
                 )
             try:
                 end = time.monotonic() + 15
-                while not os.path.exists(f"{runtime}/p.sock"):
+                while True:
                     assert process.poll() is None, log_path.read_text()
                     assert time.monotonic() < end, "the server did not start"
-                    time.sleep(0.05)
+                    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        probe.connect(f"{runtime}/p.sock")  # root may connect to the 0660 socket
+                        break
+                    except OSError:  # not bound yet, or not listening yet
+                        time.sleep(0.05)
+                    finally:
+                        probe.close()
                 yield {"socket": f"{runtime}/p.sock", "canary": str(canary), "admin": admin, "pid": process.pid}
             finally:
                 process.terminate()
@@ -174,5 +189,7 @@ def test_a_plugin_cannot_read_the_gateways_canary_or_reach_its_admin_socket(boun
 
 
 def test_the_server_environment_holds_no_gateway_variable(boundary) -> None:
-    names = Path(f"/proc/{boundary['pid']}/environ").read_bytes().split(b"\0")
+    # The test process carries gateway-looking variables (see POLLUTION); the server was given an explicit environment.
+    assert all(name in os.environ for name in POLLUTION)
+    names = [n.split(b"=", 1)[0] for n in Path(f"/proc/{boundary['pid']}/environ").read_bytes().split(b"\0") if n]
     assert not [n for n in names if n.startswith((b"GATEWAY", b"ZAAF"))]

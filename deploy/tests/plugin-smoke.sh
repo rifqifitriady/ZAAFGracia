@@ -4,6 +4,8 @@
 # passwordless sudo (GitHub ubuntu-24.04 runners). Never run it on a host you care about.
 # Usage: deploy/tests/plugin-smoke.sh path/to/zaaf-gracia-X.Y.Z-linux-ARCH.tar.gz
 # It starts from a host with no ZAAF Gracia install (vm-smoke.sh ends with uninstall.sh --purge) and ends the same way.
+# After a failed run the exit trap puts the server configuration and the drop-ins it added back; run
+# `sudo deploy/vm/uninstall.sh --purge` before running the script again.
 set -eEuo pipefail
 
 if [[ $# -ne 1 ]]; then
@@ -12,7 +14,22 @@ if [[ $# -ne 1 ]]; then
 fi
 tarball="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+operator_dropin=/etc/systemd/system/gatewayd.service.d/operator.conf
+network_dropin=/etc/systemd/system/gateway-plugin.service.d/network.conf
+restore_config=0
+# On the way out, also after a failure: the good server.json comes back while a step has replaced it, and the
+# drop-ins the script added are removed, so that a rerun does not fail on leftovers.
+cleanup() {
+  if [[ "$restore_config" == 1 && -f "$work/good.json" ]]; then
+    sudo cp "$work/good.json" /etc/gateway-plugin/server.json 2>/dev/null || true
+    sudo systemctl reset-failed gateway-plugin 2>/dev/null || true
+    sudo systemctl start gateway-plugin 2>/dev/null || true
+  fi
+  sudo rm -f "$operator_dropin" "$network_dropin" 2>/dev/null || true
+  sudo rmdir /etc/systemd/system/gateway-plugin.service.d 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
 fail() {
   echo "FAIL: $*" >&2
   sudo journalctl -u gateway-plugin -u gatewayd --no-pager -n 60 >&2 || true
@@ -30,9 +47,10 @@ gatewayd_pid() { systemctl show -p MainPID --value gatewayd; }
 socket=/run/gateway-plugin/enrich.sock
 plugin_python=/opt/zaaf-gracia/current/python/venv/bin/python
 
-# Connects to the socket as the given sudo arguments' user: exit 0 connected, 3 permission denied, 4 anything else.
+# Connects to the socket as the user the given command prefix runs as (for example `sudo -u nobody`): exit 0
+# connected, 3 permission denied, 4 anything else.
 reach() {
-  sudo "$@" python3 -c '
+  "$@" python3 -c '
 import socket
 import sys
 
@@ -83,12 +101,13 @@ step "the socket is private and only the plugin group reaches it"
 [[ "$(sudo stat -c '%a %U:%G' /run/gateway-plugin)" == "750 gateway-plugin:gateway-plugin" ]] || fail "/run/gateway-plugin mode"
 [[ "$(sudo stat -c '%a %U:%G' "$socket")" == "660 gateway-plugin:gateway-plugin" ]] || fail "socket mode"
 # The user gateway is in neither the owner nor the group class of the socket; its way in is the group gateway-plugin
-# (the gatewayd.service drop-in gives the service the same group).
+# (the gatewayd.service drop-in gives the service the same group). runuser (as root, through sudo) can set the group;
+# `sudo -g` is refused by the usual `(ALL)` sudoers rule.
 rc=0
-reach -u gateway -g gateway-plugin || rc=$?
+reach sudo runuser -u gateway -g gateway-plugin -- || rc=$?
 [[ "$rc" == 0 ]] || fail "the plugin group cannot reach the socket (status $rc)"
 rc=0
-reach -u nobody || rc=$?
+reach sudo -u nobody || rc=$?
 [[ "$rc" == 3 ]] || fail "an unrelated user was not refused with permission denied (status $rc)"
 [[ "$(systemctl show -p SupplementaryGroups --value gatewayd)" == *gateway-plugin* ]] || fail "the gatewayd drop-in has no SupplementaryGroups"
 [[ "$(systemctl show -p Wants --value gatewayd)" == *gateway-plugin.service* ]] || fail "the gatewayd drop-in has no Wants="
@@ -100,7 +119,7 @@ plugin_groups="$(id -nG gateway-plugin)"
 [[ " $plugin_groups " != *" gateway "* ]] || fail "gateway-plugin is in group gateway"
 
 step "the plugin server answers Describe for the group, with both reference plugins"
-described="$(sudo -u gateway -g gateway-plugin "$plugin_python" -I -c '
+described="$(sudo runuser -u gateway -g gateway-plugin -- "$plugin_python" -I -c '
 import sys
 
 import grpc
@@ -133,6 +152,7 @@ sudo journalctl -u gateway-plugin --no-pager -n 20 | grep -i watchdog || echo "n
 
 step "a bad plugin configuration ends in a failed unit and is repaired by reset-failed"
 sudo cp /etc/gateway-plugin/server.json "$work/good.json"
+restore_config=1
 echo '{' | sudo tee /etc/gateway-plugin/server.json >/dev/null
 # ExecStartPre --check fails with exit 78. systemd retries a failed ExecStartPre until the start limit (10 starts in
 # 60 s, about 10 s) and then leaves the unit failed; it never becomes active with this file.
@@ -154,6 +174,32 @@ sudo systemctl reset-failed gateway-plugin
 sudo systemctl start gateway-plugin
 systemctl is-active --quiet gateway-plugin || fail "not active after the repair"
 
+step "an unusable socket directory exits 78 in the main process and is not restarted (RestartPreventExitStatus=78)"
+# This file passes --check (which never touches the socket directory), so the unit starts; the server then finds no
+# directory for the socket and exits 78 at once. The unit must go failed without a single automatic restart.
+nodir_config='{"socket_path": "/run/gateway-plugin/nodir/x.sock", "plugin_dir": "/opt/zaaf-gracia/current/plugins/python"}'
+echo "$nodir_config" | sudo tee /etc/gateway-plugin/server.json >/dev/null
+sudo -u gateway-plugin "$plugin_python" -I -m gateway_plugin_server.main --check --config /etc/gateway-plugin/server.json >/dev/null ||
+  fail "the precondition failed: --check refuses the configuration with a missing socket directory"
+sudo systemctl restart gateway-plugin || true
+for _ in $(seq 1 10); do
+  if systemctl is-failed --quiet gateway-plugin; then
+    break
+  fi
+  sleep 1
+done
+systemctl is-failed --quiet gateway-plugin || fail "the unit did not go failed within 10 s with an unusable socket directory"
+[[ "$(systemctl show -p ExecMainStatus --value gateway-plugin)" == 78 ]] || fail "the main process did not exit 78"
+[[ "$(systemctl show -p NRestarts --value gateway-plugin)" == 0 ]] || fail "systemd restarted a server that exited 78"
+journal="$(sudo journalctl -u gateway-plugin --no-pager -n 40)"
+[[ "$journal" == *socket_error* ]] || fail "the journal does not name the socket error"
+systemctl is-active --quiet gatewayd || fail "gatewayd stopped with the plugin server"
+sudo cp "$work/good.json" /etc/gateway-plugin/server.json
+sudo systemctl reset-failed gateway-plugin
+sudo systemctl start gateway-plugin
+systemctl is-active --quiet gateway-plugin || fail "not active after the second repair"
+restore_config=0
+
 step "a plugin server crash does not stop gatewayd"
 gatewayd_before="$(gatewayd_pid)"
 before="$(plugin_pid)"
@@ -163,7 +209,6 @@ systemctl is-active --quiet gatewayd || fail "gatewayd stopped with the plugin s
 [[ "$(gatewayd_pid)" == "$gatewayd_before" ]] || fail "gatewayd was restarted with the plugin server"
 
 step "uninstall removes the plugin unit and drop-in and leaves what the operator added"
-operator_dropin=/etc/systemd/system/gatewayd.service.d/operator.conf
 echo '# added by plugin-smoke.sh' | sudo tee "$operator_dropin" >/dev/null
 sudo "$release/deploy/vm/uninstall.sh"
 [[ ! -e /etc/systemd/system/gateway-plugin.service && ! -e /etc/systemd/system/gatewayd.service.d/python-plugins.conf ]] || fail "unit or drop-in left"
@@ -176,7 +221,6 @@ getent passwd gateway-plugin >/dev/null || fail "uninstall removed the plugin us
 
 step "reinstall, then purge removes the plugin configuration, the drop-in of the unit and the user"
 sudo "$release/deploy/vm/install.sh" --with-python-plugins --no-start
-network_dropin=/etc/systemd/system/gateway-plugin.service.d/network.conf
 sudo mkdir -p "$(dirname "$network_dropin")"
 echo '# added by plugin-smoke.sh' | sudo tee "$network_dropin" >/dev/null
 sudo "$release/deploy/vm/uninstall.sh" --purge
