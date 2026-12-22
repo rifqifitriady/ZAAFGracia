@@ -8,6 +8,8 @@ The reference plugins `add-header` and `tier` are installed beside it.
 
 from __future__ import annotations
 
+import functools
+import importlib
 import json
 import os
 import shutil
@@ -26,9 +28,28 @@ PLUGIN_SOURCES = [
     Path(__file__).parent / "python_plugins" / "chaos",
 ]
 
-# The tests build requests with the server's generated stubs.
-if str(SOURCE) not in sys.path:
+# What the server process inherits from the test run, and nothing else: no HOME, no caller PYTHONPATH,
+# and none of the service-manager variables (WATCHDOG_USEC, NOTIFY_SOCKET) a CI runner may carry.
+INHERITED = ("PATH", "LANG", "LC_ALL")
+
+
+def server_environment(extra: dict[str, str] | None = None) -> dict[str, str]:
+    environment = {name: os.environ[name] for name in INHERITED if name in os.environ}
+    environment["PYTHONPATH"] = str(SOURCE)
+    return {**environment, **(extra or {})}
+
+
+@functools.cache
+def stubs():
+    """The server's generated protobuf module, for tests that build requests.
+
+    The server source is on sys.path only while it is imported, so nothing else in the test run can
+    resolve a module from it by accident."""
     sys.path.insert(0, str(SOURCE))
+    try:
+        return importlib.import_module("gateway_plugin_server.proto.gateway.plugin.v1.plugin_pb2")
+    finally:
+        sys.path.remove(str(SOURCE))
 
 
 def _install_plugin(source: Path, target: Path) -> None:
@@ -57,7 +78,7 @@ class RealPlugin:
             settings["max_in_flight"] = max_in_flight
         self._config = root / "server.json"
         self._config.write_text(json.dumps(settings))
-        self._env = {**os.environ, "PYTHONPATH": str(SOURCE), **(env or {})}
+        self._env = server_environment(env)
         self._log_path = root / "server.log"
         self._seen = 0
         self.proc: subprocess.Popen | None = None
@@ -73,14 +94,14 @@ class RealPlugin:
         return {"control": str(self._control), "events": str(self._events)}
 
     def _spawn(self) -> None:
-        log = open(self._log_path, "ab")
-        self.proc = subprocess.Popen(
-            [sys.executable, "-m", "gateway_plugin_server.main", "--config", str(self._config)],
-            env=self._env,
-            stdout=log,
-            stderr=log,
-        )
-        log.close()
+        with open(self._log_path, "ab") as log:  # closed even when Popen fails; the child keeps its own copy
+            self.proc = subprocess.Popen(
+                [sys.executable, "-m", "gateway_plugin_server.main", "--config", str(self._config)],
+                env=self._env,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+            )
         end = time.monotonic() + 15
         while time.monotonic() < end:
             if self.proc.poll() is not None:
@@ -102,7 +123,9 @@ class RealPlugin:
         os.replace(tmp, self._control)
 
     def events(self) -> list[dict]:
-        return [json.loads(line) for line in self._events.read_text().splitlines() if line]
+        """The complete event lines. A line the plugin is still writing has no newline yet and is left for later."""
+        complete = self._events.read_text().split("\n")[:-1]
+        return [json.loads(line) for line in complete if line]
 
     def wait_event(self, kind: str, timeout: float = 5.0) -> dict:
         """The next event of `kind` not returned before."""
