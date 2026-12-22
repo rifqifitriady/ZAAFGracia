@@ -25,23 +25,46 @@ log = logging.getLogger("gateway_plugin_server.watchdog")
 _SEND_TIMEOUT_SECONDS = 0.5  # a datagram to a full queue must not hold the event loop
 
 
-def notify(message: str, environ: Mapping[str, str] = os.environ) -> bool:
-    """Sends `message` (for example `READY=1`) to `$NOTIFY_SOCKET`. False when there is no
-    usable socket (the server was not started by systemd) or the send failed; a development
-    run has no socket, so every call is then a no-op."""
+def _deliver(message: str, environ: Mapping[str, str]) -> str | None:
+    """Sends the datagram; None on success, else a short reason (an exception class name)."""
     address = environ.get("NOTIFY_SOCKET", "")
     if address.startswith("@"):
         address = "\0" + address[1:]  # a Linux abstract socket
     elif not address.startswith("/"):
-        return False
+        return "no_usable_socket"
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | getattr(socket, "SOCK_CLOEXEC", 0)) as sock:
             sock.settimeout(_SEND_TIMEOUT_SECONDS)
             sock.connect(address)
             sock.sendall(message.encode())
-    except (OSError, ValueError):  # ValueError: an embedded NUL in the address
-        return False
-    return True
+    except (OSError, ValueError) as error:  # ValueError: an embedded NUL in the address
+        return type(error).__name__
+    return None
+
+
+def notify(message: str, environ: Mapping[str, str] = os.environ) -> bool:
+    """Sends `message` (for example `READY=1`) to `$NOTIFY_SOCKET`. False when there is no
+    usable socket (the server was not started by systemd) or the send failed; a development
+    run has no socket, so every call is then a no-op."""
+    return _deliver(message, environ) is None
+
+
+class Notifier:
+    """`notify` for a running server: when `NOTIFY_SOCKET` is set but a send fails, one
+    warning says so (the message kind and the exception class, never the path or a repeat
+    per ping), because a lost `READY=1` or `WATCHDOG=1` otherwise ends in a systemd timeout
+    with nothing in the log to explain it."""
+
+    def __init__(self, environ: Mapping[str, str] = os.environ) -> None:
+        self._environ = environ
+        self._warned = False
+
+    def __call__(self, message: str) -> bool:
+        reason = _deliver(message, self._environ)
+        if reason is not None and not self._warned and self._environ.get("NOTIFY_SOCKET"):
+            self._warned = True
+            log.warning("notify_failed message=%s reason=%s", message.split("=", 1)[0], reason)
+        return reason is None
 
 
 @dataclass(frozen=True, slots=True)

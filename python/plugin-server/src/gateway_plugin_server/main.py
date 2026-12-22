@@ -3,7 +3,8 @@
 Exit codes: 0 after a clean stop (or a good `--check`), 1 when the socket cannot be made
 safely or the server fails to start (systemd restarts on it: a socket still held by the
 previous run is usually gone a second later), 78 (`EX_CONFIG`) for a bad configuration or
-plugin (`RestartPreventExitStatus=78`: waiting will not fix it).
+plugin and for a socket directory that is unusable (`RestartPreventExitStatus=78`: waiting
+will not fix it).
 
 Whatever fails, the log gets one short line and no traceback: the text of a configuration,
 manifest, plugin-load or socket error is bounded by design, and anything unforeseen is
@@ -26,7 +27,7 @@ from .config import ConfigError, ServerConfig, load_config
 from .loader import LoadedPlugin, PluginLoadError, load_plugins
 from .manifest import ManifestError
 from .server import check_describe_fits, serve
-from .watchdog import LoopWatchdog, Timings, notify
+from .watchdog import LoopWatchdog, Notifier, Timings
 
 log = logging.getLogger("gateway_plugin_server")
 
@@ -79,6 +80,7 @@ async def amain(config_path: str, check_only: bool, plugin_dir: str | None = Non
 
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
+    notify = Notifier()
 
     def request_stop() -> None:
         if not stop.is_set():
@@ -94,6 +96,8 @@ async def amain(config_path: str, check_only: bool, plugin_dir: str | None = Non
         # Called by `serve` only after the socket is bound and verified and the server has
         # started: READY=1 never precedes a working socket. The watchdog starts with it.
         nonlocal watchdog_task
+        if stop.is_set():  # a stop signal came first: STOPPING=1 was sent, READY=1 must not follow
+            return
         notify("READY=1")
         timings = Timings.from_environ()
         if timings is not None:
@@ -104,7 +108,10 @@ async def amain(config_path: str, check_only: bool, plugin_dir: str | None = Non
         # process, so the bind happens here, at start: before the watchdog task or any gRPC call
         # exists, and with nothing else in this process creating files.
         await serve(config, plugins, stop, ready)
-    except uds.SocketError as error:
+    except uds.SocketDirectoryError as error:  # the directory will not get better by a restart
+        log.error("socket_error %s", _line(error))
+        return EXIT_CONFIG
+    except uds.SocketError as error:  # a live socket or a failed probe or bind can pass on a retry
         log.error("socket_error %s", _line(error))
         return EXIT_FAILURE
     except Exception as error:  # noqa: BLE001  the server could not start or stopped abnormally

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -19,7 +20,9 @@ import pytest
 from gateway_plugin_server.proto.gateway.plugin.v1 import plugin_pb2 as pb
 from gateway_plugin_server.proto.gateway.plugin.v1 import plugin_pb2_grpc as rpc
 
-from helpers import socket_dir
+from gateway_plugin_server import main
+
+from helpers import run, socket_dir
 
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 OWNERSHIP_RULE = "must be owned by root or by the server user and must not be writable by its group or by others"
@@ -198,6 +201,60 @@ def test_a_live_socket_stops_the_start_with_exit_1_and_no_readiness(layout) -> N
             assert drain(receiver) == []  # no READY=1, no WATCHDOG=1
     finally:
         holder.close()
+
+
+def test_a_socket_directory_that_will_not_get_better_exits_78_and_a_busy_socket_exits_1(layout) -> None:
+    base, config = layout
+    os.chmod(base, 0o777)
+    process = start(config)
+    _, err = process.communicate(timeout=60)
+    assert process.returncode == 78 and "socket_error" in err and "writable" in err and "Traceback" not in err
+    os.chmod(base, 0o700)
+    holder = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    holder.bind(f"{base}/p.sock")
+    holder.listen()
+    try:
+        process = start(config)
+        _, err = process.communicate(timeout=60)
+        assert process.returncode == 1 and "another process is listening" in err
+    finally:
+        holder.close()
+
+
+def test_a_stop_signal_before_readiness_sends_stopping_and_never_ready(layout, monkeypatch: pytest.MonkeyPatch) -> None:
+    base, config = layout
+    receiver, notify_path = listen_for_notifications(base)
+    monkeypatch.setenv("NOTIFY_SOCKET", notify_path)
+    monkeypatch.setenv("WATCHDOG_USEC", "2000000")
+
+    async def serve_that_is_stopped_first(config, plugins, stop, ready) -> None:  # noqa: ANN001
+        os.kill(os.getpid(), signal.SIGTERM)  # arrives after the handlers exist, before the server is ready
+        await stop.wait()
+        ready()
+        await asyncio.sleep(0.5)  # a watchdog task, if one had been started, would ping now
+
+    monkeypatch.setattr(main, "serve", serve_that_is_stopped_first)
+    with receiver:
+        assert run(main.amain(str(config), False)) == 0
+        assert drain(receiver) == ["STOPPING=1"]
+
+
+def test_a_failing_notification_is_logged_once_by_the_running_server(layout, caplog: pytest.LogCaptureFixture) -> None:
+    base, config = layout
+    missing = f"{base}/nobody-listens.sock"
+    with start(config, NOTIFY_SOCKET=missing, WATCHDOG_USEC="1000000") as process:
+        try:
+            end = time.monotonic() + 30
+            while not os.path.exists(f"{base}/p.sock") and time.monotonic() < end:
+                time.sleep(0.01)
+            time.sleep(1.5)  # several pings at 0.3 s: each one fails, only the first is logged
+            process.send_signal(signal.SIGTERM)
+            _, err = process.communicate(timeout=30)
+        finally:
+            process.kill()
+    assert process.returncode == 0
+    lines = [line for line in err.splitlines() if "notify_failed" in line]
+    assert len(lines) == 1 and "FileNotFoundError" in lines[0] and missing not in err
 
 
 def test_a_bad_plugin_sends_no_readiness(layout) -> None:

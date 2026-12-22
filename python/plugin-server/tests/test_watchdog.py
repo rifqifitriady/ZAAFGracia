@@ -10,7 +10,8 @@ import time
 
 import pytest
 
-from gateway_plugin_server.watchdog import LoopWatchdog, Timings, notify
+from gateway_plugin_server import watchdog as watchdog_module
+from gateway_plugin_server.watchdog import LoopWatchdog, Notifier, Timings, notify
 
 from helpers import run, socket_dir
 
@@ -52,6 +53,68 @@ def test_notify_does_not_hang_on_a_receiver_that_never_reads() -> None:
         # timeout, or the kernel queue is huge; a hang would be minutes, not seconds.
         assert sent >= 1
         assert time.monotonic() - started < 30
+    finally:
+        receiver.close()
+        os.unlink(path)
+        os.rmdir(directory)
+
+
+def test_an_abstract_notify_address_is_connected_with_a_leading_nul(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[object] = []
+
+    class FakeSocket:
+        def __init__(self, *args: object) -> None:
+            pass
+
+        def __enter__(self) -> FakeSocket:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def settimeout(self, value: float) -> None:
+            pass
+
+        def connect(self, address: object) -> None:
+            seen.append(address)
+
+        def sendall(self, data: bytes) -> None:
+            seen.append(data)
+
+    monkeypatch.setattr(watchdog_module.socket, "socket", FakeSocket)
+    assert notify("READY=1", {"NOTIFY_SOCKET": "@abstract-name"})
+    assert seen == ["\0abstract-name", b"READY=1"]
+
+
+def test_a_notifier_logs_the_first_failure_once_with_the_class_name_only(caplog: pytest.LogCaptureFixture) -> None:
+    directory = socket_dir()
+    path = os.path.join(directory, "gone")
+    try:
+        notifier = Notifier({"NOTIFY_SOCKET": path})
+        with caplog.at_level(logging.WARNING, logger="gateway_plugin_server.watchdog"):
+            assert [notifier("READY=1"), notifier("WATCHDOG=1"), notifier("WATCHDOG=1")] == [False, False, False]
+        assert [r.getMessage() for r in caplog.records] == ["notify_failed message=READY reason=FileNotFoundError"]
+        assert path not in caplog.text
+    finally:
+        os.rmdir(directory)
+
+
+def test_a_notifier_without_a_notify_socket_is_silent(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="gateway_plugin_server.watchdog"):
+        assert Notifier({})("READY=1") is False
+    assert caplog.records == []
+
+
+def test_a_notifier_that_delivers_logs_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    directory = socket_dir()
+    path = os.path.join(directory, "notify")
+    receiver = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        receiver.bind(path)
+        receiver.settimeout(5)
+        with caplog.at_level(logging.WARNING, logger="gateway_plugin_server.watchdog"):
+            assert Notifier({"NOTIFY_SOCKET": path})("READY=1") is True
+        assert receiver.recv(64) == b"READY=1" and caplog.records == []
     finally:
         receiver.close()
         os.unlink(path)
