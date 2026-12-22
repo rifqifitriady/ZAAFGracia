@@ -1,0 +1,17 @@
+{
+  "id": "chaos",
+  "version": "0.1.0",
+  "sdk_version": "gateway.python/v1",
+  "entrypoint": "plugin.py",
+  "hooks": ["before_upstream"],
+  "capabilities": ["request.headers.write"],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "control": { "type": "string", "minLength": 1 },
+      "events": { "type": "string", "minLength": 1 }
+    },
+    "required": ["control", "events"],
+    "additionalProperties": false
+  }
+}
