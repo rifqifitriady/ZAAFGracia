@@ -5,7 +5,7 @@ import { Badge, type BadgeTone } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import buttons from '../ui/Button.module.css';
 import type { FleetState } from './fleet';
-import { describeProblem } from './managedErrors';
+import { describeProblem, type ProblemView } from './managedErrors';
 import styles from './Managed.module.css';
 import { UntrustedText } from './untrusted';
 
@@ -94,12 +94,11 @@ export function Announcer({ text }: { text: string }) {
   return <AnnouncementRegion messages={messages} />;
 }
 
-/** A problem from the console server or the control plane: our text, the code, the request id and Try again. */
-export function ProblemCard({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
-  const problem = describeProblem(error);
+/** The body of a problem: our sentence, the code and the request id. Callers wrap it in their own alert. */
+export function ProblemCardBody({ problem }: { problem: ProblemView }) {
   const p = managedStrings.problems;
   return (
-    <div role="alert" className={styles.problem}>
+    <>
       <p>{problem.text}</p>
       <p className={styles.muted}>
         <code>{problem.code}</code>
@@ -110,9 +109,18 @@ export function ProblemCard({ error, onRetry }: { error: unknown; onRetry?: () =
           </>
         )}
       </p>
+    </>
+  );
+}
+
+/** A problem from the console server or the control plane: our text, the code, the request id and Try again. */
+export function ProblemCard({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
+  return (
+    <div role="alert" className={styles.problem}>
+      <ProblemCardBody problem={describeProblem(error)} />
       {onRetry && (
         <Button variant="secondary" onPress={onRetry}>
-          {p.tryAgain}
+          {managedStrings.problems.tryAgain}
         </Button>
       )}
     </div>

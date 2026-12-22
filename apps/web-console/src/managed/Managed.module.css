@@ -212,3 +212,16 @@
   gap: var(--space-3);
   margin-top: var(--space-4);
 }
+.notice {
+  padding: var(--space-4);
+  border-radius: var(--radius-control);
+  background: var(--color-warning-tint);
+  color: var(--color-warning);
+}
+.notice p {
+  margin: 0 0 var(--space-2);
+}
+.resultNote {
+  margin: 0;
+  color: var(--color-muted);
+}
