@@ -15,7 +15,8 @@ Handler = Callable[[Request], Awaitable[Continue | Reject]]
 H = TypeVar("H", bound=Handler)
 
 
-def _is_async(handler: object) -> bool:
+def is_async_handler(handler: object) -> bool:
+    """Whether `handler` is a coroutine function, or an object whose class defines `async def __call__`."""
     if inspect.iscoroutinefunction(handler):
         return True
     # An instance whose class defines `async def __call__`. A class itself, a
@@ -23,6 +24,9 @@ def _is_async(handler: object) -> bool:
     if inspect.isroutine(handler) or inspect.isclass(handler):
         return False
     return inspect.iscoroutinefunction(getattr(type(handler), "__call__", None))
+
+
+_is_async = is_async_handler
 
 
 def before_upstream(handler: H) -> H:
@@ -37,7 +41,7 @@ def before_upstream(handler: H) -> H:
     the gateway stops a call that passed its deadline. Anything synchronous, or
     that cannot carry the mark, raises `TypeError`.
     """
-    if not _is_async(handler):
+    if not is_async_handler(handler):
         raise TypeError("a before_upstream handler must be an `async def` function, method or callable object")
     # A bound method forwards attribute reads to its function but takes no writes.
     target = getattr(handler, "__func__", handler) if inspect.ismethod(handler) else handler

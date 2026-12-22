@@ -6,10 +6,20 @@ without a sandbox; what the loader refuses is a layout an attacker could use to
 swap it: a symbolic link, a file that is not a plain file, a path another user
 can write. A plugin that cannot be loaded stops the server (nothing is served
 half-loaded), and a plugin is never reloaded while the server runs.
+
+What the loader requires of the install, and what stops the start:
+- the plugin tree (plugin_dir, each plugin directory, `manifest.json`, `plugin.py`) is owned
+  by root or by the user the server runs as, and is not writable by its group or by others;
+- plugin_dir holds plugin directories only: any entry that is not hidden and is not a
+  lowercase-identifier directory (a `README`, `lost+found` on a dedicated mount) stops the
+  start, and so does one plugin that fails to load;
+- every failure is a `PluginLoadError` whose message is short and holds no file content. The
+  plugin's own exception is not chained to it, so the server logs the message, not a traceback.
 """
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import logging
 import os
@@ -19,7 +29,7 @@ import sys
 import types
 from dataclasses import dataclass
 
-from gateway_plugin_sdk.hook import BEFORE_UPSTREAM, Handler, _is_async, hook_of
+from gateway_plugin_sdk.hook import BEFORE_UPSTREAM, Handler, hook_of, is_async_handler
 
 from .manifest import MAX_MANIFEST_BYTES, Manifest, ManifestError, parse_manifest
 
@@ -48,7 +58,10 @@ class LoadedPlugin:
 def _text(value: object, limit: int = _MAX_TEXT) -> str:
     """`value` as short, single-line, printable ASCII: names and messages that a plugin
     directory or a plugin chooses never put a long or multi-line text in an error."""
-    text = str(value)
+    try:
+        text = str(value)
+    except Exception:  # noqa: BLE001  an exception that cannot print itself
+        text = "<unprintable>"
     shown = "".join(c if " " <= c <= "~" else "?" for c in text[:limit])
     return shown + "..." if len(text) > limit else shown
 
@@ -105,7 +118,8 @@ def _read(path: str, label: str, plugin: str, limit: int) -> bytes:
     return data
 
 
-def _handler_of(module: types.ModuleType, plugin: str) -> Handler:
+def _handler_of(module: types.ModuleType) -> Handler | int:
+    """The module's one handler, or how many were found when that is not one."""
     found: list[Handler] = []
     seen: set[tuple[int, int]] = set()
     for value in list(vars(module).values()):
@@ -116,11 +130,27 @@ def _handler_of(module: types.ModuleType, plugin: str) -> Handler:
         if key not in seen:
             seen.add(key)
             found.append(value)
-    if len(found) != 1:
-        raise PluginLoadError(plugin, f"plugin.py must define exactly one @before_upstream handler (found {len(found)})")
-    if not _is_async(found[0]):
+    return found[0] if len(found) == 1 else len(found)
+
+
+def _run(source: bytes, path: str, module: types.ModuleType, plugin: str) -> Handler:
+    """Runs the plugin's code and picks its handler. Every ordinary failure, a
+    cancellation and `SystemExit` included, is a load error with a bounded text; an
+    interrupt of the process (`KeyboardInterrupt`) passes."""
+    try:
+        # dont_inherit: this module's `from __future__` flags are not the plugin's.
+        exec(compile(source, path, "exec", dont_inherit=True), module.__dict__)  # trusted administrator code
+    except (Exception, SystemExit, asyncio.CancelledError) as error:
+        raise PluginLoadError(plugin, f"plugin.py failed to load ({type(error).__name__}: {_text(error)})") from None
+    try:
+        handler = _handler_of(module)
+    except (Exception, asyncio.CancelledError) as error:
+        raise PluginLoadError(plugin, f"plugin.py cannot be inspected ({type(error).__name__}: {_text(error)})") from None
+    if isinstance(handler, int):
+        raise PluginLoadError(plugin, f"plugin.py must define exactly one @before_upstream handler (found {handler})")
+    if not is_async_handler(handler):
         raise PluginLoadError(plugin, "the before_upstream handler must be an `async def`")
-    return found[0]
+    return handler
 
 
 def load_plugin(directory: str, name: str) -> LoadedPlugin:
@@ -142,19 +172,17 @@ def load_plugin(directory: str, name: str) -> LoadedPlugin:
     module_name = "_gateway_plugin__" + name.replace("-", "_")
     module = types.ModuleType(module_name)
     module.__file__ = path
-    # Registered while the code runs (dataclasses and typing look a class's module up),
-    # dropped again if it fails.
+    # Registered while the code runs (dataclasses and typing look a class's module up) and
+    # kept only when the plugin loaded: whatever ends the load, the half-loaded module goes.
     sys.modules[module_name] = module
+    loaded = False
     try:
-        exec(compile(source, path, "exec"), module.__dict__)  # trusted administrator code
-    except (Exception, SystemExit) as error:
-        sys.modules.pop(module_name, None)
-        raise PluginLoadError(name, f"plugin.py failed to load ({type(error).__name__}: {_text(error)})") from error
-    try:
-        return LoadedPlugin(manifest, _handler_of(module, name))
-    except PluginLoadError:
-        sys.modules.pop(module_name, None)
-        raise
+        handler = _run(source, path, module, name)
+        loaded = True
+    finally:
+        if not loaded:
+            sys.modules.pop(module_name, None)
+    return LoadedPlugin(manifest, handler)
 
 
 def load_plugins(plugin_dir: str) -> dict[str, LoadedPlugin]:
