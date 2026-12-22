@@ -5,16 +5,16 @@ on:
     branches: [main]
     paths:
       - "python/plugin-server/**"
+      - "plugins/python/**"
       - "deploy/**"
-      - "python/control-plane/requirements.lock"
       - "contracts/proto/**"
       - "contracts/config/**"
       - ".github/workflows/plugin-server.yml"
   pull_request:
     paths:
       - "python/plugin-server/**"
+      - "plugins/python/**"
       - "deploy/**"
-      - "python/control-plane/requirements.lock"
       - "contracts/proto/**"
       - "contracts/config/**"
       - ".github/workflows/plugin-server.yml"
@@ -40,12 +40,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y python3-venv
-      # C4a has no lock file of its own: the control plane's hash-checked lock pins the same
-      # grpcio, protobuf, grpcio-tools and pytest versions. C4c adds python/plugin-server/requirements.lock.
+      # The hash-checked dev lock pins grpcio, protobuf, grpcio-tools, pytest and the build backend.
+      # The runtime-only lock (requirements.lock) is what install.sh uses on a host.
       - name: Install the pinned toolchain (hash-checked)
         run: |
           python3 -m venv python/plugin-server/.venv
-          python/plugin-server/.venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r python/control-plane/requirements.lock
+          python/plugin-server/.venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r python/plugin-server/requirements-dev.lock
           python/plugin-server/.venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e python/plugin-server
       - name: Generated Python proto code is current
         working-directory: python/plugin-server
@@ -62,3 +62,13 @@ jobs:
       - name: Tests
         working-directory: python/plugin-server
         run: .venv/bin/python -m pytest -q
+      # The unprivileged-user checks of spec section 15 item 11. They need root; with
+      # ZAAF_REQUIRE_LINUX_BOUNDARY=1 the step fails (does not skip) when they cannot run. The runner's home
+      # must be traversable by the unprivileged user that runs the server; this changes only the runner's home.
+      - name: Credential boundary (Linux, root)
+        working-directory: python/plugin-server
+        env:
+          ZAAF_REQUIRE_LINUX_BOUNDARY: "1"
+        run: |
+          chmod o+x "$HOME"
+          sudo -E .venv/bin/python -m pytest -q -rs tests/test_linux_boundary.py
