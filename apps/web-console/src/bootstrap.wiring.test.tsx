@@ -2,7 +2,8 @@ import { screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import userEvent from '@testing-library/user-event';
 import { mountConsole, type ManagedModules } from './bootstrap';
-import { meWith, session, setSummary } from './test/fakeManagedApi';
+import { loadExampleConfig } from './draft/example';
+import { draftRead, meWith, revision, SET_ID, session, setSummary } from './test/fakeManagedApi';
 import { OTHER_SET_ID } from './test/fakeManagedApi';
 
 const problem = (status: number, body: unknown) =>
@@ -14,6 +15,10 @@ const signedIn = (async (url: string) => {
   if (url === '/api/auth/session') return ok(session());
   if (url === '/api/managed/me') return ok(meWith('editor'));
   if (url === '/api/managed/sets') return ok({ items: [setSummary(), setSummary({ id: OTHER_SET_ID, name: 'search' })] });
+  // What the draft boundary of an editor reads on opening a set.
+  if (url === `/api/managed/sets/${SET_ID}`) return ok(setSummary());
+  if (url === `/api/managed/sets/${SET_ID}/draft`) return ok(draftRead({ document: loadExampleConfig() }));
+  if (url === `/api/managed/sets/${SET_ID}/revisions/5`) return ok({ ...revision(5), document: loadExampleConfig() });
   throw new Error(`unexpected ${url}`);
 }) as unknown as typeof fetch;
 

@@ -7,8 +7,12 @@ import { Avatar } from '../shell/UserMenu';
 import headerStyles from '../shell/Header.module.css';
 import userStyles from '../shell/UserMenu.module.css';
 import { Badge } from '../ui/Badge';
+import { Button } from '../ui/Button';
 import { DisabledWithReason } from './DisabledWithReason';
+import { DraftBar } from './DraftBar';
 import type { ManagedSessionValue } from './ManagedContext';
+import { reviewTabPath } from './managedPaths';
+import { allowed } from './roles';
 import { setHref } from './safeUrl';
 import { roleName } from '../pages/managed/roleLabel';
 import { UntrustedText } from './untrusted';
@@ -79,10 +83,17 @@ export function ManagedHeader({ value, onOpenMenu, signingOut }: { value: Manage
       </div>
       {value.set && (
         <div className={headerStyles.draftBar}>
+          {value.canAtLeast('editor') && <DraftBar />}
           <div className={headerStyles.actions}>
-            <DisabledWithReason variant="primary" reason={value.canAtLeast('publisher') ? t.shell.publishUnavailable : t.roles.requires('publisher', value.role ?? 'none')}>
-              {t.shell.publish}
-            </DisabledWithReason>
+            {allowed(value.role, 'publish') ? (
+              <Button variant="primary" onPress={() => navigate(reviewTabPath)}>
+                {t.shell.publish}
+              </Button>
+            ) : (
+              <DisabledWithReason variant="primary" reason={t.roles.requires('publisher', value.role ?? 'none')}>
+                {t.shell.publish}
+              </DisabledWithReason>
+            )}
           </div>
         </div>
       )}

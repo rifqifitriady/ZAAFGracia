@@ -2,9 +2,10 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import { ApiError, NoAnswer } from '../api/client';
+import { loadExampleConfig } from '../draft/example';
 import { ManagedEnvProvider, useRequiredManaged } from './ManagedContext';
 import { ManagedRoot } from './ManagedRoot';
-import { fakeManagedApi, meWith } from '../test/fakeManagedApi';
+import { draftRead, fakeManagedApi, meWith } from '../test/fakeManagedApi';
 import { noticeStatuses } from '../test/notices';
 import { renderManaged } from '../test/renderManaged';
 import { ACCESS_REFETCH_AFTER_MS, loginHref } from './ManagedRoot';
@@ -120,9 +121,12 @@ describe('the header', () => {
     expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
   });
 
-  it('names the reason when a publisher cannot publish from the console yet', async () => {
-    renderManaged('/sets/payments/', fakeManagedApi({}, 'publisher'));
-    expect(await screen.findByRole('button', { name: 'Publish' })).toHaveAccessibleDescription('Publishing from the console is not available yet.');
+  it('lets a publisher open the review from the header, and keeps the reason for the roles below', async () => {
+    const { router, user } = renderManaged('/sets/payments/', fakeManagedApi({ getDraft: async () => draftRead({ document: loadExampleConfig() }) }, 'publisher'));
+    const publish = await screen.findByRole('button', { name: 'Publish' });
+    expect(publish).not.toHaveAttribute('aria-disabled');
+    await user.click(publish);
+    expect(router.state.location.pathname).toBe('/sets/payments/configuration/review');
   });
 
   it('says no role on a set where the account has none', async () => {

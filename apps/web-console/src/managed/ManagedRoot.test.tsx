@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api/client';
 import { fakeManagedApi, meWith, session } from '../test/fakeManagedApi';
 import { noticeStatuses } from '../test/notices';
+import { exampleDraftReads } from '../test/exampleDraft';
 import { renderManaged } from '../test/renderManaged';
 import { holdDraft } from './heldDraft';
 import { ACCESS_REFETCH_AFTER_MS, loginHref } from './ManagedRoot';
@@ -71,7 +72,7 @@ describe('sign-in', () => {
 describe('signed in', () => {
   it('shows who is signed in, the role on the set and the set switcher', async () => {
     const assign = vi.fn();
-    const { user } = renderManaged('/sets/payments/', fakeManagedApi({}, 'editor'), assign);
+    const { user } = renderManaged('/sets/payments/', fakeManagedApi({ ...exampleDraftReads }, 'editor'), assign);
     expect(await screen.findByRole('heading', { name: 'payments' })).toBeInTheDocument();
     expect(screen.getByText('Your role: Editor')).toBeInTheDocument();
     expect(within(screen.getByRole('banner')).getByText('Vera Viewer')).toBeInTheDocument();
@@ -95,7 +96,7 @@ describe('signed in', () => {
   });
 
   it('always shows Publish disabled with a reason that names the role it needs', async () => {
-    renderManaged('/sets/payments/', fakeManagedApi({}, 'editor'));
+    renderManaged('/sets/payments/', fakeManagedApi({ ...exampleDraftReads }, 'editor'));
     const publish = await screen.findByRole('button', { name: 'Publish' });
     expect(publish).toHaveAttribute('aria-disabled', 'true');
     expect(publish).toHaveAccessibleDescription('Requires publisher role. Your role on this set: editor.');

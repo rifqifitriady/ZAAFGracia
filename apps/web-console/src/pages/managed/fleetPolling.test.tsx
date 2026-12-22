@@ -281,10 +281,11 @@ describe('Set overview: polling', () => {
     renderManaged('/sets/payments/', api);
     await tick(0);
     const flag = (call: unknown[]) => (call[call.length - 1] as { poll?: boolean } | undefined)?.poll === true;
-    expect(api.getSet.mock.calls.map(flag)).toEqual([false]);
+    // The first read of the set is the draft boundary's, the second the page's own.
+    expect(api.getSet.mock.calls.map(flag)).toEqual([false, false]);
     expect(api.listNodes.mock.calls.map(flag)).toEqual([false]);
     await tick(FLEET_POLL_MS);
-    expect(api.getSet.mock.calls.map(flag)).toEqual([false, true]);
+    expect(api.getSet.mock.calls.map(flag)).toEqual([false, false, true]);
     expect(api.listNodes.mock.calls.map(flag)).toEqual([false, true]);
   });
 

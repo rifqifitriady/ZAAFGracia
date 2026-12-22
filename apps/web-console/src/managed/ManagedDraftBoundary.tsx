@@ -1,0 +1,163 @@
+import { useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
+import type { GatewayConfig } from '../contract/native-config';
+import { DraftProvider, useDraft } from '../draft/DraftProvider';
+import { loadExampleConfig } from '../draft/example';
+import { publishStrings } from '../i18n/managedPublish';
+import { AuthLayout } from '../local/AuthLayout';
+import authStyles from '../local/AuthPage.module.css';
+import { LocalSyncProvider, useLocalSync } from '../local/LocalSync';
+import { DraftSourceProvider } from './DraftSource';
+import { EmptyDraftPage } from './EmptyDraftPage';
+import { clearHeldDraft, holdDraft, readHeldDraft, type HoldResult } from './heldDraft';
+import { HeldDraftPrompt } from './HeldDraftPrompt';
+import type { ManagedSessionValue } from './ManagedContext';
+import { editableConfig, managedDraftApi } from './managedDraftApi';
+import { useBoundaryData } from './useBoundaryData';
+import { ProblemCard, Skeleton } from './ui';
+
+type Holder = MutableRefObject<(() => HoldResult) | null>;
+
+function Waiting({ children }: { children: ReactNode }) {
+  return (
+    <AuthLayout note="">
+      <div className={authStyles.card} aria-busy="true">
+        {children}
+      </div>
+    </AuthLayout>
+  );
+}
+
+/** Keeps edits the control plane does not have for the sign-in redirect: `ManagedRoot` calls this when the session ends. */
+function HolderRegistrar({ holder: holderRef, subject, setId }: { holder: Holder; subject: string; setId: string }) {
+  const { draft } = useDraft();
+  const sync = useLocalSync();
+  const latest = useRef({ draft, version: 0, unsaved: false });
+  useEffect(() => {
+    latest.current = { draft, version: sync?.serverVersion ?? 0, unsaved: sync !== null && sync.saveStatus !== 'saved' };
+  });
+  useEffect(() => {
+    holderRef.current = () => {
+      const { draft: held, version, unsaved } = latest.current;
+      return unsaved ? holdDraft({ setId, subject, baseVersion: version, savedAt: Date.now(), draft: held }) : 'none';
+    };
+    return () => {
+      holderRef.current = null;
+    };
+  }, [holderRef, subject, setId]);
+  return null;
+}
+
+const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+function EditorBoundary({ session, holder, children }: { session: ManagedSessionValue; holder: Holder; children: ReactNode }) {
+  const set = session.set!;
+  const load = useBoundaryData(session.api, set.id, true);
+  // Read once, here: reading removes an entry that is stale or someone else's.
+  const [held] = useState(() => readHeldDraft({ subject: session.subject, setId: set.id }));
+  const [heldAnswer, setHeldAnswer] = useState<'restore' | 'discard' | null>(null);
+  const [chosen, setChosen] = useState<GatewayConfig | null>(null);
+  const heldConfig = held ? editableConfig(held.draft) : null;
+  // Offered only when it differs from what the control plane holds now; an identical or unusable entry is simply dropped.
+  const prompting = held !== null && heldConfig !== null && load.data !== null && !sameJson(held.draft, load.data.draft?.document);
+  useEffect(() => {
+    if (load.data && held && !prompting && heldAnswer === null) clearHeldDraft();
+  }, [load.data, held, prompting, heldAnswer]);
+  const baseConfig = editableConfig(load.data?.revision?.document) ?? null;
+  const base = useMemo(() => baseConfig ?? loadExampleConfig(), [baseConfig]);
+  const adapter = useMemo(() => managedDraftApi({ api: session.api, csrfToken: session.csrfToken, setId: set.id, base }), [session.api, session.csrfToken, set.id, base]);
+
+  if (!load.data) {
+    if (load.error !== null) {
+      return (
+        <Waiting>
+          <ProblemCard error={load.error} onRetry={() => void load.refresh()} />
+        </Waiting>
+      );
+    }
+    return (
+      <Waiting>
+        <Skeleton label={publishStrings.loading.draft} />
+      </Waiting>
+    );
+  }
+  const { draft, set: fresh } = load.data;
+  const server = draft!;
+  if (prompting && heldAnswer === null && held) {
+    return (
+      <HeldDraftPrompt
+        held={held}
+        serverDocument={server.document}
+        onRestore={() => {
+          clearHeldDraft();
+          setHeldAnswer('restore');
+        }}
+        onDiscard={() => {
+          clearHeldDraft();
+          setHeldAnswer('discard');
+        }}
+      />
+    );
+  }
+
+  let start: { config: GatewayConfig; version: number; serverJson: string | null | undefined } | null = null;
+  if (heldAnswer === 'restore' && heldConfig && held) start = { config: heldConfig, version: held.baseVersion, serverJson: null };
+  else if (chosen) start = { config: chosen, version: server.version, serverJson: null };
+  else {
+    const document = editableConfig(server.document);
+    if (document) start = { config: document, version: server.version, serverJson: undefined };
+  }
+  if (!start) {
+    return <EmptyDraftPage reason={server.document === null ? 'empty' : 'shape'} example={loadExampleConfig()} revision={baseConfig} generation={fresh.generation} onStart={setChosen} />;
+  }
+  return (
+    <DraftSourceProvider value={{ kind: 'draft' }}>
+      <DraftProvider initialConfig={start.config} base={base}>
+        <LocalSyncProvider api={adapter} initialVersion={start.version} initialServerJson={start.serverJson}>
+          <HolderRegistrar holder={holder} subject={session.subject} setId={set.id} />
+          {children}
+        </LocalSyncProvider>
+      </DraftProvider>
+    </DraftSourceProvider>
+  );
+}
+
+function ViewerBoundary({ session, children }: { session: ManagedSessionValue; children: ReactNode }) {
+  const set = session.set!;
+  const load = useBoundaryData(session.api, set.id, false);
+  if (!load.data) {
+    return load.error !== null ? (
+      <Waiting>
+        <ProblemCard error={load.error} onRetry={() => void load.refresh()} />
+      </Waiting>
+    ) : (
+      <Waiting>
+        <Skeleton label={publishStrings.loading.draft} />
+      </Waiting>
+    );
+  }
+  const config = editableConfig(load.data.revision?.document);
+  if (!config) return <DraftSourceProvider value={{ kind: 'none' }}>{children}</DraftSourceProvider>;
+  return (
+    <DraftSourceProvider value={{ kind: 'revision', generation: load.data.set.generation }}>
+      <DraftProvider initialConfig={config}>{children}</DraftProvider>
+    </DraftSourceProvider>
+  );
+}
+
+/**
+ * Inside a set, the shell and its pages sit under the draft (editors) or the current revision (viewers), so the
+ * editors, the header badges, Overview and the traffic map read one document. Outside a set it renders what it is given.
+ * `holder` is filled while an editor's draft is mounted, for the sign-in redirect (Task 8).
+ */
+export function ManagedDraftBoundary({ session, holder, children }: { session: ManagedSessionValue; holder: Holder; children: ReactNode }) {
+  if (!session.set) return <>{children}</>;
+  return session.canAtLeast('editor') ? (
+    <EditorBoundary session={session} holder={holder} key={session.set.id}>
+      {children}
+    </EditorBoundary>
+  ) : (
+    <ViewerBoundary session={session} key={session.set.id}>
+      {children}
+    </ViewerBoundary>
+  );
+}

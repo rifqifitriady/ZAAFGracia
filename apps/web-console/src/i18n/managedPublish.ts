@@ -53,6 +53,37 @@ export const publishStrings = {
       unavailable: 'This browser does not let the console keep your unsaved edits, so they are lost when you sign in again.',
     },
   },
+  loading: { draft: 'Loading the draft…' },
+  empty: {
+    title: 'This deployment set has no draft yet',
+    shapeTitle: 'The saved draft cannot be opened',
+    body: 'Choose where the draft starts. It is saved to the control plane as soon as you make the first change, and you can edit it from there.',
+    shapeBody: 'The control plane holds a draft that is not shaped like a gateway configuration, so the editors cannot open it. You can replace it with a configuration that is.',
+    fromExample: 'Start from the example configuration',
+    fromRevision: (generation: number) => `Start from the current revision (generation ${generation})`,
+    replaceTitle: 'Replace the saved draft?',
+    replaceBody: 'The saved draft is replaced when the first autosave runs. The old one is not kept.',
+    replace: 'Replace the draft',
+    cancel: 'Keep it for now',
+  },
+  gate: {
+    title: 'You cannot edit this deployment set',
+    back: 'Back to the overview',
+  },
+  overview: {
+    draftTitle: 'Draft',
+    revisionTitle: 'Current revision',
+    generation: (generation: number) => `Generation ${generation}`,
+    counts: (listeners: number, routes: number, upstreams: number, policies: number, plugins: number) =>
+      `${listeners} ${listeners === 1 ? 'listener' : 'listeners'}, ${routes} ${routes === 1 ? 'route' : 'routes'}, ${upstreams} ${upstreams === 1 ? 'upstream' : 'upstreams'}, ${policies} ${policies === 1 ? 'policy' : 'policies'}, ${plugins} ${plugins === 1 ? 'plugin' : 'plugins'}`,
+    nothing: 'Nothing is published yet, so there is no configuration to count.',
+    unreadable: 'The configuration is not shaped like a gateway configuration, so it cannot be counted.',
+  },
+  traffic: {
+    fromRevision: 'From the current revision',
+    notice: 'The managed console draws the configuration only. Live traffic is not shown.',
+    nothing: 'Nothing is published yet, so there is no traffic map to draw.',
+  },
   publish: {
     title: (generation: number) => `Publish generation ${generation}`,
     checking: 'Checking the latest state…',

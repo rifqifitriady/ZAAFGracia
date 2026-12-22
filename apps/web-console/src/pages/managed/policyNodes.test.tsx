@@ -5,6 +5,7 @@ import { Aborted } from '../../managed/ManagedApi';
 import { FLEET_POLL_MS } from '../../managed/useSetFleet';
 import type { FleetNode, NodesResponse, NodesSummary } from '../../managed/types';
 import { fakeManagedApi, node, nodesResponse, policy, rolloutSummary, SET_ID, setSummary, SHA } from '../../test/fakeManagedApi';
+import { exampleDraftReads } from '../../test/exampleDraft';
 import { renderManaged } from '../../test/renderManaged';
 import { histogram } from './NodesPanel';
 
@@ -51,12 +52,12 @@ describe('Policy tab', () => {
   });
 
   it('disables Edit with the role it needs, and for an admin says it is not available yet', async () => {
-    const view = renderManaged('/sets/payments/configuration/policy', fakeManagedApi({}, 'publisher'));
+    const view = renderManaged('/sets/payments/configuration/policy', fakeManagedApi({ ...exampleDraftReads }, 'publisher'));
     const edit = await screen.findByRole('button', { name: 'Edit policy' });
     expect(edit).toHaveAttribute('aria-disabled', 'true');
     expect(edit).toHaveAccessibleDescription('Requires admin role. Your role on this set: publisher.');
     view.unmount();
-    renderManaged('/sets/payments/configuration/policy', fakeManagedApi({}, 'admin'));
+    renderManaged('/sets/payments/configuration/policy', fakeManagedApi({ ...exampleDraftReads }, 'admin'));
     expect(await screen.findByRole('button', { name: 'Edit policy' })).toHaveAccessibleDescription('Editing the policy from the console is not available yet.');
   });
 

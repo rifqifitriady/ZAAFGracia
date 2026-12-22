@@ -3,6 +3,7 @@ import { ApiError } from '../api/client';
 import { managedStrings } from '../i18n/managed';
 import { AuthLayout } from '../local/AuthLayout';
 import authStyles from '../local/AuthPage.module.css';
+import { LocalBanners } from '../local/LocalBanners';
 import { AppShell } from '../shell/AppShell';
 import { Sidebar } from '../shell/Sidebar';
 import { guardManaged } from './guard';
@@ -15,6 +16,7 @@ import { LOGIN_PATH, safeLoginUrl, safeLogoutUrl } from './safeUrl';
 import type { ManagedRole, ManagedSession, Me, SetSummary } from './types';
 import styles from './Managed.module.css';
 import { AccessStaleBanner, FailedPage, SessionEndedPanel, SetNotFoundPage, SignInPage } from './SignInPages';
+import { ManagedDraftBoundary } from './ManagedDraftBoundary';
 import { ManagedHeader } from './ManagedHeader';
 
 export { loginHref } from './SignInPages';
@@ -255,20 +257,23 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
       {ended && <SessionEndedPanel held={heldResult} />}
       <Activity mode={ended ? 'hidden' : 'visible'}>
         <ManagedSessionContext.Provider value={value}>
-          <AppShell
-            sidebar={(variant, onNavigate) => <Sidebar entries={entries} variant={variant} onNavigate={onNavigate} />}
-            header={(onOpenMenu) => <ManagedHeader value={value} onOpenMenu={onOpenMenu} signingOut={signingOut} />}
-            banners={
-              <>
-                {accessError !== null && <AccessStaleBanner error={accessError} onRefresh={() => void refreshAccess()} />}
-                {signOutFailed && (
-                  <p role="alert" className={styles.problem}>
-                    {t.signIn.signOutFailed}
-                  </p>
-                )}
-              </>
-            }
-          />
+          <ManagedDraftBoundary session={value} holder={holder}>
+            <AppShell
+              sidebar={(variant, onNavigate) => <Sidebar entries={entries} variant={variant} onNavigate={onNavigate} />}
+              header={(onOpenMenu) => <ManagedHeader value={value} onOpenMenu={onOpenMenu} signingOut={signingOut} />}
+              banners={
+                <>
+                  <LocalBanners />
+                  {accessError !== null && <AccessStaleBanner error={accessError} onRefresh={() => void refreshAccess()} />}
+                  {signOutFailed && (
+                    <p role="alert" className={styles.problem}>
+                      {t.signIn.signOutFailed}
+                    </p>
+                  )}
+                </>
+              }
+            />
+          </ManagedDraftBoundary>
         </ManagedSessionContext.Provider>
       </Activity>
     </>

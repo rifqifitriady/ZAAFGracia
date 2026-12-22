@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../../api/client';
 import { actionLabel, detailEntries, readAuditPage } from './auditView';
 import { auditItem, fakeManagedApi, meWith, OTHER_SET_ID, SET_ID } from '../../test/fakeManagedApi';
+import { exampleDraftReads } from '../../test/exampleDraft';
 import { renderManaged } from '../../test/renderManaged';
 
 const ROLLOUT = '33333333-3333-4333-8333-333333333333';
@@ -336,7 +337,7 @@ describe('Activity', () => {
 
 describe('My access', () => {
   it('shows identity, global role and the role on each set, read-only', async () => {
-    const api = fakeManagedApi({ getMe: async () => meWith('editor', { global_role: 'admin' }) });
+    const api = fakeManagedApi({ ...exampleDraftReads, getMe: async () => meWith('editor', { global_role: 'admin' }) });
     renderManaged('/sets/payments/settings', api);
     expect(await screen.findByRole('heading', { name: 'My access' })).toBeInTheDocument();
     expect(within(screen.getByRole('main')).getByText('Vera Viewer')).toBeInTheDocument();

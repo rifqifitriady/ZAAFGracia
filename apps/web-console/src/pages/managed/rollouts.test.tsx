@@ -374,7 +374,8 @@ describe('Rollout detail', () => {
     expect(api.getRollout).not.toHaveBeenCalled();
     // A malformed id reads nothing of the set or the fleet either.
     expect(api.listNodes).not.toHaveBeenCalled();
-    expect(api.getSet).not.toHaveBeenCalled();
+    // The only read of the set is the draft boundary's.
+    expect(api.getSet).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the last data with a stale banner when the control plane stops answering', async () => {

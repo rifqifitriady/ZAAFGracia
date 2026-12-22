@@ -126,8 +126,6 @@ export const managedStrings = {
 
   nav: {
     editNeedsEditor: (role: string) => `Requires editor role. Your role on this set: ${role}.`,
-    editNotYet: 'Editing in the console is not available for managed deployment sets yet.',
-    trafficNotYet: 'The traffic map needs the draft view, which is not available for managed deployment sets yet.',
     explain: 'Explain is not available for managed deployment sets yet.',
     overview: 'Overview',
   },
