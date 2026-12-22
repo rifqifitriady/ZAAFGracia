@@ -7,7 +7,9 @@
 /**
  * One sentence per problem code a write route can answer. The read codes stay in `managed.ts`. The control plane's
  * own 401 codes (`authentication_required`, `invalid_token`) are not here on purpose: the console server turns them
- * into `session_expired` or a retry and they never reach the browser (spec section 5).
+ * into `session_expired` or a retry and they never reach the browser (spec section 5). `payload_too_large` and
+ * `unsupported_media_type` are left out for the same reason: the console server answers 408, 413 and 415 with
+ * `request_invalid` before anything is forwarded.
  */
 export const writeProblems: Record<string, string> = {
   version_conflict: 'Someone saved a newer draft than the one you have. Reload the draft before you save again.',
@@ -18,8 +20,6 @@ export const writeProblems: Record<string, string> = {
   precondition_required: 'The console did not send a version with this change. Reload the page and try again.',
   if_match_invalid: 'The console sent a version the control plane cannot read. Reload the page and try again.',
   document_too_large: 'The configuration is larger than 4 MiB, which the control plane does not accept.',
-  payload_too_large: 'The request is larger than 4 MiB, which the console does not accept.',
-  unsupported_media_type: 'The control plane accepts only JSON here. Reload the page and try again.',
   revision_invalid: 'The revision does not pass validation with the running gateway.',
   set_busy: 'Another change to this deployment set is being written. Try again in a moment.',
   validator_busy: 'Too many validations are running. Try again in a moment.',
@@ -30,4 +30,12 @@ export const writeProblems: Record<string, string> = {
   step_up_required: 'Publishing without a canary needs a fresh confirmation, which this console version does not offer yet.',
 };
 
-export const publishStrings = {} as const;
+export const publishStrings = {
+  /**
+   * What the page says when a publish got no clear answer (no answer, a timeout, a 5xx). The control plane has no
+   * idempotency key, so the page reads the revisions to find out and never offers to send the publish again.
+   */
+  outcomeUnknown: 'The console did not get a clear answer, so it cannot say whether this was published. It will read the revisions to find out. Do not publish again until it has.',
+  /** 412 `version_conflict` on a publish: the draft moved after it was reviewed (the save wording does not fit). */
+  draftChangedAfterReview: 'The draft changed after you reviewed it. Review it again before you publish.',
+} as const;

@@ -143,8 +143,6 @@ describe('write problem copy', () => {
     'precondition_required',
     'if_match_invalid',
     'document_too_large',
-    'payload_too_large',
-    'unsupported_media_type',
     'revision_invalid',
     'set_busy',
     'validator_busy',
@@ -160,6 +158,10 @@ describe('write problem copy', () => {
     expect(text).not.toContain('The request failed (code');
     expect(text.length).toBeGreaterThan(20);
     expect(text).not.toMatch(/[A-Z]{3,}_[A-Z]/);
+  });
+
+  it('has no entry for the codes the console server never lets through: it answers request_invalid for them', () => {
+    for (const code of ['payload_too_large', 'unsupported_media_type']) expect(problemText(code)).toContain('The request failed (code');
   });
 
   it('keeps the read copy as it was', () => {

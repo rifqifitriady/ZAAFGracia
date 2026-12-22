@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError, BackendUnavailable, NoAnswer, TimedOut } from '../api/client';
+import { publishStrings, writeProblems } from '../i18n/managedPublish';
 import { classifyPublishFailure } from './publishFailure';
 
 const api = (status: number, code: string, body: Record<string, unknown> = {}) => new ApiError(status, code, 'title', { code, ...body });
@@ -53,5 +54,49 @@ describe('classifyPublishFailure', () => {
     const { problem } = classifyPublishFailure(api(412, 'generation_conflict', { request_id: 'r-1' }));
     expect(problem).toMatchObject({ code: 'generation_conflict', requestId: 'r-1' });
     expect(problem.text).toContain('published');
+  });
+
+  it.each([
+    ['a 502 from the console', api(502, 'control_plane_unreachable', { request_id: 'r-2' })],
+    ['a 503 database_unavailable', api(503, 'database_unavailable', { request_id: 'r-3' })],
+    ['a 504 from the console', api(504, 'control_plane_timeout')],
+    ['an internal error', api(500, 'internal')],
+    ['a gateway timeout of the check', api(504, 'gatewayd_timeout')],
+    ['a proxy page', api(502, 'http_error')],
+    ['a timeout', new TimedOut()],
+    ['no answer', new NoAnswer()],
+    ['an answer that is not JSON', new BackendUnavailable()],
+    ['something unexpected', new Error('boom')],
+  ])('says the outcome is unknown, never failed and never "try again", for %s', (_name, error) => {
+    const { kind, problem } = classifyPublishFailure(error);
+    expect(kind).toBe('unknown');
+    expect(problem.text).toBe(publishStrings.outcomeUnknown);
+    expect(problem.text).not.toMatch(/try again|failed|nothing was published/i);
+    // No wait-and-retry hint is carried either.
+    expect(problem.retryAfter).toBeNull();
+  });
+
+  it('keeps the code, the status and the request id of an unknown outcome for the support line', () => {
+    const { problem } = classifyPublishFailure(api(503, 'database_unavailable', { request_id: 'r-3' }));
+    expect(problem).toMatchObject({ code: 'database_unavailable', status: 503, requestId: 'r-3' });
+  });
+
+  it('does not carry a Retry-After for an unknown outcome even when the server sent one', () => {
+    const error = new ApiError(503, 'database_unavailable', 'x', { code: 'database_unavailable' }, 5);
+    expect(classifyPublishFailure(error).problem.retryAfter).toBeNull();
+  });
+
+  it('keeps its own sentence for a busy set and still lets the user wait', () => {
+    const { kind, problem } = classifyPublishFailure(new ApiError(503, 'set_busy', 'x', { code: 'set_busy' }, 2));
+    expect(kind).toBe('not_published');
+    expect(problem.text).toBe(writeProblems.set_busy);
+    expect(problem.retryAfter).toBe(2);
+  });
+
+  it('says the draft changed after it was reviewed for a version conflict on publish, not the save wording', () => {
+    const { kind, problem } = classifyPublishFailure(api(412, 'version_conflict'));
+    expect(kind).toBe('refused');
+    expect(problem.text).toBe(publishStrings.draftChangedAfterReview);
+    expect(problem.text).not.toBe(writeProblems.version_conflict);
   });
 });
