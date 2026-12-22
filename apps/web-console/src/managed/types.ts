@@ -242,3 +242,56 @@ export interface ProblemError {
   pointer: string;
   message: string;
 }
+
+/** One finding of `gatewayd check`: the same three strings as a node's error. At most 200 per result. */
+export interface ValidationError {
+  code: string;
+  /** An RFC 6901 pointer into the document; may be empty. */
+  pointer: string;
+  message: string;
+}
+
+/**
+ * The control plane's validation of one exact content with the running `gatewayd`. `validation_scope` is always
+ * `static`: it says the document is well formed, not that every node can run it.
+ */
+export interface DraftValidation {
+  valid: boolean;
+  validation_scope: 'static';
+  errors: ValidationError[];
+  checked_at: string;
+}
+
+/**
+ * `GET .../draft`. `document` is null while the set has no draft (version 0). `validation` is the stored result for
+ * this exact content and the running `gatewayd`, or null when there is none (the content was never validated, or
+ * `gatewayd` was upgraded since).
+ */
+export interface DraftRead {
+  set_id: string;
+  version: number;
+  document: unknown | null;
+  content_sha256: string | null;
+  updated_by: string | null;
+  updated_at: string;
+  validation: DraftValidation | null;
+}
+
+/** `PUT .../draft` (200). */
+export interface DraftSaved {
+  version: number;
+  content_sha256: string;
+  updated_by: string;
+  updated_at: string;
+}
+
+/** `POST .../draft/validate` (200): the result and the exact draft it is about. */
+export interface ValidationRead extends DraftValidation {
+  draft_version: number;
+  content_sha256: string;
+}
+
+/** `POST .../publish` (201): the new revision and the rollout it opened. */
+export interface PublishedRevision extends RevisionSummary {
+  rollout: { id: string; mode: RolloutMode; state: RolloutState; cohort_size: number; soak_seconds: number } | null;
+}

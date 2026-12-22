@@ -50,5 +50,10 @@ export function guardManaged(api: ManagedApi, hooks: GuardHooks): ManagedApi {
     getPolicy: guard((...args: Args<'getPolicy'>) => api.getPolicy(...args)),
     listNodes: guard((...args: Args<'listNodes'>) => api.listNodes(...args)),
     listAudit: guard((...args: Args<'listAudit'>) => api.listAudit(...args)),
+    getDraft: guard((...args: Args<'getDraft'>) => api.getDraft(...args)),
+    putDraft: guard((...args: Args<'putDraft'>) => api.putDraft(...args)),
+    validateDraft: guard((...args: Args<'validateDraft'>) => api.validateDraft(...args)),
+    publish: guard((...args: Args<'publish'>) => api.publish(...args)),
+    createSet: guard((...args: Args<'createSet'>) => api.createSet(...args)),
   };
 }

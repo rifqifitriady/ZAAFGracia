@@ -1,6 +1,6 @@
 import { vi } from 'vitest';
 import type { ManagedApi } from '../managed/ManagedApi';
-import type { AuditItem, FleetNode, ManagedRole, ManagedSession, Me, NodesResponse, RevisionSummary, RolloutDetail, RolloutPolicy, RolloutSummary, SetSummary } from '../managed/types';
+import type { AuditItem, DraftRead, FleetNode, ManagedRole, ManagedSession, Me, NodesResponse, PublishedRevision, RevisionSummary, RolloutDetail, RolloutPolicy, RolloutSummary, SetSummary, ValidationRead } from '../managed/types';
 
 export const SET_ID = '11111111-1111-4111-8111-111111111111';
 export const OTHER_SET_ID = '22222222-2222-4222-8222-222222222222';
@@ -133,6 +133,33 @@ export const policy = (over: Partial<RolloutPolicy> = {}): RolloutPolicy => ({
   ...over,
 });
 
+export const draftRead = (over: Partial<DraftRead> = {}): DraftRead => ({
+  set_id: SET_ID,
+  version: 3,
+  document: { version: 1 },
+  content_sha256: SHA,
+  updated_by: 'ed-editor',
+  updated_at: '2026-12-16T11:00:00Z',
+  validation: { valid: true, validation_scope: 'static', errors: [], checked_at: '2026-12-16T11:05:00Z' },
+  ...over,
+});
+
+export const validationRead = (over: Partial<ValidationRead> = {}): ValidationRead => ({
+  draft_version: 3,
+  content_sha256: SHA,
+  valid: true,
+  validation_scope: 'static',
+  errors: [],
+  checked_at: '2026-12-16T11:05:00Z',
+  ...over,
+});
+
+export const publishedRevision = (over: Partial<PublishedRevision> = {}): PublishedRevision => ({
+  ...revision(6, { content_sha256: SHA, draft_version: 3, published_by: 'user-1' }),
+  rollout: { id: '55555555-5555-4555-8555-555555555555', mode: 'canary', state: 'canary', cohort_size: 1, soak_seconds: 600 },
+  ...over,
+});
+
 export const auditItem = (id: number, over: Partial<AuditItem> = {}): AuditItem => ({
   id,
   ts: '2026-12-16T09:00:00Z',
@@ -161,6 +188,11 @@ export function fakeManagedApi(over: Partial<ManagedApi> = {}, role: ManagedRole
     getPolicy: async () => policy(),
     listNodes: async () => nodesResponse(),
     listAudit: async () => ({ items: [auditItem(2), auditItem(1, { action: 'draft.update' })], next_before: null }),
+    getDraft: async () => draftRead(),
+    putDraft: async (_csrf, _setId, _document, version) => ({ version: version + 1, content_sha256: SHA, updated_by: 'user-1', updated_at: '2026-12-16T11:10:00Z' }),
+    validateDraft: async () => validationRead(),
+    publish: async () => publishedRevision(),
+    createSet: async (_csrf, name) => setSummary({ id: OTHER_SET_ID, name, generation: 0, draft_version: 0 }),
     ...over,
   };
   return Object.fromEntries(Object.entries(api).map(([k, fn]) => [k, vi.fn(fn as (...a: never[]) => unknown)])) as never;

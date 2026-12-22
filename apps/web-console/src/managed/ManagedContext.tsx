@@ -26,6 +26,8 @@ export interface ManagedSessionValue {
   api: ManagedApi;
   subject: string;
   display: string;
+  /** The CSRF token of this session, sent with every write (`X-CSRF-Token`). Never stored, never put in a URL. */
+  csrfToken: string;
   me: Me;
   sets: SetSummary[];
   /** The deployment set of the URL (`/sets/<name>`); null on the pages outside a set. */

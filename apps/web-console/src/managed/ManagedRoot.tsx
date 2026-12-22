@@ -215,6 +215,7 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
     api: guarded,
     subject: mode.session.subject,
     display: mode.session.display,
+    csrfToken: mode.session.csrf_token,
     me: mode.me,
     sets: mode.sets,
     set: selected,

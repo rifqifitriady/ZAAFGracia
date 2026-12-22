@@ -132,3 +132,37 @@ describe('classification', () => {
     expect(isRetryable({ status: 503 })).toBe(false);
   });
 });
+
+describe('write problem copy', () => {
+  const WRITE_CODES = [
+    'version_conflict',
+    'generation_conflict',
+    'not_validated',
+    'no_changes',
+    'draft_empty',
+    'precondition_required',
+    'if_match_invalid',
+    'document_too_large',
+    'payload_too_large',
+    'unsupported_media_type',
+    'revision_invalid',
+    'set_busy',
+    'validator_busy',
+    'gatewayd_timeout',
+    'gatewayd_output_too_large',
+    'gatewayd_failed',
+    'deployment_set_exists',
+    'step_up_required',
+  ];
+
+  it.each(WRITE_CODES)('has a sentence for %s that is not the neutral unknown one', (code) => {
+    const text = problemText(code);
+    expect(text).not.toContain('The request failed (code');
+    expect(text.length).toBeGreaterThan(20);
+    expect(text).not.toMatch(/[A-Z]{3,}_[A-Z]/);
+  });
+
+  it('keeps the read copy as it was', () => {
+    expect(problemText('revision_not_found')).toBe('That revision does not exist.');
+  });
+});
