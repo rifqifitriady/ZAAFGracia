@@ -8,6 +8,12 @@ import type { SchemaIssue } from '../schema/schemaCheck';
 /** Wait after the last edit before the draft is sent to the server. */
 export const AUTOSAVE_DELAY_MS = 800;
 
+/** The four calls the sync needs; the local console's `ConsoleApi` has them, and so does the managed adapter. */
+export type DraftSyncApi = Pick<ConsoleApi, 'getDraft' | 'putDraft' | 'validate' | 'explain'>;
+
+/** What the server "holds" when it has no document: never equal to the JSON of a draft, so the draft is unsaved. */
+const NO_DOCUMENT = '';
+
 export type SaveStatus = 'saved' | 'pending' | 'saving' | 'conflict' | 'error';
 
 export type ValidationState =
@@ -72,22 +78,33 @@ interface Server {
  * When the session ends mid-save (401 or `password_change_required`) the edits stay unsaved here,
  * not failed: the local console hides this tree while the user signs in again, and the autosave
  * replays them with the same If-Match afterwards (a 412 then shows the conflict banner).
+ *
+ * With initialServerJson = null a draft the server does not hold yet is saved by the normal autosave.
  */
 export function LocalSyncProvider({
   api,
   initialVersion,
+  initialServerJson,
   onUnsavedChange,
   children,
 }: {
-  api: ConsoleApi;
+  api: DraftSyncApi;
   initialVersion: number;
+  /**
+   * What the server holds at `initialVersion`. Omitted: the draft the browser starts with (local mode). A string:
+   * that JSON. `null`: not known to be the browser draft (a managed set that never had a draft, or edits restored
+   * after a sign-in), so the first autosave writes the browser draft with `If-Match` set to `initialVersion`; if the
+   * server has moved on, the usual 412 conflict is shown.
+   */
+  initialServerJson?: string | null;
   /** Told whether the browser holds edits the server does not have yet. */
   onUnsavedChange?: (unsaved: boolean) => void;
   children: ReactNode;
 }) {
   const { draft, dispatch } = useDraft();
   const draftJson = useMemo(() => JSON.stringify(draft), [draft]);
-  const [server, setServer] = useState<Server>(() => ({ version: initialVersion, json: draftJson }));
+  const startJson = initialServerJson === undefined ? draftJson : (initialServerJson ?? NO_DOCUMENT);
+  const [server, setServer] = useState<Server>(() => ({ version: initialVersion, json: startJson }));
   const [phase, setPhase] = useState<'idle' | 'saving' | 'conflict' | 'error'>('idle');
   const [failure, setFailure] = useState<{ json: string; message: string } | null>(null);
   const [validation, setValidation] = useState<ValidationState>({ state: 'idle' });
@@ -96,7 +113,7 @@ export function LocalSyncProvider({
 
   // Mutable mirror for the async save loop; written only in effects and callbacks.
   const sync = useRef({
-    server: { version: initialVersion, json: draftJson },
+    server: { version: initialVersion, json: startJson },
     conflict: false,
     resolving: false,
     inFlight: null as Promise<boolean> | null,

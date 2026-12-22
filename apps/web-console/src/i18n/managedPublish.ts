@@ -31,6 +31,13 @@ export const writeProblems: Record<string, string> = {
 };
 
 export const publishStrings = {
+  draft: {
+    notEditable: (reason: 'empty' | 'shape') =>
+      reason === 'empty'
+        ? 'This deployment set has no draft yet.'
+        : 'The saved draft is not shaped like a gateway configuration, so the editors cannot open it.',
+    explainUnavailable: 'Explain is not available in the managed console.',
+  },
   /**
    * What the page says when a publish got no clear answer (no answer, a timeout, a 5xx). The control plane has no
    * idempotency key, so the page reads the revisions to find out and never offers to send the publish again.
