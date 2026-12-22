@@ -225,3 +225,10 @@ def test_a_number_the_gateway_parser_cannot_read_is_refused(schema_text: str) ->
 def test_numbers_inside_the_range_are_accepted() -> None:
     text = json.dumps(GOOD).replace(json.dumps(GOOD["config_schema"]), '{"minimum": 1e300, "enum": [-1.5, 18446744073709551615, 0]}')
     assert parse_manifest(text.encode()).config_schema["minimum"] == 1e300
+
+
+def test_a_space_in_a_key_is_shown_as_a_space() -> None:
+    document = copy.deepcopy(GOOD)
+    document["a key"] = 1
+    with pytest.raises(ManifestError, match=r"at /a key$"):
+        parse_manifest(encode(document))

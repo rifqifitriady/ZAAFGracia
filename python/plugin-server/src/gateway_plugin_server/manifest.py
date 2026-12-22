@@ -40,7 +40,7 @@ def manifest_schema() -> dict[str, Any]:
 def _printable(pointer: str) -> str:
     """The pointer as safe text: an attacker-chosen key is cut short and anything that is
     not printable ASCII is replaced, so an error never carries a long or multi-line value."""
-    text = "".join(c if " " < c <= "~" else "?" for c in pointer[:_MAX_POINTER_CHARS])
+    text = "".join(c if " " <= c <= "~" else "?" for c in pointer[:_MAX_POINTER_CHARS])
     return text + "..." if len(pointer) > _MAX_POINTER_CHARS else text
 
 
