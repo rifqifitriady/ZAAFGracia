@@ -1,0 +1,17 @@
+{
+  "id": "tier",
+  "version": "0.1.0",
+  "sdk_version": "gateway.python/v1",
+  "entrypoint": "plugin.py",
+  "hooks": ["before_upstream"],
+  "capabilities": ["request.headers.write"],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "default_tier": { "type": "string", "minLength": 1, "maxLength": 32 },
+      "tiers": { "type": "object" }
+    },
+    "required": ["default_tier"],
+    "additionalProperties": false
+  }
+}
