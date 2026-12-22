@@ -8,6 +8,7 @@ import { bootStrings } from './i18n/boot';
 import { AuthLayout } from './local/AuthLayout';
 import authStyles from './local/AuthPage.module.css';
 import { appRoutes } from './routes';
+import { loadSchemaValidator } from './schema/schemaCheck';
 import { Button } from './ui/Button';
 
 /** What the managed console needs, loaded together from its own chunk. */
@@ -91,9 +92,15 @@ async function start(root: Root, deps: BootDeps): Promise<void> {
 }
 
 async function boot(root: Root, deps: BootDeps, retry: () => void): Promise<void> {
+  // The draft check needs the generated validator, a chunk of its own; it loads while the look at the session is out.
+  const validator = loadSchemaValidator().then(() => true, () => false);
   const found = await discoverMode(deps.fetch);
   if (found.mode === 'unreachable') {
     root.render(<BootFailed message={bootStrings.noAnswer} onRetry={retry} />);
+    return;
+  }
+  if (!(await validator)) {
+    root.render(<BootFailed message={bootStrings.chunkFailed} onRetry={retry} />);
     return;
   }
   if (found.mode === 'managed') {

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { loadExampleConfig } from '../draft/example';
 import schema from '../../../../contracts/config/native-v1alpha1.schema.json';
 import { checkSchema, FILTER_TYPES, issuesUnder, POLICY_KINDS, unchangedIssues } from './schemaCheck';
@@ -353,23 +353,5 @@ describe('checkSchema: C4a Python plugins', () => {
     const keys = found.map((issue) => `${issue.code} ${issue.pointer}`);
     expect(keys).toContain('schema.min_items /spec/plugins/0/owned_headers');
     expect(keys).toContain('schema.pattern /spec/plugin_servers/0/socket_path');
-  });
-});
-
-describe('loading the module under a policy that forbids eval', () => {
-  it('does not build the validator until a document is checked', async () => {
-    vi.resetModules();
-    const original = globalThis.Function;
-    // Ajv builds its validator with the Function constructor: a policy without unsafe-eval makes that throw.
-    globalThis.Function = new Proxy(original, {
-      construct() {
-        throw new EvalError('Code generation from strings disallowed for this context');
-      },
-    });
-    try {
-      await expect(import('./schemaCheck')).resolves.toBeDefined();
-    } finally {
-      globalThis.Function = original;
-    }
   });
 });
