@@ -34,7 +34,11 @@ def test_the_install_dry_run_passes() -> None:
     assert lines[-1] == "install.sh dry-run: all checks passed"
     for scenario in (
         "== --with-python-plugins: venv, seeded server.json, check before the switch, units, plugin server restarted first",
-        "== a failed plugin check stops the install before current moves and before any restart",
+        "== a failed plugin check stops the upgrade: current stays on the old release, which is untouched, and nothing restarts",
+        "== an upgrade to a NEW version leaves the old release as it was and moves current",
+        "== the release that is current is never rebuilt: a changed lock, a changed server source or another interpreter is refused (exit 4)",
+        "== a failed plugin server restart does not skip the gatewayd restart; both are reported and the exit is non-zero",
+        "== an existing gateway-plugin user that is in group gateway is refused (exit 3) before anything moves",
         "== python3 older than 3.12 stops the install before anything moves (exit 3)",
         "== --managed with --with-python-plugins is refused (exit 2)",
     ):
@@ -91,7 +95,7 @@ def _stubbed_env(sandbox: Path, names: list[str], body: str) -> dict[str, str]:
     return env
 
 
-def _uninstall(tmp_path: Path, args: list[str]) -> list[str]:
+def _uninstall(tmp_path: Path, args: list[str], extra_dropin: bool = False) -> list[str]:
     script = (DEPLOY / "vm" / "uninstall.sh").read_text()
     script = (
         script.replace("/opt/zaaf-gracia", f"{tmp_path}/opt")
@@ -104,6 +108,10 @@ def _uninstall(tmp_path: Path, args: list[str]) -> list[str]:
     (tmp_path / "units" / "gatewayd.service.d").mkdir(parents=True)
     for unit in ("gatewayd.service", "gateway-plugin.service", "gatewayd.service.d/python-plugins.conf"):
         (tmp_path / "units" / unit).write_text("x\n")
+    (tmp_path / "units" / "gateway-plugin.service.d").mkdir()
+    (tmp_path / "units" / "gateway-plugin.service.d" / "network.conf").write_text("x\n")
+    if extra_dropin:
+        (tmp_path / "units" / "gatewayd.service.d" / "operator.conf").write_text("x\n")
     (tmp_path / "opt").mkdir()
     (tmp_path / "etc-plugin").mkdir()
     (tmp_path / "etc").mkdir()
@@ -125,12 +133,15 @@ def test_uninstall_removes_the_units_and_keeps_configuration_and_users(tmp_path:
     assert (tmp_path / "etc").exists() and (tmp_path / "etc-plugin").exists()
     assert "systemctl disable --now gateway-plugin.service" in calls
     assert not any(call.startswith(("userdel", "groupdel")) for call in calls)
+    # The operator's own network drop-in is configuration: it stays unless --purge.
+    assert (units / "gateway-plugin.service.d" / "network.conf").exists()
 
 
 def test_uninstall_purge_removes_configuration_and_both_users_and_groups(tmp_path: Path) -> None:
     calls = _uninstall(tmp_path, ["--purge"])
     assert not (tmp_path / "etc").exists()
     assert not (tmp_path / "etc-plugin").exists()
+    assert not (tmp_path / "units" / "gateway-plugin.service.d").exists()
     for expected in ("userdel gateway", "groupdel gateway", "userdel gateway-plugin", "groupdel gateway-plugin"):
         assert expected in calls
 
@@ -168,3 +179,32 @@ def test_package_stages_the_plugin_server_files(tmp_path: Path) -> None:
     # Tests, the dev lock and the build-only inputs stay out of the tarball.
     assert not any(f.startswith("python/plugin-server/tests") for f in files)
     assert "python/plugin-server/requirements-dev.lock" not in files
+
+
+def test_uninstall_purge_keeps_a_drop_in_it_did_not_install(tmp_path: Path) -> None:
+    _uninstall(tmp_path, ["--purge"], extra_dropin=True)
+    dropins = tmp_path / "units" / "gatewayd.service.d"
+    assert not (dropins / "python-plugins.conf").exists()
+    assert (dropins / "operator.conf").exists()
+
+
+def test_package_leaves_no_partial_tarball_when_tar_fails(tmp_path: Path) -> None:
+    env = _stubbed_env(
+        tmp_path,
+        ["tar"],
+        '#!/bin/sh\necho "tar: Option --sort=name is not supported" >&2\nexit 1\n',
+    )
+    binary = tmp_path / "gatewayd"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    out = tmp_path / "out"
+    result = run(["bash", str(DEPLOY / "package.sh"), "0.2.0", "amd64", str(binary), str(out)], env=env)
+    assert result.returncode != 0
+    assert "--sort=name is not supported" in result.stderr
+    assert not list(out.glob("*"))
+
+
+def test_the_plugin_server_workflow_runs_on_deploy_changes() -> None:
+    text = (REPO / ".github" / "workflows" / "plugin-server.yml").read_text()
+    head = text.split("concurrency:")[0]
+    assert head.count('- "deploy/**"') == 2  # push and pull_request

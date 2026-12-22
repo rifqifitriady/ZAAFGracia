@@ -36,7 +36,9 @@ systemctl daemon-reload
 rm -rf /opt/zaaf-gracia
 
 if [[ $purge -eq 1 ]]; then
-  rm -rf /etc/gateway /var/lib/gateway /etc/gateway-plugin /etc/systemd/system/gatewayd.service.d
+  # The gatewayd.service.d directory is not removed here: the rmdir above took out what the installer put there and
+  # leaves a drop-in the operator added. The network drop-in of the plugin unit is operator configuration, removed now.
+  rm -rf /etc/gateway /var/lib/gateway /etc/gateway-plugin /etc/systemd/system/gateway-plugin.service.d
   systemctl daemon-reload
   if getent passwd gateway >/dev/null; then userdel gateway; fi
   if getent group gateway >/dev/null; then groupdel gateway; fi
