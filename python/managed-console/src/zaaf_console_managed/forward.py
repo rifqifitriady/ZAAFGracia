@@ -116,12 +116,22 @@ def publish_body_guard(body: bytes) -> None:
     sign-in check that this console version does not have, so the body may carry the reviewed draft version
     and nothing else: a `rollout` key is refused here, and a body of any other shape never reaches the
     control plane. U3m-c replaces this function with the step-up check."""
+    repeated: list[str] = []
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        keys = [key for key, _ in items]
+        if len(set(keys)) != len(keys):
+            repeated.append("key")  # the console and the control plane could pick different values for it
+        return dict(items)
+
     try:
-        document = json.loads(body.decode("utf-8"), parse_constant=_no_constant)
+        document = json.loads(body.decode("utf-8"), parse_constant=_no_constant, object_pairs_hook=pairs)
     except (ValueError, RecursionError):
         raise Problem(400, "request_invalid", "The request is not valid.") from None
     if isinstance(document, dict) and "rollout" in document:
         raise Problem(403, "step_up_required", "Skipping the canary needs a step-up check, which this console does not have yet.")
+    if repeated:
+        raise Problem(400, "request_invalid", "The request is not valid.")
     version = document.get("draft_version") if isinstance(document, dict) else None
     if not (isinstance(document, dict) and set(document) == {"draft_version"} and type(version) is int and 0 <= version <= BIGINT_MAX):
         raise Problem(422, "request_invalid", "The request is not valid.")

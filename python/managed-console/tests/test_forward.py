@@ -1214,11 +1214,35 @@ def test_publish_refuses_a_body_that_is_not_exactly_the_draft_version(stack: Sta
     assert stack.cp.calls == []
 
 
-@pytest.mark.parametrize("raw", [b"", b"{", b"\xff\xfe{}", b'{"draft_version": NaN}', b'{"draft_version": 1}{"x": 1}'])
+@pytest.mark.parametrize("raw", [
+    b"", b"{", b"\xff\xfe{}", b'{"draft_version": NaN}', b'{"draft_version": 1}{"x": 1}',
+    # a repeated key: the console and the control plane could read different values, so the bytes are never forwarded
+    b'{"draft_version": 1, "draft_version": 2}', b'{"draft_version": 2, "draft_version": 1}', b'{"draft_version": 1, "draft_version": 1}',
+    b'{"draft_version": 1, "extra": {"a": 1, "a": 2}}',
+])
 def test_publish_refuses_a_body_that_is_not_one_json_document(stack: Stack, raw: bytes) -> None:
     response = stack.client.post(f"/api/managed/sets/{SET}/publish", content=raw, headers={**HEADERS, "If-Match": '"4"'})
     assert response.status_code == 400 and response.json()["code"] == "request_invalid"
     assert stack.cp.calls == []
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"draft_version": 1, "rollout": {"mode": "canary"}, "rollout": {"mode": "immediate"}}',
+    b'{"rollout": {}, "rollout": {}, "draft_version": 1}', b'{"draft_version": 1, "draft_version": 2, "rollout": {}}',
+])
+def test_a_repeated_key_next_to_a_rollout_option_is_still_a_step_up_refusal(stack: Stack, raw: bytes) -> None:
+    response = stack.client.post(f"/api/managed/sets/{SET}/publish", content=raw, headers={**HEADERS, "If-Match": '"4"'})
+    assert response.status_code == 403 and response.json()["code"] == "step_up_required"
+    assert stack.cp.calls == []
+
+
+def test_publish_accepts_the_largest_draft_version_and_refuses_one_more(stack: Stack) -> None:
+    stack.cp.on("POST", f"/api/v1/deployment-sets/{SET}/publish", 201, {"generation": 5})
+    top = stack.client.post(f"/api/managed/sets/{SET}/publish", content=json.dumps({"draft_version": 2**63 - 1}), headers={**HEADERS, "If-Match": '"4"'})
+    assert top.status_code == 201 and len(stack.cp.calls) == 1
+    over = stack.client.post(f"/api/managed/sets/{SET}/publish", content=json.dumps({"draft_version": 2**63}), headers={**HEADERS, "If-Match": '"4"'})
+    assert over.status_code == 422 and over.json()["code"] == "request_invalid"
+    assert len(stack.cp.calls) == 1
 
 
 def test_a_refusal_by_the_guard_gives_its_slot_back(stack: Stack) -> None:
