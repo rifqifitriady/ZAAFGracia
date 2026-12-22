@@ -87,7 +87,7 @@ describe('Revisions tab', () => {
     expect(within(rows[2]!).queryByText('(Current)', { exact: false })).toBeNull();
     expect(within(rows[2]!).getByText('No limit')).toBeInTheDocument();
     expect(within(rows[2]!).getByRole('link', { name: 'Open revision 4' })).toHaveAttribute('href', '/sets/payments/configuration/revisions/4');
-    expect(api.listRevisions).toHaveBeenCalledWith(expect.any(String), { before: undefined, limit: 50 });
+    expect(api.listRevisions).toHaveBeenCalledWith(expect.any(String), { before: undefined, limit: 50 }, { signal: expect.any(AbortSignal) });
   });
 
   describe('the Current mark needs the generation and the content hash to agree with what the control plane says is desired', () => {

@@ -1,30 +1,22 @@
-import { ChevronDown, LogOut, Menu as MenuIcon, UserRound } from 'lucide-react';
 import { Activity, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Button as AriaButton, Menu, MenuItem, MenuTrigger, Popover, type Key } from 'react-aria-components';
-import { useNavigate } from 'react-router';
 import { ApiError } from '../api/client';
 import { managedStrings } from '../i18n/managed';
-import { strings } from '../i18n/strings';
 import { AuthLayout } from '../local/AuthLayout';
 import authStyles from '../local/AuthPage.module.css';
 import { AppShell } from '../shell/AppShell';
 import { Sidebar } from '../shell/Sidebar';
-import { Avatar } from '../shell/UserMenu';
-import headerStyles from '../shell/Header.module.css';
-import userStyles from '../shell/UserMenu.module.css';
-import { Badge } from '../ui/Badge';
-import { Button } from '../ui/Button';
-import { DisabledWithReason } from './DisabledWithReason';
 import { guardManaged } from './guard';
 import { ManagedSessionContext, makeCanAtLeast, roleOn, type ManagedEnv, type ManagedSessionValue } from './ManagedContext';
 import type { ReadOptions } from './ManagedApi';
 import { describeProblem, isRetryable, isSessionEnded } from './managedErrors';
 import { rootNavigation, setNavigation } from './managedNav';
-import { LOGIN_PATH, safeLoginUrl, safeLogoutUrl, setHref } from './safeUrl';
-import { roleName } from '../pages/managed/roleLabel';
-import { cleanText, UntrustedText } from './untrusted';
+import { LOGIN_PATH, safeLoginUrl, safeLogoutUrl } from './safeUrl';
 import type { ManagedRole, ManagedSession, Me, SetSummary } from './types';
 import styles from './Managed.module.css';
+import { AccessStaleBanner, FailedPage, SessionEndedPanel, SetNotFoundPage, SignInPage } from './SignInPages';
+import { ManagedHeader } from './ManagedHeader';
+
+export { loginHref } from './SignInPages';
 
 const t = managedStrings;
 
@@ -42,18 +34,6 @@ type Mode =
   | { kind: 'signedOut'; loginUrl: string | null; error: string | null }
   | { kind: 'failed'; message: string }
   | { kind: 'ready'; session: ManagedSession; me: Me; sets: SetSummary[] };
-
-/** The sign-in link: the console server's `login_url` with `return` set to the page the user was on. */
-export function loginHref(loginUrl: string, location: Pick<Location, 'pathname' | 'search'>): string {
-  const { pathname } = location;
-  // The sign-in route itself is not a page to come back to, and only a path of this site can be one.
-  const here = pathname === '/signin' || !pathname.startsWith('/') || pathname.startsWith('//') || pathname.includes('\\');
-  const params = new URLSearchParams(location.search);
-  params.delete('error');
-  const rest = params.toString();
-  const back = here ? '/' : `${pathname}${rest ? `?${rest}` : ''}`;
-  return `${loginUrl}?${new URLSearchParams({ return: back }).toString()}`;
-}
 
 function createCell() {
   let value = 0;
@@ -270,165 +250,5 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
         </ManagedSessionContext.Provider>
       </Activity>
     </>
-  );
-}
-
-function AccessStaleBanner({ error, onRefresh }: { error: unknown; onRefresh: () => void }) {
-  // The identity provider being down has its own sentence (spec section 6.6); the page stays and the roles are retried.
-  const idpDown = error instanceof ApiError && error.code === 'idp_unavailable';
-  return (
-    <div role="status" className={styles.banner}>
-      <span>{idpDown ? t.problems.idp_unavailable : t.shell.accessStale}</span>
-      <Button variant="secondary" onPress={onRefresh}>
-        {t.shell.refreshAccess}
-      </Button>
-    </div>
-  );
-}
-
-function SignInPage({ loginUrl, error, onRetry }: { loginUrl: string | null; error: string | null; onRetry: () => Promise<void> }) {
-  const message = error ? (Object.hasOwn(t.signIn.errors, error) ? t.signIn.errors[error]! : t.signIn.unknownError) : null;
-  return (
-    <AuthLayout note={t.signIn.panelNote}>
-      <div className={authStyles.card}>
-        <h1 className={authStyles.title}>{t.signIn.title}</h1>
-        <p className={authStyles.intro}>{t.signIn.intro}</p>
-        {message && (
-          <p role="alert" className={authStyles.error}>
-            {message}
-          </p>
-        )}
-        {loginUrl === null ? (
-          <Button variant="primary" onPress={() => void onRetry()}>
-            {t.signIn.retry}
-          </Button>
-        ) : (
-          <a className={styles.signInLink} href={loginHref(loginUrl, window.location)}>
-            {t.signIn.button}
-          </a>
-        )}
-      </div>
-    </AuthLayout>
-  );
-}
-
-function SessionEndedPanel() {
-  return (
-    <AuthLayout note={t.signIn.panelNote}>
-      <div className={authStyles.card}>
-        <h1 className={authStyles.title}>{t.signIn.sessionEndedTitle}</h1>
-        <p role="alert" className={authStyles.notice}>
-          {t.signIn.sessionEnded}
-        </p>
-        <a className={styles.signInLink} href={loginHref(LOGIN_PATH, window.location)}>
-          {t.signIn.signInAgain}
-        </a>
-      </div>
-    </AuthLayout>
-  );
-}
-
-function FailedPage({ message, onRetry }: { message: string; onRetry: () => Promise<void> }) {
-  return (
-    <AuthLayout note={t.signIn.panelNote}>
-      <div className={authStyles.card}>
-        <h1 className={authStyles.title}>{t.signIn.failedTitle}</h1>
-        <p role="alert" className={authStyles.error}>
-          {t.signIn.loadFailed(message)}
-        </p>
-        <Button variant="primary" onPress={() => void onRetry()}>
-          {t.signIn.retry}
-        </Button>
-      </div>
-    </AuthLayout>
-  );
-}
-
-function SetNotFoundPage({ name }: { name: string }) {
-  return (
-    <AuthLayout note={t.signIn.panelNote}>
-      <div className={authStyles.card}>
-        <h1 className={authStyles.title}>{t.shell.setNotFoundTitle}</h1>
-        {/* The name came from the address bar: control and bidirectional characters are replaced, and it is cut. */}
-        <p className={authStyles.intro}>{t.shell.setNotFound([...cleanText(name)].slice(0, 100).join(''))}</p>
-        <a className={styles.signInLink} href="/">
-          {t.shell.backToSets}
-        </a>
-      </div>
-    </AuthLayout>
-  );
-}
-
-function ManagedHeader({ value, onOpenMenu, signingOut }: { value: ManagedSessionValue; onOpenMenu: () => void; signingOut: boolean }) {
-  const roleText = value.role ? roleName(value.role) : t.roles.none;
-  const navigate = useNavigate();
-  const onAction = (key: Key) => {
-    // My access is a page of the set the user is in (or of the root): the router's basename already says which.
-    if (key === 'access') void navigate('/settings');
-    if (key === 'logout') void value.logout();
-  };
-  return (
-    <header className={headerStyles.header}>
-      <div className={headerStyles.topBar}>
-        <button type="button" className={headerStyles.menuButton} onClick={onOpenMenu}>
-          <MenuIcon aria-hidden="true" />
-          <span className="visually-hidden">{strings.nav.openMenu}</span>
-        </button>
-        <div className={headerStyles.context}>
-          <p className={headerStyles.workspace}>{t.shell.workspace}</p>
-          <div className={headerStyles.badges}>
-            <label className={styles.switcher}>
-              <span className="visually-hidden">{t.shell.setSwitcher}</span>
-              <select
-                value={value.set?.name ?? ''}
-                onChange={(event) => value.assign(setHref(event.target.value))}
-              >
-                <option value="">{t.shell.allSets}</option>
-                {value.sets.map((s) => (
-                  <option key={s.id} value={s.name}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {(value.set || value.role) && <Badge tone="primary">{t.shell.roleOnSet(roleText)}</Badge>}
-          </div>
-        </div>
-        <div className={headerStyles.user}>
-          <MenuTrigger>
-            <AriaButton className={userStyles.trigger} isDisabled={signingOut}>
-              <Avatar name={value.display} />
-              <span className={userStyles.text}>
-                <span className={userStyles.name}>
-                  <span className="visually-hidden">{strings.shell.signedInAs}</span> <UntrustedText value={value.display} />
-                </span>
-              </span>
-              <ChevronDown aria-hidden="true" className={userStyles.chevron} />
-            </AriaButton>
-            <Popover className={userStyles.popover} placement="bottom end" offset={8}>
-              <Menu className={userStyles.menu} aria-label={t.shell.userMenu} onAction={onAction}>
-                <MenuItem id="access" className={userStyles.item} textValue={t.shell.myAccess}>
-                  <UserRound aria-hidden="true" />
-                  {t.shell.myAccess}
-                </MenuItem>
-                <MenuItem id="logout" className={userStyles.item} textValue={t.signIn.signOut}>
-                  <LogOut aria-hidden="true" />
-                  {t.signIn.signOut}
-                </MenuItem>
-              </Menu>
-            </Popover>
-          </MenuTrigger>
-        </div>
-      </div>
-      {value.set && (
-        <div className={headerStyles.draftBar}>
-          <div className={headerStyles.actions}>
-            <DisabledWithReason variant="primary" reason={value.canAtLeast('publisher') ? t.shell.publishUnavailable : t.roles.requires('publisher', value.role ?? 'none')}>
-              {t.shell.publish}
-            </DisabledWithReason>
-          </div>
-        </div>
-      )}
-    </header>
   );
 }

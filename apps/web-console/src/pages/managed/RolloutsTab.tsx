@@ -18,7 +18,7 @@ const PAGE = 50;
 /** Rollouts, newest first by target generation. A row is a link to the rollout. Read on open and on demand, and says how old it is. */
 export function RolloutsTab() {
   const { session, set } = useManagedSet();
-  const paged = usePaged<RolloutSummary>((before) => session.api.listRollouts(set.id, { before, limit: PAGE }), `rollouts:${set.id}`, (r) => r.id);
+  const paged = usePaged<RolloutSummary>((before, read) => session.api.listRollouts(set.id, { before, limit: PAGE }, read), `rollouts:${set.id}`, (r) => r.id);
   return (
     <section className={`${card.card} ${styles.stack}`} aria-label={t.title}>
       <div className={styles.row}>

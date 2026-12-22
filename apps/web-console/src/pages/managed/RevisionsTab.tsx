@@ -23,7 +23,7 @@ const PAGE = 50;
  */
 export function RevisionsTab() {
   const { session, set } = useManagedSet();
-  const paged = usePaged<RevisionSummary>((before) => session.api.listRevisions(set.id, { before, limit: PAGE }), `revisions:${set.id}`, (r) => r.generation);
+  const paged = usePaged<RevisionSummary>((before, read) => session.api.listRevisions(set.id, { before, limit: PAGE }, read), `revisions:${set.id}`, (r) => r.generation);
   // What decides the Current mark: read with the list, again on Refresh and every 10 s, so a revision published by
   // someone else takes the mark away at once (the list itself stays as read; its age is shown).
   const current = usePolled((read) => readCurrent(session.api, set.id, read), `current:${set.id}`, { intervalMs: FLEET_POLL_MS });

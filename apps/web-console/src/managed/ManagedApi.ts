@@ -18,6 +18,14 @@ import type {
 /** Reads get 10 s, as the console server's own deadline (writes, 20 s, arrive with U3m-b). */
 export const READ_TIMEOUT_MS = 10_000;
 
+/** The caller cancelled the read (a newer request replaced it, or the page went away). Never shown, never a missed poll. */
+export class Aborted extends Error {
+  constructor() {
+    super('The request was cancelled.');
+    this.name = 'Aborted';
+  }
+}
+
 /**
  * Marks a background GET. The console server does not count a marked GET as activity, so a visible tab
  * that only polls is signed out after the idle limit. Never send it on a call the user made, on a
@@ -33,6 +41,8 @@ export interface Paging {
 /** Options of every read. `poll: true` is for a background refresh, never for a user's own call. */
 export interface ReadOptions {
   poll?: boolean;
+  /** Cancels the read: fetch is told to stop and the call rejects with `Aborted`. */
+  signal?: AbortSignal;
 }
 
 /** A rollout read with what the page needs besides the body: the ETag value and the server's clock. */
@@ -90,8 +100,9 @@ export function createManagedHttpApi(fetchImpl: Fetch = (...args) => fetch(...ar
     }
   }
 
-  /** One request with a deadline over the whole exchange; on the deadline the fetch is aborted. */
-  async function call(method: string, path: string, headers: Record<string, string> = {}): Promise<{ data: unknown; response: Response }> {
+  /** One request with a deadline over the whole exchange; on the deadline, or when `external` aborts, the fetch is aborted. */
+  async function call(method: string, path: string, headers: Record<string, string> = {}, external?: AbortSignal): Promise<{ data: unknown; response: Response }> {
+    if (external?.aborted) throw new Aborted();
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
@@ -100,10 +111,19 @@ export function createManagedHttpApi(fetchImpl: Fetch = (...args) => fetch(...ar
         reject(new TimedOut());
       }, READ_TIMEOUT_MS);
     });
+    let onAbort: (() => void) | undefined;
+    const cancelled = new Promise<never>((_, reject) => {
+      onAbort = () => {
+        controller.abort();
+        reject(new Aborted());
+      };
+      external?.addEventListener('abort', onAbort, { once: true });
+    });
     try {
-      return await Promise.race([read(method, path, headers, controller.signal), deadline]);
+      return await Promise.race([read(method, path, headers, controller.signal), deadline, cancelled]);
     } finally {
       clearTimeout(timer);
+      if (onAbort) external?.removeEventListener('abort', onAbort);
     }
   }
 
@@ -129,7 +149,7 @@ export function createManagedHttpApi(fetchImpl: Fetch = (...args) => fetch(...ar
   }
 
   const pollHeaders = (options?: ReadOptions): Record<string, string> => (options?.poll === true ? { [POLL_HEADER]: '1' } : {});
-  const get = async <T>(path: string, options?: ReadOptions): Promise<T> => (await call('GET', path, pollHeaders(options))).data as T;
+  const get = async <T>(path: string, options?: ReadOptions): Promise<T> => (await call('GET', path, pollHeaders(options), options?.signal)).data as T;
   const managed = (path: string) => `/api/managed${path}`;
   const set = (id: string) => managed(`/sets/${seg(id)}`);
 
@@ -147,7 +167,7 @@ export function createManagedHttpApi(fetchImpl: Fetch = (...args) => fetch(...ar
     getRevision: (id, generation, options) => get<Revision>(`${set(id)}/revisions/${seg(String(generation))}`, options),
     listRollouts: (id, paging = {}, options) => get<Page<RolloutSummary>>(`${set(id)}/rollouts${query({ ...paging })}`, options),
     getRollout: async (id, rolloutId, options) => {
-      const { data, response } = await call('GET', `${set(id)}/rollouts/${seg(rolloutId)}`, pollHeaders(options));
+      const { data, response } = await call('GET', `${set(id)}/rollouts/${seg(rolloutId)}`, pollHeaders(options), options?.signal);
       const date = Date.parse(response.headers.get('date') ?? '');
       return { rollout: data as RolloutDetail, etag: response.headers.get('etag'), serverNow: Number.isNaN(date) ? null : date };
     },

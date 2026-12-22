@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isSessionEnded, isUnreachable } from './managedErrors';
-import type { ReadOptions } from './ManagedApi';
+import { Aborted, type ReadOptions } from './ManagedApi';
 
 export const MAX_BACKOFF_MS = 60_000;
 /** Two missed polls make a view stale (spec section 14). */
@@ -65,7 +65,7 @@ const delayAfter = (intervalMs: number, failures: number) =>
  * The fetcher is called with `{ poll: true }` for every background read (a timer tick, a tab shown again,
  * a restart caused by a changed interval, `enabled` or a new version of the same `subject`) and with `{}` for
  * the first load of a key of a new subject and for `refresh()`, which are the user's own: pass the options on to the API call so the console server does not
- * count a poll as activity and restart the idle timer.
+ * count a poll as activity and restart the idle timer. The options also carry an `AbortSignal`: pass them on, and the read stops when it is superseded or the page goes away.
  *
  * The newest request wins: `refresh()` always starts a new request, even when a poll is in flight, and the
  * answer of an older request never replaces a newer one, and the promise of `refresh()` resolves when the newest
@@ -112,6 +112,7 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
     let loadWhenShown: 'initial' | 'restart' | null = null;
     // The newest request started, so a superseded `refresh()` can wait for the answer that replaced it.
     let newest: Promise<void> = Promise.resolve();
+    const outstanding = new Set<AbortController>();
 
     // Exactly one timer is armed whenever polling is live and no request is the newest one in flight:
     // the newest request arms it when it settles, a tick that finds a request out arms it again.
@@ -144,9 +145,13 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
       finished = false;
       clearTimeout(timer);
       const mine = ++sequence;
+      // The answer of an older request is ignored anyway: stop it instead of letting it finish.
+      for (const older of outstanding) older.abort();
+      const controller = new AbortController();
+      outstanding.add(controller);
       inFlight += 1;
       try {
-        const data = await latest.current.fetcher(mode === 'poll' || mode === 'restart' ? { poll: true } : {});
+        const data = await latest.current.fetcher(mode === 'poll' || mode === 'restart' ? { poll: true, signal: controller.signal } : { signal: controller.signal });
         if (!alive || mine !== sequence) return;
         startedKey.current = key;
         startedSubject.current = subject;
@@ -156,6 +161,7 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
         if (latest.current.done?.(data)) finished = true;
       } catch (error) {
         if (!alive || mine !== sequence) return;
+        if (error instanceof Aborted) return;
         startedKey.current = key;
         startedSubject.current = subject;
         if (isSessionEnded(error)) {
@@ -174,6 +180,7 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
         }
       } finally {
         inFlight -= 1;
+        outstanding.delete(controller);
       }
       // Every path that reaches this line is the newest request: the others returned above.
       schedule();
@@ -203,6 +210,7 @@ export function usePolled<T>(fetcher: (options: ReadOptions) => Promise<T>, key:
     void run(startedKey.current === key ? 'poll' : startedSubject.current === subject ? 'restart' : 'initial');
     return () => {
       alive = false;
+      for (const request of outstanding) request.abort();
       clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisible);
       runner.current = () => Promise.resolve();

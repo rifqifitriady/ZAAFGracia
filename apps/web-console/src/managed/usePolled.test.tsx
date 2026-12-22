@@ -10,6 +10,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/** The options each call got, without the abort signal every call now carries (abort.test.tsx covers that). */
+const marks = (fetcher: { mock: { calls: ReadOptions[][] } }) => fetcher.mock.calls.map(([options]) => ({ ...options, signal: undefined }));
+
 const tick = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
 
 describe('usePolled', () => {
@@ -123,7 +126,7 @@ describe('usePolled', () => {
     await tick(5000);
     await act(async () => void (await result.current.refresh()));
     await tick(5000);
-    expect(fetcher.mock.calls.map(([options]) => options)).toEqual([{}, { poll: true }, {}, { poll: true }]);
+    expect(marks(fetcher)).toEqual([{}, { poll: true }, {}, { poll: true }]);
   });
 
   it('marks the refresh on a tab that becomes visible as a poll', async () => {
@@ -132,7 +135,7 @@ describe('usePolled', () => {
     await tick(0);
     vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
     await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
-    expect(fetcher.mock.calls[1]?.[0]).toEqual({ poll: true });
+    expect(marks(fetcher)[1]).toEqual({ poll: true });
   });
 
   it('treats 503 idp_unavailable as an ordinary failure: keeps the data, backs off and keeps polling', async () => {
@@ -238,7 +241,7 @@ describe('usePolled', () => {
       let refreshed = false;
       act(() => void result.current.refresh().then(() => (refreshed = true)));
       expect(fetcher).toHaveBeenCalledTimes(3);
-      expect(fetcher.mock.calls[2]).toEqual([{}]);
+      expect(marks(fetcher)[2]).toEqual({});
       pending[2]?.resolve('after the change');
       await tick(0);
       expect(refreshed).toBe(true);
@@ -337,7 +340,7 @@ describe('usePolled', () => {
     await tick(0);
     rerender({ ms: 8000, k: 'b' });
     await tick(0);
-    expect(fetcher.mock.calls.map(([o]) => o)).toEqual([{}, { poll: true }, {}]);
+    expect(marks(fetcher)).toEqual([{}, { poll: true }, {}]);
   });
   describe('the timer survives a refresh that overtook a slow poll', () => {
     const deferred = <T,>() => {
@@ -448,7 +451,7 @@ describe('usePolled', () => {
     expect(fetcher).not.toHaveBeenCalled();
     vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
     await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
-    expect(fetcher.mock.calls).toEqual([[{}]]);
+    expect(marks(fetcher)).toEqual([{}]);
   });
 
   it('sends the first load as the user\'s own even when the effect runs twice on mount', async () => {
@@ -534,7 +537,7 @@ describe('usePolled', () => {
       await tick(0);
       vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
       await act(async () => void (await result.current.refresh()));
-      expect(fetcher.mock.calls.map(([o]) => o)).toEqual([{}, {}]);
+      expect(marks(fetcher)).toEqual([{}, {}]);
       expect(result.current.data).toBe(2);
       // The ticks that follow still wait for the tab.
       await tick(60_000);
@@ -551,13 +554,13 @@ describe('usePolled: a new version of the same subject', () => {
     const fetcher = vi.fn<(options: ReadOptions) => Promise<number>>(async () => 1);
     const { rerender } = renderHook(({ key, subject }) => usePolled(fetcher, key, { intervalMs: 5000, subject }), { initialProps: { key: 'fleet:s:1', subject: 'fleet:s' } });
     await tick(0);
-    expect(fetcher.mock.calls.map((c) => c[0])).toEqual([{}]);
+    expect(marks(fetcher)).toEqual([{}]);
     rerender({ key: 'fleet:s:2', subject: 'fleet:s' });
     await tick(0);
-    expect(fetcher.mock.calls.map((c) => c[0])).toEqual([{}, { poll: true }]);
+    expect(marks(fetcher)).toEqual([{}, { poll: true }]);
     rerender({ key: 'fleet:t:1', subject: 'fleet:t' });
     await tick(0);
-    expect(fetcher.mock.calls.map((c) => c[0])).toEqual([{}, { poll: true }, {}]);
+    expect(marks(fetcher)).toEqual([{}, { poll: true }, {}]);
   });
 
   it('is for background restarts only: a key change of the user\'s own is sent unmarked unless the caller names a subject', async () => {
@@ -567,14 +570,14 @@ describe('usePolled: a new version of the same subject', () => {
     await tick(0);
     a.rerender({ key: 'revision:s:5' });
     await tick(0);
-    expect(withoutSubject.mock.calls.map((c) => c[0])).toEqual([{}, {}]);
+    expect(marks(withoutSubject)).toEqual([{}, {}]);
     a.unmount();
     const withSubject = vi.fn<(options: ReadOptions) => Promise<number>>(async () => 1);
     const b = renderHook(({ key }) => usePolled(withSubject, key, { intervalMs: 5000, subject: 'revision:s' }), { initialProps: { key: 'revision:s:4' } });
     await tick(0);
     b.rerender({ key: 'revision:s:5' });
     await tick(0);
-    expect(withSubject.mock.calls.map((c) => c[0])).toEqual([{}, { poll: true }]);
+    expect(marks(withSubject)).toEqual([{}, { poll: true }]);
   });
 });
 
@@ -591,7 +594,7 @@ describe('usePolled: stopOnError', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(result.current.error).toBe(error);
     await act(async () => void (await result.current.refresh()));
-    expect(fetcher.mock.calls.map((c) => c[0])).toEqual([{}, {}]);
+    expect(marks(fetcher)).toEqual([{}, {}]);
     await tick(600_000);
     expect(fetcher).toHaveBeenCalledTimes(2);
     // A failure that is not definitive keeps being retried, as background reads.

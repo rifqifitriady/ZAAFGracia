@@ -44,10 +44,6 @@ export interface ManagedSessionValue {
 
 export const ManagedSessionContext = createContext<ManagedSessionValue | null>(null);
 
-export function useManagedSession(): ManagedSessionValue | null {
-  return useContext(ManagedSessionContext);
-}
-
 /** For managed pages, which only render inside the managed root. */
 export function useRequiredManaged(): ManagedSessionValue {
   const value = useContext(ManagedSessionContext);
