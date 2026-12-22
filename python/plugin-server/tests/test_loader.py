@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
 
+from gateway_plugin_server import loader
 from gateway_plugin_server.loader import PluginLoadError, load_plugin, load_plugins
 
 MANIFEST = {
@@ -154,3 +156,173 @@ def test_a_plugin_that_is_too_large_is_refused(tmp_path: Path) -> None:
     make(tmp_path, code=CODE + "#" + "x" * 1048576)
     with pytest.raises(PluginLoadError, match="larger than"):
         load_plugin(str(tmp_path), "demo")
+
+
+def test_a_name_that_is_not_an_identifier_never_reaches_the_file_system(tmp_path: Path) -> None:
+    make(tmp_path)
+    for name in ("../demo", "demo/../demo", "/demo", "Demo", "", ".demo", "demo\n"):
+        with pytest.raises(PluginLoadError, match="lowercase identifier"):
+            load_plugin(str(tmp_path), name)
+
+
+def test_a_hostile_directory_name_is_shown_short_and_on_one_line(tmp_path: Path) -> None:
+    make(tmp_path)
+    (tmp_path / ("A\nsecond line " + "z" * 200)).mkdir()
+    with pytest.raises(PluginLoadError, match="lowercase identifier") as error:
+        load_plugins(str(tmp_path))
+    assert len(str(error.value)) < 300
+    assert "\n" not in str(error.value)
+
+
+def test_a_file_in_plugin_dir_under_a_valid_name_is_not_a_plugin(tmp_path: Path) -> None:
+    (tmp_path / "demo").write_text("x")
+    with pytest.raises(PluginLoadError, match="not a directory"):
+        load_plugins(str(tmp_path))
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_a_pipe_in_place_of_the_plugin_is_refused_without_opening_it(tmp_path: Path) -> None:
+    directory = make(tmp_path)
+    (directory / "plugin.py").unlink()
+    os.mkfifo(directory / "plugin.py", 0o644)
+    with pytest.raises(PluginLoadError, match="not a regular file"):
+        load_plugin(str(tmp_path), "demo")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root owns everything the loader accepts")
+def test_a_file_owned_by_another_user_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    make(tmp_path)
+    monkeypatch.setattr(loader.os, "geteuid", lambda: os.stat(tmp_path).st_uid + 1)
+    with pytest.raises(PluginLoadError, match="owned by another user"):
+        load_plugins(str(tmp_path))
+
+
+def test_a_file_swapped_for_a_link_after_the_check_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = make(tmp_path)
+    elsewhere = tmp_path / "elsewhere.py"
+    elsewhere.write_text("raise SystemExit(9)\n")
+    real_open = os.open
+
+    def swapping_open(path, flags, *args):  # noqa: ANN001, ANN002, ANN202
+        if str(path).endswith("plugin.py"):
+            (directory / "plugin.py").unlink()
+            (directory / "plugin.py").symlink_to(elsewhere)
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(loader.os, "open", swapping_open)
+    with pytest.raises(PluginLoadError, match="symbolic link"):
+        load_plugin(str(tmp_path), "demo")
+
+
+def test_a_file_that_grows_past_the_limit_while_it_is_read_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = make(tmp_path)
+    monkeypatch.setattr(loader, "MAX_PLUGIN_BYTES", len(CODE) - 1)
+    real_fstat = os.fstat
+
+    def small_fstat(fd):  # noqa: ANN001, ANN202
+        info = real_fstat(fd)
+        return os.stat_result((info.st_mode, info.st_ino, info.st_dev, info.st_nlink, info.st_uid, info.st_gid, 0, 0, 0, 0))
+
+    monkeypatch.setattr(loader.os, "fstat", small_fstat)
+    with pytest.raises(PluginLoadError, match="larger than"):
+        load_plugin(str(tmp_path), "demo")
+    assert (directory / "plugin.py").stat().st_size >= len(CODE)
+
+
+def test_a_manifest_that_is_too_large_is_refused(tmp_path: Path) -> None:
+    directory = make(tmp_path)
+    (directory / "manifest.json").write_text(" " * 70000)
+    with pytest.raises(PluginLoadError, match="manifest.json is larger than"):
+        load_plugin(str(tmp_path), "demo")
+
+
+def test_what_a_plugin_says_when_it_fails_is_short_and_on_one_line(tmp_path: Path) -> None:
+    make(tmp_path, code="raise RuntimeError('a' * 1000 + '\\nsecond line')\n")
+    with pytest.raises(PluginLoadError, match=r"failed to load \(RuntimeError: a+") as error:
+        load_plugin(str(tmp_path), "demo")
+    assert len(str(error.value)) < 400
+    assert "\n" not in str(error.value)
+
+
+def test_the_source_is_not_part_of_a_syntax_error(tmp_path: Path) -> None:
+    make(tmp_path, code="value = 'TOPSECRETTEXT' $\n")
+    with pytest.raises(PluginLoadError, match="SyntaxError") as error:
+        load_plugin(str(tmp_path), "demo")
+    assert "TOPSECRETTEXT" not in str(error.value)
+
+
+def test_a_nul_byte_in_the_source_is_a_load_error(tmp_path: Path) -> None:
+    make(tmp_path, code=CODE + "\x00\n")
+    with pytest.raises(PluginLoadError, match="failed to load"):
+        load_plugin(str(tmp_path), "demo")
+
+
+def test_a_plugin_runs_under_its_own_module_name_that_cannot_clash_with_the_sdk(tmp_path: Path) -> None:
+    before = sys.modules["gateway_plugin_sdk"]
+    make(tmp_path, "sdk")
+    make(tmp_path, "server")
+    loaded = load_plugins(str(tmp_path))
+    assert sys.modules["gateway_plugin_sdk"] is before
+    assert loaded["sdk"].handler.__module__ == "_gateway_plugin__sdk"
+    assert loaded["server"].handler.__module__ == "_gateway_plugin__server"
+    assert sys.modules["_gateway_plugin__sdk"].__file__.endswith("plugin.py")
+
+
+def test_a_plugin_that_fails_to_load_leaves_no_module_behind(tmp_path: Path) -> None:
+    make(tmp_path, code="raise RuntimeError('boom')\n")
+    with pytest.raises(PluginLoadError):
+        load_plugin(str(tmp_path), "demo")
+    assert "_gateway_plugin__demo" not in sys.modules
+
+
+def test_a_dataclass_in_a_plugin_works_with_deferred_annotations(tmp_path: Path) -> None:
+    code = "from __future__ import annotations\nfrom dataclasses import dataclass\n@dataclass\nclass Box:\n    size: int = 1\n" + CODE
+    make(tmp_path, code=code)
+    assert load_plugin(str(tmp_path), "demo").handler.__name__ == "handle"
+
+
+def test_a_callable_object_with_an_async_call_is_a_handler(tmp_path: Path) -> None:
+    code = (
+        "from gateway_plugin_sdk import Continue, before_upstream\n"
+        "class Hook:\n"
+        "    async def __call__(self, request):\n"
+        "        return Continue()\n"
+        "handle = before_upstream(Hook())\n"
+    )
+    make(tmp_path, code=code)
+    assert type(load_plugin(str(tmp_path), "demo").handler).__name__ == "Hook"
+
+
+def test_a_bound_method_under_two_names_counts_once(tmp_path: Path) -> None:
+    code = (
+        "from gateway_plugin_sdk import Continue, before_upstream\n"
+        "class Hook:\n"
+        "    @before_upstream\n"
+        "    async def handle(self, request):\n"
+        "        return Continue()\n"
+        "one = Hook().handle\n"
+        "two = one\n"
+        "three = one.__self__.handle\n"
+    )
+    make(tmp_path, code=code)
+    assert load_plugin(str(tmp_path), "demo").handler.__name__ == "handle"
+
+
+def test_a_handler_marked_by_hand_that_is_synchronous_is_refused(tmp_path: Path) -> None:
+    code = "def handle(request):\n    return None\nhandle.__gateway_hook__ = 'before_upstream'\n"
+    make(tmp_path, code=code)
+    with pytest.raises(PluginLoadError, match="must be an `async def`"):
+        load_plugin(str(tmp_path), "demo")
+
+
+def test_plugins_are_returned_sorted_by_name(tmp_path: Path) -> None:
+    for name in ("zeta", "alpha", "mid-1"):
+        make(tmp_path, name)
+    assert list(load_plugins(str(tmp_path))) == ["alpha", "mid-1", "zeta"]
+
+
+def test_the_error_carries_the_plugin_and_the_reason(tmp_path: Path) -> None:
+    with pytest.raises(PluginLoadError) as error:
+        load_plugins(str(tmp_path / "missing"))
+    assert error.value.plugin == "-"
+    assert error.value.reason.startswith("plugin_dir cannot be read")
