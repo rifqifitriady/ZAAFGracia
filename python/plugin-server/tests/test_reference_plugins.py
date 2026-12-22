@@ -63,3 +63,29 @@ def test_tier_maps_a_key_id_and_falls_back_to_the_default(plugins) -> None:
     assert run(tier_for(pb.Header(name="x-api-key-id", values=[b"k-gold"]))) == [("x-tier", ["gold"])]
     assert run(tier_for(pb.Header(name="x-api-key-id", values=[b"unknown"]))) == [("x-tier", ["free"])]
     assert run(tier_for()) == [("x-tier", ["free"])]
+
+
+def test_tier_treats_an_unusable_mapped_value_as_no_tier(plugins) -> None:
+    key = pb.Header(name="x-api-key-id", values=[b"k-odd"])
+
+    async def tier_for(tiers: str) -> list[tuple[str, list[str]]]:
+        config = ('{"default_tier": "free", "tiers": %s}' % tiers).encode()
+        async with running(plugins) as server:
+            return mutations(await server.stub.Execute(execute_request("tier", plugin_config_json=config, allowed_headers=[key])))
+
+    assert run(tier_for('{"k-odd": null}')) == []
+    assert run(tier_for('{"k-odd": ""}')) == []
+    assert run(tier_for('{"k-odd": 5}')) == []
+    assert run(tier_for('{"k-odd": "gold"}')) == [("x-tier", ["gold"])]
+
+
+def test_tier_describes_its_config_schema(plugins) -> None:
+    async def scenario() -> None:
+        async with running(plugins) as server:
+            info = await server.stub.Describe(pb.DescribeRequest())
+        schema = json.loads(next(p for p in info.plugins if p.name == "tier").config_schema_json)
+        assert schema["required"] == ["default_tier"]
+        assert schema["additionalProperties"] is False
+        assert sorted(schema["properties"]) == ["default_tier", "tiers"]
+
+    run(scenario())
