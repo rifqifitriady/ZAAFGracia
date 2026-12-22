@@ -40,8 +40,10 @@ def test_the_contract_differs_from_the_lua_one_only_where_intended() -> None:
     assert python["properties"]["entrypoint"] == {"const": "plugin.py"}
     assert "limits" not in python["properties"]
     assert "limits" not in python["required"]
-    for key in ("id", "version", "hooks", "capabilities", "config_schema"):
+    for key in ("id", "hooks", "capabilities", "config_schema"):
         assert python["properties"][key] == lua["properties"][key]
+    # The Lua loader's is_semver allows at most 9 digits per part; the schema now says so too.
+    assert python["properties"]["version"]["pattern"] == r"^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$"
     assert python["additionalProperties"] is False
 
 
@@ -74,6 +76,21 @@ def test_a_manifest_that_breaks_the_schema_names_the_location(change, pointer: s
     document = copy.deepcopy(GOOD)
     change(document)
     with pytest.raises(ManifestError, match=f"at {pointer}$"):
+        parse_manifest(encode(document))
+
+
+@pytest.mark.parametrize("version", ["999999999.999999999.999999999", "0.0.0", "1.2.3"])
+def test_a_version_part_of_up_to_nine_digits_is_accepted(version: str) -> None:
+    document = copy.deepcopy(GOOD)
+    document["version"] = version
+    assert parse_manifest(encode(document)).version == version
+
+
+@pytest.mark.parametrize("version", ["1000000000.0.0", "0.1000000000.0", "0.0.1000000000", "1..2", ".1.2", "1.2.3.4"])
+def test_a_version_part_of_ten_digits_or_a_bad_shape_is_refused(version: str) -> None:
+    document = copy.deepcopy(GOOD)
+    document["version"] = version
+    with pytest.raises(ManifestError, match="at /version$"):
         parse_manifest(encode(document))
 
 
