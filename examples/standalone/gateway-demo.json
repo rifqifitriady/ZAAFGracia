@@ -1,0 +1,2666 @@
+{
+  "apiVersion": "gateway.example.org/v1alpha1",
+  "kind": "GatewayConfig",
+  "metadata": {
+    "name": "example-demo"
+  },
+  "spec": {
+    "listeners": [
+      {
+        "id": "edge-http",
+        "address": "0.0.0.0:8080",
+        "protocol": "HTTP",
+        "http2": false
+      },
+      {
+        "id": "edge-https",
+        "address": "0.0.0.0:8443",
+        "protocol": "HTTPS",
+        "http2": true,
+        "tls": {
+          "certificate_file": "/etc/zaaf/tls/edge.crt",
+          "private_key_file": "/etc/zaaf/tls/edge.key"
+        }
+      },
+      {
+        "id": "shop-https",
+        "address": "0.0.0.0:8444",
+        "protocol": "HTTPS",
+        "http2": true,
+        "tls": {
+          "certificate_file": "/etc/zaaf/tls/shop.crt",
+          "private_key_file": "/etc/zaaf/tls/shop.key"
+        },
+        "client_ip": {
+          "trusted_proxies": [
+            "10.10.0.0/16"
+          ],
+          "header": "x_forwarded_for",
+          "max_hops": 2
+        }
+      },
+      {
+        "id": "api-https",
+        "address": "0.0.0.0:8445",
+        "protocol": "HTTPS",
+        "http2": true,
+        "tls": {
+          "certificate_file": "/etc/zaaf/tls/api.crt",
+          "private_key_file": "/etc/zaaf/tls/api.key"
+        },
+        "client_ip": {
+          "trusted_proxies": [
+            "10.10.0.0/16",
+            "2001:db8:10::/48"
+          ],
+          "header": "x_forwarded_for",
+          "max_hops": 2
+        }
+      },
+      {
+        "id": "payments-https",
+        "address": "0.0.0.0:8446",
+        "protocol": "HTTPS",
+        "http2": false,
+        "tls": {
+          "certificate_file": "/etc/zaaf/tls/payments.crt",
+          "private_key_file": "/etc/zaaf/tls/payments.key"
+        },
+        "client_ip": {
+          "trusted_proxies": [
+            "10.10.1.0/24"
+          ],
+          "header": "forwarded",
+          "max_hops": 1
+        }
+      },
+      {
+        "id": "partner-https",
+        "address": "0.0.0.0:8447",
+        "protocol": "HTTPS",
+        "http2": true,
+        "tls": {
+          "certificate_file": "/etc/zaaf/tls/partner.crt",
+          "private_key_file": "/etc/zaaf/tls/partner.key"
+        }
+      },
+      {
+        "id": "auth-https",
+        "address": "0.0.0.0:8449",
+        "protocol": "HTTPS",
+        "http2": false,
+        "tls": {
+          "certificate_file": "/etc/zaaf/tls/auth.crt",
+          "private_key_file": "/etc/zaaf/tls/auth.key"
+        },
+        "client_ip": {
+          "trusted_proxies": [
+            "10.10.0.0/16"
+          ]
+        }
+      },
+      {
+        "id": "search-https",
+        "address": "0.0.0.0:8450",
+        "protocol": "HTTPS",
+        "http2": true,
+        "tls": {
+          "certificate_file": "/etc/zaaf/tls/search.crt",
+          "private_key_file": "/etc/zaaf/tls/search.key"
+        }
+      },
+      {
+        "id": "media-https",
+        "address": "0.0.0.0:8451",
+        "protocol": "HTTPS",
+        "http2": true,
+        "tls": {
+          "certificate_file": "/etc/zaaf/tls/media.crt",
+          "private_key_file": "/etc/zaaf/tls/media.key"
+        }
+      },
+      {
+        "id": "realtime-https",
+        "address": "0.0.0.0:8452",
+        "protocol": "HTTPS",
+        "http2": false,
+        "tls": {
+          "certificate_file": "/etc/zaaf/tls/realtime.crt",
+          "private_key_file": "/etc/zaaf/tls/realtime.key"
+        }
+      },
+      {
+        "id": "grpc-https",
+        "address": "0.0.0.0:8453",
+        "protocol": "HTTPS",
+        "http2": true,
+        "tls": {
+          "certificate_file": "/etc/zaaf/tls/grpc.crt",
+          "private_key_file": "/etc/zaaf/tls/grpc.key"
+        }
+      },
+      {
+        "id": "webhooks-https",
+        "address": "0.0.0.0:8454",
+        "protocol": "HTTPS",
+        "http2": false,
+        "tls": {
+          "certificate_file": "/etc/zaaf/tls/webhooks.crt",
+          "private_key_file": "/etc/zaaf/tls/webhooks.key"
+        }
+      },
+      {
+        "id": "status-http",
+        "address": "0.0.0.0:8456",
+        "protocol": "HTTP",
+        "http2": false
+      },
+      {
+        "id": "internal-http",
+        "address": "10.20.0.5:9080",
+        "protocol": "HTTP",
+        "http2": false
+      },
+      {
+        "id": "internal-https",
+        "address": "10.20.0.5:9443",
+        "protocol": "HTTPS",
+        "http2": true,
+        "tls": {
+          "certificate_file": "/etc/zaaf/tls/internal.crt",
+          "private_key_file": "/etc/zaaf/tls/internal.key"
+        }
+      },
+      {
+        "id": "admin-https",
+        "address": "10.20.0.5:9444",
+        "protocol": "HTTPS",
+        "http2": false,
+        "tls": {
+          "certificate_file": "/etc/zaaf/tls/admin.crt",
+          "private_key_file": "/etc/zaaf/tls/admin.key"
+        }
+      },
+      {
+        "id": "grpc-internal",
+        "address": "10.20.0.5:9500",
+        "protocol": "HTTP",
+        "http2": true
+      },
+      {
+        "id": "legacy-http",
+        "address": "10.20.0.6:7080",
+        "protocol": "HTTP",
+        "http2": false
+      },
+      {
+        "id": "staging-https",
+        "address": "10.30.0.5:9445",
+        "protocol": "HTTPS",
+        "http2": true,
+        "tls": {
+          "certificate_file": "/etc/zaaf/tls/staging.crt",
+          "private_key_file": "/etc/zaaf/tls/staging.key"
+        }
+      },
+      {
+        "id": "canary-http",
+        "address": "10.20.0.6:8081",
+        "protocol": "HTTP",
+        "http2": false
+      },
+      {
+        "id": "dev-http",
+        "address": "127.0.0.1:8090",
+        "protocol": "HTTP",
+        "http2": false
+      }
+    ],
+    "admin": {
+      "socket_path": "/run/gateway/admin.sock"
+    },
+    "telemetry": {
+      "metrics_address": "127.0.0.1:9090",
+      "log_level": "info"
+    },
+    "limits": {
+      "max_in_flight": 8192,
+      "max_header_bytes": 32768,
+      "max_body_bytes": 16777216
+    },
+    "timeouts": {
+      "connect_ms": 1000,
+      "upstream_header_ms": 5000,
+      "idle_ms": 60000,
+      "total_ms": 30000,
+      "stream_idle_ms": 300000
+    },
+    "backends": [
+      {
+        "id": "storefront-web",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.1.11:8080",
+            "weight": 1
+          },
+          {
+            "address": "10.1.1.12:8080",
+            "weight": 1
+          },
+          {
+            "address": "10.1.1.13:8080",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 1000,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/healthz"
+          }
+        }
+      },
+      {
+        "id": "catalog-svc",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.2.21:8080",
+            "weight": 2
+          },
+          {
+            "address": "10.1.2.22:8080",
+            "weight": 2
+          },
+          {
+            "address": "10.1.2.23:8080",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 1000,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/healthz",
+            "expected_status": {
+              "min": 200,
+              "max": 399
+            }
+          },
+          "passive": {
+            "consecutive_failures": 5,
+            "ejection_ms": 30000,
+            "max_ejection_ms": 300000,
+            "half_open_requests": 1
+          },
+          "max_ejected_percent": 50
+        }
+      },
+      {
+        "id": "cart-svc",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.3.31:8080",
+            "weight": 1
+          },
+          {
+            "address": "10.1.3.32:8080",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        },
+        "health": {
+          "passive": {
+            "consecutive_failures": 3,
+            "ejection_ms": 10000,
+            "max_ejection_ms": 120000,
+            "half_open_requests": 2
+          },
+          "max_ejected_percent": 50
+        }
+      },
+      {
+        "id": "orders-v1",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.4.41:8080",
+            "weight": 1
+          },
+          {
+            "address": "10.1.4.42:8080",
+            "weight": 1
+          },
+          {
+            "address": "10.1.4.43:8080",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 1000,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/orders/health",
+            "expected_status": {
+              "min": 200,
+              "max": 399
+            }
+          },
+          "passive": {
+            "consecutive_failures": 5,
+            "ejection_ms": 30000,
+            "max_ejection_ms": 300000,
+            "half_open_requests": 1
+          },
+          "max_ejected_percent": 50
+        }
+      },
+      {
+        "id": "orders-v2",
+        "protocol": "HTTP2",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.4.51:8081",
+            "weight": 1
+          },
+          {
+            "address": "10.1.4.52:8081",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 1000,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/orders/health"
+          }
+        }
+      },
+      {
+        "id": "payments-svc",
+        "protocol": "HTTP2",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.5.61:8443",
+            "weight": 1
+          },
+          {
+            "address": "10.1.5.62:8443",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": true,
+          "server_name": "payments.internal.example.org",
+          "ca_file": "/etc/zaaf/tls/internal-ca.pem"
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 1000,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/status",
+            "expected_status": {
+              "min": 200,
+              "max": 399
+            }
+          },
+          "passive": {
+            "consecutive_failures": 5,
+            "ejection_ms": 30000,
+            "max_ejection_ms": 300000,
+            "half_open_requests": 1
+          },
+          "max_ejected_percent": 50
+        }
+      },
+      {
+        "id": "payments-canary",
+        "protocol": "HTTP2",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.5.71:8443",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": true,
+          "server_name": "payments-canary.internal.example.org",
+          "ca_file": "/etc/zaaf/tls/internal-ca.pem"
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 1000,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/status"
+          }
+        }
+      },
+      {
+        "id": "users-svc",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.6.81:8080",
+            "weight": 3
+          },
+          {
+            "address": "10.1.6.82:8080",
+            "weight": 2
+          },
+          {
+            "address": "10.1.6.83:8080",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 1000,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/healthz",
+            "expected_status": {
+              "min": 200,
+              "max": 399
+            }
+          },
+          "passive": {
+            "consecutive_failures": 5,
+            "ejection_ms": 30000,
+            "max_ejection_ms": 300000,
+            "half_open_requests": 1
+          },
+          "max_ejected_percent": 50
+        }
+      },
+      {
+        "id": "auth-svc",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.7.91:8443",
+            "weight": 1
+          },
+          {
+            "address": "10.1.7.92:8443",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": true,
+          "server_name": "auth.internal.example.org",
+          "ca_file": "/etc/zaaf/tls/internal-ca.pem"
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 1000,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/ready"
+          }
+        }
+      },
+      {
+        "id": "search-svc",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.8.101:9200",
+            "weight": 1
+          },
+          {
+            "address": "10.1.8.102:9200",
+            "weight": 1
+          },
+          {
+            "address": "10.1.8.103:9200",
+            "weight": 1
+          },
+          {
+            "address": "10.1.8.104:9200",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 800,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/_ping"
+          }
+        }
+      },
+      {
+        "id": "notifications-svc",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.9.111:8080",
+            "weight": 1
+          },
+          {
+            "address": "10.1.9.112:8080",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        },
+        "health": {
+          "passive": {
+            "consecutive_failures": 3,
+            "ejection_ms": 10000,
+            "max_ejection_ms": 120000,
+            "half_open_requests": 2
+          },
+          "max_ejected_percent": 50
+        }
+      },
+      {
+        "id": "webhooks-ingest",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.10.121:8080",
+            "weight": 1
+          },
+          {
+            "address": "10.1.10.122:8080",
+            "weight": 1
+          },
+          {
+            "address": "10.1.10.123:8080",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 1000,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/healthz"
+          }
+        }
+      },
+      {
+        "id": "grpc-billing",
+        "protocol": "HTTP2",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.11.131:50051",
+            "weight": 1
+          },
+          {
+            "address": "10.1.11.132:50051",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": true,
+          "server_name": "billing.internal.example.org",
+          "ca_file": "/etc/zaaf/tls/internal-ca.pem"
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 1000,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/grpc.health.v1.Health/Check",
+            "expected_status": {
+              "min": 200,
+              "max": 399
+            }
+          },
+          "passive": {
+            "consecutive_failures": 5,
+            "ejection_ms": 30000,
+            "max_ejection_ms": 300000,
+            "half_open_requests": 1
+          },
+          "max_ejected_percent": 50
+        }
+      },
+      {
+        "id": "grpc-inventory",
+        "protocol": "HTTP2",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.12.141:50051",
+            "weight": 1
+          },
+          {
+            "address": "10.1.12.142:50051",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 1000,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/grpc.health.v1.Health/Check"
+          }
+        }
+      },
+      {
+        "id": "grpc-recommend",
+        "protocol": "HTTP2",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.13.151:50051",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        }
+      },
+      {
+        "id": "realtime-ws",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.14.161:8090",
+            "weight": 1
+          },
+          {
+            "address": "10.1.14.162:8090",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        },
+        "health": {
+          "passive": {
+            "consecutive_failures": 3,
+            "ejection_ms": 10000,
+            "max_ejection_ms": 120000,
+            "half_open_requests": 2
+          },
+          "max_ejected_percent": 50
+        }
+      },
+      {
+        "id": "events-stream",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.15.171:8091",
+            "weight": 1
+          },
+          {
+            "address": "10.1.15.172:8091",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        }
+      },
+      {
+        "id": "media-origin",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.16.181:8443",
+            "weight": 4
+          },
+          {
+            "address": "10.1.16.182:8443",
+            "weight": 4
+          },
+          {
+            "address": "10.1.16.183:8443",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": true,
+          "server_name": "media-origin.internal.example.org",
+          "ca_file": "/etc/zaaf/tls/internal-ca.pem"
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 1000,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/healthz"
+          }
+        }
+      },
+      {
+        "id": "static-assets",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.17.191:8080",
+            "weight": 1
+          },
+          {
+            "address": "10.1.17.192:8080",
+            "weight": 1
+          },
+          {
+            "address": "10.1.17.193:8080",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 1000,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/index.html"
+          }
+        }
+      },
+      {
+        "id": "admin-console",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.18.201:8443",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": true,
+          "server_name": "admin.internal.example.org",
+          "ca_file": "/etc/zaaf/tls/internal-ca.pem"
+        }
+      },
+      {
+        "id": "reports-svc",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.19.211:8080",
+            "weight": 1
+          },
+          {
+            "address": "10.1.19.212:8080",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        }
+      },
+      {
+        "id": "legacy-v1",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.9.0.11:8080",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        }
+      },
+      {
+        "id": "legacy-v2",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.9.0.21:8080",
+            "weight": 1
+          },
+          {
+            "address": "10.9.0.22:8080",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        },
+        "health": {
+          "passive": {
+            "consecutive_failures": 3,
+            "ejection_ms": 10000,
+            "max_ejection_ms": 120000,
+            "half_open_requests": 2
+          },
+          "max_ejected_percent": 50
+        }
+      },
+      {
+        "id": "partner-bridge",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.20.221:8443",
+            "weight": 1
+          },
+          {
+            "address": "10.1.20.222:8443",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": true,
+          "server_name": "partners.internal.example.org",
+          "ca_file": "/etc/zaaf/tls/internal-ca.pem"
+        },
+        "health": {
+          "active": {
+            "interval_ms": 5000,
+            "timeout_ms": 1000,
+            "healthy_threshold": 2,
+            "unhealthy_threshold": 3,
+            "path": "/healthz",
+            "expected_status": {
+              "min": 200,
+              "max": 399
+            }
+          },
+          "passive": {
+            "consecutive_failures": 5,
+            "ejection_ms": 30000,
+            "max_ejection_ms": 300000,
+            "half_open_requests": 1
+          },
+          "max_ejected_percent": 50
+        }
+      },
+      {
+        "id": "status-page",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.21.231:8080",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        }
+      },
+      {
+        "id": "spare-svc",
+        "protocol": "HTTP1",
+        "load_balancing": "round_robin",
+        "endpoints": [
+          {
+            "address": "10.1.22.241:8080",
+            "weight": 1
+          }
+        ],
+        "tls": {
+          "enabled": false
+        }
+      }
+    ],
+    "routes": [
+      {
+        "id": "storefront-home",
+        "listener_id": "edge-https",
+        "hostnames": [
+          "www.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "Exact",
+              "value": "/"
+            },
+            "methods": [
+              "GET",
+              "HEAD"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "storefront-web",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "per-ip-public"
+        ],
+        "plugin_ids": [
+          "lua-edge-tag"
+        ],
+        "filters": [
+          {
+            "type": "response_header_modifier",
+            "set": [
+              {
+                "name": "x-frame-options",
+                "value": "DENY"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "storefront-http",
+        "listener_id": "edge-http",
+        "hostnames": [
+          "www.example.org",
+          "example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/"
+            },
+            "methods": [
+              "GET",
+              "HEAD"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "storefront-web",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "per-ip-public"
+        ],
+        "plugin_ids": []
+      },
+      {
+        "id": "catalog-browse",
+        "listener_id": "shop-https",
+        "hostnames": [
+          "shop.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/catalog"
+            },
+            "methods": [
+              "GET",
+              "HEAD"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "catalog-svc",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "per-ip-public",
+          "shop-cors"
+        ],
+        "plugin_ids": [
+          "lua-catalog-tag"
+        ],
+        "filters": [
+          {
+            "type": "response_header_modifier",
+            "set": [
+              {
+                "name": "cache-control",
+                "value": "public, max-age=300"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "cart-api",
+        "listener_id": "shop-https",
+        "hostnames": [
+          "shop.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/cart"
+            },
+            "methods": [
+              "GET",
+              "PUT",
+              "DELETE"
+            ]
+          },
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/cart/items"
+            },
+            "methods": [
+              "POST"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "cart-svc",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "shop-jwt",
+          "per-user-standard",
+          "shop-cors"
+        ],
+        "plugin_ids": []
+      },
+      {
+        "id": "checkout",
+        "listener_id": "shop-https",
+        "hostnames": [
+          "shop.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/checkout"
+            },
+            "methods": [
+              "POST"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "orders-v1",
+              "weight": 9
+            },
+            {
+              "backend_id": "orders-v2",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "shop-jwt",
+          "per-user-strict",
+          "shop-cors"
+        ],
+        "plugin_ids": [
+          "py-tier"
+        ],
+        "total_timeout_ms": 20000,
+        "max_body_bytes": 262144
+      },
+      {
+        "id": "orders-v1",
+        "listener_id": "api-https",
+        "hostnames": [
+          "api.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/v1/orders"
+            },
+            "methods": [
+              "GET",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "orders-v1",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "api-jwt",
+          "per-user-standard",
+          "api-cors"
+        ],
+        "plugin_ids": [],
+        "filters": [
+          {
+            "type": "url_rewrite",
+            "path": {
+              "type": "replace_prefix_match",
+              "value": "/orders"
+            }
+          }
+        ]
+      },
+      {
+        "id": "orders-v2",
+        "listener_id": "api-https",
+        "hostnames": [
+          "api.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/v2/orders"
+            },
+            "methods": [
+              "GET",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "orders-v2",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "api-jwt",
+          "per-user-standard",
+          "api-cors"
+        ],
+        "plugin_ids": [],
+        "filters": [
+          {
+            "type": "url_rewrite",
+            "path": {
+              "type": "replace_prefix_match",
+              "value": "/orders"
+            }
+          }
+        ]
+      },
+      {
+        "id": "orders-v2-header",
+        "listener_id": "api-https",
+        "hostnames": [
+          "api.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/orders"
+            },
+            "methods": [
+              "GET",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE"
+            ],
+            "headers": [
+              {
+                "name": "api-version",
+                "value": "2"
+              }
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "orders-v2",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "api-jwt",
+          "per-user-standard",
+          "api-cors"
+        ],
+        "plugin_ids": [],
+        "filters": [
+          {
+            "type": "request_header_modifier",
+            "remove": [
+              "api-version"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "orders-default",
+        "listener_id": "api-https",
+        "hostnames": [
+          "api.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/orders"
+            },
+            "methods": [
+              "GET",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "orders-v1",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "api-jwt",
+          "per-user-standard",
+          "api-cors"
+        ],
+        "plugin_ids": []
+      },
+      {
+        "id": "users-api",
+        "listener_id": "api-https",
+        "hostnames": [
+          "api.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/v1/users"
+            },
+            "methods": [
+              "GET",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE"
+            ]
+          },
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/v1/profiles"
+            },
+            "methods": [
+              "GET"
+            ],
+            "query_params": [
+              {
+                "name": "view",
+                "value": "public"
+              }
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "users-svc",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "api-jwt",
+          "per-user-standard",
+          "api-cors"
+        ],
+        "plugin_ids": [
+          "py-api-tier"
+        ],
+        "filters": [
+          {
+            "type": "request_header_modifier",
+            "set": [
+              {
+                "name": "x-api-surface",
+                "value": "public"
+              }
+            ]
+          },
+          {
+            "type": "request_query_modifier",
+            "remove": [
+              "debug"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "inventory-grpc",
+        "listener_id": "grpc-https",
+        "hostnames": [
+          "grpc.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/inventory.v1.InventoryService"
+            },
+            "methods": [
+              "POST"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "grpc-inventory",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "grpc-jwt",
+          "per-user-standard"
+        ],
+        "plugin_ids": [],
+        "total_timeout_ms": 0
+      },
+      {
+        "id": "recommend-grpc",
+        "listener_id": "grpc-https",
+        "hostnames": [
+          "grpc.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/recommend.v1.Recommender"
+            },
+            "methods": [
+              "POST"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "grpc-recommend",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "grpc-jwt",
+          "per-user-standard"
+        ],
+        "plugin_ids": [],
+        "total_timeout_ms": 0
+      },
+      {
+        "id": "billing-grpc",
+        "listener_id": "grpc-internal",
+        "hostnames": [
+          "grpc.internal.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/billing.v1.BillingService"
+            },
+            "methods": [
+              "POST"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "grpc-billing",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "internal-only-ip"
+        ],
+        "plugin_ids": [],
+        "total_timeout_ms": 0
+      },
+      {
+        "id": "payments-charge",
+        "listener_id": "payments-https",
+        "hostnames": [
+          "payments.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/v1/charges"
+            },
+            "methods": [
+              "POST"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "payments-svc",
+              "weight": 95
+            },
+            {
+              "backend_id": "payments-canary",
+              "weight": 5
+            }
+          ]
+        },
+        "policy_ids": [
+          "payments-jwt",
+          "per-user-strict",
+          "payments-ip-allow"
+        ],
+        "plugin_ids": [
+          "lua-payments-tag"
+        ],
+        "total_timeout_ms": 15000,
+        "max_body_bytes": 65536
+      },
+      {
+        "id": "payments-refunds",
+        "listener_id": "payments-https",
+        "hostnames": [
+          "payments.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/v1/refunds"
+            },
+            "methods": [
+              "POST"
+            ]
+          },
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/v1/payments"
+            },
+            "methods": [
+              "GET",
+              "HEAD"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "payments-svc",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "payments-jwt",
+          "per-user-strict",
+          "payments-ip-allow"
+        ],
+        "plugin_ids": [],
+        "total_timeout_ms": 15000,
+        "max_body_bytes": 65536
+      },
+      {
+        "id": "auth-token",
+        "listener_id": "auth-https",
+        "hostnames": [
+          "auth.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "Exact",
+              "value": "/oauth/token"
+            },
+            "methods": [
+              "POST"
+            ]
+          },
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/login"
+            },
+            "methods": [
+              "GET",
+              "POST"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "auth-svc",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "per-ip-strict",
+          "auth-cors"
+        ],
+        "plugin_ids": [],
+        "max_body_bytes": 16384
+      },
+      {
+        "id": "search-query",
+        "listener_id": "search-https",
+        "hostnames": [
+          "search.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "Exact",
+              "value": "/search"
+            },
+            "methods": [
+              "GET"
+            ]
+          },
+          {
+            "path": {
+              "type": "Exact",
+              "value": "/suggest"
+            },
+            "methods": [
+              "GET"
+            ],
+            "query_params": [
+              {
+                "name": "mode",
+                "value": "fast"
+              }
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "search-svc",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "per-ip-public",
+          "search-cors"
+        ],
+        "plugin_ids": []
+      },
+      {
+        "id": "media-images",
+        "listener_id": "media-https",
+        "hostnames": [
+          "media.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/images"
+            },
+            "methods": [
+              "GET",
+              "HEAD"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "media-origin",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "per-ip-media"
+        ],
+        "plugin_ids": [],
+        "filters": [
+          {
+            "type": "response_header_modifier",
+            "set": [
+              {
+                "name": "cache-control",
+                "value": "public, max-age=86400"
+              }
+            ],
+            "add": [
+              {
+                "name": "vary",
+                "value": "accept"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "static-assets",
+        "listener_id": "media-https",
+        "hostnames": [
+          "static.example.org",
+          "docs.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/assets"
+            },
+            "methods": [
+              "GET",
+              "HEAD"
+            ]
+          },
+          {
+            "path": {
+              "type": "Exact",
+              "value": "/favicon.ico"
+            },
+            "methods": [
+              "GET",
+              "HEAD"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "static-assets",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "per-ip-media"
+        ],
+        "plugin_ids": [],
+        "filters": [
+          {
+            "type": "response_header_modifier",
+            "set": [
+              {
+                "name": "cache-control",
+                "value": "public, max-age=604800"
+              }
+            ],
+            "remove": [
+              "server"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "realtime-ws",
+        "listener_id": "realtime-https",
+        "hostnames": [
+          "realtime.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/ws"
+            },
+            "methods": [
+              "GET"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "realtime-ws",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "ws-jwt"
+        ],
+        "plugin_ids": [],
+        "total_timeout_ms": 0
+      },
+      {
+        "id": "events-sse",
+        "listener_id": "realtime-https",
+        "hostnames": [
+          "realtime.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/events"
+            },
+            "methods": [
+              "GET"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "events-stream",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "ws-jwt",
+          "per-user-standard"
+        ],
+        "plugin_ids": [],
+        "total_timeout_ms": 0
+      },
+      {
+        "id": "webhooks-ingest",
+        "listener_id": "webhooks-https",
+        "hostnames": [
+          "hooks.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/hooks"
+            },
+            "methods": [
+              "POST"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "webhooks-ingest",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "webhook-ip-allow",
+          "per-ip-webhooks"
+        ],
+        "plugin_ids": [
+          "py-webhook-tag"
+        ],
+        "max_body_bytes": 1048576
+      },
+      {
+        "id": "notifications-send",
+        "listener_id": "internal-http",
+        "hostnames": [
+          "notifications.internal.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/notify"
+            },
+            "methods": [
+              "POST"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "notifications-svc",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "internal-only-ip"
+        ],
+        "plugin_ids": []
+      },
+      {
+        "id": "partner-orders",
+        "listener_id": "partner-https",
+        "hostnames": [
+          "partner.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/partner/v1/orders"
+            },
+            "methods": [
+              "GET",
+              "POST"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "partner-bridge",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "partner-jwt",
+          "per-user-partner",
+          "partner-ip-allow"
+        ],
+        "plugin_ids": [
+          "lua-partner-tag",
+          "py-partner-tier"
+        ],
+        "filters": [
+          {
+            "type": "url_rewrite",
+            "path": {
+              "type": "replace_prefix_match",
+              "value": "/bridge/orders"
+            }
+          },
+          {
+            "type": "request_header_modifier",
+            "set": [
+              {
+                "name": "x-partner-channel",
+                "value": "api"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "admin-ui",
+        "listener_id": "admin-https",
+        "hostnames": [
+          "admin.internal.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/"
+            },
+            "methods": [
+              "GET",
+              "HEAD",
+              "POST"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "admin-console",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "admin-ip-allow",
+          "admin-jwt"
+        ],
+        "plugin_ids": [],
+        "filters": [
+          {
+            "type": "response_header_modifier",
+            "set": [
+              {
+                "name": "x-frame-options",
+                "value": "DENY"
+              },
+              {
+                "name": "referrer-policy",
+                "value": "no-referrer"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "reports",
+        "listener_id": "internal-https",
+        "hostnames": [
+          "reports.internal.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/reports"
+            },
+            "methods": [
+              "GET",
+              "HEAD"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "reports-svc",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "internal-only-ip",
+          "per-ip-internal"
+        ],
+        "plugin_ids": [],
+        "total_timeout_ms": 120000
+      },
+      {
+        "id": "legacy-v1",
+        "listener_id": "legacy-http",
+        "hostnames": [
+          "legacy.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/api/v1"
+            },
+            "methods": [
+              "GET",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "legacy-v1",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "per-ip-api"
+        ],
+        "plugin_ids": [],
+        "filters": [
+          {
+            "type": "url_rewrite",
+            "path": {
+              "type": "replace_prefix_match",
+              "value": "/"
+            }
+          }
+        ]
+      },
+      {
+        "id": "legacy-v2",
+        "listener_id": "legacy-http",
+        "hostnames": [
+          "legacy.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/api/v2"
+            },
+            "methods": [
+              "GET",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "legacy-v2",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "per-ip-api"
+        ],
+        "plugin_ids": [],
+        "filters": [
+          {
+            "type": "url_rewrite",
+            "path": {
+              "type": "replace_prefix_match",
+              "value": "/v2"
+            }
+          }
+        ]
+      },
+      {
+        "id": "status-page",
+        "listener_id": "status-http",
+        "hostnames": [
+          "status.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "Exact",
+              "value": "/"
+            },
+            "methods": [
+              "GET",
+              "HEAD"
+            ]
+          },
+          {
+            "path": {
+              "type": "Exact",
+              "value": "/healthz"
+            },
+            "methods": [
+              "GET"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "status-page",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [],
+        "plugin_ids": []
+      },
+      {
+        "id": "staging-orders",
+        "listener_id": "staging-https",
+        "hostnames": [
+          "staging.example.org"
+        ],
+        "matches": [
+          {
+            "path": {
+              "type": "PathPrefix",
+              "value": "/orders"
+            },
+            "methods": [
+              "GET",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE"
+            ]
+          }
+        ],
+        "action": {
+          "type": "forward",
+          "backend_refs": [
+            {
+              "backend_id": "orders-v2",
+              "weight": 1
+            }
+          ]
+        },
+        "policy_ids": [
+          "api-jwt",
+          "staging-ip-allow"
+        ],
+        "plugin_ids": []
+      }
+    ],
+    "policies": [
+      {
+        "id": "per-ip-public",
+        "kind": "local_rate_limit",
+        "rate_per_second": 200,
+        "burst": 400,
+        "key": "client_ip"
+      },
+      {
+        "id": "per-ip-api",
+        "kind": "local_rate_limit",
+        "rate_per_second": 100,
+        "burst": 200,
+        "key": "client_ip"
+      },
+      {
+        "id": "per-ip-strict",
+        "kind": "local_rate_limit",
+        "rate_per_second": 10,
+        "burst": 20,
+        "key": "client_ip"
+      },
+      {
+        "id": "per-ip-media",
+        "kind": "local_rate_limit",
+        "rate_per_second": 500,
+        "burst": 1000,
+        "key": "client_ip"
+      },
+      {
+        "id": "per-ip-webhooks",
+        "kind": "local_rate_limit",
+        "rate_per_second": 50,
+        "burst": 100,
+        "key": "client_ip"
+      },
+      {
+        "id": "per-ip-internal",
+        "kind": "local_rate_limit",
+        "rate_per_second": 50,
+        "burst": 100,
+        "key": "client_ip"
+      },
+      {
+        "id": "per-user-standard",
+        "kind": "local_rate_limit",
+        "rate_per_second": 30,
+        "burst": 60,
+        "key": "jwt_subject"
+      },
+      {
+        "id": "per-user-strict",
+        "kind": "local_rate_limit",
+        "rate_per_second": 5,
+        "burst": 10,
+        "key": "jwt_subject"
+      },
+      {
+        "id": "per-user-partner",
+        "kind": "local_rate_limit",
+        "rate_per_second": 20,
+        "burst": 40,
+        "key": "jwt_subject"
+      },
+      {
+        "id": "shop-jwt",
+        "kind": "jwt",
+        "algorithm": "RS256",
+        "issuer": "https://idp.example.org/shop",
+        "audience": "shop-web",
+        "jwks_url": "https://idp.example.org/shop/jwks.json",
+        "refresh_seconds": 300,
+        "max_stale_seconds": 3600,
+        "clock_skew_seconds": 30
+      },
+      {
+        "id": "api-jwt",
+        "kind": "jwt",
+        "algorithm": "RS256",
+        "issuer": "https://idp.example.org/",
+        "audience": "api",
+        "jwks_url": "https://idp.example.org/jwks.json",
+        "refresh_seconds": 600,
+        "max_stale_seconds": 7200,
+        "clock_skew_seconds": 30
+      },
+      {
+        "id": "grpc-jwt",
+        "kind": "jwt",
+        "algorithm": "RS256",
+        "issuer": "https://idp.example.org/",
+        "audience": "grpc",
+        "jwks_url": "https://idp.example.org/jwks.json",
+        "refresh_seconds": 600,
+        "max_stale_seconds": 7200,
+        "clock_skew_seconds": 10
+      },
+      {
+        "id": "payments-jwt",
+        "kind": "jwt",
+        "algorithm": "RS256",
+        "issuer": "https://idp.example.org/payments",
+        "audience": "payments",
+        "jwks_url": "https://idp.example.org/payments/jwks.json",
+        "refresh_seconds": 120,
+        "max_stale_seconds": 900,
+        "clock_skew_seconds": 5
+      },
+      {
+        "id": "partner-jwt",
+        "kind": "jwt",
+        "algorithm": "RS256",
+        "issuer": "https://partners.example.org/",
+        "audience": "partner-api",
+        "jwks_url": "https://partners.example.org/.well-known/jwks.json",
+        "refresh_seconds": 900,
+        "max_stale_seconds": 43200,
+        "clock_skew_seconds": 30
+      },
+      {
+        "id": "admin-jwt",
+        "kind": "jwt",
+        "algorithm": "RS256",
+        "issuer": "https://idp.example.org/staff",
+        "audience": "admin-console",
+        "jwks_url": "https://idp.example.org/staff/jwks.json",
+        "refresh_seconds": 300,
+        "max_stale_seconds": 1800,
+        "clock_skew_seconds": 0
+      },
+      {
+        "id": "ws-jwt",
+        "kind": "jwt",
+        "algorithm": "RS256",
+        "issuer": "https://idp.example.org/",
+        "audience": "realtime",
+        "jwks_url": "https://idp.example.org/jwks.json",
+        "refresh_seconds": 600,
+        "max_stale_seconds": 7200,
+        "clock_skew_seconds": 30
+      },
+      {
+        "id": "internal-only-ip",
+        "kind": "ip_access",
+        "allow": [
+          "10.0.0.0/8",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "127.0.0.0/8"
+        ]
+      },
+      {
+        "id": "payments-ip-allow",
+        "kind": "ip_access",
+        "allow": [
+          "10.10.1.0/24",
+          "203.0.113.0/28",
+          "2001:db8:ff::/48"
+        ],
+        "deny": [
+          "203.0.113.9"
+        ]
+      },
+      {
+        "id": "partner-ip-allow",
+        "kind": "ip_access",
+        "allow": [
+          "198.51.100.0/24",
+          "203.0.113.64/26"
+        ]
+      },
+      {
+        "id": "admin-ip-allow",
+        "kind": "ip_access",
+        "allow": [
+          "10.20.0.0/16",
+          "192.168.50.0/24"
+        ]
+      },
+      {
+        "id": "webhook-ip-allow",
+        "kind": "ip_access",
+        "allow": [
+          "198.51.100.128/25",
+          "2001:db8:aa::/48"
+        ]
+      },
+      {
+        "id": "staging-ip-allow",
+        "kind": "ip_access",
+        "allow": [
+          "10.30.0.0/16",
+          "10.20.0.0/16"
+        ]
+      },
+      {
+        "id": "blocklist-ip",
+        "kind": "ip_access",
+        "deny": [
+          "192.0.2.0/24",
+          "198.18.0.0/15",
+          "2001:db8:bad::/48"
+        ]
+      },
+      {
+        "id": "shop-cors",
+        "kind": "cors",
+        "allow_origins": [
+          "https://shop.example.org",
+          "https://www.example.org"
+        ],
+        "allow_methods": [
+          "GET",
+          "POST",
+          "PUT",
+          "DELETE"
+        ],
+        "allow_headers": [
+          "content-type",
+          "x-request-id"
+        ],
+        "expose_headers": [
+          "x-request-id"
+        ],
+        "allow_credentials": true,
+        "max_age_seconds": 600
+      },
+      {
+        "id": "api-cors",
+        "kind": "cors",
+        "allow_origins": [
+          "https://app.example.org",
+          "https://admin.example.org",
+          "http://localhost:5173"
+        ],
+        "allow_methods": [
+          "GET",
+          "POST",
+          "PUT",
+          "PATCH",
+          "DELETE"
+        ],
+        "allow_headers": [
+          "content-type",
+          "api-version",
+          "idempotency-key"
+        ],
+        "expose_headers": [
+          "x-request-id",
+          "etag"
+        ],
+        "allow_credentials": true,
+        "max_age_seconds": 3600
+      },
+      {
+        "id": "search-cors",
+        "kind": "cors",
+        "allow_origins": [
+          "https://www.example.org",
+          "https://shop.example.org"
+        ],
+        "allow_methods": [
+          "GET"
+        ],
+        "allow_headers": [
+          "content-type"
+        ],
+        "allow_credentials": false,
+        "max_age_seconds": 86400
+      },
+      {
+        "id": "auth-cors",
+        "kind": "cors",
+        "allow_origins": [
+          "https://www.example.org"
+        ],
+        "allow_methods": [
+          "POST",
+          "OPTIONS"
+        ],
+        "allow_headers": [
+          "content-type"
+        ],
+        "allow_credentials": true,
+        "max_age_seconds": 300
+      }
+    ],
+    "plugins": [
+      {
+        "id": "lua-edge-tag",
+        "bundle": "add-header",
+        "config": {
+          "value": "edge"
+        }
+      },
+      {
+        "id": "lua-catalog-tag",
+        "bundle": "add-header",
+        "config": {
+          "value": "catalog"
+        }
+      },
+      {
+        "id": "lua-payments-tag",
+        "bundle": "add-header",
+        "config": {
+          "value": "payments"
+        }
+      },
+      {
+        "id": "lua-partner-tag",
+        "bundle": "add-header",
+        "config": {
+          "value": "partner"
+        }
+      },
+      {
+        "id": "py-tier",
+        "kind": "python",
+        "server": "enrich",
+        "plugin": "tier",
+        "config": {
+          "default_tier": "free"
+        },
+        "input_headers": [
+          "x-api-key-id"
+        ],
+        "owned_headers": [
+          "x-tier"
+        ],
+        "deadline_ms": 20,
+        "failure_mode": "open",
+        "allow_reject": false
+      },
+      {
+        "id": "py-api-tier",
+        "kind": "python",
+        "server": "enrich",
+        "plugin": "tier",
+        "config": {
+          "default_tier": "standard"
+        },
+        "input_headers": [
+          "x-api-key-id"
+        ],
+        "owned_headers": [
+          "x-tier"
+        ],
+        "deadline_ms": 30,
+        "failure_mode": "closed",
+        "allow_reject": true
+      },
+      {
+        "id": "py-partner-tier",
+        "kind": "python",
+        "server": "partner-enrich",
+        "plugin": "tier",
+        "config": {
+          "default_tier": "partner"
+        },
+        "input_headers": [
+          "x-partner-id"
+        ],
+        "owned_headers": [
+          "x-tier"
+        ],
+        "deadline_ms": 50,
+        "failure_mode": "closed",
+        "allow_reject": true
+      },
+      {
+        "id": "py-webhook-tag",
+        "kind": "python",
+        "server": "enrich",
+        "plugin": "add-header",
+        "config": {
+          "value": "webhook"
+        },
+        "owned_headers": [
+          "x-gateway"
+        ],
+        "deadline_ms": 20,
+        "failure_mode": "open",
+        "allow_reject": false
+      }
+    ],
+    "plugin_root": "../../plugins/lua",
+    "lua_executor": {
+      "threads": 4,
+      "queue_capacity": 128,
+      "queue_timeout_ms": 5
+    },
+    "plugin_servers": [
+      {
+        "id": "enrich",
+        "socket_path": "/run/gateway-plugin/enrich.sock",
+        "max_in_flight": 64,
+        "queue_capacity": 128,
+        "queue_timeout_ms": 5,
+        "max_request_bytes": 32768,
+        "max_response_bytes": 16384,
+        "connect_timeout_ms": 200,
+        "circuit": {
+          "failure_threshold": 5,
+          "open_ms": 10000
+        }
+      },
+      {
+        "id": "partner-enrich",
+        "socket_path": "/run/gateway-plugin/partner.sock",
+        "max_in_flight": 16,
+        "queue_capacity": 32,
+        "queue_timeout_ms": 10,
+        "connect_timeout_ms": 300,
+        "circuit": {
+          "failure_threshold": 3,
+          "open_ms": 20000
+        }
+      }
+    ]
+  }
+}
