@@ -299,8 +299,9 @@ def test_the_watchdog_pings_until_a_handler_blocks_the_loop(layout) -> None:
     base, config = layout
     marker = f"{base}/marker"
     receiver, notify_path = listen_for_notifications(base)
-    # WATCHDOG_USEC 2000000: ping every 0.6 s, a loop away for more than 1 s is stalled.
-    with receiver, start(config, NOTIFY_SOCKET=notify_path, WATCHDOG_USEC="2000000") as process:
+    # WATCHDOG_USEC 4000000: ping every 1.2 s, a loop away for more than 2 s is stalled (a 2 s margin
+    # for a slow CI runner); the handler blocks for 3.5 s and the silence is watched for 3 s.
+    with receiver, start(config, NOTIFY_SOCKET=notify_path, WATCHDOG_USEC="4000000") as process:
         try:
             wait_for(receiver, process, lambda seen: seen.count("WATCHDOG=1") >= 2)
             with grpc.insecure_channel(f"unix:{base}/p.sock") as channel:
@@ -309,7 +310,7 @@ def test_the_watchdog_pings_until_a_handler_blocks_the_loop(layout) -> None:
                         sdk_version="gateway.python/v1",
                         plugin_id="demo",
                         phase=pb.PHASE_BEFORE_UPSTREAM,
-                        plugin_config_json=json.dumps({"block": 2.5, "marker": marker}).encode(),
+                        plugin_config_json=json.dumps({"block": 3.5, "marker": marker}).encode(),
                         remaining_timeout_ms=1000,
                     ),
                     timeout=30,
@@ -318,12 +319,12 @@ def test_the_watchdog_pings_until_a_handler_blocks_the_loop(layout) -> None:
                 while not os.path.exists(marker) and time.monotonic() < end:
                     time.sleep(0.01)  # the handler has started and is about to block the loop
                 try:
-                    call.result()  # returns only after the 2.5 s block is over
+                    call.result()  # returns only after the 3.5 s block is over
                 except grpc.RpcError:
                     pass
                 drain(receiver)  # the pings sent before the block
                 receiver.setblocking(True)
-                receiver.settimeout(1.5)  # two and a half ping intervals of a healthy loop
+                receiver.settimeout(3.0)  # two and a half ping intervals of a healthy loop
                 with pytest.raises(socket.timeout):
                     receiver.recv(64)
             assert process.poll() is None  # still running: systemd, not the process, restarts it
