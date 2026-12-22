@@ -5,6 +5,7 @@ dependency is a failure, never a skip."""
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -18,7 +19,7 @@ if os.environ.get("ZAAF_MANAGED_REAL") == "1":
     from fake_idp import CLIENT_ID, FakeIdp, SigningKey
     from fastapi.testclient import TestClient
     from pki import TestCa
-    from real_stack import SET_NAME, PgServer, RealStack, postgres_17, real_stack
+    from real_stack import SET_NAME, PgServer, RealStack, postgres_17, real_stack, variant
 
     from zaaf_console_managed.app import create_app
     from zaaf_console_managed.settings import parse_settings
@@ -76,7 +77,7 @@ def test_a_viewer_reads_the_set_its_revisions_and_the_audit_trail(stack: RealSta
     assert {"set_id": stack.set_id, "name": SET_NAME, "role": "viewer"} in me["set_roles"]
 
     sets = client.get("/api/managed/sets").json()["items"]
-    assert [(s["name"], s["generation"]) for s in sets] == [(SET_NAME, 2)]
+    assert [(s["name"], s["generation"]) for s in sets if s["name"] == SET_NAME] == [(SET_NAME, 2)]
     assert client.get(f"/api/managed/sets/{stack.set_id}").json()["id"] == stack.set_id
 
     revisions = client.get(f"/api/managed/sets/{stack.set_id}/revisions")
@@ -120,3 +121,145 @@ def test_every_role_sees_the_same_read_surface(stack: RealStack, as_user: Any) -
                      f"/sets/{stack.set_id}/nodes", "/audit"):
             response = client.get("/api/managed" + path)
             assert response.status_code == 200, (sub, path, response.text)
+
+
+def send(client: TestClient, method: str, path: str, *, body: Any = None, if_match: str | None = None) -> Any:
+    """A mutation as the SPA sends it: the console header, the session's CSRF token, the exact Origin and a JSON body."""
+    token = client.get("/api/auth/session").json()["csrf_token"]
+    headers = {"Origin": ORIGIN, "X-ZAAF-Console": "1", "X-CSRF-Token": token, "Content-Type": "application/json"}
+    if if_match is not None:
+        headers["If-Match"] = if_match
+    return client.request(method, "/api/managed" + path, content=json.dumps({} if body is None else body), headers=headers)
+
+
+def test_an_editor_edits_validates_and_a_publisher_publishes_through_the_console(stack: RealStack, as_user: Any) -> None:
+    name, set_id = stack.fresh_set()
+    ed, pub = as_user("ed"), as_user("pub")
+    empty = ed.get(f"/api/managed/sets/{set_id}/draft")
+    assert empty.status_code == 200 and empty.headers["etag"] == '"0"'
+    assert empty.json()["document"] is None and empty.json()["content_sha256"] is None and empty.json()["validation"] is None
+
+    saved = send(ed, "PUT", f"/sets/{set_id}/draft", body={"document": variant(7)}, if_match='"0"')
+    assert saved.status_code == 200 and saved.headers["etag"] == '"1"'
+    assert saved.json()["version"] == 1 and saved.json()["updated_by"] == "ed" and len(saved.json()["content_sha256"]) == 64
+
+    stale = send(ed, "PUT", f"/sets/{set_id}/draft", body={"document": variant(8)}, if_match='"0"')
+    assert stale.status_code == 412 and stale.json()["code"] == "version_conflict" and stale.headers["etag"] == '"1"'
+    assert send(ed, "PUT", f"/sets/{set_id}/draft", body={"document": variant(8)}).status_code == 428  # If-Match is required
+
+    checked = send(ed, "POST", f"/sets/{set_id}/draft/validate", if_match='"1"')
+    assert checked.status_code == 200
+    verdict = checked.json()
+    assert verdict["valid"] is True and verdict["draft_version"] == 1 and verdict["validation_scope"] == "static"
+    assert verdict["content_sha256"] == saved.json()["content_sha256"] and verdict["errors"] == []
+    again = ed.get(f"/api/managed/sets/{set_id}/draft").json()
+    assert again["validation"]["valid"] is True and again["content_sha256"] == verdict["content_sha256"]  # the hash rule: stored for this content
+
+    assert send(ed, "POST", f"/sets/{set_id}/publish", body={"draft_version": 1}, if_match='"0"').status_code == 403  # an editor cannot publish
+    published = send(pub, "POST", f"/sets/{set_id}/publish", body={"draft_version": 1}, if_match='"0"')
+    assert published.status_code == 201 and published.headers["etag"] == '"1"'
+    body = published.json()
+    assert body["generation"] == 1 and body["published_by"] == "pub" and body["content_sha256"] == verdict["content_sha256"]
+    # No node is registered in a scratch set, so the cohort is empty and the control plane rolls out at once (plan.py):
+    # mode "immediate", state "promoted", though the console asked for the default canary.
+    assert body["rollout"]["mode"] == "immediate" and body["rollout"]["state"] == "promoted" and body["rollout"]["cohort_size"] == 0
+    assert {"cohort_size", "soak_seconds"} <= set(body["rollout"])
+
+    rows = pub.get(f"/api/managed/audit?set_id={set_id}&limit=50").json()["items"]
+    actors = {(row["action"], row["actor"]) for row in rows}
+    assert {("draft.update", "ed"), ("draft.validate", "ed"), ("revision.publish", "pub")} <= actors  # the user's own sub, never a service identity
+
+
+def test_the_conflicts_of_publish_are_the_codes_the_console_maps(stack: RealStack, as_user: Any) -> None:
+    name, set_id = stack.fresh_set()
+    ed, pub = as_user("ed"), as_user("pub")
+    assert send(pub, "POST", f"/sets/{set_id}/publish", body={"draft_version": 0}, if_match='"0"').json()["code"] == "draft_empty"
+    send(ed, "PUT", f"/sets/{set_id}/draft", body={"document": variant(1)}, if_match='"0"')
+    assert send(pub, "POST", f"/sets/{set_id}/publish", body={"draft_version": 1}, if_match='"0"').json()["code"] == "not_validated"
+    send(ed, "POST", f"/sets/{set_id}/draft/validate")
+    assert send(pub, "POST", f"/sets/{set_id}/publish", body={"draft_version": 0}, if_match='"0"').json()["code"] == "version_conflict"
+    assert send(pub, "POST", f"/sets/{set_id}/publish", body={"draft_version": 1}).json()["code"] == "precondition_required"
+    assert send(pub, "POST", f"/sets/{set_id}/publish", body={"draft_version": 1}, if_match="W/\"0\"").json()["code"] == "if_match_invalid"
+    assert send(pub, "POST", f"/sets/{set_id}/publish", body={"draft_version": 1}, if_match='"3"').json()["code"] == "generation_conflict"
+    assert send(pub, "POST", f"/sets/{set_id}/publish", body={"draft_version": 1}, if_match='"0"').status_code == 201
+    equal = send(pub, "POST", f"/sets/{set_id}/publish", body={"draft_version": 1}, if_match='"1"')
+    assert equal.status_code == 409 and equal.json()["code"] == "no_changes"  # the same content as generation 1
+
+    invalid = {**variant(2), "spec": {"nonsense": True}}
+    assert send(ed, "PUT", f"/sets/{set_id}/draft", body={"document": invalid}, if_match='"1"').status_code == 200
+    bad = send(ed, "POST", f"/sets/{set_id}/draft/validate").json()
+    assert bad["valid"] is False and bad["errors"] and {"code", "pointer", "message"} <= set(bad["errors"][0])
+    assert send(pub, "POST", f"/sets/{set_id}/publish", body={"draft_version": 2}, if_match='"1"').json()["code"] == "not_validated"
+    assert send(ed, "PUT", f"/sets/{set_id}/draft", body={"document": 5}, if_match='"2"').json()["code"] == "request_invalid"
+
+
+def test_set_creation_is_for_the_global_admin_and_a_name_is_taken_once(stack: RealStack, as_user: Any) -> None:
+    root, adm, pub = as_user("root"), as_user("adm"), as_user("pub")
+    for client in (adm, pub):  # an admin of one set is not a global admin
+        refused = send(client, "POST", "/sets", body={"name": "scratch-8"})
+        assert refused.status_code == 403 and refused.json()["code"] == "forbidden" and refused.json()["required_role"] == "admin"
+    made = send(root, "POST", "/sets", body={"name": "scratch-8"})
+    assert made.status_code == 201 and made.json()["name"] == "scratch-8" and made.json()["generation"] == 0 and made.json()["draft_version"] == 0
+    assert "location" not in made.headers
+    assert send(root, "POST", "/sets", body={"name": "scratch-8"}).json()["code"] == "deployment_set_exists"
+    assert send(root, "POST", "/sets", body={"name": "Not Valid"}).status_code == 422
+    assert [row["action"] for row in root.get("/api/managed/audit?action=deployment_set.create").json()["items"]][:1] == ["deployment_set.create"]
+
+
+def test_the_role_matrix_of_the_five_new_calls_is_the_control_planes_and_is_shown_as_is(stack: RealStack, as_user: Any) -> None:
+    name, set_id = stack.fresh_set()
+    ed = as_user("ed")
+    assert send(ed, "PUT", f"/sets/{set_id}/draft", body={"document": variant(3)}, if_match='"0"').status_code == 200
+    ed_validate = send(ed, "POST", f"/sets/{set_id}/draft/validate")
+    assert ed_validate.status_code == 200
+    # who may do what: (user, route) -> expected status
+    expected = {
+        ("vera", "draft_get"): 403, ("vera", "draft_put"): 403, ("vera", "validate"): 403, ("vera", "publish"): 403, ("vera", "create"): 403,
+        ("ed", "draft_get"): 200, ("ed", "draft_put"): 200, ("ed", "validate"): 200, ("ed", "publish"): 403, ("ed", "create"): 403,
+        ("pub", "draft_get"): 200, ("pub", "draft_put"): 200, ("pub", "validate"): 200, ("pub", "publish"): 201, ("pub", "create"): 403,
+        ("adm", "draft_get"): 200, ("adm", "publish"): 412, ("adm", "create"): 403,  # 412: pub already moved the generation to 1
+        ("root", "draft_get"): 200, ("root", "publish"): 412, ("root", "create"): 409,  # 409: the name exists
+        ("nobody", "draft_get"): 403, ("nobody", "publish"): 403, ("nobody", "create"): 403,
+    }
+    version = 1
+    results: dict[tuple[str, str], int] = {}
+    for sub in ("vera", "ed", "pub", "adm", "root", "nobody"):
+        client = as_user(sub)
+        calls = {
+            "draft_get": lambda: client.get(f"/api/managed/sets/{set_id}/draft"),
+            "draft_put": lambda: send(client, "PUT", f"/sets/{set_id}/draft", body={"document": variant(3)}, if_match=f'"{version}"'),
+            "validate": lambda: send(client, "POST", f"/sets/{set_id}/draft/validate"),
+            "publish": lambda: send(client, "POST", f"/sets/{set_id}/publish", body={"draft_version": version}, if_match='"0"'),
+            "create": lambda: send(client, "POST", "/sets", body={"name": name}),
+        }
+        for key in ("draft_get", "draft_put", "validate", "publish", "create"):
+            if (sub, key) not in expected:
+                continue
+            response = calls[key]()
+            results[(sub, key)] = response.status_code
+            if response.status_code == 200 and key == "draft_put":
+                version = response.json()["version"]
+            if response.status_code == 403:  # a 403 of the control plane is passed on whole, and never ends the session
+                assert response.json()["code"] == "forbidden" and response.json()["required_role"] in ("viewer", "editor", "publisher", "admin")
+            assert client.get("/api/auth/session").status_code == 200, (sub, key)
+    assert results == {k: v for k, v in expected.items() if k in results}
+    assert len(results) == len(expected) - sum(1 for k in expected if k not in results)
+
+
+def test_publish_with_a_rollout_option_is_refused_by_the_console_and_leaves_no_audit_row(stack: RealStack, as_user: Any) -> None:
+    name, set_id = stack.fresh_set()
+    ed, adm = as_user("ed"), as_user("adm")
+    send(ed, "PUT", f"/sets/{set_id}/draft", body={"document": variant(4)}, if_match='"0"')
+    send(ed, "POST", f"/sets/{set_id}/draft/validate")
+    before = adm.get(f"/api/managed/audit?set_id={set_id}&limit=200").json()["items"]
+    refused = send(adm, "POST", f"/sets/{set_id}/publish", body={"draft_version": 1, "rollout": {"mode": "immediate"}}, if_match='"0"')
+    assert refused.status_code == 403 and refused.json()["code"] == "step_up_required"
+    assert adm.get(f"/api/managed/audit?set_id={set_id}&limit=200").json()["items"] == before  # it never reached the control plane
+    assert adm.get(f"/api/managed/sets/{set_id}").json()["generation"] == 0
+
+
+def test_a_viewer_cannot_read_the_draft_and_the_session_stays(stack: RealStack, as_user: Any) -> None:
+    client = as_user("vera")
+    denied = client.get(f"/api/managed/sets/{stack.set_id}/draft")
+    assert denied.status_code == 403 and denied.json()["required_role"] == "editor"
+    assert client.get("/api/managed/me").status_code == 200

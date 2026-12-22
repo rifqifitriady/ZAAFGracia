@@ -36,9 +36,12 @@ from gateway_control.store.migrate import load_migrations, migrate  # noqa: E402
 
 EXAMPLE_CONFIG = REPO_ROOT / "examples" / "standalone" / "gateway.json"
 SET_NAME = "payments"
+# Mutation tests need sets of their own, so the read-only tests above keep seeing `payments` at generation 2.
+SCRATCH_SETS = [f"scratch-{n}" for n in range(1, 9)]
+_GROUPS = {"pay-viewers": "viewer", "pay-editors": "editor", "pay-publishers": "publisher", "pay-admins": "admin"}
 ROLE_MAPPING: dict[str, Any] = {
     "global": {"gc-viewers": "viewer", "gc-editors": "editor", "gc-publishers": "publisher", "gc-admins": "admin"},
-    "sets": {SET_NAME: {"pay-viewers": "viewer", "pay-editors": "editor", "pay-publishers": "publisher", "pay-admins": "admin"}},
+    "sets": {SET_NAME: dict(_GROUPS), **{name: dict(_GROUPS) for name in SCRATCH_SETS}},
 }
 # sub -> groups. `nobody` has no role anywhere.
 USERS: dict[str, list[str]] = {
@@ -89,6 +92,16 @@ class RealStack:
                               headers={"If-Match": f'"{generation}"'})
         assert published.status_code == 201, published.text
         return published
+
+    _used: int = 0
+
+    def fresh_set(self) -> tuple[str, str]:
+        """Creates the next scratch set as the global admin: (name, id). Eight are mapped to the four groups."""
+        name = SCRATCH_SETS[self._used]
+        self._used += 1
+        created = self.call("POST", "/deployment-sets", "root", json={"name": name})
+        assert created.status_code == 201, created.text
+        return name, created.json()["id"]
 
 
 def variant(n: int) -> dict[str, Any]:
