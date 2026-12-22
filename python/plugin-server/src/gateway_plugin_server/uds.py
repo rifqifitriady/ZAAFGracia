@@ -57,6 +57,11 @@ def prepare_socket_path(path: str) -> None:
     others can write. An existing file must be a socket nobody listens on (a failed
     connect proves it); anything else, including a live server, stops the start and is
     left untouched. A link at `path` is never followed.
+
+    This check is the only guard against taking over a live server: grpc itself unlinks
+    an existing socket at the path it binds. Two starters on one path can therefore still
+    clobber each other (a server that has bound but not yet listened looks stale); a
+    single systemd unit prevents that.
     """
     parent, name = _split(path)
     directory = _open_parent(parent)
@@ -76,7 +81,8 @@ def prepare_socket_path(path: str) -> None:
         except ConnectionRefusedError:
             pass  # nobody is listening: a stale socket left by a crash
         except OSError as error:
-            raise SocketError(f"socket_path cannot be probed ({error.strerror})") from error
+            reason = "timed out" if isinstance(error, TimeoutError) else error.strerror
+            raise SocketError(f"socket_path cannot be probed ({reason})") from error
         else:
             raise SocketError("another process is listening on socket_path")
         finally:
@@ -114,18 +120,45 @@ def bind(server: grpc.aio.Server, path: str) -> None:
 
     The umask belongs to the whole process: call this at start, before other threads
     create files. It is restored before this returns, whatever happens. The created
-    file is then verified.
+    file is then verified; if the check fails, the socket just created is removed
+    (only while it is still the file that was created) before the error is raised.
     """
     previous = os.umask(SOCKET_UMASK)
     try:
-        bound = server.add_insecure_port("unix:" + path)
-    except RuntimeError as error:  # grpc reports a failed bind this way
-        raise SocketError("the socket cannot be bound") from error
+        bound = server.add_insecure_port(_address(path))
+    except RuntimeError:  # grpc reports a failed bind this way; its text names the path
+        raise SocketError("the socket cannot be bound") from None
     finally:
         os.umask(previous)
     if bound == 0:
         raise SocketError("the socket cannot be bound")
-    verify_socket(path)
+    try:
+        created = os.lstat(path)
+    except OSError:
+        created = None  # verify_socket reports it
+    try:
+        verify_socket(path)
+    except SocketError:
+        _remove_if_same(path, created)
+        raise
+
+
+def _address(path: str) -> str:
+    """The address grpc is given. grpc reads `unix:` addresses as URIs and percent-decodes
+    them, so a literal `%` is escaped to bind the exact configured path."""
+    return "unix:" + path.replace("%", "%25")
+
+
+def _remove_if_same(path: str, created: os.stat_result | None) -> None:
+    """Removes the socket at `path` only if it is still the file `created` describes."""
+    if created is None:
+        return
+    try:
+        now = os.lstat(path)
+        if stat.S_ISSOCK(now.st_mode) and (now.st_dev, now.st_ino) == (created.st_dev, created.st_ino):
+            os.unlink(path)
+    except OSError:
+        pass
 
 
 def remove_socket(path: str) -> None:

@@ -343,39 +343,24 @@ def test_the_bound_socket_answers_with_this_users_credentials(directory: str) ->
     assert stat.S_IMODE(os.lstat(path).st_mode) == 0o660
 
 
-def real_bind(path: str) -> None:
-    """Binds a real server at `path` and stops it again."""
+def real_bind(path: str) -> list[str]:
+    """Binds a real server at `path`, stops it again and returns what the directory held while it was bound."""
 
-    async def run() -> None:
+    async def run() -> list[str]:
         server = grpc.aio.server()
         uds.bind(server, path)
+        names = os.listdir(os.path.dirname(path))
         await server.start()
         await server.stop(None)
+        return names
 
-    asyncio.run(run())
+    return asyncio.run(run())
 
 
 @pytest.mark.parametrize("name", ["p%41.sock", "p%.sock", "p%2541.sock", "a b.sock", "a#b.sock", "a?b.sock", "%%.sock"])
 def test_bind_creates_the_exact_path_even_with_characters_a_uri_treats_specially(directory: str, name: str) -> None:
     path = os.path.join(directory, name)
-    real_bind(path)
-    assert os.listdir(directory) == [name]  # grpc stop removes its socket; only the exact name may ever exist
-    uds.prepare_socket_path(path)
-
-
-@pytest.mark.parametrize("name", ["p%41.sock", "p%.sock"])
-def test_bind_verifies_and_leaves_the_exact_path_with_a_percent(directory: str, name: str) -> None:
-    path = os.path.join(directory, name)
-
-    async def run() -> list[str]:
-        server = grpc.aio.server()
-        uds.bind(server, path)
-        names = os.listdir(directory)
-        await server.start()
-        await server.stop(None)
-        return names
-
-    assert asyncio.run(run()) == [name]
+    assert real_bind(path) == [name]  # only the exact name may exist
 
 
 def test_a_live_server_behind_a_path_with_a_percent_is_not_taken_over(directory: str) -> None:
@@ -420,8 +405,7 @@ def test_a_path_of_the_configured_maximum_of_100_bytes_binds(directory: str) -> 
     name = "a" * (100 - len(directory) - 1)
     path = os.path.join(directory, name)
     assert len(path.encode()) == 100
-    real_bind(path)
-    assert os.listdir(directory) == [name]
+    assert real_bind(path) == [name]
 
 
 def test_a_failed_check_after_a_bind_removes_the_socket_that_was_just_created(
@@ -504,7 +488,6 @@ def test_a_socket_swapped_for_another_between_the_probe_and_the_removal_is_left_
 ) -> None:
     path = os.path.join(directory, "a.sock")
     stale_socket(path)
-    before = os.lstat(path).st_ino
 
     def swap(_address) -> None:  # type: ignore[no-untyped-def]
         os.unlink(path)
@@ -514,7 +497,6 @@ def test_a_socket_swapped_for_another_between_the_probe_and_the_removal_is_left_
     with pytest.raises(uds.SocketError, match="changed while it was checked"):
         uds.prepare_socket_path(path)
     assert os.path.exists(path)
-    del before
 
 
 def test_a_socket_replaced_by_a_file_between_the_probe_and_the_removal_is_left_alone(

@@ -192,10 +192,10 @@ async def serve(
     server = new_server(config)
     rpc.add_PluginServiceServicer_to_server(PluginServicer(plugins, config), server)
     uds.bind(server, config.socket_path)
-    await server.start()
-    log.info("listening plugins=%d", len(plugins))
-    on_ready()
     try:
+        await server.start()
+        log.info("listening plugins=%d", len(plugins))
+        on_ready()
         await stop.wait()
     finally:
         await server.stop(DRAIN_SECONDS)

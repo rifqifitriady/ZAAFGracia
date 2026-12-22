@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import stat
 import time
 
@@ -18,7 +19,7 @@ from gateway_plugin_server.proto.gateway.plugin.v1 import plugin_pb2 as pb
 from gateway_plugin_server import server as server_module
 from gateway_plugin_server.server import PROTOCOL_VERSION, serve
 
-from helpers import execute_request, make_plugin, run, running
+from helpers import execute_request, make_plugin, run, running, socket_dir
 
 
 def code_of(error: grpc.aio.AioRpcError) -> grpc.StatusCode:
@@ -346,5 +347,47 @@ def test_a_config_nested_as_deep_as_the_gateway_allows_is_served() -> None:
         for _ in range(126):
             node = node["a"]
         assert node == 1
+
+    run(scenario())
+
+
+def test_a_failure_after_the_bind_still_stops_the_server_and_removes_the_socket() -> None:
+    @before_upstream
+    async def handler(request: Request) -> Continue:
+        return Continue()
+
+    def refuse() -> None:
+        raise RuntimeError("not ready")
+
+    async def scenario() -> None:
+        directory = socket_dir()
+        try:
+            config = ServerConfig(os.path.join(directory, "p.sock"), "/unused")
+            with pytest.raises(RuntimeError, match="not ready"):
+                await serve(config, {"demo": make_plugin(handler)}, asyncio.Event(), refuse)
+            assert not os.path.exists(config.socket_path)
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    run(scenario())
+
+
+def test_the_server_serves_again_on_the_same_path_after_a_stop() -> None:
+    @before_upstream
+    async def handler(request: Request) -> Continue:
+        return Continue()
+
+    async def scenario() -> None:
+        directory = socket_dir()
+        try:
+            config = ServerConfig(os.path.join(directory, "p.sock"), "/unused")
+            for _ in range(2):
+                stop, ready = asyncio.Event(), asyncio.Event()
+                task = asyncio.create_task(serve(config, {"demo": make_plugin(handler)}, stop, ready.set))
+                await asyncio.wait_for(ready.wait(), 10)
+                stop.set()
+                await asyncio.wait_for(task, 10)
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
 
     run(scenario())
