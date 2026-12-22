@@ -152,8 +152,8 @@ def test_a_synchronous_handler_is_refused_at_load(tmp_path: Path) -> None:
     [
         ("x = 1\n", "exactly one"),
         (CODE + CODE.replace("handle", "handle2"), "exactly one"),
-        ("raise RuntimeError('boom')\n", r"failed to load \(RuntimeError: boom\)"),
-        ("def broken(:\n", r"failed to load \(SyntaxError"),
+        ("raise RuntimeError('boom')\n", r"failed to load \(RuntimeError at line 1\)"),
+        ("def broken(:\n", r"failed to load \(SyntaxError: .+ at line 1\)"),
         ("import sys\nsys.exit(3)\n", r"failed to load \(SystemExit"),
     ],
 )
@@ -252,12 +252,45 @@ def test_a_manifest_that_is_too_large_is_refused(tmp_path: Path) -> None:
         load_plugin(str(tmp_path), "demo")
 
 
-def test_what_a_plugin_says_when_it_fails_is_short_and_on_one_line(tmp_path: Path) -> None:
-    make(tmp_path, code="raise RuntimeError('a' * 1000 + '\\nsecond line')\n")
-    with pytest.raises(PluginLoadError, match=r"failed to load \(RuntimeError: a+") as error:
+MARKER = "SECRET-MARKER-9f3a"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        f"raise RuntimeError('{MARKER}' * 100 + '\\nsecond line')\n",
+        f"raise KeyError('{MARKER}')\n",
+        f"value = '{MARKER}'\nint(value)\n",
+        f"class Leaky(Exception):\n    pass\nraise Leaky('{MARKER}')\n",
+        f"raise SystemExit('{MARKER}')\n",
+        f"raise ImportError('{MARKER}')\n",
+    ],
+)
+def test_the_text_a_plugin_puts_in_its_exception_never_reaches_the_load_error(tmp_path: Path, code: str) -> None:
+    make(tmp_path, code="\n" + code)
+    with pytest.raises(PluginLoadError, match=r"failed to load \(\w+( at line \d+)?\)|failed to load \(ImportError") as error:
         load_plugin(str(tmp_path), "demo")
-    assert len(str(error.value)) < 400
-    assert "\n" not in str(error.value)
+    assert MARKER not in str(error.value) and MARKER not in error.value.reason
+    assert len(str(error.value)) < 400 and "\n" not in str(error.value)
+
+
+def test_a_failure_names_the_exception_class_and_the_line_in_plugin_py(tmp_path: Path) -> None:
+    make(tmp_path, code="import os\n\n\nraise ValueError('x')\n")
+    with pytest.raises(PluginLoadError, match=r"failed to load \(ValueError at line 4\)"):
+        load_plugin(str(tmp_path), "demo")
+
+
+def test_a_missing_module_is_named_because_the_interpreter_wrote_that_text(tmp_path: Path) -> None:
+    make(tmp_path, code="import os\nimport not_installed_anywhere_xyz\n")
+    with pytest.raises(PluginLoadError, match=r"failed to load \(ModuleNotFoundError: not_installed_anywhere_xyz at line 2\)"):
+        load_plugin(str(tmp_path), "demo")
+
+
+def test_a_syntax_error_keeps_the_interpreters_message_and_line_but_no_source(tmp_path: Path) -> None:
+    make(tmp_path, code="x = 1\nvalue = 'TOPSECRETTEXT' $\n")
+    with pytest.raises(PluginLoadError, match=r"failed to load \(SyntaxError: .+ at line 2\)") as error:
+        load_plugin(str(tmp_path), "demo")
+    assert "TOPSECRETTEXT" not in str(error.value)
 
 
 def test_the_source_is_not_part_of_a_syntax_error(tmp_path: Path) -> None:
@@ -384,7 +417,7 @@ def test_a_module_value_that_fails_when_inspected_is_a_load_error(tmp_path: Path
         "hostile = Hostile()\n"
     ) + CODE
     make(tmp_path, code=code)
-    with pytest.raises(PluginLoadError, match=r"cannot be inspected \(RuntimeError") as error:
+    with pytest.raises(PluginLoadError, match=r"cannot be inspected \(RuntimeError\)") as error:
         load_plugin(str(tmp_path), "demo")
     assert len(str(error.value)) < 400
     assert "_gateway_plugin__demo" not in sys.modules

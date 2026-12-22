@@ -163,6 +163,18 @@ def test_a_plugin_that_fails_at_import_exits_78_with_one_short_line_and_no_trace
     assert len(failures) == 1 and len(failures[0]) < 500
 
 
+def test_what_a_plugin_reads_and_fails_on_at_import_never_reaches_the_log(layout) -> None:
+    base, config = layout
+    (Path(base) / "plugins" / "demo" / "plugin.py").write_text(
+        f"value = open({str(config)!r}).read()\nint(value)\n"
+    )
+    with start(config, "--check") as process:
+        out, err = process.communicate(timeout=60)
+        assert process.returncode == 78 and out == ""
+        assert "socket_path" not in err and "plugins" not in err.split("plugin_error", 1)[1]
+        assert "ValueError at line 2" in err
+
+
 def test_a_plugin_tree_others_can_write_exits_78_and_says_what_the_ownership_rule_is(layout) -> None:
     base, config = layout
     os.chmod(Path(base) / "plugins" / "demo", 0o775)

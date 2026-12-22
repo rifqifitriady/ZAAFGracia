@@ -26,10 +26,11 @@ import os
 import re
 import stat
 import sys
+import traceback
 import types
 from dataclasses import dataclass
 
-from gateway_plugin_sdk.hook import BEFORE_UPSTREAM, Handler, hook_of, is_async_handler
+from gateway_plugin_sdk.hook import BEFORE_UPSTREAM, Handler, HandlerError, hook_of, is_async_handler
 
 from .manifest import MAX_MANIFEST_BYTES, Manifest, ManifestError, parse_manifest
 
@@ -137,19 +138,40 @@ def _handler_of(module: types.ModuleType) -> Handler | int:
     return found[0] if len(found) == 1 else len(found)
 
 
+def _describe(error: BaseException, path: str) -> str:
+    """What the load error says about a plugin's own exception: its class and the line in
+    plugin.py, never the message (plugin code may build it from a file it just read, as
+    `server.describe_failure` assumes too). The text stays only where the interpreter wrote it
+    and no plugin data can be in it: the module name of an ImportError, the message and
+    line of a SyntaxError and the fixed message of the SDK's own `HandlerError`."""
+    kind = _text(type(error).__name__, 64)
+    if isinstance(error, SyntaxError):
+        return f"{kind}: {_text(error.msg)} at line {error.lineno}"
+    if isinstance(error, HandlerError):
+        return f"{kind}: {_text(error)}"
+    line = None
+    for frame, number in traceback.walk_tb(error.__traceback__):
+        if frame.f_code.co_filename == path:
+            line = number  # the innermost frame inside plugin.py
+    where = f" at line {line}" if line is not None else ""
+    if isinstance(error, ImportError) and isinstance(error.name, str):
+        return f"{kind}: {_text(error.name, 100)}{where}"
+    return f"{kind}{where}"
+
+
 def _run(source: bytes, path: str, module: types.ModuleType, plugin: str) -> Handler:
     """Runs the plugin's code and picks its handler. Every ordinary failure, a
-    cancellation and `SystemExit` included, is a load error with a bounded text; an
-    interrupt of the process (`KeyboardInterrupt`) passes."""
+    cancellation and `SystemExit` included, is a load error that names the exception class
+    and the line, not its message; an interrupt of the process (`KeyboardInterrupt`) passes."""
     try:
         # dont_inherit: this module's `from __future__` flags are not the plugin's.
         exec(compile(source, path, "exec", dont_inherit=True), module.__dict__)  # trusted administrator code
     except (Exception, SystemExit, asyncio.CancelledError) as error:
-        raise PluginLoadError(plugin, f"plugin.py failed to load ({type(error).__name__}: {_text(error)})") from None
+        raise PluginLoadError(plugin, f"plugin.py failed to load ({_describe(error, path)})") from None
     try:
         handler = _handler_of(module)
     except (Exception, asyncio.CancelledError) as error:
-        raise PluginLoadError(plugin, f"plugin.py cannot be inspected ({type(error).__name__}: {_text(error)})") from None
+        raise PluginLoadError(plugin, f"plugin.py cannot be inspected ({_text(type(error).__name__, 64)})") from None
     if isinstance(handler, int):
         raise PluginLoadError(plugin, f"plugin.py must define exactly one @before_upstream handler (found {handler})")
     if not is_async_handler(handler):

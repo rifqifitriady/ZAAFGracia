@@ -15,6 +15,11 @@ Handler = Callable[[Request], Awaitable[Continue | Reject]]
 H = TypeVar("H", bound=Handler)
 
 
+class HandlerError(TypeError):
+    """The decorator refused a handler. Its message is fixed text that names no plugin data,
+    so the server may show it when it reports why a plugin failed to load."""
+
+
 def is_async_handler(handler: object) -> bool:
     """Whether `handler` is a coroutine function, or an object whose class defines `async def __call__`."""
     if inspect.iscoroutinefunction(handler):
@@ -39,16 +44,16 @@ def before_upstream(handler: H) -> H:
     no blocking I/O, no long CPU loop: the watchdog restarts a server whose
     loop stalls) and it must not swallow `asyncio.CancelledError`, which is how
     the gateway stops a call that passed its deadline. Anything synchronous, or
-    that cannot carry the mark, raises `TypeError`.
+    that cannot carry the mark, raises `HandlerError` (a `TypeError`).
     """
     if not is_async_handler(handler):
-        raise TypeError("a before_upstream handler must be an `async def` function, method or callable object")
+        raise HandlerError("a before_upstream handler must be an `async def` function, method or callable object")
     # A bound method forwards attribute reads to its function but takes no writes.
     target = getattr(handler, "__func__", handler) if inspect.ismethod(handler) else handler
     try:
         setattr(target, HOOK_ATTRIBUTE, BEFORE_UPSTREAM)
     except (AttributeError, TypeError) as error:
-        raise TypeError("this async handler cannot carry the before_upstream mark; use a plain `async def` function") from error
+        raise HandlerError("this async handler cannot carry the before_upstream mark; use a plain `async def` function") from error
     return handler
 
 
