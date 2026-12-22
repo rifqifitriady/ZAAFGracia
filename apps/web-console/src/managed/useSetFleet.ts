@@ -40,7 +40,7 @@ const sameSnapshot = (a: NodesResponse, b: NodesResponse) =>
  * nodes read so far come back, also with `next_after` still set. In both cases `deriveFleetState` cannot
  * confirm that every node runs the target, so the badge says Unknown. A failed page rejects the whole read.
  */
-async function loadAllNodes(first: NodesResponse, readPage: (after: string) => Promise<NodesResponse>): Promise<NodesResponse> {
+export async function loadAllNodes(first: NodesResponse, readPage: (after: string) => Promise<NodesResponse>): Promise<NodesResponse> {
   if (first.next_after === null) return first;
   const items: FleetNode[] = [...first.items];
   const seen = new Set(items.map((node) => node.node_id));

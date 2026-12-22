@@ -60,4 +60,19 @@ export const publishStrings = {
   outcomeUnknown: 'The console did not get a clear answer, so it cannot say whether this was published. It will read the revisions to find out. Do not publish again until it has.',
   /** 412 `version_conflict` on a publish: the draft moved after it was reviewed (the save wording does not fit). */
   draftChangedAfterReview: 'The draft changed after you reviewed it. Review it again before you publish.',
+  review: {
+    gate: {
+      loading: 'Reading the draft, the current revision and the nodes…',
+      stale: 'The page could not refresh from the control plane. Publishing is paused until it can.',
+      moved: (generation: number) => `A newer revision (generation ${generation}) was published. Refresh the review, then publish again.`,
+      draft_empty: 'The draft is empty. Edit and save it first.',
+      conflict: 'The draft changed elsewhere. Resolve the conflict first.',
+      save_failed: 'The last save failed. Retry saving first.',
+      unsaved: 'The draft has changes that are not saved yet. Publishing waits for the save.',
+      no_changes: (generation: number) => `The draft equals generation ${generation}. There is nothing to publish.`,
+      not_validated: 'This draft has not been validated by the control plane yet. Validate it first.',
+      invalid: (errors: number) => `The control plane found ${errors} ${errors === 1 ? 'error' : 'errors'} in this draft. Fix ${errors === 1 ? 'it' : 'them'} first.`,
+      publishing: 'A publish is in progress.',
+    },
+  },
 } as const;
