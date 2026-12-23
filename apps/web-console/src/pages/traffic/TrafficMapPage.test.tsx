@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { loadExampleConfig } from '../../draft/example';
+import { loadDemoConfig, loadExampleConfig } from '../../draft/example';
 import { fakeApi, liveTraffic } from '../../test/fakeApi';
 import { renderApp } from '../../test/renderApp';
 import { renderWithDraft } from '../../test/renderWithDraft';
@@ -78,6 +78,36 @@ describe('Traffic map', () => {
     expect(within(list).getByText('Listener gone (not in the draft)')).toBeInTheDocument();
     expect(within(list).getByRole('link', { name: 'legacy' })).toHaveAttribute('href', '/routes/legacy');
     expect(within(list).getByText('Not used by any route')).toBeInTheDocument();
+  });
+
+  it('names Lua and Python plugins in the pipeline, and counts several of one kind', () => {
+    const draft = loadDemoConfig();
+    renderWithDraft(<TrafficMapPage />, draft);
+    const list = screen.getByRole('region', { name: 'Topology as a list' });
+    expect(within(list).getByText('Pipeline: JWT (shop-jwt) → Rate limit (per-user-strict) → Python (py-tier)')).toBeInTheDocument();
+    expect(
+      within(list).getByText('Pipeline: JWT (partner-jwt) → Rate limit (per-user-partner) → Lua (lua-partner-tag) → Python (py-partner-tier)'),
+    ).toBeInTheDocument();
+    const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
+    expect(within(diagram).getAllByText('Python').length).toBeGreaterThanOrEqual(3);
+    expect(within(diagram).getAllByText('Lua').length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('draws the demonstration configuration: every route and upstream with a link, every listener in the list', () => {
+    const draft = loadDemoConfig();
+    renderWithDraft(<TrafficMapPage />, draft);
+    const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
+    for (const route of draft.spec.routes) {
+      expect(within(diagram).getByRole('link', { name: `Route ${route.id}` })).toHaveAttribute('href', `/routes/${route.id}`);
+    }
+    for (const backend of draft.spec.backends) {
+      expect(within(diagram).getByRole('link', { name: `Service ${backend.id}` })).toHaveAttribute('href', `/upstreams/${backend.id}/edit`);
+    }
+    const list = screen.getByRole('region', { name: 'Topology as a list' });
+    for (const listener of draft.spec.listeners) expect(within(list).getByText(listener.id)).toBeInTheDocument();
+    // The listeners without a route are still drawn, and the unused upstream says so.
+    expect(within(list).getAllByText('Not used by any route')).toHaveLength(1);
+    expect(diagram).toHaveAttribute('tabindex', '0');
   });
 
   it('keeps planned capabilities out of the diagram, in a collapsed legend', () => {

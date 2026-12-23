@@ -48,6 +48,8 @@
 .scroller {
   --zoom: 1;
   --controls-room: 56px;
+  /* A map with many upstreams is taller than the screen: it scrolls inside its card instead of pushing the page down. */
+  --map-max-height: max(520px, 78vh);
   display: flex;
   overflow: auto;
   padding-bottom: var(--controls-room);

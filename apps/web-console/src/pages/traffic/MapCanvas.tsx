@@ -29,6 +29,12 @@ const MIN_WIDTH = 900;
 const DRAG_SLOP = 4;
 const ANNOUNCE_DELAY_MS = 300;
 
+/** The scroll position that puts the gateway node, the middle of the map, at the vertical centre of the viewport. */
+function topCentredOnGateway(layout: Layout, baseWidth: number, zoom: number, viewportHeight: number): number {
+  const unit = (baseWidth / layout.width) * zoom;
+  return Math.max(0, (layout.gateway.y + layout.gateway.h / 2) * unit - viewportHeight / 2);
+}
+
 const clampZoom = (zoom: number) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(zoom * 100) / 100));
 const stepUp = (zoom: number) => STEPS.find((s) => s > zoom + 0.001) ?? MAX_ZOOM;
 const stepDown = (zoom: number) => [...STEPS].reverse().find((s) => s < zoom - 0.001) ?? MIN_ZOOM;
@@ -72,6 +78,8 @@ export function MapCanvas({ layout }: { layout: Layout }) {
   const [zoom, setZoom] = useState(1);
   const [box, setBox] = useState<Box | null>(null);
   const [dragging, setDragging] = useState(false);
+  const centred = useRef(false);
+  const recentre = useRef(false);
   const [announced, setAnnounced] = useState(() => t.zoom.level(100));
   const hintId = useId();
   const percent = Math.round(zoom * 100);
@@ -95,18 +103,32 @@ export function MapCanvas({ layout }: { layout: Layout }) {
     return () => observer.disconnect();
   }, []);
 
+  // A drawing taller than the viewport (many upstreams) starts scrolled to the gateway, the middle of the map,
+  // not to its empty top corner. Once, when the viewport is first measured.
+  useLayoutEffect(() => {
+    const el = viewport.current;
+    if (!el || !box || centred.current) return;
+    centred.current = true;
+    el.scrollTop = topCentredOnGateway(layout, baseWidth, 1, el.clientHeight);
+  }, [box, layout, baseWidth]);
+
   // After a zoom, scroll so the anchored point of the drawing is back under the pointer (or centre).
   useLayoutEffect(() => {
     const el = viewport.current;
     const at = anchor.current;
     anchor.current = null;
+    if (el && recentre.current) {
+      recentre.current = false;
+      el.scrollLeft = 0;
+      el.scrollTop = topCentredOnGateway(layout, baseWidth, zoom, el.clientHeight);
+    }
     const svg = el?.querySelector('svg');
     if (!el || !at || !svg) return;
     const view = el.getBoundingClientRect();
     const drawing = svg.getBoundingClientRect();
     el.scrollLeft += drawing.left - view.left + at.u * drawing.width - at.px;
     el.scrollTop += drawing.top - view.top + at.v * drawing.height - at.py;
-  }, [zoom]);
+  }, [zoom, layout, baseWidth]);
 
   // Announce the level politely once it settles, not on every wheel tick.
   useEffect(() => {
@@ -139,12 +161,8 @@ export function MapCanvas({ layout }: { layout: Layout }) {
   const zoomOut = () => zoomWith(stepDown);
   const reset = () => {
     anchor.current = null;
+    recentre.current = true;
     setZoom(1);
-    const el = viewport.current;
-    if (el) {
-      el.scrollLeft = 0;
-      el.scrollTop = 0;
-    }
   };
 
   // Ctrl + wheel (a trackpad pinch arrives as one too) zooms; it needs a non-passive listener to stop
@@ -227,8 +245,9 @@ export function MapCanvas({ layout }: { layout: Layout }) {
 
   const style = box
     ? ({
-        // The drawing's height at 100%, the strip for the zoom controls, and a horizontal scroll bar if any.
-        height: `calc(${baseHeight + box.scrollbar}px + var(--controls-room))`,
+        // The drawing's height at 100%, the strip for the zoom controls, and a horizontal scroll bar if any;
+        // never taller than --map-max-height, so a map with many upstreams scrolls inside its card.
+        height: `min(calc(${baseHeight + box.scrollbar}px + var(--controls-room)), var(--map-max-height))`,
         '--zoom': zoom,
         '--scrollbar': `${box.scrollbar}px`,
       } as CSSProperties)

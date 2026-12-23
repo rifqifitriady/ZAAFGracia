@@ -58,6 +58,28 @@ describe('buildTopology', () => {
     ]);
   });
 
+  it('puts a Python plugin in its own pipeline step, keeping the order the route lists its plugins in', () => {
+    const config = trafficFixture();
+    config.spec.plugins.push(
+      { id: 'enrich', kind: 'python', server: 'enrich', plugin: 'tier', config: {}, owned_headers: ['x-tier'] },
+      { id: 'tag', bundle: 'add-header', config: {} },
+    );
+    const orders = config.spec.routes.find((r) => r.id === 'orders')!;
+    orders.plugin_ids = ['add-header', 'tag', 'enrich'];
+    expect(buildTopology(config).routes.find((r) => r.id === 'orders')!.pipeline.slice(2)).toEqual([
+      { kind: 'lua', ids: ['add-header', 'tag'] },
+      { kind: 'python', ids: ['enrich'] },
+    ]);
+    orders.plugin_ids = ['enrich', 'add-header'];
+    expect(buildTopology(config).routes.find((r) => r.id === 'orders')!.pipeline.slice(2)).toEqual([
+      { kind: 'python', ids: ['enrich'] },
+      { kind: 'lua', ids: ['add-header'] },
+    ]);
+    // A plugin the draft does not define is shown as Lua, like the gateway's default kind.
+    orders.plugin_ids = ['unknown'];
+    expect(buildTopology(config).routes.find((r) => r.id === 'orders')!.pipeline.slice(2)).toEqual([{ kind: 'lua', ids: ['unknown'] }]);
+  });
+
   it('computes weight shares and keeps unknown listeners visible', () => {
     const { routes } = buildTopology(trafficFixture());
     expect(routes.find((r) => r.id === 'orders')!.backends).toEqual([
