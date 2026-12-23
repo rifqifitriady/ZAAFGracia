@@ -1,7 +1,7 @@
 import { cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createMemoryRouter, RouterProvider } from 'react-router';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { GatewayConfig } from '../../contract/native-config';
 import { DraftProvider } from '../../draft/DraftProvider';
 import { loadDemoConfig } from '../../draft/demo';
@@ -39,7 +39,7 @@ describe('API Gateway detail', () => {
     expect(within(about).getByText('Log level').nextSibling).toHaveTextContent('info');
   });
 
-  it('lists many listeners one per line, on the whole row, and keeps one listener as it was', async () => {
+  it('lists many listeners one per line on the whole row, and one listener as a single item in its own cell', async () => {
     const draft = loadDemoConfig();
     renderDetail(draft);
     const about = await screen.findByRole('region', { name: 'About this gateway' });
@@ -49,11 +49,27 @@ describe('API Gateway detail', () => {
     expect(items[0]).toHaveTextContent('edge-http 0.0.0.0:8080');
     expect(items.at(-1)).toHaveTextContent('dev-http 127.0.0.1:8090');
     expect(fact.className).toContain('factWide');
-    // A single listener is plain text in its own cell, not a list.
+    // A single listener is a list of one, in its own cell, not on the whole row.
     cleanup();
     renderApp('/gateways/api-gateway/standalone-demo');
     const single = within(await screen.findByRole('region', { name: 'About this gateway' })).getByText('Listeners').parentElement!;
+    expect(within(single).getAllByRole('listitem')).toHaveLength(1);
     expect(single.className).not.toContain('factWide');
+  });
+
+  it('shows two listeners that share an ID, as the draft allows while it is being edited, without a key warning', async () => {
+    const draft = loadExampleConfig();
+    draft.spec.listeners = [
+      { ...draft.spec.listeners[0], id: 'web', address: '0.0.0.0:8080' },
+      { ...draft.spec.listeners[0], id: 'web', address: '0.0.0.0:8081' },
+    ];
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    renderDetail(draft);
+    const about = await screen.findByRole('region', { name: 'About this gateway' });
+    const items = within(within(about).getByText('Listeners').parentElement!).getAllByRole('listitem');
+    expect(items.map((item) => item.textContent)).toEqual(['web 0.0.0.0:8080', 'web 0.0.0.0:8081']);
+    expect(errors.mock.calls.filter((call) => String(call[0]).includes('same key'))).toEqual([]);
+    errors.mockRestore();
   });
 
   it('shows the 8 plugins of the demonstration configuration with their kind and the routes that use them', async () => {

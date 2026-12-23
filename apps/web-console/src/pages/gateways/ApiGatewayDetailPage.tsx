@@ -199,7 +199,7 @@ export function ApiGatewayDetailPage() {
   }
 
   const name = draft.metadata.name.trim() === '' ? strings.gatewaysMenu.api.unnamed : draft.metadata.name;
-  const listeners = draft.spec.listeners.map((l) => strings.gateways.listener(l.id, l.address));
+  const listeners = draft.spec.listeners.map((l, index) => ({ key: `${index}:${l.id}`, text: strings.gateways.listener(l.id, l.address) }));
   return (
     <>
       <Breadcrumbs current={name} />
@@ -226,7 +226,7 @@ export function ApiGatewayDetailPage() {
             ) : (
               <ul className={styles.listenerList}>
                 {listeners.map((listener) => (
-                  <li key={listener}>{listener}</li>
+                  <li key={listener.key}>{listener.text}</li>
                 ))}
               </ul>
             )}
