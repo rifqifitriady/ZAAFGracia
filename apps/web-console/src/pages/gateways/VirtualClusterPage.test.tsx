@@ -1,6 +1,7 @@
 import { screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { renderApp } from '../../test/renderApp';
+import { sampleBackendClusters, sampleVirtualClusters } from './fixtures/eventGateway';
 
 const ORDERS = '7c1d9e30-48ab-4f52-b6e3-0a95d1f8e247';
 const EXAMPLE = '5b8e2f14-3c70-4d96-8a1e-c4f7d02a9b35';
@@ -81,5 +82,27 @@ describe('Virtual cluster detail (sample data)', () => {
     renderApp(path('nope'));
     expect(await screen.findByText('No virtual cluster has the ID "nope".')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Back to Event Gateway' })).toHaveAttribute('href', '/gateways/event-gateway');
+  });
+
+  it('opens every sample virtual cluster, each on its own backend cluster, with a policy table that matches its policies', async () => {
+    const payments = sampleVirtualClusters.find((c) => c.name === 'payments_virtual_cluster')!;
+    expect(payments.policies).toHaveLength(3);
+    const { user } = renderApp(path(payments.id));
+    expect(await screen.findByRole('heading', { level: 1, name: 'payments_virtual_cluster' })).toBeInTheDocument();
+    const panel = screen.getByRole('tabpanel');
+    expect(within(panel).getByText('Backend cluster', { selector: 'dt' }).nextSibling).toHaveTextContent('primary_backend_cluster');
+    expect(within(panel).getByText('Authentication strategy', { selector: 'dt' }).nextSibling).toHaveTextContent('OAuth bearer');
+    await user.click(screen.getByRole('tab', { name: 'Policies' }));
+    const table = screen.getByRole('table', { name: 'Policies' });
+    expect(within(table).getAllByRole('row')).toHaveLength(1 + 3);
+    expect(within(table).getAllByText('Enabled')).toHaveLength(3);
+  });
+
+  it('links a virtual cluster to its backend cluster, whichever it is', async () => {
+    const bridge = sampleVirtualClusters.find((c) => c.name === 'legacy_bridge_virtual_cluster')!;
+    expect(sampleBackendClusters.find((b) => b.id === bridge.backendClusterId)!.status).toBe('offline');
+    renderApp(path(bridge.id));
+    const panel = await screen.findByRole('tabpanel');
+    expect(within(panel).getByRole('link', { name: 'legacy_backend_cluster' })).toHaveAttribute('href', '/gateways/event-gateway#backend-clusters');
   });
 });

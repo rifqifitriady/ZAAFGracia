@@ -33,26 +33,30 @@ describe('Networks page (sample data)', () => {
     expect(within(first).getByRole('rowheader')).toHaveTextContent('Ready');
     expect(within(first).getByText('10.0.0.0/16')).toBeInTheDocument();
     expect(within(first).getByText('No transit gateway')).toBeInTheDocument();
-    expect(within(screen.getByRole('main')).getByRole('status')).toHaveTextContent('Showing 6 of 6 networks');
+    expect(within(screen.getByRole('main')).getByRole('status')).toHaveTextContent('Showing 24 of 24 networks');
   });
 
   it('filters by state with the segmented control, with counts', async () => {
     const { user } = renderApp('/gateways/networks');
-    expect(await screen.findByRole('radio', { name: /^All 6/ })).toBeChecked();
-    await user.click(screen.getByRole('radio', { name: /^Ready 3/ }));
-    expect(rowNames()).toEqual(['default', 'payments-eu', 'analytics-au']);
-    await user.click(screen.getByRole('radio', { name: /^Terminating 1/ }));
-    expect(rowNames()).toEqual(['legacy-sg']);
-    expect(within(screen.getByRole('main')).getByRole('status')).toHaveTextContent('Showing 1 of 6 networks');
+    expect(await screen.findByRole('radio', { name: /^All 24/ })).toBeChecked();
+    await user.click(screen.getByRole('radio', { name: /^Ready 15/ }));
+    expect(rowNames()).toHaveLength(15);
+    expect(rowNames().slice(0, 3)).toEqual(['default', 'payments-eu', 'analytics-au']);
+    expect(rowNames()).not.toContain('legacy-sg');
+    await user.click(screen.getByRole('radio', { name: /^Initializing 6/ }));
+    expect(rowNames()).toEqual(['staging-us', 'sandbox', 'canary-eu', 'canary-us', 'perf-lab', 'dr-osaka']);
+    await user.click(screen.getByRole('radio', { name: /^Terminating 3/ }));
+    expect(rowNames()).toEqual(['legacy-sg', 'old-staging', 'poc-london']);
+    expect(within(screen.getByRole('main')).getByRole('status')).toHaveTextContent('Showing 3 of 24 networks');
   });
 
   it('filters by text, combines it with the state, and says so when nothing matches', async () => {
     const { user } = renderApp('/gateways/networks');
     const filter = await screen.findByRole('searchbox', { name: 'Filter networks' });
     await user.type(filter, 'europe');
-    expect(rowNames()).toEqual(['payments-eu', 'sandbox']);
+    expect(rowNames()).toEqual(['payments-eu', 'sandbox', 'edge-frankfurt', 'identity-eu', 'canary-eu', 'poc-london']);
     await user.click(screen.getByRole('radio', { name: /^Initializing/ }));
-    expect(rowNames()).toEqual(['sandbox']);
+    expect(rowNames()).toEqual(['sandbox', 'canary-eu']);
     await user.clear(filter);
     await user.type(filter, 'nothing-like-this');
     expect(screen.queryByRole('table')).toBeNull();
@@ -67,7 +71,8 @@ describe('Networks page (sample data)', () => {
     expect(rowNames()[0]).toBe('staging-us');
     await user.click(screen.getByRole('button', { name: 'Sort by Gateways' }));
     expect(screen.getByRole('columnheader', { name: /Gateways/ })).toHaveAttribute('aria-sort', 'descending');
-    expect(rowNames()[0]).toBe('analytics-au');
+    expect(rowNames()[0]).toBe('edge-virginia');
+    expect(rowNames()).toHaveLength(24);
     expect(screen.getByRole('columnheader', { name: /Region/ })).not.toHaveAttribute('aria-sort');
   });
 
