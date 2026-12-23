@@ -115,6 +115,14 @@ describe('PublishDialog', () => {
     expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
   });
 
+  it('says nothing about waiting when the wait time is zero', async () => {
+    const api = fakeManagedApi({ publish: async () => Promise.reject(new ApiError(503, 'set_busy', 't', { code: 'set_busy' }, 0)) }, 'publisher');
+    mount(api);
+    await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+    expect(await screen.findByText(/The control plane was busy/)).toBeInTheDocument();
+    expect(screen.queryByText(/asks you to wait/)).toBeNull();
+  });
+
   it('says nothing about waiting when the control plane gave no wait time', async () => {
     const api = fakeManagedApi({ publish: async () => Promise.reject(new ApiError(503, 'set_busy', 't', { code: 'set_busy' })) }, 'publisher');
     mount(api);
@@ -152,6 +160,13 @@ describe('PublishDialog', () => {
       vi.useRealTimers();
     });
 
+    // The sentence for the moment of checking must not appear once the check has finished.
+    function expectNoCheckingWording(alert: HTMLElement) {
+      expect(alert).not.toHaveTextContent('It will read the revisions');
+      expect(alert).not.toHaveTextContent('cannot say whether this was published');
+      expect(alert).not.toHaveTextContent('Do not publish again');
+    }
+
     async function publishWithFakeTimers() {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
@@ -170,7 +185,8 @@ describe('PublishDialog', () => {
       expect(alert).toHaveTextContent('No new generation was created.');
       expect(alert).toHaveTextContent('internal_error');
       expect(alert).toHaveTextContent('req-9');
-      expect(alert).toHaveTextContent(publishStrings.outcomeUnknown);
+      expect(alert).toHaveTextContent(publishStrings.publish.notCreatedProblem);
+      expectNoCheckingWording(alert);
       expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
       expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
       expect(lost.publish).toHaveBeenCalledTimes(1);
@@ -182,7 +198,8 @@ describe('PublishDialog', () => {
       await publishWithFakeTimers();
       const alert = await screen.findByRole('alert');
       expect(alert).toHaveTextContent('could not find out whether the revision was created');
-      expect(alert).toHaveTextContent(publishStrings.outcomeUnknown);
+      expect(alert).toHaveTextContent(publishStrings.publish.cannotTellProblem);
+      expectNoCheckingWording(alert);
       expect(alert).toHaveTextContent('internal_error');
       expect(alert).toHaveTextContent('req-9');
       expect(screen.getByRole('link', { name: 'Open the revisions' })).toBeInTheDocument();

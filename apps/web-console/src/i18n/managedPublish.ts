@@ -110,6 +110,9 @@ export const publishStrings = {
     notCreated: 'No new generation was created. The draft is as you left it. Review it and publish again if you still want to.',
     cannotTell: 'The console could not find out whether the revision was created. Open the revisions list and check before you publish again.',
     openRevisions: 'Open the revisions',
+    /** The problem line once the check of the revisions has finished: the checking-time sentence no longer applies. */
+    notCreatedProblem: 'The control plane did not give a clear answer to the publish request, and two reads of the revisions showed no new generation. Quote the code and request id below if you ask someone to check the audit log.',
+    cannotTellProblem: 'The control plane did not give a clear answer to the publish request, and the check of the revisions could not settle it. Quote the code and request id below if you ask someone to check the audit log.',
   },
   result: {
     title: (generation: number) => `Published as generation ${generation}`,

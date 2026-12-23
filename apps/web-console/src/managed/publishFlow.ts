@@ -1,5 +1,6 @@
 import type { ManagedApi } from './ManagedApi';
 import type { ProblemView } from './managedErrors';
+import { publishStrings } from '../i18n/managedPublish';
 import { classifyPublishFailure } from './publishFailure';
 import type { PublishedRevision, RevisionSummary } from './types';
 
@@ -45,8 +46,9 @@ const asPublished = (revision: RevisionSummary): PublishedRevision => ({ ...revi
 /**
  * An unknown outcome (spec section 9, last row). The control plane has no idempotency key, so nothing here ever
  * publishes again: it reads the newest revision, waits, reads it again, and only reports what the reads prove. The
- * problem of the lost answer (its text, code and request id) goes with the outcomes that settle nothing, so the page
- * can show the request id to whoever checks the audit log.
+ * code and request id of the lost answer go with the outcomes that settle nothing, under a text that is true once the
+ * check has finished (the checking-time sentence of `classifyPublishFailure` no longer is), so the page can show the
+ * request id to whoever checks the audit log.
  */
 async function reconcile(api: ManagedApi, target: PublishTarget, wait: (ms: number) => Promise<void>, problem: ProblemView): Promise<PublishOutcome> {
   try {
@@ -57,10 +59,10 @@ async function reconcile(api: ManagedApi, target: PublishTarget, wait: (ms: numb
     if (second && isOurs(second, target)) return { kind: 'published', revision: asPublished(second), recovered: true };
     const generationOf = (revision: RevisionSummary | null) => revision?.generation ?? 0;
     // Two reads that both show the generation the review started from: nothing was created (in those seconds).
-    if (generationOf(first) === target.generation && generationOf(second) === target.generation) return { kind: 'not_created', problem };
-    return { kind: 'cannot_tell', problem };
+    if (generationOf(first) === target.generation && generationOf(second) === target.generation) return { kind: 'not_created', problem: { ...problem, text: publishStrings.publish.notCreatedProblem } };
+    return { kind: 'cannot_tell', problem: { ...problem, text: publishStrings.publish.cannotTellProblem } };
   } catch {
-    return { kind: 'cannot_tell', problem };
+    return { kind: 'cannot_tell', problem: { ...problem, text: publishStrings.publish.cannotTellProblem } };
   }
 }
 
