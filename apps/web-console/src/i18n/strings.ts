@@ -408,6 +408,8 @@ export const strings = {
     resetConfirmTitle: 'Reset the draft to the base file?',
     resetConfirmBody: 'All changes in this draft will be lost. The base file itself is not changed.',
     checkingTitle: 'Opening the local console',
+    demoUnavailable: 'The small example is shown because the demo data could not be loaded.',
+    demoUnavailableDismiss: 'Dismiss',
     connecting: 'Checking the session and loading the draft…',
     failedTitle: 'The local console did not load',
     loadFailed: (message: string) => `The local console could not be loaded: ${message}`,
