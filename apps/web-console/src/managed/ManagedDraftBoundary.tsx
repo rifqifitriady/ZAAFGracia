@@ -7,13 +7,13 @@ import { AuthLayout } from '../local/AuthLayout';
 import authStyles from '../local/AuthPage.module.css';
 import { LocalSyncProvider, useLocalSync } from '../local/LocalSync';
 import { DraftSourceProvider } from './DraftSource';
-import { EmptyDraftPage } from './EmptyDraftPage';
 import { clearHeldDraft, holdDraft, readHeldDraft, type HoldResult } from './heldDraft';
 import { HeldDraftPrompt } from './HeldDraftPrompt';
 import type { ManagedSessionValue } from './ManagedContext';
 import { editableConfig, managedDraftApi } from './managedDraftApi';
+import { sameDocument } from './sameDocument';
 import { useBoundaryData } from './useBoundaryData';
-import { ProblemCard, Skeleton } from './ui';
+import { Skeleton } from './ui';
 
 type Holder = MutableRefObject<(() => HoldResult) | null>;
 
@@ -47,8 +47,6 @@ function HolderRegistrar({ holder: holderRef, subject, setId }: { holder: Holder
   return null;
 }
 
-const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-
 function EditorBoundary({ session, holder, children }: { session: ManagedSessionValue; holder: Holder; children: ReactNode }) {
   const set = session.set!;
   const load = useBoundaryData(session.api, set.id, true);
@@ -58,7 +56,7 @@ function EditorBoundary({ session, holder, children }: { session: ManagedSession
   const [chosen, setChosen] = useState<GatewayConfig | null>(null);
   const heldConfig = held ? editableConfig(held.draft) : null;
   // Offered only when it differs from what the control plane holds now; an identical or unusable entry is simply dropped.
-  const prompting = held !== null && heldConfig !== null && load.data !== null && !sameJson(held.draft, load.data.draft?.document);
+  const prompting = held !== null && heldConfig !== null && load.data !== null && !sameDocument(held.draft, load.data.draft?.document);
   useEffect(() => {
     if (load.data && held && !prompting && heldAnswer === null) clearHeldDraft();
   }, [load.data, held, prompting, heldAnswer]);
@@ -67,12 +65,9 @@ function EditorBoundary({ session, holder, children }: { session: ManagedSession
   const adapter = useMemo(() => managedDraftApi({ api: session.api, csrfToken: session.csrfToken, setId: set.id, base }), [session.api, session.csrfToken, set.id, base]);
 
   if (!load.data) {
+    // The shell stays: the page area says why there is no draft, and the read-only pages keep working.
     if (load.error !== null) {
-      return (
-        <Waiting>
-          <ProblemCard error={load.error} onRetry={() => void load.refresh()} />
-        </Waiting>
-      );
+      return <DraftSourceProvider value={{ kind: 'failed', error: load.error, retry: () => void load.refresh() }}>{children}</DraftSourceProvider>;
     }
     return (
       <Waiting>
@@ -107,7 +102,8 @@ function EditorBoundary({ session, holder, children }: { session: ManagedSession
     if (document) start = { config: document, version: server.version, serverJson: undefined };
   }
   if (!start) {
-    return <EmptyDraftPage reason={server.document === null ? 'empty' : 'shape'} example={loadExampleConfig()} revision={baseConfig} generation={fresh.generation} onStart={setChosen} />;
+    const unopenable = { kind: 'unopenable', reason: server.document === null ? 'empty' : 'shape', example: loadExampleConfig(), revision: baseConfig, generation: fresh.generation, onStart: setChosen } as const;
+    return <DraftSourceProvider value={unopenable}>{children}</DraftSourceProvider>;
   }
   return (
     <DraftSourceProvider value={{ kind: 'draft' }}>
@@ -125,13 +121,11 @@ function ViewerBoundary({ session, children }: { session: ManagedSessionValue; c
   const set = session.set!;
   const load = useBoundaryData(session.api, set.id, false);
   if (!load.data) {
-    return load.error !== null ? (
+    // A viewer who cannot have the revision still has the shell: the pages that draw it say there is nothing to draw, and the read is tried again by itself.
+    if (load.error !== null) return <DraftSourceProvider value={{ kind: 'none' }}>{children}</DraftSourceProvider>;
+    return (
       <Waiting>
-        <ProblemCard error={load.error} onRetry={() => void load.refresh()} />
-      </Waiting>
-    ) : (
-      <Waiting>
-        <Skeleton label={publishStrings.loading.draft} />
+        <Skeleton label={publishStrings.loading.revision} />
       </Waiting>
     );
   }

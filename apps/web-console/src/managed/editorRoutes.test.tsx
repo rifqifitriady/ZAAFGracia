@@ -1,5 +1,6 @@
 import { screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { ApiError } from '../api/client';
+import { describe, expect, it, vi } from 'vitest';
 import { loadExampleConfig } from '../draft/example';
 import { draftRead, fakeManagedApi, revision, setSummary } from '../test/fakeManagedApi';
 import { renderManaged } from '../test/renderManaged';
@@ -22,7 +23,7 @@ describe('the editors in the managed console', () => {
     await user.click(screen.getByRole('button', { name: 'Save to draft' }));
     expect(await screen.findByRole('complementary', { name: 'orders' })).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/sets/payments/routes/orders');
-    await waitFor(() => expect(api.putDraft).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    await waitFor(() => expect(api.putDraft).toHaveBeenCalledTimes(1));
     const [csrf, setId, document, version] = api.putDraft.mock.calls[0]!;
     expect([csrf, version]).toEqual(['csrf-1', 3]);
     expect(setId).toBe(setSummary().id);
@@ -55,7 +56,68 @@ describe('the editors in the managed console', () => {
 
   it('does not call a published revision that cannot be read "nothing"', async () => {
     renderManaged('/sets/payments/', fakeManagedApi({ ...reads, getRevision: async (_s: string, g: number) => ({ ...revision(g), document: 'nope' }) }, 'viewer'));
-    expect(await screen.findByText('The configuration is not shaped like a gateway configuration, so it cannot be counted.')).toBeInTheDocument();
+    expect(await screen.findByText('The configuration could not be read, so it cannot be counted.')).toBeInTheDocument();
     expect(screen.queryByText(/Nothing is published yet/)).toBeNull();
+  });
+
+  it('says so on the traffic map too, when the published revision cannot be read', async () => {
+    renderManaged('/sets/payments/traffic', fakeManagedApi({ ...reads, getRevision: async (_s: string, g: number) => ({ ...revision(g), document: 'nope' }) }, 'viewer'));
+    expect(await screen.findByText('The configuration could not be read, so there is no traffic map to draw.')).toBeInTheDocument();
+    expect(screen.queryByText(/Nothing is published yet/)).toBeNull();
+  });
+});
+
+describe('a draft that cannot be had keeps the shell', () => {
+  const unreachable = () => new ApiError(502, 'control_plane_unreachable', 'x', {});
+
+  it('keeps the header, the set switcher and the sidebar when the draft cannot be read, and says why in the page', async () => {
+    renderManaged('/sets/payments/routes', fakeManagedApi({ ...reads, getDraft: async () => Promise.reject(unreachable()) }, 'editor'));
+    expect(await screen.findByRole('heading', { level: 1, name: 'The draft is not available' })).toBeInTheDocument();
+    const main = screen.getByRole('main');
+    expect(within(main).getByRole('alert')).toHaveTextContent('The control plane is not reachable.');
+    const banner = screen.getByRole('banner');
+    expect(within(banner).getByRole('combobox', { name: 'Deployment set' })).toHaveValue('payments');
+    expect(within(banner).getByRole('button', { name: /Vera Viewer/ })).toBeInTheDocument();
+    expect(within(banner).queryByRole('group', { name: 'Draft checks' })).toBeNull();
+    expect(screen.getByRole('navigation', { name: 'Main navigation' })).toBeInTheDocument();
+  });
+
+  it('opens the editor pages again once the draft is read', async () => {
+    const getDraft = vi.fn().mockRejectedValueOnce(unreachable()).mockResolvedValue(draftRead({ document: example }));
+    const { user } = renderManaged('/sets/payments/routes', fakeManagedApi({ ...reads, getDraft }, 'editor'));
+    await user.click(await screen.findByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'API Routes' })).toBeInTheDocument();
+    expect(within(screen.getByRole('banner')).getByRole('group', { name: 'Draft checks' })).toBeInTheDocument();
+  });
+
+  it.each([
+    ['revisions', '/sets/payments/configuration/revisions', 'table', 'Revisions, newest first'],
+    ['rollouts', '/sets/payments/configuration/rollouts', 'table', undefined],
+  ] as const)('lets an admin with a saved draft that is not a configuration reach %s', async (_name, path, role, name) => {
+    renderManaged(path, fakeManagedApi({ ...reads, getDraft: async () => draftRead({ version: 6, document: { spec: [] } }) }, 'admin'));
+    expect(await screen.findByRole(role, name ? { name } : undefined)).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'The saved draft cannot be opened' })).toBeNull();
+    expect(within(screen.getByRole('banner')).getByRole('combobox', { name: 'Deployment set' })).toBeInTheDocument();
+  });
+
+  it('puts the choice of a new start in the page, asks before the old draft is replaced, and keeps the shell', async () => {
+    const api = fakeManagedApi({ ...reads, getDraft: async () => draftRead({ version: 6, document: { spec: [] } }) }, 'admin');
+    const { user } = renderManaged('/sets/payments/routes', api);
+    expect(await screen.findByRole('heading', { name: 'The saved draft cannot be opened' })).toBeInTheDocument();
+    const main = screen.getByRole('main');
+    expect(screen.getByRole('navigation', { name: 'Main navigation' })).toBeInTheDocument();
+    await user.click(within(main).getByRole('button', { name: /Start from the current revision/ }));
+    expect(await screen.findByText('The saved draft is replaced when the first autosave runs. The old one is not kept.')).toBeInTheDocument();
+    expect(api.putDraft).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Replace the draft' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'API Routes' })).toBeInTheDocument();
+    await waitFor(() => expect(api.putDraft).toHaveBeenCalledTimes(1));
+    expect(api.putDraft.mock.calls[0]![3]).toBe(6);
+  });
+
+  it('lets a viewer keep the shell and read Overview when the revision cannot be read', async () => {
+    renderManaged('/sets/payments/', fakeManagedApi({ ...reads, getRevision: async () => Promise.reject(unreachable()) }, 'viewer'));
+    expect(await screen.findByText('The configuration could not be read, so it cannot be counted.')).toBeInTheDocument();
+    expect(within(screen.getByRole('banner')).getByRole('combobox', { name: 'Deployment set' })).toBeInTheDocument();
   });
 });

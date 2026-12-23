@@ -312,8 +312,9 @@ test.describe('nodes, activity and access', () => {
     await checkPage(page, 'my-access', testInfo);
     await stack.state({ users: { vera: { global: null, sets: { payments: 'publisher', search: 'viewer' } } } });
     await page.getByRole('button', { name: 'Refresh my access' }).click();
-    // A viewer who becomes a publisher gets the draft boundary of an editor: the page is replaced while the draft loads, so the
-    // "refreshed" message of the old page is gone. The new role is what is checked.
+    // A viewer who becomes a publisher gets the draft of an editor: the page is replaced while the draft loads, and the message
+    // of the click is kept by the root, so it is still there when the page is back.
+    await expect(page.getByText('Your access was refreshed.')).toBeVisible();
     await expect(page.getByRole('row', { name: /payments/ })).toContainText('Publisher');
     await expect(page.getByText('Your role: Publisher')).toBeVisible();
   });

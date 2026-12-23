@@ -481,7 +481,8 @@ describe('Revision viewer', () => {
     const mock = api({
       getRevision: async (_i, g) => {
         calls += 1;
-        if (calls === 1) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
+        // The first read is the draft boundary's: a viewer who cannot have it keeps the shell, and the page asks for its own revision.
+        if (calls === 2) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
         return { ...revision(g), document: doc([{ id: 'r1' }]) };
       },
     });

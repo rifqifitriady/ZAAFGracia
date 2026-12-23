@@ -1,3 +1,4 @@
+import { useLocation } from 'react-router';
 import { Activity, type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError } from '../api/client';
 import { managedStrings } from '../i18n/managed';
@@ -68,6 +69,12 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
     setEnded(true);
   }, [holder, endedOnce]);
   const [accessError, setAccessError] = useState<unknown>(null);
+  // The outcome of the person's own "Refresh my access" belongs to the address it was asked on, and outlives the page: a promotion
+  // from viewer to editor swaps the draft boundary, which replaces the page while the draft loads.
+  const location = useLocation();
+  const [reported, setReported] = useState<{ key: string; outcome: 'refreshed' | 'failed' } | null>(null);
+  const accessOutcome = reported !== null && reported.key === location.key ? reported.outcome : 'idle';
+  const reportAccessOutcome = useCallback((outcome: 'refreshed' | 'failed') => setReported({ key: location.key, outcome }), [location.key]);
   const [signingOut, setSigningOut] = useState(false);
   const [signOutFailed, setSignOutFailed] = useState(false);
   // How many refreshes of the roles failed in a row: the wait before the next one by itself grows with it.
@@ -245,6 +252,8 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
     role,
     isGlobalAdmin: mode.me.global_role === 'admin',
     refreshAccess,
+    accessOutcome,
+    reportAccessOutcome,
     accessError,
     assign: env.assign,
     logout,

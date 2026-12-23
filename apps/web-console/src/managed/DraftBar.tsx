@@ -5,10 +5,15 @@ import { useLocalSync } from '../local/LocalSync';
 import { SaveState, ValidationState } from '../shell/DraftStatus';
 import { Badge } from '../ui/Badge';
 import { Button } from '../ui/Button';
+import { useDraftSource } from './DraftSource';
 import headerStyles from '../shell/Header.module.css';
 
-/** The three states of the draft and the Validate button, in the managed header (editors only). */
+/** The three states of the draft and the Validate button, in the managed header (editors only, and only while there is a draft). */
 export function DraftBar() {
+  return useDraftSource().kind === 'draft' ? <Bar /> : null;
+}
+
+function Bar() {
   const { issues } = useDraft();
   const local = useLocalSync();
   if (!local) return null;

@@ -5,7 +5,7 @@ import { renderManaged } from '../test/renderManaged';
 import { loadExampleConfig } from '../draft/example';
 
 const example = loadExampleConfig();
-const apiFor = (role: 'viewer' | 'editor') =>
+const apiFor = (role: 'viewer' | 'editor' | 'publisher' | 'admin') =>
   fakeManagedApi({ getDraft: async () => draftRead({ document: example }), getRevision: async (_s, g) => ({ set_id: 's', generation: g, content_sha256: 'ab'.repeat(32), draft_version: 1, published_by: 'p', published_at: '2026-12-16T10:00:00Z', kind: 'publish', rollback_of: null, max_stale_seconds: null, document: example }) }, role);
 
 describe('direct links to the editors', () => {
@@ -23,6 +23,12 @@ describe('direct links to the editors', () => {
 
   it('opens the route list for an editor', async () => {
     renderManaged('/sets/payments/routes', apiFor('editor'));
+    expect(await screen.findByRole('heading', { name: 'API Routes', level: 1 })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'You cannot edit this deployment set' })).toBeNull();
+  });
+
+  it.each(['publisher', 'admin'] as const)('opens the route list for a %s too, with no notice', async (role) => {
+    renderManaged('/sets/payments/routes', apiFor(role));
     expect(await screen.findByRole('heading', { name: 'API Routes', level: 1 })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'You cannot edit this deployment set' })).toBeNull();
   });

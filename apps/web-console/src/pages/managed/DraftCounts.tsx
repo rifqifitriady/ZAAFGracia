@@ -1,6 +1,7 @@
 import { useDraft } from '../../draft/DraftProvider';
 import { publishStrings } from '../../i18n/managedPublish';
-import { useDraftSource } from '../../managed/DraftSource';
+import { DraftUnavailable } from '../../managed/DraftUnavailable';
+import { isUnavailable, useDraftSource } from '../../managed/DraftSource';
 import { useManagedSet } from '../../managed/ManagedContext';
 import card from '../../ui/Card.module.css';
 
@@ -22,6 +23,7 @@ function Counts({ revision }: { revision: number | null }) {
 export function DraftCounts() {
   const source = useDraftSource();
   const { set } = useManagedSet();
+  if (isUnavailable(source)) return <DraftUnavailable />;
   if (source.kind === 'none') {
     return (
       <section className={card.card}>

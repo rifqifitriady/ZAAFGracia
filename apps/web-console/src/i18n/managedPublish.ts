@@ -53,7 +53,8 @@ export const publishStrings = {
       unavailable: 'This browser does not let the console keep your unsaved edits, so they are lost when you sign in again.',
     },
   },
-  loading: { draft: 'Loading the draft…' },
+  loading: { draft: 'Loading the draft…', revision: 'Loading the current revision…' },
+  unavailable: { title: 'The draft is not available' },
   empty: {
     title: 'This deployment set has no draft yet',
     shapeTitle: 'The saved draft cannot be opened',
@@ -77,12 +78,13 @@ export const publishStrings = {
     counts: (listeners: number, routes: number, upstreams: number, policies: number, plugins: number) =>
       `${listeners} ${listeners === 1 ? 'listener' : 'listeners'}, ${routes} ${routes === 1 ? 'route' : 'routes'}, ${upstreams} ${upstreams === 1 ? 'upstream' : 'upstreams'}, ${policies} ${policies === 1 ? 'policy' : 'policies'}, ${plugins} ${plugins === 1 ? 'plugin' : 'plugins'}`,
     nothing: 'Nothing is published yet, so there is no configuration to count.',
-    unreadable: 'The configuration is not shaped like a gateway configuration, so it cannot be counted.',
+    unreadable: 'The configuration could not be read, so it cannot be counted.',
   },
   traffic: {
     fromRevision: 'From the current revision',
     notice: 'The managed console draws the configuration only. Live traffic is not shown.',
     nothing: 'Nothing is published yet, so there is no traffic map to draw.',
+    unreadable: 'The configuration could not be read, so there is no traffic map to draw.',
   },
   publish: {
     title: (generation: number) => `Publish generation ${generation}`,

@@ -20,6 +20,8 @@ export function fakeSessionValue(
     role,
     isGlobalAdmin: false,
     refreshAccess: async () => true,
+    accessOutcome: 'idle',
+    reportAccessOutcome: () => undefined,
     accessError: null,
     assign: () => undefined,
     logout: async () => undefined,

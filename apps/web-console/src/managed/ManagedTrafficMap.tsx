@@ -2,7 +2,8 @@ import { lazy, Suspense } from 'react';
 import { publishStrings } from '../i18n/managedPublish';
 import { strings } from '../i18n/strings';
 import { PageHeader } from '../ui/PageHeader';
-import { useDraftSource } from './DraftSource';
+import { DraftUnavailable } from './DraftUnavailable';
+import { isUnavailable, useDraftSource } from './DraftSource';
 import { useManagedSet } from './ManagedContext';
 
 const TrafficMapPage = lazy(() => import('../pages/traffic/TrafficMapPage'));
@@ -15,7 +16,15 @@ export function ManagedTrafficMap() {
     return (
       <>
         <PageHeader title={strings.traffic.title} />
-        <p>{set.generation > 0 ? publishStrings.overview.unreadable : publishStrings.traffic.nothing}</p>
+        <p>{set.generation > 0 ? publishStrings.traffic.unreadable : publishStrings.traffic.nothing}</p>
+      </>
+    );
+  }
+  if (isUnavailable(source)) {
+    return (
+      <>
+        <PageHeader title={strings.traffic.title} />
+        <DraftUnavailable />
       </>
     );
   }

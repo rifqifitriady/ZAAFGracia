@@ -8,6 +8,7 @@ import { useLocalSync } from '../local/LocalSync';
 import { draftRead, fakeManagedApi, revision, SET_ID, setSummary } from '../test/fakeManagedApi';
 import { fakeSessionValue } from '../test/sessionValue';
 import { useDraftSource } from './DraftSource';
+import { WhenDraftReady } from './DraftUnavailable';
 import { clearHeldDraft, holdDraft, readHeldDraft, type HoldResult } from './heldDraft';
 import { ManagedDraftBoundary } from './ManagedDraftBoundary';
 
@@ -47,7 +48,7 @@ function mount(over: Parameters<typeof fakeManagedApi>[0] = {}, role: 'viewer' |
   const session = fakeSessionValue({ api, role, set });
   const view = render(
     <ManagedDraftBoundary session={session} holder={holder}>
-      {role === 'viewer' ? <ViewerProbe /> : <Probe />}
+      <WhenDraftReady>{role === 'viewer' ? <ViewerProbe /> : <Probe />}</WhenDraftReady>
     </ManagedDraftBoundary>,
   );
   return { api, holder, session, unmount: view.unmount };
@@ -82,7 +83,7 @@ describe('ManagedDraftBoundary for an editor', () => {
     expect(screen.queryByRole('button', { name: /current revision/i })).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: 'Start from the example configuration' }));
     expect(await screen.findByTestId('status')).toHaveTextContent('pending');
-    await waitFor(() => expect(api.putDraft).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    await waitFor(() => expect(api.putDraft).toHaveBeenCalledTimes(1));
     const [csrf, setId, document, version] = api.putDraft.mock.calls[0]!;
     expect([csrf, setId, version]).toEqual(['csrf-1', SET_ID, 0]);
     expect(document).toEqual(example);
@@ -95,7 +96,7 @@ describe('ManagedDraftBoundary for an editor', () => {
     await userEvent.click(screen.getByRole('button', { name: /Start from the current revision/ }));
     expect(api.putDraft).not.toHaveBeenCalled();
     await userEvent.click(await screen.findByRole('button', { name: 'Replace the draft' }));
-    await waitFor(() => expect(api.putDraft).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    await waitFor(() => expect(api.putDraft).toHaveBeenCalledTimes(1));
     expect(api.putDraft.mock.calls[0]![3]).toBe(6);
   });
 
@@ -136,7 +137,7 @@ describe('ManagedDraftBoundary and edits kept across a sign-in', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Restore my edits' }));
     expect(await screen.findByTestId('status')).toHaveTextContent('pending');
     expect(readHeldDraft({ subject: 'user-1', setId: SET_ID })).toBeNull();
-    await waitFor(() => expect(api.putDraft).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    await waitFor(() => expect(api.putDraft).toHaveBeenCalledTimes(1));
     expect(api.putDraft.mock.calls[0]![3]).toBe(3);
     expect((api.putDraft.mock.calls[0]![2] as typeof example).spec.routes[0]!.hostnames).toEqual(['held.example']);
   });
@@ -163,6 +164,16 @@ describe('ManagedDraftBoundary and edits kept across a sign-in', () => {
     mount();
     expect(await screen.findByTestId('source')).toHaveTextContent('draft');
   });
+
+  it('does not ask either when the same draft was written with its keys in another order', async () => {
+    const reordered = JSON.parse(JSON.stringify(example, (_key, value: unknown) => (value && typeof value === 'object' && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).reverse()) : value))) as typeof example;
+    expect(JSON.stringify(reordered)).not.toBe(JSON.stringify(example));
+    holdDraft({ setId: SET_ID, subject: 'user-1', baseVersion: 3, savedAt: Date.now(), draft: reordered });
+    mount();
+    expect(await screen.findByTestId('source')).toHaveTextContent('draft');
+    expect(screen.queryByRole('heading', { name: /unsaved edits/i })).toBeNull();
+    expect(readHeldDraft({ subject: 'user-1', setId: SET_ID })).toBeNull();
+  });
 });
 
 describe('ManagedDraftBoundary for a viewer', () => {
@@ -171,6 +182,17 @@ describe('ManagedDraftBoundary for a viewer', () => {
     expect(await screen.findByTestId('source')).toHaveTextContent('revision');
     expect(api.getDraft).not.toHaveBeenCalled();
     expect(api.getRevision).toHaveBeenCalledWith(SET_ID, 5, expect.anything());
+  });
+
+  it('falls back to no configuration when the revision cannot be read, and does not block what is inside', async () => {
+    mount({ getRevision: async () => Promise.reject(new ApiError(502, 'control_plane_unreachable', 't', {})) }, 'viewer');
+    expect(await screen.findByTestId('source')).toHaveTextContent('none');
+  });
+
+  it('says what it is loading while a viewer waits, not a draft', async () => {
+    mount({ getSet: () => new Promise<never>(() => undefined) }, 'viewer');
+    expect(await screen.findByText('Loading the current revision…')).toBeInTheDocument();
+    expect(screen.queryByText('Loading the draft…')).toBeNull();
   });
 
   it('has nothing to show for a set that was never published, and reads no revision', async () => {

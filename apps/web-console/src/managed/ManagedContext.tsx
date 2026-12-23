@@ -37,6 +37,12 @@ export interface ManagedSessionValue {
   isGlobalAdmin: boolean;
   /** Refetches `/me` and the set list (after a 403, on focus after 5 minutes, "Refresh my access"). True when the roles were read. */
   refreshAccess: () => Promise<boolean>;
+  /**
+   * How the last "Refresh my access" the person asked for ended, on this address; 'idle' on any other address. It lives in the
+   * root, not in the page, because a promotion from viewer to editor replaces the page while the draft loads.
+   */
+  accessOutcome: 'idle' | 'refreshed' | 'failed';
+  reportAccessOutcome: (outcome: 'refreshed' | 'failed') => void;
   /** The data of the last access refresh failed: shown as stale. */
   accessError: unknown;
   assign: (url: string) => void;

@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import type { GatewayConfig } from '../contract/native-config';
 import { publishStrings } from '../i18n/managedPublish';
-import { AuthLayout } from '../local/AuthLayout';
-import authStyles from '../local/AuthPage.module.css';
 import { Button } from '../ui/Button';
+import card from '../ui/Card.module.css';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import styles from './Managed.module.css';
 
@@ -11,7 +10,9 @@ const t = publishStrings.empty;
 
 /**
  * A set with no draft, or with one the editors cannot open: the user chooses where the draft starts. Choosing does not
- * write anything by itself; the first autosave does, with the draft version the page read.
+ * write anything by itself; the first autosave does, with the draft version the page read. It is drawn in the page area,
+ * so the header, the set switcher and the read-only pages stay where they are. Replacing a draft that exists is asked
+ * about first, and the question says the old draft is not kept.
  */
 export function EmptyDraftPage({
   reason,
@@ -27,28 +28,24 @@ export function EmptyDraftPage({
   generation: number;
   onStart: (config: GatewayConfig) => void;
 }) {
-  const heading = useRef<HTMLHeadingElement>(null);
   const [pending, setPending] = useState<GatewayConfig | null>(null);
-  useEffect(() => heading.current?.focus(), []);
   const choose = (config: GatewayConfig) => (reason === 'shape' ? setPending(config) : onStart(config));
   return (
-    <AuthLayout note="">
-      <div className={authStyles.card} role="region" aria-labelledby="empty-draft-title">
-        <h1 id="empty-draft-title" ref={heading} tabIndex={-1} className={authStyles.title}>
-          {reason === 'empty' ? t.title : t.shapeTitle}
-        </h1>
-        <p className={authStyles.intro}>{publishStrings.draft.notEditable(reason)}</p>
-        <p className={styles.muted}>{reason === 'empty' ? t.body : t.shapeBody}</p>
-        <div className={styles.actions}>
-          <Button variant="primary" onPress={() => choose(structuredClone(example))}>
-            {t.fromExample}
+    <section className={`${card.card} ${styles.stack}`} aria-labelledby="empty-draft-title">
+      <h2 id="empty-draft-title" className={card.cardTitle}>
+        {reason === 'empty' ? t.title : t.shapeTitle}
+      </h2>
+      <p>{publishStrings.draft.notEditable(reason)}</p>
+      <p className={styles.muted}>{reason === 'empty' ? t.body : t.shapeBody}</p>
+      <div className={styles.actions}>
+        <Button variant="primary" onPress={() => choose(structuredClone(example))}>
+          {t.fromExample}
+        </Button>
+        {revision && (
+          <Button variant="secondary" onPress={() => choose(structuredClone(revision))}>
+            {t.fromRevision(generation)}
           </Button>
-          {revision && (
-            <Button variant="secondary" onPress={() => choose(structuredClone(revision))}>
-              {t.fromRevision(generation)}
-            </Button>
-          )}
-        </div>
+        )}
       </div>
       <ConfirmDialog
         isOpen={pending !== null}
@@ -63,6 +60,6 @@ export function EmptyDraftPage({
         }}
         onCancel={() => setPending(null)}
       />
-    </AuthLayout>
+    </section>
   );
 }
