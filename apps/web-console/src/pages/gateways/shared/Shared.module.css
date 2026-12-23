@@ -304,9 +304,10 @@
   flex-wrap: wrap;
   margin-bottom: var(--space-4);
 }
+/* The wider column goes to the virtual clusters: their long names and four columns are the table that grows. */
 .pair {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
   gap: var(--space-5);
   align-items: start;
 }
@@ -668,4 +669,19 @@
 /* The name column of a table keeps room for its icon, name and badge when the table scrolls. */
 .nameCell {
   min-width: 15rem;
+}
+
+/* A fact that takes the whole row of the facts grid, and the list of listeners inside it. */
+.factWide {
+  grid-column: 1 / -1;
+}
+.listenerList {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  columns: 3 16rem;
+  column-gap: var(--space-6);
+}
+.listenerList li {
+  break-inside: avoid;
 }

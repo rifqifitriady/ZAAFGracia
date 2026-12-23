@@ -35,9 +35,9 @@ function Breadcrumbs({ current }: { current: string }) {
   );
 }
 
-function Fact({ label, children }: { label: string; children: React.ReactNode }) {
+function Fact({ label, children, wide = false }: { label: string; children: React.ReactNode; wide?: boolean }) {
   return (
-    <div>
+    <div className={wide ? styles.factWide : undefined}>
       <dt>{label}</dt>
       <dd>{children}</dd>
     </div>
@@ -199,7 +199,7 @@ export function ApiGatewayDetailPage() {
   }
 
   const name = draft.metadata.name.trim() === '' ? strings.gatewaysMenu.api.unnamed : draft.metadata.name;
-  const listeners = draft.spec.listeners.map((l) => strings.gateways.listener(l.id, l.address)).join(', ');
+  const listeners = draft.spec.listeners.map((l) => strings.gateways.listener(l.id, l.address));
   return (
     <>
       <Breadcrumbs current={name} />
@@ -219,7 +219,18 @@ export function ApiGatewayDetailPage() {
           <Fact label={t.id}>
             <CopyId value={name} label={t.id} />
           </Fact>
-          <Fact label={t.listeners}>{listeners || '—'}</Fact>
+          {/* Many listeners get the full row and a list in columns, not one long line of text. */}
+          <Fact label={t.listeners} wide={listeners.length > 3}>
+            {listeners.length === 0 ? (
+              '—'
+            ) : (
+              <ul className={styles.listenerList}>
+                {listeners.map((listener) => (
+                  <li key={listener}>{listener}</li>
+                ))}
+              </ul>
+            )}
+          </Fact>
           <Fact label={t.metrics}>{draft.spec.telemetry.metrics_address || '—'}</Fact>
           <Fact label={t.logLevel}>{draft.spec.telemetry.log_level}</Fact>
         </dl>

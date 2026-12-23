@@ -1,5 +1,5 @@
 import { Plus, Search } from 'lucide-react';
-import { useId, useState } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { strings } from '../../i18n/strings';
 import { virtualClusterPath } from '../../paths';
@@ -25,6 +25,11 @@ import styles from './shared/Shared.module.css';
 const t = strings.gatewaysMenu.eventGateway;
 
 const statusTone: Record<ClusterStatus, BadgeTone> = { online: 'success', degraded: 'warning', offline: 'danger' };
+
+/** A name that may wrap after an underscore, so a long one breaks between words and not inside one. The text is unchanged. */
+function breakAfterUnderscores(name: string): ReactNode[] {
+  return name.split('_').flatMap((part, i, parts) => (i < parts.length - 1 ? [`${part}_`, <wbr key={i} />] : [part]));
+}
 
 export function EventGatewayPage() {
   const [query, setQuery] = useState('');
@@ -171,7 +176,7 @@ export function EventGatewayPage() {
                       <tr key={cluster.id}>
                         <th scope="row">
                           <Link to={virtualClusterPath(cluster.id)} className={styles.link}>
-                            {cluster.name}
+                            {breakAfterUnderscores(cluster.name)}
                           </Link>
                         </th>
                         <td className="mono">{cluster.dnsLabel}</td>

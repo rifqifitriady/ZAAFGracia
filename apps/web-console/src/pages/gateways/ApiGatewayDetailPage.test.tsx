@@ -1,10 +1,10 @@
-import { render, screen, within } from '@testing-library/react';
+import { cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import { describe, expect, it } from 'vitest';
 import type { GatewayConfig } from '../../contract/native-config';
 import { DraftProvider } from '../../draft/DraftProvider';
-import { loadExampleConfig } from '../../draft/example';
+import { loadDemoConfig, loadExampleConfig } from '../../draft/example';
 import { renderApp } from '../../test/renderApp';
 import { ApiGatewayDetailPage } from './ApiGatewayDetailPage';
 
@@ -36,6 +36,33 @@ describe('API Gateway detail', () => {
     expect(within(about).getByText('Listeners').nextSibling).toHaveTextContent('http 127.0.0.1:8080');
     expect(within(about).getByText('Metrics address').nextSibling).toHaveTextContent('127.0.0.1:9090');
     expect(within(about).getByText('Log level').nextSibling).toHaveTextContent('info');
+  });
+
+  it('lists many listeners one per line, on the whole row, and keeps one listener as it was', async () => {
+    const draft = loadDemoConfig();
+    renderDetail(draft);
+    const about = await screen.findByRole('region', { name: 'About this gateway' });
+    const fact = within(about).getByText('Listeners').parentElement!;
+    const items = within(fact).getAllByRole('listitem');
+    expect(items).toHaveLength(21);
+    expect(items[0]).toHaveTextContent('edge-http 0.0.0.0:8080');
+    expect(items.at(-1)).toHaveTextContent('dev-http 127.0.0.1:8090');
+    expect(fact.className).toContain('factWide');
+    // A single listener is plain text in its own cell, not a list.
+    cleanup();
+    renderApp('/gateways/api-gateway/standalone-demo');
+    const single = within(await screen.findByRole('region', { name: 'About this gateway' })).getByText('Listeners').parentElement!;
+    expect(single.className).not.toContain('factWide');
+  });
+
+  it('shows the 8 plugins of the demonstration configuration with their kind and the routes that use them', async () => {
+    const { user } = renderDetail(loadDemoConfig());
+    await user.click(await screen.findByRole('tab', { name: 'Plugins' }));
+    const table = screen.getByRole('table', { name: 'Plugins' });
+    expect(within(table).getAllByRole('row')).toHaveLength(1 + 8);
+    expect(within(within(table).getByRole('row', { name: /py-partner-tier/ })).getByText('python: partner-enrich/tier')).toBeInTheDocument();
+    expect(within(within(table).getByRole('row', { name: /lua-payments-tag/ })).getByText('add-header')).toBeInTheDocument();
+    expect(within(within(table).getByRole('row', { name: /py-tier/ })).getByText('checkout')).toBeInTheDocument();
   });
 
   it('has the Analytics, Routes, Plugins and Configuration tabs, Analytics first', async () => {
