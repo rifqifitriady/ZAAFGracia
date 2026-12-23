@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { loadDemoConfig, loadExampleConfig } from '../../draft/example';
+import { loadDemoConfig } from '../../draft/demo';
+import { loadExampleConfig } from '../../draft/example';
 import { fakeApi, liveTraffic } from '../../test/fakeApi';
 import { renderApp } from '../../test/renderApp';
 import { renderWithDraft } from '../../test/renderWithDraft';

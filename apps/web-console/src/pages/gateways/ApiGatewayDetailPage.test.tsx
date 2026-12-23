@@ -4,7 +4,8 @@ import { createMemoryRouter, RouterProvider } from 'react-router';
 import { describe, expect, it } from 'vitest';
 import type { GatewayConfig } from '../../contract/native-config';
 import { DraftProvider } from '../../draft/DraftProvider';
-import { loadDemoConfig, loadExampleConfig } from '../../draft/example';
+import { loadDemoConfig } from '../../draft/demo';
+import { loadExampleConfig } from '../../draft/example';
 import { renderApp } from '../../test/renderApp';
 import { ApiGatewayDetailPage } from './ApiGatewayDetailPage';
 

@@ -3,8 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { createBrowserRouter, RouterProvider } from 'react-router';
 import { ApiProvider } from './api/ApiContext';
 import { createHttpConsoleApi } from './api/client';
-import { loadDemoConfig } from './draft/example';
-import { ExampleSeedProvider } from './draft/exampleSeed';
+import { ExampleSeedProvider, type ExampleSeed } from './draft/exampleSeed';
 import { discoverMode } from './managed/discovery';
 import { bootStrings } from './i18n/boot';
 import { AuthLayout } from './local/AuthLayout';
@@ -40,8 +39,9 @@ async function loadManagedChunk(): Promise<ManagedModules> {
  * Example mode (no console API answering) starts from the larger demonstration configuration. A build made with
  * VITE_EXAMPLE_DATA=small keeps the small example instead: the browser tests are written against it.
  */
-function exampleSeed() {
-  return import.meta.env.VITE_EXAMPLE_DATA === 'small' ? null : loadDemoConfig;
+function exampleSeed(): ExampleSeed | null {
+  // Its own chunk: only example mode downloads the demonstration configuration.
+  return import.meta.env.VITE_EXAMPLE_DATA === 'small' ? null : () => import('./draft/demo').then((m) => m.loadDemoConfig());
 }
 
 function BootLoading() {

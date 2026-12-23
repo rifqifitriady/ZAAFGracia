@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import { describe, expect, it } from 'vitest';
 import { ApiProvider } from '../api/ApiContext';
-import { loadDemoConfig } from '../draft/example';
+import { loadDemoConfig } from '../draft/demo';
 import { ExampleSeedProvider } from '../draft/exampleSeed';
 import { appRoutes } from '../routes';
 
@@ -16,7 +16,7 @@ function renderDemo(path: string) {
     router,
     ...render(
       <ApiProvider api={null}>
-        <ExampleSeedProvider seed={loadDemoConfig}>
+        <ExampleSeedProvider seed={async () => loadDemoConfig()}>
           <RouterProvider router={router} />
         </ExampleSeedProvider>
       </ApiProvider>,

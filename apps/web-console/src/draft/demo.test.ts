@@ -3,7 +3,8 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import schema from '../../../../contracts/config/native-v1alpha1.schema.json';
 import { checkSchema } from '../schema/schemaCheck';
-import { loadDemoConfig, loadExampleConfig } from './example';
+import { loadDemoConfig } from './demo';
+import { loadExampleConfig } from './example';
 
 const demo = loadDemoConfig();
 const { spec } = demo;
