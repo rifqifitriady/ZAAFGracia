@@ -28,7 +28,8 @@ export default defineConfig({
     use: { ...devices['Desktop Chrome'], viewport: { width, height } },
   })),
   webServer: {
-    command: 'pnpm build && pnpm preview --host 127.0.0.1',
+    // Example mode starts from the small example here: these tests are written against it (see bootstrap.tsx).
+    command: 'VITE_EXAMPLE_DATA=small pnpm build && pnpm preview --host 127.0.0.1',
     url: 'http://127.0.0.1:4173',
     reuseExistingServer: !process.env.CI,
     timeout: 120_000,

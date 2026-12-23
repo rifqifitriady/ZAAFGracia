@@ -3,6 +3,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { createBrowserRouter, RouterProvider } from 'react-router';
 import { ApiProvider } from './api/ApiContext';
 import { createHttpConsoleApi } from './api/client';
+import { loadDemoConfig } from './draft/example';
+import { ExampleSeedProvider } from './draft/exampleSeed';
 import { discoverMode } from './managed/discovery';
 import { bootStrings } from './i18n/boot';
 import { AuthLayout } from './local/AuthLayout';
@@ -32,6 +34,14 @@ async function loadManagedChunk(): Promise<ManagedModules> {
     import('./managed/managedRoutes'),
   ]);
   return { createManagedHttpApi: api.createManagedHttpApi, ManagedEnvProvider: context.ManagedEnvProvider, managedRouting: routes.managedRouting };
+}
+
+/**
+ * Example mode (no console API answering) starts from the larger demonstration configuration. A build made with
+ * VITE_EXAMPLE_DATA=small keeps the small example instead: the browser tests are written against it.
+ */
+function exampleSeed() {
+  return import.meta.env.VITE_EXAMPLE_DATA === 'small' ? null : loadDemoConfig;
 }
 
 function BootLoading() {
@@ -120,7 +130,9 @@ async function boot(root: Root, deps: BootDeps, retry: () => void): Promise<void
   root.render(
     <StrictMode>
       <ApiProvider api={createHttpConsoleApi(deps.fetch)}>
-        <RouterProvider router={createBrowserRouter(appRoutes)} />
+        <ExampleSeedProvider seed={exampleSeed()}>
+          <RouterProvider router={createBrowserRouter(appRoutes)} />
+        </ExampleSeedProvider>
       </ApiProvider>
     </StrictMode>,
   );

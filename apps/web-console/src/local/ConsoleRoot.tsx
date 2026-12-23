@@ -3,6 +3,7 @@ import { useConsoleApi } from '../api/ApiContext';
 import { ApiError, BackendUnavailable, type ConsoleApi } from '../api/client';
 import type { ConsoleContext, DraftResponse, SessionInfo } from '../api/types';
 import { DraftProvider } from '../draft/DraftProvider';
+import { useExampleSeed } from '../draft/exampleSeed';
 import { strings } from '../i18n/strings';
 import { AppShell } from '../shell/AppShell';
 import { Button } from '../ui/Button';
@@ -35,8 +36,11 @@ export function ConsoleRoot() {
 }
 
 function ExampleConsole() {
+  const seed = useExampleSeed();
+  // The draft is made once per mount; the provider keeps it from then on.
+  const [initial] = useState(() => seed?.());
   return (
-    <DraftProvider>
+    <DraftProvider initialConfig={initial}>
       <AppShell />
     </DraftProvider>
   );
