@@ -146,4 +146,14 @@ export const publishStrings = {
       publishing: 'A publish is in progress.',
     },
   },
+  newSet: {
+    title: 'New deployment set',
+    nameLabel: 'Name',
+    nameHint: 'Lowercase letters, digits and hyphens, starting with a letter or a digit, up to 63 characters. The name is part of the address of the set and cannot be changed later.',
+    create: 'Create',
+    cancel: 'Cancel',
+    creating: 'Creating the deployment set…',
+    created: (name: string) => `Created ${name}. Opening it…`,
+    maybeCreated: 'No answer came, so the deployment set may have been created. Look at the list before you try again.',
+  },
 } as const;

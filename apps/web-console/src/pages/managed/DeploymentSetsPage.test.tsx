@@ -61,10 +61,10 @@ describe('DeploymentSetsPage', () => {
 
   it('adds the create-first hint for a global admin', async () => {
     renderManaged('/', fakeManagedApi({ listSets: async () => ({ items: [] }), getMe: async () => meWith(null, { global_role: 'admin', set_roles: [] }) }));
-    expect(await screen.findByText(/Create the first deployment set/)).toBeInTheDocument();
+    expect(await screen.findByText('Create the first deployment set with the New deployment set button.')).toBeInTheDocument();
   });
 
-  it('disables New with the role it needs; for a global admin it says it is not available yet', async () => {
+  it('disables New with the role it needs, and enables it for a global admin', async () => {
     const view = renderManaged('/', fakeManagedApi());
     const viewerButton = await screen.findByRole('button', { name: 'New deployment set' });
     expect(viewerButton).toHaveAttribute('aria-disabled', 'true');
@@ -72,6 +72,7 @@ describe('DeploymentSetsPage', () => {
     view.unmount();
     renderManaged('/', fakeManagedApi({ getMe: async () => meWith('viewer', { global_role: 'admin' }) }));
     const adminButton = await screen.findByRole('button', { name: 'New deployment set' });
-    expect(adminButton).toHaveAccessibleDescription('Creating a deployment set from the console is not available yet.');
+    expect(adminButton).not.toHaveAttribute('aria-disabled', 'true');
+    expect(adminButton).toBeEnabled();
   });
 });

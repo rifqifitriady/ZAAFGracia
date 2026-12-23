@@ -133,8 +133,7 @@ export const managedStrings = {
   sets: {
     title: 'Deployment sets',
     new: 'New deployment set',
-    newNotYet: 'Creating a deployment set from the console is not available yet.',
-    createFirst: 'Create the first deployment set through the control-plane API.',
+    createFirst: 'Create the first deployment set with the New deployment set button.',
     search: 'Search deployment sets',
     tableLabel: 'Deployment sets you can see',
     noMatch: 'No deployment set matches the search.',
