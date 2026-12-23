@@ -166,6 +166,24 @@ describe('Traffic map', () => {
       await waitFor(() => expect(status).toHaveTextContent('Zoom 100%'));
     });
 
+    it('re-centres on 0 even at 100%, and leaves no pending re-centre behind to jump the map later', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
+      diagram.focus();
+      expect(level()).toBe('100%');
+      diagram.scrollLeft = 40;
+      diagram.scrollTop = 1;
+      await user.keyboard('0');
+      expect(level()).toBe('100%');
+      expect(diagram.scrollLeft).toBe(0);
+      expect(diagram.scrollTop).toBe(0); // jsdom has no layout, so the centred position is 0 here
+      // The next zoom must not re-centre because of that earlier key press.
+      diagram.scrollLeft = 40;
+      await user.keyboard('+');
+      expect(level()).toBe('125%');
+      expect(diagram.scrollLeft).toBe(40);
+    });
+
     it('keeps Tab moving: from the map region to its nodes, then on to the zoom buttons', async () => {
       const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
       const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });

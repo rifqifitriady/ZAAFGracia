@@ -161,6 +161,16 @@ export function MapCanvas({ layout }: { layout: Layout }) {
   const zoomOut = () => zoomWith(stepDown);
   const reset = () => {
     anchor.current = null;
+    const el = viewport.current;
+    if (zoom === 1) {
+      // Already at 100%: setZoom(1) would change nothing, so no render would come to act on a pending
+      // re-centre (and a flag left set would jump the map at the next layout change). Re-centre now.
+      if (el) {
+        el.scrollLeft = 0;
+        el.scrollTop = topCentredOnGateway(layout, baseWidth, 1, el.clientHeight);
+      }
+      return;
+    }
     recentre.current = true;
     setZoom(1);
   };
