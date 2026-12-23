@@ -81,7 +81,7 @@ describe('PublishResult', () => {
     expect(screen.getByRole('link', { name: 'View the rollout' })).toHaveAttribute('href', '/configuration/rollouts/55555555-5555-4555-8555-555555555555');
   });
 
-  it('describes a publish to a set with no registered nodes as the control plane answered it, without a soak claim', () => {
+  it('describes a publish to a set with no registered nodes with the mode, cohort and soak the control plane gave', () => {
     mount(undefined, publishedRevision({ rollout: { id: '66666666-6666-4666-8666-666666666666', mode: 'immediate', state: 'promoted', cohort_size: 0, soak_seconds: 0 } }));
     expect(screen.getByText('immediate rollout, 0 canary nodes, 0 seconds of soak')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'View the rollout' })).toHaveAttribute('href', '/configuration/rollouts/66666666-6666-4666-8666-666666666666');
