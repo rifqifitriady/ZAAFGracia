@@ -23,9 +23,9 @@ export type PublishOutcome =
   /** 503 `set_busy` or `validator_busy`: raised before any write, so trying again is safe, and only a person does it. */
   | { kind: 'not_published'; problem: ProblemView }
   /** No answer, and two reads of the revisions agree that no new generation exists. */
-  | { kind: 'not_created' }
+  | { kind: 'not_created'; problem: ProblemView }
   /** No answer, and the reads could not settle it. The person checks the revisions; the page never retries. */
-  | { kind: 'cannot_tell' };
+  | { kind: 'cannot_tell'; problem: ProblemView };
 
 const REVIEW_AGAIN = ['version_conflict', 'generation_conflict', 'not_validated', 'no_changes', 'draft_empty'];
 const RELOAD = ['precondition_required', 'if_match_invalid'];
@@ -44,9 +44,11 @@ const asPublished = (revision: RevisionSummary): PublishedRevision => ({ ...revi
 
 /**
  * An unknown outcome (spec section 9, last row). The control plane has no idempotency key, so nothing here ever
- * publishes again: it reads the newest revision, waits, reads it again, and only reports what the reads prove.
+ * publishes again: it reads the newest revision, waits, reads it again, and only reports what the reads prove. The
+ * problem of the lost answer (its text, code and request id) goes with the outcomes that settle nothing, so the page
+ * can show the request id to whoever checks the audit log.
  */
-async function reconcile(api: ManagedApi, target: PublishTarget, wait: (ms: number) => Promise<void>): Promise<PublishOutcome> {
+async function reconcile(api: ManagedApi, target: PublishTarget, wait: (ms: number) => Promise<void>, problem: ProblemView): Promise<PublishOutcome> {
   try {
     const first = await newest(api, target.setId);
     if (first && isOurs(first, target)) return { kind: 'published', revision: asPublished(first), recovered: true };
@@ -55,10 +57,10 @@ async function reconcile(api: ManagedApi, target: PublishTarget, wait: (ms: numb
     if (second && isOurs(second, target)) return { kind: 'published', revision: asPublished(second), recovered: true };
     const generationOf = (revision: RevisionSummary | null) => revision?.generation ?? 0;
     // Two reads that both show the generation the review started from: nothing was created (in those seconds).
-    if (generationOf(first) === target.generation && generationOf(second) === target.generation) return { kind: 'not_created' };
-    return { kind: 'cannot_tell' };
+    if (generationOf(first) === target.generation && generationOf(second) === target.generation) return { kind: 'not_created', problem };
+    return { kind: 'cannot_tell', problem };
   } catch {
-    return { kind: 'cannot_tell' };
+    return { kind: 'cannot_tell', problem };
   }
 }
 
@@ -76,6 +78,6 @@ export async function publishDraft(
       const next = REVIEW_AGAIN.includes(problem.code) ? 'review_again' : RELOAD.includes(problem.code) ? 'reload' : 'none';
       return { kind: 'refused', problem, next };
     }
-    return reconcile(api, target, wait);
+    return reconcile(api, target, wait, problem);
   }
 }

@@ -46,7 +46,7 @@ describe('publishDraft', () => {
   describe('when the answer never came', () => {
     const lost = [new NoAnswer(), new TimedOut(), new BackendUnavailable(), new ApiError(502, 'control_plane_bad_response', 't', {}), new ApiError(500, 'internal_error', 't', {})];
 
-    it.each(lost)('reads the revisions twice, %#, and reports the revision when it is the reviewed one by this user', async (error) => {
+    it.each(lost)('reads the newest revision after a lost answer (case %#) and reports it when it is the reviewed one by this user', async (error) => {
       const api = fakeManagedApi({ publish: async () => Promise.reject(error), listRevisions: newest(mine()) });
       const d = deps(api);
       const result = await publishDraft(d, target);
@@ -65,7 +65,7 @@ describe('publishDraft', () => {
     it('says no new generation was created only when two reads agree that none was', async () => {
       const api = fakeManagedApi({ publish: async () => Promise.reject(new NoAnswer()), listRevisions: newest(revision(5)) });
       const d = deps(api);
-      expect(await publishDraft(d, target)).toEqual({ kind: 'not_created' });
+      expect(await publishDraft(d, target)).toMatchObject({ kind: 'not_created', problem: { code: 'no_answer' } });
       expect(api.listRevisions).toHaveBeenCalledTimes(2);
       expect(d.wait).toHaveBeenCalledWith(3000);
     });
@@ -77,20 +77,28 @@ describe('publishDraft', () => {
       ['it is two generations on', revision(7, { content_sha256: SHA, published_by: 'user-1' })],
     ])('does not claim the revision when %s', async (_name, item) => {
       const api = fakeManagedApi({ publish: async () => Promise.reject(new NoAnswer()), listRevisions: newest(item) });
-      expect(await publishDraft(deps(api), target)).toEqual({ kind: 'cannot_tell' });
+      expect(await publishDraft(deps(api), target)).toMatchObject({ kind: 'cannot_tell', problem: { code: 'no_answer' } });
     });
 
     it('cannot tell when the revisions cannot be read, or the two reads disagree about the newest generation', async () => {
       const unreadable = fakeManagedApi({ publish: async () => Promise.reject(new NoAnswer()), listRevisions: async () => Promise.reject(new NoAnswer()) });
-      expect(await publishDraft(deps(unreadable), target)).toEqual({ kind: 'cannot_tell' });
+      expect(await publishDraft(deps(unreadable), target)).toMatchObject({ kind: 'cannot_tell', problem: { code: 'no_answer' } });
       const reads = [newest(revision(4))(), newest(revision(5))()];
       const odd = fakeManagedApi({ publish: async () => Promise.reject(new NoAnswer()), listRevisions: async () => reads.shift()! });
-      expect(await publishDraft(deps(odd), target)).toEqual({ kind: 'cannot_tell' });
+      expect(await publishDraft(deps(odd), target)).toMatchObject({ kind: 'cannot_tell', problem: { code: 'no_answer' } });
     });
 
     it('treats a set that has no revision at all (generation 0 expected) as a set where nothing was created', async () => {
       const api = fakeManagedApi({ publish: async () => Promise.reject(new NoAnswer()), listRevisions: newest(null) });
-      expect(await publishDraft(deps(api), { ...target, generation: 0 })).toEqual({ kind: 'not_created' });
+      expect(await publishDraft(deps(api), { ...target, generation: 0 })).toMatchObject({ kind: 'not_created', problem: { code: 'no_answer' } });
+    });
+
+    it('carries the problem of the lost answer, with its code and request id, into the outcomes that settle nothing', async () => {
+      const lost = new ApiError(500, 'internal_error', 't', { code: 'internal_error', request_id: 'req-9' });
+      const none = fakeManagedApi({ publish: async () => Promise.reject(lost), listRevisions: newest(revision(5)) });
+      expect(await publishDraft(deps(none), target)).toMatchObject({ kind: 'not_created', problem: { code: 'internal_error', requestId: 'req-9', retryAfter: null } });
+      const unreadable = fakeManagedApi({ publish: async () => Promise.reject(lost), listRevisions: async () => Promise.reject(new NoAnswer()) });
+      expect(await publishDraft(deps(unreadable), target)).toMatchObject({ kind: 'cannot_tell', problem: { code: 'internal_error', requestId: 'req-9' } });
     });
 
     it('never calls publish a second time, whatever the reads say', async () => {

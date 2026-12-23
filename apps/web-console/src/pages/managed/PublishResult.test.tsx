@@ -76,9 +76,15 @@ describe('PublishResult', () => {
     expect(screen.getByText('canary rollout, 1 canary node, 600 seconds of soak')).toBeInTheDocument();
   });
 
-  it('links to the rollout the control plane opened, without waiting for the fleet reading', () => {
+  it('links to the rollout the control plane opened in its answer, before the fleet reading reports anything', () => {
     mount();
     expect(screen.getByRole('link', { name: 'View the rollout' })).toHaveAttribute('href', '/configuration/rollouts/55555555-5555-4555-8555-555555555555');
+  });
+
+  it('describes a publish to a set with no registered nodes as the control plane answered it, without a soak claim', () => {
+    mount(undefined, publishedRevision({ rollout: { id: '66666666-6666-4666-8666-666666666666', mode: 'immediate', state: 'promoted', cohort_size: 0, soak_seconds: 0 } }));
+    expect(screen.getByText('immediate rollout, 0 canary nodes, 0 seconds of soak')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'View the rollout' })).toHaveAttribute('href', '/configuration/rollouts/66666666-6666-4666-8666-666666666666');
   });
 
   it('says so when the revision was found by reading the revisions after an unanswered publish', () => {

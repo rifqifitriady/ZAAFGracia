@@ -157,6 +157,7 @@ function Outcome({ outcome }: { outcome: Settled }) {
     return (
       <div role="alert" className={styles.notice}>
         <p>{t.notCreated}</p>
+        <ProblemCardBody problem={outcome.problem} />
       </div>
     );
   }
@@ -164,6 +165,7 @@ function Outcome({ outcome }: { outcome: Settled }) {
     return (
       <div role="alert" className={styles.problem}>
         <p>{t.cannotTell}</p>
+        <ProblemCardBody problem={outcome.problem} />
         <Link to={revisionsTabPath}>{t.openRevisions}</Link>
       </div>
     );
@@ -171,6 +173,7 @@ function Outcome({ outcome }: { outcome: Settled }) {
   return (
     <div role="alert" className={styles.problem}>
       <p>{outcome.kind === 'not_published' ? t.notPublished : t.nothingPublished}</p>
+      {outcome.kind === 'not_published' && outcome.problem.retryAfter !== null && <p>{t.retryAfter(outcome.problem.retryAfter)}</p>}
       <ProblemCardBody problem={outcome.problem} />
     </div>
   );

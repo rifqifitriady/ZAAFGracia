@@ -1,8 +1,10 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, NoAnswer } from '../../api/client';
+import { publishStrings } from '../../i18n/managedPublish';
+import { RECHECK_DELAY_MS } from '../../managed/publishFlow';
 import { ManagedSessionContext } from '../../managed/ManagedContext';
 import type { ReviewSnapshot } from '../../managed/useReviewData';
 import { draftRead, fakeManagedApi, policy, publishedRevision, revision, SHA, setSummary } from '../../test/fakeManagedApi';
@@ -105,6 +107,35 @@ describe('PublishDialog', () => {
     expect(screen.getByRole('button', { name: 'Close' })).toBeInTheDocument();
   });
 
+  it('shows how long the control plane asks to wait when it is busy', async () => {
+    const api = fakeManagedApi({ publish: async () => Promise.reject(new ApiError(503, 'validator_busy', 't', { code: 'validator_busy' }, 7)) }, 'publisher');
+    mount(api);
+    await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+    expect(await screen.findByText('The control plane asks you to wait 7 seconds before you try again.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+  });
+
+  it('says nothing about waiting when the control plane gave no wait time', async () => {
+    const api = fakeManagedApi({ publish: async () => Promise.reject(new ApiError(503, 'set_busy', 't', { code: 'set_busy' })) }, 'publisher');
+    mount(api);
+    await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+    expect(await screen.findByText(/The control plane was busy/)).toBeInTheDocument();
+    expect(screen.queryByText(/asks you to wait/)).toBeNull();
+  });
+
+  it('shows the problem and the request id for a refusal that needs a reload, with Close and no retry', async () => {
+    const api = fakeManagedApi({ publish: async () => Promise.reject(new ApiError(428, 'precondition_required', 't', { code: 'precondition_required', request_id: 'req-5' })) }, 'publisher');
+    mount(api);
+    await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Nothing was published.');
+    expect(alert).toHaveTextContent('Reload the page and try again.');
+    expect(alert).toHaveTextContent('req-5');
+    expect(screen.getByRole('button', { name: 'Close' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Review again' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  });
+
   it('offers Try again for a busy control plane, and sends the publish again only when the person presses it', async () => {
     const busy = fakeManagedApi({ publish: vi.fn().mockRejectedValueOnce(new ApiError(503, 'set_busy', 't', { code: 'set_busy' })).mockResolvedValue(publishedRevision()) }, 'publisher');
     const first = mount(busy);
@@ -116,25 +147,58 @@ describe('PublishDialog', () => {
     expect(busy.publish).toHaveBeenCalledTimes(2);
   });
 
-  it('never offers a retry when the outcome is unknown, and says what it found', { timeout: 15_000 }, async () => {
-    const lost = fakeManagedApi({ publish: async () => Promise.reject(new NoAnswer()), listRevisions: async () => ({ items: [revision(5)], next_before: null }) }, 'publisher');
-    mount(lost);
-    await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
-    expect(await screen.findByText(/No new generation was created/, undefined, { timeout: 6000 })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
-    expect(lost.publish).toHaveBeenCalledTimes(1);
-  });
+  describe('when the answer is lost', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
 
-  it('shows the problem text, never a retry, for a 5xx that may or may not have written', { timeout: 15_000 }, async () => {
-    const lost = fakeManagedApi({ publish: async () => Promise.reject(new ApiError(500, 'internal_error', 't', {})), listRevisions: async () => ({ items: [revision(7)], next_before: null }) }, 'publisher');
-    mount(lost);
-    await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
-    expect(await screen.findByText(/could not find out whether the revision was created/, undefined, { timeout: 6000 })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Open the revisions' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
-    expect(lost.publish).toHaveBeenCalledTimes(1);
+    async function publishWithFakeTimers() {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      await user.click(screen.getByRole('button', { name: 'Publish' }));
+      // The flow reads, waits RECHECK_DELAY_MS, and reads again.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(RECHECK_DELAY_MS);
+      });
+    }
+
+    it('never offers a retry when no new generation was created, and shows the problem with its request id', async () => {
+      const lost = fakeManagedApi({ publish: async () => Promise.reject(new ApiError(500, 'internal_error', 't', { code: 'internal_error', request_id: 'req-9' })), listRevisions: async () => ({ items: [revision(5)], next_before: null }) }, 'publisher');
+      mount(lost);
+      await publishWithFakeTimers();
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent('No new generation was created.');
+      expect(alert).toHaveTextContent('internal_error');
+      expect(alert).toHaveTextContent('req-9');
+      expect(alert).toHaveTextContent(publishStrings.outcomeUnknown);
+      expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
+      expect(lost.publish).toHaveBeenCalledTimes(1);
+    });
+
+    it('shows the problem text and request id, a link to the revisions and no retry when it cannot tell', async () => {
+      const lost = fakeManagedApi({ publish: async () => Promise.reject(new ApiError(500, 'internal_error', 't', { code: 'internal_error', request_id: 'req-9' })), listRevisions: async () => ({ items: [revision(7)], next_before: null }) }, 'publisher');
+      mount(lost);
+      await publishWithFakeTimers();
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent('could not find out whether the revision was created');
+      expect(alert).toHaveTextContent(publishStrings.outcomeUnknown);
+      expect(alert).toHaveTextContent('internal_error');
+      expect(alert).toHaveTextContent('req-9');
+      expect(screen.getByRole('link', { name: 'Open the revisions' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
+      expect(lost.publish).toHaveBeenCalledTimes(1);
+    });
+
+    it('hands the revision it found to the page and says it was recovered', async () => {
+      const mine = revision(6, { content_sha256: SHA, published_by: 'user-1', kind: 'publish' });
+      const lost = fakeManagedApi({ publish: async () => Promise.reject(new NoAnswer()), listRevisions: async () => ({ items: [mine], next_before: null }) }, 'publisher');
+      const { props } = mount(lost);
+      await publishWithFakeTimers();
+      await waitFor(() => expect(props.onPublished).toHaveBeenCalledWith(expect.objectContaining({ generation: 6, rollout: null }), true));
+      expect(lost.publish).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('cannot be closed while the request is out', async () => {

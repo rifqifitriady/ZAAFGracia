@@ -31,8 +31,8 @@ export function PublishResult({ revision, recovered = false, onDone }: { revisio
       </h2>
       <div className={styles.stack}>
         <p>{t.sent}</p>
-        {recovered && <p className={styles.resultNote}>{publishStrings.publish.recovered(revision.generation)}</p>}
-        {rollout && <p className={styles.resultNote}>{t.rollout(cleanShort(rollout.mode), rollout.cohort_size, rollout.soak_seconds)}</p>}
+        {recovered && <p className={styles.muted}>{publishStrings.publish.recovered(revision.generation)}</p>}
+        {rollout && <p className={styles.muted}>{t.rollout(cleanShort(rollout.mode), rollout.cohort_size, rollout.soak_seconds)}</p>}
         {!progress.reported && <p role="status">{t.waitingReport(revision.generation)}</p>}
         {progress.reported && progress.superseded && <p role="status">{t.superseded}</p>}
         {progress.reported && !progress.superseded && progress.fleet && (

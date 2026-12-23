@@ -104,6 +104,7 @@ export const publishStrings = {
     close: 'Close',
     nothingPublished: 'Nothing was published.',
     notPublished: 'Nothing was published. The control plane was busy; try again in a moment.',
+    retryAfter: (seconds: number) => `The control plane asks you to wait ${seconds} ${seconds === 1 ? 'second' : 'seconds'} before you try again.`,
     checkingOutcome: 'The control plane did not answer. Checking whether the revision was created…',
     recovered: (generation: number) => `The control plane did not answer, but the revision was created. Published as generation ${generation}.`,
     notCreated: 'No new generation was created. The draft is as you left it. Review it and publish again if you still want to.',
