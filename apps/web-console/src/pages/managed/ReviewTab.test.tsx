@@ -54,14 +54,35 @@ describe('Review & publish', () => {
     const dialog = await screen.findByRole('alertdialog', { name: 'Publish generation 6' });
     await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Publish' })).toBeEnabled());
     await user.click(within(dialog).getByRole('button', { name: 'Publish' }));
-    expect(await screen.findByRole('heading', { name: 'Published as generation 6' })).toBeInTheDocument();
+    const result = await screen.findByRole('heading', { name: 'Published as generation 6' });
+    // The review and the pressed button are gone: focus is on the heading of the result.
+    await waitFor(() => expect(result).toHaveFocus());
     expect(api.publish).toHaveBeenCalledWith('csrf-1', expect.any(String), { draftVersion: 3, generation: 5 });
     expect(screen.getByText('Waiting for the control plane to report generation 6.')).toBeInTheDocument();
     // The sets are read again so that the generation in every other page moves on at once.
     await waitFor(() => expect(api.listSets.mock.calls.length).toBeGreaterThan(1));
     await user.click(screen.getByRole('button', { name: 'Back to the review' }));
     expect(await screen.findByRole('button', { name: 'Publish this draft' })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Publish this draft' })).toHaveFocus());
     expect(screen.queryByRole('heading', { name: 'Published as generation 6' })).toBeNull();
+  });
+
+  it('returns focus to Publish this draft when the dialog is closed with Cancel or Escape, and keeps one Publish button while it is open', async () => {
+    const { user } = renderManaged(PATH, reviewApi('publisher'));
+    const trigger = await screen.findByRole('button', { name: 'Publish this draft' });
+    await user.click(trigger);
+    const dialog = await screen.findByRole('alertdialog', { name: 'Publish generation 6' });
+    // The trigger is the same element, not a disabled copy of it: that is the element focus can return to.
+    expect(screen.getAllByRole('button', { name: 'Publish this draft', hidden: true })).toEqual([trigger]);
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(trigger).toBeInTheDocument();
+    await waitFor(() => expect(trigger).toHaveFocus());
+    await user.click(trigger);
+    await screen.findByRole('alertdialog', { name: 'Publish generation 6' });
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    await waitFor(() => expect(trigger).toHaveFocus());
   });
 
   it('gives an editor the diff and the reason Publish is not for them', async () => {

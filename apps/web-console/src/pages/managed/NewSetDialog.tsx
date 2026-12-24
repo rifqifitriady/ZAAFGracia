@@ -53,6 +53,8 @@ function NewSetForm({ onClose, onLocked }: { onClose: () => void; onLocked: (loc
   const valid = SET_NAME.test(name);
   const locked = phase.kind === 'creating' || phase.kind === 'created';
   useEffect(() => onLocked(locked), [locked, onLocked]);
+  // Closing the dialog (or leaving the page) never leaves the overlay believing a request is out.
+  useEffect(() => () => onLocked(false), [onLocked]);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();

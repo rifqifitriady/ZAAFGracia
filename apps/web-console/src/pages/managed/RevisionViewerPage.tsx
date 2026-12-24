@@ -120,7 +120,7 @@ export function RevisionViewerPage() {
             <>
               <div className={styles.row}>
                 <UseAsDraftButton generation={generation} onReplaced={setReplaced} />
-                <Button variant="secondary" onPress={() => setCompare((shown) => !shown)}>
+                <Button variant="secondary" aria-expanded={compare} onPress={() => setCompare((shown) => !shown)}>
                   {compare ? publishStrings.revisions.compareHide : publishStrings.revisions.compare}
                 </Button>
               </div>

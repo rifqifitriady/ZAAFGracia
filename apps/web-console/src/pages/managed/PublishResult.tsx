@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { Link } from 'react-router';
 import { publishStrings } from '../../i18n/managedPublish';
 import { useManagedSet } from '../../managed/ManagedContext';
@@ -24,9 +25,12 @@ export function PublishResult({ revision, recovered = false, onDone }: { revisio
   // The rollout the fleet reading found is this publish's only when nothing newer exists.
   const found = progress.reported && !progress.superseded ? progress.data?.rollout : null;
   const rolloutId = rollout?.id ?? found?.id ?? null;
+  // The review, and the button that was pressed, are gone: focus moves to the heading, which a screen reader then reads.
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => heading.current?.focus(), []);
   return (
     <section className={card.card} aria-labelledby="published-title">
-      <h2 id="published-title" className={card.cardTitle}>
+      <h2 id="published-title" ref={heading} tabIndex={-1} className={card.cardTitle}>
         {t.title(revision.generation)}
       </h2>
       <div className={styles.stack}>

@@ -63,6 +63,15 @@ function Review() {
   const [published, setPublished] = useState<{ revision: PublishedRevision; recovered: boolean } | null>(null);
 
   const data = review.data;
+
+  // The button that pressed Back to the review is gone with the result card: focus goes to the Publish control of the review.
+  const publishSection = useRef<HTMLElement>(null);
+  const backFromResult = useRef(false);
+  useEffect(() => {
+    if (published !== null || !backFromResult.current || !data) return;
+    backFromResult.current = false;
+    publishSection.current?.querySelector('button')?.focus();
+  }, [published, data]);
   const refreshReview = review.refresh;
   const saveStatus = local?.saveStatus ?? 'saved';
   const serverVersion = local?.serverVersion ?? null;
@@ -90,7 +99,9 @@ function Review() {
   // Two polls decide whether the page is current: the set's own (a newer generation, a control plane that went away)
   // and the review's. Either one being stale pauses publishing.
   const stale = review.stale || liveRead.stale;
-  const gate = publishGate({ role: session.role, review: data, saveStatus, stale, liveGeneration: live.generation, publishing: dialog !== null });
+  // `publishing` stays false: the open dialog is modal, so the trigger cannot be pressed twice, and swapping it for a disabled copy
+  // while the dialog is open would unmount the element that focus has to return to when the dialog closes.
+  const gate = publishGate({ role: session.role, review: data, saveStatus, stale, liveGeneration: live.generation, publishing: false });
 
   const diff = useMemo(() => {
     if (!data || data.draft.document === null) return null;
@@ -136,6 +147,7 @@ function Review() {
         revision={published.revision}
         recovered={published.recovered}
         onDone={() => {
+          backFromResult.current = true;
           setPublished(null);
           void reread();
         }}
@@ -180,7 +192,7 @@ function Review() {
           </div>
         )}
       </section>
-      <section className={`${card.card} ${styles.stack}`} aria-labelledby={publishHeading}>
+      <section ref={publishSection} className={`${card.card} ${styles.stack}`} aria-labelledby={publishHeading}>
         <h2 id={publishHeading} className={card.cardTitle}>
           {t.publishTitle}
         </h2>

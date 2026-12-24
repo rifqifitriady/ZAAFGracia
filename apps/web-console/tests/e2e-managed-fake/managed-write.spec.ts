@@ -61,6 +61,8 @@ test.describe('publishing from the console', () => {
     await dialog.getByRole('button', { name: 'Publish', exact: true }).click();
 
     await expect(page.getByRole('heading', { name: 'Published as generation 6' })).toBeVisible();
+    // The review and the button that was pressed are gone: focus is on the heading of the result, where a screen reader starts reading.
+    await expect(page.getByRole('heading', { name: 'Published as generation 6' })).toBeFocused();
     await expect(page.getByText('Configuration sent. Waiting for gateway confirmation.')).toBeVisible();
     // The control plane wants generation 6 on the canary node, which still runs 5: the page says the gate is closed and does not say any node runs 6.
     await expect(page.getByText('Canary gate closed')).toBeVisible();
@@ -75,6 +77,50 @@ test.describe('publishing from the console', () => {
     const publishes = await writes('/publish');
     expect(publishes).toHaveLength(1);
     expect(publishes[0]).toMatchObject({ if_match: '"5"', draft_version: 4, status: 201 });
+  });
+
+  test('the publish dialog gives focus back to its button, and scrolls when the screen is too short for it', async ({ page }, testInfo) => {
+    await signIn(page, 'pub', ROUTE_EDITOR);
+    await editHost(page, 'focus.example');
+    await openReview(page);
+    await page.getByRole('button', { name: 'Validate' }).first().click();
+    await expect(page.getByText('Valid', { exact: true })).toBeVisible();
+    const trigger = page.getByRole('button', { name: 'Publish this draft' });
+    const dialog = page.getByRole('alertdialog', { name: 'Publish generation 6' });
+    // Cancel, then Escape: both return to the button that opened the dialog.
+    await trigger.click();
+    await expect(dialog.getByRole('button', { name: 'Publish', exact: true })).toBeEnabled();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    await trigger.click();
+    await expect(dialog.getByRole('button', { name: 'Publish', exact: true })).toBeEnabled();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+
+    // A screen as short as a phone on its side, or text at 200%: the dialog scrolls inside the overlay and every button can be reached.
+    const width = page.viewportSize()!.width;
+    await page.setViewportSize({ width, height: 320 });
+    await trigger.click();
+    await expect(dialog.getByRole('button', { name: 'Publish', exact: true })).toBeEnabled();
+    const metrics = await dialog.evaluate((element) => ({
+      client: element.clientHeight,
+      scroll: element.scrollHeight,
+      overflowY: getComputedStyle(element).overflowY,
+      top: element.getBoundingClientRect().top,
+      bottom: element.getBoundingClientRect().bottom,
+    }));
+    expect(metrics.overflowY).toBe('auto');
+    expect(metrics.scroll, 'the dialog is taller than this screen, so it has to scroll').toBeGreaterThan(metrics.client);
+    expect(metrics.top).toBeGreaterThanOrEqual(0);
+    expect(metrics.bottom).toBeLessThanOrEqual(320);
+    await dialog.getByRole('button', { name: 'Publish', exact: true }).scrollIntoViewIfNeeded();
+    await expect(dialog.getByRole('button', { name: 'Publish', exact: true })).toBeInViewport({ ratio: 1 });
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeInViewport({ ratio: 1 });
+    await checkPage(page, 'publish-dialog-short-screen', testInfo);
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(trigger).toBeFocused();
   });
 
   test('a draft the validator refuses shows why and cannot be published', async ({ page }, testInfo) => {

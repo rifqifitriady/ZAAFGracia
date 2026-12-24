@@ -11,6 +11,10 @@
   width: min(460px, 100%);
 }
 .dialog {
+  /* A dialog taller than the screen (a phone on its side, text at 200%) scrolls inside the overlay instead of being cut off. */
+  max-height: calc(100dvh - 2 * var(--space-4));
+  overflow-y: auto;
+  overflow-wrap: anywhere;
   background: var(--color-surface);
   border-radius: var(--radius-card);
   padding: var(--space-6);
