@@ -21,7 +21,7 @@ async function api(page: Page, method: 'GET' | 'POST' | 'PUT', path: string, opt
     data: options.body === undefined ? undefined : JSON.stringify(options.body),
   });
   const text = await response.text();
-  return { status: response.status(), body: text === '' ? null : (JSON.parse(text) as Record<string, any>) };
+  return { status: response.status(), body: text === '' ? null : (JSON.parse(text) as Record<string, unknown>) };
 }
 
 const setId = async (page: Page, name: string) => {
