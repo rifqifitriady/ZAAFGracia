@@ -27,7 +27,8 @@ export const writeProblems: Record<string, string> = {
   gatewayd_output_too_large: 'The check produced more output than the control plane keeps. Try again; if it repeats, tell your administrator.',
   gatewayd_failed: 'The control plane could not run its check. Try again; if it repeats, tell your administrator.',
   deployment_set_exists: 'A deployment set with that name already exists.',
-  step_up_required: 'Publishing without a canary needs a fresh confirmation, which this console version does not offer yet.',
+  step_up_required: 'This needs a recent sign-in. Sign in again, then repeat the action.',
+  rollout_not_open: 'The rollout is not open any more. Another person may have changed it.',
 };
 
 export const publishStrings = {

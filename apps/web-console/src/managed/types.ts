@@ -295,3 +295,9 @@ export interface ValidationRead extends DraftValidation {
 export interface PublishedRevision extends RevisionSummary {
   rollout: { id: string; mode: RolloutMode; state: RolloutState; cohort_size: number; soak_seconds: number } | null;
 }
+
+/** `POST .../rollback` (201): the new revision (`kind: "rollback"`), the rollout it opened, and whether the draft differs from what was rolled back to. */
+export interface RollbackResult extends RevisionSummary {
+  rollout: { id: string; mode: RolloutMode; state: RolloutState };
+  draft_differs: boolean;
+}

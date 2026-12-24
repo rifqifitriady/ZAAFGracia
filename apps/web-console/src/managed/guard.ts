@@ -54,6 +54,10 @@ export function guardManaged(api: ManagedApi, hooks: GuardHooks): ManagedApi {
     putDraft: guard((...args: Args<'putDraft'>) => api.putDraft(...args)),
     validateDraft: guard((...args: Args<'validateDraft'>) => api.validateDraft(...args)),
     publish: guard((...args: Args<'publish'>) => api.publish(...args)),
+    rollback: guard((...args: Args<'rollback'>) => api.rollback(...args)),
+    haltRollout: guard((...args: Args<'haltRollout'>) => api.haltRollout(...args)),
+    promoteRollout: guard((...args: Args<'promoteRollout'>) => api.promoteRollout(...args)),
+    putPolicy: guard((...args: Args<'putPolicy'>) => api.putPolicy(...args)),
     createSet: guard((...args: Args<'createSet'>) => api.createSet(...args)),
   };
 }
