@@ -37,6 +37,6 @@
   outline-offset: 2px;
 }
 .count {
+  /* Quiet by weight, not by opacity: fading the text made --color-muted on white 4.43:1, under the 4.5:1 minimum. */
   font-weight: 400;
-  opacity: 0.85;
 }
