@@ -59,9 +59,10 @@ describe('API Gateway detail', () => {
 
   it('shows two listeners that share an ID, as the draft allows while it is being edited, without a key warning', async () => {
     const draft = loadExampleConfig();
+    const first = draft.spec.listeners[0]!;
     draft.spec.listeners = [
-      { ...draft.spec.listeners[0], id: 'web', address: '0.0.0.0:8080' },
-      { ...draft.spec.listeners[0], id: 'web', address: '0.0.0.0:8081' },
+      { ...first, id: 'web', address: '0.0.0.0:8080' },
+      { ...first, id: 'web', address: '0.0.0.0:8081' },
     ];
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     renderDetail(draft);
