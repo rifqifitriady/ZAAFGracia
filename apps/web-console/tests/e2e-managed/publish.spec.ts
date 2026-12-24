@@ -97,8 +97,9 @@ test('the real validator refuses a path with a query, names the pointer, and pub
   await page.getByRole('button', { name: 'Validate' }).first().click();
   const review = page.getByRole('tabpanel', { name: 'Review & publish' });
   await expect(review.getByText('1 error', { exact: true })).toBeVisible();
-  // The finding is found by the pointer the validator names, not by the wording of its message.
-  await expect(review.getByRole('listitem').filter({ hasText: '/spec/routes/0/matches/0/path/value' })).toBeVisible();
+  // The finding is the one that names the pointer and is not a change line of the diff.
+  const finding = review.getByRole('listitem').filter({ hasText: '/spec/routes/0/matches/0/path/value' }).filter({ hasNotText: 'Before:' });
+  await expect(finding).toBeVisible();
   const publish = page.getByRole('button', { name: 'Publish this draft' });
   await expect(publish).toHaveAttribute('aria-disabled', 'true');
   await expect(publish).toHaveAccessibleDescription('The control plane found 1 error in this draft. Fix it first.');
