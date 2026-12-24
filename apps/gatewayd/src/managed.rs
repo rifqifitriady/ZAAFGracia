@@ -1151,8 +1151,8 @@ mod tests {
             &apply,
             minimal(with_plugin_socket("/run/gateway-plugin/enrich.sock")),
         );
-        // The refusal is immediate. Were it missing, the apply would try to connect to
-        // the socket, so wait with a limit: a regression fails here instead of hanging.
+        // The refusal is immediate. Wait with a limit all the same: a regression
+        // fails at the assertion below instead of hanging the test run.
         let deadline = Instant::now() + Duration::from_secs(10);
         while !applier.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -1164,13 +1164,74 @@ mod tests {
         let ApplyOutcome::Rejected(errors) = applier.join().unwrap() else {
             panic!("a socket outside the allowed roots must be NACKed")
         };
-        let seen: Vec<(&str, &str)> = errors
+        let codes: Vec<(&str, &str)> = errors
             .iter()
             .map(|e| (e.code.as_str(), e.pointer.as_str()))
             .collect();
         assert_eq!(
-            seen,
+            codes,
             [("PATH_NOT_ALLOWED", "/spec/plugin_servers/0/socket_path")]
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing was handed over for a refused snapshot"
+        );
+        assert!(
+            apply.first.lock().unwrap().is_some(),
+            "still waiting for a first snapshot"
+        );
+    }
+
+    #[test]
+    fn a_first_snapshot_binding_an_unreachable_plugin_server_is_nacked_and_keeps_waiting() {
+        // The socket lies inside the root, so the confinement lets it through; the
+        // entry is bound and fail-closed, and nothing listens on the socket, so
+        // the handshake that every managed apply runs refuses the snapshot.
+        let root = std::env::temp_dir().join(format!("zaaf-managed-plugin-{}", std::process::id()));
+        let socket = root.join("enrich.sock");
+        let socket = socket.to_str().unwrap().to_string();
+        let b = bootstrap_with_roots(&[root.to_str().unwrap()]);
+        let (tx, rx) = mpsc::channel();
+        let apply = Arc::new(ManagedApply::new(b, load_snapshot, tx));
+        let bytes = minimal(|doc| {
+            doc["spec"]["plugin_servers"] = json!([{ "id": "enrich", "socket_path": socket }]);
+            doc["spec"]["plugins"] = json!([{
+                "id": "p",
+                "kind": "python",
+                "server": "enrich",
+                "plugin": "enrich",
+                "config": {},
+                "input_headers": [],
+                "owned_headers": ["x-tier"],
+                "deadline_ms": 200,
+                "failure_mode": "closed",
+                "allow_reject": false
+            }]);
+            doc["spec"]["routes"][0]["plugin_ids"] = json!(["p"]);
+        });
+        let applier = apply_on_thread(&apply, bytes);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !applier.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            applier.is_finished(),
+            "the apply did not return: the handshake did not refuse the snapshot"
+        );
+        let ApplyOutcome::Rejected(errors) = applier.join().unwrap() else {
+            panic!("an unreachable fail-closed plugin server must be NACKed")
+        };
+        let codes: Vec<(&str, &str)> = errors
+            .iter()
+            .map(|e| (e.code.as_str(), e.pointer.as_str()))
+            .collect();
+        assert_eq!(
+            codes,
+            [("PLUGIN_UNAVAILABLE", "/spec/plugin_servers/0/socket_path")]
+        );
+        assert!(
+            errors.iter().all(|e| !e.message.contains(&socket)),
+            "a message must not name the path: {errors:?}"
         );
         assert!(
             rx.try_recv().is_err(),
