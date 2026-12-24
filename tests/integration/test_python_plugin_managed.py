@@ -368,6 +368,10 @@ def test_no_surface_of_a_managed_node_carries_a_value_from_a_plugin_config(
     wait_for(lambda: node.ready()[0] == 200, 20, "ready")
     response = get(port)
     assert upstream_values(response, "x-gateway") == [CANARY], "the plugin did receive its config"
+    # The access log is written by a background thread: wait for this request's entry, so that the check
+    # below cannot pass on a log that does not hold it yet.
+    request_id = response.headers["x-request-id"]
+    wait_for(lambda: f'"request_id":"{request_id}"' in node.log_path.read_text(), 10, "this request's access entry")
     assert CANARY not in surfaces()
 
     # Failed from the cache: the server is down when the node restarts without a control plane.
@@ -399,14 +403,17 @@ def test_a_canary_whose_plugin_server_lacks_the_plugin_halts_the_rollout(
         published(cp, set_id, document(port, canary.socket, [backend("echo-a", upstream)]))
         ack(default, "edge-1")
         wait_for(lambda: cp.node(set_id, "edge-c")["converged"], 15, "generation 1 on the canary")
+        node_generation = canary.status()["generation"]
         set_policy(cp, set_id, 3)
         ghost = plugin_config(canary, port, upstream, plugin.socket, [python_plugin("p", plugin="ghost")])
         rollout_id = published(cp, set_id, ghost)["rollout"]["id"]
         wait_for(lambda: state(cp, set_id, rollout_id) == "halted", 15, "the halt")
         detail = rollout(cp, set_id, rollout_id)
         assert detail["halt_reason"] == [{"node_id": "edge-c", "code": "PLUGIN_INVALID", "pointer": "/spec/plugins/0/plugin"}]
+        assert cp.node(set_id, "edge-c")["active"]["generation"] == 1, "the canary's active generation is still 1"
+        assert canary.status()["generation"] == node_generation, "the node did not apply the refused snapshot"
         assert get(port).status_code == 200, "the canary keeps serving generation 1"
-        item = cp.node(set_id, "edge-1")
-        assert item["active"] is None or item["active"]["generation"] == 1, "the default cohort never received generation 2"
+        assert cp.node(set_id, "edge-1")["active"]["generation"] == 1, "the default cohort stays on generation 1"
+        default.no_snapshot(2)  # and it was never sent generation 2
     finally:
         canary.stop()

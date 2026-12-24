@@ -396,8 +396,10 @@ mod tests {
         )
         .unwrap_or_else(|_| panic!("the bootstrap document must parse"));
         let policy = PathPolicy::for_bootstrap(&bootstrap);
-        assert_eq!(code(&policy, &absolute), Some(PATH_NOT_ALLOWED));
+        // Clean up before asserting, so a failing run leaves nothing in the tree.
+        let refused = code(&policy, &absolute);
         std::fs::remove_file(&absolute).unwrap();
         std::fs::remove_dir_all(base).unwrap();
+        assert_eq!(refused, Some(PATH_NOT_ALLOWED));
     }
 }
