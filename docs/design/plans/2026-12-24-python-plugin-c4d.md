@@ -1680,7 +1680,7 @@ The script starts from a host with no ZAAF Gracia install, as `plugin-smoke.sh` 
         run: deploy/tests/plugin-managed-smoke.sh "dist/zaaf-gracia-$VERSION-linux-${{ matrix.arch }}.tar.gz"
 ```
 
-The CI runner may be blocked by billing; this test runs on a lab VM then (Task 7). `plugin-managed-smoke.sh` is the first place that checks `RuntimeDirectoryPreserve=yes` on real systemd. If the line `[[ -d /run/gateway-plugin ]] || fail ...` fails there, the decision P4 is wrong for that systemd version: stop, report it, and do not paper over it with a different assertion.
+This test needs a Linux host with systemd, which a CI runner or a lab VM provides (Task 7). `plugin-managed-smoke.sh` is the first place that checks `RuntimeDirectoryPreserve=yes` on real systemd. If the line `[[ -d /run/gateway-plugin ]] || fail ...` fails there, the decision P4 is wrong for that systemd version: stop, report it, and do not paper over it with a different assertion.
 
 - [ ] **Step 2: The runbook for the plugin server (`docs/runbooks/python-plugins.md`, English)**
 
@@ -3069,4 +3069,4 @@ Each decision has the plan's default and a recommendation. Those that change beh
 | S6 | The merged C4c documents say the TECHNICAL_DESIGN and E1 updates "move with C4d" | Done in Task 6 |
 | S7 | Not run before the plan was written: all `cargo` commands, the new end-to-end file, `plugin-managed-smoke.sh`, `plugin_profile.py` against a gateway, `shellcheck`, every CI job | Each task says which of its checks whoever implements it must run; Task 7 carries the Linux ones |
 | S9 | Spec section 12 and the spec's profile conditions do not say how a gateway that never recovers, or a restarted plugin server's small memory, are to be judged in scenario E | The profile judges the gateway process and fails a gateway that does not recover (P14); amended in section 23 of the spec |
-| S8 | CI may be blocked by billing (spec section 15) | Task 7 runs on a lab VM and does not wait for CI |
+| S8 | The systemd checks need a Linux host (spec section 15) | Task 7 runs them on a lab VM or a Linux CI runner |
