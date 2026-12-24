@@ -283,13 +283,14 @@ scripts/check-tls-backend.sh
 cargo run --locked -p proto-gen && git diff --exit-code -- crates/gateway-distribution/src/proto
 ```
 
-The managed-mode end-to-end files (`test_distribution.py`, `test_fencing.py`, `test_rollout.py`, `test_cp_outage.py`, `test_secret_bootstrap.py`) need the control plane and PostgreSQL 17 (`initdb` from `PG_BIN` or `PATH`, or a server in `GATEWAY_CONTROL_TEST_DSN`). They run in the control-plane venv, as in `control-plane.yml` (details in [python/control-plane/README.md](python/control-plane/README.md#development-and-tests)):
+The managed-mode end-to-end files (`test_distribution.py`, `test_fencing.py`, `test_rollout.py`, `test_cp_outage.py`, `test_secret_bootstrap.py`, `test_python_plugin_managed.py`) need the control plane and PostgreSQL 17 (`initdb` from `PG_BIN` or `PATH`, or a server in `GATEWAY_CONTROL_TEST_DSN`). They run in the control-plane venv, as in `control-plane.yml` (details in [python/control-plane/README.md](python/control-plane/README.md#development-and-tests)):
 
 ```sh
 python/control-plane/.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r tests/integration/requirements.lock
 PG_BIN="$(brew --prefix postgresql@17)/bin" GATEWAYD_BIN="$PWD/target/release/gatewayd" \
   python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py \
-    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py
+    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py \
+    tests/integration/test_python_plugin_managed.py
 ```
 
 `tests/integration/test_cp_outage_30min.py` (a 30-minute control-plane outage, also run by the nightly workflow) is not part of that list and is skipped unless `ZAAF_RUN_30MIN=1` is set (the nightly workflow sets it), so a bare `pytest tests/integration` does not spend 35 minutes on it; run it alone with that variable, under `caffeinate -i` on a laptop.
