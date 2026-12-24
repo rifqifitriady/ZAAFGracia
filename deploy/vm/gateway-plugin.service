@@ -1,0 +1,75 @@
+# ZAAF Gracia Python plugin server: systemd unit for a VM install (deploy/vm/install.sh --with-python-plugins).
+# Paths are fixed by the installer; change them only together with it. gatewayd never starts or stops this
+# unit (C4 spec section 5.1); it only connects to the socket below.
+[Unit]
+Description=ZAAF Gracia Python plugin server
+Documentation=https://github.com/rifqifitriady/ZAAFGracia/blob/main/docs/runbooks/python-plugins.md
+# A crash loop must stay visible: after 10 starts in a minute the unit stays failed.
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=gateway-plugin
+Group=gateway-plugin
+# The interpreter is the release's own virtualenv; -I ignores PYTHON* environment variables and keeps the
+# current directory off the import path. --check fails the start on a bad configuration or plugin before
+# anything binds.
+ExecStartPre=/opt/zaaf-gracia/current/python/venv/bin/python -I -m gateway_plugin_server.main --check --config /etc/gateway-plugin/server.json
+ExecStart=/opt/zaaf-gracia/current/python/venv/bin/python -I -m gateway_plugin_server.main --config /etc/gateway-plugin/server.json
+KillSignal=SIGTERM
+# SIGTERM drains in-flight calls for at most 2 s (DRAIN_SECONDS), then the server exits.
+TimeoutStartSec=30
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=1
+# Exit 78 (bad configuration or plugin) of the main process will not fix itself on restart. This does not
+# cover the ExecStartPre --check run: a bad configuration found there is retried until the start limit
+# above is hit (about 10 s), then the unit stays failed. A crash, a kill and a watchdog restart still
+# restart, up to the same limit.
+RestartPreventExitStatus=78
+# The server pings sd_notify WATCHDOG=1 from its event loop every 3 s; a handler that blocks the loop
+# stops the pings and systemd kills and restarts the server (spec 5.3, D6).
+WatchdogSec=10
+# /run/gateway-plugin holds the socket (0660, created under umask 0117). gatewayd.service joins the group
+# gateway-plugin through a drop-in; the plugin user is not in group gateway.
+RuntimeDirectory=gateway-plugin
+RuntimeDirectoryMode=0750
+# /etc/gateway-plugin holds the server configuration, readable by the plugin user only.
+ConfigurationDirectory=gateway-plugin
+ConfigurationDirectoryMode=0750
+LimitNOFILE=4096
+MemoryMax=512M
+TasksMax=64
+CPUQuota=200%
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# ProtectProc and ProcSubset need systemd 247 or newer; an older systemd ignores them with a warning.
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# The "-" keeps a missing path from failing the start (226/NAMESPACE): /run/gateway only exists once
+# gatewayd runs, and this unit starts before it. So /run/gateway is hidden only when it exists at the start of
+# this unit (a later restart of the plugin server); the admin socket is protected by its mode and group, and by
+# this user not being in group gateway.
+InaccessiblePaths=-/etc/gateway -/var/lib/gateway -/run/gateway
+# An enrichment plugin that needs the network gets the drop-in documented in docs/runbooks/python-plugins.md.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+# MemoryDenyWriteExecute=yes is attempted on the lab VM and added here only if the pinned grpcio works under it.
+
+[Install]
+WantedBy=multi-user.target

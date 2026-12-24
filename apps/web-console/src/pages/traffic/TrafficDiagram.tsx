@@ -58,8 +58,8 @@ function Chips({ chips, x, y, room }: { chips: Chip[]; x: number; y: number; roo
 function pipelineChips(steps: PipelineStep[]): Chip[] {
   if (steps.length === 0) return [{ label: t.noPipeline, tone: 'quiet' }];
   return steps.map((step) =>
-    step.kind === 'lua'
-      ? { label: step.ids.length > 1 ? t.luaCount(step.ids.length) : t.pipeline.lua }
+    step.kind === 'lua' || step.kind === 'python'
+      ? { label: step.ids.length > 1 ? t.pluginCount(t.pipeline[step.kind], step.ids.length) : t.pipeline[step.kind] }
       : { label: t.pipeline[step.kind] },
   );
 }

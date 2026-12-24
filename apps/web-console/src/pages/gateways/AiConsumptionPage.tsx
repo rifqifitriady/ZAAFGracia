@@ -14,16 +14,18 @@ const t = strings.gatewaysMenu.aiConsumption;
 // Drawing geometry, in the SVG's own units.
 const AGENT = { x: 20, width: 190, height: 44 };
 const PROVIDER = { x: 450, width: 300, height: 56 };
-const ROW = 72;
+/** Vertical room per provider box and per agent box; the drawing is as tall as the longer column needs. */
+const PROVIDER_ROW = 72;
+const AGENT_ROW = 56;
 
 /** AI Gateway, Consumption flow: agents on the left, providers on the right, a line per connection. */
 export function AiConsumptionPage() {
   const totals = flowTotals();
   const [open, setOpen] = useState(false);
   const tableId = useId();
-  const height = totals.providers.length * ROW;
+  const height = Math.max(totals.providers.length * PROVIDER_ROW, totals.agents.length * AGENT_ROW);
   const agentY = (i: number) => (height / totals.agents.length) * (i + 0.5);
-  const providerY = (j: number) => ROW * (j + 0.5);
+  const providerY = (j: number) => (height / totals.providers.length) * (j + 0.5);
   const grand = totals.agents.reduce((sum, a) => sum + a.requests, 0);
 
   return (

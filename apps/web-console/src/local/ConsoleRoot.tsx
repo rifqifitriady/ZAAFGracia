@@ -2,7 +2,9 @@ import { Activity, useCallback, useEffect, useMemo, useRef, useState, type React
 import { useConsoleApi } from '../api/ApiContext';
 import { ApiError, BackendUnavailable, type ConsoleApi } from '../api/client';
 import type { ConsoleContext, DraftResponse, SessionInfo } from '../api/types';
+import type { GatewayConfig } from '../contract/native-config';
 import { DraftProvider } from '../draft/DraftProvider';
+import { useExampleSeed } from '../draft/exampleSeed';
 import { strings } from '../i18n/strings';
 import { AppShell } from '../shell/AppShell';
 import { Button } from '../ui/Button';
@@ -34,9 +36,44 @@ export function ConsoleRoot() {
   return <LocalConsole api={api} />;
 }
 
-function ExampleConsole() {
+/** The page shown while the session is checked, and while example mode loads its starting draft. */
+function CheckingPage() {
   return (
-    <DraftProvider>
+    <AuthLayout>
+      <div className={styles.card}>
+        <h1 className={styles.title}>{strings.local.checkingTitle}</h1>
+        <p role="status" className={styles.intro}>
+          {strings.local.connecting}
+        </p>
+      </div>
+    </AuthLayout>
+  );
+}
+
+function ExampleConsole() {
+  const seed = useExampleSeed();
+  // Without a seed the small bundled example is used at once. With one (the demonstration configuration, a
+  // chunk of its own) the draft is made once the seed answers; if it cannot be loaded the small example is
+  // still better than a blank page. The provider keeps the draft from then on.
+  const [start, setStart] = useState<{ config?: GatewayConfig } | null>(seed ? null : {});
+  useEffect(() => {
+    if (!seed) return;
+    let live = true;
+    void seed()
+      .then(
+        (config) => ({ config }),
+        () => ({}),
+      )
+      .then((loaded) => {
+        if (live) setStart(loaded);
+      });
+    return () => {
+      live = false;
+    };
+  }, [seed]);
+  if (!start) return <CheckingPage />;
+  return (
+    <DraftProvider initialConfig={start.config}>
       <AppShell />
     </DraftProvider>
   );
@@ -203,16 +240,7 @@ function LocalConsole({ api }: { api: ConsoleApi }) {
   let page: ReactNode = null;
   switch (mode.kind) {
     case 'checking':
-      page = (
-        <AuthLayout>
-          <div className={styles.card}>
-            <h1 className={styles.title}>{strings.local.checkingTitle}</h1>
-            <p role="status" className={styles.intro}>
-              {strings.local.connecting}
-            </p>
-          </div>
-        </AuthLayout>
-      );
+      page = <CheckingPage />;
       break;
     case 'example':
       return <ExampleConsole />;

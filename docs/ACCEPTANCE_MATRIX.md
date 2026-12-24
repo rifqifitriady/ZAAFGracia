@@ -24,7 +24,7 @@ Status: parser/compiler/matcher offline dan CLI F0/V1 telah diimplementasikan; e
 | FR-16 | C2 | mTLS authorization, hash/capability validation, ACK after activation, NACK safe error |
 | FR-17 | C2, C3 | Node convergence inventory, disconnect, reconnect, freshness dan restart |
 | FR-18 | C1, C2 | Role restrictions, set scope, enrollment, cert rotation dan audit |
-| FR-19 | C4 | UDS, deadline/cancel, bounded queue, process crash dan fail-open restrictions |
+| FR-19 | C4 | UDS, deadline/cancel, bounded queue, process crash dan fail-open restrictions. Bukti: klien (C4b) `crates/gateway-runtime/tests/python_plugin.rs` dan `tests/integration/test_python_plugin.py` dengan fake server; server nyata (C4c) `python/plugin-server/tests/`, `tests/integration/test_python_plugin_real.py`, `python/plugin-server/tests/test_linux_boundary.py` dan `deploy/tests/plugin-smoke.sh` (dua yang terakhir butuh Linux). Profil latensi, soak dan managed menunggu C4d: bukti belum lengkap |
 | FR-20 | K1, K2 | Controller owns class, translates route/service/secret dan memakai native DP |
 | FR-21 | K2, K3 | allowedRoutes, grant lifecycle, partial invalidation dan deletion tanpa izin stale |
 | FR-22 | K2 | observedGeneration dan conditions sesuai event-to-ACK lifecycle; tidak menciptakan status ReferenceGrant |

@@ -21,13 +21,15 @@ export interface TopoListener {
 
 /**
  * One stage of a route's request pipeline. The order is the gateway's: JWT, then the local rate
- * limits in the order the route lists them, then Lua `before_upstream` plugins
- * (docs/design/specs/2026-12-13-core-v4-and-v5-design.md, "Request pipeline").
+ * limits in the order the route lists them, then the route's plugins in the order it lists them, a run of
+ * Lua plugins or of Python plugins being one step (docs/design/specs/2026-12-13-core-v4-and-v5-design.md,
+ * "Request pipeline").
  */
 export type PipelineStep =
   | { kind: 'jwt'; ids: string[] }
   | { kind: 'rateLimit'; ids: string[] }
-  | { kind: 'lua'; ids: string[] };
+  | { kind: 'lua'; ids: string[] }
+  | { kind: 'python'; ids: string[] };
 
 export interface TopoBackendRef {
   backendId: string;
@@ -122,7 +124,13 @@ function pipeline(route: Route, config: GatewayConfig): PipelineStep[] {
   const limits = route.policy_ids.filter((id) => kindOf(id) === 'local_rate_limit');
   if (jwt.length > 0) steps.push({ kind: 'jwt', ids: jwt });
   if (limits.length > 0) steps.push({ kind: 'rateLimit', ids: limits });
-  if (route.plugin_ids.length > 0) steps.push({ kind: 'lua', ids: [...route.plugin_ids] });
+  for (const id of route.plugin_ids) {
+    // A plugin the draft does not define is shown as the default kind, Lua.
+    const kind = config.spec.plugins.find((p) => p.id === id)?.kind === 'python' ? 'python' : 'lua';
+    const last = steps.at(-1);
+    if (last && last.kind === kind) last.ids.push(id);
+    else steps.push({ kind, ids: [id] });
+  }
   return steps;
 }
 

@@ -1,0 +1,7 @@
+{
+  "socket_path": "/run/gateway-plugin/enrich.sock",
+  "plugin_dir": "/opt/zaaf-gracia/current/plugins/python",
+  "max_in_flight": 64,
+  "max_request_bytes": 32768,
+  "max_response_bytes": 16384
+}

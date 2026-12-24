@@ -30,8 +30,10 @@ pnpm check:validator # fail if the committed validator is stale (part of pnpm bu
 pnpm check:chunks   # after pnpm build: fail if the main chunk is over 790 kB or any chunk calls eval or new Function (part of pnpm build)
 ```
 
-- In example mode the draft starts from `examples/standalone/gateway.json` and lives in memory. Export JSON and run
-  `gatewayd check --config gateway-draft.json` to validate it with the Rust compiler.
+- In example mode the draft starts from the demonstration configuration, `examples/standalone/gateway-demo.json`
+  (about 20-30 listeners, routes, upstreams and policies), and lives in memory. The tests and the browser (e2e) tests
+  start from the small example, `examples/standalone/gateway.json` (a build with `VITE_EXAMPLE_DATA=small`). Export
+  JSON and run `gatewayd check --config gateway-draft.json` to validate it with the Rust compiler.
 - The schema check in the header is structure-only (Ajv against
   `contracts/config/native-v1alpha1.schema.json`). It is not semantic validation.
 - DT Flow is used only when installed locally; no font files are shipped. The fallback is

@@ -105,6 +105,17 @@ describe('mountConsole: the other consoles', () => {
   });
 });
 
+describe('mountConsole: example mode data', () => {
+  const page = (async () => new Response('<html></html>', { status: 200, headers: { 'content-type': 'text/html' } })) as unknown as typeof fetch;
+
+  it('starts from the demonstration configuration, not the small example', async () => {
+    window.history.pushState({}, '', '/routes');
+    await mount({ fetch: page });
+    expect(await screen.findByText('30 routes')).toBeInTheDocument();
+    expect(screen.queryByText('1 route')).toBeNull();
+  });
+});
+
 describe('mountConsole: the managed chunk does not load', () => {
   const managedAnswer = (async () => problem(401, { mode: 'managed', login_url: '/auth/login' })) as unknown as typeof fetch;
 

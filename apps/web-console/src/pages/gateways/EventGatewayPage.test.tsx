@@ -25,10 +25,10 @@ describe('Event Gateway page (sample data)', () => {
   it('shows health counters that match the tables', async () => {
     renderApp('/gateways/event-gateway');
     const health = await screen.findByRole('region', { name: 'Event gateway health' });
-    expect(within(health).getByText('Virtual clusters').nextSibling).toHaveTextContent('3');
-    expect(within(health).getByText('Backend clusters').nextSibling).toHaveTextContent('2');
-    expect(within(health).getByText('Listeners').nextSibling).toHaveTextContent('2');
-    expect(within(health).getByText('Policies').nextSibling).toHaveTextContent('4');
+    expect(within(health).getByText('Virtual clusters').nextSibling).toHaveTextContent(/^27$/);
+    expect(within(health).getByText('Backend clusters').nextSibling).toHaveTextContent(/^8$/);
+    expect(within(health).getByText('Listeners').nextSibling).toHaveTextContent(/^4$/);
+    expect(within(health).getByText('Policies').nextSibling).toHaveTextContent(/^34$/);
   });
 
   it('lists the backend clusters with a status in text', async () => {
@@ -36,6 +36,9 @@ describe('Event Gateway page (sample data)', () => {
     const table = await screen.findByRole('table', { name: 'Backend clusters' });
     expect(within(table).getAllByRole('columnheader').map((th) => th.textContent)).toEqual(['Name', 'Status', 'Brokers']);
     expect(within(within(table).getByRole('row', { name: /reporting_backend_cluster/ })).getByText('Degraded')).toBeInTheDocument();
+    expect(within(within(table).getByRole('row', { name: /legacy_backend_cluster/ })).getByText('Offline')).toBeInTheDocument();
+    expect(within(within(table).getByRole('row', { name: /primary_backend_cluster/ })).getByText('Online')).toBeInTheDocument();
+    expect(within(table).getAllByRole('row')).toHaveLength(1 + 8);
   });
 
   it('lists the virtual clusters and links each to its detail', async () => {
@@ -47,7 +50,9 @@ describe('Event Gateway page (sample data)', () => {
       'Backend cluster',
       'Authentication',
     ]);
-    expect(vcNames()).toEqual(['sample_virtual_cluster', 'checkout_virtual_cluster', 'telemetry_virtual_cluster']);
+    expect(vcNames()).toHaveLength(27);
+    expect(vcNames().slice(0, 4)).toEqual(['sample_virtual_cluster', 'checkout_virtual_cluster', 'telemetry_virtual_cluster', 'orders_virtual_cluster']);
+    expect(vcNames().at(-1)).toBe('legacy_bridge_virtual_cluster');
     expect(within(vcTable()).getByRole('link', { name: 'checkout_virtual_cluster' })).toHaveAttribute(
       'href',
       '/gateways/event-gateway/virtual-clusters/7c1d9e30-48ab-4f52-b6e3-0a95d1f8e247',
@@ -58,10 +63,14 @@ describe('Event Gateway page (sample data)', () => {
     const { user } = renderApp('/gateways/event-gateway');
     const filter = await screen.findByRole('searchbox', { name: 'Filter virtual clusters' });
     await user.type(filter, 'team:data');
-    expect(vcNames()).toEqual(['telemetry_virtual_cluster']);
+    expect(vcNames()).toEqual(['telemetry_virtual_cluster', 'recommendations_virtual_cluster', 'clickstream_virtual_cluster', 'etl_staging_virtual_cluster']);
     await user.clear(filter);
     await user.selectOptions(screen.getByRole('combobox', { name: 'Authentication' }), 'sasl-plain');
-    expect(vcNames()).toEqual(['checkout_virtual_cluster']);
+    expect(vcNames()).toHaveLength(13);
+    expect(vcNames()[0]).toBe('checkout_virtual_cluster');
+    await user.type(filter, 'team:data');
+    expect(vcNames()).toEqual(['recommendations_virtual_cluster', 'etl_staging_virtual_cluster']);
+    await user.clear(filter);
     await user.type(filter, 'telemetry');
     expect(screen.queryByRole('table', { name: 'Virtual clusters' })).toBeNull();
     expect(screen.getByText('No virtual cluster matches the filter.')).toBeInTheDocument();
@@ -73,7 +82,7 @@ describe('Event Gateway page (sample data)', () => {
     const dialog = await screen.findByRole('dialog', { name: 'Preview only' });
     expect(dialog).toHaveTextContent('Creating a virtual cluster is not available yet. Nothing was changed.');
     await user.click(within(dialog).getByRole('button', { name: 'Close' }));
-    expect(vcNames()).toHaveLength(3);
+    expect(vcNames()).toHaveLength(27);
     await user.click(screen.getByRole('button', { name: 'New backend cluster' }));
     expect(await screen.findByRole('dialog', { name: 'Preview only' })).toHaveTextContent('Creating a backend cluster');
   });

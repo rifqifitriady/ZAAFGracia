@@ -15,6 +15,8 @@ on:
       - "contracts/config/**"
       - "examples/standalone/**"
       - "tests/integration/**"
+      - "python/plugin-server/**"
+      - "plugins/python/**"
       - ".github/workflows/rust.yml"
   pull_request:
     paths:
@@ -29,6 +31,8 @@ on:
       - "contracts/config/**"
       - "examples/standalone/**"
       - "tests/integration/**"
+      - "python/plugin-server/**"
+      - "plugins/python/**"
       - ".github/workflows/rust.yml"
   workflow_dispatch:
 
@@ -109,3 +113,9 @@ jobs:
             --ignore=tests/integration/test_distribution.py --ignore=tests/integration/test_fencing.py \
             --ignore=tests/integration/test_rollout.py --ignore=tests/integration/test_cp_outage.py --ignore=tests/integration/test_cp_outage_30min.py \
             --ignore=tests/integration/test_secret_bootstrap.py
+      # The first step already ran the whole of tests/integration, where the Linux-root test is skipped for a
+      # non-root user. This step runs exactly the tests that need root and fails if root is not there.
+      - name: Real plugin server, Linux root scenarios
+        run: |
+          sudo -E env ZAAF_REQUIRE_LINUX_BOUNDARY=1 PATH="$PATH" .venv-e2e/bin/python -m pytest -q -rs \
+            tests/integration/test_python_plugin_real.py -k "owned_by_another_user or not_silently_skipped"

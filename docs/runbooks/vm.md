@@ -22,6 +22,7 @@ Supported: Ubuntu 24.04 LTS (OpenSSL 3, glibc 2.39), amd64 or arm64, with system
 - Listener, `admin.socket_path` or `telemetry.metrics_address` changes, and certificate or key rotation, need `sudo systemctl restart gatewayd` (a reload answers `RESTART_REQUIRED`). A restart takes about 55 s even when idle (see Stop below).
 - Use absolute paths for `tls.certificate_file`, `tls.private_key_file`, `tls.ca_file` and `plugin_root` (the unit runs with working directory `/`). Lua bundles shipped in the tarball are at `/opt/zaaf-gracia/current/plugins/lua`.
 - Keep `admin.socket_path` at `/run/gateway/admin.sock`: the unit creates `/run/gateway` (`RuntimeDirectory`, 0750 `gateway:gateway`) and `ExecReload` uses that path. The gateway creates the socket with mode 0660, group `gateway`; anyone in that group can read status and trigger reloads, so add only trusted operators.
+- Optional Python plugins: install with `--with-python-plugins` and follow [python-plugins.md](python-plugins.md). The plugin server is a separate unit (`gateway-plugin.service`, user `gateway-plugin`); the `gatewayd` process does not start it and a failure of it does not stop `gatewayd`. Separately, running `install.sh` again with the same `VERSION` now exits 4 when the plugin tree of the release changed, also on a host without Python plugins; bump `VERSION` (or remove the release directory) instead.
 - Ports below 1024 need a capability. Add a drop-in with `sudo systemctl edit gatewayd`:
   ```ini
   [Service]

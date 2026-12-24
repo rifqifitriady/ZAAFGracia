@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { loadDemoConfig } from '../../draft/demo';
 import { loadExampleConfig } from '../../draft/example';
 import { fakeApi, liveTraffic } from '../../test/fakeApi';
 import { renderApp } from '../../test/renderApp';
@@ -80,6 +81,36 @@ describe('Traffic map', () => {
     expect(within(list).getByText('Not used by any route')).toBeInTheDocument();
   });
 
+  it('names Lua and Python plugins in the pipeline, and counts several of one kind', () => {
+    const draft = loadDemoConfig();
+    renderWithDraft(<TrafficMapPage />, draft);
+    const list = screen.getByRole('region', { name: 'Topology as a list' });
+    expect(within(list).getByText('Pipeline: JWT (shop-jwt) → Rate limit (per-user-strict) → Python (py-tier)')).toBeInTheDocument();
+    expect(
+      within(list).getByText('Pipeline: JWT (partner-jwt) → Rate limit (per-user-partner) → Lua (lua-partner-tag) → Python (py-partner-tier)'),
+    ).toBeInTheDocument();
+    const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
+    expect(within(diagram).getAllByText('Python').length).toBeGreaterThanOrEqual(3);
+    expect(within(diagram).getAllByText('Lua').length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('draws the demonstration configuration: every route and upstream with a link, every listener in the list', () => {
+    const draft = loadDemoConfig();
+    renderWithDraft(<TrafficMapPage />, draft);
+    const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
+    for (const route of draft.spec.routes) {
+      expect(within(diagram).getByRole('link', { name: `Route ${route.id}` })).toHaveAttribute('href', `/routes/${route.id}`);
+    }
+    for (const backend of draft.spec.backends) {
+      expect(within(diagram).getByRole('link', { name: `Service ${backend.id}` })).toHaveAttribute('href', `/upstreams/${backend.id}/edit`);
+    }
+    const list = screen.getByRole('region', { name: 'Topology as a list' });
+    for (const listener of draft.spec.listeners) expect(within(list).getByText(listener.id)).toBeInTheDocument();
+    // The listeners without a route are still drawn, and the unused upstream says so.
+    expect(within(list).getAllByText('Not used by any route')).toHaveLength(1);
+    expect(diagram).toHaveAttribute('tabindex', '0');
+  });
+
   it('keeps planned capabilities out of the diagram, in a collapsed legend', () => {
     renderWithDraft(<TrafficMapPage />, trafficFixture());
     const legend = screen.getByText('Planned capabilities').closest('details')!;
@@ -133,6 +164,24 @@ describe('Traffic map', () => {
       await user.keyboard('0');
       expect(level()).toBe('100%');
       await waitFor(() => expect(status).toHaveTextContent('Zoom 100%'));
+    });
+
+    it('re-centres on 0 even at 100%, and leaves no pending re-centre behind to jump the map later', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
+      diagram.focus();
+      expect(level()).toBe('100%');
+      diagram.scrollLeft = 40;
+      diagram.scrollTop = 1;
+      await user.keyboard('0');
+      expect(level()).toBe('100%');
+      expect(diagram.scrollLeft).toBe(0);
+      expect(diagram.scrollTop).toBe(0); // jsdom has no layout, so the centred position is 0 here
+      // The next zoom must not re-centre because of that earlier key press.
+      diagram.scrollLeft = 40;
+      await user.keyboard('+');
+      expect(level()).toBe('125%');
+      expect(diagram.scrollLeft).toBe(40);
     });
 
     it('keeps Tab moving: from the map region to its nodes, then on to the zoom buttons', async () => {

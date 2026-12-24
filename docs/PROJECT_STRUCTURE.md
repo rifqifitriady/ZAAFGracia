@@ -24,22 +24,26 @@ api-gateway-mvp/
 ├── python/
 │   ├── control-plane/{pyproject.toml,requirements.lock,src/gateway_control/,tests/,README.md}  # C1, C2
 │   ├── controller/README.md
-│   └── plugin-server/{pyproject.toml,src/gateway_plugin_server/proto/,scripts/gen_proto.sh,tests/,README.md}  # C4a: kontrak; server pada C4c
+│   └── plugin-server/{pyproject.toml,requirements.lock,requirements-dev.lock,src/{gateway_plugin_sdk/,gateway_plugin_server/},scripts/gen_proto.sh,tests/,README.md}  # C4a: kontrak; C4c: server, SDK, loader, limits, watchdog
 ├── experiments/pingora-spike/{Cargo.toml,src/,README.md}
 ├── contracts/
 │   ├── config/native-v1alpha1.schema.json
 │   ├── config/lua-plugin-v1.schema.json
+│   ├── config/python-plugin-v1.schema.json
 │   ├── config/managed-bootstrap-v1alpha1.schema.json
 │   └── proto/gateway/{control,plugin}/v1/*.proto
 ├── plugins/lua/add-header/{manifest.json,plugin.lua}
+├── plugins/python/{add-header,tier}/{manifest.json,plugin.py}  # C4c: plugin referensi
 ├── examples/
 │   ├── standalone/{gateway.json,gateway-lua.json,gateway-jwt.json}
 │   └── kubernetes/gateway-api-demo.json
-├── deploy/vm/{gatewayd.service,gatewayd-managed.service,install.sh,uninstall.sh}  # gatewayd-managed.service: C3
+├── deploy/vm/{gatewayd.service,gatewayd-managed.service,gateway-plugin.service,gatewayd.service.d/python-plugins.conf,plugin-server.json,install.sh,uninstall.sh}  # gatewayd-managed.service: C3; gateway-plugin.service dan drop-in: C4c (install.sh --with-python-plugins)
 ├── deploy/kubernetes/
 ├── tests/{contract,integration,protocol,kubernetes}/README.md
 ├── tests/integration/{managed_cache.py,fake_control_plane.py,requirements.lock,test_cp_outage*.py,test_secret_bootstrap.py}  # C3b
 ├── tests/integration/{plugin_servers.py,test_plugin_servers.py,test_python_plugin.py}  # C4b: fake server Python (stdlib + grpcio) dan skenario E2E plugin Python
+├── tests/integration/{real_plugin_server.py,test_real_plugin_server.py,test_python_plugin_real.py,python_plugins/chaos/}  # C4c: server nyata sebagai subprocess dan skenario E2E-nya
+├── deploy/tests/{install-managed-dryrun.sh,plugin-smoke.sh}  # plugin-smoke.sh: uji host Linux untuk plugin server (C4c)
 ├── tools/{check_blueprint.py,proto-gen/}
 ├── scripts/check-tls-backend.sh
 ├── artifacts/README.md
@@ -91,9 +95,9 @@ Semua path berikut relatif terhadap root project. Path ini adalah peta target ke
 | Edge transport/issuer | service graph/chain/ForwardAuth/transport adapters, cert resolver, optional L4/QUIC adapter paths | R4–R7; code not yet created; pin dependency/TLS boundary during feasibility |
 | CP schema | `python/control-plane/src/gateway_control/migrations/{0001_initial,0002_distribution}.sql` | C1: deployment set, draft, validasi, revision, audit, outbox dan role override; C2: set_epochs, node_identities, node_status |
 | Controller | `python/controller/pyproject.toml`, `python/controller/src/gateway_controller/{main,watch,queue,leader,reconcile,translate,permissions,status,distribution}.py` | Adapter Kubernetes, tanpa PostgreSQL wajib |
-| Plugin server | `python/plugin-server/pyproject.toml`, `python/plugin-server/src/gateway_plugin_server/{main,server,limits,loader}.py` | Runtime plugin terpisah, tanpa DB/admin credential |
+| Plugin server | `python/plugin-server/pyproject.toml`, `python/plugin-server/src/gateway_plugin_server/{main,config,limits,schema,strict_json,manifest,loader,uds,server,watchdog}.py`, `python/plugin-server/src/gateway_plugin_sdk/{types,hook}.py`, `contracts/config/python-plugin-v1.schema.json` | Runtime plugin terpisah (C4c), tanpa DB/admin credential; satu proses, satu event loop; plugin dimuat sekali saat start |
 | Generated contracts | `crates/gateway-distribution/src/proto/gateway.control.v1.rs` dan `crates/gateway-runtime/src/proto/gateway.plugin.v1.rs` (`cargo run -p proto-gen`), `python/control-plane/src/gateway_control/proto/` dan `python/plugin-server/src/gateway_plugin_server/proto/` (`scripts/gen_proto.sh` pada masing-masing) | Dihasilkan dari `contracts/proto`, di-commit, diperiksa drift di CI. Menaikkan `grpcio-tools` berarti membangkitkan ulang kedua pohon Python |
-| Linux packaging | `deploy/vm/{gatewayd.service,gatewayd-managed.service,install.sh,uninstall.sh}` | User, directories, permissions, lifecycle; uninstall tidak menghapus config tanpa opsi eksplisit; `gatewayd-managed.service` untuk node managed (C3, `docs/runbooks/managed.md`) |
+| Linux packaging | `deploy/vm/{gatewayd.service,gatewayd-managed.service,gateway-plugin.service,gatewayd.service.d/python-plugins.conf,plugin-server.json,install.sh,uninstall.sh}` | User, directories, permissions, lifecycle; uninstall tidak menghapus config tanpa opsi eksplisit; `gatewayd-managed.service` untuk node managed (C3, `docs/runbooks/managed.md`); opsi `--with-python-plugins` memasang plugin server dan hanya itu yang dihapus `uninstall.sh` (C4c, `docs/runbooks/python-plugins.md`) |
 | Container | `deploy/Dockerfile.gatewayd`, `deploy/Dockerfile.control-plane`, `deploy/Dockerfile.controller` | Non-root multi-stage build dengan base image terpin |
 | Kubernetes | `deploy/kubernetes/base/{deployment,service,rbac,controller}.yaml`, `deploy/helm/` | Preview pre-provisioned, kemudian packaging setelah uji |
 | CI | `.github/workflows/{rust,python,contracts,protocol,kubernetes,release,nightly}.yml` (`nightly.yml`: outage CP 30 menit dengan timeline sebagai artifact, C3) | Pemeriksaan sesuai scope, tidak melewati gate konformansi |

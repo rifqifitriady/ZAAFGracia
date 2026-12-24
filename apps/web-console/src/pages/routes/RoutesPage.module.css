@@ -102,6 +102,10 @@
   height: 68px;
   background: var(--color-surface);
 }
+/* A long route ID wraps inside this width instead of shrinking the column to a few characters. */
+.table tbody th {
+  min-width: 11rem;
+}
 .table tbody tr > :first-child {
   padding-left: var(--space-6);
   border-radius: var(--radius-card) 0 0 var(--radius-card);
