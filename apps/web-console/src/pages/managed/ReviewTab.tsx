@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useDraft } from '../../draft/DraftProvider';
 import { managedStrings } from '../../i18n/managed';
 import { publishStrings } from '../../i18n/managedPublish';
@@ -56,6 +56,8 @@ function Review() {
   const local = useLocalSync();
   const { set: live, live: liveRead } = useLiveSet(session.api, set);
   const review = useReviewData(session.api, set.id);
+  const validationHeading = useId();
+  const publishHeading = useId();
   const [dialog, setDialog] = useState<Opened | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [published, setPublished] = useState<{ revision: PublishedRevision; recovered: boolean } | null>(null);
@@ -165,15 +167,23 @@ function Review() {
         {gate.reason === 'no_changes' && <p>{t.nothing}</p>}
         {diff && <ReviewDiff groups={diff.groups} />}
       </section>
-      <section className={`${card.card} ${styles.stack}`}>
+      <section className={`${card.card} ${styles.stack}`} aria-labelledby={validationHeading}>
+        <h2 id={validationHeading} className={card.cardTitle}>
+          {t.validationTitle}
+        </h2>
         <ValidationBadge validation={data.draft.validation} sha={data.draft.content_sha256} version={data.draft.version} />
-        <div className={styles.actions}>
-          <Button variant="secondary" onPress={() => void reread()}>
-            {t.refresh}
-          </Button>
-        </div>
+        {!moved && (
+          <div className={styles.actions}>
+            <Button variant="secondary" onPress={() => void reread()}>
+              {t.refresh}
+            </Button>
+          </div>
+        )}
       </section>
-      <section className={`${card.card} ${styles.stack}`}>
+      <section className={`${card.card} ${styles.stack}`} aria-labelledby={publishHeading}>
+        <h2 id={publishHeading} className={card.cardTitle}>
+          {t.publishTitle}
+        </h2>
         <p>{publishEffect(data)}</p>
         {gate.canPublish ? (
           <Button variant="primary" onPress={openDialog}>

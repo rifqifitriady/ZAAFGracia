@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { memo, useEffect, useId, useRef, useState } from 'react';
 import { publishStrings } from '../../i18n/managedPublish';
 import type { ChangeGroup, ViewChange } from '../../managed/pointerDiff';
 import { UntrustedText } from '../../managed/untrusted';
@@ -12,9 +12,10 @@ export const FIRST_CHANGES = 200;
 /** A value as it is shown: JSON text, so a string is quoted and an object is one line. Cleaned and cut by `UntrustedText`. */
 const show = (value: unknown) => JSON.stringify(value) ?? '';
 
-function Change({ change }: { change: ViewChange }) {
+/** Memoized: a re-render of the page (the set is polled) must not format up to 200 changes of a group again. */
+const Change = memo(function Change({ change, focusable }: { change: ViewChange; focusable: boolean }) {
   return (
-    <li className={styles.change}>
+    <li className={styles.change} tabIndex={focusable ? -1 : undefined}>
       <p>
         <strong>{t.ops[change.op]}</strong> <UntrustedText value={change.label} /> <code>{change.pointer || '/'}</code>
       </p>
@@ -30,18 +31,23 @@ function Change({ change }: { change: ViewChange }) {
       )}
     </li>
   );
-}
+});
 
 function Group({ group, changes }: { group: ChangeGroup; changes: ViewChange[] }) {
   const [all, setAll] = useState(false);
   const id = useId();
+  const list = useRef<HTMLUListElement>(null);
   const shown = all ? changes : changes.slice(0, FIRST_CHANGES);
+  // The button that showed the rest is gone once it is pressed: focus goes to the first change that was not there before.
+  useEffect(() => {
+    if (all) (list.current?.children[FIRST_CHANGES] as HTMLElement | undefined)?.focus();
+  }, [all]);
   return (
     <section aria-labelledby={id} className={styles.stack}>
       <h3 id={id}>{t.groups[group]}</h3>
-      <ul className={styles.diffList}>
+      <ul className={styles.diffList} ref={list}>
         {shown.map((change, index) => (
-          <Change key={`${index}-${change.pointer}`} change={change} />
+          <Change key={`${index}-${change.pointer}`} change={change} focusable={all && index === FIRST_CHANGES} />
         ))}
       </ul>
       {!all && changes.length > FIRST_CHANGES && (

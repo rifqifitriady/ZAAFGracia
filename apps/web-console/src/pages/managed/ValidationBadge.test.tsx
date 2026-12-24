@@ -30,4 +30,23 @@ describe('ValidationBadge', () => {
     expect(screen.getByText('/spec/routes/0')).toBeInTheDocument();
     expect(screen.getByText('<b>no</b>')).toBeInTheDocument();
   });
+
+  it('does not show an error text that has the shape of a credential', () => {
+    render(
+      <ValidationBadge
+        validation={{ valid: false, validation_scope: 'static', errors: [{ code: 'bad_value', pointer: '/spec/plugins/0', message: 'Bearer abcdef0123456789' }], checked_at: 't' }}
+        sha={SHA}
+        version={3}
+      />,
+    );
+    expect(screen.queryByText(/abcdef0123456789/)).toBeNull();
+    expect(screen.getByText('••• masked')).toBeInTheDocument();
+  });
+
+  it('puts only the badge line in the live region, not the hash or the error list', () => {
+    render(<ValidationBadge validation={{ valid: true, validation_scope: 'static', errors: [], checked_at: '2026-12-21T10:00:00Z' }} sha={SHA} version={3} />);
+    const live = screen.getAllByRole('status').find((el) => el.textContent === 'Valid');
+    expect(live).toBeDefined();
+    expect(screen.getByText(SHA.slice(0, 12)).closest('[aria-live]')).toBeNull();
+  });
 });

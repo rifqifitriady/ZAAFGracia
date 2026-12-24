@@ -60,7 +60,7 @@ describe('Configuration tabs', () => {
     expect(screen.getAllByText('Requires publisher role. Your role on this set: viewer.').length).toBeGreaterThan(0);
   });
 
-  it('reads the draft, the revision, the policy and the nodes once for the Review tab, and no list of revisions', async () => {
+  it('reads the draft for the Review tab, and no list of revisions', async () => {
     const api = fakeManagedApi({ ...exampleDraftReads }, 'publisher');
     renderManaged('/sets/payments/configuration/review', api);
     await screen.findByRole('tab', { name: 'Review & publish', selected: true });

@@ -160,6 +160,8 @@ export const publishStrings = {
     changesTitle: (generation: number | null) => (generation === null ? 'Changes' : `Changes since generation ${generation}`),
     savedNote: 'The review shows the saved draft. Changes that are still waiting to be saved are not in it.',
     refresh: 'Refresh the review',
+    validationTitle: 'Validation',
+    publishTitle: 'Publish',
     publish: 'Publish this draft',
     moved: (generation: number) => `A newer revision (generation ${generation}) exists.`,
     sizeNote: 'This configuration is large. The comparison may take a moment.',

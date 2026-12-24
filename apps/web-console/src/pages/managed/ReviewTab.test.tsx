@@ -59,6 +59,9 @@ describe('Review & publish', () => {
     expect(screen.getByText('Waiting for the control plane to report generation 6.')).toBeInTheDocument();
     // The sets are read again so that the generation in every other page moves on at once.
     await waitFor(() => expect(api.listSets.mock.calls.length).toBeGreaterThan(1));
+    await user.click(screen.getByRole('button', { name: 'Back to the review' }));
+    expect(await screen.findByRole('button', { name: 'Publish this draft' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Published as generation 6' })).toBeNull();
   });
 
   it('gives an editor the diff and the reason Publish is not for them', async () => {
@@ -188,13 +191,13 @@ describe('Review & publish', () => {
     expect(api.getDraft.mock.calls.length).toBeGreaterThan(before);
   });
 
-  it('reads the review again when a save moved the draft past what the review shows', async () => {
+  it('reads the review again, and shows the new draft version, when a save moved the draft past what the review shows', async () => {
     let reads = 0;
     let saved = false;
     const api = reviewApi('publisher', {
       getDraft: async () => {
         reads += 1;
-        // The second read is the review's own, and it still sees the replica from before the save.
+        // Reads: 1 is the boundary's, 2 is the review's own and still sees the replica from before the save.
         return draftRead({ version: saved && reads > 2 ? 4 : 3, document: EDITED, content_sha256: SHA });
       },
       putDraft: async (_c, _s, _d, version) => {
@@ -209,7 +212,8 @@ describe('Review & publish', () => {
     await user.click(screen.getByRole('button', { name: 'Save to draft' }));
     await waitFor(() => expect(api.putDraft).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(within(screen.getByRole('banner')).getByText('Saved')).toBeInTheDocument());
-    await router.navigate('/sets/payments/configuration/review'.replace('/sets/payments', ''));
+    // The router's basename is the set, so the path is relative to it.
+    await router.navigate('/configuration/review');
     expect(await screen.findByText(/Draft version 4/)).toBeInTheDocument();
   });
 
@@ -235,5 +239,63 @@ describe('Review & publish', () => {
     expect(await screen.findByText('This configuration is large. The comparison may take a moment.')).toBeInTheDocument();
     const plugins = await screen.findByRole('region', { name: 'Plugins' });
     expect(plugins.textContent!.length).toBeLessThan(5_000);
+  });
+
+  it('shows no value of a secret-looking key or a bearer token anywhere on the page, only the masked form', async () => {
+    const withPlugin = (config: Record<string, unknown>) => {
+      const doc = structuredClone(BASE);
+      doc.spec.plugins = [{ id: 'auth', config } as never];
+      return doc;
+    };
+    const base = withPlugin({ api_key: 'sk-live-OLD456', note: 'Bearer old-token-value-789', mode: 'strict' });
+    const draft = withPlugin({ api_key: 'sk-live-NEW123', note: 'Bearer new-token-value-321', mode: 'lax' });
+    renderManaged(
+      PATH,
+      reviewApi('publisher', {
+        getDraft: async () => draftRead({ version: 3, document: draft, content_sha256: SHA }),
+        getRevision: async (_s, g) => ({ ...revision(g, { content_sha256: 'cd'.repeat(32) }), document: base }),
+      }),
+    );
+    const plugins = await screen.findByRole('region', { name: 'Plugins' });
+    // The ordinary value on the same plugin is shown, so the page is not simply empty.
+    expect(within(plugins).getByText('"lax"')).toBeInTheDocument();
+    expect(within(plugins).getAllByText(/masked/).length).toBeGreaterThanOrEqual(4);
+    const text = document.body.textContent ?? '';
+    for (const secret of ['sk-live-OLD456', 'sk-live-NEW123', 'old-token-value-789', 'new-token-value-321']) expect(text).not.toContain(secret);
+  });
+
+  it('keeps focus on the list when the rest of the changes is shown', async () => {
+    const many = (value: string) => {
+      const doc = structuredClone(BASE);
+      doc.spec.routes = Array.from({ length: 250 }, (_, i) => ({ ...BASE.spec.routes[0]!, id: `r${i}`, hostnames: [value] }));
+      return doc;
+    };
+    const { user } = renderManaged(
+      PATH,
+      reviewApi('publisher', {
+        getDraft: async () => draftRead({ version: 3, document: many('b.example'), content_sha256: SHA }),
+        getRevision: async (_s, g) => ({ ...revision(g, { content_sha256: 'cd'.repeat(32) }), document: many('a.example') }),
+      }),
+    );
+    const routes = await screen.findByRole('region', { name: 'Routes' });
+    await user.click(within(routes).getByRole('button', { name: 'Show all 250 changes' }));
+    const items = within(routes).getAllByRole('listitem');
+    expect(items).toHaveLength(250);
+    expect(items[200]).toHaveFocus();
+  });
+
+  it('has a heading for the validation and for the publish card, and shows Refresh the review once when the page has moved', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const state = { validated: true, generation: 5 };
+    renderManaged(PATH, reviewApi('publisher', {}, state));
+    await screen.findByRole('region', { name: 'Routes' });
+    expect(screen.getByRole('region', { name: 'Validation' })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Publish' })).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Refresh the review' })).toHaveLength(1);
+    state.generation = 6;
+    await act(async () => void (await vi.advanceTimersByTimeAsync(11_000)));
+    await screen.findByText('A newer revision (generation 6) exists.');
+    expect(screen.getAllByRole('button', { name: 'Refresh the review' })).toHaveLength(1);
+    cleanup();
   });
 });
