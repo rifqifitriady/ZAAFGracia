@@ -10,6 +10,7 @@ on:
       - "apps/gatewayd/**"
       - "crates/**"
       - "contracts/**"
+      - "contracts/diff/**"
       - "examples/standalone/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -23,6 +24,7 @@ on:
       - "apps/gatewayd/**"
       - "crates/**"
       - "contracts/**"
+      - "contracts/diff/**"
       - "examples/standalone/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -96,6 +98,9 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm exec playwright install --with-deps chromium
+      - name: Tests of the scripted fake control plane
+        working-directory: apps/web-console
+        run: ../../python/managed-console/.venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_managed_fake_stack.py
       - name: Playwright (managed fake stack)
         working-directory: apps/web-console
         env:

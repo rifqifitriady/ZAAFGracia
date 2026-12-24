@@ -6161,18 +6161,18 @@ function mount(over: Partial<ManagedApi> = {}, role: 'viewer' | 'editor' = 'edit
   return { api, ...renderManaged('/sets/payments/configuration/revisions', api) };
 }
 
-const useButton = (generation: number) => screen.findByRole('button', { name: `Use generation ${generation} as the draft` });
+const useButton = (generation: number) => screen.findByRole('button', { name: `Use as draft: generation ${generation}` });
 
 describe('Revisions tab: use as draft', () => {
   it('gives an editor the action on every row, and a viewer a sentence that says why there is none', async () => {
     const view = mount({}, 'editor');
     expect(await useButton(5)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Use generation 4 as the draft' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Use as draft: generation 4' })).toBeInTheDocument();
     expect(screen.getByRole('columnheader', { name: 'Actions' })).toBeInTheDocument();
     view.unmount();
     mount({}, 'viewer');
     await screen.findByRole('table');
-    expect(screen.queryByRole('button', { name: /as the draft/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Use as draft/ })).toBeNull();
     expect(screen.queryByRole('columnheader', { name: 'Actions' })).toBeNull();
     expect(screen.getByText('Using a revision as the draft needs the editor role on this set.')).toBeInTheDocument();
   });
@@ -6288,12 +6288,12 @@ describe('Revision page: compare with the draft', () => {
     open('viewer');
     await screen.findByRole('heading', { name: 'Revision 4' });
     expect(screen.queryByRole('button', { name: 'Compare with the draft' })).toBeNull();
-    expect(screen.queryByRole('button', { name: /as the draft/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Use as draft/ })).toBeNull();
   });
 
   it('offers the editor the same replace action on the page of a revision', async () => {
     open('editor');
-    expect(await screen.findByRole('button', { name: 'Use generation 4 as the draft' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Use as draft: generation 4' })).toBeInTheDocument();
   });
 });
 ```
@@ -6311,7 +6311,7 @@ Add to `publishStrings` in `apps/web-console/src/i18n/managedPublish.ts`:
   revisions: {
     actions: 'Actions',
     useAsDraft: 'Use as draft',
-    useAsDraftOf: (generation: string) => `Use generation ${generation} as the draft`,
+    useAsDraftOf: (generation: string) => `Use as draft: generation ${generation}`,
     needsEditor: 'Using a revision as the draft needs the editor role on this set.',
     dialogTitle: (generation: string) => `Use generation ${generation} as the draft?`,
     bodyClean: 'The draft already matches the current revision, so nothing of yours is lost. After the draft is replaced you can review it and publish it as a new revision.',
@@ -7724,7 +7724,7 @@ test.describe('publishing from the console', () => {
     await signIn(page, 'ed', '/sets/payments/configuration/revisions/4');
     await page.getByRole('button', { name: 'Compare with the draft' }).click();
     await expect(page.getByRole('region', { name: 'Routes' }).getByText('"older.example"')).toBeVisible();
-    await page.getByRole('button', { name: 'Use generation 4 as the draft' }).click();
+    await page.getByRole('button', { name: 'Use as draft: generation 4' }).click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Replace the draft' }).click();
     await expect(page.getByText('The draft now holds the content of generation 4 and is saved.')).toBeVisible({ timeout: 10_000 });
     const puts = (await writes('/draft')).filter((call) => call.method === 'PUT');

@@ -25,6 +25,9 @@ pnpm test:e2e:traffic # live traffic against a running gatewayd with loopback me
 ZAAF_E2E_MANAGED_FAKE=1 pnpm test:e2e:managed-fake # managed console against a scripted fake stack, four widths (see below)
 ZAAF_E2E_MANAGED=1 pnpm test:e2e:managed # managed console against the real control plane and gatewayd, one width (see below)
 pnpm gen:types      # regenerate src/contract/native-config.ts after a schema change
+pnpm gen:validator  # regenerate src/schema/generated/nativeValidator.js (standalone schema validator, no eval) after a schema change
+pnpm check:validator # fail if the committed validator is stale (part of pnpm build)
+pnpm check:chunks   # after pnpm build: fail if the main chunk is over 790 kB or any chunk calls eval or new Function (part of pnpm build)
 ```
 
 - In example mode the draft starts from `examples/standalone/gateway.json` and lives in memory. Export JSON and run
@@ -122,3 +125,12 @@ the committed evidence (see its README), so an ordinary run never rewrites those
 cluster), the real control plane and a real `gatewayd` behind the real console server on 127.0.0.1:8095, and a fake
 identity provider. It needs `PG_BIN` (the PostgreSQL 17 bin directory, or `GATEWAY_CONTROL_TEST_DSN`), `ZAAF_GATEWAYD`
 (or `target/release/gatewayd`) and the control plane installed in the console server's environment.
+
+U3m-b added the editors, the review and the publish flow to the managed console. `pnpm test:e2e:managed-fake` now also
+runs `tests/e2e-managed-fake/managed-write.spec.ts` (edit, validate and canary publish, conflicts, a publish whose answer
+is lost, a held draft after a session ends, the role matrix, set creation), and `pnpm test:e2e:managed` also runs
+`tests/e2e-managed/publish.spec.ts` against the real control plane. The scripted fake control plane keeps a draft per set
+and accepts the five writes of the console. Its stack-control server (8196) gained two calls: `POST /scenario` with
+`{"name": "editing" | "advance" | "other_saves" | "other_publishes", "set": "payments"}` plays what another editor or the
+nodes do, and `GET /calls` lists the writes the fake control plane has received, oldest first. The server script has its
+own tests: `../../python/managed-console/.venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_managed_fake_stack.py`.

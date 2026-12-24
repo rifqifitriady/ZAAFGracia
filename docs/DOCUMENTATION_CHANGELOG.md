@@ -1,5 +1,10 @@
 # Changelog dokumentasi
 
+## U3-managed, bagian b — 24 Desember 2026
+
+- Console managed kini bisa mengedit draft (editor yang sama dengan console lokal, autosave dengan `If-Match`), validasi dengan `gatewayd` control plane, review diff pointer terhadap revisi saat ini, publish canary-only, "Use as draft", "Compare with draft" dan "New deployment set" (global admin). Console server menambah lima route ke allow-list (buat set, baca dan simpan draft, validate, publish). Rollback, publish immediate, halt, promote, kebijakan rollout dan step-up (U3m-c) belum ada.
+- Diselaraskan: OPERATIONS, README console server dan web console, PROJECT_STRUCTURE, IMPLEMENTATION_PLAN, ACCEPTANCE_MATRIX; bukti browser di `docs/evidence/console-u3-managed/`.
+
 ## U3-managed, bagian a — 21 Desember 2026
 
 - Tambah `python/managed-console` (`zaaf-console-managed`: OIDC code flow + PKCE, session in-memory, forwarder allow-list ke control plane) dan view managed read-only di `apps/web-console` (sets, state fleet, revisi, rollout, policy, node, activity, My access). Publish, rollback, kebijakan rollout, buat set dan step-up (U3m-b/c) belum ada.
