@@ -159,10 +159,15 @@ def create_app(
         clear(response, services.login_cookie, samesite="lax")
         return response
 
-    def recent_authentication(identity: Identity) -> bool:
+    def recent_authentication(identity: Identity, started_at: float | None = None) -> bool:
         """Whether the person really authenticated just now (spec D5): the IdP's `auth_time` is at most
-        STEP_UP_MAX_AGE_SECONDS old and at most STEP_UP_AUTH_TIME_SKEW_SECONDS ahead. No `auth_time` is not recent."""
+        STEP_UP_MAX_AGE_SECONDS old and at most STEP_UP_AUTH_TIME_SKEW_SECONDS ahead. No `auth_time` is not recent.
+        With `started_at` (when the sign-in request began) it must also not be earlier than that, less the same skew:
+        someone who authenticates for a request authenticates after it started, so an old single sign-on session
+        that happens to be under a minute old does not count."""
         if identity.auth_time is None:
+            return False
+        if started_at is not None and identity.auth_time < started_at - STEP_UP_AUTH_TIME_SKEW_SECONDS:
             return False
         return -STEP_UP_AUTH_TIME_SKEW_SECONDS <= clock() - identity.auth_time <= STEP_UP_MAX_AGE_SECONDS
 
@@ -283,7 +288,7 @@ def create_app(
         try:
             # A sign-in counts as a step-up only when the person really authenticated just now: an IdP that reuses
             # its own single sign-on session reports an old `auth_time`, and then the first dangerous action asks.
-            session = services.sessions.create(identity, tokens, stepped_up=recent_authentication(identity))
+            session = services.sessions.create(identity, tokens, stepped_up=recent_authentication(identity, pending.created_at))
         except TooManySessions:
             return sign_in_failed(request, "too_many_sessions", "TooManySessions")
         response = RedirectResponse(pending.return_path, status_code=302)

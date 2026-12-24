@@ -72,8 +72,8 @@ def build_stack(
     clock.now = tokens.access_expires_at - 3600  # the IdP stamps real time; the fake clock follows it
     tokens.access_expires_at = clock() + 3600
     sessions = SessionStore(SessionSettings(), clock)
-    session = sessions.create(identity, tokens)
-    session2 = sessions.create(identity, replace(tokens))
+    session = sessions.create(identity, tokens, stepped_up=True)
+    session2 = sessions.create(identity, replace(tokens), stepped_up=True)
     cp = FakeControlPlane()
     plane = ControlPlane(settings, oidc, routes=routes, transport=transport or httpx2.ASGITransport(app=cp), clock=clock)
     ended: list[str] = []
@@ -186,7 +186,7 @@ def test_every_get_route_forwards_with_the_users_token(stack: Stack, browser: st
     assert call.headers["host"] == "control.internal:8470" and call.body == b""
 
 
-PHASE_A = [
+READ_ROUTES = [
     ("GET", "/me", "/me"), ("GET", "/sets", "/deployment-sets"), ("GET", "/sets/{set}", "/deployment-sets/{set}"),
     ("GET", "/sets/{set}/revisions", "/deployment-sets/{set}/revisions"),
     ("GET", "/sets/{set}/revisions/{generation}", "/deployment-sets/{set}/revisions/{generation}"),
@@ -195,14 +195,14 @@ PHASE_A = [
     ("GET", "/sets/{set}/policy", "/deployment-sets/{set}/policy"),
     ("GET", "/sets/{set}/nodes", "/deployment-sets/{set}/nodes"), ("GET", "/audit", "/audit"),
 ]
-PHASE_B = [
+DRAFT_ROUTES = [
     ("POST", "/sets", "/deployment-sets"),
     ("GET", "/sets/{set}/draft", "/deployment-sets/{set}/draft"),
     ("PUT", "/sets/{set}/draft", "/deployment-sets/{set}/draft"),
     ("POST", "/sets/{set}/draft/validate", "/deployment-sets/{set}/draft/validate"),
     ("POST", "/sets/{set}/publish", "/deployment-sets/{set}/publish"),
 ]
-PHASE_C = [
+OPERATION_ROUTES = [
     ("POST", "/sets/{set}/rollback", "/deployment-sets/{set}/rollback"),
     ("POST", "/sets/{set}/rollouts/{rollout}/halt", "/deployment-sets/{set}/rollouts/{rollout}/halt"),
     ("POST", "/sets/{set}/rollouts/{rollout}/promote", "/deployment-sets/{set}/rollouts/{rollout}/promote"),
@@ -211,7 +211,7 @@ PHASE_C = [
 
 
 def test_the_allow_list_is_exactly_these_routes() -> None:
-    assert [(r.method, r.path, r.target) for r in ALLOW_LIST] == PHASE_A + PHASE_B + PHASE_C
+    assert [(r.method, r.path, r.target) for r in ALLOW_LIST] == READ_ROUTES + DRAFT_ROUTES + OPERATION_ROUTES
     queries = {r.path: [(q.name, q.kind, q.max_len, q.maximum) for q in r.query] for r in ALLOW_LIST if r.query}
     paging = [("before", "int", 0, 200), ("limit", "limit", 0, 200)]
     assert queries == {
@@ -1114,7 +1114,7 @@ WRITE_ROUTES = [
 
 
 @pytest.mark.parametrize("method, browser, target, body", WRITE_ROUTES)
-def test_phase_b_mutations_forward_body_and_if_match_and_nothing_else(stack: Stack, method: str, browser: str, target: str, body: dict) -> None:
+def test_write_mutations_forward_body_and_if_match_and_nothing_else(stack: Stack, method: str, browser: str, target: str, body: dict) -> None:
     stack.cp.on_call(method, target, lambda call: (201 if method == "POST" else 200, {"echo": call.json()}, {"ETag": '"6"', "Location": "/x", "Set-Cookie": "a=1"}))
     response = stack.client.request(
         method, "/api/managed" + browser, content=json.dumps(body),
@@ -1140,7 +1140,7 @@ def test_the_draft_is_read_with_the_users_token_and_its_etag_comes_back(stack: S
 
 
 @pytest.mark.parametrize("method, browser, target, body", WRITE_ROUTES)
-def test_phase_b_problems_keep_status_code_and_etag(stack: Stack, method: str, browser: str, target: str, body: dict) -> None:
+def test_write_problems_keep_status_code_and_etag(stack: Stack, method: str, browser: str, target: str, body: dict) -> None:
     stack.cp.on(method, target, 412, {"code": "version_conflict", "status": 412, "title": "The draft changed.", "request_id": "cp-req-9"}, {"ETag": '"7"'})
     response = stack.client.request(method, "/api/managed" + browser, content=json.dumps(body), headers={**HEADERS, "If-Match": '"5"'})
     assert response.status_code == 412 and response.json()["code"] == "version_conflict" and response.json()["request_id"] == "cp-req-9"
@@ -1148,7 +1148,7 @@ def test_phase_b_problems_keep_status_code_and_etag(stack: Stack, method: str, b
 
 
 @pytest.mark.parametrize("method, browser, body", [(m, b, body) for m, b, _, body in WRITE_ROUTES])
-def test_phase_b_mutations_are_never_retried_after_a_401(stack: Stack, method: str, browser: str, body: dict) -> None:
+def test_write_mutations_are_never_retried_after_a_401(stack: Stack, method: str, browser: str, body: dict) -> None:
     stack.cp.accepted_token = "some-other-token"  # every call answers 401 invalid_token
     response = stack.client.request(method, "/api/managed" + browser, content=json.dumps(body), headers={**HEADERS, "If-Match": '"5"'})
     assert response.status_code == 401 and response.json()["code"] == "session_expired"
@@ -1156,7 +1156,7 @@ def test_phase_b_mutations_are_never_retried_after_a_401(stack: Stack, method: s
 
 
 @pytest.mark.parametrize("method, browser, body", [(m, b, body) for m, b, _, body in WRITE_ROUTES])
-def test_a_phase_b_mutation_the_control_plane_never_answers_is_504_and_is_not_repeated(idp: FakeIdp, clock: FakeClock, method: str, browser: str, body: dict) -> None:
+def test_a_write_mutation_the_control_plane_never_answers_is_504_and_is_not_repeated(idp: FakeIdp, clock: FakeClock, method: str, browser: str, body: dict) -> None:
     """The outcome of such a write is unknown to the browser; the console says only that nothing came back, and never asks again."""
     seen: list[str] = []
 
@@ -1173,7 +1173,7 @@ def test_a_phase_b_mutation_the_control_plane_never_answers_is_504_and_is_not_re
 
 
 @pytest.mark.parametrize("method, browser, body", [(m, b, body) for m, b, _, body in WRITE_ROUTES])
-def test_phase_b_mutations_need_a_json_body_within_the_cap(stack: Stack, method: str, browser: str, body: dict) -> None:
+def test_write_mutations_need_a_json_body_within_the_cap(stack: Stack, method: str, browser: str, body: dict) -> None:
     refused = stack.client.request(method, "/api/managed" + browser, content=b"x", headers={**HEADERS, "Content-Type": "text/plain"})
     assert refused.status_code == 415 and refused.json()["code"] == "request_invalid"
     big = stack.client.request(method, "/api/managed" + browser, content=b'{"document":"' + b"x" * (4 * 1024 * 1024) + b'"}', headers=HEADERS)
@@ -1184,7 +1184,7 @@ def test_phase_b_mutations_need_a_json_body_within_the_cap(stack: Stack, method:
 @pytest.mark.parametrize("path", ["/sets/not-a-uuid/draft", "/sets/not-a-uuid/draft/validate", "/sets/not-a-uuid/publish", f"/sets/{SET}/draft/", f"/sets/{SET}/publish/", f"/sets/{SET}/draft/validate/x",
                                   f"/sets/{SET}/rollouts/not-a-uuid/halt", f"/sets/{SET}/rollouts/not-a-uuid/promote", "/sets/not-a-uuid/rollback", "/sets/not-a-uuid/policy"])
 @pytest.mark.parametrize("method", ["GET", "PUT", "POST", "DELETE", "PATCH"])
-def test_malformed_phase_b_paths_are_404_and_never_reach_the_control_plane(stack: Stack, path: str, method: str) -> None:
+def test_malformed_write_paths_are_404_and_never_reach_the_control_plane(stack: Stack, path: str, method: str) -> None:
     response = stack.client.request(method, "/api/managed" + path, content=b"{}", headers=HEADERS)
     assert response.status_code == 404 and response.json()["code"] == "not_found"
     assert stack.cp.calls == []
@@ -1194,13 +1194,13 @@ def test_malformed_phase_b_paths_are_404_and_never_reach_the_control_plane(stack
                                           ("GET", f"/sets/{SET}/draft/validate"), ("PUT", "/sets"), ("DELETE", "/sets"), ("POST", f"/sets/{SET}"),
                                           ("GET", f"/sets/{SET}/rollback"), ("PUT", f"/sets/{SET}/rollback"), ("GET", f"/sets/{SET}/rollouts/{ROLLOUT}/halt"),
                                           ("DELETE", f"/sets/{SET}/policy"), ("POST", f"/sets/{SET}/policy")])
-def test_the_other_methods_of_the_phase_b_paths_are_404(stack: Stack, method: str, path: str) -> None:
+def test_the_other_methods_of_the_write_paths_are_404(stack: Stack, method: str, path: str) -> None:
     response = stack.client.request(method, "/api/managed" + path, content=b"{}", headers=HEADERS)
     assert response.status_code == 404 and stack.cp.calls == []
 
 
 @pytest.mark.parametrize("query", ["limit=5", "x=1", "before=1"])
-def test_the_phase_b_routes_take_no_query(stack: Stack, query: str) -> None:
+def test_the_write_routes_take_no_query(stack: Stack, query: str) -> None:
     for method, browser, _, body in WRITE_ROUTES:
         response = stack.client.request(method, f"/api/managed{browser}?{query}", content=json.dumps(body), headers=HEADERS)
         assert response.status_code == 400 and response.json()["code"] == "request_invalid"
@@ -1328,6 +1328,9 @@ def test_an_immediate_publish_by_a_role_that_is_too_low_shows_the_control_planes
     (b'{"draft_version": 1, "rollout": {"mode": "canary"}, "rollout": {"mode": "immediate"}}', 400),
     (b'{"draft_version": 1, "draft_version": 2, "rollout": {}}', 400),
     (b'{"draft_version": 1, "rollout": {"mode": "canary", "mode": "immediate"}}', 400),
+    (b'{"draft_version": 1, "rollout": {"mode": "IMMEDIATE"}}', 422), (b'{"draft_version": 1, "rollout": {"mode": "Canary"}}', 422),
+    (b'{"draft_version": 1, "rollout": {"mode": " immediate"}}', 422), (b'{"draft_version": 1, "rollout": {"mode": "immediate\\n"}}', 422),
+    (b'{"draft_version": 1, "rollout": {"mode": ["immediate"]}}', 422), (b'{"draft_version": 1, "rollout": {"mode": null}}', 422),
 ])
 def test_publish_checks_the_rollout_option_strictly_before_any_step_up_question(stack: Stack, raw: bytes, status: int) -> None:
     stack.clock.advance(700)  # a stale session, still inside the session and access-token limits: the answer must still be the body's problem, not a step-up refusal

@@ -81,7 +81,7 @@ class SessionStore:
             or now - session.last_seen >= self._settings.idle_seconds
         )
 
-    def create(self, identity: Identity, tokens: Tokens, *, stepped_up: bool = True) -> Session:
+    def create(self, identity: Identity, tokens: Tokens, *, stepped_up: bool) -> Session:
         """A new session with a new id (never a previous one: no fixation). `stepped_up` says whether the sign-in
         counts as a step-up; when it does not, the first dangerous action asks for one."""
         now = self._clock()

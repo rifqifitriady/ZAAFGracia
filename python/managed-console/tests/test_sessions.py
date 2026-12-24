@@ -45,7 +45,7 @@ def entropy_bits(value: str) -> int:
 
 def test_create_gives_unique_unguessable_ids_and_csrf_tokens(clock: FakeClock) -> None:
     sessions = store(clock)
-    a, b = sessions.create(IDENTITY, tokens(clock)), sessions.create(IDENTITY, tokens(clock))
+    a, b = sessions.create(IDENTITY, tokens(clock), stepped_up=True), sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     assert a.id != b.id and a.csrf_token != b.csrf_token and a.csrf_token != a.id
     assert len(a.id) >= 43  # 256 bits, URL-safe base64
     assert URL_SAFE.fullmatch(a.id) and URL_SAFE.fullmatch(a.csrf_token)  # fit a cookie value and a header
@@ -58,11 +58,11 @@ def test_create_gives_unique_unguessable_ids_and_csrf_tokens(clock: FakeClock) -
 
 def test_a_thousand_ids_never_collide_and_a_removed_id_is_not_reused(clock: FakeClock) -> None:
     sessions = store(clock, max_sessions=3000)
-    created = [sessions.create(IDENTITY, tokens(clock)) for _ in range(2000)]
+    created = [sessions.create(IDENTITY, tokens(clock), stepped_up=True) for _ in range(2000)]
     assert len({s.id for s in created}) == 2000 and len({s.csrf_token for s in created}) == 2000
     gone = created[0].id
     sessions.delete(gone)
-    assert gone not in {sessions.create(IDENTITY, tokens(clock)).id for _ in range(50)}
+    assert gone not in {sessions.create(IDENTITY, tokens(clock), stepped_up=True).id for _ in range(50)}
 
 
 def test_session_and_csrf_secrets_come_from_the_csprng_with_256_bits(
@@ -75,7 +75,7 @@ def test_session_and_csrf_secrets_come_from_the_csprng_with_256_bits(
         return f"from-secrets-{len(calls)}"
 
     monkeypatch.setattr(sessions_module.secrets, "token_urlsafe", fake_token_urlsafe)
-    session = store(clock).create(IDENTITY, tokens(clock))
+    session = store(clock).create(IDENTITY, tokens(clock), stepped_up=True)
     assert {session.id, session.csrf_token} == {"from-secrets-1", "from-secrets-2"}
     assert len(calls) == 2 and all(n is not None and n >= 32 for n in calls)
 
@@ -83,14 +83,15 @@ def test_session_and_csrf_secrets_come_from_the_csprng_with_256_bits(
 def test_sign_in_cannot_adopt_an_id_so_there_is_no_fixation(clock: FakeClock) -> None:
     # `create` has no way to be handed an identifier: the caller (the callback) cannot pass the cookie in.
     assert list(inspect.signature(SessionStore.create).parameters) == ["self", "identity", "tokens", "stepped_up"]
+    assert inspect.signature(SessionStore.create).parameters["stepped_up"].default is inspect.Parameter.empty  # no safe-looking default to forget
     sessions = store(clock)
-    old = sessions.create(IDENTITY, tokens(clock))
-    new = sessions.create(IDENTITY, tokens(clock))  # the same user signing in again
+    old = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
+    new = sessions.create(IDENTITY, tokens(clock), stepped_up=True)  # the same user signing in again
     assert new.id != old.id and sessions.get(new.id) is new
 
 
 def test_repr_never_shows_tokens_session_id_or_csrf_token(clock: FakeClock) -> None:
-    session = store(clock).create(IDENTITY, tokens(clock))
+    session = store(clock).create(IDENTITY, tokens(clock), stepped_up=True)
     text = repr(session)
     for secret in ("AT-secret", "RT-secret", "IT-secret", session.id, session.csrf_token):
         assert secret not in text
@@ -101,7 +102,7 @@ def test_repr_never_shows_tokens_session_id_or_csrf_token(clock: FakeClock) -> N
 
 def test_idle_and_absolute_expiry(clock: FakeClock) -> None:
     sessions = store(clock)
-    session = sessions.create(IDENTITY, tokens(clock))
+    session = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     clock.advance(1799)
     assert sessions.get(session.id) is session  # touching it restarts the idle timer
     clock.advance(1799)
@@ -110,7 +111,7 @@ def test_idle_and_absolute_expiry(clock: FakeClock) -> None:
     assert sessions.get(session.id) is None
     assert len(sessions) == 0
 
-    keep = sessions.create(IDENTITY, tokens(clock))
+    keep = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     for _ in range(16):
         clock.advance(1700)
         assert sessions.get(keep.id) is not None
@@ -120,7 +121,7 @@ def test_idle_and_absolute_expiry(clock: FakeClock) -> None:
 
 def test_idle_boundary_is_exact_and_get_marks_the_session_used(clock: FakeClock) -> None:
     sessions = store(clock, idle_seconds=100, absolute_seconds=10_000)
-    session = sessions.create(IDENTITY, tokens(clock))
+    session = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     clock.advance(99)
     assert sessions.get(session.id) is session and session.last_seen == clock()
     clock.advance(100)  # idle for exactly the limit: over
@@ -129,13 +130,13 @@ def test_idle_boundary_is_exact_and_get_marks_the_session_used(clock: FakeClock)
 
 def test_a_lookup_can_leave_the_idle_timer_alone_and_touch_marks_activity_later(clock: FakeClock) -> None:
     sessions = store(clock, idle_seconds=100, absolute_seconds=10_000)
-    session = sessions.create(IDENTITY, tokens(clock))
+    session = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     created = session.last_seen
     clock.advance(60)
     assert sessions.get(session.id, touch=False) is session and session.last_seen == created
     clock.advance(40)  # 100 s since the last real activity: over, whatever the lookups did
     assert sessions.get(session.id, touch=False) is None
-    other = sessions.create(IDENTITY, tokens(clock))
+    other = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     clock.advance(60)
     sessions.touch(other)
     assert other.last_seen == clock()
@@ -145,7 +146,7 @@ def test_a_lookup_can_leave_the_idle_timer_alone_and_touch_marks_activity_later(
 
 def test_absolute_boundary_is_exact_even_for_an_active_session(clock: FakeClock) -> None:
     sessions = store(clock, idle_seconds=2000, absolute_seconds=3600)
-    session = sessions.create(IDENTITY, tokens(clock))
+    session = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     clock.advance(1800)
     assert sessions.get(session.id) is session
     clock.advance(1799)  # 3599 s since creation
@@ -157,7 +158,7 @@ def test_absolute_boundary_is_exact_even_for_an_active_session(clock: FakeClock)
 
 def test_an_expired_session_is_gone_for_good(clock: FakeClock) -> None:
     sessions = store(clock, idle_seconds=60)
-    session = sessions.create(IDENTITY, tokens(clock))
+    session = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     clock.advance(61)
     assert sessions.get(session.id) is None
     clock.now -= 61  # even if the clock were set back, the session was deleted, not just hidden
@@ -167,7 +168,7 @@ def test_an_expired_session_is_gone_for_good(clock: FakeClock) -> None:
 def test_unknown_id_and_delete(clock: FakeClock) -> None:
     sessions = store(clock)
     assert sessions.get("nope") is None
-    session = sessions.create(IDENTITY, tokens(clock))
+    session = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     sessions.delete(session.id)
     sessions.delete(session.id)
     assert sessions.get(session.id) is None
@@ -179,13 +180,13 @@ def test_unknown_id_and_delete(clock: FakeClock) -> None:
 
 def test_cap_evicts_only_a_long_idle_session(clock: FakeClock) -> None:
     sessions = store(clock, max_sessions=2)
-    first = sessions.create(IDENTITY, tokens(clock))
+    first = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     clock.advance(10)
-    sessions.create(IDENTITY, tokens(clock))
+    sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     with pytest.raises(TooManySessions):
-        sessions.create(IDENTITY, tokens(clock))
+        sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     clock.advance(EVICTABLE_IDLE_SECONDS)
-    newest = sessions.create(IDENTITY, tokens(clock))
+    newest = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     assert sessions.get(first.id) is None and sessions.get(newest.id) is newest
     assert len(sessions) == 2
 
@@ -193,24 +194,24 @@ def test_cap_evicts_only_a_long_idle_session(clock: FakeClock) -> None:
 def test_eviction_threshold_is_exactly_300_seconds_idle(clock: FakeClock) -> None:
     assert EVICTABLE_IDLE_SECONDS == 300
     sessions = store(clock, max_sessions=1)
-    first = sessions.create(IDENTITY, tokens(clock))
+    first = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     clock.advance(EVICTABLE_IDLE_SECONDS - 1)
     with pytest.raises(TooManySessions):
-        sessions.create(IDENTITY, tokens(clock))
+        sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     assert sessions.get(first.id) is first and len(sessions) == 1  # the refusal changed nothing
     clock.advance(EVICTABLE_IDLE_SECONDS)  # idle 299 + 300: the get above restarted the idle timer
-    second = sessions.create(IDENTITY, tokens(clock))
+    second = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     assert sessions.get(first.id) is None and sessions.get(second.id) is second
 
 
 def test_cap_evicts_the_longest_idle_session_not_the_oldest_one(clock: FakeClock) -> None:
     sessions = store(clock, max_sessions=2)
-    oldest = sessions.create(IDENTITY, tokens(clock))
+    oldest = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     clock.advance(100)
-    idle = sessions.create(IDENTITY, tokens(clock))
+    idle = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     clock.advance(300)  # oldest has been idle 400 s, idle 300 s
     assert sessions.get(oldest.id) is oldest  # the oldest session is the one in use
-    newcomer = sessions.create(IDENTITY, tokens(clock))
+    newcomer = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     assert sessions.get(oldest.id) is oldest, "an active user was signed out for a newcomer"
     assert sessions.get(idle.id) is None and sessions.get(newcomer.id) is newcomer
 
@@ -218,36 +219,36 @@ def test_cap_evicts_the_longest_idle_session_not_the_oldest_one(clock: FakeClock
 def test_cap_never_exceeds_max_sessions(clock: FakeClock) -> None:
     sessions = store(clock, max_sessions=5)
     for _ in range(5):
-        sessions.create(IDENTITY, tokens(clock))
+        sessions.create(IDENTITY, tokens(clock), stepped_up=True)
         clock.advance(EVICTABLE_IDLE_SECONDS)  # each earlier one is evictable by the time the next arrives
     for _ in range(20):
-        sessions.create(IDENTITY, tokens(clock))
+        sessions.create(IDENTITY, tokens(clock), stepped_up=True)
         assert len(sessions) <= 5
         clock.advance(EVICTABLE_IDLE_SECONDS)
 
 
 def test_default_cap_is_a_thousand(clock: FakeClock) -> None:
     sessions = SessionStore(SessionSettings(), clock)
-    created = [sessions.create(IDENTITY, tokens(clock)) for _ in range(1000)]
+    created = [sessions.create(IDENTITY, tokens(clock), stepped_up=True) for _ in range(1000)]
     with pytest.raises(TooManySessions):
-        sessions.create(IDENTITY, tokens(clock))
+        sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     assert len(sessions) == 1000 and sessions.get(created[0].id) is created[0]
 
 
 def test_cap_frees_expired_sessions_first(clock: FakeClock) -> None:
     sessions = store(clock, max_sessions=1, idle_seconds=60)
-    sessions.create(IDENTITY, tokens(clock))
+    sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     clock.advance(61)
-    assert sessions.create(IDENTITY, tokens(clock)) is not None
+    assert sessions.create(IDENTITY, tokens(clock), stepped_up=True) is not None
 
 
 def test_purging_expired_sessions_keeps_the_live_ones(clock: FakeClock) -> None:
     sessions = store(clock, max_sessions=10, idle_seconds=100, absolute_seconds=10_000)
-    stale = sessions.create(IDENTITY, tokens(clock))
+    stale = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     clock.advance(60)
-    live = sessions.create(IDENTITY, tokens(clock))
+    live = sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     clock.advance(60)  # stale idle 120 s, live idle 60 s
-    sessions.create(IDENTITY, tokens(clock))
+    sessions.create(IDENTITY, tokens(clock), stepped_up=True)
     assert len(sessions) == 2  # the stale one was purged, nothing live was evicted
     assert sessions.get(stale.id) is None and sessions.get(live.id) is live
 
@@ -256,21 +257,21 @@ def test_purging_expired_sessions_keeps_the_live_ones(clock: FakeClock) -> None:
 
 
 def test_apply_replaces_the_tokens(clock: FakeClock) -> None:
-    session = store(clock).create(IDENTITY, tokens(clock))
+    session = store(clock).create(IDENTITY, tokens(clock), stepped_up=True)
     session.apply(Tokens("a2", "r2", None, clock() + 99))
     assert (session.access_token, session.refresh_token, session.access_expires_at) == ("a2", "r2", clock() + 99)
     assert session.id_token == "IT-secret"  # the ID token only changes at sign-in
 
 
 def test_apply_never_takes_an_id_token_from_a_refresh(clock: FakeClock) -> None:
-    session = store(clock).create(IDENTITY, tokens(clock))
+    session = store(clock).create(IDENTITY, tokens(clock), stepped_up=True)
     session.apply(Tokens("a2", "r2", "UNVERIFIED-ID-TOKEN", clock() + 99))
     assert session.id_token == "IT-secret"
     assert (session.access_token, session.refresh_token) == ("a2", "r2")
 
 
 def test_apply_keeps_what_it_is_given_when_the_idp_dropped_the_refresh_token(clock: FakeClock) -> None:
-    session = store(clock).create(IDENTITY, tokens(clock))
+    session = store(clock).create(IDENTITY, tokens(clock), stepped_up=True)
     session.apply(Tokens("a2", None, None, clock() + 99))
     assert session.refresh_token is None  # `refresh()` carries the old one forward; this class does not guess
 
@@ -593,18 +594,18 @@ def test_return_path_never_leads_a_browser_off_the_origin_or_into_the_api() -> N
 
 
 def test_a_new_session_is_stepped_up_at_sign_in(clock: FakeClock) -> None:
-    session = store(clock).create(IDENTITY, tokens(clock))
+    session = store(clock).create(IDENTITY, tokens(clock), stepped_up=True)
     assert session.stepped_up_at == session.authenticated_at == clock()
 
 
 def test_step_up_fresh_counts_the_window_inclusively(clock: FakeClock) -> None:
-    session = store(clock).create(IDENTITY, tokens(clock))
+    session = store(clock).create(IDENTITY, tokens(clock), stepped_up=True)
     assert session.step_up_fresh(clock() + 600, 600) is True
     assert session.step_up_fresh(clock() + 601, 600) is False
 
 
 def test_step_up_fresh_fails_closed_when_the_clock_stepped_back_far(clock: FakeClock) -> None:
-    session = store(clock).create(IDENTITY, tokens(clock))
+    session = store(clock).create(IDENTITY, tokens(clock), stepped_up=True)
     skew = STEP_UP_BACKWARD_SKEW_SECONDS
     assert session.step_up_fresh(clock() - skew, 600) is True  # a little skew between hosts is tolerated
     assert session.step_up_fresh(clock() - skew - 1, 600) is False  # a clock that jumped back is not "fresh"
@@ -620,3 +621,9 @@ def test_a_step_up_login_remembers_the_session_it_belongs_to(clock: FakeClock) -
     assert pending.step_up_session == "session-id"
     assert "session-id" not in repr(pending)  # a credential: never in a log line
     assert logins.take(pending.state) == pending
+
+
+def test_a_session_created_without_a_step_up_is_never_fresh(clock: FakeClock) -> None:
+    session = store(clock).create(IDENTITY, tokens(clock), stepped_up=False)
+    assert session.stepped_up_at == 0.0 and session.authenticated_at == clock()
+    assert session.step_up_fresh(clock(), 3600) is False

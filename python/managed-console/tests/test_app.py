@@ -17,8 +17,8 @@ from fastapi.testclient import TestClient
 from pki import TestCa
 
 from zaaf_console_managed.app import LOGIN_URL, SIGNIN_ERRORS, STEP_UP_RESULTS, create_app, with_step_up_result
-from zaaf_console_managed.oidc import IdpUnavailable
 from zaaf_console_managed.forward import ALLOW_LIST, Route
+from zaaf_console_managed.oidc import IdpUnavailable
 from zaaf_console_managed.ratelimit import LOGIN_BURST
 from zaaf_console_managed.settings import Settings, parse_settings
 
@@ -26,6 +26,7 @@ ORIGIN = "https://console.example.com"
 SESSION_COOKIE = "__Host-zaaf_session"
 LOGIN_COOKIE = "__Host-zaaf_login"
 SET = "0b0f4a4e-2d63-4c52-9d7e-6a1f0c0e9a11"
+ROLLOUT = "7c2a64f0-0e1c-4c59-8f55-4f6d1c1f2b33"
 POST_ROUTE = Route("POST", "/sets/{set}/echo", "/deployment-sets/{set}/echo", timeout=20.0)
 
 
@@ -610,11 +611,16 @@ REAL_WRITES = [
     ("PUT", f"/api/managed/sets/{SET}/draft", {"document": {}}),
     ("POST", f"/api/managed/sets/{SET}/draft/validate", {}),
     ("POST", f"/api/managed/sets/{SET}/publish", {"draft_version": 1}),
+    ("POST", f"/api/managed/sets/{SET}/rollback", {"generation": 1, "reset_draft": False, "draft_version": None}),
+    ("POST", f"/api/managed/sets/{SET}/rollouts/{ROLLOUT}/halt", {}),
+    ("POST", f"/api/managed/sets/{SET}/rollouts/{ROLLOUT}/promote", {}),
+    ("PUT", f"/api/managed/sets/{SET}/policy", {"canary_soak_seconds": 0, "max_stale_seconds": None}),
 ]
+STEP_UP_WRITES = [write for write in REAL_WRITES if write[1].endswith(("/rollback", "/promote", "/policy"))]
 
 
 @pytest.mark.parametrize("method, url, body", REAL_WRITES)
-def test_every_phase_b_write_needs_the_whole_csrf_set(console: Console, method: str, url: str, body: dict) -> None:
+def test_every_write_needs_the_whole_csrf_set(console: Console, method: str, url: str, body: dict) -> None:
     console.sign_in()
     token = console.session()["csrf_token"]
     good = {"Origin": ORIGIN, "X-ZAAF-Console": "1", "Content-Type": "application/json", "X-CSRF-Token": token, "If-Match": '"1"'}
@@ -626,7 +632,7 @@ def test_every_phase_b_write_needs_the_whole_csrf_set(console: Console, method: 
         "other origin": ({**good, "Origin": "https://evil.example.com"}, "forbidden_origin"),
         "cross-site fetch": ({**good, "Sec-Fetch-Site": "cross-site"}, "forbidden_origin"),
     }
-    console.cp.script_real_shapes(SET, "7c2a64f0-0e1c-4c59-8f55-4f6d1c1f2b33")
+    console.cp.script_real_shapes(SET, ROLLOUT)
     for name, (headers, code) in refusals.items():
         response = console.client.request(method, url, content=json.dumps(body), headers=headers)
         assert response.status_code == 403 and response.json()["code"] == code, name
@@ -637,9 +643,24 @@ def test_every_phase_b_write_needs_the_whole_csrf_set(console: Console, method: 
 
 
 @pytest.mark.parametrize("method, url, body", REAL_WRITES)
-def test_a_phase_b_write_without_a_session_is_401_and_reaches_nothing(console: Console, method: str, url: str, body: dict) -> None:
+def test_a_write_without_a_session_is_401_and_reaches_nothing(console: Console, method: str, url: str, body: dict) -> None:
     response = console.client.request(method, url, content=json.dumps(body), headers={"Origin": ORIGIN, "X-ZAAF-Console": "1", "Content-Type": "application/json", "X-CSRF-Token": "x"})
     assert response.status_code == 401 and response.json()["code"] == "unauthenticated" and console.cp.calls == []
+
+
+@pytest.mark.parametrize("method, url, body", STEP_UP_WRITES)
+def test_the_csrf_checks_come_before_the_step_up_answer(console: Console, method: str, url: str, body: dict) -> None:
+    console.sign_in()
+    token = console.session()["csrf_token"]
+    console.clock.advance(601)  # the step-up is stale
+    good = {"Origin": ORIGIN, "X-ZAAF-Console": "1", "Content-Type": "application/json", "X-CSRF-Token": token, "If-Match": '"1"'}
+    for name, headers, code in (("no token", {k: v for k, v in good.items() if k != "X-CSRF-Token"}, "csrf_invalid"),
+                                ("other origin", {**good, "Origin": "https://evil.example.com"}, "forbidden_origin")):
+        response = console.client.request(method, url, content=json.dumps(body), headers=headers)
+        assert response.status_code == 403 and response.json()["code"] == code, name
+    response = console.client.request(method, url, content=json.dumps(body), headers=good)
+    assert response.status_code == 403 and response.json()["code"] == "step_up_required"
+    assert console.cp.calls == []
 
 
 def test_the_step_up_refusal_is_logged_with_its_code_and_without_the_body(console: Console, capfd: pytest.CaptureFixture[str]) -> None:
@@ -1312,13 +1333,13 @@ def test_a_sign_in_with_a_just_made_authentication_counts_as_a_step_up(console: 
     assert console.session()["step_up_until"] == "2023-11-14T22:23:20Z"
 
 
-@pytest.mark.parametrize("auth_time", [NOW - 60, NOW, NOW + 30])
+@pytest.mark.parametrize("auth_time", [NOW - 30, NOW, NOW + 30])
 def test_the_edges_of_a_recent_authentication_still_count(console: Console, auth_time: int) -> None:
     console.sign_in(auth_time=auth_time)
     assert console.stored().stepped_up_at == console.clock()
 
 
-@pytest.mark.parametrize("auth_time", [NOW - 61, NOW - 3600, NOW + 31, NOW + 3600])
+@pytest.mark.parametrize("auth_time", [NOW - 31, NOW - 61, NOW - 3600, NOW + 31, NOW + 3600])
 def test_a_sign_in_that_reuses_an_old_or_future_authentication_is_signed_in_but_not_stepped_up(console: Console, auth_time: int) -> None:
     assert console.sign_in(auth_time=auth_time).headers["location"] == "/"
     assert console.stored().stepped_up_at == 0.0
@@ -1347,3 +1368,22 @@ def test_with_step_up_off_the_session_end_is_reported_whatever_the_auth_time(idp
         console.sign_in(auth_time=NOW - 3600)
         info = console.session()
         assert info["step_up_until"] == info["expires_at"]
+
+
+@pytest.mark.parametrize("seconds_before_request, counts", [(29, True), (30, True), (31, False), (59, False)])
+def test_an_authentication_from_before_the_sign_in_request_does_not_count(console: Console, seconds_before_request: int, counts: bool) -> None:
+    """Under a minute old, but older than the request: a single sign-on session someone else made, not a login the person did for this request."""
+    login = console.client.get("/auth/login", follow_redirects=False)
+    console.clock.advance(5)  # the person types a password at the IdP
+    callback = console.idp.authorize(login.headers["location"], auth_time=NOW - seconds_before_request)
+    assert console.client.get("/auth/callback", params=callback, follow_redirects=False).headers["location"] == "/"
+    assert (console.stored().stepped_up_at != 0.0) is counts
+    assert console.session()["subject"] == "alice"
+
+
+def test_an_authentication_after_the_request_started_counts_whatever_it_took(console: Console) -> None:
+    login = console.client.get("/auth/login", follow_redirects=False)
+    console.clock.advance(40)
+    callback = console.idp.authorize(login.headers["location"], auth_time=NOW + 20)  # 20 s after the request, 20 s before the callback
+    console.client.get("/auth/callback", params=callback, follow_redirects=False)
+    assert console.stored().stepped_up_at == console.clock()

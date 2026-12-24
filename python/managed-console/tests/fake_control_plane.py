@@ -105,7 +105,7 @@ class FakeControlPlane:
         self.scripted[(method, path)] = handler
 
     def script_real_shapes(self, set_id: str, rollout_id: str) -> None:
-        """The ten GET routes of phase a, answering with what the real control plane answers."""
+        """The ten GET routes, answering with what the real control plane answers."""
         sets = f"/api/v1/deployment-sets/{set_id}"
         revision = {"set_id": set_id, "generation": 3, "content_sha256": SHA, "draft_version": 4, "published_by": "alice",
                     "published_at": "2026-12-16T01:02:03.004Z", "kind": "publish", "rollback_of": None, "max_stale_seconds": None}
