@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Dialog, Heading, Modal, ModalOverlay } from 'react-aria-components';
 import { Link } from 'react-router';
 import { publishStrings } from '../../i18n/managedPublish';
@@ -55,10 +55,15 @@ export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration,
 
   const effect = review ? publishEffect(review) : '';
 
+  // One send at a time: a second activation before the first answer is ignored, whatever the buttons look like.
+  const sending = useRef(false);
   const send = async () => {
-    if (!review || review.draft.content_sha256 === null) return;
+    if (sending.current || !review || review.draft.content_sha256 === null) return;
+    sending.current = true;
     setPhase({ name: 'sending' });
-    const outcome = await publishDraft(
+    let outcome: PublishOutcome;
+    try {
+      outcome = await publishDraft(
       {
         api: session.api,
         csrfToken: session.csrfToken,
@@ -69,7 +74,10 @@ export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration,
         },
       },
       { setId: set.id, draftVersion: review.draft.version, generation: review.set.generation, contentSha256: review.draft.content_sha256, subject: session.subject },
-    );
+      );
+    } finally {
+      sending.current = false;
+    }
     if (outcome.kind === 'published') {
       onPublished(outcome.revision, outcome.recovered);
       return;
@@ -88,7 +96,7 @@ export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration,
   const outcome = phase.name === 'done' ? phase.outcome : null;
 
   return (
-    <ModalOverlay isOpen={isOpen} isDismissable={!busy} isKeyboardDismissDisabled={busy} onOpenChange={(open) => !open && !busy && onClose()} className={dialog.overlay}>
+    <ModalOverlay isOpen={isOpen} isDismissable={phase.name === 'confirm'} isKeyboardDismissDisabled={busy} onOpenChange={(open) => !open && !busy && onClose()} className={dialog.overlay}>
       <Modal className={dialog.modal}>
         <Dialog role="alertdialog" className={dialog.dialog}>
           <Heading slot="title" className={dialog.title}>
@@ -116,17 +124,17 @@ export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration,
           </div>
           <div className={dialog.actions}>
             {outcome?.kind === 'refused' && outcome.next === 'review_again' && (
-              <Button variant="primary" onPress={reviewAgain}>
+              <Button variant="primary" isDisabled={busy} onPress={reviewAgain}>
                 {t.reviewAgain}
               </Button>
             )}
             {changed && !outcome && (
-              <Button variant="primary" onPress={reviewAgain}>
+              <Button variant="primary" isDisabled={busy} onPress={reviewAgain}>
                 {t.reviewAgain}
               </Button>
             )}
             {outcome?.kind === 'not_published' && (
-              <Button variant="primary" onPress={() => void send()}>
+              <Button variant="primary" isDisabled={busy} onPress={() => void send()}>
                 {t.tryAgain}
               </Button>
             )}
@@ -157,6 +165,7 @@ function Outcome({ outcome }: { outcome: Settled }) {
       <div role="alert" className={styles.notice}>
         <p>{t.notCreated}</p>
         <ProblemCardBody problem={outcome.problem} />
+        <Link to={revisionsTabPath}>{t.openRevisions}</Link>
       </div>
     );
   }

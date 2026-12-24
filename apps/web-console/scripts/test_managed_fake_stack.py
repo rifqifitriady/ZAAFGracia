@@ -166,6 +166,19 @@ def test_the_fleet_advances_one_step_at_a_time(cp):
     assert nodes()["node-b"]["active"]["generation"] == 6
 
 
+def test_the_nodes_answer_names_the_newest_rollout_as_the_control_plane_does(cp):
+    answer = lambda: cp("GET", f"/deployment-sets/{PAYMENTS}/nodes", "pub")[1]  # noqa: E731
+    assert answer()["rollout"]["target_generation"] == 5 and answer()["rollout"]["state"] == "promoted"
+    cp("PUT", DRAFT, "ed", edited("g.example"), {"If-Match": '"3"'})
+    cp("POST", VALIDATE, "ed")
+    cp("POST", PUBLISH, "pub", {"draft_version": 4}, {"If-Match": '"5"'})
+    newest = cp("GET", f"/deployment-sets/{PAYMENTS}/rollouts", "pub")[1]["items"][0]
+    assert answer()["rollout"] == {"id": newest["id"], "state": "canary", "mode": "canary", "target_generation": 6, "baseline_generation": 5}
+    stack.advance(stack.STATE, PAYMENTS)
+    stack.advance(stack.STATE, PAYMENTS)
+    assert answer()["rollout"]["state"] == "promoted"
+
+
 def test_another_person_can_save_or_publish_in_between(cp):
     stack.other_saves(stack.STATE, PAYMENTS)
     status, body, _ = cp("PUT", DRAFT, "ed", edited("mine.example"), {"If-Match": '"3"'})

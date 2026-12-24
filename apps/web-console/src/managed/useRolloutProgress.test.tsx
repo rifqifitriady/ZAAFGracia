@@ -117,6 +117,19 @@ describe('useRolloutProgress', () => {
     expect(result.current.fleet).toBeNull();
   });
 
+  it.each([
+    ['no rollout of its own', null],
+    ['a rollout that is not an object', 'r1'],
+  ])('is not reported when the nodes answer carries %s', async (_name, own) => {
+    const odd = at(6, { rollout: own as never });
+    const api = fakeManagedApi({ listNodes: async () => odd, listRollouts: async () => newest(6), getRollout: async () => detailOf(6) });
+    const { result } = renderHook(() => useRolloutProgress(api, { id: SET_ID }, 6));
+    await tick(0);
+    expect(result.current.data).not.toBeNull();
+    expect(result.current.reported).toBe(false);
+    expect(result.current.fleet).toBeNull();
+  });
+
   it('is not reported when the detail of a canary is about another generation than the rollout', async () => {
     const api = fakeManagedApi({ listNodes: async () => at(6), listRollouts: async () => newest(6), getRollout: async () => detailOf(5) });
     const { result } = renderHook(() => useRolloutProgress(api, { id: SET_ID }, 6));

@@ -59,7 +59,8 @@ export const node = (id: string, over: Partial<FleetNode> = {}): FleetNode => ({
 
 export const nodesResponse = (items: FleetNode[] = [node('a'), node('b')], over: Partial<NodesResponse> = {}): NodesResponse => ({
   desired: { set_id: SET_ID, epoch: 1, generation: 5, content_sha256: SHA },
-  rollout: null,
+  // The newest rollout, as the control plane gives it: a publish always creates one, so a set at generation 5 has one for 5.
+  rollout: { id: 'r1', state: 'promoted', mode: 'canary', target_generation: 5, baseline_generation: 4 },
   summary: {
     registered: items.length,
     connected: items.filter((n) => n.connected).length,

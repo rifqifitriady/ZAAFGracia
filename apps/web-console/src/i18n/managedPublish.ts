@@ -115,11 +115,11 @@ export const publishStrings = {
     retryAfter: (seconds: number) => `The control plane asks you to wait ${seconds} ${seconds === 1 ? 'second' : 'seconds'} before you try again.`,
     checkingOutcome: 'The control plane did not answer. Checking whether the revision was created…',
     recovered: (generation: number) => `The control plane did not answer, but the revision was created. Published as generation ${generation}.`,
-    notCreated: 'No new generation was created. The draft is as you left it. Review it and publish again if you still want to.',
+    notCreated: 'No new generation has appeared yet. The control plane may still be finishing the publish, so open the revisions and look before you publish again. The draft is as you left it.',
     cannotTell: 'The console could not find out whether the revision was created. Open the revisions list and check before you publish again.',
     openRevisions: 'Open the revisions',
     /** The problem line once the check of the revisions has finished: the checking-time sentence no longer applies. */
-    notCreatedProblem: 'The control plane did not give a clear answer to the publish request, and two reads of the revisions showed no new generation. Quote the code and request id below if you ask someone to check the audit log.',
+    notCreatedProblem: 'The control plane did not give a clear answer to the publish request, and two reads of the revisions, 3 seconds apart, found no new generation. A slow control plane can still complete it. Quote the code and request id below if you ask someone to check the audit log.',
     cannotTellProblem: 'The control plane did not give a clear answer to the publish request, and the check of the revisions could not settle it. Quote the code and request id below if you ask someone to check the audit log.',
   },
   result: {
@@ -213,6 +213,6 @@ export const publishStrings = {
     cancel: 'Cancel',
     creating: 'Creating the deployment set…',
     created: (name: string) => `Created ${name}. Opening it…`,
-    maybeCreated: 'No answer came, so the deployment set may have been created. Look at the list before you try again.',
+    maybeCreated: 'The control plane did not say whether the deployment set was created, so it may have been created already. Look at the list before you try again.',
   },
 } as const;

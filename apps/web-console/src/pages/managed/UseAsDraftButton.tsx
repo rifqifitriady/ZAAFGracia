@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Dialog, Heading, Modal, ModalOverlay } from 'react-aria-components';
 import { useDraft } from '../../draft/DraftProvider';
 import { publishStrings } from '../../i18n/managedPublish';
@@ -29,6 +29,14 @@ export function UseAsDraftButton({ generation, onReplaced }: { generation: numbe
   const attempt = useRef(0);
   const label = cleanShort(String(generation), 20);
   const reading = phase.name === 'reading';
+
+  // Leaving the page ends the press: an answer that comes after must not replace (and then save) the draft of a page nobody is on.
+  useEffect(
+    () => () => {
+      attempt.current += 1;
+    },
+    [],
+  );
 
   const close = () => {
     attempt.current += 1;

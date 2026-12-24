@@ -1,4 +1,5 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
+import { StrictMode } from 'react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -192,11 +193,14 @@ describe('PublishDialog', () => {
       mount(lost);
       await publishWithFakeTimers();
       const alert = await screen.findByRole('alert');
-      expect(alert).toHaveTextContent('No new generation was created.');
+      expect(alert).toHaveTextContent('No new generation has appeared yet.');
       expect(alert).toHaveTextContent('internal_error');
       expect(alert).toHaveTextContent('req-9');
       expect(alert).toHaveTextContent(publishStrings.publish.notCreatedProblem);
       expectNoCheckingWording(alert);
+      // It does not say "created" or "not created" as a fact: a slow control plane can still land the publish, so it points at the revisions.
+      expect(alert).not.toHaveTextContent(/was created|was not created/);
+      expect(screen.getByRole('link', { name: 'Open the revisions' })).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
       expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
       expect(lost.publish).toHaveBeenCalledTimes(1);
@@ -226,6 +230,37 @@ describe('PublishDialog', () => {
       await waitFor(() => expect(props.onPublished).toHaveBeenCalledWith(expect.objectContaining({ generation: 6, rollout: null }), true));
       expect(lost.publish).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it('sends one publish for a double click and for a mount under StrictMode', async () => {
+    const api = fakeManagedApi({ publish: () => new Promise<never>(() => undefined) }, 'publisher');
+    render(
+      <StrictMode>
+        <MemoryRouter>
+          <ManagedSessionContext.Provider value={fakeSessionValue({ api, role: 'publisher' })}>
+            <PublishDialog isOpen review={review()} reviewedSha={SHA} reviewedGeneration={5} changes={{ add: 1, remove: 0, replace: 0 }} refreshing={false} onClose={vi.fn()} onPublished={vi.fn()} onReviewAgain={vi.fn()} />
+          </ManagedSessionContext.Provider>
+        </MemoryRouter>
+      </StrictMode>,
+    );
+    await userEvent.dblClick(screen.getByRole('button', { name: 'Publish' }));
+    expect(await screen.findByText('Publishing…')).toBeInTheDocument();
+    expect(api.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends the publish once and offers Try again only after the busy answer', async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let calls = 0;
+    const api = fakeManagedApi({ publish: async () => { calls += 1; await gate; throw new ApiError(503, 'set_busy', 't', { code: 'set_busy', request_id: 'r' }); } }, 'publisher');
+    mount(api);
+    await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+    expect(await screen.findByText('Publishing…')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    release();
+    const again = await screen.findByRole('button', { name: 'Try again' });
+    expect(again).toBeEnabled();
+    expect(calls).toBe(1);
   });
 
   it('cannot be closed while the request is out', async () => {

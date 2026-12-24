@@ -240,7 +240,7 @@ describe('useSetFleet', () => {
     let published = 5;
     const sha = SHA;
     const api = fakeManagedApi({
-      listNodes: async () => nodesResponse([node('a'), node('b')], { desired: { set_id: SET_ID, epoch: 1, generation: published, content_sha256: sha } }),
+      listNodes: async () => nodesResponse([node('a'), node('b')], { desired: { set_id: SET_ID, epoch: 1, generation: published, content_sha256: sha }, rollout: { id: 'r1', state: 'promoted', mode: 'canary', target_generation: published, baseline_generation: published - 1 } }),
       listRollouts: async () => ({ items: [rolloutSummary({ state: 'promoted', target_generation: published })], next_before: null }),
     });
     const { result, rerender } = renderHook(({ generation }) => useSetFleet(api, { id: SET_ID, generation }), { initialProps: { generation: 5 } });

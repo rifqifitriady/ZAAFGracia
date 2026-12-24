@@ -193,7 +193,8 @@ def default_state() -> dict:
         },
         "nodes": {
             PAYMENTS: {
-                "desired": {"set_id": PAYMENTS, "epoch": 1, "generation": 5, "content_sha256": SHA}, "rollout": None,
+                "desired": {"set_id": PAYMENTS, "epoch": 1, "generation": 5, "content_sha256": SHA},
+                "rollout": {"id": ROLLOUT, "state": "promoted", "mode": "canary", "target_generation": 5, "baseline_generation": 4},
                 "summary": {"registered": 2, "connected": 2, "converged": 2, "nacked": 0, "cohort": 0,
                             "generations": [{"epoch": 1, "generation": 5, "nodes": 2}]}, "items": [node("node-a"), node("node-b")], "next_after": None,
             },
@@ -448,6 +449,8 @@ def apply_write(state: dict, method: str, path: str, subject: str, raw: bytes, i
         "counts": {"on_target": 0, "on_baseline": len(items), "other": 0, "none": 0},
     }
     state["nodes"][sid]["desired"] = {"set_id": sid, **reference}
+    # The nodes answer carries the newest rollout, as the control plane builds it in the same read as `desired`.
+    state["nodes"][sid]["rollout"] = {"id": rollout_id, "state": row["state"], "mode": row["mode"], "target_generation": newest, "baseline_generation": baseline}
     for item in items:
         item["cohort"] = item["node_id"] in cohort
         if item["cohort"] or not cohort:
@@ -492,6 +495,8 @@ def advance(state: dict, set_id: str) -> None:
         for node in nodes["items"]:
             run(node)
     nodes["summary"] = summary_of(nodes["items"])
+    if nodes.get("rollout") and nodes["rollout"]["id"] == row["id"]:
+        nodes["rollout"]["state"] = row["state"]
     on_target = sum(1 for n in nodes["items"] if n["active"]["generation"] == target)
     detail["counts"] = {"on_target": on_target, "on_baseline": len(nodes["items"]) - on_target, "other": 0, "none": 0}
     detail["cohort"] = [cohort_row(n, reference) for n in nodes["items"] if n["node_id"] in {c["node_id"] for c in detail["cohort"]}]

@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../../api/client';
 import { loadExampleConfig } from '../../draft/example';
@@ -68,6 +68,26 @@ describe('Revisions tab: use as draft', () => {
     expect(api.putDraft).toHaveBeenCalledWith(expect.any(String), SET_ID, OLDER, 3);
     expect(await screen.findByText('The draft now holds the content of generation 4 and is saved.', {}, { timeout: 4000 })).toBeInTheDocument();
     expect(screen.queryByRole('alertdialog')).toBeNull();
+  }, 15_000);
+
+  it('does not replace the draft when the answer comes after the person left the page', async () => {
+    let answer: (value: Awaited<ReturnType<ManagedApi['getRevision']>>) => void = () => undefined;
+    const late = new Promise<Awaited<ReturnType<ManagedApi['getRevision']>>>((resolve) => (answer = resolve));
+    const { api, user, router } = mount({ getRevision: (_set, generation) => (generation === 4 ? late : Promise.resolve({ ...revision(generation), document: example })) });
+    await user.click(await useButton(4));
+    await user.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Replace the draft' }));
+    await waitFor(() => expect(api.getRevision).toHaveBeenCalledWith(SET_ID, 4));
+    await act(async () => {
+      await router.navigate('/sets/payments/');
+    });
+    await act(async () => {
+      answer({ ...revision(4), document: OLDER });
+      await new Promise((resolve) => setTimeout(resolve, 1200)); // longer than the autosave wait
+    });
+    // The draft is as it was: not replaced, so nothing is waiting to be saved.
+    const status = screen.getAllByRole('status').find((element) => /Draft:/.test(element.textContent ?? ''));
+    expect(status).toHaveTextContent('Draft: Saved');
+    expect(api.putDraft).not.toHaveBeenCalled();
   }, 15_000);
 
   it('leaves the draft alone when the person cancels', async () => {

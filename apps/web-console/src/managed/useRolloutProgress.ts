@@ -26,9 +26,10 @@ function generationOf(data: FleetSnapshot | null): number | null {
   if (!data || !isRecord(data.nodes) || !isRecord(data.nodes.desired) || !isRecord(data.rollout)) return null;
   const generation = data.nodes.desired.generation;
   if (!isGeneration(generation) || data.rollout.target_generation !== generation) return null;
-  // The rollout the nodes answer carries is another look at the same newest rollout: it names the same generation.
+  // The rollout the nodes answer carries is another look at the same newest rollout: it names the same generation. A publish
+  // always creates one, so a nodes answer with none for a generation that exists is not one the control plane gives.
   const own = data.nodes.rollout;
-  if (own !== null && own !== undefined && (!isRecord(own) || own.target_generation !== generation)) return null;
+  if (!isRecord(own) || own.target_generation !== generation) return null;
   // The detail of a canary is read after the list: it must still be the rollout of that generation.
   const detail = data.detail;
   if (detail !== null && detail !== undefined && (!isRecord(detail) || !isRecord(detail.target) || detail.target.generation !== generation)) return null;

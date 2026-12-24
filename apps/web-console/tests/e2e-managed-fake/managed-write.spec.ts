@@ -158,7 +158,7 @@ test.describe('publishing from the console', () => {
     await dialog.getByRole('button', { name: 'Publish', exact: true }).click();
     // Two reads of the revisions, three seconds apart, settle it; meanwhile the dialog says what it is doing.
     await expect(dialog.getByText('The control plane did not answer. Checking whether the revision was created…')).toBeVisible();
-    await expect(dialog.getByText(/No new generation was created/)).toBeVisible({ timeout: 25_000 });
+    await expect(dialog.getByText(/No new generation has appeared yet/)).toBeVisible({ timeout: 25_000 });
     await expect(dialog.getByRole('button', { name: 'Try again' })).toHaveCount(0);
     await expect(page.getByRole('heading', { name: /Published as generation/ })).toHaveCount(0);
     expect(await writes('/publish')).toHaveLength(1);
@@ -193,7 +193,7 @@ test.describe('publishing from the console', () => {
     await page.getByRole('button', { name: 'Publish this draft' }).click();
     const dialog = page.getByRole('alertdialog', { name: 'Publish generation 6' });
     await dialog.getByRole('button', { name: 'Publish', exact: true }).click();
-    await expect(dialog.getByText(/No new generation was created/)).toBeVisible({ timeout: 25_000 });
+    await expect(dialog.getByText(/No new generation has appeared yet/)).toBeVisible({ timeout: 25_000 });
     await expect(dialog.getByText(/did not give a clear answer to the publish request/)).toBeVisible();
     await expect(dialog.getByText('internal').first()).toBeVisible();
     // The control plane may have written before it failed, so the page never offers to send the publish again.

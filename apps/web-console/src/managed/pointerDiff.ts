@@ -1,4 +1,4 @@
-import { MASKED, maskSecrets } from './untrusted';
+import { MASKED, maskSecrets, neverSecret } from './untrusted';
 
 /**
  * The pointer-level diff of two configuration documents, in the shape and order of the local console's
@@ -138,11 +138,10 @@ const secretKey = (token: string) => maskSecrets('x', token) === MASKED;
  * inside an added or removed object is masked by its own key. A null stays (there is nothing to hide).
  */
 export function maskChange(change: PointerChange): PointerChange {
-  const hidden = change.pointer
-    .split('/')
-    .slice(1)
-    .some((token) => secretKey(unescapeToken(token)));
-  const mask = (value: unknown) => (hidden && value !== null && value !== undefined ? MASKED : maskSecrets(value, '', true));
+  const tokens = change.pointer.split('/').slice(1).map(unescapeToken);
+  const hidden = tokens.some(secretKey);
+  const last = tokens.at(-1) ?? '';
+  const mask = (value: unknown) => (hidden && value !== null && value !== undefined && !neverSecret(value, last) ? MASKED : maskSecrets(value, '', true));
   const masked: PointerChange = { op: change.op, pointer: change.pointer };
   if ('before' in change) masked.before = mask(change.before);
   if ('after' in change) masked.after = mask(change.after);

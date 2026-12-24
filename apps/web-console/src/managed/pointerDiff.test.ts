@@ -109,6 +109,21 @@ describe('maskChange', () => {
     expect(maskChange({ op: 'add', pointer: '/spec/plugins/0/config/password/0', after: 'value-added' })).toMatchObject({ after: MASKED });
   });
 
+  it('keeps a boolean and the rate-limit choices readable, though their key names look secret', () => {
+    expect(maskChange({ op: 'replace', pointer: '/spec/policies/0/cors/allow_credentials', before: false, after: true })).toMatchObject({ before: false, after: true });
+    expect(maskChange({ op: 'replace', pointer: '/spec/policies/1/local_rate_limit/key', before: 'client_ip', after: 'jwt_subject' })).toMatchObject({
+      before: 'client_ip',
+      after: 'jwt_subject',
+    });
+    // The exception is narrow: the same key names with a text value, and a secret key with any other value, stay masked.
+    expect(maskChange({ op: 'replace', pointer: '/spec/policies/1/local_rate_limit/key', before: 'client_ip', after: 'abc123' })).toMatchObject({ before: 'client_ip', after: MASKED });
+    expect(maskChange({ op: 'replace', pointer: '/spec/plugins/0/config/api_key', before: 'old', after: 'client_ip' })).toMatchObject({ before: MASKED, after: MASKED });
+    expect(maskChange({ op: 'replace', pointer: '/spec/plugins/0/config/api_key', before: 'old', after: 'new' })).toMatchObject({ before: MASKED, after: MASKED });
+    expect(maskChange({ op: 'add', pointer: '/spec/policies/2', after: { id: 'c', cors: { allow_credentials: true, api_key: 'x' } } })).toMatchObject({
+      after: { id: 'c', cors: { allow_credentials: true, api_key: MASKED } },
+    });
+  });
+
   it('masks a secret inside an added object, and leaves a null and the ordinary values alone', () => {
     const masked = maskChange({ op: 'add', pointer: '/spec/plugins/1', after: { id: 'p', config: { token: 'abc', size: 3 } } });
     expect(masked.after).toEqual({ id: 'p', config: { token: MASKED, size: 3 } });
