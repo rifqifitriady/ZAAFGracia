@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -44,7 +45,7 @@ def stack(pg: PgServer, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Re
         idp.stop()
 
 
-def console_for(stack: RealStack, static_dir: Path, sub: str) -> TestClient:
+def console_for(stack: RealStack, static_dir: Path, sub: str, **claims: Any) -> TestClient:
     settings = parse_settings({
         "public_origin": ORIGIN, "control_plane": {"url": stack.url}, "static_dir": str(static_dir),
         "oidc": {"issuer": stack.idp.issuer, "client_id": CLIENT_ID, "ca_file": str(stack.idp.ca_file)},
@@ -52,7 +53,7 @@ def console_for(stack: RealStack, static_dir: Path, sub: str) -> TestClient:
     client = TestClient(create_app(settings), base_url=ORIGIN)
     client.__enter__()
     login = client.get("/auth/login", follow_redirects=False)
-    callback = stack.idp.authorize(login.headers["location"], sub=sub)
+    callback = stack.idp.authorize(login.headers["location"], sub=sub, **claims)
     assert client.get("/auth/callback", params=callback, follow_redirects=False).headers["location"] == "/"
     return client
 
@@ -61,8 +62,8 @@ def console_for(stack: RealStack, static_dir: Path, sub: str) -> TestClient:
 def as_user(stack: RealStack, static_dir: Path) -> Iterator[Any]:
     clients: list[TestClient] = []
 
-    def make(sub: str) -> TestClient:
-        clients.append(console_for(stack, static_dir, sub))
+    def make(sub: str, **claims: Any) -> TestClient:
+        clients.append(console_for(stack, static_dir, sub, **claims))
         return clients[-1]
 
     yield make
@@ -248,9 +249,10 @@ def test_the_role_matrix_of_the_five_new_calls_is_the_control_planes_and_is_show
     assert results == expected
 
 
-def test_publish_with_a_rollout_option_is_refused_by_the_console_and_leaves_no_audit_row(stack: RealStack, as_user: Any) -> None:
+def test_an_immediate_publish_without_a_recent_step_up_is_refused_by_the_console_and_leaves_no_audit_row(stack: RealStack, as_user: Any) -> None:
     name, set_id = stack.fresh_set()
-    ed, adm = as_user("ed"), as_user("adm")
+    # `adm` signed in on an identity provider session that was made an hour ago: that sign-in does not count as a step-up.
+    ed, adm = as_user("ed"), as_user("adm", auth_time=int(time.time()) - 3600)
     send(ed, "PUT", f"/sets/{set_id}/draft", body={"document": variant(4)}, if_match='"0"')
     send(ed, "POST", f"/sets/{set_id}/draft/validate")
     before = adm.get(f"/api/managed/audit?set_id={set_id}&limit=200").json()["items"]

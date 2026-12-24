@@ -6,7 +6,7 @@ a request cannot reach another control-plane path. The call carries the signed-i
 token; the browser's `Cookie`, `Authorization` and `Host` are never forwarded, and only `ETag`,
 `Retry-After` and `Content-Type` come back. Redirects are not followed.
 
-U3m-b appended the draft, validate, publish and set-creation rows; U3m-c appends the sensitive ones and replaces the publish body guard with the step-up check.
+The draft, validate, publish and set-creation rows come first, then the rollout operations (halt, promote, rollback, policy). The dangerous ones need a recent sign-in or step-up (`step_up_required` otherwise).
 
 Everything runs on the event loop thread, so the in-flight counters and the session fields need no
 lock; the only awaits that matter are the control-plane call and the token refresh.
@@ -90,8 +90,11 @@ class Route:
     target: str  # under /api/v1, with the same placeholders
     query: tuple[QueryParam, ...] = ()
     timeout: float = READ_TIMEOUT_SECONDS
-    # Called with the whole request body before anything is sent; raises Problem to refuse (see publish_body_guard).
-    body_guard: Callable[[bytes], None] | None = None
+    # Called with the whole request body before anything is sent; raises Problem to refuse, and returns True when this
+    # body needs a step-up (publish with `rollout.mode = "immediate"`).
+    body_guard: Callable[[bytes], bool] | None = None
+    # The request always needs a step-up (rollback, promote, policy): spec D5.
+    step_up: bool = False
 
     def __post_init__(self) -> None:
         names = _PLACEHOLDER.findall(self.path)
@@ -109,33 +112,48 @@ class Route:
             raise ValueError(f"malformed route {self.method} {self.path}")
 
 
-def publish_body_guard(body: bytes) -> None:
-    """Publish is canary-only until U3m-c (plan decision 1).
-
-    The control plane accepts `rollout.mode = "immediate"` from an admin. Spec D5 puts that behind a fresh
-    sign-in check that this console version does not have, so the body may carry the reviewed draft version
-    and nothing else: a `rollout` key is refused here, and a body of any other shape never reaches the
-    control plane. U3m-c replaces this function with the step-up check."""
-    repeated = False
+def _json_once(body: bytes) -> Any:
+    """The one JSON document in `body`. A repeated key is refused, because the console and the control plane could pick
+    different values for it."""
+    repeated: list[str] = []
 
     def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
-        nonlocal repeated
         keys = [key for key, _ in items]
         if len(set(keys)) != len(keys):
-            repeated = True  # the console and the control plane could pick different values for it
+            repeated.append("key")
         return dict(items)
 
     try:
         document = json.loads(body.decode("utf-8"), parse_constant=_no_constant, object_pairs_hook=pairs)
     except (ValueError, RecursionError):
         raise Problem(400, "request_invalid", "The request is not valid.") from None
-    if isinstance(document, dict) and "rollout" in document:
-        raise Problem(403, "step_up_required", "Skipping the canary needs a step-up check, which this console does not have yet.")
     if repeated:
         raise Problem(400, "request_invalid", "The request is not valid.")
+    return document
+
+
+def publish_body_guard(body: bytes) -> bool:
+    """The publish body is the reviewed draft version and, optionally, `rollout: {mode}` (spec §5.3). Anything else never
+    reaches the control plane. Returns True for `mode = "immediate"`, which needs a step-up (D5)."""
+    document = _json_once(body)
     version = document.get("draft_version") if isinstance(document, dict) else None
-    if not (isinstance(document, dict) and set(document) == {"draft_version"} and type(version) is int and 0 <= version <= BIGINT_MAX):
+    ok = isinstance(document, dict) and set(document) <= {"draft_version", "rollout"} and type(version) is int and 0 <= version <= BIGINT_MAX
+    if not ok:
         raise Problem(422, "request_invalid", "The request is not valid.")
+    if "rollout" not in document:
+        return False
+    rollout = document["rollout"]
+    if not (isinstance(rollout, dict) and set(rollout) == {"mode"} and rollout["mode"] in ("canary", "immediate")):
+        raise Problem(422, "request_invalid", "The request is not valid.")
+    return rollout["mode"] == "immediate"
+
+
+def empty_object_guard(body: bytes) -> bool:
+    """Halt and promote carry no data (the control plane ignores the body): `{}` and nothing else."""
+    document = _json_once(body)
+    if not (isinstance(document, dict) and not document):
+        raise Problem(422, "request_invalid", "The request is not valid.")
+    return False
 
 
 def _no_constant(_: str) -> None:
@@ -146,7 +164,7 @@ PAGING = (QueryParam("before", "int"), QueryParam("limit", "limit"))
 SET = "/sets/{set}"
 CP_SET = "/deployment-sets/{set}"
 
-# Phase a (read-only), then phase b (U3m-b): create a set, read and write the draft, validate, publish. U3m-c appends its entries here.
+# Reads first, then creating a set, the draft, validate and publish, then the rollout operations: rollback, halt, promote and the policy.
 ALLOW_LIST: tuple[Route, ...] = (
     Route("GET", "/me", "/me"),
     Route("GET", "/sets", "/deployment-sets"),
@@ -168,6 +186,10 @@ ALLOW_LIST: tuple[Route, ...] = (
     Route("PUT", SET + "/draft", CP_SET + "/draft", timeout=WRITE_TIMEOUT_SECONDS),
     Route("POST", SET + "/draft/validate", CP_SET + "/draft/validate", timeout=WRITE_TIMEOUT_SECONDS),
     Route("POST", SET + "/publish", CP_SET + "/publish", timeout=WRITE_TIMEOUT_SECONDS, body_guard=publish_body_guard),
+    Route("POST", SET + "/rollback", CP_SET + "/rollback", timeout=WRITE_TIMEOUT_SECONDS, step_up=True),
+    Route("POST", SET + "/rollouts/{rollout}/halt", CP_SET + "/rollouts/{rollout}/halt", timeout=WRITE_TIMEOUT_SECONDS, body_guard=empty_object_guard),
+    Route("POST", SET + "/rollouts/{rollout}/promote", CP_SET + "/rollouts/{rollout}/promote", timeout=WRITE_TIMEOUT_SECONDS, body_guard=empty_object_guard, step_up=True),
+    Route("PUT", SET + "/policy", CP_SET + "/policy", timeout=WRITE_TIMEOUT_SECONDS, step_up=True),
 )
 
 
@@ -262,6 +284,7 @@ class ControlPlane:
         self._oidc = oidc
         self._routes = routes
         self._clock = clock
+        self._step_up = settings.step_up
         verify: ssl.SSLContext | bool = (
             ssl.create_default_context(cafile=str(settings.control_plane_ca)) if settings.control_plane_ca else True
         )
@@ -330,14 +353,23 @@ class ControlPlane:
         session.in_flight += 1
         try:
             body = await self._read_body(request) if route.method in BODY_METHODS else None
+            needs_step_up = route.step_up
             if body is not None:
                 if route.body_guard is not None:
-                    route.body_guard(body)
+                    needs_step_up = route.body_guard(body) or needs_step_up
                 headers["Content-Type"] = "application/json"
+            if needs_step_up:
+                self._require_step_up(session)  # after the body checks: a malformed body is its own problem, not a step-up refusal
             return await self._call(request, session, route, target, query, headers, body, on_session_end)
         finally:
             self._in_flight -= 1
             session.in_flight -= 1
+
+    def _require_step_up(self, session: Session) -> None:
+        """Spec D5: a dangerous request needs a sign-in or step-up within `step_up.window_seconds`. The refusal does not end the
+        session; the browser sends the person to `/auth/step-up` and back."""
+        if self._step_up.enabled and not session.step_up_fresh(self._clock(), self._step_up.window_seconds):
+            raise Problem(403, "step_up_required", "Confirm your identity again to do this.")
 
     @staticmethod
     async def _read_body(request: Request) -> bytes:

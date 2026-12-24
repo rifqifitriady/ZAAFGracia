@@ -642,8 +642,9 @@ def test_a_phase_b_write_without_a_session_is_401_and_reaches_nothing(console: C
     assert response.status_code == 401 and response.json()["code"] == "unauthenticated" and console.cp.calls == []
 
 
-def test_the_publish_guard_refusal_is_logged_with_its_code_and_without_the_body(console: Console, capfd: pytest.CaptureFixture[str]) -> None:
+def test_the_step_up_refusal_is_logged_with_its_code_and_without_the_body(console: Console, capfd: pytest.CaptureFixture[str]) -> None:
     console.sign_in()
+    console.clock.advance(601)
     headers = console.mutation_headers()
     capfd.readouterr()
     console.client.post(f"/api/managed/sets/{SET}/publish", content=b'{"draft_version": 1, "rollout": {"mode": "immediate"}}', headers={**headers, "If-Match": '"1"'})
