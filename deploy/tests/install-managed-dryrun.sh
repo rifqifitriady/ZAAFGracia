@@ -8,6 +8,7 @@ set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 sb="$(mktemp -d)"
 trap 'rm -rf "$sb"' EXIT
+export RUN_PLUGIN="$sb/run-plugin" # stands for /run/gateway-plugin, the directory of the plugin socket
 fail() { echo "FAIL: $*" >&2; echo "--- call log" >&2; cat "$sb/calls.log" >&2 || true; exit 1; }
 
 # The stubs. `install` drops -o/-g (no root here) and `mv -T` falls back to BSD `-h` on macOS; everything else only logs.
@@ -86,23 +87,26 @@ release="$sb/release"
 mkdir -p "$sb/units" "$release/bin" "$release/deploy/vm" "$release/examples/standalone"
 printf '0.2.0\n' >"$release/VERSION"
 printf '{}\n' >"$release/examples/standalone/gateway-minimal.json"
+# `check --managed` refuses an allowed root that does not exist, as the real one does.
 # shellcheck disable=SC2016  # the stub must expand $* and $CALLS when it runs, not when it is written
-printf '#!/bin/sh\necho "gatewayd $*" >>"$CALLS"\n' >"$release/bin/gatewayd"
+printf '#!/bin/sh\necho "gatewayd $*" >>"$CALLS"\nif [ "$1 $2" = "check --managed" ] && grep -qF "$RUN_PLUGIN" "$3" && [ ! -d "$RUN_PLUGIN" ]; then\n  echo "allowed root $RUN_PLUGIN does not exist" >&2\n  exit 1\nfi\n' >"$release/bin/gatewayd"
 chmod +x "$release/bin/gatewayd"
 cp "$repo/deploy/vm/gatewayd.service" "$repo/deploy/vm/gatewayd-managed.service" "$release/deploy/vm/"
 cp "$repo/deploy/vm/gateway-plugin.service" "$repo/deploy/vm/plugin-server.json" "$release/deploy/vm/"
 mkdir -p "$release/deploy/vm/gatewayd.service.d" "$release/python/plugin-server" "$release/plugins/python/add-header"
 cp "$repo/deploy/vm/gatewayd.service.d/python-plugins.conf" "$release/deploy/vm/gatewayd.service.d/"
+mkdir -p "$release/deploy/vm/gatewayd-managed.service.d"
+cp "$repo/deploy/vm/gatewayd-managed.service.d/python-plugins.conf" "$release/deploy/vm/gatewayd-managed.service.d/"
 printf 'grpcio==0\n' >"$release/python/plugin-server/requirements.lock"
 printf '[project]\n' >"$release/python/plugin-server/pyproject.toml"
 mkdir -p "$release/python/plugin-server/src/gateway_plugin_server"
 printf 'VALUE = 1\n' >"$release/python/plugin-server/src/gateway_plugin_server/__init__.py"
 # shellcheck disable=SC2016  # \$EUID is install.sh's own text to match literally, not a variable here
 sed -e "s#/opt/zaaf-gracia#$sb/opt#g" -e "s#/etc/systemd/system#$sb/units#g" \
-  -e "s#/etc/gateway#$sb/etc#g" -e "s#/var/lib/gateway#$sb/state#g" \
+  -e "s#/run/gateway-plugin#$RUN_PLUGIN#g" -e "s#/etc/gateway#$sb/etc#g" -e "s#/var/lib/gateway#$sb/state#g" \
   -e 's#\$EUID -ne 0#0 -ne 0#' "$repo/deploy/vm/install.sh" >"$release/deploy/vm/install.sh"
 chmod +x "$release/deploy/vm/install.sh"
-if grep -E "/(etc|opt|var)/(gateway|zaaf-gracia|systemd)" "$release/deploy/vm/install.sh" | grep -v "^#"; then
+if grep -E "/(etc|opt|var|run)/(gateway|zaaf-gracia|systemd)" "$release/deploy/vm/install.sh" | grep -v "^#"; then
   fail "a real system path survived the rewrite"
 fi
 
@@ -166,6 +170,7 @@ run no-python
 
 echo "== --with-python-plugins: venv, seeded server.json, check before the switch, units, plugin server restarted first"
 run python --with-python-plugins
+[[ ! -e "$RUN_PLUGIN" ]] || fail "a standalone install created the plugin runtime directory (the unit does that)"
 [[ -f "$sb/etc-plugin/server.json" ]] || fail "server.json was not seeded"
 [[ -f "$sb/units/gateway-plugin.service" ]] || fail "gateway-plugin.service was not installed"
 [[ -f "$sb/units/gatewayd.service.d/python-plugins.conf" ]] || fail "the gatewayd drop-in was not installed"
@@ -310,9 +315,63 @@ mv "$sb/plugin-server.json.hold" "$release/deploy/vm/plugin-server.json"
 [[ "$rc" -eq 3 ]] || fail "a tarball without plugin files exited $rc, not 3"
 grep -q 'plugin-server.json' "$sb/out.log" || fail "no message naming the missing file"
 
-echo "== --managed with --with-python-plugins is refused (exit 2)"
+echo "== --managed --with-python-plugins: plugin unit, plugin check and the drop-in of the managed unit; no standalone unit"
+rm -rf "${sb:?}/etc" "${sb:?}/units" "${sb:?}/opt" "${sb:?}/state" "${sb:?}/etc-plugin" "${sb:?}/run-plugin"
+mkdir -p "$sb/units"
+run managed-python --managed --with-python-plugins
+[[ -f "$sb/units/gatewayd-managed.service" && -f "$sb/units/gateway-plugin.service" ]] || fail "managed+python: a unit was not installed"
+cmp -s "$release/deploy/vm/gatewayd-managed.service.d/python-plugins.conf" "$sb/units/gatewayd-managed.service.d/python-plugins.conf" || fail "managed+python: the managed drop-in was not installed"
+[[ ! -e "$sb/units/gatewayd.service" && ! -e "$sb/units/gatewayd.service.d" ]] || fail "managed+python: the standalone unit or its drop-in was installed"
+[[ -f "$sb/etc-plugin/server.json" ]] || fail "managed+python: server.json was not seeded"
+[[ ! -e "$sb/etc/gateway.json" ]] || fail "managed+python: gateway.json was seeded"
+grep -q "gateway_plugin_server.main --check --config $sb/etc-plugin/server.json --plugin-dir $sb/opt/releases/0.2.0/plugins/python" "$CALLS" || fail "managed+python: the plugin check did not run against the new release"
+called "systemctl enable gateway-plugin.service" || fail "managed+python: gateway-plugin.service not enabled"
+! called "systemctl enable gatewayd-managed.service" || fail "managed+python: the installer enabled the managed unit"
+! grep -q 'gatewayd.service' "$CALLS" || fail "managed+python: the standalone unit was touched"
+grep -q 'files.allowed_roots' "$sb/out.log" || fail "managed+python: no hint about allowed roots"
+[[ -d "$RUN_PLUGIN" ]] || fail "managed+python: the plugin runtime directory was not created"
+
+echo "== a bootstrap file that lists the plugin socket directory is checked after the installer created it; no hint then"
+rm -rf "${sb:?}/etc" "${sb:?}/units" "${sb:?}/opt" "${sb:?}/state" "${sb:?}/etc-plugin" "${sb:?}/run-plugin"
+mkdir -p "$sb/units" "$sb/etc"
+printf '{"files":{"allowed_roots":["%s"]}}\n' "$RUN_PLUGIN" >"$sb/etc/bootstrap.json"
+if "$release/bin/gatewayd" check --managed "$sb/etc/bootstrap.json" 2>/dev/null; then
+  fail "the stub accepted a root that does not exist, so this scenario would prove nothing"
+fi
+run managed-python-root-listed --managed --with-python-plugins
+called "gatewayd check --managed $sb/etc/bootstrap.json" || fail "managed+python: the bootstrap was not checked"
+[[ -d "$RUN_PLUGIN" ]] || fail "managed+python: the runtime directory was not created before the bootstrap check"
+! grep -q 'files.allowed_roots' "$sb/out.log" || fail "managed+python: a hint was printed although the bootstrap lists the root"
+
+echo "== managed upgrade with the plugin server: the plugin server is restarted before the managed unit"
+printf '{}\n' >"$sb/etc/bootstrap.json"
+STUB_MANAGED_ENABLED=1 run managed-python-upgrade
+plugin_line="$(grep -nx 'systemctl restart gateway-plugin.service' "$CALLS" | cut -d: -f1)"
+managed_line="$(grep -nx 'systemctl restart gatewayd-managed.service' "$CALLS" | cut -d: -f1)"
+[[ -n "$plugin_line" && -n "$managed_line" && "$plugin_line" -lt "$managed_line" ]] || fail "managed+python: the plugin server was not restarted before the managed unit"
+called "gatewayd check --managed $sb/etc/bootstrap.json" || fail "managed+python: bootstrap not checked"
+
+echo "== a failed plugin server restart does not skip the managed restart; both are reported and the exit is non-zero"
+: >"$CALLS"
+rc=0
+STUB_MANAGED_ENABLED=1 STUB_RESTART_FAIL=gateway-plugin.service PATH="$sb/stubs:$PATH" "$release/deploy/vm/install.sh" >"$sb/out.log" 2>&1 || rc=$?
+[[ "$rc" -eq 1 ]] || fail "a failed plugin server restart on a managed node exited $rc, not 1"
+grep -q 'gateway-plugin.service failed to restart' "$sb/out.log" || fail "managed+python: the failed restart was not reported"
+called "systemctl restart gatewayd-managed.service" || fail "managed+python: the managed unit was not restarted after the failed plugin restart"
+rc=0
+STUB_MANAGED_ENABLED=1 STUB_RESTART_FAIL=gatewayd-managed.service PATH="$sb/stubs:$PATH" "$release/deploy/vm/install.sh" >"$sb/out.log" 2>&1 || rc=$?
+[[ "$rc" -eq 1 ]] || fail "a failed managed restart exited $rc, not 1"
+grep -q 'gatewayd-managed.service failed to restart' "$sb/out.log" || fail "managed+python: the failed managed restart was not reported"
+
+echo "== --managed --with-python-plugins --no-start: units and drop-in installed, nothing restarted"
+run managed-python-no-start --managed --with-python-plugins --no-start
+! grep -q 'restart' "$CALLS" || fail "managed+python --no-start: something was restarted"
+
+echo "== a managed tarball without the managed drop-in stops the install (exit 3)"
+mv "$release/deploy/vm/gatewayd-managed.service.d/python-plugins.conf" "$sb/managed-dropin.hold"
 rc=0
 PATH="$sb/stubs:$PATH" "$release/deploy/vm/install.sh" --managed --with-python-plugins >"$sb/out.log" 2>&1 || rc=$?
-[[ "$rc" -eq 2 ]] || fail "managed plus python exited $rc, not 2"
-grep -q 'not supported on a managed node' "$sb/out.log" || fail "no message about managed"
+mv "$sb/managed-dropin.hold" "$release/deploy/vm/gatewayd-managed.service.d/python-plugins.conf"
+[[ "$rc" -eq 3 ]] || fail "a tarball without the managed drop-in exited $rc, not 3"
+grep -q 'gatewayd-managed.service.d/python-plugins.conf' "$sb/out.log" || fail "no message naming the missing drop-in"
 echo "install.sh dry-run: all checks passed"

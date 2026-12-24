@@ -20,7 +20,10 @@
 # (needs python3 >= 3.12 with venv, and network access unless PIP_NO_INDEX and PIP_FIND_LINKS point at a
 # wheelhouse), seeds /etc/gateway-plugin/server.json, checks the plugins as gateway-plugin before `current` moves,
 # installs gateway-plugin.service and the gatewayd.service drop-in, and restarts the plugin server before gatewayd.
-# Off by default; not supported together with --managed until the managed profile (C4d).
+# Off by default. With --managed it installs the same plugin unit and a drop-in for gatewayd-managed.service instead of
+# the one for gatewayd.service; the operator then adds /run/gateway-plugin to files.allowed_roots in the bootstrap file,
+# because a snapshot may only name a plugin socket inside an allowed root (docs/runbooks/python-plugins.md, section 8);
+# the installer creates /run/gateway-plugin itself so that `check --managed` finds that root before the unit has run.
 # The virtualenv is stamped with the lock, the server sources and the python3 major.minor. The release that
 # `current` names is never rebuilt in place (the running plugin server would lose its interpreter): a changed lock,
 # changed sources, another python3 or a changed plugin tree for that release is refused with exit 4; bump VERSION
@@ -36,6 +39,7 @@ CONF_FILE="$CONF_DIR/gateway.json"
 STATE_DIR=/var/lib/gateway
 UNIT=/etc/systemd/system/gatewayd.service
 MANAGED_UNIT=/etc/systemd/system/gatewayd-managed.service
+MANAGED_DROPIN_DIR=/etc/systemd/system/gatewayd-managed.service.d
 BOOTSTRAP_FILE="$CONF_DIR/bootstrap.json"
 SERVICE_USER=gateway
 PLUGIN_USER=gateway-plugin
@@ -43,6 +47,7 @@ PLUGIN_CONF_DIR=/etc/gateway-plugin
 PLUGIN_CONF_FILE="$PLUGIN_CONF_DIR/server.json"
 PLUGIN_UNIT=/etc/systemd/system/gateway-plugin.service
 PLUGIN_DROPIN_DIR=/etc/systemd/system/gatewayd.service.d
+PLUGIN_RUNTIME_DIR=/run/gateway-plugin
 
 start=1
 managed=0
@@ -76,10 +81,6 @@ fi
 if [[ -e "$PLUGIN_UNIT" ]]; then
   with_python=1
 fi
-if [[ $managed -eq 1 && $with_python -eq 1 ]]; then
-  echo "--with-python-plugins is not supported on a managed node until the managed profile (C4d)" >&2
-  exit 2
-fi
 
 # The tarball root is two levels above this script (deploy/vm/install.sh).
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -98,8 +99,14 @@ release="$PREFIX/releases/$version"
 
 # Python plugin server prerequisites: everything that can refuse runs here, before anything is touched.
 if [[ $with_python -eq 1 ]]; then
+  # A managed node gets its drop-in on gatewayd-managed.service, a standalone one on gatewayd.service.
+  if [[ $managed -eq 1 ]]; then
+    dropin_source=deploy/vm/gatewayd-managed.service.d/python-plugins.conf
+  else
+    dropin_source=deploy/vm/gatewayd.service.d/python-plugins.conf
+  fi
   for file in python/plugin-server/requirements.lock python/plugin-server/pyproject.toml python/plugin-server/src \
-    deploy/vm/gateway-plugin.service deploy/vm/gatewayd.service.d/python-plugins.conf deploy/vm/plugin-server.json; do
+    deploy/vm/gateway-plugin.service "$dropin_source" deploy/vm/plugin-server.json; do
     if [[ ! -e "$root/$file" ]]; then
       echo "this release has no $file; it was not built with the Python plugin server" >&2
       exit 3
@@ -201,6 +208,12 @@ if [[ $with_python -eq 1 ]]; then
     install -m 0640 -o root -g "$PLUGIN_USER" "$root/deploy/vm/plugin-server.json" "$PLUGIN_CONF_FILE"
     echo "seeded $PLUGIN_CONF_FILE from deploy/vm/plugin-server.json"
   fi
+  if [[ $managed -eq 1 ]]; then
+    # The bootstrap file may list this directory as an allowed root already, and `check --managed` below refuses a
+    # root that does not exist. The unit creates it when it starts and keeps it (RuntimeDirectoryPreserve=yes); until
+    # then, on a first install, after an uninstall or with --no-start, it is created here with the same owner and mode.
+    install -d -m 0750 -o "$PLUGIN_USER" -g "$PLUGIN_USER" "$PLUGIN_RUNTIME_DIR"
+  fi
 fi
 
 install -d -m 0750 -o root -g "$SERVICE_USER" "$CONF_DIR"
@@ -239,14 +252,41 @@ mv -T "$PREFIX/current.new" "$PREFIX/current"
 
 if [[ $managed -eq 1 ]]; then
   install -m 0644 "$root/deploy/vm/gatewayd-managed.service" "$MANAGED_UNIT"
+  if [[ $with_python -eq 1 ]]; then
+    install -m 0644 "$root/deploy/vm/gateway-plugin.service" "$PLUGIN_UNIT"
+    install -d -m 0755 "$MANAGED_DROPIN_DIR"
+    install -m 0644 "$root/$dropin_source" "$MANAGED_DROPIN_DIR/python-plugins.conf"
+  fi
   systemctl daemon-reload
+  # As for a standalone node, a service that fails to restart is reported and the next one is still restarted.
+  failed=0
+  if [[ $with_python -eq 1 ]]; then
+    systemctl enable gateway-plugin.service
+    if [[ $start -eq 1 ]]; then
+      # The plugin server first, so the node's handshake finds it (restart: an upgrade switches to the new code).
+      if ! systemctl restart gateway-plugin.service; then
+        echo "gateway-plugin.service failed to restart; see: journalctl -u gateway-plugin.service" >&2
+        failed=1
+      fi
+    fi
+  fi
   if [[ $start -eq 1 ]]; then
     if systemctl is-enabled --quiet gatewayd-managed.service; then
       # restart (not start) so an upgrade switches to the new binary.
-      systemctl restart gatewayd-managed.service
+      if ! systemctl restart gatewayd-managed.service; then
+        echo "gatewayd-managed.service failed to restart; see: journalctl -u gatewayd-managed.service" >&2
+        failed=1
+      fi
     else
       echo "gatewayd-managed.service is not enabled yet: write $BOOTSTRAP_FILE, then 'systemctl enable --now gatewayd-managed.service'"
     fi
+  fi
+  if [[ $with_python -eq 1 ]] && { [[ ! -e "$BOOTSTRAP_FILE" ]] || ! grep -qF "$PLUGIN_RUNTIME_DIR" "$BOOTSTRAP_FILE"; }; then
+    echo "plugin server installed: add $PLUGIN_RUNTIME_DIR to files.allowed_roots in $BOOTSTRAP_FILE, or a snapshot that names its socket is refused with PATH_NOT_ALLOWED"
+  fi
+  if [[ $failed -eq 1 ]]; then
+    echo "installed zaaf-gracia $version, but a service failed to restart" >&2
+    exit 1
   fi
   echo "installed zaaf-gracia $version (managed node; gatewayd.service untouched)"
   exit 0
