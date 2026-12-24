@@ -42,7 +42,7 @@ export const opsStrings = {
   halt: {
     button: 'Halt rollout',
     title: (generation: string) => `Halt the rollout of generation ${generation}?`,
-    body: 'Nodes that already accepted it keep it. Nodes that have not received it will not. Nothing is reverted. A publisher can publish a fix or roll back; an administrator can promote it anyway.',
+    body: 'Nodes that already accepted it keep it. Nodes that have not received it will not. Nothing is reverted. A publisher can publish a fix; an administrator can roll back or promote it anyway.',
     confirm: 'Halt rollout',
     sending: 'Halting the rollout…',
     notOpen: (state: string) => `The rollout is not open any more: it is ${state}. Nothing was halted by this.`,

@@ -48,7 +48,7 @@ The values below are copied from `docs/design/specs/2026-12-16-console-u3-manage
 - 422 `request_invalid`, `revision_invalid`: pointers mapped to fields or listed. 502 `gatewayd_failed`, `gatewayd_output_too_large`, 504 `gatewayd_timeout`, 503 `validator_busy`, `set_busy`, `database_timeout`, `database_unavailable`: a retryable message; `Retry-After` shown; "Nothing was published" only when the code proves it.
 
 **Rollout, rollback and policy UI [§11]**
-- Header: state badge with a one-sentence explanation by state. `halted`: "Held. Nothing was reverted: nodes that accepted G keep it, nodes that refused keep what they ran. Publish a fix, roll back, or (admin) force-promote."
+- Header: state badge with a one-sentence explanation by state. `halted`: "Held. Nothing was reverted: nodes that accepted G keep it, nodes that refused keep what they ran. Publish a fix, or (admin) roll back or force-promote."
 - `halt_reason`: node, code, pointer; `MANUAL_HALT` is shown as "Halted by a publisher".
 - Actions (each an `If-Match` on the rollout `version`, so a stale view gets 412 and a refresh, never an accidental action):
   - **Halt** (publisher; open `canary` or `blocked` rollouts): confirm dialog. 409 `rollout_not_open` re-reads and shows the state it is in.
@@ -2027,7 +2027,7 @@ export const opsStrings = {
   halt: {
     button: 'Halt rollout',
     title: (generation: string) => `Halt the rollout of generation ${generation}?`,
-    body: 'Nodes that already accepted it keep it. Nodes that have not received it will not. Nothing is reverted. A publisher can publish a fix or roll back; an administrator can promote it anyway.',
+    body: 'Nodes that already accepted it keep it. Nodes that have not received it will not. Nothing is reverted. A publisher can publish a fix; an administrator can roll back or promote it anyway.',
     confirm: 'Halt rollout',
     sending: 'Halting the rollout…',
     notOpen: (state: string) => `The rollout is not open any more: it is ${state}. Nothing was halted by this.`,

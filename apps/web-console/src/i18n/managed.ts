@@ -249,7 +249,7 @@ export const managedStrings = {
       canary: (target: string, baseline: string | null) => `Canary nodes run generation ${target}. Other nodes still run ${baseline === null ? 'their previous revision' : baseline}.`,
       blocked: 'A canary node needs a restart to take this change.',
       halted:
-        'Held. Nothing was reverted: nodes that accepted this generation keep it, nodes that refused keep what they ran. Publish a fix, roll back, or (admin) force-promote.',
+        'Held. Nothing was reverted: nodes that accepted this generation keep it, nodes that refused keep what they ran. Publish a fix, or (admin) roll back or force-promote.',
       promoted: (target: string) => `Every node was told to run generation ${target}.`,
       superseded: 'Replaced by a newer publish or rollback.',
       unknown: 'The control plane reported a state this console does not know.',
