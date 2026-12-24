@@ -40,7 +40,8 @@ WatchdogSec=10
 RuntimeDirectory=gateway-plugin
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
-# /etc/gateway-plugin holds the server configuration, readable by the plugin user only.
+# /etc/gateway-plugin holds the server configuration: root:gateway-plugin, so the plugin user and the members of its
+# group (gatewayd and gatewayd-managed join it) can read it. Keep secrets out of server.json.
 ConfigurationDirectory=gateway-plugin
 ConfigurationDirectoryMode=0750
 LimitNOFILE=4096

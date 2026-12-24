@@ -343,6 +343,15 @@ called "gatewayd check --managed $sb/etc/bootstrap.json" || fail "managed+python
 [[ -d "$RUN_PLUGIN" ]] || fail "managed+python: the runtime directory was not created before the bootstrap check"
 ! grep -q 'files.allowed_roots' "$sb/out.log" || fail "managed+python: a hint was printed although the bootstrap lists the root"
 
+echo "== the hint is withheld only for an exact entry: a longer path that starts with the directory does not count"
+printf '{"files":{"allowed_roots":["%s-old","%s/sub"]}}\n' "$RUN_PLUGIN" "$RUN_PLUGIN" >"$sb/etc/bootstrap.json"
+run managed-python-lookalike-root --managed --with-python-plugins
+grep -q 'files.allowed_roots' "$sb/out.log" || fail "managed+python: no hint although the bootstrap lists only longer paths"
+grep -q 'systemctl restart gatewayd-managed' "$sb/out.log" || fail "managed+python: the hint does not say that the node must be restarted"
+printf '{"files":{"allowed_roots":["%s/"]}}\n' "$RUN_PLUGIN" >"$sb/etc/bootstrap.json"
+run managed-python-slash-root --managed --with-python-plugins
+! grep -q 'files.allowed_roots' "$sb/out.log" || fail "managed+python: a hint was printed although the bootstrap lists the directory with a trailing slash"
+
 echo "== managed upgrade with the plugin server: the plugin server is restarted before the managed unit"
 printf '{}\n' >"$sb/etc/bootstrap.json"
 STUB_MANAGED_ENABLED=1 run managed-python-upgrade
@@ -351,6 +360,23 @@ managed_line="$(grep -nx 'systemctl restart gatewayd-managed.service' "$CALLS" |
 [[ -n "$plugin_line" && -n "$managed_line" && "$plugin_line" -lt "$managed_line" ]] || fail "managed+python: the plugin server was not restarted before the managed unit"
 called "gatewayd check --managed $sb/etc/bootstrap.json" || fail "managed+python: bootstrap not checked"
 
+echo "== managed: a failed plugin check stops the upgrade: current, units and drop-in stay as they were and nothing restarts"
+printf '0.5.0\n' >"$release/VERSION"
+printf 'stale\n' >"$sb/units/gateway-plugin.service"
+printf 'stale\n' >"$sb/units/gatewayd-managed.service"
+printf 'stale\n' >"$sb/units/gatewayd-managed.service.d/python-plugins.conf"
+: >"$CALLS"
+rc=0
+STUB_MANAGED_ENABLED=1 STUB_CHECK_FAIL=1 PATH="$sb/stubs:$PATH" "$release/deploy/vm/install.sh" --managed --with-python-plugins >"$sb/out.log" 2>&1 || rc=$?
+[[ "$rc" -eq 1 ]] || fail "managed: a failed plugin check exited $rc, not 1"
+grep -q "plugin server check failed" "$sb/out.log" || fail "managed: no message about the plugin check"
+[[ "$(readlink "$sb/opt/current")" == "$sb/opt/releases/0.2.0" ]] || fail "managed: current moved although the plugin check failed"
+! grep -q 'restart\|enable\|daemon-reload' "$CALLS" || fail "managed: a service was touched although the plugin check failed"
+for unit in gateway-plugin.service gatewayd-managed.service gatewayd-managed.service.d/python-plugins.conf; do
+  [[ "$(cat "$sb/units/$unit")" == stale ]] || fail "managed: $unit was changed although the plugin check failed"
+done
+printf '0.2.0\n' >"$release/VERSION"
+
 echo "== a failed plugin server restart does not skip the managed restart; both are reported and the exit is non-zero"
 : >"$CALLS"
 rc=0
@@ -358,10 +384,12 @@ STUB_MANAGED_ENABLED=1 STUB_RESTART_FAIL=gateway-plugin.service PATH="$sb/stubs:
 [[ "$rc" -eq 1 ]] || fail "a failed plugin server restart on a managed node exited $rc, not 1"
 grep -q 'gateway-plugin.service failed to restart' "$sb/out.log" || fail "managed+python: the failed restart was not reported"
 called "systemctl restart gatewayd-managed.service" || fail "managed+python: the managed unit was not restarted after the failed plugin restart"
+grep -q 'systemctl reload gatewayd-managed' "$sb/out.log" || fail "managed+python: no recovery step after the failed plugin restart"
 rc=0
 STUB_MANAGED_ENABLED=1 STUB_RESTART_FAIL=gatewayd-managed.service PATH="$sb/stubs:$PATH" "$release/deploy/vm/install.sh" >"$sb/out.log" 2>&1 || rc=$?
 [[ "$rc" -eq 1 ]] || fail "a failed managed restart exited $rc, not 1"
 grep -q 'gatewayd-managed.service failed to restart' "$sb/out.log" || fail "managed+python: the failed managed restart was not reported"
+! grep -q 'systemctl reload gatewayd-managed' "$sb/out.log" || fail "managed+python: a recovery step for the plugin server was printed although only the managed restart failed"
 
 echo "== --managed --with-python-plugins --no-start: units and drop-in installed, nothing restarted"
 run managed-python-no-start --managed --with-python-plugins --no-start

@@ -260,6 +260,7 @@ if [[ $managed -eq 1 ]]; then
   systemctl daemon-reload
   # As for a standalone node, a service that fails to restart is reported and the next one is still restarted.
   failed=0
+  plugin_failed=0
   if [[ $with_python -eq 1 ]]; then
     systemctl enable gateway-plugin.service
     if [[ $start -eq 1 ]]; then
@@ -267,6 +268,7 @@ if [[ $managed -eq 1 ]]; then
       if ! systemctl restart gateway-plugin.service; then
         echo "gateway-plugin.service failed to restart; see: journalctl -u gateway-plugin.service" >&2
         failed=1
+        plugin_failed=1
       fi
     fi
   fi
@@ -281,11 +283,17 @@ if [[ $managed -eq 1 ]]; then
       echo "gatewayd-managed.service is not enabled yet: write $BOOTSTRAP_FILE, then 'systemctl enable --now gatewayd-managed.service'"
     fi
   fi
-  if [[ $with_python -eq 1 ]] && { [[ ! -e "$BOOTSTRAP_FILE" ]] || ! grep -qF "$PLUGIN_RUNTIME_DIR" "$BOOTSTRAP_FILE"; }; then
+  # The hint is withheld only when the bootstrap file lists exactly this directory as an entry (a longer path that
+  # merely starts with it does not count).
+  if [[ $with_python -eq 1 ]] && { [[ ! -e "$BOOTSTRAP_FILE" ]] || ! grep -Eq "\"$PLUGIN_RUNTIME_DIR/?\"" "$BOOTSTRAP_FILE"; }; then
     echo "plugin server installed: add $PLUGIN_RUNTIME_DIR to files.allowed_roots in $BOOTSTRAP_FILE, or a snapshot that names its socket is refused with PATH_NOT_ALLOWED"
+    echo "a node that is already running takes the plugin group and the new entry only after: systemctl restart gatewayd-managed"
   fi
   if [[ $failed -eq 1 ]]; then
     echo "installed zaaf-gracia $version, but a service failed to restart" >&2
+    if [[ $plugin_failed -eq 1 ]]; then
+      echo "the node may have restarted without the plugin server and be unable to apply its cached snapshot; once gateway-plugin.service runs, apply it with: systemctl reload gatewayd-managed" >&2
+    fi
     exit 1
   fi
   echo "installed zaaf-gracia $version (managed node; gatewayd.service untouched)"
