@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test as base, type Page, type TestInfo } from '@playwright/test';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const CONTROL = 'http://127.0.0.1:8196';
@@ -110,6 +110,11 @@ export async function checkAccessible(page: Page) {
     return out.slice(0, 8);
   });
   expect(overflow, `the page scrolls horizontally: ${wide.join(' | ')}`).toBeLessThanOrEqual(1);
+}
+
+/** The example configuration the fake serves as generation 5 and as the draft (examples/standalone/gateway.json). */
+export function readExample(): { spec: { routes: { id: string; hostnames: string[] }[] } } & Record<string, unknown> {
+  return JSON.parse(readFileSync(join(process.cwd(), '..', '..', 'examples', 'standalone', 'gateway.json'), 'utf8')) as never;
 }
 
 export const node = (id: string, over: Record<string, unknown> = {}) => ({
