@@ -6,14 +6,13 @@ test.describe.configure({ mode: 'serial' });
 
 const ROUTE_EDITOR = '/sets/payments/routes/echo-route/edit';
 const draftStatus = (page: Page) => page.getByRole('status').filter({ hasText: 'Draft:' });
-const ORIGIN = 'http://127.0.0.1:8095';
 
 /** A call through the console server with the signed-in session of `page`, the way the console itself makes it. */
 async function api(page: Page, method: 'GET' | 'POST' | 'PUT', path: string, options: { body?: unknown; headers?: Record<string, string> } = {}) {
   let headers: Record<string, string> = {};
   if (method !== 'GET') {
     const session = (await (await page.request.get('/api/auth/session')).json()) as { csrf_token: string };
-    headers = { origin: ORIGIN, 'x-zaaf-console': '1', 'x-csrf-token': session.csrf_token, 'content-type': 'application/json' };
+    headers = { origin: new URL(page.url()).origin, 'x-zaaf-console': '1', 'x-csrf-token': session.csrf_token, 'content-type': 'application/json' };
   }
   const response = await page.request.fetch(path, {
     method,
@@ -21,6 +20,7 @@ async function api(page: Page, method: 'GET' | 'POST' | 'PUT', path: string, opt
     data: options.body === undefined ? undefined : JSON.stringify(options.body),
   });
   const text = await response.text();
+  if (text !== '' && !text.trimStart().startsWith('{')) throw new Error(`${method} ${path} answered ${response.status()} with something that is not JSON: ${text.slice(0, 120)}`);
   return { status: response.status(), body: text === '' ? null : (JSON.parse(text) as Record<string, unknown>) };
 }
 
@@ -54,6 +54,9 @@ test('an editor edits, the real gatewayd validates, a publisher publishes genera
   await expect(dialog.getByText('No canary node is registered: this goes to every node at once.')).toBeVisible();
   await dialog.getByRole('button', { name: 'Publish', exact: true }).click();
   await expect(publisher.getByRole('heading', { name: 'Published as generation 3' })).toBeVisible();
+  // The control plane answered a publish to a set with no node as an immediate rollout, and the result card says so.
+  await expect(publisher.getByText(/immediate rollout, 0 canary nodes/)).toBeVisible();
+  await expect(publisher.getByRole('link', { name: 'View the rollout' })).toBeVisible();
 
   // Generation 3 exists and the draft now equals it: the review says there is nothing to publish.
   await publisher.goto('/sets/payments/configuration/revisions');
@@ -90,6 +93,7 @@ test('the real validator refuses a path with a query, names the pointer, and pub
   await page.getByRole('button', { name: 'Save to draft' }).click();
   await expect(draftStatus(page)).toContainText('Saved');
   await page.getByRole('button', { name: 'Publish' }).first().click();
+  await expect(page.getByRole('button', { name: 'Refresh the review' })).toBeVisible();
   await page.getByRole('button', { name: 'Validate' }).first().click();
   const review = page.getByRole('tabpanel', { name: 'Review & publish' });
   await expect(review.getByText('1 error', { exact: true })).toBeVisible();
@@ -134,6 +138,8 @@ test('a revision is published while the review is open: the real control plane a
   await expect(page.getByText('Valid', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Publish this draft' }).click();
   const dialog = page.getByRole('alertdialog', { name: 'Publish generation 4' });
+  // The dialog reads the review again when it opens; the rival publish must come after that read, or the dialog would already say the generation moved.
+  await expect(dialog.getByRole('button', { name: 'Publish', exact: true })).toBeEnabled();
   // Somebody else publishes the same draft as generation 4 before this person confirms.
   const id = (await setId(page, 'payments'))!;
   const draft = await api(page, 'GET', `/api/managed/sets/${id}/draft`);
