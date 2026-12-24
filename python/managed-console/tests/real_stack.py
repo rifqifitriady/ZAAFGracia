@@ -73,6 +73,7 @@ class RealStack:
     url: str
     dsn: str
     set_id: str
+    _used: int = 0
 
     def headers(self, sub: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.idp.mint_access(sub)}"}
@@ -93,10 +94,9 @@ class RealStack:
         assert published.status_code == 201, published.text
         return published
 
-    _used: int = 0
-
     def fresh_set(self) -> tuple[str, str]:
         """Creates the next scratch set as the global admin: (name, id). Eight are mapped to the four groups."""
+        assert self._used < len(SCRATCH_SETS) - 1, "the last scratch set is kept for the set-creation test"
         name = SCRATCH_SETS[self._used]
         self._used += 1
         created = self.call("POST", "/deployment-sets", "root", json={"name": name})

@@ -116,12 +116,13 @@ def publish_body_guard(body: bytes) -> None:
     sign-in check that this console version does not have, so the body may carry the reviewed draft version
     and nothing else: a `rollout` key is refused here, and a body of any other shape never reaches the
     control plane. U3m-c replaces this function with the step-up check."""
-    repeated: list[str] = []
+    repeated = False
 
     def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal repeated
         keys = [key for key, _ in items]
         if len(set(keys)) != len(keys):
-            repeated.append("key")  # the console and the control plane could pick different values for it
+            repeated = True  # the console and the control plane could pick different values for it
         return dict(items)
 
     try:

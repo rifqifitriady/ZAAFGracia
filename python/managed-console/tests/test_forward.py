@@ -1207,6 +1207,7 @@ def test_publish_refuses_any_rollout_option_until_step_up_exists(stack: Stack, b
 @pytest.mark.parametrize("raw", [
     b'{"draft_version": -1}', b'{"draft_version": 1.5}', b'{"draft_version": "1"}', b'{"draft_version": true}', b'{"draft_version": null}',
     b"{}", b'{"draft_version": 1, "extra": 1}', b"[]", b'"x"', b"3", b"null",
+    b'{"draft_version": 1, "Rollout": {}}',  # a different key from `rollout`: not a step-up case, and not a body the control plane takes
 ])
 def test_publish_refuses_a_body_that_is_not_exactly_the_draft_version(stack: Stack, raw: bytes) -> None:
     response = stack.client.post(f"/api/managed/sets/{SET}/publish", content=raw, headers={**HEADERS, "If-Match": '"4"'})
@@ -1229,6 +1230,7 @@ def test_publish_refuses_a_body_that_is_not_one_json_document(stack: Stack, raw:
 @pytest.mark.parametrize("raw", [
     b'{"draft_version": 1, "rollout": {"mode": "canary"}, "rollout": {"mode": "immediate"}}',
     b'{"rollout": {}, "rollout": {}, "draft_version": 1}', b'{"draft_version": 1, "draft_version": 2, "rollout": {}}',
+    b'{"draft_version":1,"roll\\u006fut":{}}',  # a JSON-escaped spelling of the key
 ])
 def test_a_repeated_key_next_to_a_rollout_option_is_still_a_step_up_refusal(stack: Stack, raw: bytes) -> None:
     response = stack.client.post(f"/api/managed/sets/{SET}/publish", content=raw, headers={**HEADERS, "If-Match": '"4"'})

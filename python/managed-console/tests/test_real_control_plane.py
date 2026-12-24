@@ -203,7 +203,8 @@ def test_set_creation_is_for_the_global_admin_and_a_name_is_taken_once(stack: Re
     assert "location" not in made.headers
     assert send(root, "POST", "/sets", body={"name": "scratch-8"}).json()["code"] == "deployment_set_exists"
     assert send(root, "POST", "/sets", body={"name": "Not Valid"}).status_code == 422
-    assert [row["action"] for row in root.get("/api/managed/audit?action=deployment_set.create").json()["items"]][:1] == ["deployment_set.create"]
+    newest = root.get("/api/managed/audit?action=deployment_set.create").json()["items"][0]
+    assert (newest["action"], newest["actor"]) == ("deployment_set.create", "root")
 
 
 def test_the_role_matrix_of_the_five_new_calls_is_the_control_planes_and_is_shown_as_is(stack: RealStack, as_user: Any) -> None:
@@ -221,6 +222,8 @@ def test_the_role_matrix_of_the_five_new_calls_is_the_control_planes_and_is_show
         ("root", "draft_get"): 200, ("root", "publish"): 412, ("root", "create"): 409,  # 409: the name exists
         ("nobody", "draft_get"): 403, ("nobody", "publish"): 403, ("nobody", "create"): 403,
     }
+    # the role the control plane names in a 403 is the route's own, whoever asks
+    needed = {"draft_get": "editor", "draft_put": "editor", "validate": "editor", "publish": "publisher", "create": "admin"}
     version = 1
     results: dict[tuple[str, str], int] = {}
     for sub in ("vera", "ed", "pub", "adm", "root", "nobody"):
@@ -240,10 +243,9 @@ def test_the_role_matrix_of_the_five_new_calls_is_the_control_planes_and_is_show
             if response.status_code == 200 and key == "draft_put":
                 version = response.json()["version"]
             if response.status_code == 403:  # a 403 of the control plane is passed on whole, and never ends the session
-                assert response.json()["code"] == "forbidden" and response.json()["required_role"] in ("viewer", "editor", "publisher", "admin")
+                assert response.json()["code"] == "forbidden" and response.json()["required_role"] == needed[key], (sub, key, response.json())
             assert client.get("/api/auth/session").status_code == 200, (sub, key)
-    assert results == {k: v for k, v in expected.items() if k in results}
-    assert len(results) == len(expected) - sum(1 for k in expected if k not in results)
+    assert results == expected
 
 
 def test_publish_with_a_rollout_option_is_refused_by_the_console_and_leaves_no_audit_row(stack: RealStack, as_user: Any) -> None:
