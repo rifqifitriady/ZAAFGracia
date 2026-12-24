@@ -7,7 +7,7 @@ Two import names:
 - `gateway_plugin_sdk` is what a plugin author imports.
 - `gateway_plugin_server` is the process (`python -m gateway_plugin_server.main`, also installed as `gateway-plugin-server`).
 
-Status: C4c. The server, the loader, the limits, the watchdog, the SDK, the hardened systemd unit and the installer option exist. The managed profile (C4d) and the worker-process pool (C4e) do not.
+Status: C4d. The server, the loader, the limits, the watchdog, the SDK, the hardened systemd unit and the installer option exist, for a standalone node and for a managed node (see `docs/runbooks/python-plugins.md`, section 8). The worker-process pool (C4e) does not.
 
 ## Writing a plugin
 

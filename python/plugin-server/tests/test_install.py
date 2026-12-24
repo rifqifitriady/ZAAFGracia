@@ -51,7 +51,7 @@ def test_the_install_dry_run_passes() -> None:
 
 
 def test_the_scripts_parse_and_are_executable() -> None:
-    for name in ("vm/install.sh", "vm/uninstall.sh", "package.sh", "tests/install-managed-dryrun.sh"):
+    for name in ("vm/install.sh", "vm/uninstall.sh", "package.sh", "tests/install-managed-dryrun.sh", "tests/plugin-managed-smoke.sh"):
         path = DEPLOY / name
         assert run(["bash", "-n", str(path)]).returncode == 0, name
         assert path.stat().st_mode & stat.S_IXUSR, name
