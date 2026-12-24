@@ -352,6 +352,8 @@ class ControlPlane:
         self._in_flight += 1
         session.in_flight += 1
         try:
+            if route.step_up and route.body_guard is None:
+                self._require_step_up(session)  # nothing in the body can change the answer: do not read up to 4 MiB first
             body = await self._read_body(request) if route.method in BODY_METHODS else None
             needs_step_up = route.step_up
             if body is not None:

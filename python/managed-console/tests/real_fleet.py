@@ -8,7 +8,6 @@ One document has one listener port, so a document can feed at most one real node
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import signal
 import socket
@@ -71,16 +70,28 @@ class RealNode:
     def __init__(self, stack: RealStack, node_id: str) -> None:
         assert stack.ca is not None
         self.node_id = node_id
+        self.proc: subprocess.Popen[bytes] | None = None
         self.dir = Path(tempfile.mkdtemp(prefix="zgn-", dir="/tmp"))
+        self.log_path = self.dir / "gatewayd.stderr"
+        try:
+            self._start(stack)
+        except BaseException as error:  # the directory holds the node's private key: it never outlives a failed start
+            tail = self.log_path.read_text()[-3000:] if self.log_path.exists() else ""
+            self.stop()
+            if tail:
+                error.add_note(f"the node's stderr:\n{tail}")
+            raise
+
+    def _start(self, stack: RealStack) -> None:
+        assert stack.ca is not None
         self.dir.chmod(0o700)
-        cert = stack.ca.issue_client(f"{node_id}-real", [f"zaaf://node/{node_id}"])
+        cert = stack.ca.issue_client(f"{self.node_id}-real-{time.monotonic_ns()}", [f"zaaf://node/{self.node_id}"])
         self.cert_file, self.key_file = self.dir / "node.crt", self.dir / "node.key"
         shutil.copyfile(cert.cert_file, self.cert_file)
         shutil.copyfile(cert.key_file, self.key_file)
         self.key_file.chmod(0o600)
         self.socket = str(self.dir / "admin.sock")
         self.listener_port = free_port()
-        self.log_path = self.dir / "gatewayd.stderr"
         (self.dir / "cache").mkdir(mode=0o700)  # the node refuses a cache directory with group or other bits
         bootstrap = {
             "apiVersion": "gateway.example.org/v1alpha1", "kind": "ManagedBootstrap",
@@ -94,15 +105,9 @@ class RealNode:
         }
         (self.dir / "bootstrap.json").write_text(json.dumps(bootstrap))
         with open(self.log_path, "ab") as stderr:
-            self.proc = subprocess.Popen([str(gatewayd_binary()), "serve", "--managed", str(self.dir / "bootstrap.json")], stderr=stderr, env=dict(os.environ))
-        try:
-            wait_for(lambda: self.proc.poll() is not None or self.admin("/health/live")[0] == 200, 30, "the node's admin socket")
-            assert self.proc.poll() is None, "the node exited"
-        except BaseException as error:
-            tail = self.log_path.read_text()[-3000:] if self.log_path.exists() else ""
-            exited = self.proc.poll()
-            self.stop()  # never orphan a node whose start failed
-            raise AssertionError(f"the node did not start (exit status {exited}): {error}\n{tail}") from error
+            self.proc = subprocess.Popen([str(gatewayd_binary()), "serve", "--managed", str(self.dir / "bootstrap.json")], stderr=stderr)
+        wait_for(lambda: self.proc.poll() is not None or self.admin("/health/live")[0] == 200, 30, "the node's admin socket")
+        assert self.proc.poll() is None, f"the node exited with status {self.proc.returncode}"
 
     def admin(self, path: str) -> tuple[int, Any]:
         """A GET on the admin socket (plain HTTP/1.1 over a Unix socket); (0, None) when the socket is not there yet."""
@@ -121,7 +126,7 @@ class RealNode:
             return 0, None
 
     def stop(self) -> None:
-        if self.proc.poll() is None:
+        if self.proc is not None and self.proc.poll() is None:
             self.proc.send_signal(signal.SIGINT)
             try:
                 self.proc.wait(10)

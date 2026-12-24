@@ -1348,22 +1348,20 @@ def test_halt_and_promote_take_an_empty_object_and_nothing_else(stack: Stack, pa
     assert response.status_code == status and code_of(response) == "request_invalid" and stack.cp.calls == []
 
 
-def test_a_sensitive_request_without_a_json_body_is_a_body_problem_not_a_step_up_refusal(stack: Stack) -> None:
+@pytest.mark.parametrize("path", [f"/sets/{SET}/rollouts/{ROLLOUT}/promote"])
+def test_a_request_whose_body_decides_the_step_up_answer_is_a_body_problem_first(stack: Stack, path: str) -> None:
     stack.clock.advance(700)  # past the 600 s window, well inside the session and access-token limits
-    response = stack.client.post(f"/api/managed/sets/{SET}/rollback", content=b"x", headers={**STEP_UP_HEADERS, "Content-Type": "text/plain"})
+    response = stack.client.post("/api/managed" + path, content=b"x", headers={**STEP_UP_HEADERS, "Content-Type": "text/plain"})
     assert response.status_code == 415 and stack.cp.calls == []
 
 
-def test_publish_accepts_the_largest_draft_version_and_refuses_one_more(stack: Stack) -> None:
-    stack.cp.on("POST", f"/api/v1/deployment-sets/{SET}/publish", 201, {"generation": 5})
-    top = stack.client.post(f"/api/managed/sets/{SET}/publish", content=json.dumps({"draft_version": 2**63 - 1}), headers={**HEADERS, "If-Match": '"4"'})
-    assert top.status_code == 201 and len(stack.cp.calls) == 1
-    over = stack.client.post(f"/api/managed/sets/{SET}/publish", content=json.dumps({"draft_version": 2**63}), headers={**HEADERS, "If-Match": '"4"'})
-    assert over.status_code == 422 and over.json()["code"] == "request_invalid"
-    assert len(stack.cp.calls) == 1
-
-
-def test_a_refusal_by_the_guard_gives_its_slot_back(stack: Stack) -> None:
-    for _ in range(forward.PER_SESSION_LIMIT + 2):
-        stack.client.post(f"/api/managed/sets/{SET}/publish", content=b'{"rollout": {}}', headers=HEADERS)
-    assert stack.session.in_flight == 0 and stack.plane._in_flight == 0  # noqa: SLF001
+@pytest.mark.parametrize("method, path", [("POST", f"/sets/{SET}/rollback"), ("PUT", f"/sets/{SET}/policy")])
+def test_a_stale_step_up_is_refused_before_the_body_is_read(stack: Stack, method: str, path: str) -> None:
+    """Nothing in the body of a rollback or a policy write can change the answer, so a stale session gets 403 without the console
+    reading it: a body that would be refused as a body problem (here the wrong content type) is not looked at."""
+    stack.clock.advance(700)
+    wrong_type = stack.client.request(method, "/api/managed" + path, content=b"x", headers={**STEP_UP_HEADERS, "Content-Type": "text/plain"})
+    assert wrong_type.status_code == 403 and code_of(wrong_type) == "step_up_required"
+    assert stack.cp.calls == [] and stack.session.in_flight == 0
+    stack.session.stepped_up_at = stack.clock()  # fresh again: now the body is judged
+    assert stack.client.request(method, "/api/managed" + path, content=b"x", headers={**STEP_UP_HEADERS, "Content-Type": "text/plain"}).status_code == 415

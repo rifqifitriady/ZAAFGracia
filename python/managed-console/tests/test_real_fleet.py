@@ -4,6 +4,7 @@ ZAAF_MANAGED_REAL=1, like `test_real_control_plane.py`."""
 
 from __future__ import annotations
 
+import glob
 import os
 from collections.abc import Iterator
 
@@ -71,3 +72,17 @@ def test_a_real_gatewayd_node_applies_the_canary_and_the_control_plane_promotes(
         assert rollout_of(stack, set_id, rollout_id)["promoted_by"] == "system:distributor"
     finally:
         node.stop()
+
+
+def test_a_node_that_cannot_start_leaves_nothing_behind(stack: RealStack, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The node's directory holds its private key: it is removed on every failure path, also before the process exists."""
+    import real_fleet
+
+    def missing() -> None:
+        raise FileNotFoundError("no gatewayd")
+
+    before = set(glob.glob("/tmp/zgn-*"))
+    monkeypatch.setattr(real_fleet, "gatewayd_binary", missing)
+    with pytest.raises(FileNotFoundError):
+        RealNode(stack, "fleet-missing")
+    assert set(glob.glob("/tmp/zgn-*")) == before
