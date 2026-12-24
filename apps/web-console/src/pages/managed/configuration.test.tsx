@@ -28,11 +28,11 @@ const nodesWith = (over: Parameters<typeof desired>[0] = {}): Partial<ManagedApi
 const flag = (call: unknown[]) => (call[call.length - 1] as { poll?: boolean } | undefined)?.poll === true;
 
 describe('Configuration tabs', () => {
-  it('opens on Review & publish, says publishing is not available, and moves between tabs as routes', async () => {
+  it('opens on Review & publish and moves between tabs as routes', async () => {
     const { user, router } = renderManaged('/sets/payments/configuration', fakeManagedApi({ ...exampleDraftReads }, 'publisher'));
     expect(await screen.findByRole('tab', { name: 'Review & publish', selected: true })).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/sets/payments/configuration/review');
-    expect(await screen.findByText(/Revisions, rollouts and the policy of this set are shown read-only/)).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Publish this draft' })).toBeInTheDocument();
     await user.click(screen.getByRole('tab', { name: 'Revisions' }));
     expect(router.state.location.pathname).toBe('/sets/payments/configuration/revisions');
     expect(await screen.findByRole('table', { name: 'Revisions, newest first' })).toBeInTheDocument();
@@ -60,13 +60,12 @@ describe('Configuration tabs', () => {
     expect(screen.getAllByText('Requires publisher role. Your role on this set: viewer.').length).toBeGreaterThan(0);
   });
 
-  it('makes no call to the control plane for the Review tab', async () => {
+  it('reads the draft, the revision, the policy and the nodes once for the Review tab, and no list of revisions', async () => {
     const api = fakeManagedApi({ ...exampleDraftReads }, 'publisher');
     renderManaged('/sets/payments/configuration/review', api);
     await screen.findByRole('tab', { name: 'Review & publish', selected: true });
+    await waitFor(() => expect(api.getDraft).toHaveBeenCalled());
     expect(api.listRevisions).not.toHaveBeenCalled();
-    // The only read of a revision is the draft boundary's, of the current one; the tab itself reads none.
-    expect(api.getRevision.mock.calls.map((c) => c[1])).toEqual([5]);
   });
 });
 

@@ -1,3 +1,4 @@
+import { publishStrings } from '../i18n/managedPublish';
 import { FLEET_NODES_PAGE, loadAllNodes } from './useSetFleet';
 import type { ManagedApi, ReadOptions } from './ManagedApi';
 import type { DraftRead, Revision, RolloutPolicy, SetSummary } from './types';
@@ -49,4 +50,12 @@ const ONE_DAY_MS = 24 * 60 * 60_000;
 /** Reads the review once when the page opens; `refresh()` reads it again (the dialog does, and so does "Refresh"). */
 export function useReviewData(api: ManagedApi, setId: string): Polled<ReviewSnapshot> {
   return usePolled((read) => readReview(api, setId, read), `review:${setId}`, { intervalMs: ONE_DAY_MS, done: () => true });
+}
+
+/** What publishing will do, in plain words (spec section 9): which nodes get it first, or that every node gets it at once. */
+export function publishEffect(review: ReviewSnapshot): string {
+  const t = publishStrings.publish;
+  const generation = review.set.generation + 1;
+  if (review.canary.kind === 'unknown') return t.effectUnknown(generation);
+  return review.canary.count === 0 ? t.effectNone : t.effectCanary(generation, review.canary.count, review.policy.canary_soak_seconds);
 }

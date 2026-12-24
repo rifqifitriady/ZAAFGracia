@@ -26,6 +26,7 @@ function mount(api = fakeManagedApi({}, 'publisher'), over: Partial<React.Compon
     isOpen: true,
     review: review(),
     reviewedSha: SHA,
+    reviewedGeneration: 5,
     changes: { add: 1, remove: 2, replace: 3 },
     refreshing: false,
     onClose: vi.fn(),
@@ -79,6 +80,15 @@ describe('PublishDialog', () => {
   it('stops and offers a new review when the draft changed after it was reviewed, without sending anything', async () => {
     const { api, props } = mount(undefined, { reviewedSha: 'ee'.repeat(32) });
     expect(screen.getByRole('alert')).toHaveTextContent('The draft changed after you reviewed it. Review again.');
+    expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: 'Review again' }));
+    expect(props.onReviewAgain).toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+  });
+
+  it('stops and offers a new review when a newer generation was published after the review, even though the draft is the same', async () => {
+    const { api, props } = mount(undefined, { review: review({ set: setSummary({ generation: 6 }) }), reviewedGeneration: 5 });
+    expect(screen.getByRole('alert')).toHaveTextContent('A newer revision (generation 6) was published after you reviewed this draft. Review again.');
     expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: 'Review again' }));
     expect(props.onReviewAgain).toHaveBeenCalled();

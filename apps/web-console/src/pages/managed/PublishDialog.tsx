@@ -9,7 +9,7 @@ import { revisionsTabPath } from '../../managed/managedPaths';
 import { publishDraft, type PublishOutcome } from '../../managed/publishFlow';
 import type { PublishedRevision } from '../../managed/types';
 import { ProblemCardBody } from '../../managed/ui';
-import type { ReviewSnapshot } from '../../managed/useReviewData';
+import { publishEffect, type ReviewSnapshot } from '../../managed/useReviewData';
 import { Button } from '../../ui/Button';
 import dialog from '../../ui/ConfirmDialog.module.css';
 
@@ -21,6 +21,8 @@ export interface PublishDialogProps {
   review: ReviewSnapshot | null;
   /** The content hash of the draft the person was looking at when they pressed Publish. */
   reviewedSha: string;
+  /** The generation the person was looking at: when the read after it names another, someone published in between. */
+  reviewedGeneration: number;
   changes: { add: number; remove: number; replace: number };
   /** The read above is still on its way. */
   refreshing: boolean;
@@ -33,7 +35,7 @@ export interface PublishDialogProps {
 type Settled = Exclude<PublishOutcome, { kind: 'published' }>;
 type Phase = { name: 'confirm' } | { name: 'sending' } | { name: 'checking' } | { name: 'done'; outcome: Settled };
 
-export function PublishDialog({ isOpen, review, reviewedSha, changes, refreshing, onClose, onPublished, onReviewAgain }: PublishDialogProps) {
+export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration, changes, refreshing, onClose, onPublished, onReviewAgain }: PublishDialogProps) {
   const { session, set } = useManagedSet();
   const [phase, setPhase] = useState<Phase>({ name: 'confirm' });
   // Each time the dialog opens it starts at the question again (state adjusted while rendering, not in an effect).
@@ -45,16 +47,13 @@ export function PublishDialog({ isOpen, review, reviewedSha, changes, refreshing
 
   const busy = phase.name === 'sending' || phase.name === 'checking';
   const fresh = review !== null && !refreshing;
-  const changed = fresh && review.draft.content_sha256 !== reviewedSha;
+  const draftChanged = fresh && review.draft.content_sha256 !== reviewedSha;
+  // A publish by someone else moves the base of the comparison even when the draft is the same text.
+  const generationMoved = fresh && review.set.generation !== reviewedGeneration;
+  const changed = draftChanged || generationMoved;
   const generation = review ? review.set.generation + 1 : set.generation + 1;
 
-  const effect = !review
-    ? ''
-    : review.canary.kind === 'unknown'
-      ? t.effectUnknown(generation)
-      : review.canary.count === 0
-        ? t.effectNone
-        : t.effectCanary(generation, review.canary.count, review.policy.canary_soak_seconds);
+  const effect = review ? publishEffect(review) : '';
 
   const send = async () => {
     if (!review || review.draft.content_sha256 === null) return;
@@ -110,7 +109,7 @@ export function PublishDialog({ isOpen, review, reviewedSha, changes, refreshing
             </p>
             {changed && !outcome && (
               <div role="alert" className={styles.problem}>
-                <p>{t.changedSince}</p>
+                <p>{draftChanged || !review ? t.changedSince : t.movedSince(review.set.generation)}</p>
               </div>
             )}
             {outcome && <Outcome outcome={outcome} />}

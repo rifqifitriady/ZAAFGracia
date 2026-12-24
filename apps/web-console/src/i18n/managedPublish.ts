@@ -91,7 +91,7 @@ export const publishStrings = {
     checking: 'Checking the latest state…',
     changes: (add: number, remove: number, replace: number) => `${add + remove + replace} ${add + remove + replace === 1 ? 'change' : 'changes'}: ${add} added, ${remove} removed, ${replace} changed.`,
     effectCanary: (generation: number, canaries: number, soak: number) =>
-      `This publishes generation ${generation}. ${canaries} canary ${canaries === 1 ? 'node gets' : 'nodes get'} it first and stay connected for ${soak} seconds before every other node gets it.`,
+      `This publishes generation ${generation}. ${canaries === 1 ? '1 canary node gets it first and stays' : `${canaries} canary nodes get it first and stay`} connected for ${soak} seconds before every other node gets it.`,
     effectNone: 'No canary node is registered: this goes to every node at once.',
     effectUnknown: (generation: number) => `This publishes generation ${generation}. The canary nodes could not be counted; the control plane decides which nodes get it first.`,
     reviewedContent: 'Reviewed content',
@@ -106,6 +106,7 @@ export const publishStrings = {
     close: 'Close',
     nothingPublished: 'Nothing was published.',
     notPublished: 'Nothing was published. The control plane was busy; try again in a moment.',
+    movedSince: (generation: number) => `A newer revision (generation ${generation}) was published after you reviewed this draft. Review again.`,
     retryAfter: (seconds: number) => `The control plane asks you to wait ${seconds} ${seconds === 1 ? 'second' : 'seconds'} before you try again.`,
     checkingOutcome: 'The control plane did not answer. Checking whether the revision was created…',
     recovered: (generation: number) => `The control plane did not answer, but the revision was created. Published as generation ${generation}.`,

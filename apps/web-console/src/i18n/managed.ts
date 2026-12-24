@@ -112,7 +112,6 @@ export const managedStrings = {
     allSets: 'All deployment sets',
     roleOnSet: (role: string) => `Your role: ${role}`,
     publish: 'Publish',
-    publishUnavailable: 'Publishing from the console is not available yet.',
     userMenu: 'Account',
     myAccess: 'My access',
     refreshAccess: 'Refresh my access',
@@ -186,7 +185,6 @@ export const managedStrings = {
     revisionsTab: 'Revisions',
     rolloutsTab: 'Rollouts',
     policyTab: 'Policy',
-    reviewIntro: 'Publishing from the console is not available yet. Revisions, rollouts and the policy of this set are shown read-only.',
   },
 
   revisions: {
