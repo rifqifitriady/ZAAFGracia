@@ -10,7 +10,7 @@ every name, id, hash and node in them comes from the scripted fake stack (`apps/
 cd apps/web-console
 pnpm install --frozen-lockfile
 pnpm exec playwright install chromium
-ZAAF_E2E_EVIDENCE=1 ZAAF_E2E_MANAGED_FAKE=1 pnpm test:e2e:managed-fake     # all four widths: 240 tests, 207 passed and 33 skipped (the 11 write scenarios that run at 1440 px only are skipped at the other three widths); 60 tests per width at 1440 px, 49 at each of the others; 52 screenshots at 1440 px, 50 at each of the others
+ZAAF_E2E_EVIDENCE=1 ZAAF_E2E_MANAGED_FAKE=1 pnpm test:e2e:managed-fake     # all four widths: 244 tests, 211 passed and 33 skipped (the 11 write scenarios that run at 1440 px only are skipped at the other three widths); 61 tests per width at 1440 px, 50 at each of the others. The images in this folder were taken by the earlier run of 240 tests (52 screenshots at 1440 px, 50 at each of the others); the one test added since, the publish dialog on a short screen, takes one more screenshot per width that is not stored here
 ```
 
 The screenshots are written to this folder only when `ZAAF_E2E_EVIDENCE=1` is set. A run without it (the ordinary
@@ -95,8 +95,8 @@ extended for U3m-b (the tests of the scripted fake control plane, `contracts/dif
 on this page are the evidence recorded here; it states nothing about CI results.
 
 The other suites of the same run, on the same commit: `pnpm build` (types and validator checks, `tsc`, `vite build`,
-chunk budget) passed; Vitest 128 files, 1877 tests passed; `eslint src` and `pnpm typecheck` clean;
-`scripts/test_managed_fake_stack.py` 24 passed; the console server's own tests (`-W error`) 1257 passed and 10 skipped
+chunk budget) passed; Vitest 128 files, 1884 tests passed; `eslint src` and `pnpm typecheck` clean;
+`scripts/test_managed_fake_stack.py` 25 passed; the console server's own tests (`-W error`) 1259 passed and 10 skipped
 (the real-stack file is skipped without its flag); `python/local-console/tests/test_diff_golden.py` 18 passed.
 
 ## Not covered here
@@ -139,7 +139,7 @@ take the owner decision "diff in a worker" listed in the plan.
 ## Bundle size
 
 Main chunk `index-*.js`: 778.52 kB at 9681adf (the figure recorded in the plan), 633.14 kB now (budget: 790 kB, checked
-by `pnpm check:chunks`). The managed chunk `managedRoutes-*.js` is 133.91 kB. The standalone schema validator ended up in
+by `pnpm check:chunks`). The managed chunk `managedRoutes-*.js` is 134.78 kB. The standalone schema validator ended up in
 its own chunk, `nativeValidator-*.js` (201.94 kB), loaded when a draft is first checked. `grep -c "new Function"
 dist/assets/*.js` prints 0 for every chunk.
 
