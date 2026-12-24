@@ -47,6 +47,10 @@ export interface ManagedSessionValue {
   accessError: unknown;
   assign: (url: string) => void;
   logout: () => Promise<void>;
+  /** When the last sign-in or step-up stops being recent enough for a dangerous action (ISO time); read at load. */
+  stepUpUntil: string;
+  /** Saves the unsaved edits in this tab, then goes to the identity provider and comes back to this page (spec D5). */
+  startStepUp: () => void;
   canAtLeast: (required: ManagedRole) => boolean;
 }
 

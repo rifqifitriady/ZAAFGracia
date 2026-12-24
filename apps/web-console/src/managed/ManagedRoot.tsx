@@ -14,6 +14,8 @@ import type { ReadOptions } from './ManagedApi';
 import { describeProblem, isRetryable, isSessionEnded } from './managedErrors';
 import { rootNavigation, setNavigation } from './managedNav';
 import { LOGIN_PATH, safeLoginUrl, safeLogoutUrl } from './safeUrl';
+import { StepUpNotice } from './StepUpNotice';
+import { stepUpHref } from './stepUp';
 import type { ManagedRole, ManagedSession, Me, SetSummary } from './types';
 import styles from './Managed.module.css';
 import { AccessStaleBanner, FailedPage, SessionEndedPanel, SetNotFoundPage, SignInPage } from './SignInPages';
@@ -257,6 +259,12 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
     accessError,
     assign: env.assign,
     logout,
+    stepUpUntil: mode.session.step_up_until,
+    startStepUp: () => {
+      // The same hold as an ended session: unsaved edits survive the redirect in this tab (spec section 6 item 4).
+      holder.current?.();
+      env.assign(stepUpHref(window.location));
+    },
     canAtLeast: makeCanAtLeast(role),
   };
   const entries = selected ? setNavigation(role) : rootNavigation;
@@ -273,6 +281,7 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
               banners={
                 <>
                   <LocalBanners />
+                  <StepUpNotice />
                   {accessError !== null && <AccessStaleBanner error={accessError} onRefresh={() => void refreshAccess()} />}
                   {signOutFailed && (
                     <p role="alert" className={styles.problem}>
