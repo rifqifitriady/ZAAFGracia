@@ -110,7 +110,7 @@ describe('ManagedDraftBoundary for an editor', () => {
   it('keeps unsaved edits for the sign-in redirect through the holder, and reports nothing to keep when there are none', async () => {
     const { holder, session } = mount({ putDraft: () => new Promise<never>(() => undefined) });
     await screen.findByTestId('source');
-    expect(holder.current).not.toBeNull();
+    await waitFor(() => expect(holder.current).not.toBeNull());
     expect(holder.current!()).toBe('none');
     await userEvent.click(screen.getByRole('button', { name: 'edit' }));
     expect(holder.current!()).toBe('held');
