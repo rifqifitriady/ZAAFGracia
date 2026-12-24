@@ -73,8 +73,15 @@ describe('ManagedDraftBoundary for an editor', () => {
     const getDraft = vi.fn().mockRejectedValueOnce(new ApiError(502, 'control_plane_unreachable', 't', {})).mockResolvedValue(draftRead({ document: example }));
     mount({ getDraft });
     expect(await screen.findByRole('alert')).toHaveTextContent('The control plane is not reachable.');
+    expect(screen.getByText('The draft could not be read.')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByTestId('source')).toHaveTextContent('draft');
+  });
+
+  it('says it is the current revision that could not be read when that is what failed, not the draft', async () => {
+    mount({ getRevision: async () => Promise.reject(new ApiError(502, 'control_plane_unreachable', 't', {})) });
+    expect(await screen.findByText('The current revision could not be read.')).toBeInTheDocument();
+    expect(screen.queryByText('The draft could not be read.')).toBeNull();
   });
 
   it('offers a set with no draft a choice, and saves the chosen start with version 0', async () => {
@@ -184,9 +191,11 @@ describe('ManagedDraftBoundary for a viewer', () => {
     expect(api.getRevision).toHaveBeenCalledWith(SET_ID, 5, expect.anything());
   });
 
-  it('falls back to no configuration when the revision cannot be read, and does not block what is inside', async () => {
+  it('falls back to no configuration when the revision cannot be read, and says so with Try again', async () => {
     mount({ getRevision: async () => Promise.reject(new ApiError(502, 'control_plane_unreachable', 't', {})) }, 'viewer');
-    expect(await screen.findByTestId('source')).toHaveTextContent('none');
+    expect(await screen.findByText('The current revision could not be read.')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('The control plane is not reachable.');
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
   });
 
   it('says what it is loading while a viewer waits, not a draft', async () => {

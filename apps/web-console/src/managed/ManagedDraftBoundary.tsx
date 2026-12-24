@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import type { GatewayConfig } from '../contract/native-config';
 import { DraftProvider, useDraft } from '../draft/DraftProvider';
 import { loadExampleConfig } from '../draft/example';
@@ -12,7 +12,7 @@ import { HeldDraftPrompt } from './HeldDraftPrompt';
 import type { ManagedSessionValue } from './ManagedContext';
 import { editableConfig, managedDraftApi } from './managedDraftApi';
 import { sameDocument } from './sameDocument';
-import { useBoundaryData } from './useBoundaryData';
+import { failedPart, useBoundaryData } from './useBoundaryData';
 import { Skeleton } from './ui';
 
 type Holder = MutableRefObject<(() => HoldResult) | null>;
@@ -47,6 +47,20 @@ function HolderRegistrar({ holder: holderRef, subject, setId }: { holder: Holder
   return null;
 }
 
+/**
+ * After Try again or a chosen start, the button that was pressed is gone with the card that held it: focus moves to the main
+ * region when it would otherwise be lost. `arm` is called by the press, `changed` is what the press changes (null until it did).
+ */
+function useFocusMainAfterPress(changed: unknown): () => void {
+  const armed = useRef(false);
+  useEffect(() => {
+    if (!armed.current || changed === null) return;
+    armed.current = false;
+    if (document.activeElement === null || document.activeElement === document.body) document.getElementById('main')?.focus();
+  }, [changed]);
+  return useCallback(() => void (armed.current = true), []);
+}
+
 function EditorBoundary({ session, holder, children }: { session: ManagedSessionValue; holder: Holder; children: ReactNode }) {
   const set = session.set!;
   const load = useBoundaryData(session.api, set.id, true);
@@ -62,12 +76,14 @@ function EditorBoundary({ session, holder, children }: { session: ManagedSession
   }, [load.data, held, prompting, heldAnswer]);
   const baseConfig = editableConfig(load.data?.revision?.document) ?? null;
   const base = useMemo(() => baseConfig ?? loadExampleConfig(), [baseConfig]);
+  const arm = useFocusMainAfterPress(load.data === null ? null : (chosen ?? load.data));
   const adapter = useMemo(() => managedDraftApi({ api: session.api, csrfToken: session.csrfToken, setId: set.id, base }), [session.api, session.csrfToken, set.id, base]);
 
   if (!load.data) {
     // The shell stays: the page area says why there is no draft, and the read-only pages keep working.
     if (load.error !== null) {
-      return <DraftSourceProvider value={{ kind: 'failed', error: load.error, retry: () => void load.refresh() }}>{children}</DraftSourceProvider>;
+      const failed = { kind: 'failed', part: failedPart(load.error) ?? 'draft', error: load.error, retry: () => (arm(), void load.refresh()) } as const;
+      return <DraftSourceProvider value={failed}>{children}</DraftSourceProvider>;
     }
     return (
       <Waiting>
@@ -102,7 +118,7 @@ function EditorBoundary({ session, holder, children }: { session: ManagedSession
     if (document) start = { config: document, version: server.version, serverJson: undefined };
   }
   if (!start) {
-    const unopenable = { kind: 'unopenable', reason: server.document === null ? 'empty' : 'shape', example: loadExampleConfig(), revision: baseConfig, generation: fresh.generation, onStart: setChosen } as const;
+    const unopenable = { kind: 'unopenable', reason: server.document === null ? 'empty' : 'shape', example: loadExampleConfig(), revision: baseConfig, generation: fresh.generation, onStart: (config: GatewayConfig) => (arm(), setChosen(config)) } as const;
     return <DraftSourceProvider value={unopenable}>{children}</DraftSourceProvider>;
   }
   return (
@@ -120,9 +136,14 @@ function EditorBoundary({ session, holder, children }: { session: ManagedSession
 function ViewerBoundary({ session, children }: { session: ManagedSessionValue; children: ReactNode }) {
   const set = session.set!;
   const load = useBoundaryData(session.api, set.id, false);
+  const arm = useFocusMainAfterPress(load.data);
   if (!load.data) {
-    // A viewer who cannot have the revision still has the shell: the pages that draw it say there is nothing to draw, and the read is tried again by itself.
-    if (load.error !== null) return <DraftSourceProvider value={{ kind: 'none' }}>{children}</DraftSourceProvider>;
+    // A viewer who cannot have the revision still has the shell. The pages that draw it say it could not be read and offer Try
+    // again; the read is also tried again by itself, soon and then at longer intervals, until one read answers.
+    if (load.error !== null) {
+      const none = { kind: 'none', failure: { error: load.error, retry: () => (arm(), void load.refresh()) } } as const;
+      return <DraftSourceProvider value={none}>{children}</DraftSourceProvider>;
+    }
     return (
       <Waiting>
         <Skeleton label={publishStrings.loading.revision} />

@@ -88,6 +88,23 @@ describe('a draft that cannot be had keeps the shell', () => {
     await user.click(await screen.findByRole('button', { name: 'Try again' }));
     expect(await screen.findByRole('heading', { level: 1, name: 'API Routes' })).toBeInTheDocument();
     expect(within(screen.getByRole('banner')).getByRole('group', { name: 'Draft checks' })).toBeInTheDocument();
+    // The button that was pressed is gone with the card: focus is not lost to the page body.
+    await waitFor(() => expect(screen.getByRole('main')).toHaveFocus());
+  });
+
+  it('names the current revision, not the draft, when that is what could not be read', async () => {
+    renderManaged('/sets/payments/routes', fakeManagedApi({ ...reads, getRevision: async () => Promise.reject(unreachable()) }, 'editor'));
+    expect(await screen.findByRole('heading', { level: 1, name: 'The current revision is not available' })).toBeInTheDocument();
+    expect(within(screen.getByRole('main')).getByText('The current revision could not be read.')).toBeInTheDocument();
+  });
+
+  it('offers a viewer Try again where the configuration is drawn, and draws it once the read answers', async () => {
+    const getRevision = vi.fn().mockRejectedValueOnce(unreachable()).mockImplementation(async (_s: string, g: number) => ({ ...revision(g), document: example }));
+    const { user } = renderManaged('/sets/payments/', fakeManagedApi({ ...reads, getRevision }, 'viewer'));
+    expect(await screen.findByText('The current revision could not be read.')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('region', { name: 'Current revision' })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('main')).toHaveFocus());
   });
 
   it.each([
@@ -117,7 +134,7 @@ describe('a draft that cannot be had keeps the shell', () => {
 
   it('lets a viewer keep the shell and read Overview when the revision cannot be read', async () => {
     renderManaged('/sets/payments/', fakeManagedApi({ ...reads, getRevision: async () => Promise.reject(unreachable()) }, 'viewer'));
-    expect(await screen.findByText('The configuration could not be read, so it cannot be counted.')).toBeInTheDocument();
+    expect(await screen.findByText('The current revision could not be read.')).toBeInTheDocument();
     expect(within(screen.getByRole('banner')).getByRole('combobox', { name: 'Deployment set' })).toBeInTheDocument();
   });
 });

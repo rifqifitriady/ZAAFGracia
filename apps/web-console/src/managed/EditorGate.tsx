@@ -21,7 +21,7 @@ export function EditorGate({ children }: { children: ReactNode }) {
     if (!isUnavailable(source)) return <>{children}</>;
     return (
       <>
-        <PageHeader title={publishStrings.unavailable.title} />
+        <PageHeader title={source.kind === 'failed' && source.part === 'revision' ? publishStrings.unavailable.revisionTitle : publishStrings.unavailable.title} />
         <DraftUnavailable />
       </>
     );

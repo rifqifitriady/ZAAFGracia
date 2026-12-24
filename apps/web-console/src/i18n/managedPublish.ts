@@ -54,7 +54,12 @@ export const publishStrings = {
     },
   },
   loading: { draft: 'Loading the draft…', revision: 'Loading the current revision…' },
-  unavailable: { title: 'The draft is not available' },
+  unavailable: {
+    title: 'The draft is not available',
+    revisionTitle: 'The current revision is not available',
+    draftFailed: 'The draft could not be read.',
+    revisionFailed: 'The current revision could not be read.',
+  },
   empty: {
     title: 'This deployment set has no draft yet',
     shapeTitle: 'The saved draft cannot be opened',

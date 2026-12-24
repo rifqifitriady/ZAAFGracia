@@ -26,6 +26,20 @@ describe('"Refresh my access" and a change of role', () => {
     expect(api.getDraft).toHaveBeenCalledTimes(1);
   });
 
+  it('also confirms the refresh after an editor became a viewer, with the role the page now shows', async () => {
+    let role: 'viewer' | 'editor' = 'editor';
+    const api = fakeManagedApi({ ...reads, getMe: async () => meWith(role) }, 'editor');
+    const { user } = renderManaged('/sets/payments/settings', api);
+    await screen.findByRole('heading', { name: 'My access' });
+    expect(screen.getByText('Your role: Editor')).toBeInTheDocument();
+    role = 'viewer';
+    await user.click(screen.getByRole('button', { name: 'Refresh my access' }));
+    // The message says the refresh happened, not that anything was gained; the role beside it is the new one.
+    expect(await screen.findByText('Your access was refreshed.')).toBeInTheDocument();
+    expect(screen.getByText('Your role: Viewer')).toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: 'Draft checks' })).toBeNull();
+  });
+
   it('says the refresh failed when it did, on the same page', async () => {
     let down = false;
     const api = fakeManagedApi({
