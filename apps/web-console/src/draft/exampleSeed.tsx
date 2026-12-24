@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useContext, useMemo, useState, type ReactNode } from 'react';
 import type { GatewayConfig } from '../contract/native-config';
 import { strings } from '../i18n/strings';
 import { loadExampleConfig } from './example';
@@ -34,21 +34,20 @@ function withFallback(seed: ExampleSeed, onFallback: () => void): ExampleSeed {
 }
 
 export function ExampleSeedProvider({ seed, children }: { seed: ExampleSeed | null; children: ReactNode }) {
-  const [fellBack, setFellBack] = useState(false);
-  const [dismissed, setDismissed] = useState(false);
-  const guarded = useMemo(() => (seed ? withFallback(seed, () => setFellBack(true)) : null), [seed]);
-  // A new seed starts the story again.
-  useEffect(() => {
-    setFellBack(false);
-    setDismissed(false);
-  }, [seed]);
+  // Both are tied to the seed they were about, so a new seed starts with no notice. (A seed is a function, so
+  // it is set through an updater.)
+  const [fellBackFor, setFellBackFor] = useState<ExampleSeed | null>(null);
+  const [dismissedFor, setDismissedFor] = useState<ExampleSeed | null>(null);
+  const guarded = useMemo(() => (seed ? withFallback(seed, () => setFellBackFor(() => seed)) : null), [seed]);
+  const fellBack = seed !== null && fellBackFor === seed;
+  const dismissed = dismissedFor === seed;
   return (
     <ExampleSeedContext.Provider value={guarded}>
       {children}
       {fellBack && !dismissed ? (
         <div role="status" className={styles.notice}>
           <span>{strings.local.demoUnavailable}</span>
-          <button type="button" className={styles.dismiss} onClick={() => setDismissed(true)}>
+          <button type="button" className={styles.dismiss} onClick={() => setDismissedFor(() => seed)}>
             {strings.local.demoUnavailableDismiss}
           </button>
         </div>
