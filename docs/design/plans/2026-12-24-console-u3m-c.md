@@ -1,6 +1,8 @@
 # Console U3-managed, part c (U3m-c): rollout operations and step-up — Implementation Plan
 
-**Depends on U3m-b.** This plan is written against the branch `feat/console-u3m-b` (read at commit `5464f4d`). That branch must be merged into `main` before Task 1 starts; nothing here compiles without it. The U3m-b symbols this plan uses, by file:
+**How to use this plan:** execute the tasks in order, one at a time, and have each task reviewed before the next one starts. A task is done when its tests pass, its commit is made and the reviewer has no open finding. Each task can be rejected on its own.
+
+**Depends on U3m-b.** This plan is written against the branch `feat/console-u3m-b` as of its final fix wave (the symbols below were read at commit `5464f4d`; a later review against `07825e5` listed no mismatch; the fix wave softens the reconcile copy, returns focus after the dialogs, narrows the masking of key names, rejects a null own rollout and guards the publish dialog against re-entry, and the plan relies on none of that beyond the symbols listed). If a symbol differs on the merged branch, the task that uses it is adjusted, not the merged code. That branch must be merged into `main` before Task 1 starts; nothing here compiles without it. The U3m-b symbols this plan uses, by file:
 
 - Console server (`python/managed-console/src/zaaf_console_managed`): `forward.py` (`Route`, `ALLOW_LIST`, `publish_body_guard`, `ControlPlane.handle`, `ControlPlane._call`, `ControlPlane._read_body`, `WRITE_TIMEOUT_SECONDS`, `BIGINT_MAX`, `Problem`), `app.py` (`create_app`, `Services`, `signed_in`, `callback`, `sign_in_failed`, `get_session`, `SIGNIN_ERRORS`, the constant `STEP_UP_WINDOW_SECONDS`), `sessions.py` (`Session`, `SessionStore.create`, `LoginStore.create`, `LoginState`, `safe_return_path`), `oidc.py` (`OidcClient.authorization_url`, `OidcClient.exchange_code`, `Identity.auth_time`, `IdpUnavailable`, `IdpRejected`, `IdTokenInvalid`), `settings.py` (`Settings`, `SessionSettings`, `_object`, `_integer`, the `_session` parser pattern), `ratelimit.py` (`ClientRateLimit`, `LOGIN_BURST`).
 - Console server tests: `tests/test_forward.py` (`build_stack`, `Stack`, `WRITE_ROUTES`, `HEADERS`), `tests/test_app.py` (`Console`, `build`, `settings_for`), `tests/fake_idp.py` (`FakeIdp.authorize(url, sub=, auth_time=)`, `id_overrides`, `available`), `tests/fake_control_plane.py` (`FakeControlPlane.on`, `on_call`), `tests/real_stack.py` (`RealStack`, `real_stack`, `SCRATCH_SETS`, `USERS`, `variant`), `tests/pki.py` (`TestCa.issue`), `tests/test_real_control_plane.py` (`console_for`, `as_user`, `send`).
@@ -62,7 +64,7 @@ The values below are copied from `docs/design/specs/2026-12-16-console-u3-manage
 **Tests [§18] and the scope of this part [§21]**
 - Console server (pytest): unit tests with the fake issuer and a scripted fake control plane; against the real control plane behind `ZAAF_MANAGED_REAL=1`: "halt, promote, rollback, policy, and a per-role matrix of every allow-list route proving the control plane's own 403s are passed through; audit rows carry the user's `sub`, not a service identity."
 - SPA (Vitest): "`ManagedApi` (… problem mapping, 401 versus 403 versus `step_up_required` handling, deadlines, "outcome unknown" reconciliation for publish, rollback, halt and promote)"; the Policy form bounds; role gating over the §7 matrix and the disabled-with-reason text.
-- `e2e-managed-fake` (`ZAAF_E2E_MANAGED_FAKE=1`, port 8094) and `e2e-managed` (`ZAAF_E2E_MANAGED=1`, port 8095). Real-stack scenarios: "a NACKing canary halts the rollout and the console never shows success; force-promote by an admin with step-up; rollback creates a new generation and the old content returns; a publisher cannot skip the canary and the control plane's 403 is shown"; "at least one real `gatewayd serve --managed` node … for the happy path".
+- `e2e-managed-fake` (`ZAAF_E2E_MANAGED_FAKE=1`, port 8094, and 8098 for the one stale step-up scenario) and `e2e-managed` (`ZAAF_E2E_MANAGED=1`, port 8095). Real-stack scenarios: "a NACKing canary halts the rollout and the console never shows success; force-promote by an admin with step-up; rollback creates a new generation and the old content returns; a publisher cannot skip the canary and the control plane's 403 is shown"; "at least one real `gatewayd serve --managed` node … for the happy path".
 - U3m-c row [§21]: The IdP step-up flow and its enforcement; the sensitive allow-list entries (immediate publish, rollback, halt, promote, policy PUT); Halt, Force promote with typed confirmation, Rollback dialog with `reset_draft`, the Policy editor, "Skip canary"; reconciliation for each; the real-stack scenarios for NACK halt, promotion, rollback and the full per-role matrix; the evidence README with the manual accessibility pass; documentation updates.
 - Done criteria [§24] that this part carries: no path in the UI shows success before the §10 Active state; every conflict, unknown-outcome, refused, halted, blocked, partial, pending and stale case of §9 and §10 is covered by a test; the per-role matrix of §7 is proved end to end, including that the control plane's 403 is shown when the UI's pre-check is bypassed; real screenshots at 1440, 1024, 768 and 390 px, axe results and the manual NFR-11 pass are in `docs/evidence/console-u3-managed/`; the README of `python/managed-console` documents the config, the risks R1, R2 and R4.
 - R2: A user's access token also works directly against the control plane, so console step-up does not stop a token thief; said plainly in the README. R4: IdPs differ (`auth_time`, `max_age`); step-up can be disabled by config.
@@ -71,12 +73,12 @@ The values below are copied from `docs/design/specs/2026-12-16-console-u3-manage
 - Halt is publisher. Forced promote and immediate publish are admin. Rollback needs admin. 409 `no_changes` only when content and limit both equal. A cohort that is lost halts the rollout (`COHORT_LOST`).
 
 **Evidence and process [§18, D22]**
-- Real screenshots and run logs go to `docs/evidence/console-u3-managed/`, never into `docs/ui/concepts/`. GitHub Actions is blocked by billing at the time of writing, so the CI definitions are added but no CI result is claimed.
+- Real screenshots and run logs go to `docs/evidence/console-u3-managed/`, never into `docs/ui/concepts/`. CI runs on GitHub. No CI result exists for the branch of this work until it is pushed; after that, the result of each job (`server`, `fake-e2e`, `real-stack`) is recorded in the pull request, as it ran.
 - Commits: conventional message, plain English, no trailers. A local commit is the unit of done; nothing is pushed by this plan.
 
 ## Pre-coding verification
 
-Answer these before Task 3 and record the answers in the pull request. This plan was written against the control-plane source on `main`; the answers below are what that source says, to be re-checked at merge.
+These are answered in the pull request before Task 3. This plan was written against the control-plane source on `main`; the answers below are what that source says, to be re-checked at merge.
 
 1. **Rollout operation contract** (`python/control-plane/src/gateway_control/rollouts.py`): `POST …/rollouts/{rid}/halt` (publisher) and `…/promote` (admin) take `If-Match: "<rollout.version>"`, read no request body, answer the rollout detail with an `ETag`, and refuse with 404 `rollout_not_found`, 412 `version_conflict`, 409 `rollout_not_open` (extra field `state`) and 503 `set_busy`. Halt is allowed in `canary` and `blocked`; promote in `canary`, `blocked` and `halted`.
 2. **Rollback contract** (`publish.py`): body `{generation: int ≥ 1, reset_draft: bool, draft_version: int | null}` with the rule `reset_draft == (draft_version is not None)` (else 422 `request_invalid` with pointer `/draft_version`), `If-Match` is the current generation, answers 201 with the revision plus `rollout{id, mode, state}` and `draft_differs`; errors 404 `revision_not_found`, 422 `revision_invalid`, 409 `not_validated` and `no_changes`, 412 `generation_conflict` and `version_conflict`, 503 `set_busy` and `validator_busy`, 502 `gatewayd_failed`, 504 `gatewayd_timeout`.
@@ -100,7 +102,7 @@ Each is also listed with a recommendation under "Spec conflicts and decisions fo
 10. **All four new write rows use the 20 s write deadline**, not only rollback (the spec names validate, publish and rollback). Halt, promote and the policy write take the same set lock, so they get the same wait.
 11. **A halted rollout keeps being polled every 5 s.** `isSettled` already returns false for `halted`; this plan adds tests that prove it and that a force promote by another admin is seen.
 12. **"New deployment set" stays in U3m-b**, where the spec puts it. The U3m-b branch already says so in `docs/IMPLEMENTATION_PLAN.md`; Task 16 checks that line after the merge and marks the U3-managed bullet done only when all three parts are.
-13. **The real-stack scratch sets grow from 8 to 16**, because every operation scenario needs a set of its own.
+13. **The real-stack scratch sets grow from 8 to 40.** `RealStack.fresh_set` keeps the last scratch set back for the set-creation test, so 40 gives 39 usable sets. `test_real_operations.py` takes about 17 (one per scenario that changes a set; the refusal cases share two sets from module fixtures), `test_real_fleet.py` takes two, and the browser scenarios of Task 15 about eight, each on its own stack. The margin is deliberate: a scenario added later should not have to touch the cap.
 
 ## File structure
 
@@ -288,14 +290,15 @@ Spec: D5, §5.2 `GET /auth/step-up`, §6 item 4, plan decisions 1 to 3.
 
 - [ ] **Step 1: Write the failing tests**
 
-Append to `python/managed-console/tests/test_oidc.py` (use the file's existing fixture that builds an `OidcClient`; the name below is the one the file's other `authorization_url` tests use, adjust only the fixture name if it differs):
+Append to `python/managed-console/tests/test_oidc.py` (it uses the file's own `make` and `run` helpers, as `test_authorization_url_carries_pkce_and_extras` does):
 
 ```python
-def test_a_step_up_authorization_url_asks_for_a_fresh_login(oidc_client: OidcClient) -> None:
-    plain = parse_qs(urlsplit(asyncio.run(oidc_client.authorization_url(state="s", nonce="n", challenge="c"))).query)
-    stepped = parse_qs(urlsplit(asyncio.run(oidc_client.authorization_url(state="s", nonce="n", challenge="c", step_up=True))).query)
+def test_a_step_up_authorization_url_asks_for_a_fresh_login(idp: FakeIdp) -> None:
+    client = make(idp)
+    plain = {k: v[0] for k, v in parse_qs(urlsplit(run(client.authorization_url(state="st", nonce="nn", challenge="ch"))).query).items()}
+    stepped = {k: v[0] for k, v in parse_qs(urlsplit(run(client.authorization_url(state="st", nonce="nn", challenge="ch", step_up=True))).query).items()}
     assert "prompt" not in plain and "max_age" not in plain
-    assert stepped["prompt"] == ["login"] and stepped["max_age"] == ["0"]
+    assert stepped["prompt"] == "login" and stepped["max_age"] == "0"
     assert {k: v for k, v in stepped.items() if k not in ("prompt", "max_age")} == plain
 ```
 
@@ -314,8 +317,6 @@ def test_a_step_up_login_remembers_the_session_it_belongs_to(clock: FakeClock) -
 Append to `python/managed-console/tests/test_app.py`:
 
 ```python
-from zaaf_console_managed.app import STEP_UP_RESULTS  # noqa: E402 - with the other app imports in a real edit
-
 RETURN = "/sets/prod/configuration/policy"
 
 
@@ -482,7 +483,7 @@ def test_the_step_up_results_are_the_codes_the_spa_knows() -> None:
     assert STEP_UP_RESULTS == ("ok", "step_up_failed", "idp_unavailable", "login_cancelled", "access_denied")
 ```
 
-(The imports `parse_qs`, `urlsplit`, `LOGIN_BURST`, `SESSION_COOKIE`, `LOGIN_COOKIE`, `cookie_headers`, `location_error` already exist in `test_app.py`; put the `STEP_UP_RESULTS` import with the other `zaaf_console_managed.app` imports.)
+(The imports `parse_qs`, `urlsplit`, `LOGIN_BURST`, `SESSION_COOKIE`, `LOGIN_COOKIE`, `cookie_headers`, `location_error` already exist in `test_app.py`. Add `STEP_UP_RESULTS` to the file's existing `from zaaf_console_managed.app import ...` line at the top.)
 
 - [ ] **Step 2: Run the tests and see them fail**
 
@@ -666,6 +667,8 @@ In `tests/test_forward.py`, change `build_stack` to take step-up settings (add t
 
 (The parametrized tests on `WRITE_ROUTES` then cover forwarding, problems, the 401 never-retried rule, the 504 rule, the body cap and the no-query rule for the new rows.) Add `f"/sets/{SET}/rollouts/not-a-uuid/halt"`, `f"/sets/{SET}/rollouts/not-a-uuid/promote"`, `"/sets/not-a-uuid/rollback"` and `"/sets/not-a-uuid/policy"` to the malformed-path list, and `("GET", f"/sets/{SET}/rollback"), ("PUT", f"/sets/{SET}/rollback"), ("GET", f"/sets/{SET}/rollouts/{ROLLOUT}/halt"), ("DELETE", f"/sets/{SET}/policy"), ("POST", f"/sets/{SET}/policy")` to the other-methods list.
 
+In the same file, `NOT_FOUND` lists four requests that are real routes after this task, so the test that expects 404 for them would fail. Delete these four entries: `("PUT", f"/sets/{SET}/policy")`, `("POST", f"/sets/{SET}/rollback")`, `("POST", f"/sets/{SET}/rollouts/{ROLLOUT}/promote")` and `("POST", f"/sets/{SET}/rollouts/{ROLLOUT}/halt")`. Put the wrong-method forms of the same paths in their place, so the 404 for a method that is not allowed stays covered: `("POST", f"/sets/{SET}/policy")`, `("DELETE", f"/sets/{SET}/policy")`, `("PUT", f"/sets/{SET}/rollback")`, `("PUT", f"/sets/{SET}/rollouts/{ROLLOUT}/promote")`, `("PUT", f"/sets/{SET}/rollouts/{ROLLOUT}/halt")`. Before the implementation `test_everything_else_is_404_and_never_reaches_the_control_plane` passes for the four old entries and, after only the allow-list change, would fail for them: that is the reason for the edit.
+
 Replace the three tests `test_publish_refuses_any_rollout_option_until_step_up_exists`, `test_a_repeated_key_next_to_a_rollout_option_is_still_a_step_up_refusal` and the `{"draft_version": 1, "rollout": ...}` cases with the following, and add the rest:
 
 ```python
@@ -709,7 +712,7 @@ def test_a_new_step_up_makes_the_same_request_pass(stack: Stack, method: str, br
 def test_the_step_up_check_can_be_switched_off(idp: FakeIdp, clock: FakeClock, method: str, browser: str, target: str, body: dict) -> None:
     with build_stack(idp, clock, step_up={"enabled": False}) as built:
         built.cp.on(method, target, 200, {"ok": True})
-        clock.advance(100_000)
+        clock.advance(700)  # past the 600 s window, well inside the session and access-token limits
         assert built.client.request(method, "/api/managed" + browser, content=json.dumps(body), headers=STEP_UP_HEADERS).status_code == 200
 
 
@@ -724,14 +727,14 @@ def test_the_window_is_the_configured_one(idp: FakeIdp, clock: FakeClock) -> Non
 def test_halt_needs_no_step_up(stack: Stack) -> None:
     target = f"/api/v1/deployment-sets/{SET}/rollouts/{ROLLOUT}/halt"
     stack.cp.on("POST", target, 200, {"state": "halted"})
-    stack.clock.advance(100_000)
+    stack.clock.advance(700)  # past the 600 s window, well inside the session and access-token limits
     assert stack.client.post(f"/api/managed/sets/{SET}/rollouts/{ROLLOUT}/halt", content=b"{}", headers=STEP_UP_HEADERS).status_code == 200
 
 
 @pytest.mark.parametrize("body", [{"draft_version": 4}, {"draft_version": 4, "rollout": {"mode": "canary"}}])
 def test_a_canary_publish_needs_no_step_up_with_or_without_the_explicit_mode(stack: Stack, body: dict) -> None:
     stack.cp.on("POST", f"/api/v1/deployment-sets/{SET}/publish", 201, {"generation": 6})
-    stack.clock.advance(100_000)
+    stack.clock.advance(700)  # past the 600 s window, well inside the session and access-token limits
     response = stack.client.post(f"/api/managed/sets/{SET}/publish", content=json.dumps(body), headers=STEP_UP_HEADERS)
     assert response.status_code == 201 and stack.cp.calls[0].json() == body
 
@@ -752,7 +755,7 @@ def test_an_immediate_publish_by_a_role_that_is_too_low_shows_the_control_planes
     (b'{"draft_version": 1, "rollout": {"mode": "canary", "mode": "immediate"}}', 400),
 ])
 def test_publish_checks_the_rollout_option_strictly_before_any_step_up_question(stack: Stack, raw: bytes, status: int) -> None:
-    stack.clock.advance(100_000)  # a stale session: the answer must still be the body's problem, not a step-up refusal
+    stack.clock.advance(700)  # a stale session, still inside the session and access-token limits: the answer must still be the body's problem, not a step-up refusal
     response = stack.client.post(f"/api/managed/sets/{SET}/publish", content=raw, headers=STEP_UP_HEADERS)
     assert response.status_code == status and code_of(response) == "request_invalid"
     assert stack.cp.calls == []
@@ -768,7 +771,7 @@ def test_halt_and_promote_take_an_empty_object_and_nothing_else(stack: Stack, pa
 
 
 def test_a_sensitive_request_without_a_json_body_is_a_body_problem_not_a_step_up_refusal(stack: Stack) -> None:
-    stack.clock.advance(100_000)
+    stack.clock.advance(700)  # past the 600 s window, well inside the session and access-token limits
     response = stack.client.post(f"/api/managed/sets/{SET}/rollback", content=b"x", headers={**STEP_UP_HEADERS, "Content-Type": "text/plain"})
     assert response.status_code == 415 and stack.cp.calls == []
 ```
@@ -1028,7 +1031,7 @@ Expected: `ModuleNotFoundError: No module named 'real_fleet'`.
         return issued
 ```
 
-`real_stack.py`: change `SCRATCH_SETS = [f"scratch-{n}" for n in range(1, 17)]` (and the comment "Sixteen are mapped"); in `RealStack` add after `_used: int = 0`:
+`real_stack.py`: change `SCRATCH_SETS = [f"scratch-{n}" for n in range(1, 41)]` (and the comment above it: "Forty are mapped; `fresh_set` hands out 39 and keeps the last one for the set-creation test"); in `RealStack` add after `_used: int = 0`:
 
 ```python
     # Set only when the stack was started with a CA: the distributor listens on `distributor_port` and the nodes' certificates come from `ca`.
@@ -1469,6 +1472,18 @@ def two_generations(stack: RealStack) -> str:
     return set_id
 
 
+@pytest.fixture(scope="module")
+def refusal_set(stack: RealStack) -> str:
+    """One set at generation 2 for the cases that are refused: nothing in them changes it, so they share it instead of taking a set each."""
+    return two_generations(stack)
+
+
+@pytest.fixture(scope="module")
+def idle_set(stack: RealStack) -> str:
+    """One set nobody publishes to, for the policy cases the control plane refuses."""
+    return stack.fresh_set()[1]
+
+
 def test_rollback_publishes_the_old_content_as_a_new_generation(stack: RealStack, as_user: Any) -> None:
     set_id = two_generations(stack)
     adm = as_user("adm")
@@ -1507,16 +1522,16 @@ def test_rollback_with_reset_draft_replaces_the_draft_and_needs_its_version(stac
     (99, '"2"', 404, "revision_not_found"),
     (1, '"1"', 412, "generation_conflict"),  # someone published since the page was read
 ])
-def test_rollback_refusals_are_the_control_planes_and_create_nothing(stack: RealStack, as_user: Any, generation: int, if_match: str, status: int, code: str) -> None:
-    set_id = two_generations(stack)
+def test_rollback_refusals_are_the_control_planes_and_create_nothing(refusal_set: str, as_user: Any, generation: int, if_match: str, status: int, code: str) -> None:
+    set_id = refusal_set
     adm = as_user("adm")
     refused = send(adm, "POST", f"/sets/{set_id}/rollback", body={"generation": generation, "reset_draft": False, "draft_version": None}, if_match=if_match)
     assert refused.status_code == status and refused.json()["code"] == code
     assert adm.get(f"/api/managed/sets/{set_id}").json()["generation"] == 2
 
 
-def test_rollback_without_if_match_is_428(stack: RealStack, as_user: Any) -> None:
-    set_id = two_generations(stack)
+def test_rollback_without_if_match_is_428(refusal_set: str, as_user: Any) -> None:
+    set_id = refusal_set
     missing = send(as_user("adm"), "POST", f"/sets/{set_id}/rollback", body={"generation": 1, "reset_draft": False, "draft_version": None})
     assert missing.status_code == 428 and missing.json()["code"] == "precondition_required"
 
@@ -1547,8 +1562,8 @@ def test_the_policy_write_needs_the_step_up_and_the_policy_version(stack: RealSt
     {"canary_soak_seconds": 0, "max_stale_seconds": 1799}, {"canary_soak_seconds": 0, "max_stale_seconds": 31536001},
     {"canary_soak_seconds": 0}, {"canary_soak_seconds": "0", "max_stale_seconds": None}, {"canary_soak_seconds": 0, "max_stale_seconds": None, "x": 1},
 ])
-def test_the_policy_bounds_are_the_control_planes_and_say_which_field(stack: RealStack, as_user: Any, body: dict) -> None:
-    _, set_id = stack.fresh_set()
+def test_the_policy_bounds_are_the_control_planes_and_say_which_field(idle_set: str, as_user: Any, body: dict) -> None:
+    set_id = idle_set
     adm = as_user("adm")
     refused = send(adm, "PUT", f"/sets/{set_id}/policy", body=body, if_match=etag(adm, f"/sets/{set_id}/policy"))
     assert refused.status_code == 422 and refused.json()["code"] == "request_invalid" and refused.json()["errors"]
@@ -1680,7 +1695,7 @@ def test_a_real_canary_node_gets_the_revision_a_publisher_published_through_the_
 - [ ] **Step 2: Run the tests and see them fail**
 
 `ZAAF_MANAGED_REAL=1 python -m pytest tests/test_real_operations.py -W error -q`.
-Expected before Tasks 1 to 4 are merged: import errors. With them merged, the first run is the proof: the only expected failures are in assertions about the control plane's exact answers (a field name or code that differs from what this plan read). Fix the test to match the real answer and record the difference in the pull request; do not change the console to fit a test.
+Expected before Tasks 1 to 4 are merged: import errors. With them merged, the first run is the proof: the only expected failures are in assertions about the control plane's exact answers (a field name or code that differs from what this plan read). The test is corrected to the real answer and the difference is noted in the pull request; the console is not changed to fit a test.
 
 - [ ] **Step 3: Implement**
 
@@ -1985,7 +2000,7 @@ export const opsStrings = {
     draftKept: 'Unsaved edits stay in this browser tab while you sign in again.',
     noticeLabel: 'Identity check',
     results: {
-      ok: 'Your identity was confirmed. You can repeat the action now.',
+      ok: 'The sign-in again step finished. You can repeat the action now.',
       step_up_failed: 'The identity check did not match this session, so nothing changed. Try again and sign in as the same person.',
       idp_unavailable: 'The identity provider could not be reached, so nothing changed. Try again in a moment.',
       login_cancelled: 'The sign-in was cancelled. Nothing changed.',
@@ -2018,7 +2033,7 @@ export const opsStrings = {
     notOpen: (state: string) => `The rollout is not open any more: it is ${state}. Nothing was halted by this.`,
     reason: 'Only a rollout that is canary or blocked can be halted.',
     done: 'The rollout is halted. Read the state below.',
-    notDone: 'The rollout is still open: nothing was halted. You can try again.',
+    notDone: 'No halt was seen, and the rollout is still open. A slow control plane can still apply it, so read the rollout again before you try again.',
     changed: (state: string) => `The rollout is now ${state}. Someone else changed it; this page did not.`,
     cannotTell: 'The page could not find out whether the rollout was halted. Read the rollout again before you do anything else.',
   },
@@ -2035,7 +2050,7 @@ export const opsStrings = {
     reason: 'Only an open rollout (canary, blocked or halted) can be promoted.',
     notOpen: (state: string) => `The rollout is not open any more: it is ${state}. Nothing was promoted by this.`,
     done: 'The rollout was promoted by force. The node table shows what each node runs.',
-    notDone: 'The rollout was not promoted. You can try again.',
+    notDone: 'No promotion was seen. A slow control plane can still apply it, so read the rollout again before you try again.',
     changed: (state: string) => `The rollout is now ${state}. Someone else changed it; this page did not.`,
     cannotTell: 'The page could not find out whether the rollout was promoted. Read the rollout again before you do anything else.',
     auditLink: 'See the audit row',
@@ -2062,7 +2077,7 @@ export const opsStrings = {
     moved: 'A newer generation was published since you opened this dialog. Close it, read the revision list again and choose again.',
     draftUnreadable: 'The draft could not be read, so it cannot be replaced from here.',
     draftChanged: 'The draft was saved by someone since you opened this dialog. Close it and open it again to see what it holds now.',
-    notCreated: 'No new generation was created. You can try again.',
+    notCreated: 'No new generation was seen. A slow control plane can still create it, so open the revision list before you try again.',
     cannotTell: 'The page could not find out whether the rollback happened. Open the revision list and look at the newest generation before you try again.',
     openRevisions: 'Open the revision list',
     retryable: 'Nothing was published. You can try again.',
@@ -2094,7 +2109,7 @@ export const opsStrings = {
     saved: 'The policy was saved.',
     changedElsewhere: 'The policy was changed by someone else while you edited. The values below are theirs; look before you save again.',
     unchanged: 'Nothing changed.',
-    notSaved: 'Nothing was saved. You can try again.',
+    notSaved: 'No change to the policy was seen. A slow control plane can still apply it, so read the policy again before you save again.',
     cannotTell: 'The page could not find out whether the policy was saved. Read the policy again before you save.',
     otherSame: 'The saved policy has the values you entered, so the save went through.',
   },
@@ -2685,6 +2700,12 @@ describe('rollBack', () => {
     expect(outcome.kind).not.toBe('done');
   });
 
+  it('finds its own rollback although another person published after it', async () => {
+    const api = fakeManagedApi({ rollback: async () => { throw new NoAnswer(); }, listRevisions: async () => ({ items: [revision(8, { published_by: 'pat-publisher' }), ours()], next_before: null }) });
+    expect(await rollBack(ctx(api), target)).toMatchObject({ kind: 'done', recovered: true });
+    expect(api.listRevisions).toHaveBeenCalledWith('set-1', { limit: 3 });
+  });
+
   it('says no generation was created when two reads both show the generation it started from', async () => {
     wait.mockClear();
     const api = fakeManagedApi({ rollback: async () => { throw new TimedOut(); }, listRevisions: async () => ({ items: [revision(6)], next_before: null }) });
@@ -2943,12 +2964,14 @@ export async function rollBack({ api, csrfToken, wait = sleep }: Ctx, target: Ro
     const failure = classifyWriteFailure(error);
     if (failure.kind === 'not_done') return { kind: 'not_done', problem: failure.problem };
     if (failure.kind === 'refused') return { kind: 'refused', problem: failure.problem, next: failure.next, state: failure.state, errors: failure.errors };
+    // The newest three, not only the newest: somebody may have published after our rollback landed.
     const judged = await twice(
-      async () => (await api.listRevisions(target.setId, { limit: 1 })).items[0] ?? null,
-      (newest) => (newest !== null && isOurRollback(newest, target) ? 'ours' : (newest?.generation ?? 0) === target.currentGeneration ? 'unchanged' : 'unclear'),
+      async () => (await api.listRevisions(target.setId, { limit: 3 })).items,
+      (newest) => (newest.some((revision) => isOurRollback(revision, target)) ? 'ours' : (newest[0]?.generation ?? 0) === target.currentGeneration ? 'unchanged' : 'unclear'),
       wait,
     );
-    if (judged.result === 'ours' && judged.value) return { kind: 'done', value: { ...judged.value, rollout: null, draft_differs: null }, recovered: true };
+    const mine = judged.value?.find((revision) => isOurRollback(revision, target));
+    if (judged.result === 'ours' && mine) return { kind: 'done', value: { ...mine, rollout: null, draft_differs: null }, recovered: true };
     if (judged.result === 'not_applied') return { kind: 'not_applied', problem: unknownText(failure.problem, opsStrings.rollback.notCreated) };
     return { kind: 'cannot_tell', problem: unknownText(failure.problem, opsStrings.rollback.cannotTell) };
   }
@@ -3024,7 +3047,7 @@ Spec: §11 (Actions: Halt, Force promote), D12, §7, §15.
 Create `apps/web-console/src/pages/managed/RolloutActions.test.tsx`:
 
 ```tsx
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -3043,14 +3066,17 @@ const open = (over: Partial<RolloutDetail> = {}) => rolloutDetail({ state: 'cana
 
 function mount(role: ManagedRole, rollout: RolloutDetail, api = fakeManagedApi({}, role), session: Partial<Parameters<typeof fakeSessionValue>[0]> = {}) {
   const onChanged = vi.fn();
-  render(
+  const value = fakeSessionValue({ api, role, ...session });
+  const tree = (current: RolloutDetail) => (
     <MemoryRouter>
-      <ManagedSessionContext.Provider value={fakeSessionValue({ api, role, ...session })}>
-        <RolloutActions rollout={rollout} onChanged={onChanged} />
+      <ManagedSessionContext.Provider value={value}>
+        <RolloutActions rollout={current} onChanged={onChanged} />
       </ManagedSessionContext.Provider>
-    </MemoryRouter>,
+    </MemoryRouter>
   );
-  return { api, onChanged };
+  const view = render(tree(rollout));
+  // What the page does when its poll reads the rollout again.
+  return { api, onChanged, rerender: (next: RolloutDetail) => view.rerender(tree(next)) };
 }
 
 afterEach(() => vi.useRealTimers());
@@ -3170,6 +3196,52 @@ describe('Halt', () => {
     expect(await screen.findByText(t.halt.notDone)).toBeVisible();
     expect(api.haltRollout).toHaveBeenCalledTimes(1);
     expect(api.getRollout).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('what the dialog was opened on', () => {
+  it('sends the version of the moment it was opened; when the poll reads a newer one, Confirm is off, the dialog stays and says to read again', async () => {
+    const { api, rerender, onChanged } = mount('publisher', open({ version: 4 }));
+    await userEvent.click(screen.getByRole('button', { name: t.halt.button }));
+    const dialog = screen.getByRole('alertdialog');
+    rerender(open({ version: 5, state: 'halted' }));
+    expect(screen.getByRole('alertdialog')).toBeVisible(); // not unmounted although the trigger is now disabled
+    expect(within(dialog).getByText(t.common.stale('The rollout'))).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: t.halt.confirm })).toBeDisabled();
+    expect(api.haltRollout).not.toHaveBeenCalled();
+    await userEvent.click(within(dialog).getByRole('button', { name: t.common.reload }));
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('keeps the dialog open and the typed name when the rollout leaves the open states under it', async () => {
+    const { rerender } = mount('admin', open({ state: 'halted', version: 4 }));
+    await userEvent.click(screen.getByRole('button', { name: t.promote.button }));
+    await userEvent.type(screen.getByLabelText(t.typed.label('payments')), 'payments');
+    rerender(open({ state: 'promoted', version: 5 }));
+    expect(screen.getByRole('alertdialog')).toBeVisible();
+    expect(screen.getByLabelText(t.typed.label('payments'))).toHaveValue('payments');
+    expect(screen.getByRole('button', { name: t.promote.confirm })).toBeDisabled();
+  });
+
+  it('sends once when the button is pressed twice in the same tick', async () => {
+    const api = fakeManagedApi({ haltRollout: () => new Promise(() => undefined) }, 'publisher');
+    mount('publisher', open(), api);
+    await userEvent.click(screen.getByRole('button', { name: t.halt.button }));
+    const confirm = within(screen.getByRole('alertdialog')).getByRole('button', { name: t.halt.confirm });
+    act(() => {
+      fireEvent.click(confirm);
+      fireEvent.click(confirm);
+    });
+    expect(api.haltRollout).toHaveBeenCalledTimes(1);
+  });
+
+  it('after an operation went through, the focus is on the group of actions, not lost to the page', async () => {
+    const { onChanged } = mount('publisher', open());
+    await userEvent.click(screen.getByRole('button', { name: t.halt.button }));
+    await userEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: t.halt.confirm }));
+    await waitFor(() => expect(onChanged).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByRole('group', { name: t.actions.label })).toHaveFocus());
   });
 });
 
@@ -3362,8 +3434,9 @@ export function OutcomeProblem({ outcome, text }: { outcome: Exclude<Outcome<unk
 `apps/web-console/src/pages/managed/RolloutOperation.tsx`:
 
 ```tsx
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { opsStrings } from '../../i18n/managedOps';
+import { DisabledWithReason } from '../../managed/DisabledWithReason';
 import { useManagedSet } from '../../managed/ManagedContext';
 import { OperationDialog, CancelButton, OutcomeProblem } from '../../managed/OperationDialog';
 import { haltRollout, promoteRollout, type Outcome, type RolloutDone } from '../../managed/opsFlow';
@@ -3380,27 +3453,48 @@ import { targetText } from './RolloutParts';
 type Settled = Exclude<Outcome<RolloutDone>, { kind: 'done' }>;
 type Phase = { name: 'confirm' } | { name: 'sending' } | { name: 'checking' } | { name: 'done'; outcome: Settled };
 
+/** What the person was looking at when the dialog opened: the operation is sent against this, not against whatever the next poll reads. */
+interface Seen {
+  version: number;
+  state: string;
+}
+
 /**
- * Halt (publisher) and Force promote (admin, step-up, typed set name). The action is sent once; whatever comes back, the page
- * reads the rollout again and shows the state it finds, never a message of its own that says it worked.
+ * Halt (publisher) and Force promote (admin, step-up, typed set name). The action is sent once, against the version the
+ * dialog was opened on; whatever comes back, the page reads the rollout again and shows the state it finds, never a
+ * message of its own that says it worked. The dialog stays mounted when the page's poll changes the rollout under it:
+ * the trigger may turn into a disabled control, Confirm turns off and the dialog says to read again.
  */
-export function RolloutOperation({ kind, rollout, onChanged }: { kind: 'halt' | 'promote'; rollout: RolloutDetail; onChanged: () => void }) {
+export function RolloutOperation({ kind, rollout, disabledReason, onEngage, onChanged }: {
+  kind: 'halt' | 'promote';
+  rollout: RolloutDetail;
+  /** Why the trigger is disabled (the role or the state), or null when it can be used. */
+  disabledReason: string | null;
+  /** Called when a dialog is opened, so the parent keeps this component mounted while the rollout changes. */
+  onEngage: () => void;
+  onChanged: () => void;
+}) {
   const { session, set } = useManagedSet();
   const s = kind === 'halt' ? opsStrings.halt : opsStrings.promote;
   const [open, setOpen] = useState(false);
+  const [seen, setSeen] = useState<Seen | null>(null);
   const [phase, setPhase] = useState<Phase>({ name: 'confirm' });
   const [typed, setTyped] = useState('');
   const [needStepUp, setNeedStepUp] = useState(false);
+  const sending = useRef(false);
   const busy = phase.name === 'sending' || phase.name === 'checking';
   const outcome = phase.name === 'done' ? phase.outcome : null;
   const reasons = Array.isArray(rollout.halt_reason) ? rollout.halt_reason.filter(isRecord) : [];
   const typedOk = kind === 'halt' || typedMatches(set.name, typed);
+  const stale = open && phase.name === 'confirm' && seen !== null && (rollout.version !== seen.version || rollout.state !== seen.state);
 
   const show = () => {
+    setSeen({ version: rollout.version, state: rollout.state });
     setPhase({ name: 'confirm' });
     setTyped('');
     setNeedStepUp(kind === 'promote' && !stepUpFresh(session.stepUpUntil, Date.now()));
     setOpen(true);
+    onEngage();
   };
   const close = () => setOpen(false);
   const readAgain = () => {
@@ -3409,41 +3503,53 @@ export function RolloutOperation({ kind, rollout, onChanged }: { kind: 'halt' | 
   };
 
   const send = async () => {
-    setPhase({ name: 'sending' });
-    const run = kind === 'halt' ? haltRollout : promoteRollout;
-    const result = await run(
-      {
-        api: session.api,
-        csrfToken: session.csrfToken,
-        wait: (ms) => {
-          setPhase({ name: 'checking' });
-          return new Promise((resolve) => setTimeout(resolve, ms));
+    if (sending.current || seen === null) return;
+    sending.current = true;
+    try {
+      setPhase({ name: 'sending' });
+      const run = kind === 'halt' ? haltRollout : promoteRollout;
+      const result = await run(
+        {
+          api: session.api,
+          csrfToken: session.csrfToken,
+          wait: (ms) => {
+            setPhase({ name: 'checking' });
+            return new Promise((resolve) => setTimeout(resolve, ms));
+          },
         },
-      },
-      { setId: set.id, rolloutId: rollout.id, version: rollout.version, subject: session.subject },
-    );
-    if (result.kind === 'done') {
-      setOpen(false);
-      onChanged();
-      return;
+        { setId: set.id, rolloutId: rollout.id, version: seen.version, subject: session.subject },
+      );
+      if (result.kind === 'done') {
+        setOpen(false);
+        onChanged();
+        return;
+      }
+      if (result.kind === 'refused' && result.next === 'step_up') {
+        setNeedStepUp(true);
+        setPhase({ name: 'confirm' });
+        return;
+      }
+      setPhase({ name: 'done', outcome: result });
+    } finally {
+      sending.current = false;
     }
-    if (result.kind === 'refused' && result.next === 'step_up') {
-      setNeedStepUp(true);
-      setPhase({ name: 'confirm' });
-      return;
-    }
-    setPhase({ name: 'done', outcome: result });
   };
 
   const status = phase.name === 'sending' ? s.sending : phase.name === 'checking' ? opsStrings.common.checking : '';
   const refusedText = outcome?.kind === 'refused' && outcome.state !== null ? s.notOpen(outcome.state) : undefined;
-  const confirmDisabled = busy || needStepUp || !typedOk;
+  const confirmDisabled = busy || needStepUp || !typedOk || stale;
 
   return (
     <>
-      <Button variant={kind === 'halt' ? 'secondary' : 'danger'} onPress={show}>
-        {s.button}
-      </Button>
+      {disabledReason !== null ? (
+        <DisabledWithReason variant={kind === 'halt' ? 'secondary' : 'danger'} reason={disabledReason}>
+          {s.button}
+        </DisabledWithReason>
+      ) : (
+        <Button variant={kind === 'halt' ? 'secondary' : 'danger'} onPress={show}>
+          {s.button}
+        </Button>
+      )}
       <OperationDialog
         isOpen={open}
         title={s.title(targetText(rollout))}
@@ -3451,7 +3557,7 @@ export function RolloutOperation({ kind, rollout, onChanged }: { kind: 'halt' | 
         onClose={close}
         actions={
           <>
-            {outcome && (outcome.kind === 'refused' || outcome.kind === 'changed_by_other' || outcome.kind === 'not_applied' || outcome.kind === 'cannot_tell') && (
+            {(stale || (outcome && (outcome.kind === 'refused' || outcome.kind === 'changed_by_other' || outcome.kind === 'not_applied' || outcome.kind === 'cannot_tell'))) && (
               <Button variant="primary" onPress={readAgain}>
                 {opsStrings.common.reload}
               </Button>
@@ -3471,6 +3577,11 @@ export function RolloutOperation({ kind, rollout, onChanged }: { kind: 'halt' | 
         }
       >
         <p>{s.body}</p>
+        {stale && (
+          <p role="alert" className={styles.notice}>
+            {opsStrings.common.stale('The rollout')}
+          </p>
+        )}
         {kind === 'promote' && (
           <>
             <p role="note" className={styles.notice}>
@@ -3506,9 +3617,9 @@ export function RolloutOperation({ kind, rollout, onChanged }: { kind: 'halt' | 
 `apps/web-console/src/pages/managed/RolloutActions.tsx`:
 
 ```tsx
+import { useRef, useState } from 'react';
 import { managedStrings } from '../../i18n/managed';
 import { opsStrings } from '../../i18n/managedOps';
-import { DisabledWithReason } from '../../managed/DisabledWithReason';
 import { useManagedSet } from '../../managed/ManagedContext';
 import { allowed } from '../../managed/roles';
 import type { RolloutDetail } from '../../managed/types';
@@ -3517,29 +3628,30 @@ import { RolloutOperation } from './RolloutOperation';
 
 const t = opsStrings;
 
-/** Halt and Force promote for an open rollout (spec §7, §11): shown to everyone, disabled with the reason for a role that cannot. */
+/**
+ * Halt and Force promote for an open rollout (spec §7, §11): shown to everyone, disabled with the reason for a role that
+ * cannot. Once a dialog has been opened the group stays, even if the poll finds the rollout promoted or halted, so the
+ * dialog is never unmounted in the middle of a confirmation or a send. After an operation went through, the focus moves to
+ * the group itself: the control that opened the dialog may be a different, disabled control by then.
+ */
 export function RolloutActions({ rollout, onChanged }: { rollout: RolloutDetail; onChanged: () => void }) {
   const { session } = useManagedSet();
+  const [engaged, setEngaged] = useState(false);
+  const group = useRef<HTMLDivElement>(null);
   const open = rollout.state === 'canary' || rollout.state === 'blocked' || rollout.state === 'halted';
-  if (!open || typeof rollout.version !== 'number') return null;
+  if ((!open && !engaged) || typeof rollout.version !== 'number') return null;
   const role = session.role ?? 'none';
   const haltable = rollout.state === 'canary' || rollout.state === 'blocked';
+  const changed = () => {
+    onChanged();
+    requestAnimationFrame(() => group.current?.focus());
+  };
+  const haltReason = !allowed(session.role, 'haltRollout') ? managedStrings.roles.requires('publisher', role) : !haltable ? t.halt.reason : null;
+  const promoteReason = !allowed(session.role, 'forcePromote') ? managedStrings.roles.requires('admin', role) : !open ? t.promote.reason : null;
   return (
-    <div role="group" aria-label={t.actions.label} className={styles.row}>
-      {!allowed(session.role, 'haltRollout') ? (
-        <DisabledWithReason reason={managedStrings.roles.requires('publisher', role)}>{t.halt.button}</DisabledWithReason>
-      ) : !haltable ? (
-        <DisabledWithReason reason={t.halt.reason}>{t.halt.button}</DisabledWithReason>
-      ) : (
-        <RolloutOperation kind="halt" rollout={rollout} onChanged={onChanged} />
-      )}
-      {!allowed(session.role, 'forcePromote') ? (
-        <DisabledWithReason variant="danger" reason={managedStrings.roles.requires('admin', role)}>
-          {t.promote.button}
-        </DisabledWithReason>
-      ) : (
-        <RolloutOperation kind="promote" rollout={rollout} onChanged={onChanged} />
-      )}
+    <div ref={group} tabIndex={-1} role="group" aria-label={t.actions.label} className={styles.row}>
+      <RolloutOperation kind="halt" rollout={rollout} disabledReason={haltReason} onEngage={() => setEngaged(true)} onChanged={changed} />
+      <RolloutOperation kind="promote" rollout={rollout} disabledReason={promoteReason} onEngage={() => setEngaged(true)} onChanged={changed} />
     </div>
   );
 }
@@ -3593,7 +3705,7 @@ Spec: D13, §9, §11 (Rollback dialog), §7.
 Create `apps/web-console/src/pages/managed/RollbackDialog.test.tsx`:
 
 ```tsx
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -3700,6 +3812,17 @@ describe('the Rollback dialog', () => {
     expect(screen.getByRole('link', { name: /rollout/i })).toHaveAttribute('href', expect.stringContaining('66666666-6666-4666-8666-666666666666'));
   });
 
+  it('sends once when Confirm is pressed twice in the same tick', async () => {
+    const { api } = mount(apiFor({ rollback: () => new Promise(() => undefined) }));
+    const dialog = await openIt();
+    const confirm = await within(dialog).findByRole('button', { name: t.confirm });
+    act(() => {
+      fireEvent.click(confirm);
+      fireEvent.click(confirm);
+    });
+    expect(api.rollback).toHaveBeenCalledTimes(1);
+  });
+
   it('with a stale step-up shows the sign-in-again panel and keeps Confirm disabled', async () => {
     const startStepUp = vi.fn();
     const { api } = mount(apiFor(), { stepUpUntil: '2000-01-01T00:00:00Z', startStepUp });
@@ -3757,7 +3880,7 @@ describe('the Rollback dialog', () => {
     expect(api.rollback).toHaveBeenCalledTimes(1);
   });
 
-  it('with no answer and nothing created in two reads, says no new generation was created', async () => {
+  it('with no answer and nothing created in two reads, says no new generation was seen', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
     mount(apiFor({ rollback: async () => { throw new NoAnswer(); } }));
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
@@ -3783,7 +3906,7 @@ describe('the Rollback dialog', () => {
 });
 ```
 
-(The first test's expected counts are `diff(0, 1, 1)`: `pointerDiff` of the current document against the target document yields one removal and one replacement for the fixture above. If the diff library orders operations differently, change the fixture, not the production code.)
+(The first test's expected counts are `diff(0, 1, 1)`: `pointerDiff` of the current document against the target document yields one removal and one replacement for the fixture above. If the diff library orders operations differently, the fixture changes, not the production code.)
 
 - [ ] **Step 2: Run the tests and see them fail**
 
@@ -3924,6 +4047,8 @@ export function RollbackAction({ generation, onRolledBack }: { generation: numbe
   const [needStepUp, setNeedStepUp] = useState(false);
   // A read that was cancelled (the dialog closed, or opened again) must not fill in a dialog that moved on.
   const attempt = useRef(0);
+  // One request at a time, even for two presses in the same tick (the button is only disabled on the next render).
+  const sending = useRef(false);
   const label = cleanShort(String(generation), 20);
   const busy = phase.name === 'sending' || phase.name === 'checking';
 
@@ -3957,7 +4082,8 @@ export function RollbackAction({ generation, onRolledBack }: { generation: numbe
   };
 
   const send = async () => {
-    if (!loaded) return;
+    if (!loaded || sending.current) return;
+    sending.current = true;
     const resetDraft = reset && loaded.draftVersion !== null;
     setPhase({ name: 'sending' });
     const outcome = await rollBack(
@@ -3978,6 +4104,7 @@ export function RollbackAction({ generation, onRolledBack }: { generation: numbe
         subject: session.subject,
       },
     );
+    sending.current = false;
     if (outcome.kind === 'done') {
       setPhase({ name: 'done', result: outcome.value, recovered: outcome.recovered, resetDraft });
       onRolledBack();
@@ -4185,7 +4312,7 @@ describe('the limit field', () => {
 Create `apps/web-console/src/pages/managed/PolicyEditor.test.tsx`:
 
 ```tsx
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -4292,6 +4419,21 @@ describe('saving', () => {
     await waitFor(() => expect(api.putPolicy).toHaveBeenCalledWith('csrf-1', expect.any(String), { canarySoakSeconds: 600, maxStaleSeconds: 3600, version: 2 }));
   });
 
+  it('sends once when Save is pressed twice in the same tick, and the focus goes to the note after the save', async () => {
+    const { api, onChanged } = mount('admin');
+    await edit();
+    await userEvent.clear(soakField());
+    await userEvent.type(soakField(), '90');
+    const save = screen.getByRole('button', { name: t.save });
+    act(() => {
+      fireEvent.click(save);
+      fireEvent.click(save);
+    });
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(api.putPolicy).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByText(t.saved)).toHaveFocus());
+  });
+
   it('with a stale step-up shows the panel and sends nothing; the server step_up_required shows the same panel', async () => {
     const startStepUp = vi.fn();
     const stale = mount('admin', undefined, undefined, { stepUpUntil: '2000-01-01T00:00:00Z', startStepUp });
@@ -4341,7 +4483,7 @@ describe('saving', () => {
     expect(api.putPolicy).toHaveBeenCalledTimes(1);
   });
 
-  it('with no answer and the policy unchanged in two reads, says nothing was saved', async () => {
+  it('with no answer and the policy unchanged in two reads, says no change was seen', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
     const api = fakeManagedApi({ putPolicy: async () => { throw new NoAnswer(); }, getPolicy: async () => policy({ version: 2 }) }, 'admin');
     mount('admin', undefined, api);
@@ -4392,7 +4534,7 @@ export function parseLimit(text: string): number | null {
 `apps/web-console/src/pages/managed/PolicyEditor.tsx`:
 
 ```tsx
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { managedStrings } from '../../i18n/managed';
 import { opsStrings } from '../../i18n/managedOps';
 import { DisabledWithReason } from '../../managed/DisabledWithReason';
@@ -4421,15 +4563,21 @@ type Failed = Exclude<Outcome<RolloutPolicy>, { kind: 'done' }>;
 export function PolicyEditor({ policy, onChanged }: { policy: RolloutPolicy; onChanged: () => void }) {
   const { session } = useManagedSet();
   const [open, setOpen] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
+  const [note, setNoteState] = useState<{ text: string; n: number } | null>(null);
+  const noteRef = useRef<HTMLParagraphElement>(null);
+  const setNote = (text: string) => setNoteState((previous) => ({ text, n: (previous?.n ?? 0) + 1 }));
+  // The form that held the focus is gone after a save: the focus goes to the sentence that says what happened.
+  useEffect(() => {
+    if (note) noteRef.current?.focus();
+  }, [note]);
   if (!allowed(session.role, 'editPolicy')) {
     return <DisabledWithReason reason={managedStrings.roles.requires('admin', session.role ?? 'none')}>{t.edit}</DisabledWithReason>;
   }
   return (
     <div className={styles.stack}>
       {note && (
-        <p role="status" className={styles.notice}>
-          {note}
+        <p ref={noteRef} tabIndex={-1} role="status" className={styles.notice}>
+          {note.text}
         </p>
       )}
       {!open ? (
@@ -4464,6 +4612,7 @@ function PolicyForm({ policy, onClose, onSaved, onOtherChange }: { policy: Rollo
   const [needStepUp, setNeedStepUp] = useState(false);
   const [sending, setSending] = useState<'no' | 'sending' | 'checking'>('no');
   const [failed, setFailed] = useState<Failed | null>(null);
+  const sendingRef = useRef(false);
 
   const soakValue = parseSoak(soak);
   const limitValue = limited ? parseLimit(limit) : null;
@@ -4473,11 +4622,12 @@ function PolicyForm({ policy, onClose, onSaved, onOtherChange }: { policy: Rollo
   const busy = sending !== 'no';
 
   const save = async () => {
-    if (!valid || soakValue === null) return;
+    if (sendingRef.current || !valid || same || soakValue === null) return;
     if (!stepUpFresh(session.stepUpUntil, Date.now())) {
       setNeedStepUp(true);
       return;
     }
+    sendingRef.current = true;
     setFailed(null);
     setSending('sending');
     const outcome = await savePolicy(
@@ -4492,6 +4642,7 @@ function PolicyForm({ policy, onClose, onSaved, onOtherChange }: { policy: Rollo
       { setId: set.id, version: policy.version, canarySoakSeconds: soakValue, maxStaleSeconds: nextLimit, subject: session.subject },
     );
     setSending('no');
+    sendingRef.current = false;
     if (outcome.kind === 'done') {
       onSaved(outcome.recovered ? t.otherSame : t.saved);
       return;
@@ -4774,6 +4925,7 @@ it('sends the mode only when the target has one, and an immediate publish that l
 ```tsx
 import { useId } from 'react';
 import { opsStrings } from '../../i18n/managedOps';
+import { useManagedSet } from '../../managed/ManagedContext';
 import { StepUpPanel } from '../../managed/StepUpPanel';
 import { TypedConfirm } from '../../managed/TypedConfirm';
 import styles from '../../managed/Managed.module.css';
@@ -4783,6 +4935,7 @@ const t = opsStrings.skip;
 /**
  * The admin-only box of spec D12. Other roles see it disabled, with the reason as its description (spec §7). When it is
  * ticked the dialog shows the warning, the effect, the typed confirmation and, when a recent sign-in is needed, the panel.
+ * The dialog owns the check of the typed name; this only draws the field.
  */
 export function SkipCanaryOption({ canSkip, skip, onSkip, typed, onTyped, generation, needStepUp }: {
   canSkip: boolean;
@@ -4793,6 +4946,7 @@ export function SkipCanaryOption({ canSkip, skip, onSkip, typed, onTyped, genera
   generation: number;
   needStepUp: boolean;
 }) {
+  const { set } = useManagedSet();
   const box = useId();
   const reason = useId();
   return (
@@ -4814,28 +4968,14 @@ export function SkipCanaryOption({ canSkip, skip, onSkip, typed, onTyped, genera
             {t.warning}
           </p>
           <p>{t.effect(generation)}</p>
-          <TypedConfirmField typed={typed} onTyped={onTyped} />
+          <TypedConfirm name={set.name} value={typed} onChange={onTyped} />
           {needStepUp && <StepUpPanel />}
         </>
       )}
     </fieldset>
   );
 }
-
-function TypedConfirmField({ typed, onTyped }: { typed: string; onTyped: (text: string) => void }) {
-  // The set name comes from the page's context in `PublishDialog`, which owns the check; this only draws the field.
-  return <TypedConfirmBridge typed={typed} onTyped={onTyped} />;
-}
-
-import { useManagedSet } from '../../managed/ManagedContext';
-
-function TypedConfirmBridge({ typed, onTyped }: { typed: string; onTyped: (text: string) => void }) {
-  const { set } = useManagedSet();
-  return <TypedConfirm name={set.name} value={typed} onChange={onTyped} />;
-}
 ```
-
-(Tidy when implementing: move the `useManagedSet` import to the top and inline `TypedConfirmBridge` into `SkipCanaryOption` with `const { set } = useManagedSet();`. The two small wrappers above only show where each piece comes from.)
 
 `PublishDialog.tsx`: imports `opsStrings`, `SkipCanaryOption`, `typedMatches`, `stepUpFresh`, `StepUpPanel`; inside the component add
 
@@ -4855,13 +4995,13 @@ reset them where the dialog resets: in the `if (isOpen) setPhase({ name: 'confir
   };
 ```
 
-In `send`, add `mode: skip ? 'immediate' : undefined` to the target: `{ setId: set.id, ..., subject: session.subject, ...(skip ? { mode: 'immediate' as const } : {}) }`, and after `publishDraft` returns, when `outcome.kind === 'refused' && outcome.problem.code === 'step_up_required'` call `setNeedStepUp(true)` before `setPhase({ name: 'done', outcome })`. Render, after the `effect` paragraph inside `{review && (...)}`, the option for everyone who can publish (the dialog is only opened by a publisher):
+The dialog already guards `send` with its `sending` ref (U3m-b); the skip send goes through the same function, so no second guard is added. In `send`, add the mode to the target: `{ setId: set.id, ..., subject: session.subject, ...(skip ? { mode: 'immediate' as const } : {}) }`, and after `publishDraft` returns, when `outcome.kind === 'refused' && outcome.problem.code === 'step_up_required'` call `setNeedStepUp(true)` before `setPhase({ name: 'done', outcome })`. Render, after the `effect` paragraph inside `{review && (...)}`, the option for everyone who can publish (the dialog is only opened by a publisher):
 
 ```tsx
             <SkipCanaryOption canSkip={session.canAtLeast('admin')} skip={skip} onSkip={chooseSkip} typed={typed} onTyped={setTyped} generation={generation} needStepUp={needStepUp} />
 ```
 
-Change the `effect` line to `<p>{skip ? '' : effect}</p>` (the skip effect sentence is inside the option), and replace the confirm button block with
+Render the existing `effect` sentence only when the box is not ticked, `{!skip && <p>{effect}</p>}` (the sentence for the skip case is inside the option), and replace the confirm button block with
 
 ```tsx
             {!outcome && !changed && (
@@ -4900,7 +5040,7 @@ Spec: §18 (browser tests against a scripted fake), §9, D5.
 
 **Interfaces:**
 - Consumes: Task 2 (the console server runs the step-up; the fake stack runs the real console server, so it needs no step-up code of its own), the existing `apply_write`, `create_set`, `advance`.
-- Produces: in the fake control plane, `POST /rollback`, `POST /rollouts/{id}/halt`, `POST /rollouts/{id}/promote`, `PUT /policy` with the roles, `If-Match` rules and refusals of the real routes; `create_revision` (the tail of a publish, shared with rollback); the scenarios `open_rollout`, `nack`, `other_halts`, `other_promotes`, `other_policy`; in stack control `GET /rollout?set=NAME`, `GET /idp/queries`, and the `auth_time_offset` key of `POST /idp`; in `FakeIdp`, `auth_time_offset` and `queries`; in `helpers.ts`, `stack.rollout`, `stack.idpQueries` and the wider `calls` type.
+- Produces: in the fake control plane, `POST /rollback`, `POST /rollouts/{id}/halt`, `POST /rollouts/{id}/promote`, `PUT /policy` with the roles, `If-Match` rules and refusals of the real routes; `create_revision` (the tail of a publish, shared with rollback); the scenarios `open_rollout`, `nack`, `other_halts`, `other_promotes`, `other_policy`; in stack control `GET /rollout?set=NAME`, `GET /idp/queries`, and the `auth_time_offset` key of `POST /idp`; in `FakeIdp`, `auth_time_offset` and `queries`; in `helpers.ts`, `stack.rollout`, `stack.idpQueries` and the wider `calls` type; a second console server on port 8098 with a 60-second step-up window, for the one stale step-up scenario.
 
 The fake stays a simplification, and says so: it checks the same things in the order of the control plane's routes (role, `If-Match`, body, version, state), but its validator is the `bad-` rule and it has no distributor. What it proves is the console's behaviour; what the control plane really answers is proved in Task 5 and Task 15.
 
@@ -5372,11 +5512,27 @@ A scenario that needs an open rollout and finds none must not crash the stack: w
         self.wfile.write(raw)
 ```
 
-7. In `main()`, the console configuration gains the step-up window (the shortest the configuration allows, so one browser test can see a stale step-up without a long wait):
+7. In `main()`, start a second console server for the one scenario that needs a stale step-up, next to the ordinary one. The ordinary console keeps the default window (600 s), so no other test is ever asked for a step-up by the clock. The second one listens on port 8098 with the shortest window the configuration allows (60 s). Add `STALE_PORT = 8098` next to the other ports and replace the single configuration and `Popen` of `main()` with:
 
 ```python
-        "step_up": {"window_seconds": 60},
+    def start_console(port: int, extra: dict) -> subprocess.Popen:
+        config = work / f"console-{port}.json"
+        config.write_text(json.dumps({
+            "listen": {"address": f"127.0.0.1:{port}"},
+            "public_origin": f"http://127.0.0.1:{port}",
+            "control_plane": {"url": f"http://127.0.0.1:{CP_PORT}"},
+            "oidc": {"issuer": IDP.issuer, "client_id": "zaaf-console", "ca_file": str(IDP.ca_file)},
+            "static_dir": str(WEB / "dist"),
+            **extra,
+        }))
+        # The console server logs one JSON line per request to stderr: silent unless ZAAF_E2E_STACK_LOG=1.
+        quiet = None if os.environ.get("ZAAF_E2E_STACK_LOG") == "1" else subprocess.DEVNULL
+        return subprocess.Popen([sys.executable, "-c", LAUNCH, "serve", "--config", str(config)], stdout=quiet, stderr=quiet)
+
+    consoles = [start_console(CONSOLE_PORT, {}), start_console(STALE_PORT, {"step_up": {"window_seconds": 60}})]
 ```
+
+and make the loop and the shutdown use the list: the wait loop runs `while not stop.is_set() and all(c.poll() is None for c in consoles)`; a console ending on its own is a failure (`status = next(c.returncode or 1 for c in consoles if c.returncode is not None)`); the `finally` terminates and waits for each, killing after 8 s. Both consoles share the identity provider, the control plane and the session cookie name; the browser sends the cookie of one to the other (cookies ignore the port), which is harmless: a session id the other console does not know is "no session". The one test that uses port 8098 starts from a fresh browser context.
 
 `helpers.ts`: add to `stack`:
 
@@ -5418,7 +5574,7 @@ Spec: §18 (browser tests, four widths, axe), §15, §9, D5, D12, D13.
 - Consumes: Task 13 (the scenarios, `stack.rollout`, `stack.idpQueries`, the wider `calls`), Tasks 6 to 12 (the UI), the existing `helpers.ts` (`signIn`, `checkPage`, `checkAccessible`, `stack`, `test`).
 - Produces: the browser scenarios of §24, run at 1440, 1024, 768 and 390.
 
-The step-up window of the fake stack is 60 s, so a freshly signed-in session is fresh for 55 s, which is more than any test below needs. The test that needs a stale step-up waits 61 s once and runs only in the 1440 project.
+The ordinary fake console (port 8094) uses the default step-up window of 600 s, so a signed-in session never needs a step-up during a test. The one test that needs a stale step-up uses the second console of the fake stack (port 8098, window 60 s), waits 61 s once and runs only in the 1440 project.
 
 - [ ] **Step 1: Write the tests**
 
@@ -5457,6 +5613,8 @@ test.describe('halt and force promote', () => {
     await checkPage(page, 'halt-dialog', testInfo);
     await dialog.getByRole('button', { name: 'Halt rollout' }).click();
     await expect(dialog).toBeHidden();
+    // The control that opened the dialog is a disabled one now: the focus is on the group of actions, not lost to the page.
+    await expect(page.getByRole('group', { name: 'Rollout actions' })).toBeFocused();
     await expect(page.getByRole('button', { name: 'Halt rollout' })).toHaveAttribute('aria-disabled', 'true');
     await expect(page.getByRole('button', { name: 'Halt rollout' })).toHaveAccessibleDescription('Only a rollout that is canary or blocked can be halted.');
     const call = await lastWrite('/halt');
@@ -5475,15 +5633,17 @@ test.describe('halt and force promote', () => {
     expect(await writes('/halt')).toHaveLength(0);
   });
 
-  test('somebody else halted it first: the stale version is refused and the page offers to read again', async ({ page }) => {
+  test('somebody else halted it while the dialog was open: the page reads it again, Confirm turns off and nothing is sent', async ({ page }) => {
     await openRolloutAs(page, 'pub');
     await page.getByRole('button', { name: 'Halt rollout' }).click();
+    const dialog = page.getByRole('alertdialog');
     await stack.scenario('other_halts');
-    await page.getByRole('alertdialog').getByRole('button', { name: 'Halt rollout' }).click();
-    await expect(page.getByRole('alertdialog').getByRole('button', { name: 'Read again' })).toBeVisible();
-    expect(await writes('/halt')).toHaveLength(1);
-    await page.getByRole('button', { name: 'Read again' }).click();
-    await expect(page.getByRole('alertdialog')).toBeHidden();
+    // The page polls every 5 s; the dialog stays, says the rollout changed and refuses to send against the version it was opened on.
+    await expect(dialog.getByText('The rollout changed since you opened this.')).toBeVisible({ timeout: 20_000 });
+    await expect(dialog.getByRole('button', { name: 'Halt rollout' })).toBeDisabled();
+    expect(await writes('/halt')).toHaveLength(0);
+    await dialog.getByRole('button', { name: 'Read again' }).click();
+    await expect(dialog).toBeHidden();
     await expect(page.getByRole('button', { name: 'Halt rollout' })).toHaveAttribute('aria-disabled', 'true');
   });
 
@@ -5503,6 +5663,7 @@ test.describe('halt and force promote', () => {
     await expect(confirm).toBeEnabled();
     await confirm.click();
     await expect(dialog).toBeHidden();
+    await expect(page.getByRole('group', { name: 'Rollout actions' })).toBeFocused();
     await expect(page.getByRole('link', { name: 'See the audit row' })).toBeVisible();
     expect(await lastWrite('/promote')).toMatchObject({ method: 'POST', subject: 'adm', if_match: '"2"', status: 200 });
     await checkAccessible(page);
@@ -5559,12 +5720,12 @@ test.describe('when the answer is lost', () => {
     expect(await writes('/halt')).toHaveLength(1);
   });
 
-  test('halt: the write never arrived, the page says nothing was halted and does not send again by itself', async ({ page }) => {
+  test('halt: the write never arrived, the page says no halt was seen and does not send again by itself', async ({ page }) => {
     await openRolloutAs(page, 'pub');
     await stack.faults([{ match: 'POST halt', mode: 'drop_uncommitted' }]);
     await page.getByRole('button', { name: 'Halt rollout' }).click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Halt rollout' }).click();
-    await expect(page.getByText('The rollout is still open: nothing was halted. You can try again.')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText('No halt was seen, and the rollout is still open. A slow control plane can still apply it, so read the rollout again before you try again.')).toBeVisible({ timeout: 30_000 });
     await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
     expect(await writes('/halt')).toHaveLength(1);
   });
@@ -5734,11 +5895,27 @@ test.describe('skip canary', () => {
   });
 });
 
+// The second console of the fake stack: the step-up window is 60 s there and 600 s on the one every other test uses.
+const STALE = 'http://127.0.0.1:8098';
+
+async function signInAtStale(page: Page, user: string, path: string) {
+  await expect.poll(async () => (await fetch(`${STALE}/health/ready`).catch(() => null))?.status ?? 0, { timeout: 30_000 }).toBe(200);
+  await stack.idp({ login_as: user });
+  await page.goto(STALE + path);
+  await page.getByRole('link', { name: 'Sign in with your organisation account' }).click();
+  await expect(page.getByRole('banner')).toBeVisible();
+}
+
 test.describe('step-up', () => {
   test('a sign-in older than the window makes the dialog ask for a new one; the round trip returns with a notice and the action then works', async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== 'w1440', 'one width: the wait is 61 s');
     test.setTimeout(150_000);
-    const id = await openRolloutAs(page, 'adm', ['nack']);
+    await stack.scenario('editing');
+    await stack.scenario('open_rollout');
+    await stack.scenario('nack');
+    const { id } = await stack.rollout();
+    await signInAtStale(page, 'adm', rolloutUrl(id));
+    await expect(page.getByRole('group', { name: 'Rollout actions' })).toBeVisible();
     await page.waitForTimeout(61_000);
     await page.getByRole('button', { name: 'Force promote' }).click();
     const dialog = page.getByRole('alertdialog', { name: 'Force promote generation 6?' });
@@ -5747,7 +5924,7 @@ test.describe('step-up', () => {
     await expect(dialog.getByRole('button', { name: 'Force promote' })).toBeDisabled();
     await checkPage(page, 'step-up-panel', testInfo);
     await dialog.getByRole('button', { name: 'Sign in again' }).click();
-    await expect(page.getByText('Your identity was confirmed. You can repeat the action now.')).toBeVisible();
+    await expect(page.getByText('The sign-in again step finished. You can repeat the action now.')).toBeVisible();
     await expect(page).toHaveURL(new RegExp(`${id}$`));
     expect(await stack.idpQueries()).toContainEqual({ prompt: 'login', max_age: '0' });
     expect(await writes('/promote')).toHaveLength(0);
@@ -6150,7 +6327,12 @@ Documentation is checked by reading it against the code and the tests, not by a 
   (`step_up_failed`, `idp_unavailable`, `login_cancelled`, `access_denied`); a state that is unknown, used or older
   than 10 minutes, or a session that ended in between, goes to `/signin?error=state_invalid`. A failed step-up
   changes nothing. The log line `step_up_failed` carries a fixed `reason` (`subject_mismatch`, `auth_time_missing`,
-  `auth_time_out_of_range`, ...), never a token or a claim.
+  `auth_time_out_of_range`, ...), never a token or a claim. An identity provider whose clock runs more than 60
+  seconds behind the console server's makes every step-up fail with `auth_time_out_of_range`: keep both clocks on
+  the same time source. The step-up route shares the sign-in rate limit; when it is exceeded the browser shows the
+  JSON problem the sign-in route gives in the same case. The pending step-up is tied to the browser by the single
+  `__Host-zaaf_login` cookie, so two step-ups started in two tabs overwrite each other's cookie and the second
+  to come back ends in `/signin?error=state_invalid`: start one at a time.
 - **The check.** For a forced promotion, a rollback, a policy update and a publish whose body names
   `rollout.mode` `immediate`, the server answers 403 `step_up_required` unless the session signed in or stepped up
   within `step_up.window_seconds`, before it forwards anything. This check comes before the control plane's role
@@ -6197,11 +6379,11 @@ In `docs/ui/WEB_CONSOLE_DESIGN.md` section 8 (the managed note at the line that 
 
 - [ ] **Step 5: `apps/web-console/README.md`**
 
-After the U3m-b paragraph add a U3m-c paragraph: `tests/e2e-managed-fake/operations.spec.ts` (halt, force promote, rollback, policy, skip canary, lost answers, the role matrix, the step-up round trip; four widths, the 61-second stale-step-up scenario at 1440 only); the fake stack's new scenarios (`open_rollout`, `nack`, `other_halts`, `other_promotes`, `other_policy`) and calls (`GET /rollout?set=NAME`, `GET /idp/queries`, the `auth_time_offset` key of `POST /idp`); that the fake console runs with `step_up.window_seconds: 60`; `tests/e2e-managed/operations.spec.ts` and stack control `POST /fleet` of the real stack (the table of Task 15, as prose); that `pnpm test:e2e:managed` now also needs the control plane's gRPC dependencies (the control-plane lock file) and builds a real `gatewayd` node on demand.
+After the U3m-b paragraph add a U3m-c paragraph: `tests/e2e-managed-fake/operations.spec.ts` (halt, force promote, rollback, policy, skip canary, lost answers, the role matrix, the step-up round trip; four widths, the 61-second stale-step-up scenario at 1440 only); the fake stack's new scenarios (`open_rollout`, `nack`, `other_halts`, `other_promotes`, `other_policy`) and calls (`GET /rollout?set=NAME`, `GET /idp/queries`, the `auth_time_offset` key of `POST /idp`); that the fake stack runs a second console on port 8098 with `step_up.window_seconds: 60` for the one stale step-up scenario, the ordinary one (8094) keeping the default; `tests/e2e-managed/operations.spec.ts` and stack control `POST /fleet` of the real stack (the table of Task 15, as prose); that `pnpm test:e2e:managed` now also needs the control plane's gRPC dependencies (the control-plane lock file) and builds a real `gatewayd` node on demand.
 
 - [ ] **Step 6: Run the browser suites for the evidence**
 
-`ZAAF_E2E_EVIDENCE=1 ZAAF_E2E_MANAGED_FAKE=1 pnpm test:e2e:managed-fake` from `apps/web-console`. New screenshots, at four widths: `halt-dialog`, `promote-dialog`, `rollback-dialog`, `policy-editor`, `skip-canary`, and `step-up-panel` (1440 only). Look at each of them at 390 px by eye before committing: nothing cut off, the confirm button reachable without sideways scrolling, the focus ring visible. Commit only the images of the new states and those that changed for a reason.
+`ZAAF_E2E_EVIDENCE=1 ZAAF_E2E_MANAGED_FAKE=1 pnpm test:e2e:managed-fake` from `apps/web-console`. New screenshots, at four widths: `halt-dialog`, `promote-dialog`, `rollback-dialog`, `policy-editor`, `skip-canary`, and `step-up-panel` (1440 only). Each of them is looked at by eye at 390 px before it is committed: nothing cut off, the confirm button reachable without sideways scrolling, the focus ring visible. Only the images of the new states and those that changed for a reason are committed.
 
 - [ ] **Step 7: The evidence README and the manual accessibility pass**
 
@@ -6263,7 +6445,7 @@ Spec: §18 (CI), §21 U3m-c row, §24.
 
 **Interfaces:**
 - Consumes: the files of Tasks 4, 5, 13, 14, 15.
-- Produces: a workflow that runs everything this plan added. GitHub Actions cannot run for this repository while billing is blocked, so no CI result is claimed; the commands are run by hand (below) and the result recorded in the task report.
+- Produces: a workflow that runs everything this plan added. CI runs on GitHub, but no CI result exists for the branch until it is pushed. The commands below are run by hand first; after the push, the actual result of each job (`server`, `fake-e2e`, `real-stack`) is recorded in the pull request.
 
 - [ ] **Step 1: Edit the workflow**
 
@@ -6284,11 +6466,11 @@ Spec: §18 (CI), §21 U3m-c row, §24.
 
 6. No path filter changes: `python/managed-console/**` and `apps/web-console/**` already trigger the workflow.
 
-Validate the YAML by loading it (`python3 -c "import yaml,sys; yaml.safe_load(open('.github/workflows/managed-console.yml'))"`) and, if `actionlint` is installed, run it. Do not claim a CI result.
+Validate the YAML by loading it (`python3 -c "import yaml,sys; yaml.safe_load(open('.github/workflows/managed-console.yml'))"`) and, if `actionlint` is installed, run it. Do not report a CI result before a run exists.
 
 - [ ] **Step 2: Run everything by hand and record what ran**
 
-From the repository root, in this order. Each line says what a pass looks like; write the real result (or "not run: reason") in the task report, never an expectation.
+From the repository root, in this order. Each line says what a pass looks like; what is recorded is the real result (or "not run: reason"), never an expectation.
 
 ```sh
 cd python/managed-console && .venv/bin/python -W error -m pytest -q                                   # server unit tests; the real ones skip
@@ -6303,7 +6485,7 @@ ZAAF_E2E_MANAGED=1 PG_BIN=... ZAAF_GATEWAYD=... pnpm test:e2e:managed           
 
 - [ ] **Step 3: Check the result against the spec**
 
-Open the spec and tick, in the task report, each of these against the code and the tests, naming the test that proves it:
+Each of these is checked against the spec, the code and the tests, naming the test that proves it:
 
 | Spec | What to confirm | Where |
 |---|---|---|
@@ -6332,8 +6514,9 @@ This is a plan: nothing in it was compiled, type-checked, linted or run, and no 
 - **Read for this plan (so the contracts are known):** the spec; the control plane's routes for halt, promote, rollback and policy with their status codes, headers and audit rows; `plan.create` (an empty cohort makes an immediate, promoted rollout); the distributor monitor's actor and `automatic` flag; the console server's `forward.py`, `app.py`, `sessions.py`, `oidc.py`, `settings.py`; the U3m-b plan and branch at commit `5464f4d` (the SPA modules and tests this plan extends); the existing fake stack, its tests and both browser configurations; the CI workflow.
 - **The identity provider.** Whether the real provider returns `auth_time` for `prompt=login`, honours `max_age=0` and signs the same `sub` after a re-login is not known (R4). Only the fake issuer is tested. The first real use needs a try against the provider the owner runs.
 - **The manual accessibility pass (NFR-11)** is a person's work and is not done. Task 16 writes the protocol and an empty record. Screen-reader announcements (one announcement after a halt, none every 5 seconds) are designed and unit-tested, not heard.
-- **CI.** GitHub Actions cannot run for this repository (billing), so the workflow edits are checked as YAML only.
-- **Names in existing files that were assumed.** The `oidc_client`-style fixtures of `test_oidc.py` (Task 2 flags the one place in the text), `LOGIN_BURST` semantics in the rate-limit test of Task 2, the `ManagedRoot` test fixtures used by the step-up notice test, `fakeManagedApi` helpers (`rolloutDetail`, `policy`, `draftRead`, `revision`, `publishedRevision`) and `fakeSessionValue` options used by Tasks 9 to 12, the exact text of the existing rollout explanations and of the heading after a publish (Task 14 assumes `Published`), `humanDuration` output (`1 min 30 s`), and the console's API paths for audit and revisions in the real-stack spec (Task 15). Each is a one-line fix when the first run says so; none changes the design.
+- **CI.** No run of the changed workflow exists until the branch is pushed. The timeouts (45 and 75 minutes) are estimates until then, and `real_fleet.py` needs `grpcio`, which is assumed to be in the control plane's lock file (check with `grep -i grpcio python/control-plane/requirements.lock` before Task 4 starts).
+- **Shapes of the real control plane's answers and console routes that the real-stack tests assume:** `item["active"]["generation"]`, `last_result.status` and `halt_reason` of the nodes and rollout answers, `/api/managed/audit` with `set_id`, `action` and `result` filters, `/api/managed/sets/{id}/revisions`, and `/api/managed/sets/{id}/rollouts/{id}`. They follow the control plane source that was read, and the first run settles them.
+- **Names in existing files that were assumed.** `LOGIN_BURST` semantics in the rate-limit test of Task 2, the `ManagedRoot` test fixtures used by the step-up notice test, `fakeManagedApi` helpers (`rolloutDetail`, `policy`, `draftRead`, `revision`, `publishedRevision`) and `fakeSessionValue` options used by Tasks 9 to 12, the exact text of the existing rollout explanations and of the heading after a publish (Task 14 assumes `Published`), `humanDuration` output (`1 min 30 s`), and the console's API paths for audit and revisions in the real-stack spec (Task 15). Each is a one-line fix when the first run says so; none changes the design.
 - **The real node.** `RealNode` and `node_document` (Task 4) must produce a document that the example `gatewayd` configuration accepts and applies; this is modelled on the control plane's own integration harness, not run. One document has one listener port, so a second real node in the same set is not possible; the plan uses one.
 - **Timing.** The 61-second wait of the stale step-up test, the 90-second wait for a real node to apply and the 3-second reconciliation gap are chosen, not measured. The workflow time limits (45 and 75 minutes) are estimates.
 - **Layout at 390 px** of the new dialogs (typed confirmation, the draft box with its help text, the policy form) is checked only by the overflow measure and axe; whether it looks right is a person's look (Task 16, Step 6).
@@ -6351,7 +6534,7 @@ Each item says what the plan did and what it recommends. The owner decides; the 
 6. **Step-up only for `rollout.mode` `immediate`; an explicit `{"rollout":{"mode":"canary"}}` is allowed without (Task 3).** The spec lists "publish with `rollout.mode = immediate`". Recommendation: keep it. Refusing every `rollout` key, as U3m-b did, would block a request the control plane accepts and that is safe.
 7. **Halt and promote bodies must be `{}` (Task 3).** The control plane ignores the body. Recommendation: keep it; the console is the place to refuse anything a person did not intend to send.
 8. **A real canary node uses a trimmed `real_fleet.py`, not the control plane's integration harness (Task 4).** One real `gatewayd` node per document, the rest scripted. Recommendation: keep it; importing the harness would pull in fixtures and a clashing module and would not give the console a distributor.
-9. **Rollback has the step-up but no typed confirmation (Task 10).** The spec asks for typed confirmation only for "Skip canary" and "Force promote". A rollback goes to every node at once like "Skip canary" does. Recommendation: keep the plan's version (D13 asks for a plain dialog, and a rollback can be undone by another rollback); if the owner wants it, the change is the same `TypedConfirm` as in Task 9, about twenty lines and two tests.
+9. **Rollback has the step-up but no typed confirmation (Task 10).** The spec asks for typed confirmation only for "Skip canary" and "Force promote". A rollback goes to every node at once like "Skip canary" does. The owner is asked to confirm the omission on purpose, because a rollback reaches every node at once just as "Skip canary" does. Recommendation: keep the plan's version (D13 asks for a plain dialog, and a rollback can be undone by another rollback); if the owner wants it, the change is the same `TypedConfirm` as in Task 9, about twenty lines and two tests.
 10. **"New deployment set" stays in U3m-b (Task 16).** `docs/IMPLEMENTATION_PLAN.md` once listed it under U3m-c. Recommendation: keep it in U3m-b, where the spec puts it and where it was built.
 11. **Halted rollouts are polled every 5 seconds without end (Task 9).** Because an administrator can still promote a halted rollout, and another administrator may do it. A tab left open on a halted rollout keeps reading, but the poll mark keeps it from extending the session. Recommendation: keep it; slow it (for example to 30 seconds after ten minutes) only if the control plane's read rate becomes a problem.
 12. **The manual accessibility pass is not done by this plan (Task 16).** It writes the protocol and an empty record and says "not done". Recommendation: have a person do it before the release is tagged; do not tag v0.3 as accessibility-verified until then.
@@ -6360,6 +6543,11 @@ Each item says what the plan did and what it recommends. The owner decides; the 
 15. **One 20-second deadline for all four new writes (Task 3).** The spec names validate, publish and rollback. Halt, promote and the policy write take the same set lock, so they wait as long. Recommendation: keep it.
 16. **The revision list shows the Roll back button to administrators only, with one sentence for the others (Task 10).** Per-row disabled buttons for every role would add a button to every row of a long list for the roles that cannot use it; the revision page itself shows a disabled button with the reason. Recommendation: keep it; the spec's "disabled with the reason" is met on the revision page and by the sentence.
 17. **The audit link goes to the Activity page, not to one row (Task 9).** The rollout detail carries no audit row id. Recommendation: keep it; linking to a row would need the console to search the audit log by request id.
-18. **The real-stack scratch sets grow from 8 to 16 (Task 4).** Every scenario needs a set of its own and the real stack is built once per run. Recommendation: keep it; the cost is eight more set mappings in the role file.
+18. **The real-stack scratch sets grow from 8 to 40 (Task 4).** Every scenario that changes a set needs one of its own and each real stack is built once per module or run; 39 usable sets cover the roughly 17 that `test_real_operations.py` takes with room to grow. Recommendation: keep it; the cost is 32 more role mappings in the test role file, and a larger cap is cheaper than a test module that fails on its 16th set.
 19. **The session id is not rotated by a step-up (Task 2).** A step-up keeps the session id, and the CSRF token. Recommendation: keep it; rotation would end the session in other tabs of the same browser and the step-up does not change who is signed in.
-20. **The stale-step-up browser test waits 61 seconds, at 1440 px only (Task 14).** The configuration allows no window under 60 seconds, and the server's clock cannot be moved from a browser test. Recommendation: keep it; the server-side clock cases are covered in milliseconds by the unit tests of Tasks 1 to 3.
+20. **The stale-step-up browser test waits 61 seconds, at 1440 px only, against a second fake console (Task 13, 14).** The configuration allows no window under 60 seconds and the console's clock cannot be moved from a browser test, so the test waits in real time; the second console (port 8098, window 60 s) keeps that short window away from every other test, which uses the ordinary console with the default 600 s. Recommendation: keep it; the clock cases are covered in milliseconds by the unit tests of Tasks 1 to 3. The alternative, a test-only endpoint that moves the console's clock, would put test code into the server.
+21. **Dialogs send against the version they were opened on (Tasks 9, 14).** Halt and Force promote capture the rollout's version and state when the dialog opens and send that version as `If-Match`. If the page's poll reads something newer while the dialog is open, the dialog stays, says the rollout changed and turns Confirm off until the person reads again. Without this, a poll between opening and confirming would send a newer version the person never looked at. Recommendation: keep it.
+22. **Whether the step-up also requires `auth_time` to be later than the moment the step-up started (Task 2).** The plan checks only the age (at most 60 s, at most 30 s in the future). An identity provider that ignores `prompt=login` and returns an old `auth_time` is caught by the 60 s limit; one that returns a recent but earlier `auth_time` is not. Requiring `auth_time >= started_at - 30 s` closes that, at the cost of failing step-ups for a provider whose clock is slow (R4). Recommendation: do not add it now; add it if the real provider turns out to ignore `prompt=login`.
+23. **What is recorded as the CI result (Task 17).** CI runs on GitHub. The plan records no result until the branch is pushed, then the real result of `server`, `fake-e2e` and `real-stack` in the pull request, and treats the workflow timeouts (45 and 75 minutes) as estimates until a run exists. Recommendation: keep it, and set the timeouts to about twice the first measured run.
+24. **Where the focus goes when the control that opened a dialog is gone (Tasks 9, 11).** After a halt or a promotion the trigger becomes a different, disabled control, and after a policy save the form is gone. The plan moves the focus to the group of actions (rollout) or to the sentence that says what happened (policy), and tests it. Whether react-aria restores focus by itself for a controlled dialog is not verified. Recommendation: keep the explicit fallback; it costs a `tabIndex={-1}` and one effect.
+25. **The words for an unknown outcome of halt, promote, rollback and policy (Task 8).** After two reads 3 seconds apart the copy says "No halt was seen" (and likewise for the others), not "nothing was halted", and tells the person to read again before trying again, because a request still in flight at the control plane could land later. A retry cannot double-apply (the `If-Match` fails), but the stronger wording would claim more than two reads show. Rollback reads the newest three revisions, so a rollback that landed before another person's publish is still found. Recommendation: keep it.
