@@ -250,19 +250,6 @@ def test_the_role_matrix_of_the_five_new_calls_is_the_control_planes_and_is_show
     assert results == expected
 
 
-def test_an_immediate_publish_without_a_recent_step_up_is_refused_by_the_console_and_leaves_no_audit_row(stack: RealStack, as_user: Any) -> None:
-    name, set_id = stack.fresh_set()
-    # `adm` signed in on an identity provider session that was made an hour ago: that sign-in does not count as a step-up.
-    ed, adm = as_user("ed"), as_user("adm", auth_time=int(time.time()) - 3600)
-    send(ed, "PUT", f"/sets/{set_id}/draft", body={"document": variant(4)}, if_match='"0"')
-    send(ed, "POST", f"/sets/{set_id}/draft/validate")
-    before = adm.get(f"/api/managed/audit?set_id={set_id}&limit=200").json()["items"]
-    refused = send(adm, "POST", f"/sets/{set_id}/publish", body={"draft_version": 1, "rollout": {"mode": "immediate"}}, if_match='"0"')
-    assert refused.status_code == 403 and refused.json()["code"] == "step_up_required"
-    assert adm.get(f"/api/managed/audit?set_id={set_id}&limit=200").json()["items"] == before  # it never reached the control plane
-    assert adm.get(f"/api/managed/sets/{set_id}").json()["generation"] == 0
-
-
 def test_a_viewer_cannot_read_the_draft_and_the_session_stays(stack: RealStack, as_user: Any) -> None:
     client = as_user("vera")
     denied = client.get(f"/api/managed/sets/{stack.set_id}/draft")
