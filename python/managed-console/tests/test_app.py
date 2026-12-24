@@ -16,7 +16,7 @@ from fake_idp import CLIENT_ID, FakeIdp
 from fastapi.testclient import TestClient
 from pki import TestCa
 
-from zaaf_console_managed.app import LOGIN_URL, SIGNIN_ERRORS, create_app
+from zaaf_console_managed.app import LOGIN_URL, SIGNIN_ERRORS, STEP_UP_RESULTS, create_app
 from zaaf_console_managed.forward import ALLOW_LIST, Route
 from zaaf_console_managed.ratelimit import LOGIN_BURST
 from zaaf_console_managed.settings import Settings, parse_settings
@@ -1003,3 +1003,171 @@ def test_step_up_until_is_the_absolute_end_when_step_up_is_off(idp: FakeIdp, clo
         console.sign_in()
         info = console.session()
         assert info["step_up_until"] == info["expires_at"]  # the SPA never asks for a step-up the server would not ask for
+
+
+# --- step-up -----------------------------------------------------------------------------------------
+
+RETURN = "/sets/prod/configuration/policy"
+
+
+def start_step_up(console: Console, return_path: str = RETURN) -> httpx2.Response:
+    return console.client.get("/auth/step-up", params={"return": return_path}, follow_redirects=False)
+
+
+def finish_step_up(console: Console, start: httpx2.Response, **claims: Any) -> httpx2.Response:
+    """Plays the IdP and the browser coming back. The Strict session cookie is not sent on a cross-site redirect back, so the
+    test client's copy is taken out of the jar for the callback and put back after it."""
+    claims.setdefault("auth_time", int(console.clock()))
+    callback = console.idp.authorize(start.headers["location"], **claims)
+    jar = console.client.cookies
+    kept = jar.get(SESSION_COOKIE)
+    jar.delete(SESSION_COOKIE)
+    try:
+        return console.client.get("/auth/callback", params=callback, follow_redirects=False)
+    finally:
+        if kept is not None:
+            jar.set(SESSION_COOKIE, kept)
+
+
+def test_step_up_without_a_session_goes_to_sign_in_and_back(console: Console) -> None:
+    response = start_step_up(console)
+    assert response.status_code == 302
+    assert response.headers["location"] == f"/auth/login?return={RETURN.replace('/', '%2F')}"
+    assert not console.services.logins._pending  # noqa: SLF001 - nothing was created, nobody was asked
+
+
+def test_step_up_sends_the_browser_to_the_idp_for_a_fresh_login(console: Console) -> None:
+    console.sign_in()
+    response = start_step_up(console)
+    assert response.status_code == 302
+    query = {k: v[0] for k, v in parse_qs(urlsplit(response.headers["location"]).query).items()}
+    assert query["prompt"] == "login" and query["max_age"] == "0" and query["code_challenge_method"] == "S256"
+    assert query["redirect_uri"] == ORIGIN + "/auth/callback"
+    assert "max-age=600" in cookie_headers(response)[LOGIN_COOKIE].lower() and "samesite=lax" in cookie_headers(response)[LOGIN_COOKIE].lower()
+    assert SESSION_COOKIE not in cookie_headers(response)  # the session cookie is not touched
+    assert "no-store" in response.headers["cache-control"]
+
+
+def test_a_good_step_up_renews_the_window_and_changes_nothing_else(console: Console) -> None:
+    console.sign_in()
+    before = console.stored()
+    id_before, tokens_before = before.id, (before.access_token, before.refresh_token, before.id_token, before.csrf_token)
+    console.clock.advance(700)  # the window (600 s) has passed
+    assert console.session()["step_up_until"] == "2023-11-14T22:23:20Z"
+    start = start_step_up(console)
+    done = finish_step_up(console, start)
+    assert done.status_code == 302 and done.headers["location"] == RETURN + "?stepup=ok"
+    assert "max-age=0" in cookie_headers(done)[LOGIN_COOKIE].lower() and SESSION_COOKIE not in cookie_headers(done)
+    assert "no-store" in done.headers["cache-control"]
+    after = console.stored()
+    assert after.id == id_before and (after.access_token, after.refresh_token, after.id_token, after.csrf_token) == tokens_before
+    assert console.session()["step_up_until"] == "2023-11-14T22:35:00Z"  # 700 s after sign-in plus 600 s
+    assert after.authenticated_at == before.authenticated_at  # sign-in time stays; only the step-up clock moved
+
+
+def test_the_return_path_keeps_its_query_and_fragment(console: Console) -> None:
+    console.sign_in()
+    done = finish_step_up(console, start_step_up(console, "/sets/prod/configuration/policy?tab=1#top"))
+    assert done.headers["location"] == "/sets/prod/configuration/policy?tab=1&stepup=ok#top"
+
+
+@pytest.mark.parametrize("given", ["//evil.example.com/x", "https://evil.example.com", "/auth/login", "/api/managed/me", "/%2fevil"])
+def test_an_unsafe_return_path_lands_on_the_root(console: Console, given: str) -> None:
+    console.sign_in()
+    done = finish_step_up(console, start_step_up(console, given))
+    assert done.headers["location"] == "/?stepup=ok"
+
+
+@pytest.mark.parametrize("claims", [
+    {"sub": "mallory"},                                       # another person signed in at the IdP
+    {"auth_time": 1_700_000_000 - 120},                       # a login older than 60 s (the clock stands at 1 700 000 000)
+    {"auth_time": 1_700_000_000 + 120},                       # from the future, beyond the allowed skew
+])
+def test_a_step_up_that_does_not_match_leaves_the_session_unchanged(console: Console, claims: dict[str, Any]) -> None:
+    console.sign_in()
+    console.clock.advance(700)
+    stepped = console.stored().stepped_up_at
+    claims = {**claims, **({"auth_time": claims["auth_time"] + 700} if "auth_time" in claims else {})}
+    done = finish_step_up(console, start_step_up(console), **claims)
+    assert done.status_code == 302 and done.headers["location"] == RETURN + "?stepup=step_up_failed"
+    assert console.stored().stepped_up_at == stepped
+    assert console.session()["subject"] == "alice"  # still signed in, as before
+
+
+def test_a_step_up_without_auth_time_fails(console: Console) -> None:
+    console.sign_in()
+    console.idp.id_overrides = {"auth_time": None}
+    done = finish_step_up(console, start_step_up(console))
+    assert done.headers["location"] == RETURN + "?stepup=step_up_failed"
+
+
+def test_a_little_clock_skew_is_allowed(console: Console) -> None:
+    console.sign_in()
+    done = finish_step_up(console, start_step_up(console), auth_time=int(console.clock()) + 5)
+    assert done.headers["location"] == RETURN + "?stepup=ok"
+
+
+@pytest.mark.parametrize("error, code", [("access_denied", "access_denied"), ("login_required", "login_cancelled"), ("server_error", "login_cancelled")])
+def test_an_idp_refusal_comes_back_as_a_fixed_code(console: Console, error: str, code: str) -> None:
+    console.sign_in()
+    start = start_step_up(console)
+    state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+    done = console.client.get("/auth/callback", params={"error": error, "state": state, "error_description": "<script>"}, follow_redirects=False)
+    assert done.headers["location"] == RETURN + f"?stepup={code}"
+    assert "script" not in done.text and console.session()["subject"] == "alice"
+
+
+def test_an_idp_that_goes_down_between_the_two_steps_says_so(console: Console) -> None:
+    console.sign_in()
+    start = start_step_up(console)
+    console.idp.available = False
+    done = finish_step_up(console, start)
+    assert done.headers["location"] == RETURN + "?stepup=idp_unavailable"
+
+
+def test_a_step_up_whose_session_ended_in_between_is_a_state_error(console: Console) -> None:
+    console.sign_in()
+    start = start_step_up(console)
+    console.services.sessions.delete(console.stored().id)
+    done = finish_step_up(console, start)
+    assert location_error(done) == "state_invalid"
+
+
+def test_a_step_up_state_works_once_and_only_for_the_browser_that_started_it(console: Console) -> None:
+    console.sign_in()
+    start = start_step_up(console)
+    callback = console.idp.authorize(start.headers["location"], auth_time=int(console.clock()))
+    console.client.cookies.delete(LOGIN_COOKIE)  # another browser: no login cookie
+    assert location_error(console.client.get("/auth/callback", params=callback, follow_redirects=False)) == "state_invalid"
+    again = start_step_up(console)
+    first = finish_step_up(console, again)
+    assert first.headers["location"].endswith("stepup=ok")
+    replay = console.client.get("/auth/callback", params=console.idp.authorize(again.headers["location"], auth_time=int(console.clock())), follow_redirects=False)
+    assert location_error(replay) == "state_invalid"  # the state was used up
+
+
+def test_step_up_is_not_found_when_it_is_off(idp: FakeIdp, clock: FakeClock, static_dir: Path) -> None:
+    with build(idp, clock, static_dir, settings=settings_for(idp, static_dir, step_up={"enabled": False})) as console:
+        console.sign_in()
+        assert start_step_up(console).status_code == 404
+
+
+def test_step_up_starts_share_the_sign_in_rate_limit(console: Console) -> None:
+    console.sign_in()
+    codes = [start_step_up(console).status_code for _ in range(LOGIN_BURST + 3)]
+    assert codes[0] == 302 and codes[-1] == 429
+    assert console.client.get("/auth/step-up", follow_redirects=False).headers.get("retry-after") is not None
+
+
+def test_the_step_up_redirects_never_carry_the_code_state_or_a_token(console: Console) -> None:
+    console.sign_in()
+    start = start_step_up(console)
+    done = finish_step_up(console, start)
+    stored = console.stored()
+    for secret in (stored.access_token, stored.refresh_token, stored.id_token, stored.csrf_token, stored.id):
+        assert secret and secret not in done.headers["location"] and secret not in str(done.headers)
+    assert "code=" not in done.headers["location"] and "state=" not in done.headers["location"]
+
+
+def test_the_step_up_results_are_the_codes_the_spa_knows() -> None:
+    assert STEP_UP_RESULTS == ("ok", "step_up_failed", "idp_unavailable", "login_cancelled", "access_denied")

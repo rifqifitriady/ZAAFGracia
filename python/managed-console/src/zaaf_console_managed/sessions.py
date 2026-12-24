@@ -179,6 +179,9 @@ class LoginState:
     binder: str = field(repr=False)  # the value of the login cookie that ties this state to one browser
     return_path: str
     created_at: float
+    # Set only for a step-up: the id of the session it renews. The Strict session cookie is not sent on the redirect
+    # back from the IdP, so the callback finds the session through this field. A credential: never in repr().
+    step_up_session: str | None = field(default=None, repr=False)
 
 
 class LoginStore:
@@ -188,7 +191,7 @@ class LoginStore:
         self._clock = clock
         self._pending: dict[str, LoginState] = {}
 
-    def create(self, return_path: str | None) -> LoginState:
+    def create(self, return_path: str | None, step_up_session: str | None = None) -> LoginState:
         now = self._clock()
         for stale in [k for k, v in self._pending.items() if now - v.created_at >= LOGIN_TTL_SECONDS]:
             del self._pending[stale]
@@ -197,7 +200,7 @@ class LoginStore:
         login = LoginState(
             state=secrets.token_urlsafe(SECRET_BYTES), nonce=secrets.token_urlsafe(SECRET_BYTES),
             verifier=secrets.token_urlsafe(VERIFIER_BYTES), binder=secrets.token_urlsafe(SECRET_BYTES),
-            return_path=safe_return_path(return_path), created_at=now,
+            return_path=safe_return_path(return_path), created_at=now, step_up_session=step_up_session,
         )
         self._pending[login.state] = login
         return login

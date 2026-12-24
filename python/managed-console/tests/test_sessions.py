@@ -611,3 +611,12 @@ def test_step_up_fresh_fails_closed_when_the_clock_stepped_back_far(clock: FakeC
     assert session.step_up_fresh(clock() - 3600, 600) is False
     assert session.step_up_fresh(clock() + 600, 600) is True
     assert session.step_up_fresh(clock() + 601, 600) is False
+
+
+def test_a_step_up_login_remembers_the_session_it_belongs_to(clock: FakeClock) -> None:
+    logins = LoginStore(clock)
+    assert logins.create("/x").step_up_session is None
+    pending = logins.create("/x", step_up_session="session-id")
+    assert pending.step_up_session == "session-id"
+    assert "session-id" not in repr(pending)  # a credential: never in a log line
+    assert logins.take(pending.state) == pending
