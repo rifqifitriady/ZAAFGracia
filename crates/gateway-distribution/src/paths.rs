@@ -2,9 +2,9 @@
 //! paths a snapshot names must lie inside a root the bootstrap declares,
 //! first as written (`.` and `..` resolved without touching the disk), then,
 //! when the file exists, after resolving symlinks. The node identity files,
-//! the bootstrap file and the cache directory are refused even inside a
-//! root. A path that does not exist passes here and fails later with its
-//! prepare code. Messages never name the path.
+//! the bootstrap file, the node's admin socket and the cache directory are
+//! refused even inside a root. A path that does not exist passes here and
+//! fails later with its prepare code. Messages never name the path.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -94,8 +94,10 @@ impl PathPolicy {
         }
     }
 
-    /// The bootstrap's roots; the identity files, the bootstrap file and
-    /// the cache directory are denied.
+    /// The bootstrap's roots; the identity files, the bootstrap file, the
+    /// node's own admin socket and the cache directory are denied. The admin
+    /// socket is denied because the bootstrap owns it: a snapshot that names it
+    /// as a plugin server socket would make the node call its own admin API.
     pub fn for_bootstrap(bootstrap: &Bootstrap) -> Self {
         Self::new(
             bootstrap.allowed_roots.clone(),
@@ -104,6 +106,7 @@ impl PathPolicy {
                 &bootstrap.private_key_file,
                 &bootstrap.ca_file,
                 &bootstrap.path,
+                &bootstrap.admin_socket,
             ],
             &[&bootstrap.cache.directory],
         )
@@ -312,6 +315,37 @@ mod tests {
         ]);
         assert_eq!(problems.len(), 1);
         assert_eq!(problems[0].pointer, "/spec/b");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn the_nodes_own_admin_socket_is_refused_inside_an_allowed_root() {
+        let base = dir("admin");
+        let document = serde_json::json!({
+            "apiVersion": "gateway.example.org/v1alpha1",
+            "kind": "ManagedBootstrap",
+            "control_plane": { "endpoint": "https://cp.example:8471" },
+            "identity": {
+                "certificate_file": base.join("node.crt"),
+                "private_key_file": base.join("node.key"),
+                "ca_file": base.join("ca.pem")
+            },
+            "admin": { "socket_path": base.join("admin.sock") },
+            "telemetry": { "metrics_address": "127.0.0.1:9090" },
+            "files": { "allowed_roots": [&base] }
+        });
+        let Ok(bootstrap) = crate::bootstrap::parse(
+            &serde_json::to_vec(&document).unwrap(),
+            base.join("bootstrap.json"),
+        ) else {
+            panic!("the bootstrap document must parse");
+        };
+        let policy = PathPolicy::for_bootstrap(&bootstrap);
+        assert_eq!(
+            code(&policy, &base.join("admin.sock")),
+            Some(PATH_NOT_ALLOWED)
+        );
+        assert_eq!(code(&policy, &base.join("plugins.sock")), None);
         std::fs::remove_dir_all(base).unwrap();
     }
 }

@@ -159,13 +159,13 @@ def test_nacks_keep_the_old_config_and_show_their_pointer(
     assert upstream(port) == "echo-a"
 
 
-def test_a_managed_snapshot_with_plugin_servers_is_refused_until_the_managed_profile_exists(
+def test_a_managed_snapshot_naming_a_plugin_socket_outside_the_allowed_roots_is_refused(
     cp: ControlPlane, start_node: Callable[..., ManagedNode], echo: Any
 ) -> None:
-    """C4b keeps managed nodes off plugin servers (the managed `allowed_roots`
-    check for `socket_path` arrives with C4d): the node lists `python_plugins`,
-    so the control plane distributes the document, and the node answers with a
-    permanent NACK at `/spec/plugin_servers`."""
+    """C4d: a managed node accepts plugin servers, but only a socket inside `files.allowed_roots`
+    (the default root is the bootstrap file's directory, which does not hold `/run/gateway-plugin`).
+    The node lists `python_plugins`, so the control plane distributes the document, and the node
+    answers with a permanent NACK at the socket's pointer without calling the socket."""
     set_id = enrolled(cp, "edge-1")
     node = start_node()
     port = free_port()
@@ -174,7 +174,8 @@ def test_a_managed_snapshot_with_plugin_servers_is_refused_until_the_managed_pro
     cp.publish(set_id, config)
     wait_for(lambda: (cp.node(set_id, "edge-1")["last_result"] or {}).get("status") == "nack", 15, "the NACK")
     error = cp.node(set_id, "edge-1")["last_result"]["errors"][0]
-    assert (error["code"], error["pointer"]) == ("PLUGIN_MANAGED_UNSUPPORTED", "/spec/plugin_servers")
+    assert (error["code"], error["pointer"]) == ("PATH_NOT_ALLOWED", "/spec/plugin_servers/0/socket_path")
+    assert "/run/gateway-plugin" not in json.dumps(cp.node(set_id, "edge-1")["last_result"])
     assert node.proc.poll() is None
     # The node keeps waiting for a usable snapshot.
     assert node.request("GET", "/health/ready")[1]["reasons"] == ["no_snapshot"]

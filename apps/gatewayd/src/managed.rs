@@ -335,11 +335,6 @@ fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
     );
 }
 
-/// A managed node refuses plugin servers until C4d confines their
-/// `socket_path` to `files.allowed_roots` (C4 spec §12, D9 B). Permanent: the
-/// distributor halts the rollout instead of retrying.
-pub(crate) const PLUGIN_MANAGED_UNSUPPORTED: &str = "PLUGIN_MANAGED_UNSUPPORTED";
-
 /// Compiles snapshot bytes like a configuration file, then confines the
 /// node-local paths it names to `files.allowed_roots` (C3 spec §10.8). The
 /// bootstrap owns the admin socket and metrics address: different snapshot
@@ -347,14 +342,8 @@ pub(crate) const PLUGIN_MANAGED_UNSUPPORTED: &str = "PLUGIN_MANAGED_UNSUPPORTED"
 /// spec §3.5).
 fn load_snapshot(bootstrap: &Bootstrap, bytes: &[u8]) -> Result<Loaded, Vec<Problem>> {
     let (config, sha256) = config_file::compile_bytes(bytes).map_err(|error| error.problems)?;
-    // First, cached or later: every snapshot comes through here.
-    if !config.plugin_servers.is_empty() {
-        return Err(vec![Problem::new(
-            PLUGIN_MANAGED_UNSUPPORTED,
-            "/spec/plugin_servers",
-            "plugin servers are not supported in managed mode yet",
-        )]);
-    }
+    // First, cached or later: every snapshot comes through here, so the plugin
+    // server sockets are confined for all of them (C4 spec §12, D9).
     let refused =
         PathPolicy::for_bootstrap(bootstrap).check_all(&snapshot_paths(bootstrap, &config));
     if !refused.is_empty() {
@@ -373,7 +362,8 @@ fn load_snapshot(bootstrap: &Bootstrap, bytes: &[u8]) -> Result<Loaded, Vec<Prob
 /// The node-local paths a snapshot names, absolute, with their pointers:
 /// `plugin_root` resolves against the bootstrap directory (as the runtime
 /// resolves it in managed mode), TLS files against the working directory
-/// (as `listener_tls` and the upstream CA bundle open them).
+/// (as `listener_tls` and the upstream CA bundle open them), and a plugin
+/// server's `socket_path` is absolute by schema, so it is taken as written.
 fn snapshot_paths(bootstrap: &Bootstrap, config: &CompiledConfig) -> Vec<(String, PathBuf)> {
     let spec = &config.native.spec;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -400,6 +390,12 @@ fn snapshot_paths(bootstrap: &Bootstrap, config: &CompiledConfig) -> Vec<(String
         if let Some(ca_file) = &backend.tls.ca_file {
             paths.push((format!("/spec/backends/{i}/tls/ca_file"), cwd.join(ca_file)));
         }
+    }
+    for (i, server) in spec.plugin_servers.iter().enumerate() {
+        paths.push((
+            format!("/spec/plugin_servers/{i}/socket_path"),
+            PathBuf::from(&server.socket_path),
+        ));
     }
     paths
 }
@@ -903,8 +899,8 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Instant;
 
-    fn bootstrap() -> Bootstrap {
-        let doc = json!({
+    fn bootstrap_document() -> serde_json::Value {
+        json!({
             "apiVersion": "gateway.example.org/v1alpha1",
             "kind": "ManagedBootstrap",
             "control_plane": { "endpoint": "https://127.0.0.1:8471" },
@@ -915,12 +911,28 @@ mod tests {
             },
             "admin": { "socket_path": "/run/gateway/admin.sock" },
             "telemetry": { "metrics_address": "127.0.0.1:9090" }
-        });
+        })
+    }
+
+    fn parse_bootstrap(doc: serde_json::Value) -> Bootstrap {
         parse(
             &serde_json::to_vec(&doc).unwrap(),
             PathBuf::from("/etc/gateway/b.json"),
         )
         .unwrap()
+    }
+
+    /// The default bootstrap: no `files`, so the only root is its directory, `/etc/gateway`.
+    fn bootstrap() -> Bootstrap {
+        parse_bootstrap(bootstrap_document())
+    }
+
+    /// The same bootstrap with `files.allowed_roots` written out. `parse` does not
+    /// look at the disk, so the roots need not exist.
+    fn bootstrap_with_roots(roots: &[&str]) -> Bootstrap {
+        let mut doc = bootstrap_document();
+        doc["files"] = json!({ "allowed_roots": roots });
+        parse_bootstrap(doc)
     }
 
     #[test]
@@ -986,58 +998,108 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_first_snapshot_with_plugin_servers_is_nacked_permanently_and_keeps_waiting() {
-        let (apply, _tx, rx) = first_apply();
-        let applier = apply_on_thread(
-            &apply,
-            include_bytes!("../../../examples/standalone/gateway-python.json").to_vec(),
-        );
-        // The refusal is immediate. Were it removed, the apply would try to
-        // connect and then block, so wait with a limit: a regression fails
-        // here instead of hanging the test run.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !applier.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+    /// A minimal snapshot that names one plugin server and binds nothing to it
+    /// (an unbound server is only the `NOT_ENFORCED` warning).
+    fn with_plugin_socket(socket: &'static str) -> impl FnOnce(&mut serde_json::Value) {
+        move |doc| {
+            doc["spec"]["plugin_servers"] = json!([{ "id": "enrich", "socket_path": socket }]);
         }
-        assert!(
-            applier.is_finished(),
-            "the apply did not return: plugin servers were not refused"
-        );
-        let ApplyOutcome::Rejected(errors) = applier.join().unwrap() else {
-            panic!("a snapshot with plugin servers must be NACKed")
-        };
-        let seen: Vec<(&str, &str)> = errors
+    }
+
+    fn seen(problems: &[Problem]) -> Vec<(&str, &str)> {
+        problems
             .iter()
-            .map(|e| (e.code.as_str(), e.pointer.as_str()))
-            .collect();
-        // Permanent: it is not one of RELOAD_BUSY, PREPARE_TIMEOUT, NOT_READY.
+            .map(|p| (p.code, p.pointer.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_plugin_socket_inside_an_allowed_root_is_accepted() {
+        let b = bootstrap_with_roots(&["/run/gateway-plugin"]);
+        let loaded = load_snapshot(
+            &b,
+            &minimal(with_plugin_socket("/run/gateway-plugin/enrich.sock")),
+        );
+        assert!(loaded.is_ok(), "{:?}", loaded.err());
+    }
+
+    #[test]
+    fn a_plugin_socket_outside_the_allowed_roots_is_refused_with_its_pointer_and_without_its_path()
+    {
+        // The default root is /etc/gateway; the socket directory is not in it.
+        let Err(problems) = load_snapshot(
+            &bootstrap(),
+            &minimal(with_plugin_socket("/run/gateway-plugin/enrich.sock")),
+        ) else {
+            panic!("a socket outside every root must be refused")
+        };
         assert_eq!(
-            seen,
-            [("PLUGIN_MANAGED_UNSUPPORTED", "/spec/plugin_servers")]
+            seen(&problems),
+            [("PATH_NOT_ALLOWED", "/spec/plugin_servers/0/socket_path")]
         );
         assert!(
-            rx.try_recv().is_err(),
-            "nothing was handed over for a refused snapshot"
-        );
-        assert!(
-            apply.first.lock().unwrap().is_some(),
-            "still waiting for a first snapshot"
+            problems
+                .iter()
+                .all(|p| !p.message.contains("gateway-plugin")),
+            "a message must not name the path: {problems:?}"
         );
     }
 
     #[test]
-    fn the_managed_refusal_is_permanent_so_the_distributor_does_not_retry_it() {
-        // `TEMPORARY` is the set the node's startup wait and the distributor
-        // retry; a refusal that no retry can change must stay out of it.
-        assert!(
-            !gateway_distribution::client::TEMPORARY.contains(&PLUGIN_MANAGED_UNSUPPORTED),
-            "PLUGIN_MANAGED_UNSUPPORTED must not be a temporary NACK code"
+    fn a_dot_dot_path_cannot_climb_out_of_a_plugin_socket_root() {
+        let b = bootstrap_with_roots(&["/run/gateway-plugin"]);
+        let Err(problems) = load_snapshot(
+            &b,
+            &minimal(with_plugin_socket(
+                "/run/gateway-plugin/../gateway/other.sock",
+            )),
+        ) else {
+            panic!("a path that leaves the root after `..` must be refused")
+        };
+        assert_eq!(
+            seen(&problems),
+            [("PATH_NOT_ALLOWED", "/spec/plugin_servers/0/socket_path")]
         );
     }
 
     #[test]
-    fn an_empty_plugin_servers_list_is_not_a_managed_refusal() {
+    fn each_plugin_server_is_checked_with_its_own_index() {
+        let b = bootstrap_with_roots(&["/run/gateway-plugin"]);
+        let bytes = minimal(|doc| {
+            doc["spec"]["plugin_servers"] = json!([
+                { "id": "a", "socket_path": "/run/gateway-plugin/a.sock" },
+                { "id": "b", "socket_path": "/tmp/b.sock" },
+            ]);
+        });
+        let problems = load_snapshot(&b, &bytes).err().unwrap();
+        assert_eq!(
+            seen(&problems),
+            [("PATH_NOT_ALLOWED", "/spec/plugin_servers/1/socket_path")]
+        );
+    }
+
+    #[test]
+    fn the_nodes_own_admin_socket_is_never_a_plugin_socket() {
+        // The bootstrap owns the admin socket. A snapshot that gives its own admin
+        // path a different value is ignored with a warning, so the compiler's
+        // ADDRESS_CONFLICT check (plugin socket against the snapshot's admin path)
+        // does not see a clash with the node's real admin socket. The path policy
+        // does, even though `/run` is an allowed root here.
+        let b = bootstrap_with_roots(&["/run"]);
+        let bytes = minimal(|doc| {
+            doc["spec"]["admin"]["socket_path"] = json!("/run/elsewhere/admin.sock");
+            doc["spec"]["plugin_servers"] =
+                json!([{ "id": "enrich", "socket_path": "/run/gateway/admin.sock" }]);
+        });
+        let problems = load_snapshot(&b, &bytes).err().unwrap();
+        assert_eq!(
+            seen(&problems),
+            [("PATH_NOT_ALLOWED", "/spec/plugin_servers/0/socket_path")]
+        );
+    }
+
+    #[test]
+    fn an_empty_plugin_servers_list_loads_like_no_list() {
         let bootstrap = bootstrap();
         let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../../examples/standalone/gateway-minimal.json"
@@ -1049,18 +1111,75 @@ mod tests {
     }
 
     #[test]
-    fn the_managed_refusal_comes_from_the_load_every_snapshot_goes_through() {
-        // The first snapshot, the offline cache and every later snapshot are
-        // all compiled by `load_snapshot`, so one test of it covers them. The
-        // refusal sits before the path policy, which does not name a plugin
-        // server socket yet (C4d adds it), so its order is not observable.
+    fn the_python_example_is_confined_by_the_same_load_every_snapshot_goes_through() {
+        // The first snapshot, the offline cache and every later snapshot are all
+        // compiled by `load_snapshot`, so one test of it covers them. The example
+        // names the socket `/run/gateway-plugin/enrich.sock` and its TLS files
+        // (see `gateway-python.json`); with the default root all of them are outside.
         let python = include_bytes!("../../../examples/standalone/gateway-python.json");
         let problems = load_snapshot(&bootstrap(), python).err().unwrap();
-        let seen: Vec<(&str, &str)> = problems
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.pointer == "/spec/plugin_servers/0/socket_path"
+                    && p.code == "PATH_NOT_ALLOWED"),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn the_confinement_codes_are_permanent_so_the_distributor_does_not_retry_them() {
+        // `TEMPORARY` is the set the node's startup wait and the distributor retry.
+        // A refusal that no retry can change must stay out of it, otherwise a
+        // canary would wait for a plugin server that is not coming.
+        for code in [
+            "PATH_NOT_ALLOWED",
+            gateway_runtime::PLUGIN_UNAVAILABLE,
+            gateway_runtime::PLUGIN_INVALID,
+        ] {
+            assert!(
+                !gateway_distribution::client::TEMPORARY.contains(&code),
+                "{code} must not be a temporary NACK code"
+            );
+        }
+    }
+
+    #[test]
+    fn a_first_snapshot_whose_plugin_socket_is_outside_the_roots_is_nacked_and_keeps_waiting() {
+        let (apply, _tx, rx) = first_apply();
+        let applier = apply_on_thread(
+            &apply,
+            minimal(with_plugin_socket("/run/gateway-plugin/enrich.sock")),
+        );
+        // The refusal is immediate. Were it missing, the apply would try to connect to
+        // the socket, so wait with a limit: a regression fails here instead of hanging.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !applier.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            applier.is_finished(),
+            "the apply did not return: the socket path was not confined"
+        );
+        let ApplyOutcome::Rejected(errors) = applier.join().unwrap() else {
+            panic!("a socket outside the allowed roots must be NACKed")
+        };
+        let seen: Vec<(&str, &str)> = errors
             .iter()
-            .map(|p| (p.code, p.pointer.as_str()))
+            .map(|e| (e.code.as_str(), e.pointer.as_str()))
             .collect();
-        assert_eq!(seen, [(PLUGIN_MANAGED_UNSUPPORTED, "/spec/plugin_servers")]);
+        assert_eq!(
+            seen,
+            [("PATH_NOT_ALLOWED", "/spec/plugin_servers/0/socket_path")]
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing was handed over for a refused snapshot"
+        );
+        assert!(
+            apply.first.lock().unwrap().is_some(),
+            "still waiting for a first snapshot"
+        );
     }
 
     fn verified(payload: &[u8]) -> VerifiedSnapshot {
