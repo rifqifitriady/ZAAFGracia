@@ -322,7 +322,7 @@ def test_a_publisher_cannot_skip_the_canary_and_the_control_planes_403_is_shown(
     assert denied.status_code == 403 and denied.json()["code"] == "forbidden" and denied.json()["required_role"] == "admin"
     assert pub.get(f"/api/managed/sets/{set_id}").json()["generation"] == 0
     explicit = send(pub, "POST", f"/sets/{set_id}/publish", body={"draft_version": version, "rollout": {"mode": "canary"}}, if_match='"0"')
-    assert explicit.status_code == 201 and explicit.json()["rollout"]["mode"] in ("canary", "immediate")  # no canary node registered: promoted at once
+    assert explicit.status_code == 201 and explicit.json()["rollout"]["mode"] == "immediate" and explicit.json()["rollout"]["state"] == "promoted"  # no canary node registered: promoted at once
 
 
 # --- every dangerous call after one real step-up ---------------------------------------------------------
