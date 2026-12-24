@@ -262,7 +262,7 @@ test.describe('publishing from the console', () => {
     await page.getByRole('button', { name: 'Compare with the draft' }).click();
     await expect(page.getByRole('region', { name: 'Routes' }).getByText('"older.example"')).toBeVisible();
     await checkPage(page, 'revision-compare', testInfo);
-    await page.getByRole('button', { name: 'Use generation 4 as the draft' }).click();
+    await page.getByRole('button', { name: 'Use as draft: generation 4' }).click();
     const replace = page.getByRole('alertdialog');
     await expect(replace.getByRole('button', { name: 'Replace the draft' })).toBeVisible();
     await checkPage(page, 'revision-use-as-draft-dialog', testInfo);

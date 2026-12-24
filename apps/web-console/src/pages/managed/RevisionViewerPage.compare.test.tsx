@@ -46,12 +46,12 @@ describe('Revision page: compare with the draft', () => {
     open('viewer');
     await screen.findByRole('heading', { name: 'Revision 4' });
     expect(screen.queryByRole('button', { name: 'Compare with the draft' })).toBeNull();
-    expect(screen.queryByRole('button', { name: /as the draft/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Use as draft/ })).toBeNull();
   });
 
   it('offers the editor the same replace action on the page of a revision', async () => {
     open('editor');
-    expect(await screen.findByRole('button', { name: 'Use generation 4 as the draft' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Use as draft: generation 4' })).toBeInTheDocument();
   });
 
   it('masks secret values in the comparison exactly as the review does', async () => {
@@ -91,6 +91,6 @@ describe('Revision page: compare with the draft', () => {
     expect(await screen.findByText('The draft could not be read.')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Revision 4' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Compare with the draft' })).toBeNull();
-    expect(screen.queryByRole('button', { name: /as the draft/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Use as draft/ })).toBeNull();
   });
 });

@@ -27,18 +27,18 @@ function mount(over: Partial<ManagedApi> = {}, role: 'viewer' | 'editor' = 'edit
   return { api, ...renderManaged('/sets/payments/configuration/revisions', api) };
 }
 
-const useButton = (generation: number) => screen.findByRole('button', { name: `Use generation ${generation} as the draft` });
+const useButton = (generation: number) => screen.findByRole('button', { name: `Use as draft: generation ${generation}` });
 
 describe('Revisions tab: use as draft', () => {
   it('gives an editor the action on every row, and a viewer a sentence that says why there is none', async () => {
     const view = mount({}, 'editor');
     expect(await useButton(5)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Use generation 4 as the draft' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Use as draft: generation 4' })).toBeInTheDocument();
     expect(screen.getByRole('columnheader', { name: 'Actions' })).toBeInTheDocument();
     view.unmount();
     mount({}, 'viewer');
     await screen.findByRole('table');
-    expect(screen.queryByRole('button', { name: /as the draft/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Use as draft/ })).toBeNull();
     expect(screen.queryByRole('columnheader', { name: 'Actions' })).toBeNull();
     expect(screen.getByText('Using a revision as the draft needs the editor role on this set.')).toBeInTheDocument();
   });
@@ -110,7 +110,7 @@ describe('Revisions tab: use as draft', () => {
     });
     expect(await screen.findByText('The draft could not be read.')).toBeInTheDocument();
     await screen.findByRole('table');
-    expect(screen.queryByRole('button', { name: /as the draft/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Use as draft/ })).toBeNull();
     expect(screen.queryByRole('columnheader', { name: 'Actions' })).toBeNull();
   });
 });

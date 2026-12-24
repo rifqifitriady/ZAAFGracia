@@ -188,7 +188,7 @@ export const publishStrings = {
   revisions: {
     actions: 'Actions',
     useAsDraft: 'Use as draft',
-    useAsDraftOf: (generation: string) => `Use generation ${generation} as the draft`,
+    useAsDraftOf: (generation: string) => `Use as draft: generation ${generation}`,
     needsEditor: 'Using a revision as the draft needs the editor role on this set.',
     dialogTitle: (generation: string) => `Use generation ${generation} as the draft?`,
     bodyClean: 'The draft already matches the current revision, so nothing of yours is lost. After the draft is replaced you can review it and publish it as a new revision.',
