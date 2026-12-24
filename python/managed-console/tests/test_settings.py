@@ -266,3 +266,21 @@ def test_a_certificate_without_a_key_is_exit_2(tmp_path: Path) -> None:
     cert_file, _ = make_cert(tmp_path)
     with pytest.raises(ConfigError):
         parse_settings(document(listen={"address": "127.0.0.1:8480", "tls_cert_file": str(cert_file)}))
+
+
+def test_step_up_defaults_and_values() -> None:
+    settings = parse_settings(document())
+    assert (settings.step_up.enabled, settings.step_up.window_seconds) == (True, 600)
+    custom = parse_settings(document(step_up={"enabled": False, "window_seconds": 120}))
+    assert (custom.step_up.enabled, custom.step_up.window_seconds) == (False, 120)
+    partial = parse_settings(document(step_up={"window_seconds": 3600}))
+    assert (partial.step_up.enabled, partial.step_up.window_seconds) == (True, 3600)
+
+
+@pytest.mark.parametrize("value", [
+    {"enabled": "yes"}, {"enabled": 1}, {"enabled": None}, {"window_seconds": 59}, {"window_seconds": 3601},
+    {"window_seconds": True}, {"window_seconds": 60.5}, {"window_seconds": "600"}, {"unknown": 1}, "x", [], 7,
+])
+def test_step_up_refuses_a_wrong_section(value: Any) -> None:
+    with pytest.raises(ConfigError):
+        parse_settings(document(step_up=value))

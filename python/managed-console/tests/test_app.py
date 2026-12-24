@@ -986,3 +986,18 @@ def test_no_secret_value_reaches_a_log_a_response_or_a_problem(idp: FakeIdp, clo
                 assert all(value not in text for text in seen), f"{value[:12]} reached a response"
         assert json.loads(logs.strip().splitlines()[0])["event"] == "request"
         assert all(json.loads(line)["event"] for line in logs.strip().splitlines())
+
+
+def test_step_up_until_follows_the_configured_window(idp: FakeIdp, clock: FakeClock, static_dir: Path) -> None:
+    settings = settings_for(idp, static_dir, step_up={"window_seconds": 120})
+    with build(idp, clock, static_dir, settings=settings) as console:
+        console.sign_in()
+        assert console.session()["step_up_until"] == "2023-11-14T22:15:20Z"  # sign-in plus 120 s
+
+
+def test_step_up_until_is_the_absolute_end_when_step_up_is_off(idp: FakeIdp, clock: FakeClock, static_dir: Path) -> None:
+    settings = settings_for(idp, static_dir, step_up={"enabled": False})
+    with build(idp, clock, static_dir, settings=settings) as console:
+        console.sign_in()
+        info = console.session()
+        assert info["step_up_until"] == info["expires_at"]  # the SPA never asks for a step-up the server would not ask for

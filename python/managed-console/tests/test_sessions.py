@@ -589,3 +589,15 @@ def test_return_path_never_leads_a_browser_off_the_origin_or_into_the_api() -> N
                 path = unquote(target.path).lower()
                 assert path != "/api" and not path.startswith("/api/"), value
     assert checked > 100_000 and accepted > 100  # the oracle really looked at accepted values
+
+
+def test_a_new_session_is_stepped_up_at_sign_in(clock: FakeClock) -> None:
+    session = store(clock).create(IDENTITY, tokens(clock))
+    assert session.stepped_up_at == session.authenticated_at == clock()
+
+
+def test_step_up_fresh_counts_the_window_inclusively(clock: FakeClock) -> None:
+    session = store(clock).create(IDENTITY, tokens(clock))
+    assert session.step_up_fresh(clock() + 600, 600) is True
+    assert session.step_up_fresh(clock() + 601, 600) is False
+    assert session.step_up_fresh(clock() - 5, 600) is True  # a clock that stepped back is not "stale"

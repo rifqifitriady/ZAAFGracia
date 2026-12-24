@@ -41,7 +41,7 @@ class Session:
     csrf_token: str = field(repr=False)
     created_at: float
     last_seen: float
-    # Sign-in time. Dangerous actions (U3m-c) need a sign-in or step-up within the last 10 minutes.
+    # Sign-in time. See `stepped_up_at` for the clock that dangerous actions check.
     authenticated_at: float
     access_token: str = field(repr=False)
     refresh_token: str | None = field(repr=False)
@@ -49,6 +49,12 @@ class Session:
     access_expires_at: float = 0.0
     refresh_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     in_flight: int = 0
+    # The last sign-in or step-up. Dangerous actions need it to be within `step_up.window_seconds` (spec D5).
+    stepped_up_at: float = 0.0
+
+    def step_up_fresh(self, now: float, window: int) -> bool:
+        """True while the last sign-in or step-up is at most `window` seconds old (a clock that stepped back counts as fresh)."""
+        return now - self.stepped_up_at <= window
 
     def apply(self, tokens: Tokens) -> None:
         """Takes the tokens of a refresh. The ID token is not touched: the only one kept is the one
@@ -83,6 +89,7 @@ class SessionStore:
         session = Session(
             id=secrets.token_urlsafe(SECRET_BYTES), subject=identity.subject, display=identity.display,
             csrf_token=secrets.token_urlsafe(SECRET_BYTES), created_at=now, last_seen=now, authenticated_at=now,
+            stepped_up_at=now,
             access_token=tokens.access_token, refresh_token=tokens.refresh_token, id_token=tokens.id_token,
             access_expires_at=tokens.access_expires_at,
         )

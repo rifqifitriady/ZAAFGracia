@@ -33,8 +33,6 @@ from zaaf_console_managed.static import mount_static
 
 LOGIN_URL = "/auth/login"
 LOGIN_COOKIE_SECONDS = 600
-# U3m-c turns this into `step_up.window_seconds`; until then it is only reported.
-STEP_UP_WINDOW_SECONDS = 600
 # Every method the route layer takes: the allow-list answers 404 for the ones it does not list, so the
 # framework's own 405 never describes what exists under /api/managed. OPTIONS never gets this far (the
 # security middleware refuses it) and CONNECT is an absolute-form target, which it refuses too.
@@ -211,7 +209,9 @@ def create_app(
             "csrf_token": session.csrf_token,
             "expires_at": _iso(absolute_end),
             "idle_expires_at": _iso(min(session.last_seen + settings.session.idle_seconds, absolute_end)),
-            "step_up_until": _iso(session.authenticated_at + STEP_UP_WINDOW_SECONDS),
+            "step_up_until": _iso(
+                session.stepped_up_at + settings.step_up.window_seconds if settings.step_up.enabled else absolute_end
+            ),
         }
 
     @app.post("/api/auth/logout", include_in_schema=False)
