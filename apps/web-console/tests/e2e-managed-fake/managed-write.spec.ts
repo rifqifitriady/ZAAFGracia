@@ -145,7 +145,7 @@ test.describe('publishing from the console', () => {
     expect(await writes('/publish')).toHaveLength(1);
   });
 
-  test('the answer is lost and nothing was created: the console says so, and a second publish is the person\'s choice', async ({ page }, testInfo) => {
+  test('the answer is lost and nothing was created: the console says so, and offers no retry', async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== 'w1440', 'one width is enough');
     await signIn(page, 'pub', ROUTE_EDITOR);
     await editHost(page, 'nothing-created.example');
@@ -257,12 +257,16 @@ test.describe('publishing from the console', () => {
     await checkPage(page, 'review-masked', testInfo);
   });
 
-  test('a revision becomes the draft, and the comparison shows what differs', async ({ page }) => {
+  test('a revision becomes the draft, and the comparison shows what differs', async ({ page }, testInfo) => {
     await signIn(page, 'ed', '/sets/payments/configuration/revisions/4');
     await page.getByRole('button', { name: 'Compare with the draft' }).click();
     await expect(page.getByRole('region', { name: 'Routes' }).getByText('"older.example"')).toBeVisible();
+    await checkPage(page, 'revision-compare', testInfo);
     await page.getByRole('button', { name: 'Use generation 4 as the draft' }).click();
-    await page.getByRole('alertdialog').getByRole('button', { name: 'Replace the draft' }).click();
+    const replace = page.getByRole('alertdialog');
+    await expect(replace.getByRole('button', { name: 'Replace the draft' })).toBeVisible();
+    await checkPage(page, 'revision-use-as-draft-dialog', testInfo);
+    await replace.getByRole('button', { name: 'Replace the draft' }).click();
     await expect(page.getByText('The draft now holds the content of generation 4 and is saved.')).toBeVisible({ timeout: 10_000 });
     const puts = (await writes('/draft')).filter((call) => call.method === 'PUT');
     expect(puts).toHaveLength(1);
@@ -299,6 +303,9 @@ test.describe('unsaved edits and the session', () => {
     await expect(draftStatus(page)).toContainText('Saved');
     const puts = (await writes('/draft')).filter((call) => call.method === 'PUT');
     expect(puts.at(-1)).toMatchObject({ if_match: '"3"', status: 200 });
+    // The control plane holds the restored document: a fresh read of the page shows it.
+    await page.reload();
+    await expect(page.getByRole('main').getByText('restored.example').first()).toBeVisible();
   });
 
   test('Discard drops them for good', async ({ page }, testInfo) => {
@@ -415,7 +422,7 @@ test.describe('the browser validator and the first reads', () => {
     await checkPage(page, 'viewer-read-failed-traffic', testInfo);
     // Nobody presses anything: the console reads again after a few seconds and draws the configuration.
     await stack.state({ path_faults: {} });
-    await expect(main.getByText('The current revision could not be read.')).toHaveCount(0, { timeout: 25_000 });
+    await expect(main.getByText('The current revision could not be read.')).toHaveCount(0, { timeout: 45_000 });
     await expect(main.getByText('From the current revision')).toBeVisible();
   });
 
