@@ -18,6 +18,7 @@ import ssl
 import threading
 import time
 from collections import Counter
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, unquote_plus, urlencode, urlsplit
@@ -76,6 +77,7 @@ class FakeIdp:
         self.fail_refresh = False
         self.rotate_refresh = True
         self.access_expires_in = 3600
+        self.auth_time_now: Callable[[], float] = time.time  # the "now" of a sign-in that names no `auth_time` (a test's fake clock)
         self.id_overrides: dict[str, Any] = {}  # claim -> value for the next ID tokens; None removes the claim
         self.id_header: dict[str, Any] = {}
         self.access_claims: dict[str, Any] = {}
@@ -197,7 +199,7 @@ class FakeIdp:
         with self._lock:
             self._codes[code] = {
                 "challenge": query["code_challenge"], "nonce": query["nonce"], "redirect_uri": query["redirect_uri"], "sub": sub,
-                "auth_time": auth_time if auth_time is not None else int(time.time()), "claims": claims, "query": query,
+                "auth_time": auth_time if auth_time is not None else int(self.auth_time_now()), "claims": claims, "query": query,
             }
         return code
 

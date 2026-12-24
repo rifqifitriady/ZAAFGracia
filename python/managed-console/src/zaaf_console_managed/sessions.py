@@ -81,8 +81,9 @@ class SessionStore:
             or now - session.last_seen >= self._settings.idle_seconds
         )
 
-    def create(self, identity: Identity, tokens: Tokens) -> Session:
-        """A new session with a new id (never a previous one: no fixation)."""
+    def create(self, identity: Identity, tokens: Tokens, *, stepped_up: bool = True) -> Session:
+        """A new session with a new id (never a previous one: no fixation). `stepped_up` says whether the sign-in
+        counts as a step-up; when it does not, the first dangerous action asks for one."""
         now = self._clock()
         for stale in [sid for sid, s in self._sessions.items() if self._expired(s, now)]:
             del self._sessions[stale]
@@ -94,7 +95,7 @@ class SessionStore:
         session = Session(
             id=secrets.token_urlsafe(SECRET_BYTES), subject=identity.subject, display=identity.display,
             csrf_token=secrets.token_urlsafe(SECRET_BYTES), created_at=now, last_seen=now, authenticated_at=now,
-            stepped_up_at=now,
+            stepped_up_at=now if stepped_up else 0.0,
             access_token=tokens.access_token, refresh_token=tokens.refresh_token, id_token=tokens.id_token,
             access_expires_at=tokens.access_expires_at,
         )

@@ -82,7 +82,7 @@ def test_session_and_csrf_secrets_come_from_the_csprng_with_256_bits(
 
 def test_sign_in_cannot_adopt_an_id_so_there_is_no_fixation(clock: FakeClock) -> None:
     # `create` has no way to be handed an identifier: the caller (the callback) cannot pass the cookie in.
-    assert list(inspect.signature(SessionStore.create).parameters) == ["self", "identity", "tokens"]
+    assert list(inspect.signature(SessionStore.create).parameters) == ["self", "identity", "tokens", "stepped_up"]
     sessions = store(clock)
     old = sessions.create(IDENTITY, tokens(clock))
     new = sessions.create(IDENTITY, tokens(clock))  # the same user signing in again
