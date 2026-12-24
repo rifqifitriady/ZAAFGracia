@@ -212,6 +212,17 @@
   gap: var(--space-3);
   margin-top: var(--space-4);
 }
+/* A button label is one line wherever it fits; on a narrow screen, or in wider letters than the machine of the author
+   draws, a long label wraps inside its pill instead of pushing the page sideways. */
+.actions > * {
+  max-width: 100%;
+  min-width: 0;
+  height: auto;
+  padding-block: var(--space-2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
 .notice {
   padding: var(--space-4);
   border-radius: var(--radius-control);

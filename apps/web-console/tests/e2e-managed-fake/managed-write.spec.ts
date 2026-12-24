@@ -20,6 +20,18 @@ async function openReview(page: Page) {
   await expect(page.getByRole('button', { name: 'Refresh the review' })).toBeVisible();
 }
 
+/**
+ * Another machine draws the same text wider (other fonts, other metrics); wider letters stand in for that. The sheet is a
+ * constructed one, because the Content-Security-Policy of the page refuses a style element added from outside.
+ */
+async function widerLetters(page: Page) {
+  await page.evaluate(() => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync('* { letter-spacing: 0.05em !important; }');
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  });
+}
+
 const writes = async (path: string) => (await stack.calls()).filter((call) => call.path.endsWith(path));
 
 test.describe('publishing from the console', () => {
@@ -496,5 +508,46 @@ test.describe('the browser validator and the first reads', () => {
     await page.getByRole('tab', { name: 'Rollouts' }).click();
     await expect(page.getByRole('table', { name: 'Rollouts, newest first' })).toBeVisible();
     await checkAccessible(page);
+  });
+
+  test('the review, the publish dialog, the result and the comparison stay inside a 360 px screen with wider letters', async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== 'w390', 'the narrowest project is enough for this check');
+    await page.setViewportSize({ width: 360, height: 740 });
+    await signIn(page, 'pub', ROUTE_EDITOR);
+    await editHost(page, 'narrow.example');
+    await widerLetters(page);
+    await openReview(page);
+    await page.getByRole('button', { name: 'Validate' }).first().click();
+    await expect(page.getByText('Valid', { exact: true })).toBeVisible();
+    await checkAccessible(page);
+    await page.getByRole('button', { name: 'Publish this draft' }).click();
+    const dialog = page.getByRole('alertdialog', { name: 'Publish generation 6' });
+    await expect(dialog.getByRole('button', { name: 'Publish', exact: true })).toBeEnabled();
+    await checkAccessible(page);
+    await dialog.getByRole('button', { name: 'Publish', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Published as generation 6' })).toBeVisible();
+    await checkAccessible(page);
+    await page.goto('/sets/payments/configuration/revisions/4');
+    await widerLetters(page);
+    await page.getByRole('button', { name: 'Compare with the draft' }).click();
+    await expect(page.getByRole('region', { name: 'Routes' })).toBeVisible();
+    await checkAccessible(page);
+    await page.getByRole('button', { name: 'Use as draft: generation 4' }).click();
+    await expect(page.getByRole('alertdialog').getByRole('button', { name: 'Replace the draft' })).toBeVisible();
+    await checkAccessible(page);
+  });
+
+  test('the choice of where a draft starts stays inside a 360 px screen, also with wider letters than this machine draws', async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== 'w390', 'the narrowest project is enough for this check');
+    await page.setViewportSize({ width: 360, height: 740 });
+    await stack.state({ drafts: { [PAYMENTS]: { version: 3, document: { apiVersion: 'gateway.example.org/v1alpha1', kind: 'GatewayConfig', spec: 'not an object' }, updated_by: 'ed-editor', updated_at: '2026-12-16T11:00:00Z' } } });
+    await signIn(page, 'ed', '/sets/payments/');
+    await expect(page.getByRole('heading', { name: 'The saved draft cannot be opened' })).toBeVisible();
+    await widerLetters(page);
+    await expect(page.getByRole('button', { name: /Start from the current revision/ })).toBeVisible();
+    await checkAccessible(page);
+    const box = await page.getByRole('button', { name: /Start from the current revision/ }).boundingBox();
+    expect(box!.x).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width, 'the whole button is inside the screen').toBeLessThanOrEqual(360);
   });
 });
