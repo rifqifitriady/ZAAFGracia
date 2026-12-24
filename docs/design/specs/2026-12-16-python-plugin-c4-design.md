@@ -351,7 +351,7 @@ Follows the plan's four checkboxes and the repo's conventions (unit tests beside
 
 **Managed (C4d).** With the C2 fake control plane: `python_plugins` required and a node lacking it shown incompatible; Python-only document does not require `lua_plugins`; canary NACK on missing plugin halts the rollout; `PATH_NOT_ALLOWED` for a socket outside `allowed_roots`; control-plane outage does not change plugin behaviour; staleness gate closed means no plugin call (fake records zero calls).
 
-**Verifiable only later.** Everything needing Linux (`SO_PEERCRED` semantics, systemd hardening, watchdog kill, `InaccessiblePaths`, `StartLimit`) runs on a Linux runner or lab VM, and CI is blocked by billing (local macOS runs cover logic only; peer credentials work on macOS but the unit tests do not). amd64/arm64 numbers for the profile, the 24-hour mixed soak with plugin failure (H1, plan checkbox at line 288), managed tests after C3b, Kubernetes sidecar packaging, and a real hostile-plugin review before any claim for untrusted plugins.
+**Verifiable only later.** Everything needing Linux (`SO_PEERCRED` semantics, systemd hardening, watchdog kill, `InaccessiblePaths`, `StartLimit`) runs on a Linux runner or lab VM, and the Linux workflow covers it once it has run (local macOS runs cover logic only; peer credentials work on macOS but the unit tests do not). amd64/arm64 numbers for the profile, the 24-hour mixed soak with plugin failure (H1, plan checkbox at line 288), managed tests after C3b, Kubernetes sidecar packaging, and a real hostile-plugin review before any claim for untrusted plugins.
 
 ## 16. End-to-end latency profile
 
@@ -417,7 +417,7 @@ After C4a nothing changes for users; after C4b the gateway can call a server; af
 | R7 | Noisy neighbour among routes sharing a server | Separate servers; per-server metrics |
 | R8 | An operator misuses a plugin-set header as authorization | T8/T9 documentation; the compiler forbids reject on fail-open bindings; hook runs after authentication |
 | R9 | Python dependency drift or CVEs (`grpcio`, `protobuf`) in a second runtime | Exact pins, lockfile, the same CI audit as the control plane; plugin server is optional |
-| R10 | Linux-only security properties are unverified while CI is blocked | §15 "only later"; run on a lab VM before release; no production claim from macOS runs |
+| R10 | Linux-only security properties are unverified until the Linux workflow has run | §15 "only later"; run on a lab VM before release; no production claim from macOS runs |
 | R11 | The access-log `plugin` value set grows | Documented additive change; consumers must ignore unknown values (as already required) |
 
 ## 20. Out of scope

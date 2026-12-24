@@ -230,7 +230,7 @@ location / {
   `Origin` equal to `public_origin`, and no `Sec-Fetch-Site: cross-site`. CORS is never enabled; `OPTIONS` is 405.
 - **Forwarding** is an allow-list (`zaaf_console_managed/forward.py`): validated path and query parameters, the
   user's own `Authorization`, the browser's `If-Match` and JSON body, no redirects, 4 MiB in and 8 MiB out,
-  timeouts, 6 calls in flight per session and 64 in total. Writes (set creation, `PUT` draft, validate, publish) have a 20-second deadline, are never retried, and a publish body that carries a `rollout` key is refused with 403 `step_up_required` until step-up exists (U3m-c). Everything else is 404.
+  timeouts, 6 calls in flight per session and 64 in total. Writes (set creation, `PUT` draft, validate, publish) have a 20-second deadline once the body has arrived (30 seconds at most), are never retried, and a publish body that carries any `rollout` key (even `null`) is refused with 403 `step_up_required` until step-up exists (U3m-c). Everything else is 404.
 - **Headers.** `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, HSTS on https,
   `Cache-Control: no-store` on `/api/*`, `/auth/*`, `/health/*` and the SPA shell, and the CSP
   `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self';
@@ -255,7 +255,7 @@ location / {
   the session.
 - **Other codes that mean wait.** 429 `console_busy` (`Retry-After`), 408 (the body did not arrive in 30 s),
   502 and 504 from the control plane, 503 from the control plane (`validator_busy` and others, passed through).
-- **A write is sent once.** The SPA sends `PUT draft`, validate and publish without retrying them. When a publish gets no answer, it reads the newest revisions twice, 3 seconds apart, and reports a new generation only when it is `expected + 1`, was published by the same user and carries the reviewed content hash. It sends the CSRF token of `GET /api/auth/session` with every write and never keeps it outside memory.
+- **A write is sent once.** The SPA sends `PUT draft`, validate and publish without retrying them. When a publish gets no answer, it reads the newest revisions twice, 3 seconds apart, and reports a new generation only when it is `expected + 1`, was published by the same user and carries the reviewed content hash. Two reads that find nothing mean "no new generation has appeared yet", not "none was created": the control plane can still commit a slow publish afterwards, so the person is told to check Revisions before publishing again (a second publish is refused with 412 `generation_conflict` if the first one landed). It sends the CSRF token of `GET /api/auth/session` with every write and never keeps it outside memory.
 - **The held draft.** When a session ends while the browser holds edits the control plane does not have, the SPA stores the draft in `sessionStorage` of that tab (8 hours at most) and offers it back after sign-in. The entry holds the configuration document only.
 
 ## Risks to know about

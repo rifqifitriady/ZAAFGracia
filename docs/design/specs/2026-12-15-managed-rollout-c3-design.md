@@ -639,7 +639,7 @@ The scope is too large for one plan: a migration, five new API surfaces, a distr
 C3b's node work can start in parallel with C3a against `fake_control_plane.py`; its real-control-plane staleness tests need C3a's revision limit, so C3b merges second. Between the two merges a set that turns on a limit shows every node `incompatible` (no `managed_staleness` yet), which is the safe outcome.
 
 **C3a definition-of-done notes (recorded at the C3a breakpoint, 2026-12-16).**
-- Verification of C3a is local: GitHub Actions is blocked by billing and nothing is pushed.
+- Verification of C3a is local (the suites named above).
 - The C3a end-to-end tests (`tests/integration/test_rollout.py`) use fake canary nodes only; a real `gatewayd` is always a default node. A real `gatewayd` as canary (its real missing-`ca_file` NACK, `RESTART_REQUIRED`, a SIGHUP reload) is not covered end to end.
 - C3b owns the health endpoint and its test assertions, `snapshot_stale`, the cache-directory check (§16.5), `test_cp_outage.py`, `test_secret_bootstrap.py` and the nightly workflow.
 - The exclusion of `managed_staleness` in `tests/integration/test_distribution.py` (the `set(NAMES) - {"managed_staleness"}` assertion, near line 231) was removed in C3b Task 15, once `gatewayd` lists the capability.

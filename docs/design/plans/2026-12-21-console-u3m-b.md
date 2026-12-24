@@ -1,6 +1,6 @@
 # Console U3-managed, part b (U3m-b): draft, validate, diff and publish in the managed console — Implementation Plan
 
-**How to use this plan:** do the tasks in order, one at a time, and have each task reviewed before the next one starts. Every task is written test first: add the failing test, see it fail, write the code, see it pass, then commit. A local commit is the unit of done; nothing is pushed by this plan.
+**About this plan:** these are the design notes of U3m-b as they were written, kept as the record of the order of the work and of the decisions. Each task was written test first.
 
 **Goal:** An editor of a deployment set can open the set in the managed console, edit the shared draft with the same editors the local console has, validate it with the control plane's `gatewayd`, review the exact difference against the current revision, and a publisher can publish it as the next generation with the canary rollout. The console never calls a publish a success: after the 201 it says "Published as generation N. Waiting for nodes." and shows the derived fleet state of spec section 10, failing closed until the control plane has reported that generation. A global admin can create a deployment set. Everything the spec's section 9 lists as a conflict or an unknown outcome has a tested, honest answer. Nothing in this part skips the canary, rolls back, halts, promotes or edits the policy (that is U3m-c).
 
@@ -82,9 +82,9 @@ The values below are copied from `docs/design/specs/2026-12-16-console-u3-manage
 
 **Ports and process [§18, D22]**
 - End-to-end suites: 8094 (`e2e-managed-fake`, `ZAAF_E2E_MANAGED_FAKE=1`) and 8095 (`e2e-managed`, `ZAAF_E2E_MANAGED=1`), one worker each, a fresh server state per test file. The real-control-plane pytest suite runs only with `ZAAF_MANAGED_REAL=1`; with the flag set, a missing dependency is a failure, never a skip.
-- Real screenshots, axe results and run logs go to `docs/evidence/console-u3-managed/`, never into `docs/ui/concepts/`; the README there lists what produced each file. GitHub Actions is blocked by billing at the time of writing, so the CI definitions are added but no CI result is claimed.
+- Real screenshots, axe results and run logs go to `docs/evidence/console-u3-managed/`, never into `docs/ui/concepts/`; the README there lists what produced each file. The CI definitions are added with the suites.
 - Local and example mode keep passing their present tests unchanged; the existing files change additively.
-- Commits: conventional message. The repository's commit hook checks the message: write it plainly, as in the examples, with no trailer lines; nothing is pushed by this plan.
+- Commits: conventional message, written plainly.
 
 ## Pre-coding verification (spec §24)
 
@@ -8155,7 +8155,7 @@ In `.github/workflows/managed-console.yml`, job `fake-e2e`, add before the step 
 
 and add `"contracts/diff/**"` to both `paths` lists of the workflow. The golden fixture also runs in the local console's workflow: open `.github/workflows/local-console.yml`; if its pytest step runs the whole `python/local-console/tests` directory, `test_diff_golden.py` is already in it and `contracts/diff/**` only needs to be in that workflow's `paths`; if it lists files, add the new one. The web workflow runs `pnpm build` (which now includes `gen-validator --check` and `check-chunks`) and the Vitest suite.
 
-The workflow has not run in CI (GitHub Actions is blocked by billing); the evidence README says so and claims no CI result.
+The evidence README records the local runs; it states nothing about CI results for this branch.
 
 - [ ] **Step 5: Run everything once, on one machine, and store the evidence**
 

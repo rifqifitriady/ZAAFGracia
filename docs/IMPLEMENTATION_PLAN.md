@@ -321,7 +321,7 @@ Semua checkbox di sini belum selesai. Acuan wajib: [spesifikasi UI/UX](ui/WEB_CO
 
 - [ ] Pisahkan active/desired/draft; pending/partial/NACK/stale dan konflik revision tidak ditampilkan sebagai sukses.
 - [ ] Terapkan admin auth/RBAC/CSRF, audit dan cookie policy; larang token admin di localStorage dan raw secret di tabel/log.
-- [ ] Managed dibagi menurut `docs/design/specs/2026-12-16-console-u3-managed-design.md`: **U3m-a** console server + OIDC + view read-only (sets, fleet state, revisions, rollouts, policy, nodes, activity, My access; plan `plans/2026-12-16-console-u3m-a.md`), **U3m-b** editor + validate + diff + publish (selesai; plan `plans/2026-12-21-console-u3m-b.md`), **U3m-c** rollback, kebijakan rollout, buat set, step-up. C3b bukan dependensi.
+- [ ] Managed dibagi menurut `docs/design/specs/2026-12-16-console-u3-managed-design.md`: **U3m-a** console server + OIDC + view read-only (sets, fleet state, revisions, rollouts, policy, nodes, activity, My access; plan `plans/2026-12-16-console-u3m-a.md`), **U3m-b** editor + validate + diff + publish (selesai; plan `plans/2026-12-21-console-u3m-b.md`), **U3m-c** rollback, kebijakan rollout, step-up (buat set sudah ada di U3m-b). C3b bukan dependensi.
 - [ ] E2E publish/rollback/authz serta restart/outage; screenshot nyata dan bukti browser disimpan terpisah dari konsep.
 
 ### U4 — managed dan Kubernetes operational views

@@ -91,8 +91,8 @@ no screenshots. It was run on 2026-12-24: 12 passed, and the 10 tests of
 
 The `gatewayd` used was a debug build from an earlier revision of the repository (built 2026-12-17), not one built from
 the commit that stored this folder; the workflow `managed-console.yml` builds it from the commit. The workflow file was
-extended for U3m-b (the tests of the scripted fake control plane, `contracts/diff/**` in the watched paths) and has not
-run for this branch: no CI result is claimed, and the local runs on this page are the evidence.
+extended for U3m-b (the tests of the scripted fake control plane, `contracts/diff/**` in the watched paths). The local runs
+on this page are the evidence recorded here; it states nothing about CI results.
 
 The other suites of the same run, on the same commit: `pnpm build` (types and validator checks, `tsc`, `vite build`,
 chunk budget) passed; Vitest 128 files, 1877 tests passed; `eslint src` and `pnpm typecheck` clean;

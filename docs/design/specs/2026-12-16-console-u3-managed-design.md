@@ -1,6 +1,6 @@
 # ZAAF Gracia — Console U3-managed: managed administration, publish and rollout operations
 
-Date: 2026-12-16. Status: design. Every open question has a decision in §4; the ones marked **OWNER DECISION** are owner choices (security posture, scope, UX trade-off). U3m-a (console server and the read-only managed console) is implemented; U3m-b and U3m-c are not.
+Date: 2026-12-16. Status: design. Every open question has a decision in §4; the ones marked **OWNER DECISION** are owner choices (security posture, scope, UX trade-off). U3m-a (console server and the read-only managed console) and U3m-b (editing, validating, diffing and publishing with the canary) are implemented; U3m-c is not.
 Builds on: the local console U3 (`2026-12-13-console-u3-design.md`, merged), U2 (`2026-12-13-core-v3-and-console-u2-design.md` §4, merged), the Gateways menu (`2026-12-15-console-gateways-menu-design.md`, merged locally), C1 (`2026-12-14-control-plane-c1-design.md`, merged), C2 (`2026-12-14-distribution-c2-design.md`, merged) and C3 (`2026-12-15-managed-rollout-c3-design.md`, on `feat/managed-rollout-c3a`; §5, §7 and §11 are the API this console consumes). The C3a code at 9050e65 was read for the exact routes and shapes (rollouts, halt, promote, policy, publish with `rollout`, rollback); its `/nodes` extension and the `canary` registration were not yet built, so those are specified against the C3 text (§24).
 Sources: `docs/IMPLEMENTATION_PLAN.md` U3, U4, §7 (Workstream UI), C1–C3 and the global constraints; `docs/ui/WEB_CONSOLE_DESIGN.md` §6, §7, §8, §9, §10, §11; `docs/ui/DESIGN_SYSTEM.md`; `docs/TECHNICAL_DESIGN.md` §9, §10; `docs/PRD.md` FR-15, FR-17, FR-18, FR-25, FR-27, NFR-08, NFR-11; `docs/ACCEPTANCE_MATRIX.md`; `apps/web-console/src` and `python/local-console/src` as on `main` at 2b80e4f.
 
@@ -355,7 +355,7 @@ Strings that did not come from the signed-in user are rendered as React text chi
 **Playwright.** Two configurations, both skipped unless their flag is set (the `ZAAF_E2E_APPLY` pattern), each with one worker and a fresh server state:
 - `e2e-managed-fake` (`ZAAF_E2E_MANAGED_FAKE=1`, port 8094): the built console, the real console server, the fake issuer and a scripted fake control plane, so every hard-to-produce state is exercised deterministically: canary soak, gate closed, halted with NACK codes, blocked, partial, stale, no nodes, incompatible, 412 and 409 of each kind, outcome unknown, control plane down and back, IdP down, role changes mid-session, session expiry with an unsaved draft. Screenshots at 1440, 1024, 768 and 390 and axe on every state.
 - `e2e-managed` (`ZAAF_E2E_MANAGED=1`, port 8095): the real stack: PostgreSQL 17, the real control plane and distributor, a real `gatewayd` for validate, the fake issuer, the console server, and nodes. The nodes are the control plane's gRPC fake nodes (scripted ACK, NACK, disconnect) for the failure paths, and at least one real `gatewayd serve --managed` node (the C2 harness in `tests/integration`) for the happy path. Scenarios: editor edits and validates; a publisher publishes with a canary and sees canary soak, then promotion after a short policy soak, then Active only after the nodes report; a NACKing canary halts the rollout and the console never shows success; force-promote by an admin with step-up; rollback creates a new generation and the old content returns; a publisher cannot skip the canary and the control plane's 403 is shown; a viewer sees read-only data and no editor; two browsers conflict (412) and a publish race (generation conflict); control plane restart and console server restart (signed out, draft preserved server-side); `idp_unavailable`. A 30-minute node outage stays in C3b's nightly test.
-**Evidence (D22).** Real screenshots, the Playwright reports and a log of each run (command, commit, date, versions) are saved to `docs/evidence/console-u3-managed/`; concept images stay in `docs/ui/concepts/` and are not cited as evidence. CI definitions for the new suites are added (`.github/workflows/managed-console.yml`, hardened like the others), but GitHub Actions is blocked by billing at the time of writing, so the recorded evidence is local runs and the spec does not claim CI results.
+**Evidence (D22).** Real screenshots, the Playwright reports and a log of each run (command, commit, date, versions) are saved to `docs/evidence/console-u3-managed/`; concept images stay in `docs/ui/concepts/` and are not cited as evidence. CI definitions for the new suites are added (`.github/workflows/managed-console.yml`, hardened like the others). The recorded evidence is local runs; the spec states nothing about CI results.
 
 ## 19. Acceptance rows covered
 
@@ -424,6 +424,7 @@ Each plan ends green on its own: after U3m-a the product is a safe read-only man
 | R11 | Sign-in and sign-out are not in the control-plane audit log | Documented; the IdP log is the source; a console-server audit stream is out of scope |
 | R12 | The set name in the URL could suggest a set that has been renamed | Names are immutable in C1; if that changes, the id becomes the URL key |
 | R13 | A large document (4 MiB) makes the review diff slow in the browser | The diff runs in a worker or is chunked; a size note appears above 1 MiB; measured in the plan |
+| R14 | A draft kept in `sessionStorage` after a session ends is readable by any script of the same origin until the user restores or discards it | The CSP allows only the console's own scripts; the entry never holds a token; it expires after 8 hours and is removed on sign-out, restore and discard |
 
 ## 23. Out of scope
 
@@ -443,7 +444,7 @@ Everything in the second table of §1, plus: a console-server audit log, push up
 ## 25. Definition of done
 
 U3m is done when U3m-a, U3m-b and U3m-c are each done and:
-- the console server and the SPA pass their unit, integration and Playwright suites locally against the real control plane, PostgreSQL 17 and a real `gatewayd` (and in CI once billing allows), with no skip for a missing dependency;
+- the console server and the SPA pass their unit, integration and Playwright suites locally against the real control plane, PostgreSQL 17 and a real `gatewayd` (and in CI), with no skip for a missing dependency;
 - no path in the UI shows success before the §10 Active state; every conflict, unknown-outcome, refused, halted, blocked, partial, pending and stale case of §9 and §10 is covered by a test;
 - the per-role matrix of §7 is proved end to end, including that the control plane's 403 is shown when the UI's pre-check is bypassed;
 - the no-secrets canary, CSRF, cookie, CSP, open-redirect and untrusted-text tests pass; no token appears in `localStorage`, `sessionStorage`, a URL, a log or an artifact;
