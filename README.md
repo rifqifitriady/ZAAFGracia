@@ -303,6 +303,14 @@ python3 tests/performance/baseline.py --output baseline.json [--rate 1000] [--du
 
 It samples `/metrics` every 10 s and writes one JSON file with the raw `oha` output, tool versions, the RSS and open-descriptor trend and the internal `pre_upstream` p99. It is not part of CI. Results are published as measured, pass or fail, and compared against NFR-02/03; nothing is hidden.
 
+`tests/performance/plugin_profile.py` runs the latency profile of Python plugins (C4 spec section 16) in five scenarios: A a route without a plugin, B a no-op plugin with one input header, C a plugin that waits 5 ms, D load at twice the capacity of the plugin server, E the plugin server killed and restarted under load. It starts its own gateway, echo upstream (a separate process, or the one named with `--upstream`) and real plugin server (from the checkout, not through systemd) and needs what `baseline.py` needs:
+
+```sh
+python3 tests/performance/plugin_profile.py --output plugin-profile.json [--rate 1000] [--duration 300] [--warmup 60] [--concurrency 32] [--scenarios ABCDE] [--restart-delay 1.0] [--upstream HOST:PORT]
+```
+
+The plugin stage is judged on the exact `stage_ms.plugin` of the access log, because the buckets of `gatewayd_plugin_call_seconds` are too coarse for a 1.5 ms target (their bounds are reported beside it). Scenario E needs `--duration` of at least 41 s and judges the memory and descriptors of the gateway process; a gateway that does not recover is a `fail`. The verdicts (`pass`, `fail`, `not measured`) are printed and stored with the raw output, and the exit status is 1 when one is `fail`. It is not part of CI. Run it on the lab VM, once per architecture; recorded runs are kept in `docs/evidence/python-plugin-c4d/`.
+
 CI runs the same steps on Linux amd64 and arm64. Upstream h2c is verified there and on macOS arm64.
 
 Web console: see [apps/web-console/README.md](apps/web-console/README.md) (`pnpm test`, `pnpm test:e2e`). Local console: see [python/local-console/README.md](python/local-console/README.md) (`pytest`, `pnpm test:e2e:local`; live traffic against a real gatewayd: `pnpm test:e2e:traffic`).
@@ -324,7 +332,7 @@ Web console: see [apps/web-console/README.md](apps/web-console/README.md) (`pnpm
 | `crates/gateway-telemetry/` | Metrics registry and `/metrics` endpoint, access-log line and redaction (no Pingora) |
 | `tools/proto-gen/` | Regenerates the checked-in Rust code for `contracts/proto` (not shipped) |
 | `scripts/` | `check-tls-backend.sh` (one TLS backend for `gatewayd`) |
-| `tests/performance/` | NFR-02/03 baseline load script (not in CI) |
+| `tests/performance/` | NFR-02/03 baseline load script and the Python plugin latency profile (neither runs in CI) |
 | `tests/integration/` | End-to-end tests against the release binary |
 | `deploy/` | VM install scripts, systemd unit, container recipe, packaging and install tests |
 | `docs/OPERATIONS.md` | Operator reference for `gatewayd serve`: startup, metrics, access log, deadlines, retries, upstream health, reload, managed mode, known limitations |
