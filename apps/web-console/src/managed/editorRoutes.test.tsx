@@ -108,12 +108,15 @@ describe('a draft that cannot be had keeps the shell', () => {
   });
 
   it.each([
-    ['revisions', '/sets/payments/configuration/revisions', 'table', 'Revisions, newest first'],
-    ['rollouts', '/sets/payments/configuration/rollouts', 'table', undefined],
-  ] as const)('lets an admin with a saved draft that is not a configuration reach %s', async (_name, path, role, name) => {
+    ['revisions', '/sets/payments/configuration/revisions', 'table', 'Revisions, newest first', true],
+    ['rollouts', '/sets/payments/configuration/rollouts', 'table', undefined, false],
+  ] as const)('lets an admin with a saved draft that is not a configuration reach %s', async (_name, path, role, name, saysWhy) => {
     renderManaged(path, fakeManagedApi({ ...reads, getDraft: async () => draftRead({ version: 6, document: { spec: [] } }) }, 'admin'));
     expect(await screen.findByRole(role, name ? { name } : undefined)).toBeInTheDocument();
-    expect(screen.queryByRole('heading', { name: 'The saved draft cannot be opened' })).toBeNull();
+    // The Revisions tab says in its own page area why the draft cannot be used; the list stays. Rollouts has no use for the draft.
+    const why = screen.queryByRole('heading', { name: 'The saved draft cannot be opened' });
+    if (saysWhy) expect(why).toBeInTheDocument();
+    else expect(why).toBeNull();
     expect(within(screen.getByRole('banner')).getByRole('combobox', { name: 'Deployment set' })).toBeInTheDocument();
   });
 
@@ -136,5 +139,16 @@ describe('a draft that cannot be had keeps the shell', () => {
     renderManaged('/sets/payments/', fakeManagedApi({ ...reads, getRevision: async () => Promise.reject(unreachable()) }, 'viewer'));
     expect(await screen.findByText('The current revision could not be read.')).toBeInTheDocument();
     expect(within(screen.getByRole('banner')).getByRole('combobox', { name: 'Deployment set' })).toBeInTheDocument();
+  });
+
+  it('offers a viewer Try again on the traffic map too when the read failed, and draws the map once it answers', async () => {
+    const getRevision = vi.fn().mockRejectedValueOnce(unreachable()).mockImplementation(async (_s: string, g: number) => ({ ...revision(g), document: example }));
+    const api = fakeManagedApi({ ...reads, getRevision }, 'viewer');
+    const { user } = renderManaged('/sets/payments/traffic', api);
+    expect(await screen.findByText('The current revision could not be read.')).toBeInTheDocument();
+    expect(screen.queryByText('The configuration could not be read, so there is no traffic map to draw.')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('From the current revision')).toBeInTheDocument();
+    expect(getRevision).toHaveBeenCalledTimes(2);
   });
 });

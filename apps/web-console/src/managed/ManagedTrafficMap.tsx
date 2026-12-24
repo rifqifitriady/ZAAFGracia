@@ -12,19 +12,19 @@ const TrafficMapPage = lazy(() => import('../pages/traffic/TrafficMapPage'));
 export function ManagedTrafficMap() {
   const source = useDraftSource();
   const { set } = useManagedSet();
-  if (source.kind === 'none') {
-    return (
-      <>
-        <PageHeader title={strings.traffic.title} />
-        <p>{set.generation > 0 ? publishStrings.traffic.unreadable : publishStrings.traffic.nothing}</p>
-      </>
-    );
-  }
   if (isUnavailable(source)) {
     return (
       <>
         <PageHeader title={strings.traffic.title} />
         <DraftUnavailable />
+      </>
+    );
+  }
+  if (source.kind === 'none') {
+    return (
+      <>
+        <PageHeader title={strings.traffic.title} />
+        <p>{set.generation > 0 ? publishStrings.traffic.unreadable : publishStrings.traffic.nothing}</p>
       </>
     );
   }
