@@ -20,12 +20,13 @@ if os.environ.get("ZAAF_MANAGED_REAL") == "1":
     from fake_idp import CLIENT_ID, FakeIdp, SigningKey
     from fastapi.testclient import TestClient
     from pki import TestCa
-    from real_stack import SET_NAME, PgServer, RealStack, postgres_17, real_stack, variant
+    from real_stack import SCRATCH_SETS, SET_NAME, PgServer, RealStack, postgres_17, real_stack, variant
 
     from zaaf_console_managed.app import create_app
     from zaaf_console_managed.settings import parse_settings
 
 ORIGIN = "https://console.example.com"
+LAST_SET = SCRATCH_SETS[-1] if os.environ.get("ZAAF_MANAGED_REAL") == "1" else ""  # kept back by `fresh_set` for the set-creation test
 
 
 @pytest.fixture(scope="module")
@@ -197,12 +198,12 @@ def test_the_conflicts_of_publish_are_the_codes_the_console_maps(stack: RealStac
 def test_set_creation_is_for_the_global_admin_and_a_name_is_taken_once(stack: RealStack, as_user: Any) -> None:
     root, adm, pub = as_user("root"), as_user("adm"), as_user("pub")
     for client in (adm, pub):  # an admin of one set is not a global admin
-        refused = send(client, "POST", "/sets", body={"name": "scratch-8"})
+        refused = send(client, "POST", "/sets", body={"name": LAST_SET})
         assert refused.status_code == 403 and refused.json()["code"] == "forbidden" and refused.json()["required_role"] == "admin"
-    made = send(root, "POST", "/sets", body={"name": "scratch-8"})
-    assert made.status_code == 201 and made.json()["name"] == "scratch-8" and made.json()["generation"] == 0 and made.json()["draft_version"] == 0
+    made = send(root, "POST", "/sets", body={"name": LAST_SET})
+    assert made.status_code == 201 and made.json()["name"] == LAST_SET and made.json()["generation"] == 0 and made.json()["draft_version"] == 0
     assert "location" not in made.headers
-    assert send(root, "POST", "/sets", body={"name": "scratch-8"}).json()["code"] == "deployment_set_exists"
+    assert send(root, "POST", "/sets", body={"name": LAST_SET}).json()["code"] == "deployment_set_exists"
     assert send(root, "POST", "/sets", body={"name": "Not Valid"}).status_code == 422
     newest = root.get("/api/managed/audit?action=deployment_set.create").json()["items"][0]
     assert (newest["action"], newest["actor"]) == ("deployment_set.create", "root")

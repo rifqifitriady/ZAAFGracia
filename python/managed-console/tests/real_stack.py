@@ -11,7 +11,9 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -37,7 +39,8 @@ from gateway_control.store.migrate import load_migrations, migrate  # noqa: E402
 EXAMPLE_CONFIG = REPO_ROOT / "examples" / "standalone" / "gateway.json"
 SET_NAME = "payments"
 # Mutation tests need sets of their own, so the read-only tests above keep seeing `payments` at generation 2.
-SCRATCH_SETS = [f"scratch-{n}" for n in range(1, 9)]
+# Forty are mapped; `fresh_set` hands out 39 and keeps the last one for the set-creation test.
+SCRATCH_SETS = [f"scratch-{n}" for n in range(1, 41)]
 _GROUPS = {"pay-viewers": "viewer", "pay-editors": "editor", "pay-publishers": "publisher", "pay-admins": "admin"}
 ROLE_MAPPING: dict[str, Any] = {
     "global": {"gc-viewers": "viewer", "gc-editors": "editor", "gc-publishers": "publisher", "gc-admins": "admin"},
@@ -74,6 +77,9 @@ class RealStack:
     dsn: str
     set_id: str
     _used: int = 0
+    # Set only when the stack was started with a CA: the distributor listens on `distributor_port` and the nodes' certificates come from `ca`.
+    ca: Any = None
+    distributor_port: int = 0
 
     def headers(self, sub: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.idp.mint_access(sub)}"}
@@ -82,9 +88,9 @@ class RealStack:
         headers = {**self.headers(sub), **kwargs.pop("headers", {})}
         return httpx2.request(method, self.url + "/api/v1" + path, headers=headers, timeout=30, **kwargs)
 
-    def publish(self, document: dict[str, Any], generation: int, draft_version: int) -> httpx2.Response:
-        """PUT the draft, validate it with the real gatewayd, publish it as the next generation."""
-        base = f"/deployment-sets/{self.set_id}"
+    def publish(self, document: dict[str, Any], generation: int, draft_version: int, set_id: str | None = None) -> httpx2.Response:
+        """PUT the draft, validate it with the real gatewayd, publish it as the next generation (of `set_id`, default the main set)."""
+        base = f"/deployment-sets/{set_id or self.set_id}"
         put = self.call("PUT", base + "/draft", "ed", json={"document": document}, headers={"If-Match": f'"{draft_version}"'})
         assert put.status_code == 200, put.text
         checked = self.call("POST", base + "/draft/validate", "ed")
@@ -95,7 +101,7 @@ class RealStack:
         return published
 
     def fresh_set(self) -> tuple[str, str]:
-        """Creates the next scratch set as the global admin: (name, id). Eight are mapped to the four groups."""
+        """Creates the next scratch set as the global admin: (name, id). Every scratch set is mapped to the four groups."""
         assert self._used < len(SCRATCH_SETS) - 1, "the last scratch set is kept for the set-creation test"
         name = SCRATCH_SETS[self._used]
         self._used += 1
@@ -110,10 +116,37 @@ def variant(n: int) -> dict[str, Any]:
     return document
 
 
+def _start_distributor(config: Path, directory: Path, cleanup: contextlib.ExitStack) -> None:
+    """`gateway-control distributor` as a process of its own, as in production; stopped when the stack ends."""
+    log = directory / "distributor.stderr"
+    with open(log, "ab") as stderr:
+        process = subprocess.Popen([sys.executable, "-m", "gateway_control", "distributor", "--config", str(config)], stderr=stderr)
+
+    def stop() -> None:
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
+            try:
+                process.wait(10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(10)
+
+    cleanup.callback(stop)
+    deadline = time.monotonic() + 30
+    while True:
+        assert process.poll() is None, "the distributor exited: " + log.read_text()[-2000:]
+        complete = log.read_text().split("\n")[:-1]  # a last line without its newline may be half written
+        if any(line.startswith("{") and json.loads(line).get("event") == "distributor_listening" for line in complete):
+            return
+        assert time.monotonic() < deadline, "the distributor did not start"
+        time.sleep(0.05)
+
+
 @contextlib.contextmanager
-def real_stack(directory: Path, idp: FakeIdp, *, pg: PgServer | None = None, publishes: int = 2) -> Iterator[RealStack]:
+def real_stack(directory: Path, idp: FakeIdp, *, pg: PgServer | None = None, publishes: int = 2, ca: Any = None) -> Iterator[RealStack]:
     """Starts the control plane on a free loopback port with `payments` created and `publishes`
-    generations published (through the real API, with the real validator)."""
+    generations published (through the real API, with the real validator). With `ca` (a `TestCa`) a `gateway-control
+    distributor` process is started too, for nodes to connect to."""
     idp.groups = dict(USERS)
     with contextlib.ExitStack() as cleanup:
         server = pg or cleanup.enter_context(postgres_17())
@@ -127,13 +160,23 @@ def real_stack(directory: Path, idp: FakeIdp, *, pg: PgServer | None = None, pub
         dsn_file.chmod(0o600)
         port = free_port()
         config = directory / "control-plane.json"
-        config.write_text(json.dumps({
+        settings: dict[str, Any] = {
             "listen": {"address": f"127.0.0.1:{port}"},
             "database": {"dsn_file": str(dsn_file)},
             "gatewayd": {"binary": str(gatewayd_binary())},
             "oidc": {"issuer": idp.issuer, "audience": AUDIENCE, "role_claim": ["groups"], "ca_file": str(idp.ca_file)},
             "role_mapping": ROLE_MAPPING,
-        }))
+        }
+        distributor_port = 0
+        if ca is not None:
+            server_cert = ca.issue("distributor", ["127.0.0.1"])
+            server_cert.key_file.chmod(0o600)
+            distributor_port = free_port()
+            settings["distributor"] = {
+                "listen": {"address": f"127.0.0.1:{distributor_port}"}, "health_address": f"127.0.0.1:{free_port()}",
+                "tls_cert_file": str(server_cert.cert_file), "tls_key_file": str(server_cert.key_file), "client_ca_file": str(ca.ca_file),
+            }
+        config.write_text(json.dumps(settings))
         uvicorn_server = uvicorn.Server(uvicorn.Config(
             create_app(load_settings(config)), host="127.0.0.1", port=port, log_config=None, access_log=False,
             lifespan="on", ws="none", http="h11",
@@ -146,7 +189,9 @@ def real_stack(directory: Path, idp: FakeIdp, *, pg: PgServer | None = None, pub
             time.sleep(0.05)
         cleanup.callback(thread.join, 30)
         cleanup.callback(setattr, uvicorn_server, "should_exit", True)
-        stack = RealStack(idp, f"http://127.0.0.1:{port}", dsn, "")
+        if ca is not None:
+            _start_distributor(config, directory, cleanup)
+        stack = RealStack(idp, f"http://127.0.0.1:{port}", dsn, "", ca=ca, distributor_port=distributor_port)
         created = stack.call("POST", "/deployment-sets", "root", json={"name": SET_NAME})
         assert created.status_code == 201, created.text
         stack.set_id = created.json()["id"]
