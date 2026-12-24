@@ -3,14 +3,26 @@
 # Runs on a disposable Linux host with systemd as PID 1, python3 >= 3.12 with venv, network access for pip and
 # passwordless sudo (GitHub ubuntu-24.04 runners). Never run it on a host you care about.
 # Usage: deploy/tests/plugin-managed-smoke.sh path/to/zaaf-gracia-X.Y.Z-linux-ARCH.tar.gz
-# It starts from a host with no ZAAF Gracia install and ends the same way. It needs no control plane: it checks what
-# the installer and systemd do for a managed node, not the node itself (tests/integration/test_python_plugin_managed.py).
+# It starts from a host with no ZAAF Gracia install and refuses to run on one (the last step purges the install). It
+# needs no control plane: it checks what the installer and systemd do for a managed node, not the node itself
+# (tests/integration/test_python_plugin_managed.py).
+# After a failed run the exit trap only stops the plugin server and removes the temporary directory; the units, the
+# drop-in, the users, /run/gateway-plugin and the configuration stay. Run `sudo deploy/vm/uninstall.sh --purge` before
+# running the script again.
 set -eEuo pipefail
 
 if [[ $# -ne 1 ]]; then
   echo "usage: $0 path/to/zaaf-gracia-X.Y.Z-linux-ARCH.tar.gz" >&2
   exit 2
 fi
+# The last step purges the install, so never start on a host that already has one.
+for existing in /opt/zaaf-gracia /etc/gateway /etc/gateway-plugin /var/lib/gateway /etc/systemd/system/gatewayd.service \
+  /etc/systemd/system/gatewayd-managed.service /etc/systemd/system/gateway-plugin.service; do
+  if [[ -e "$existing" ]]; then
+    echo "refusing to run: ZAAF Gracia is already installed on this host ($existing exists)" >&2
+    exit 2
+  fi
+done
 tarball="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 work="$(mktemp -d)"
 cleanup() {
