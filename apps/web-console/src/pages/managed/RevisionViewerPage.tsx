@@ -1,10 +1,14 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { ApiError } from '../../api/client';
 import { managedStrings } from '../../i18n/managed';
+import { publishStrings } from '../../i18n/managedPublish';
+import { DraftUnavailable } from '../../managed/DraftUnavailable';
+import { isUnavailable, useDraftSource } from '../../managed/DraftSource';
 import styles from '../../managed/Managed.module.css';
 import { useManagedSet } from '../../managed/ManagedContext';
 import { revisionsTabPath } from '../../managed/managedPaths';
+import { allowed } from '../../managed/roles';
 import { CopyValue, ProblemCard, Skeleton, UpdatedAgo } from '../../managed/ui';
 import { cleanShort, UntrustedText } from '../../managed/untrusted';
 import { FLEET_POLL_MS } from '../../managed/useSetFleet';
@@ -12,7 +16,9 @@ import { usePolled } from '../../managed/usePolled';
 import { Button } from '../../ui/Button';
 import card from '../../ui/Card.module.css';
 import view from '../../ui/DataView.module.css';
+import { CompareWithDraft } from './CompareWithDraft';
 import { Time } from './Time';
+import { ReplacedNote, UseAsDraftButton } from './UseAsDraftButton';
 import { asConfig, changesAgainst, copyHash, isCurrentRevision, kindText, limitText, maskedJson, readCurrent, shortHash, SUMMARY_KEYS, summarize } from './revisionView';
 
 const t = managedStrings.revision;
@@ -24,6 +30,11 @@ const isDefinitive = (error: unknown) => error instanceof ApiError && error.stat
 export function RevisionViewerPage() {
   const { generation: raw } = useParams();
   const { session, set } = useManagedSet();
+  const source = useDraftSource();
+  const isEditor = allowed(session.role, 'editDraft');
+  const canUse = isEditor && !isUnavailable(source);
+  const [compare, setCompare] = useState(false);
+  const [replaced, setReplaced] = useState<number | null>(null);
   const generation = /^[1-9]\d{0,14}$/.test(raw ?? '') ? Number(raw) : null;
   // The revision the user chose cannot change, so it is read once (a failure is retried quietly). Choosing another revision
   // is the user's own read: no subject. The newest revision, to compare with, is read again when its number changes by
@@ -104,6 +115,19 @@ export function RevisionViewerPage() {
               <dd>{cleanShort(String(data.revision.draft_version))}</dd>
             </div>
           </dl>
+          {isEditor && !canUse && <DraftUnavailable />}
+          {canUse && (
+            <>
+              <div className={styles.row}>
+                <UseAsDraftButton generation={generation} onReplaced={setReplaced} />
+                <Button variant="secondary" onPress={() => setCompare((shown) => !shown)}>
+                  {compare ? publishStrings.revisions.compareHide : publishStrings.revisions.compare}
+                </Button>
+              </div>
+              <ReplacedNote generation={replaced} />
+              {compare && <CompareWithDraft generation={generation} document={data.revision.document} />}
+            </>
+          )}
           {!config && (
             <p role="alert" className={styles.problem}>
               {t.unreadable}
