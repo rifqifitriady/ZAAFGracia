@@ -275,11 +275,13 @@ def test_step_up_defaults_and_values() -> None:
     assert (custom.step_up.enabled, custom.step_up.window_seconds) == (False, 120)
     partial = parse_settings(document(step_up={"window_seconds": 3600}))
     assert (partial.step_up.enabled, partial.step_up.window_seconds) == (True, 3600)
+    lowest = parse_settings(document(step_up={"window_seconds": 60}))
+    assert (lowest.step_up.enabled, lowest.step_up.window_seconds) == (True, 60)
 
 
 @pytest.mark.parametrize("value", [
     {"enabled": "yes"}, {"enabled": 1}, {"enabled": None}, {"window_seconds": 59}, {"window_seconds": 3601},
-    {"window_seconds": True}, {"window_seconds": 60.5}, {"window_seconds": "600"}, {"unknown": 1}, "x", [], 7,
+    {"window_seconds": True}, {"window_seconds": 60.5}, {"window_seconds": "600"}, {"unknown": 1}, "x", [], 7, None,
 ])
 def test_step_up_refuses_a_wrong_section(value: Any) -> None:
     with pytest.raises(ConfigError):

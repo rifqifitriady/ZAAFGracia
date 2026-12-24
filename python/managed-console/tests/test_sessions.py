@@ -16,6 +16,7 @@ from zaaf_console_managed.sessions import (
     LOGIN_TTL_SECONDS,
     MAX_PENDING_LOGINS,
     RETURN_PATH_MAX,
+    STEP_UP_BACKWARD_SKEW_SECONDS,
     LoginStore,
     SessionStore,
     TooManySessions,
@@ -600,4 +601,13 @@ def test_step_up_fresh_counts_the_window_inclusively(clock: FakeClock) -> None:
     session = store(clock).create(IDENTITY, tokens(clock))
     assert session.step_up_fresh(clock() + 600, 600) is True
     assert session.step_up_fresh(clock() + 601, 600) is False
-    assert session.step_up_fresh(clock() - 5, 600) is True  # a clock that stepped back is not "stale"
+
+
+def test_step_up_fresh_fails_closed_when_the_clock_stepped_back_far(clock: FakeClock) -> None:
+    session = store(clock).create(IDENTITY, tokens(clock))
+    skew = STEP_UP_BACKWARD_SKEW_SECONDS
+    assert session.step_up_fresh(clock() - skew, 600) is True  # a little skew between hosts is tolerated
+    assert session.step_up_fresh(clock() - skew - 1, 600) is False  # a clock that jumped back is not "fresh"
+    assert session.step_up_fresh(clock() - 3600, 600) is False
+    assert session.step_up_fresh(clock() + 600, 600) is True
+    assert session.step_up_fresh(clock() + 601, 600) is False

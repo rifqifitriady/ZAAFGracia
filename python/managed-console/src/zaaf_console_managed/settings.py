@@ -225,6 +225,21 @@ def _session(value: Any) -> SessionSettings:
     return SessionSettings(absolute, idle, _integer(section.get("max_sessions", defaults.max_sessions), "session.max_sessions", 1, 100000))
 
 
+def _boolean(value: Any, key: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{key}: must be true or false")
+    return value
+
+
+def _step_up(value: Any) -> StepUpSettings:
+    section = _object(value, "step_up", {"enabled", "window_seconds"})
+    defaults = StepUpSettings()
+    return StepUpSettings(
+        _boolean(section.get("enabled", defaults.enabled), "step_up.enabled"),
+        _integer(section.get("window_seconds", defaults.window_seconds), "step_up.window_seconds", 60, 3600),
+    )
+
+
 def check_files(settings: Settings) -> None:
     """Every file the config names must be usable now (exit 3)."""
     for key, path in (("listen.tls_cert_file", settings.tls_cert_file), ("control_plane.ca_file", settings.control_plane_ca),
@@ -256,21 +271,6 @@ def check_files(settings: Settings) -> None:
         settings.read_client_secret()
     if not (settings.static_dir / "index.html").is_file():
         raise FileUnusable("static_dir: must hold the built web console (index.html)")
-
-
-def _boolean(value: Any, key: str) -> bool:
-    if not isinstance(value, bool):
-        raise ConfigError(f"{key}: must be true or false")
-    return value
-
-
-def _step_up(value: Any) -> StepUpSettings:
-    section = _object(value, "step_up", {"enabled", "window_seconds"})
-    defaults = StepUpSettings()
-    return StepUpSettings(
-        _boolean(section.get("enabled", defaults.enabled), "step_up.enabled"),
-        _integer(section.get("window_seconds", defaults.window_seconds), "step_up.window_seconds", 60, 3600),
-    )
 
 
 # --- helpers ---------------------------------------------------------------------------------------

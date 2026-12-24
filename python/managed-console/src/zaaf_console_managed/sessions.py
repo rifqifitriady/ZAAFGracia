@@ -24,6 +24,9 @@ MAX_PENDING_LOGINS = 1000
 # At the session cap, the longest-idle session is evicted only when it has been idle this long.
 EVICTABLE_IDLE_SECONDS = 300
 RETURN_PATH_MAX = 512
+# A step-up is never "from the future" by more than this: the wall clock may be nudged back a little, but a
+# jump back must not keep an old step-up fresh (it fails closed).
+STEP_UP_BACKWARD_SKEW_SECONDS = 5
 SECRET_BYTES = 32  # 256 bits for session ids, CSRF tokens, `state`, `nonce` and the login binder
 VERIFIER_BYTES = 48  # 64 characters, inside RFC 7636's 43 to 128
 
@@ -50,11 +53,13 @@ class Session:
     refresh_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     in_flight: int = 0
     # The last sign-in or step-up. Dangerous actions need it to be within `step_up.window_seconds` (spec D5).
+    # 0.0 means "never": a session built without it is stale for every window.
     stepped_up_at: float = 0.0
 
     def step_up_fresh(self, now: float, window: int) -> bool:
-        """True while the last sign-in or step-up is at most `window` seconds old (a clock that stepped back counts as fresh)."""
-        return now - self.stepped_up_at <= window
+        """True while the last sign-in or step-up is at most `window` seconds old. An age below
+        `-STEP_UP_BACKWARD_SKEW_SECONDS` (the clock jumped back) is not fresh."""
+        return -STEP_UP_BACKWARD_SKEW_SECONDS <= now - self.stepped_up_at <= window
 
     def apply(self, tokens: Tokens) -> None:
         """Takes the tokens of a refresh. The ID token is not touched: the only one kept is the one

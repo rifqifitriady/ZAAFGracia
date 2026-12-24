@@ -993,6 +993,8 @@ def test_step_up_until_follows_the_configured_window(idp: FakeIdp, clock: FakeCl
     with build(idp, clock, static_dir, settings=settings) as console:
         console.sign_in()
         assert console.session()["step_up_until"] == "2023-11-14T22:15:20Z"  # sign-in plus 120 s
+        console.clock.advance(30)
+        assert console.session()["step_up_until"] == "2023-11-14T22:15:20Z"  # anchored to the step-up, not to the request
 
 
 def test_step_up_until_is_the_absolute_end_when_step_up_is_off(idp: FakeIdp, clock: FakeClock, static_dir: Path) -> None:
