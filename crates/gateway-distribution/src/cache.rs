@@ -425,6 +425,7 @@ impl Cache {
             runtime_config_json: stored.payload.clone(),
             required_capabilities: stored.required_capabilities.clone(),
             secrets: Vec::new(),
+            secrets_sha256: Vec::new(),
             max_stale_seconds: stored.max_stale_seconds,
             minimum_runtime_version: stored.minimum_runtime_version.clone(),
         };

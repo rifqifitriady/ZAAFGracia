@@ -296,6 +296,7 @@ pub(crate) mod tests {
             runtime_config_json: payload.to_vec(),
             required_capabilities: vec!["routing".into(), "managed".into()],
             secrets: vec![],
+            secrets_sha256: Vec::new(),
             max_stale_seconds: 0,
             minimum_runtime_version: String::new(),
         }

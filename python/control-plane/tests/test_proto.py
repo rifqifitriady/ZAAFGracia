@@ -28,7 +28,7 @@ def test_the_generated_code_round_trips_a_snapshot() -> None:
 
 # The SHA-256 of the serialized descriptor, which excludes comments (C3 §8, C2 review A14). A field,
 # number, name or type change fails here until this constant is updated on purpose.
-DESCRIPTOR_SHA256 = "c98d6f2fb1c8d829e9625d16bf7014b40c6652e838454a02ffc8166208873568"
+DESCRIPTOR_SHA256 = "a4891b617d1935138cbef6fad2a5239e750e5a9749ee11d3e6c2e2490912a5e8"
 
 
 def test_the_descriptor_is_pinned() -> None:
@@ -38,3 +38,8 @@ def test_the_descriptor_is_pinned() -> None:
 def test_the_staleness_limit_is_field_7() -> None:
     field = pb.Snapshot.DESCRIPTOR.fields_by_name["max_stale_seconds"]
     assert (field.number, field.type) == (7, field.TYPE_UINT64)
+
+
+def test_the_secret_bundle_digest_is_field_9() -> None:
+    field = pb.Snapshot.DESCRIPTOR.fields_by_name["secrets_sha256"]
+    assert (field.number, field.type) == (9, field.TYPE_BYTES)
