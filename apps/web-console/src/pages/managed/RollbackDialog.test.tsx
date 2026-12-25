@@ -233,6 +233,68 @@ describe('the Rollback dialog', () => {
   });
 });
 
+describe('after the answer', () => {
+  it.each([
+    ['a 412 generation_conflict', 412, 'generation_conflict', t.moved],
+    ['a 409 no_changes', 409, 'no_changes', t.noChanges],
+  ])('%s: the dialog stops saying that it publishes, because nothing was published', async (_name, status, code, sentence) => {
+    mount(apiFor({ rollback: async () => { throw new ApiError(status, code, '', { code }, null); } }));
+    const dialog = await openIt();
+    expect(await within(dialog).findByText(t.publishes('7', '3'))).toBeVisible();
+    await userEvent.click(within(dialog).getByRole('button', { name: t.confirm }));
+    expect(await within(dialog).findByText(sentence)).toBeVisible();
+    expect(within(dialog).queryByText(t.publishes('7', '3'))).toBeNull();
+    expect(within(dialog).queryByText(t.noCanary)).toBeNull();
+    expect(within(dialog).queryByText(t.revalidated)).toBeNull();
+  });
+
+  it('a request that was turned away before it did anything keeps saying what it would publish, since Try again goes back to it', async () => {
+    mount(apiFor({ rollback: async () => { throw new ApiError(503, 'set_busy', '', { code: 'set_busy' }, 2); } }));
+    const dialog = await openIt();
+    await userEvent.click(await within(dialog).findByRole('button', { name: t.confirm }));
+    expect(await within(dialog).findByRole('button', { name: opsStrings.common.tryAgain })).toBeVisible();
+    expect(within(dialog).getByText(t.publishes('7', '3'))).toBeVisible();
+  });
+
+  it('the trigger button name contains its visible text, so a person who says the visible words reaches it', () => {
+    mount();
+    const visible = t.button;
+    const button = screen.getByRole('button', { name: (name, element) => element.textContent === visible && name.includes(visible) });
+    expect(button).toBeVisible();
+  });
+
+  it.each([
+    ['no new generation was seen', t.notCreated],
+    ['the checks cannot settle it', t.cannotTell],
+  ])('when %s, the revision list link is there and closes the dialog it was pressed in', async (_name, sentence) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'], shouldAdvanceTime: true });
+    mount(
+      apiFor({
+        rollback: async () => { throw new NoAnswer(); },
+        listRevisions: async () => ({ items: [sentence === t.notCreated ? revision(6) : revision(7, { published_by: 'pat-publisher' })], next_before: null }),
+      }),
+    );
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    await user.click(screen.getByRole('button', { name: t.buttonOf('3') }));
+    const dialog = await screen.findByRole('alertdialog', { name: t.title('3') });
+    await user.click(await within(dialog).findByRole('button', { name: t.confirm }));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(RECHECK_DELAY_MS)));
+    expect(await within(dialog).findByText(sentence)).toBeVisible();
+    await user.click(within(dialog).getByRole('link', { name: t.openRevisions }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    // Let what the closing dialog scheduled (the focus going back) run on the fake clock, not on the next test's.
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1000)));
+  });
+
+  it('the revision list link of the result card closes the dialog too, so it does not stay open over the list it points at', async () => {
+    mount();
+    const dialog = await openIt();
+    await userEvent.click(await within(dialog).findByRole('button', { name: t.confirm }));
+    await userEvent.click(await within(dialog).findByRole('link', { name: t.openRevisions }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+});
+
 describe('what else the dialog says and does', () => {
   it('says the draft moved when the draft version no longer matches', async () => {
     mount(apiFor({ rollback: async () => { throw new ApiError(412, 'version_conflict', '', { code: 'version_conflict' }, null); } }));

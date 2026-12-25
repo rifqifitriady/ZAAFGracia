@@ -20,7 +20,7 @@ export interface RollbackShown extends RevisionSummary {
  * What a 201 (or a recovered revision) turns the dialog into. Neutral in tone: the control plane stored a revision, no node
  * is said to run it until the fleet reading (the same fail-closed one as after a publish) says so.
  */
-export function RollbackResultCard({ result, recovered, resetDraft }: { result: RollbackShown; recovered: boolean; resetDraft: boolean }) {
+export function RollbackResultCard({ result, recovered, resetDraft, onOpenRevisions }: { result: RollbackShown; recovered: boolean; resetDraft: boolean; onOpenRevisions: () => void }) {
   const { session, set } = useManagedSet();
   const progress = useRolloutProgress(session.api, set, result.generation);
   const found = progress.reported && !progress.superseded ? progress.data?.rollout : null;
@@ -60,7 +60,9 @@ export function RollbackResultCard({ result, recovered, resetDraft }: { result: 
         </>
       )}
       {rolloutId && <Link to={rolloutPath(rolloutId)}>{t.resultRollout}</Link>}
-      <Link to={revisionsTabPath}>{t.openRevisions}</Link>
+      <Link to={revisionsTabPath} onClick={onOpenRevisions}>
+        {t.openRevisions}
+      </Link>
     </div>
   );
 }

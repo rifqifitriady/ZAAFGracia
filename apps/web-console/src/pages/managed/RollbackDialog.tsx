@@ -190,9 +190,13 @@ export function RollbackAction({ generation, onRolledBack }: { generation: numbe
         )}
         {(ready || busy || failed) && loaded && next !== null && changes && (
           <>
-            <p>{t.publishes(String(next), label)}</p>
-            <p>{t.noCanary}</p>
-            <p>{t.revalidated}</p>
+            {failed?.kind !== 'refused' && (
+              <>
+                <p>{t.publishes(String(next), label)}</p>
+                <p>{t.noCanary}</p>
+                <p>{t.revalidated}</p>
+              </>
+            )}
             <h3>{t.diffTitle}</h3>
             <p>{sameContent ? t.sameContent : t.diff(changes.add, changes.remove, changes.replace)}</p>
             <div>
@@ -234,10 +238,14 @@ export function RollbackAction({ generation, onRolledBack }: { generation: numbe
                 ))}
               </ul>
             )}
-            {failed.kind === 'cannot_tell' && <Link to={revisionsTabPath}>{t.openRevisions}</Link>}
+            {(failed.kind === 'cannot_tell' || failed.kind === 'not_applied') && (
+              <Link to={revisionsTabPath} onClick={close}>
+                {t.openRevisions}
+              </Link>
+            )}
           </>
         )}
-        {done && <RollbackResultCard result={done.result} recovered={done.recovered} resetDraft={done.resetDraft} />}
+        {done && <RollbackResultCard result={done.result} recovered={done.recovered} resetDraft={done.resetDraft} onOpenRevisions={close} />}
       </OperationDialog>
     </>
   );

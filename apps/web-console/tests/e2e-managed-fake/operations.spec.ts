@@ -192,7 +192,7 @@ test.describe('when the answer is lost', () => {
     await stack.scenario('editing');
     await signIn(page, 'adm', REVISIONS);
     await stack.faults([{ match: 'POST rollback', mode: 'drop' }]);
-    await page.getByRole('button', { name: 'Roll back to generation 4' }).click();
+    await page.getByRole('button', { name: 'Roll back to this revision: generation 4' }).click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Roll back', exact: true }).click();
     await expect(page.getByText('The answer was lost; the revision list shows that it happened.')).toBeVisible({ timeout: 30_000 });
     expect(await writes('/rollback')).toHaveLength(1);
@@ -203,7 +203,7 @@ test.describe('rollback', () => {
   test('an administrator rolls back to generation 4: the dialog says what changes, the draft box is unchecked, and the result is neutral', async ({ page }, testInfo) => {
     await stack.scenario('editing');
     await signIn(page, 'adm', REVISIONS);
-    await page.getByRole('button', { name: 'Roll back to generation 4' }).click();
+    await page.getByRole('button', { name: 'Roll back to this revision: generation 4' }).click();
     const dialog = page.getByRole('alertdialog', { name: 'Roll back to generation 4?' });
     await expect(dialog.getByText('This publishes a new generation 6 with the content of generation 4')).toBeVisible();
     await expect(dialog.getByText('There is no canary: every node is told to run it now.')).toBeVisible();
@@ -219,7 +219,7 @@ test.describe('rollback', () => {
   test('with "replace the draft" ticked the draft version the dialog read is sent, and the page says the draft was replaced', async ({ page }) => {
     await stack.scenario('editing');
     await signIn(page, 'adm', REVISIONS);
-    await page.getByRole('button', { name: 'Roll back to generation 4' }).click();
+    await page.getByRole('button', { name: 'Roll back to this revision: generation 4' }).click();
     const dialog = page.getByRole('alertdialog');
     await dialog.getByRole('checkbox', { name: 'Replace the draft with this revision' }).check();
     await expect(dialog.getByText('The saved draft is replaced by this revision.')).toBeVisible();
@@ -231,7 +231,7 @@ test.describe('rollback', () => {
   test('another generation was published while the dialog was open: the console says the dialog is out of date and sends nothing new', async ({ page }) => {
     await stack.scenario('editing');
     await signIn(page, 'adm', REVISIONS);
-    await page.getByRole('button', { name: 'Roll back to generation 4' }).click();
+    await page.getByRole('button', { name: 'Roll back to this revision: generation 4' }).click();
     await expect(page.getByRole('alertdialog').getByText('This publishes a new generation 6')).toBeVisible();
     await stack.scenario('other_publishes');
     await page.getByRole('alertdialog').getByRole('button', { name: 'Roll back', exact: true }).click();
@@ -248,7 +248,7 @@ test.describe('rollback', () => {
     await page.context().clearCookies();
     await signIn(page, 'vera', REVISIONS);
     await expect(page.getByText('Only an administrator can roll back.')).toBeVisible();
-    await expect(page.getByRole('button', { name: /Roll back to generation/ })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /Roll back to this revision/ })).toHaveCount(0);
     await checkAccessible(page);
   });
 });

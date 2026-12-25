@@ -90,7 +90,7 @@ test('an administrator rolls back to generation 1 with "replace the draft": the 
   const { name } = (await fleet({ action: 'fresh_set' })) as { name: string };
   await fleet({ action: 'publish_twice', set: name });
   await signIn(page, 'adm', `/sets/${name}/configuration/revisions`);
-  await page.getByRole('button', { name: 'Roll back to generation 1' }).click();
+  await page.getByRole('button', { name: 'Roll back to this revision: generation 1' }).click();
   const dialog = page.getByRole('alertdialog', { name: 'Roll back to generation 1?' });
   await expect(dialog.getByText('This publishes a new generation 3 with the content of generation 1')).toBeVisible();
   await dialog.getByRole('checkbox', { name: 'Replace the draft with this revision' }).check();

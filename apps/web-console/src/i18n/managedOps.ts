@@ -88,7 +88,8 @@ export const opsStrings = {
   },
   rollback: {
     button: 'Roll back to this revision',
-    buttonOf: (generation: string) => `Roll back to generation ${generation}`,
+    // Starts with the visible text of the button, so a person who says the visible words reaches it.
+    buttonOf: (generation: string) => `Roll back to this revision: generation ${generation}`,
     title: (target: string) => `Roll back to generation ${target}?`,
     publishes: (next: string, target: string) => `This publishes a new generation ${next} with the content of generation ${target} and sends it to every node at once. Nothing is undone or reused.`,
     noCanary: 'There is no canary: every node is told to run it now.',
