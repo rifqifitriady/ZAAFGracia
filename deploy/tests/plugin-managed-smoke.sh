@@ -23,6 +23,13 @@ for existing in /opt/zaaf-gracia /etc/gateway /etc/gateway-plugin /var/lib/gatew
     exit 2
   fi
 done
+# The purge also removes the service users, so an account of that name without any file of ours counts as well.
+for account in gateway gateway-plugin; do
+  if getent passwd "$account" >/dev/null; then
+    echo "refusing to run: the account $account exists on this host" >&2
+    exit 2
+  fi
+done
 tarball="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 work="$(mktemp -d)"
 cleanup() {
