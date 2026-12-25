@@ -307,6 +307,16 @@ pub fn verify(
     })
 }
 
+/// 1 to `MAX_VERSION_CHARS` characters of ASCII letters, digits, `.`, `_` and
+/// `-`. Nothing else, so a version can never contain the space or the newline
+/// that separate the fields of the bundle digest.
+fn is_secret_version(text: &str) -> bool {
+    (1..=MAX_VERSION_CHARS).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// The secret checks of spec 9.3, in table order. On success the values are
 /// moved out of the messages into `Secret`s and the messages hold empty
 /// vectors.
@@ -320,8 +330,7 @@ fn check_secrets(
     for (i, m) in secrets.iter().enumerate() {
         let pointer = || format!("/secrets/{i}");
         let well_formed = is_secret_id(&m.secret_id)
-            && !m.version.is_empty()
-            && m.version.chars().count() <= MAX_VERSION_CHARS
+            && is_secret_version(&m.version)
             && matches!(
                 m.media_type.as_str(),
                 "application/x-pem-file" | "application/octet-stream"
@@ -541,6 +550,17 @@ pub(crate) mod tests {
         assert!(empty.secrets.is_empty() && empty.revision.secrets_sha256.is_none());
     }
 
+    /// A verified snapshot holds values; neither `{:?}` nor `{:#?}` may print them.
+    #[test]
+    fn a_verified_snapshot_never_prints_a_value() {
+        let secrets = vec![material("alpha", "1", b"canary-fake-pattern-7f3a")];
+        let verified = verify(with_secrets(snapshot(1, 1, b"{}"), secrets), "0.2.0").unwrap();
+        let printed = format!("{verified:?} {verified:#?}");
+        assert!(!printed.contains("canary"));
+        assert!(!printed.contains("99, 97, 110"));
+        assert!(printed.contains("alpha"));
+    }
+
     #[test]
     fn each_secret_rule_has_its_code_and_pointer() {
         let bad = |edit: &dyn Fn(&mut Vec<proto::SecretMaterial>)| {
@@ -584,6 +604,95 @@ pub(crate) mod tests {
             (SECRET_DIGEST_MISMATCH.into(), "/secrets/0/sha256".into())
         );
         assert_eq!(bad(&|s| s[0].sha256 = vec![0; 5]), invalid("/secrets/0"));
+    }
+
+    #[test]
+    fn a_version_is_a_short_word_without_separators() {
+        let version_of = |version: &str| {
+            let secrets = vec![material("alpha", version, b"fake-a")];
+            verify(with_secrets(snapshot(1, 1, b"{}"), secrets), "0.2.0")
+                .map(|_| ())
+                .map_err(|f| (f[0].code.clone(), f[0].pointer.clone()))
+        };
+        for good in ["1", "v2", "2026-12-26.rev_3", "A", &"v".repeat(64)] {
+            assert!(version_of(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "a b",
+            "a\nb",
+            "1 deadbeef\nzeta 2",
+            "a:b",
+            "tab\t",
+            "caf\u{e9}",
+            &"v".repeat(65),
+        ] {
+            assert_eq!(
+                version_of(bad),
+                Err((SECRET_INVALID.to_string(), "/secrets/0".to_string())),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_octet_stream_media_type_is_accepted() {
+        let mut m = material("alpha", "1", b"fake-a");
+        m.media_type = "application/octet-stream".into();
+        assert!(verify(with_secrets(snapshot(1, 1, b"{}"), vec![m]), "0.2.0").is_ok());
+    }
+
+    #[test]
+    fn the_limits_accept_exactly_their_value() {
+        // 64 secrets are accepted, 65 are not.
+        let secrets = |n: usize| -> Vec<_> {
+            (0..n)
+                .map(|i| material(&format!("s{i}"), "1", b"x"))
+                .collect()
+        };
+        let ok = verify(
+            with_secrets(snapshot(1, 1, b"{}"), secrets(MAX_SECRETS)),
+            "0.2.0",
+        );
+        assert_eq!(ok.unwrap().secrets.len(), MAX_SECRETS);
+        let refused = verify(
+            with_secrets(snapshot(1, 1, b"{}"), secrets(MAX_SECRETS + 1)),
+            "0.2.0",
+        );
+        assert_eq!(refused.unwrap_err()[0].code, SECRET_TOO_LARGE);
+        // One value of exactly 1 MiB is accepted, one byte more is not.
+        let one = |n: usize| vec![material("alpha", "1", &vec![1; n])];
+        assert!(
+            verify(
+                with_secrets(snapshot(1, 1, b"{}"), one(MAX_SECRET_BYTES)),
+                "0.2.0"
+            )
+            .is_ok()
+        );
+        let refused = verify(
+            with_secrets(snapshot(1, 1, b"{}"), one(MAX_SECRET_BYTES + 1)),
+            "0.2.0",
+        );
+        assert_eq!(refused.unwrap_err()[0].code, SECRET_TOO_LARGE);
+        // A total of exactly 3 MiB is accepted, one byte more is not.
+        let total = |extra: usize| -> Vec<_> {
+            let mut list: Vec<_> = (0..2)
+                .map(|i| material(&format!("s{i}"), "1", &vec![1; MAX_SECRET_BYTES]))
+                .collect();
+            list.push(material("s2", "1", &vec![2; MAX_SECRET_BYTES - 1 + extra]));
+            list
+        };
+        let ok = verify(with_secrets(snapshot(1, 1, b"{}"), total(1)), "0.2.0").unwrap();
+        assert_eq!(ok.secrets.total_bytes(), MAX_SECRET_TOTAL_BYTES);
+        // Four values of 1 MiB would be over the total; the single-value cap
+        // is met, so only the total rule can refuse this one.
+        let mut over = total(1);
+        over.push(material("s3", "1", b"x"));
+        let failure = verify(with_secrets(snapshot(1, 1, b"{}"), over), "0.2.0").unwrap_err();
+        assert_eq!(
+            (failure[0].code.as_str(), failure[0].pointer.as_str()),
+            (SECRET_TOO_LARGE, "/secrets")
+        );
     }
 
     #[test]

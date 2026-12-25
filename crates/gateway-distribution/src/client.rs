@@ -299,7 +299,15 @@ impl Fencing {
                     events(
                         EventLevel::Error,
                         "generation_conflict",
-                        json!({ "snapshot_id": attempted, "active_sha256": active, "incoming_sha256": verified.revision.sha_hex() }),
+                        json!({
+                            "snapshot_id": attempted,
+                            "active_sha256": active,
+                            "incoming_sha256": verified.revision.sha_hex(),
+                            // The payloads can be equal while the bundles are not.
+                            "bundle_differs": self
+                                .floor()
+                                .is_some_and(|f| f.secrets_sha256 != verified.revision.secrets_sha256),
+                        }),
                     );
                 }
                 Step::Reply(result(
@@ -1455,7 +1463,7 @@ fn error_kind(error: &tonic::transport::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::envelope::tests::{SET, snapshot};
+    use crate::envelope::tests::{SET, material, snapshot, with_secrets};
 
     type Seen = Arc<std::sync::Mutex<Vec<(EventLevel, String, Value)>>>;
 
@@ -1531,6 +1539,36 @@ mod tests {
             fencing.on_snapshot(snapshot(2, 1, b"[]"), &events),
             Step::Apply(_)
         ));
+    }
+
+    #[test]
+    fn a_conflict_caused_by_another_bundle_says_so_without_printing_a_value() {
+        let (events, seen) = events();
+        let mut fencing = fencing();
+        let first = with_secrets(
+            snapshot(1, 3, b"{}"),
+            vec![material("alpha", "1", b"canary-a")],
+        );
+        let v = verified(fencing.on_snapshot(first, &events));
+        fencing.on_outcome(&v.revision, &ApplyOutcome::Applied);
+        let other = with_secrets(
+            snapshot(1, 3, b"{}"),
+            vec![material("alpha", "2", b"canary-b")],
+        );
+        let conflict = reply(fencing.on_snapshot(other, &events));
+        assert_eq!(conflict.errors[0].code, GENERATION_CONFLICT);
+        // Another payload under the same bundle is a conflict too, with the flag off.
+        let same_bundle = with_secrets(
+            snapshot(1, 3, b"{ }"),
+            vec![material("alpha", "1", b"canary-a")],
+        );
+        reply(fencing.on_snapshot(same_bundle, &events));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].2["bundle_differs"], true);
+        assert_eq!(seen[0].2["active_sha256"], seen[0].2["incoming_sha256"]);
+        assert_eq!(seen[1].2["bundle_differs"], false);
+        assert!(!format!("{seen:?}").contains("canary"));
     }
 
     #[test]
