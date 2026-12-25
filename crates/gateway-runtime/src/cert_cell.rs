@@ -319,7 +319,7 @@ impl ListenerCerts {
     }
 
     /// Removes the cells of `ids`.
-    pub fn forget(&self, ids: &[String]) {
+    fn forget(&self, ids: &[String]) {
         self.lock().retain(|id, _| !ids.contains(id));
     }
 

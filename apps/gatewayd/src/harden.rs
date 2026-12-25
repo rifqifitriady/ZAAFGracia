@@ -11,7 +11,15 @@ pub(crate) fn process() -> bool {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: prctl with PR_SET_DUMPABLE takes plain integers and has no pointers.
-        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) == 0 }
+        unsafe {
+            libc::prctl(
+                libc::PR_SET_DUMPABLE,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) == 0
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -28,7 +36,15 @@ mod tests {
         if std::env::var_os("HARDEN_CHILD").is_some() {
             assert!(super::process());
             // SAFETY: PR_GET_DUMPABLE takes no pointers.
-            let flag = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+            let flag = unsafe {
+                libc::prctl(
+                    libc::PR_GET_DUMPABLE,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            };
             assert_eq!(flag, 0);
             // The `process_open_fds` gauge reads this directory at scrape time (`metrics.rs`).
             assert!(

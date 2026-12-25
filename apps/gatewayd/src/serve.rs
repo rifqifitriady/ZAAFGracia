@@ -370,6 +370,10 @@ pub(crate) struct FirstGeneration {
     probes: Vec<TcpListener>,
     addresses: Vec<SocketAddr>,
     listeners: Vec<Value>,
+    /// The listeners' certificate cells: forgotten again if this generation
+    /// is dropped before it starts serving (a prepare that answered too
+    /// late, a stop that raced the hand-over).
+    registered: gateway_runtime::RegisteredCells<'static>,
 }
 
 impl FirstGeneration {
@@ -430,13 +434,13 @@ pub(crate) fn prepare_first(
     let snapshot = Snapshot::prepare(config, 1)?
         .with_plugins(plugins)
         .with_python(python);
-    registered.keep();
     Ok(FirstGeneration {
         snapshot,
         tls,
         probes,
         addresses,
         listeners,
+        registered,
     })
 }
 
@@ -477,7 +481,10 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
         probes,
         addresses,
         listeners,
+        registered,
     } = first;
+    // From here the generation is served; its cells stay for the process.
+    registered.keep();
     // The process-wide JWKS refresher (one `jwks-refresh` thread) starts
     // after telemetry, so its lines go through the event queue. Every JWKS
     // cache of the first generation is registered with it; JWT routes answer

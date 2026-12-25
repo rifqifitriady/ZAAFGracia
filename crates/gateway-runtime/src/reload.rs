@@ -159,14 +159,24 @@ pub struct ReloaderParts {
 
 /// `(id, version, sha256)` of every secret a generation was applied with:
 /// what the reloader compares to tell a changed bundle. No values.
-pub type SecretsFingerprint = Vec<(String, String, [u8; 32])>;
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SecretsFingerprint(Vec<(String, String, [u8; 32])>);
+
+impl std::fmt::Debug for SecretsFingerprint {
+    // Never prints a digest: only how many secrets it covers.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SecretsFingerprint({} secrets)", self.0.len())
+    }
+}
 
 /// The fingerprint of `bundle` (sorted by id, like the bundle).
 pub fn secrets_fingerprint(bundle: &SecretBundle) -> SecretsFingerprint {
-    bundle
-        .iter()
-        .map(|e| (e.id.clone(), e.version.clone(), e.sha256))
-        .collect()
+    SecretsFingerprint(
+        bundle
+            .iter()
+            .map(|e| (e.id.clone(), e.version.clone(), e.sha256))
+            .collect(),
+    )
 }
 
 struct State {
@@ -265,7 +275,7 @@ impl Reloader {
                     config_sha256: parts.initial_sha256,
                     activated_at_ms: now_ms(),
                 },
-                secrets: SecretsFingerprint::new(),
+                secrets: SecretsFingerprint::default(),
                 last: None,
             }),
         }
@@ -1115,6 +1125,20 @@ mod tests {
 
         stop.send(true).unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    }
+
+    #[test]
+    fn a_fingerprint_never_prints_a_digest() {
+        let bundle = SecretBundle::from_entries(vec![gateway_config::SecretEntry {
+            id: "edge-cert".into(),
+            version: "1".into(),
+            media_type: "application/x-pem-file".into(),
+            sha256: [0xab; 32],
+            value: gateway_config::Secret::new(b"fake".to_vec()),
+        }])
+        .unwrap();
+        let printed = format!("{:?}", secrets_fingerprint(&bundle));
+        assert_eq!(printed, "SecretsFingerprint(1 secrets)");
     }
 
     #[test]

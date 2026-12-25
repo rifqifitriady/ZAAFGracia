@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use gateway_config::{CompiledConfig, Problem};
+use gateway_config::{CompiledConfig, Problem, SecretBundle};
 use gateway_distribution::bootstrap::{self, Bootstrap, BootstrapError};
 use gateway_distribution::cache::{self, Cache};
 use gateway_distribution::client::{self, ClientConfig, ClientHandle, Startup};
@@ -537,18 +537,23 @@ impl Apply for ManagedApply {
             )),
             None => self.apply_first(snapshot),
         };
-        // Only an applied bundle is remembered: a refused one never served.
-        if matches!(result, ApplyOutcome::Applied) {
-            self.pins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record(&snapshot.secrets);
-        }
-        result
+        self.settle(result, &snapshot.secrets)
     }
 }
 
 impl ManagedApply {
+    /// Remembers the pins of `bundle` once it was applied; a refused bundle
+    /// never served, so it is not remembered. Returns `result` unchanged.
+    fn settle(&self, result: ApplyOutcome, bundle: &SecretBundle) -> ApplyOutcome {
+        if matches!(result, ApplyOutcome::Applied) {
+            self.pins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(bundle);
+        }
+        result
+    }
+
     fn new(bootstrap: Bootstrap, load: Load, first: mpsc::Sender<FirstSnapshot>) -> Self {
         Self {
             bootstrap,
@@ -1232,6 +1237,47 @@ mod tests {
         assert!(
             gateway_runtime::listener_certs().current(id).is_none(),
             "a refused first snapshot must not leave its key in the registry"
+        );
+    }
+
+    fn one_entry(digest: u8) -> SecretBundle {
+        SecretBundle::from_entries(vec![entry("edge-cert", "1", digest)]).unwrap()
+    }
+
+    #[test]
+    fn an_applied_bundle_is_remembered_and_its_pair_cannot_come_back_with_other_content() {
+        let (tx, _rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        // Nothing served yet: the same pair with another digest is not reuse.
+        assert!(apply.pins.lock().unwrap().check(&one_entry(9)).is_none());
+        assert_eq!(
+            apply.settle(ApplyOutcome::Applied, &one_entry(1)),
+            ApplyOutcome::Applied
+        );
+        // The same snapshot again is fine; other content for the pair is not.
+        let mut same = verified(b"{}");
+        same.secrets = Arc::new(one_entry(1));
+        assert!(apply.pins.lock().unwrap().check(&same.secrets).is_none());
+        let mut other = verified(b"{}");
+        other.secrets = Arc::new(one_entry(9));
+        let ApplyOutcome::Rejected(errors) = apply.apply(&other) else {
+            panic!("a reused pair must be refused")
+        };
+        assert_eq!(
+            (errors[0].code.as_str(), errors[0].pointer.as_str()),
+            ("SECRET_REUSED", "/secrets/edge-cert")
+        );
+    }
+
+    #[test]
+    fn a_refused_bundle_leaves_the_pins_as_they_were() {
+        let (tx, _rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        let refused = ApplyOutcome::Rejected(vec![ApplyFailure::new("X", "/y", "z")]);
+        assert_eq!(apply.settle(refused.clone(), &one_entry(1)), refused);
+        assert!(
+            apply.pins.lock().unwrap().check(&one_entry(9)).is_none(),
+            "a bundle that never served is not remembered"
         );
     }
 

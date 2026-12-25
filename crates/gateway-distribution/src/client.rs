@@ -1269,9 +1269,11 @@ impl Client {
             ApplyOutcome::Applied => {
                 self.fallback = Fallback::None;
                 self.config.staleness.set_limit(attempt.max_stale_seconds);
-                self.status
-                    .set_active(&attempt.deployment_set_id, &attempt.revision);
-                self.status.set_secret_pins(attempt.secret_pins.clone());
+                self.status.set_active_with_secrets(
+                    &attempt.deployment_set_id,
+                    &attempt.revision,
+                    attempt.secret_pins.clone(),
+                );
             }
             ApplyOutcome::Rejected(errors) => {
                 let codes: Vec<&str> = errors.iter().map(|e| e.code.as_str()).collect();
