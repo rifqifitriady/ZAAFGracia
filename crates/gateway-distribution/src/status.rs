@@ -74,6 +74,8 @@ struct Inner {
     last_write_at_ms: Option<i64>,
     last_write_error: Option<String>,
     last_load: Option<LastLoad>,
+    /// `(id, version)` of every secret the active revision was applied with.
+    secret_pins: Vec<(String, String)>,
 }
 
 pub struct ManagedStatus {
@@ -264,6 +266,13 @@ impl ManagedStatus {
         inner.active = Some(revision.clone());
         inner.from_cache = source == Source::Cache;
         inner.source.get_or_insert(source);
+        inner.secret_pins.clear();
+    }
+
+    /// The ids and versions of the bundle the active revision was applied with
+    /// (never values or digests).
+    pub fn set_secret_pins(&self, pins: Vec<(String, String)>) {
+        self.lock().secret_pins = pins;
     }
 
     /// `(epoch, generation)` of the active revision, `(0, 0)` before one.
@@ -329,6 +338,7 @@ impl ManagedStatus {
                 "next_attempt_at_ms": inner.next_attempt_at_ms,
             },
             "active": active,
+            "secrets": inner.secret_pins.iter().map(|(id, version)| json!({ "id": id, "version": version })).collect::<Vec<_>>(),
             "last_apply": last_apply,
             "identity": {
                 "serial": inner.serial,
@@ -342,6 +352,36 @@ impl ManagedStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key_of(epoch: u64, generation: u64) -> RevisionKey {
+        RevisionKey {
+            source_id: "control-plane:s".into(),
+            epoch,
+            generation,
+            snapshot_id: format!("s/{epoch}/{generation}"),
+            payload_sha256: [0xab; 32],
+            secrets_sha256: None,
+        }
+    }
+
+    #[test]
+    fn the_status_lists_secret_ids_and_versions_and_nothing_else() {
+        let status = ManagedStatus::new("n", "e");
+        let key = key_of(1, 1);
+        status.set_active("s", &key);
+        status.set_secret_pins(vec![("edge-cert".into(), "3".into())]);
+        let body = status.to_json();
+        assert_eq!(
+            body["secrets"],
+            json!([{ "id": "edge-cert", "version": "3" }])
+        );
+        status.set_active("s", &key);
+        assert_eq!(
+            status.to_json()["secrets"],
+            json!([]),
+            "a new activation clears the pins until they are set"
+        );
+    }
 
     #[test]
     fn the_status_starts_waiting_and_follows_the_client() {

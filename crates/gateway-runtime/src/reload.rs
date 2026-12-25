@@ -76,6 +76,9 @@ pub enum ReloadOutcome {
     Applied {
         generation: u64,
         previous: u64,
+        /// The configuration document differs from the active one. A bundle
+        /// that differs while the document does not is not counted: the
+        /// generation advances and the certificates rotate with `false`.
         changed: bool,
         warnings: Vec<Problem>,
     },

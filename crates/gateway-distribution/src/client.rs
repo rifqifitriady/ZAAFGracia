@@ -653,6 +653,8 @@ struct Attempt {
     revision: RevisionKey,
     max_stale_seconds: u64,
     origin: Origin,
+    /// Ids and versions of the bundle (no values).
+    secret_pins: Vec<(String, String)>,
 }
 
 impl Attempt {
@@ -662,6 +664,11 @@ impl Attempt {
             revision: verified.revision.clone(),
             max_stale_seconds: verified.max_stale_seconds,
             origin,
+            secret_pins: verified
+                .secrets
+                .iter()
+                .map(|e| (e.id.clone(), e.version.clone()))
+                .collect(),
         }
     }
 }
@@ -1264,6 +1271,7 @@ impl Client {
                 self.config.staleness.set_limit(attempt.max_stale_seconds);
                 self.status
                     .set_active(&attempt.deployment_set_id, &attempt.revision);
+                self.status.set_secret_pins(attempt.secret_pins.clone());
             }
             ApplyOutcome::Rejected(errors) => {
                 let codes: Vec<&str> = errors.iter().map(|e| e.code.as_str()).collect();
@@ -1513,6 +1521,40 @@ mod tests {
         assert_eq!(ack.status, ApplyStatus::Ack as i32);
         assert_eq!(ack.active_revision.unwrap().generation, 3);
         assert_eq!(ack.attempted_snapshot_id, format!("{SET}/1/3"));
+    }
+
+    #[test]
+    fn an_attempt_keeps_the_ids_and_versions_of_the_bundle_and_no_values() {
+        let (events, _) = events();
+        let fencing = fencing();
+        let mut v = verified(fencing.on_snapshot(snapshot(1, 3, b"{}"), &events));
+        v.secrets = Arc::new(
+            gateway_config::SecretBundle::from_entries(vec![
+                gateway_config::SecretEntry {
+                    id: "edge-key".into(),
+                    version: "2".into(),
+                    media_type: "application/x-pem-file".into(),
+                    sha256: [0; 32],
+                    value: gateway_config::Secret::new(b"fake".to_vec()),
+                },
+                gateway_config::SecretEntry {
+                    id: "edge-cert".into(),
+                    version: "5".into(),
+                    media_type: "application/x-pem-file".into(),
+                    sha256: [1; 32],
+                    value: gateway_config::Secret::new(b"fake".to_vec()),
+                },
+            ])
+            .unwrap(),
+        );
+        let attempt = Attempt::of(&v, Origin::ControlPlane);
+        assert_eq!(
+            attempt.secret_pins,
+            [
+                ("edge-cert".to_string(), "5".to_string()),
+                ("edge-key".to_string(), "2".to_string())
+            ]
+        );
     }
 
     #[test]

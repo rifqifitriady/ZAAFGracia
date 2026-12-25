@@ -55,7 +55,7 @@ pub(crate) const CAPABILITIES: [&str; 19] = [
 ];
 
 /// Listed by a managed node only: the standalone `/v1/status` never claims
-/// them (E2a).
+/// them.
 pub(crate) const MANAGED_ONLY_CAPABILITIES: [&str; 1] = ["secret_bundle"];
 
 /// Access log queue length; entries beyond it are dropped and counted.

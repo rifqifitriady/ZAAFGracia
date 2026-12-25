@@ -8,7 +8,7 @@
 //! bound and readiness is 503 `no_snapshot`. The first snapshot runs the
 //! standalone startup steps on the `managed-apply` thread; the main thread
 //! then serves it and the ACK goes out once every listener accepts. Later
-//! snapshots go through `Reloader::apply_bytes`.
+//! snapshots go through `Reloader::apply_snapshot`.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -39,11 +39,12 @@ use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::cli::{Output, ServeArgs};
+use crate::secret_pins::HeldPins;
 use crate::serve::{
     self, ACCESS_LOG_CAPACITY, CAPABILITIES, FirstGeneration, GenerationRun,
     MANAGED_ONLY_CAPABILITIES, SIGNAL_UNAVAILABLE,
 };
-use crate::{admin, config_file, exit, output, sighup};
+use crate::{admin, config_file, exit, harden, output, sighup};
 
 /// How long SIGTERM or SIGINT before the first snapshot may take to close
 /// the stream; the process then exits 0 (within 1 s in total).
@@ -508,14 +509,38 @@ struct ManagedApply {
     /// runs, another first snapshot answers `RELOAD_BUSY` instead of racing
     /// it for the probe sockets.
     stuck: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Digests of the `(id, version)` pairs this process applied: the control
+    /// plane never changes the content of a pair, so another digest for a
+    /// known pair is a replayed or forged bundle.
+    pins: Mutex<HeldPins>,
 }
 
 impl Apply for ManagedApply {
     fn apply(&self, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
-        match self.reloader.get() {
-            Some(reloader) => outcome(reloader.apply_bytes(Trigger::Managed, &snapshot.payload)),
-            None => self.apply_first(snapshot),
+        if let Some(failure) = self
+            .pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check(&snapshot.secrets)
+        {
+            return ApplyOutcome::Rejected(vec![failure]);
         }
+        let result = match self.reloader.get() {
+            Some(reloader) => outcome(reloader.apply_snapshot(
+                Trigger::Managed,
+                &snapshot.payload,
+                &snapshot.secrets,
+            )),
+            None => self.apply_first(snapshot),
+        };
+        // Only an applied bundle is remembered: a refused one never served.
+        if matches!(result, ApplyOutcome::Applied) {
+            self.pins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(&snapshot.secrets);
+        }
+        result
     }
 }
 
@@ -528,6 +553,7 @@ impl ManagedApply {
             first: Mutex::new(Some(first)),
             prepare_timeout: PREPARE_TIMEOUT,
             stuck: Mutex::new(None),
+            pins: Mutex::new(HeldPins::default()),
         }
     }
 
@@ -623,20 +649,18 @@ fn prepare_first(
             json!({ "code": warning.code, "pointer": warning.pointer, "message": warning.message }),
         );
     }
-    for warning in managed_warnings(&loaded.config) {
+    let managed_notes = managed_warnings(&loaded.config);
+    let level = loaded.config.native.spec.telemetry.log_level.into();
+    let first = serve::prepare_first(loaded.config, bootstrap.directory(), &snapshot.secrets)
+        .map_err(|problem| rejected(vec![problem]))?;
+    // After the prepare succeeded: a snapshot that is refused warns of nothing.
+    for warning in managed_notes {
         emit(
             Level::Warn,
             "config_warning",
             json!({ "code": warning.code, "pointer": warning.pointer, "message": warning.message }),
         );
     }
-    let level = loaded.config.native.spec.telemetry.log_level.into();
-    let first = serve::prepare_first(
-        loaded.config,
-        bootstrap.directory(),
-        &gateway_config::SecretBundle::empty(),
-    )
-    .map_err(|problem| rejected(vec![problem]))?;
     Ok((first, loaded.sha256, level))
 }
 
@@ -708,6 +732,9 @@ fn signal_unavailable(output: Output, message: &str) -> u8 {
 }
 
 pub fn run(args: &ServeArgs, path: &Path) -> u8 {
+    if !harden::process() {
+        warn_line("harden_failed", json!({}));
+    }
     // 1. Signal handlers before anything slow, then bootstrap and identity.
     let sighup = match sighup::install() {
         Ok(slot) => slot,
@@ -1022,6 +1049,129 @@ mod tests {
             apply.first.lock().unwrap().is_some(),
             "still waiting for a first snapshot"
         );
+    }
+
+    fn https_refs_document() -> Vec<u8> {
+        let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../examples/standalone/gateway-minimal.json"
+        ))
+        .unwrap();
+        doc["spec"]["listeners"][0]["protocol"] = serde_json::json!("HTTPS");
+        doc["spec"]["listeners"][0]["tls"] =
+            serde_json::json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" });
+        doc.to_string().into_bytes()
+    }
+
+    fn entry(id: &str, version: &str, digest: u8) -> gateway_config::SecretEntry {
+        gateway_config::SecretEntry {
+            id: id.into(),
+            version: version.into(),
+            media_type: "application/x-pem-file".into(),
+            sha256: [digest; 32],
+            value: gateway_config::Secret::new(b"fake".to_vec()),
+        }
+    }
+
+    #[test]
+    fn a_first_snapshot_whose_references_are_not_in_the_bundle_is_nacked_and_keeps_waiting() {
+        let (tx, rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        let ApplyOutcome::Rejected(errors) = apply.apply(&verified(&https_refs_document())) else {
+            panic!("a missing secret must be refused")
+        };
+        let seen: Vec<(&str, &str)> = errors
+            .iter()
+            .map(|e| (e.code.as_str(), e.pointer.as_str()))
+            .collect();
+        assert_eq!(
+            seen[0],
+            ("SECRET_MISSING", "/spec/listeners/0/tls/certificate_ref")
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(
+            apply.first.lock().unwrap().is_some(),
+            "still waiting for a first snapshot"
+        );
+    }
+
+    #[test]
+    fn a_bundle_nothing_references_is_nacked() {
+        let (tx, _rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        let mut snapshot = verified(include_bytes!(
+            "../../../examples/standalone/gateway-minimal.json"
+        ));
+        snapshot.secrets = Arc::new(
+            gateway_config::SecretBundle::from_entries(vec![entry("stray", "1", 0)]).unwrap(),
+        );
+        let ApplyOutcome::Rejected(errors) = apply.apply(&snapshot) else {
+            panic!("must be refused")
+        };
+        assert_eq!(
+            (errors[0].code.as_str(), errors[0].pointer.as_str()),
+            ("SECRET_UNREFERENCED", "/secrets/stray")
+        );
+    }
+
+    #[test]
+    fn the_first_snapshots_bundle_reaches_the_prepare() {
+        // Both references are in the bundle, so the refusal comes from reading
+        // the (not a PEM) values, which shows the bundle was passed on.
+        let (tx, rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        let mut snapshot = verified(&https_refs_document());
+        snapshot.secrets = Arc::new(
+            gateway_config::SecretBundle::from_entries(vec![
+                entry("edge-cert", "1", 1),
+                entry("edge-key", "1", 2),
+            ])
+            .unwrap(),
+        );
+        let ApplyOutcome::Rejected(errors) = apply.apply(&snapshot) else {
+            panic!("a value that is not a certificate must be refused")
+        };
+        assert!(
+            errors
+                .iter()
+                .all(|e| e.code != "SECRET_MISSING" && e.code != "SECRET_UNREFERENCED"),
+            "{errors:?}"
+        );
+        assert!(errors[0].pointer.starts_with("/spec/listeners/0/tls/"));
+        assert!(!format!("{errors:?}").contains("fake"));
+        assert!(rx.try_recv().is_err());
+        let other =
+            gateway_config::SecretBundle::from_entries(vec![entry("edge-cert", "1", 7)]).unwrap();
+        assert!(
+            apply.pins.lock().unwrap().check(&other).is_none(),
+            "a refused bundle is not remembered"
+        );
+    }
+
+    #[test]
+    fn a_reused_secret_version_with_other_content_is_nacked_before_anything_runs() {
+        let (tx, rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        apply.pins.lock().unwrap().record(
+            &gateway_config::SecretBundle::from_entries(vec![entry("edge-cert", "1", 1)]).unwrap(),
+        );
+        let mut snapshot = verified(&https_refs_document());
+        snapshot.secrets = Arc::new(
+            gateway_config::SecretBundle::from_entries(vec![
+                entry("edge-cert", "1", 9),
+                entry("edge-key", "1", 2),
+            ])
+            .unwrap(),
+        );
+        let ApplyOutcome::Rejected(errors) = apply.apply(&snapshot) else {
+            panic!("a reused version must be refused")
+        };
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            (errors[0].code.as_str(), errors[0].pointer.as_str()),
+            ("SECRET_REUSED", "/secrets/edge-cert")
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(apply.first.lock().unwrap().is_some());
     }
 
     #[test]

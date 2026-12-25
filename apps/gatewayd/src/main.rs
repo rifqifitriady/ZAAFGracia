@@ -28,9 +28,11 @@ mod cli;
 mod config_file;
 mod exit;
 mod explain;
+mod harden;
 mod managed;
 mod output;
 mod sd_notify;
+mod secret_pins;
 mod serve;
 mod sighup;
 

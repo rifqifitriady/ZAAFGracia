@@ -57,10 +57,12 @@ pub fn unavailable_capabilities_in(config: &CompiledConfig, mode: Mode) -> Vec<P
     problems
 }
 
+/// Warning code: a managed node's listener reads its private key from a file.
 pub const TLS_KEY_FILE_IN_MANAGED_MODE: &str = "TLS_KEY_FILE_IN_MANAGED_MODE";
 
-/// Notes for a managed node. A listener that reads its private key from a file keeps working, but the
-/// key then lives on the node's disk and the control plane cannot rotate it (E2 spec 9.1).
+/// Notes for a managed node. A listener that reads its private key from a
+/// file keeps working, but the key then lives on the node's disk and the
+/// control plane cannot rotate it (E2 spec 9.1).
 pub fn managed_warnings(config: &CompiledConfig) -> Vec<Problem> {
     let mut warnings = Vec::new();
     for (i, listener) in config.listeners.iter().enumerate() {
