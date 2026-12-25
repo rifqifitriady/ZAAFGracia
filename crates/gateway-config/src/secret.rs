@@ -70,8 +70,15 @@ impl Secret {
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        wipe(&mut self.bytes);
+        wipe_buffer(&mut self.bytes);
     }
+}
+
+/// Wipes the used bytes of the buffer and then everything the allocation holds beyond them (a
+/// vector that was truncated or built with spare room keeps earlier content there).
+fn wipe_buffer(bytes: &mut Vec<u8>) {
+    wipe(bytes);
+    zeroize::Zeroize::zeroize(bytes);
 }
 
 impl fmt::Debug for Secret {
@@ -201,6 +208,25 @@ mod tests {
             wiped() - before,
             8,
             "every entry of a dropped bundle is wiped"
+        );
+    }
+
+    #[test]
+    fn the_wipe_reaches_the_spare_capacity_of_the_buffer() {
+        let mut bytes = Vec::with_capacity(64);
+        bytes.extend([0xAB_u8; 40]);
+        bytes.truncate(8);
+        let before = wiped();
+        wipe_buffer(&mut bytes);
+        assert_eq!(wiped() - before, 8, "the used bytes go through wipe");
+        assert!(bytes.is_empty());
+        let capacity = bytes.capacity();
+        assert!(capacity >= 40);
+        // SAFETY: `zeroize` wrote every byte of the allocation, so all `capacity` bytes are initialised.
+        unsafe { bytes.set_len(capacity) };
+        assert!(
+            bytes.iter().all(|b| *b == 0),
+            "no byte of the allocation survives, including those past the length"
         );
     }
 

@@ -61,4 +61,23 @@ mod tests {
             "the byte list of the canary"
         );
     }
+
+    #[test]
+    fn the_pretty_form_of_a_snapshot_prints_no_byte_list() {
+        let snapshot = proto::Snapshot {
+            secrets: vec![proto::SecretMaterial {
+                secret_id: "k".into(),
+                value: CANARY.to_vec(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let printed = format!("{snapshot:#?}");
+        assert!(printed.contains("[redacted; 25 bytes]"));
+        assert!(!printed.contains("canary"));
+        assert!(
+            !printed.contains("99,"),
+            "a pretty-printed byte list of the canary"
+        );
+    }
 }
