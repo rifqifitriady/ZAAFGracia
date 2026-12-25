@@ -150,12 +150,16 @@ impl Startup {
 pub const TEMPORARY: [&str; 3] = ["RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"];
 /// NACK codes of an envelope that never reached fencing: such a snapshot
 /// does not count as arrived (C3 spec §10.4 step 2).
-const ENVELOPE_CODES: [&str; 6] = [
+const ENVELOPE_CODES: [&str; 10] = [
     envelope::ENVELOPE_INVALID,
     envelope::PAYLOAD_FORMAT_UNSUPPORTED,
     envelope::PAYLOAD_TOO_LARGE,
     envelope::PAYLOAD_DIGEST_MISMATCH,
     envelope::SECRETS_UNSUPPORTED,
+    envelope::SECRET_INVALID,
+    envelope::SECRET_TOO_LARGE,
+    envelope::SECRET_DIGEST_MISMATCH,
+    envelope::SECRETS_DIGEST_MISMATCH,
     envelope::RUNTIME_TOO_OLD,
 ];
 
@@ -1548,6 +1552,25 @@ mod tests {
             ),
             (envelope::CAPABILITY_MISSING, "/required_capabilities/2")
         );
+    }
+
+    #[test]
+    fn the_secret_envelope_codes_never_count_as_reaching_fencing() {
+        for code in [
+            envelope::SECRETS_UNSUPPORTED,
+            envelope::SECRET_INVALID,
+            envelope::SECRET_TOO_LARGE,
+            envelope::SECRET_DIGEST_MISMATCH,
+            envelope::SECRETS_DIGEST_MISMATCH,
+        ] {
+            assert!(
+                ENVELOPE_CODES.contains(&code),
+                "{code} must be an envelope code"
+            );
+        }
+        // A fence refusal and an apply refusal are not envelope codes.
+        assert!(!ENVELOPE_CODES.contains(&"GENERATION_CONFLICT"));
+        assert!(!ENVELOPE_CODES.contains(&"SECRET_MISSING"));
     }
 
     #[test]

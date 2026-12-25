@@ -363,6 +363,7 @@ mod tests {
             generation: 7,
             snapshot_id: "s/2/7".into(),
             payload_sha256: [0xab; 32],
+            secrets_sha256: None,
         };
         status.set_active("s", &key);
         status.record_apply(6, "s/2/7", true, &[]);
@@ -410,6 +411,7 @@ mod tests {
             generation: 7,
             snapshot_id: "s/2/7".into(),
             payload_sha256: [0xab; 32],
+            secrets_sha256: None,
         };
         status.cache_loaded(&CacheLoad {
             at_ms: 1_000_000,

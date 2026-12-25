@@ -395,6 +395,8 @@ impl Cache {
                     .ok_or("format")?,
                 snapshot_id: rtext("snapshot_id")?.to_string(),
                 payload_sha256: sha_from_hex(rtext("payload_sha256")?).ok_or("format")?,
+                // The cache holds no secret and no digest of one.
+                secrets_sha256: None,
             },
             required_capabilities,
             max_stale_seconds: number("max_stale_seconds")?,

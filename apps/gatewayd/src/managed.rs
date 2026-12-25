@@ -1072,11 +1072,13 @@ mod tests {
                 generation: 1,
                 snapshot_id: String::new(),
                 payload_sha256: [0; 32],
+                secrets_sha256: None,
             },
             required_capabilities: vec![],
             payload: payload.to_vec(),
             max_stale_seconds: 0,
             minimum_runtime_version: String::new(),
+            secrets: std::sync::Arc::new(gateway_config::SecretBundle::empty()),
         }
     }
 
@@ -1097,11 +1099,13 @@ mod tests {
                 generation,
                 snapshot_id: format!("{SET}/1/{generation}"),
                 payload_sha256: openssl::sha::sha256(&payload),
+                secrets_sha256: None,
             },
             required_capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
             payload,
             max_stale_seconds,
             minimum_runtime_version: String::new(),
+            secrets: std::sync::Arc::new(gateway_config::SecretBundle::empty()),
         }
     }
 

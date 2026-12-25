@@ -1,6 +1,13 @@
 //! Envelope checks (spec §5.1, §5.4): run first on every snapshot, before
 //! fencing. The payload is not parsed here; only its size and digest are.
 
+use std::sync::Arc;
+
+use gateway_config::{
+    MAX_SECRET_BYTES, MAX_SECRET_TOTAL_BYTES, MAX_SECRETS, Secret, SecretBundle, SecretEntry,
+    is_secret_id, wipe,
+};
+
 use crate::proto;
 
 pub const PAYLOAD_FORMAT: &str = "gateway.example.org/v1alpha1+json";
@@ -11,6 +18,14 @@ pub const PAYLOAD_FORMAT_UNSUPPORTED: &str = "PAYLOAD_FORMAT_UNSUPPORTED";
 pub const PAYLOAD_TOO_LARGE: &str = "PAYLOAD_TOO_LARGE";
 pub const PAYLOAD_DIGEST_MISMATCH: &str = "PAYLOAD_DIGEST_MISMATCH";
 pub const SECRETS_UNSUPPORTED: &str = "SECRETS_UNSUPPORTED";
+pub const SECRET_INVALID: &str = "SECRET_INVALID";
+pub const SECRET_TOO_LARGE: &str = "SECRET_TOO_LARGE";
+pub const SECRET_DIGEST_MISMATCH: &str = "SECRET_DIGEST_MISMATCH";
+pub const SECRETS_DIGEST_MISMATCH: &str = "SECRETS_DIGEST_MISMATCH";
+/// Produced at apply time, spelled once in `gateway-config`.
+pub use gateway_config::{SECRET_MISSING, SECRET_REUSED, SECRET_UNREFERENCED};
+
+const MAX_VERSION_CHARS: usize = 64;
 pub const RUNTIME_TOO_OLD: &str = "RUNTIME_TOO_OLD";
 pub const CAPABILITY_MISSING: &str = "CAPABILITY_MISSING";
 
@@ -64,6 +79,8 @@ pub struct RevisionKey {
     pub generation: u64,
     pub snapshot_id: String,
     pub payload_sha256: [u8; 32],
+    /// Digest of the secret bundle; `None` when the bundle is empty.
+    pub secrets_sha256: Option<[u8; 32]>,
 }
 
 impl RevisionKey {
@@ -86,6 +103,30 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// SHA-256 over `"<id> <version> <sha256 hex>\n"` for each line, which the
+/// caller has sorted by id.
+pub fn secrets_digest_of(lines: &[(&str, &str, [u8; 32])]) -> [u8; 32] {
+    let mut text = String::new();
+    for (id, version, sha) in lines {
+        text.push_str(id);
+        text.push(' ');
+        text.push_str(version);
+        text.push(' ');
+        text.push_str(&hex(sha));
+        text.push('\n');
+    }
+    openssl::sha::sha256(text.as_bytes())
+}
+
+/// The digest of a bundle (its entries are sorted by id).
+pub fn secrets_digest(bundle: &SecretBundle) -> [u8; 32] {
+    let lines: Vec<(&str, &str, [u8; 32])> = bundle
+        .iter()
+        .map(|e| (e.id.as_str(), e.version.as_str(), e.sha256))
+        .collect();
+    secrets_digest_of(&lines)
+}
+
 /// A snapshot whose envelope passed every check.
 #[derive(Debug, Clone)]
 pub struct VerifiedSnapshot {
@@ -97,6 +138,9 @@ pub struct VerifiedSnapshot {
     pub max_stale_seconds: u64,
     /// Kept for the disk cache, which rebuilds and re-verifies the envelope.
     pub minimum_runtime_version: String,
+    /// The verified secrets of the snapshot. Its `Debug` prints ids and
+    /// versions only.
+    pub secrets: Arc<SecretBundle>,
 }
 
 /// Decimal `1 ≤ epoch ≤ 2^63−1` with no leading zeros.
@@ -139,19 +183,22 @@ fn fail(code: &str, pointer: &str, message: &str) -> Vec<ApplyFailure> {
 }
 
 /// Checks the envelope of `snapshot` for a node running `runtime_version`.
-/// The first failing check decides the NACK. `secrets` is checked first and
-/// nothing in it is read, stored or logged.
+/// The first failing check decides the NACK. `secrets` is checked first; the
+/// values are moved into wiped-on-drop `Secret`s and never logged.
 pub fn verify(
     snapshot: proto::Snapshot,
     runtime_version: &str,
 ) -> Result<VerifiedSnapshot, Vec<ApplyFailure>> {
-    if !snapshot.secrets.is_empty() {
-        return Err(fail(
-            SECRETS_UNSUPPORTED,
-            "/secrets",
-            "secret bundles are not supported by this node",
-        ));
-    }
+    let mut secrets = snapshot.secrets;
+    let bundle = match check_secrets(&mut secrets, &snapshot.secrets_sha256) {
+        Ok(bundle) => bundle,
+        Err(failure) => {
+            for message in &mut secrets {
+                wipe(&mut message.value);
+            }
+            return Err(vec![failure]);
+        }
+    };
     if snapshot.payload_format != PAYLOAD_FORMAT {
         return Err(fail(
             PAYLOAD_FORMAT_UNSUPPORTED,
@@ -250,12 +297,110 @@ pub fn verify(
             generation: revision.generation,
             snapshot_id: revision.snapshot_id,
             payload_sha256,
+            secrets_sha256: (!bundle.is_empty()).then(|| secrets_digest(&bundle)),
         },
         required_capabilities: snapshot.required_capabilities,
         payload: snapshot.runtime_config_json,
         max_stale_seconds: snapshot.max_stale_seconds,
         minimum_runtime_version: snapshot.minimum_runtime_version,
+        secrets: Arc::new(bundle),
     })
+}
+
+/// The secret checks of spec 9.3, in table order. On success the values are
+/// moved out of the messages into `Secret`s and the messages hold empty
+/// vectors.
+fn check_secrets(
+    secrets: &mut [proto::SecretMaterial],
+    claimed_digest: &[u8],
+) -> Result<SecretBundle, ApplyFailure> {
+    let failure =
+        |code: &str, pointer: String, message: &str| ApplyFailure::new(code, pointer, message);
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, m) in secrets.iter().enumerate() {
+        let pointer = || format!("/secrets/{i}");
+        let well_formed = is_secret_id(&m.secret_id)
+            && !m.version.is_empty()
+            && m.version.chars().count() <= MAX_VERSION_CHARS
+            && matches!(
+                m.media_type.as_str(),
+                "application/x-pem-file" | "application/octet-stream"
+            )
+            && !m.value.is_empty()
+            && m.sha256.len() == 32;
+        if !well_formed {
+            return Err(failure(
+                SECRET_INVALID,
+                pointer(),
+                "the secret is malformed",
+            ));
+        }
+        if !seen.insert(m.secret_id.clone()) {
+            return Err(failure(
+                SECRET_INVALID,
+                pointer(),
+                "the secret id is repeated",
+            ));
+        }
+    }
+    let mut total = 0usize;
+    if secrets.len() > MAX_SECRETS {
+        return Err(failure(
+            SECRET_TOO_LARGE,
+            "/secrets".into(),
+            "there are more than 64 secrets",
+        ));
+    }
+    for (i, m) in secrets.iter().enumerate() {
+        if m.value.len() > MAX_SECRET_BYTES {
+            return Err(failure(
+                SECRET_TOO_LARGE,
+                format!("/secrets/{i}"),
+                "a secret is larger than 1048576 bytes",
+            ));
+        }
+        total += m.value.len();
+    }
+    if total > MAX_SECRET_TOTAL_BYTES {
+        return Err(failure(
+            SECRET_TOO_LARGE,
+            "/secrets".into(),
+            "the secrets are larger than 3145728 bytes in total",
+        ));
+    }
+    for (i, m) in secrets.iter().enumerate() {
+        if openssl::sha::sha256(&m.value)[..] != m.sha256[..] {
+            return Err(failure(
+                SECRET_DIGEST_MISMATCH,
+                format!("/secrets/{i}/sha256"),
+                "a secret does not match its sha256",
+            ));
+        }
+    }
+    let entries: Vec<SecretEntry> = secrets
+        .iter_mut()
+        .map(|m| SecretEntry {
+            id: std::mem::take(&mut m.secret_id),
+            version: std::mem::take(&mut m.version),
+            media_type: std::mem::take(&mut m.media_type),
+            sha256: <[u8; 32]>::try_from(m.sha256.as_slice()).expect("length checked above"),
+            value: Secret::new(std::mem::take(&mut m.value)),
+        })
+        .collect();
+    let bundle = SecretBundle::from_entries(entries).expect("ids checked above");
+    let expected = if bundle.is_empty() {
+        Vec::new()
+    } else {
+        secrets_digest(&bundle).to_vec()
+    };
+    if claimed_digest != expected.as_slice() {
+        return Err(failure(
+            SECRETS_DIGEST_MISMATCH,
+            "/secrets_sha256".into(),
+            "the bundle does not match secrets_sha256",
+        ));
+    }
+    Ok(bundle)
 }
 
 /// `CAPABILITY_MISSING`, one error per required name this node lacks, with
@@ -306,6 +451,194 @@ pub(crate) mod tests {
         verify(snapshot, "0.2.0").unwrap_err()[0].code.clone()
     }
 
+    pub fn material(id: &str, version: &str, value: &[u8]) -> proto::SecretMaterial {
+        proto::SecretMaterial {
+            secret_id: id.into(),
+            version: version.into(),
+            media_type: "application/x-pem-file".into(),
+            value: value.to_vec(),
+            sha256: openssl::sha::sha256(value).to_vec(),
+        }
+    }
+
+    /// `snapshot(..)` with `secrets` and the digest a control plane would send.
+    pub fn with_secrets(
+        mut snapshot: proto::Snapshot,
+        secrets: Vec<proto::SecretMaterial>,
+    ) -> proto::Snapshot {
+        let mut lines: Vec<(&str, &str, [u8; 32])> = secrets
+            .iter()
+            .map(|m| {
+                (
+                    m.secret_id.as_str(),
+                    m.version.as_str(),
+                    openssl::sha::sha256(&m.value),
+                )
+            })
+            .collect();
+        lines.sort_by(|a, b| a.0.cmp(b.0));
+        snapshot.secrets_sha256 = if lines.is_empty() {
+            Vec::new()
+        } else {
+            secrets_digest_of(&lines).to_vec()
+        };
+        snapshot.secrets = secrets;
+        snapshot
+    }
+
+    #[test]
+    fn the_shared_vector_gives_the_same_digest() {
+        let text = include_str!("../../../contracts/config/test-vectors/secrets-sha256-v1.json");
+        let vector: serde_json::Value = serde_json::from_str(text).unwrap();
+        for case in vector["cases"].as_array().unwrap() {
+            let mut lines: Vec<(String, String, [u8; 32])> = case["secrets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    let value = s["value"].as_str().unwrap().as_bytes();
+                    (
+                        s["id"].as_str().unwrap().to_string(),
+                        s["version"].as_str().unwrap().to_string(),
+                        openssl::sha::sha256(value),
+                    )
+                })
+                .collect();
+            lines.sort_by(|a, b| a.0.cmp(&b.0));
+            let refs: Vec<(&str, &str, [u8; 32])> = lines
+                .iter()
+                .map(|(a, b, c)| (a.as_str(), b.as_str(), *c))
+                .collect();
+            assert_eq!(
+                hex(&secrets_digest_of(&refs)),
+                case["secrets_sha256"].as_str().unwrap(),
+                "{}",
+                case["name"]
+            );
+            for (id, _, sha) in &lines {
+                assert_eq!(hex(sha), case["value_sha256"][id].as_str().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn a_bundle_is_verified_and_its_values_leave_the_message() {
+        let secrets = vec![
+            material("beta", "2", b"fake-b"),
+            material("alpha", "1", b"fake-a"),
+        ];
+        let verified = verify(with_secrets(snapshot(1, 1, b"{}"), secrets), "0.2.0").unwrap();
+        assert_eq!(verified.secrets.len(), 2);
+        assert_eq!(
+            verified.secrets.get("alpha").unwrap().value.expose(),
+            b"fake-a"
+        );
+        assert_eq!(
+            verified.revision.secrets_sha256,
+            Some(secrets_digest(&verified.secrets))
+        );
+        let empty = verify(snapshot(1, 1, b"{}"), "0.2.0").unwrap();
+        assert!(empty.secrets.is_empty() && empty.revision.secrets_sha256.is_none());
+    }
+
+    #[test]
+    fn each_secret_rule_has_its_code_and_pointer() {
+        let bad = |edit: &dyn Fn(&mut Vec<proto::SecretMaterial>)| {
+            let mut secrets = vec![
+                material("alpha", "1", b"fake-a"),
+                material("beta", "1", b"fake-b"),
+            ];
+            edit(&mut secrets);
+            let snapshot = with_secrets(snapshot(1, 1, b"{}"), secrets);
+            let failure = verify(snapshot, "0.2.0").unwrap_err().remove(0);
+            (failure.code, failure.pointer)
+        };
+        let invalid = |pointer: &str| (SECRET_INVALID.to_string(), pointer.to_string());
+        assert_eq!(
+            bad(&|s| s[1].secret_id = "Beta".into()),
+            invalid("/secrets/1")
+        );
+        assert_eq!(
+            bad(&|s| s[1].secret_id = "alpha".into()),
+            invalid("/secrets/1")
+        );
+        assert_eq!(
+            bad(&|s| s[0].version = String::new()),
+            invalid("/secrets/0")
+        );
+        assert_eq!(
+            bad(&|s| s[0].version = "v".repeat(65)),
+            invalid("/secrets/0")
+        );
+        assert_eq!(
+            bad(&|s| s[0].media_type = "text/plain".into()),
+            invalid("/secrets/0")
+        );
+        assert_eq!(bad(&|s| s[0].value.clear()), invalid("/secrets/0"));
+        assert_eq!(
+            bad(&|s| s[0].value = vec![1; MAX_SECRET_BYTES + 1]),
+            (SECRET_TOO_LARGE.into(), "/secrets/0".into())
+        );
+        assert_eq!(
+            bad(&|s| s[0].sha256 = vec![0; 32]),
+            (SECRET_DIGEST_MISMATCH.into(), "/secrets/0/sha256".into())
+        );
+        assert_eq!(bad(&|s| s[0].sha256 = vec![0; 5]), invalid("/secrets/0"));
+    }
+
+    #[test]
+    fn counts_and_totals_are_capped() {
+        let many: Vec<_> = (0..65)
+            .map(|i| material(&format!("s{i}"), "1", b"x"))
+            .collect();
+        let failure = verify(with_secrets(snapshot(1, 1, b"{}"), many), "0.2.0").unwrap_err();
+        assert_eq!(failure[0].code, SECRET_TOO_LARGE);
+        let big: Vec<_> = (0..4)
+            .map(|i| material(&format!("s{i}"), "1", &vec![1; 900_000]))
+            .collect();
+        let failure = verify(with_secrets(snapshot(1, 1, b"{}"), big), "0.2.0").unwrap_err();
+        assert_eq!(
+            (failure[0].code.as_str(), failure[0].pointer.as_str()),
+            (SECRET_TOO_LARGE, "/secrets")
+        );
+    }
+
+    #[test]
+    fn a_swapped_bundle_does_not_match_the_snapshot_digest() {
+        let mut s = with_secrets(
+            snapshot(1, 1, b"{}"),
+            vec![material("alpha", "1", b"fake-a")],
+        );
+        s.secrets = vec![material("alpha", "1", b"fake-other")];
+        let failure = verify(s, "0.2.0").unwrap_err();
+        assert_eq!(failure[0].code, SECRETS_DIGEST_MISMATCH);
+        let mut s = snapshot(1, 1, b"{}");
+        s.secrets_sha256 = vec![9; 32];
+        assert_eq!(
+            verify(s, "0.2.0").unwrap_err()[0].code,
+            SECRETS_DIGEST_MISMATCH
+        );
+        let mut s = with_secrets(
+            snapshot(1, 1, b"{}"),
+            vec![material("alpha", "1", b"fake-a")],
+        );
+        s.secrets_sha256.clear();
+        assert_eq!(
+            verify(s, "0.2.0").unwrap_err()[0].code,
+            SECRETS_DIGEST_MISMATCH
+        );
+    }
+
+    #[test]
+    fn no_failure_message_carries_a_value() {
+        let mut secrets = vec![material("alpha", "1", b"canary-value")];
+        secrets[0].sha256 = vec![0; 32];
+        let failures = verify(with_secrets(snapshot(1, 1, b"{}"), secrets), "0.2.0").unwrap_err();
+        for f in failures {
+            assert!(!format!("{f:?}").contains("canary"));
+        }
+    }
+
     #[test]
     fn a_valid_envelope_is_verified() {
         let verified = verify(snapshot(3, 7, b"{}"), "0.2.0").unwrap();
@@ -320,12 +653,6 @@ pub(crate) mod tests {
 
     #[test]
     fn each_envelope_rule_has_its_code() {
-        let mut s = snapshot(1, 1, b"{}");
-        s.secrets.push(proto::SecretMaterial {
-            value: b"canary".to_vec(),
-            ..Default::default()
-        });
-        assert_eq!(code(s), SECRETS_UNSUPPORTED);
         let mut s = snapshot(1, 1, b"{}");
         s.payload_format = "gateway.runtime/v1alpha1+json".into();
         assert_eq!(code(s), PAYLOAD_FORMAT_UNSUPPORTED);
