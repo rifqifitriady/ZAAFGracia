@@ -144,6 +144,7 @@ export const opsStrings = {
     notSaved: 'No change to the policy was seen. A slow control plane can still apply it, so read the policy again before you save again.',
     cannotTell: 'The page could not find out whether the policy was saved. Read the policy again before you save.',
     otherSame: 'The saved policy has the values you entered, so the save went through.',
+    needsStepUp: 'Save stays disabled until you have signed in again.',
   },
   skip: {
     legend: 'Skip canary',

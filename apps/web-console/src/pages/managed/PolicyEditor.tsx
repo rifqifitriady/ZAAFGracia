@@ -17,14 +17,6 @@ import { humanDuration } from './format';
 
 const t = opsStrings.policy;
 
-/**
- * TO BE MOVED to `opsStrings.policy` in `i18n/managedOps.ts` (that file belongs to another change in progress).
- * `needsStepUp` is the reason Save gives while the sign-in again panel is shown; it follows the wording of the other dialogs.
- */
-const local = {
-  needsStepUp: 'Save stays disabled until you have signed in again.',
-};
-
 type Failed = Exclude<Outcome<RolloutPolicy>, { kind: 'done' }>;
 type Values = { soak: number; limit: number | null };
 
@@ -239,7 +231,7 @@ function PolicyForm({
         <>
           <StepUpPanel />
           <p id={stepUpReasonId} className={styles.muted}>
-            {local.needsStepUp}
+            {t.needsStepUp}
           </p>
         </>
       )}
