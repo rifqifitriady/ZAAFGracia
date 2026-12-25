@@ -25,6 +25,9 @@ export const opsStrings = {
     start: 'Sign in again',
     starting: 'Going to your identity provider…',
     draftKept: 'Unsaved edits stay in this browser tab while you sign in again.',
+    // For a form that is not a dialog and keeps nothing across the sign-in: it is gone when the person is back.
+    bodyInline: 'This needs a recent sign-in. You will go to your identity provider and come back to this page. The form is closed when you are back; open it and save again afterwards.',
+    editsNotKept: 'The values you entered in this form are not kept while you sign in again. Enter them again afterwards.',
     // Said instead of `draftKept` when keeping the edits did not work. They are lost if the person goes on.
     holdFailed: {
       too_large: 'Your unsaved edits are too large to keep in this browser tab, so they are lost when you sign in again. Save them to the draft first if you can, or sign in anyway.',
@@ -146,6 +149,17 @@ export const opsStrings = {
     cannotTell: 'The page could not find out whether the policy was saved. Read the policy again before you save.',
     otherSame: 'The saved policy has the values you entered, so the save went through.',
     needsStepUp: 'Save stays disabled until you have signed in again.',
+    // The name of the number field of the limit; the radio before it keeps `limit`, so the two are told apart.
+    limitField: 'Number of seconds for the limit',
+    // Said, with the stored values, when the policy changed under entries the person has already typed.
+    storedChanged: (soak: string, limit: string) =>
+      `The stored policy changed while you edited. It now has a canary soak of ${soak} and a staleness limit of ${limit}. Your entries are kept below, but they are not saved against it.`,
+    useStored: 'Use the stored values',
+    // The reason Save gives while that notice is shown.
+    storedReason: 'Save stays disabled until you use the stored values or cancel.',
+    // Said instead of `storedChanged` while a save is already on its way: nothing can be kept or used yet, the answer decides.
+    storedChangedWhileSaving: (soak: string, limit: string) =>
+      `The stored policy changed while your save was on its way. It now has a canary soak of ${soak} and a staleness limit of ${limit}. Your save was sent against the earlier policy, so the control plane may refuse it. Wait for its answer.`,
   },
   skip: {
     legend: 'Skip canary',

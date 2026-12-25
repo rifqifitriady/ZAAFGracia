@@ -10,7 +10,6 @@ import type { ManagedRole, RolloutPolicy } from '../../managed/types';
 import { fakeManagedApi, policy } from '../../test/fakeManagedApi';
 import { fakeSessionValue } from '../../test/sessionValue';
 import { PolicyEditor } from './PolicyEditor';
-import { policyLocal } from './policyEditorLocal';
 
 const t = opsStrings.policy;
 
@@ -32,7 +31,7 @@ function mount(role: ManagedRole, current: RolloutPolicy = policy({ version: 2, 
 const edit = async () => userEvent.click(screen.getByRole('button', { name: t.edit }));
 const soakField = () => screen.getByLabelText(t.soak);
 // The radio is named by `t.limit`; the number field has its own name.
-const limitField = () => screen.getByRole('textbox', { name: policyLocal.limitField });
+const limitField = () => screen.getByRole('textbox', { name: t.limitField });
 
 afterEach(() => vi.useRealTimers());
 
@@ -158,6 +157,18 @@ describe('saving', () => {
     expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
   });
 
+  it('tells the person, from the catalogue, that the entries are not kept across the sign-in and that no dialog closes', async () => {
+    mount('admin', undefined, undefined, { stepUpUntil: '2000-01-01T00:00:00Z' });
+    await edit();
+    await userEvent.clear(soakField());
+    await userEvent.type(soakField(), '5');
+    await userEvent.click(screen.getByRole('button', { name: t.save }));
+    expect(await screen.findByText(opsStrings.stepUp.editsNotKept)).toBeVisible();
+    expect(screen.getByText(opsStrings.stepUp.bodyInline)).toBeVisible();
+    expect(screen.queryByText(opsStrings.stepUp.body)).toBeNull();
+    expect(screen.queryByText(/dialog closes/)).toBeNull();
+  });
+
   it('shows the same panel when the server answers step_up_required, after one send', async () => {
     const api = fakeManagedApi({ putPolicy: async () => { throw new ApiError(403, 'step_up_required', '', { code: 'step_up_required' }, null); } }, 'admin');
     mount('admin', undefined, api);
@@ -281,16 +292,16 @@ describe('the page reads a newer policy while the form is open', () => {
     await userEvent.clear(soakField());
     await userEvent.type(soakField(), '45');
     pollReturns(theirs());
-    expect(await screen.findByText(policyLocal.storedChanged('120 s (2 min)', '7200 s (2 h)'))).toBeVisible();
+    expect(await screen.findByText(t.storedChanged('120 s (2 min)', '7200 s (2 h)'))).toBeVisible();
     expect(soakField()).toHaveValue('45');
     const save = screen.getByRole('button', { name: t.save });
     expect(save).toBeDisabled();
-    expect(save).toHaveAccessibleDescription(expect.stringContaining(policyLocal.storedReason));
+    expect(save).toHaveAccessibleDescription(expect.stringContaining(t.storedReason));
     expect(api.putPolicy).not.toHaveBeenCalled();
     // The person decides: the stored values replace the entries, and a save is then sent against version 3.
-    await userEvent.click(screen.getByRole('button', { name: policyLocal.useStored }));
+    await userEvent.click(screen.getByRole('button', { name: t.useStored }));
     expect(soakField()).toHaveValue('120');
-    expect(screen.queryByText(policyLocal.useStored)).toBeNull();
+    expect(screen.queryByText(t.useStored)).toBeNull();
     await userEvent.clear(soakField());
     await userEvent.type(soakField(), '30');
     await userEvent.click(screen.getByRole('button', { name: t.save }));
@@ -304,7 +315,7 @@ describe('the page reads a newer policy while the form is open', () => {
     await userEvent.type(soakField(), '45');
     pollReturns(policy({ version: 2, canary_soak_seconds: 600, max_stale_seconds: null }));
     expect(soakField()).toHaveValue('45');
-    expect(screen.queryByText(policyLocal.useStored)).toBeNull();
+    expect(screen.queryByText(t.useStored)).toBeNull();
   });
 
   it('while a save is on its way: no second send, the one send carries the version the person saw, and the outcome is shown', async () => {
@@ -317,7 +328,7 @@ describe('the page reads a newer policy while the form is open', () => {
     await userEvent.click(screen.getByRole('button', { name: t.save }));
     expect(await screen.findByText(t.saving)).toBeVisible();
     pollReturns(theirs());
-    expect(await screen.findByText(policyLocal.useStored)).toBeVisible();
+    expect(await screen.findByText(t.storedChangedWhileSaving('120 s (2 min)', '7200 s (2 h)'))).toBeVisible();
     expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
     expect(screen.getByText(t.saving)).toBeVisible();
     expect(api.putPolicy).toHaveBeenCalledTimes(1);
@@ -332,6 +343,34 @@ describe('the page reads a newer policy while the form is open', () => {
     expect(api.putPolicy).toHaveBeenCalledTimes(1);
   });
 
+  it('while a save is on its way the notice does not offer the stored values, does not say the entries are kept or that Save waits for the person, and the one send is never repeated', async () => {
+    let refuse: (error: unknown) => void = () => undefined;
+    const api = fakeManagedApi({ putPolicy: () => new Promise((_resolve, reject) => { refuse = reject; }) }, 'admin');
+    const { pollReturns } = mount('admin', undefined, api);
+    await edit();
+    await userEvent.clear(soakField());
+    await userEvent.type(soakField(), '45');
+    await userEvent.click(screen.getByRole('button', { name: t.save }));
+    expect(await screen.findByText(t.saving)).toBeVisible();
+    pollReturns(theirs());
+    expect(await screen.findByText(t.storedChangedWhileSaving('120 s (2 min)', '7200 s (2 h)'))).toBeVisible();
+    // Nothing to press, nothing untrue: the person cannot act on the stored values while the request is out.
+    expect(screen.queryByRole('button', { name: t.useStored })).toBeNull();
+    expect(screen.queryByText(t.storedChanged('120 s (2 min)', '7200 s (2 h)'))).toBeNull();
+    expect(screen.queryByText(t.storedReason)).toBeNull();
+    expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
+    expect(api.putPolicy).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      refuse(new ApiError(503, 'set_busy', '', { code: 'set_busy' }, null));
+    });
+    // The answer came: it is the ordinary notice again, with the button, and the entries are still there.
+    expect(await screen.findByRole('button', { name: t.useStored })).toBeVisible();
+    expect(screen.getByText(t.storedChanged('120 s (2 min)', '7200 s (2 h)'))).toBeVisible();
+    expect(screen.queryByText(t.storedChangedWhileSaving('120 s (2 min)', '7200 s (2 h)'))).toBeNull();
+    expect(soakField()).toHaveValue('45');
+    expect(api.putPolicy).toHaveBeenCalledTimes(1);
+  });
+
   it('a refusal that is showing stays when the policy changes under the form', async () => {
     const api = fakeManagedApi({ putPolicy: async () => { throw new ApiError(422, 'request_invalid', '', { code: 'request_invalid', errors: [{ code: 'less_than_equal', pointer: '/canary_soak_seconds', message: 'too big' }] }, null); } }, 'admin');
     const { pollReturns } = mount('admin', undefined, api);
@@ -341,7 +380,7 @@ describe('the page reads a newer policy while the form is open', () => {
     await userEvent.click(screen.getByRole('button', { name: t.save }));
     expect(await screen.findByText('/canary_soak_seconds')).toBeVisible();
     pollReturns(theirs());
-    expect(await screen.findByText(policyLocal.useStored)).toBeVisible();
+    expect(await screen.findByText(t.useStored)).toBeVisible();
     expect(screen.getByText('/canary_soak_seconds')).toBeVisible();
     expect(soakField()).toHaveValue('45');
   });
@@ -363,7 +402,7 @@ describe('the page reads a newer policy while the form is open', () => {
     expect(await screen.findByText(t[key])).toBeVisible();
     expect(onChanged).toHaveBeenCalledTimes(1);
     pollReturns(theirs());
-    await user.click(await screen.findByRole('button', { name: policyLocal.useStored }));
+    await user.click(await screen.findByRole('button', { name: t.useStored }));
     expect(screen.queryByText(t[key])).toBeNull();
     expect(api.putPolicy).toHaveBeenCalledTimes(1);
   });

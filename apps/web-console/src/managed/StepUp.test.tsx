@@ -23,6 +23,8 @@ describe('StepUpPanel', () => {
     );
     expect(screen.getByText(t.stepUp.body)).toBeInTheDocument();
     expect(screen.getByText(t.stepUp.draftKept)).toBeInTheDocument();
+    expect(screen.queryByText(t.stepUp.editsNotKept)).toBeNull();
+    expect(screen.queryByText(t.stepUp.bodyInline)).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: t.stepUp.start }));
     expect(startStepUp).toHaveBeenCalledTimes(1);
   });
@@ -46,7 +48,9 @@ describe('StepUpPanel', () => {
         <StepUpPanel keepsEdits={false} />
       </ManagedSessionContext.Provider>,
     );
-    expect(screen.getByText(t.stepUp.body)).toBeInTheDocument();
+    expect(screen.getByText(t.stepUp.bodyInline)).toBeInTheDocument();
+    expect(screen.queryByText(t.stepUp.body)).toBeNull();
+    expect(screen.getByText(t.stepUp.editsNotKept)).toBeInTheDocument();
     expect(screen.queryByText(t.stepUp.draftKept)).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: t.stepUp.start }));
     expect(startStepUp).toHaveBeenCalledTimes(1);
@@ -57,6 +61,7 @@ describe('StepUpPanel', () => {
       </ManagedSessionContext.Provider>,
     );
     expect(screen.getByRole('button', { name: t.stepUp.startAnyway })).toBeInTheDocument();
+    expect(screen.getByText(t.stepUp.editsNotKept)).toBeInTheDocument();
   });
 
   it('keeps the claim when the edits were kept or there was nothing to keep', () => {

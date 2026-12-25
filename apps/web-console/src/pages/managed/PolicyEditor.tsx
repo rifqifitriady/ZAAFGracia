@@ -14,7 +14,6 @@ import type { RolloutPolicy } from '../../managed/types';
 import { UntrustedText } from '../../managed/untrusted';
 import { Button } from '../../ui/Button';
 import { humanDuration } from './format';
-import { policyLocal } from './policyEditorLocal';
 
 const t = opsStrings.policy;
 
@@ -261,7 +260,7 @@ function PolicyForm({
           <input type="radio" name={`${ids}-stale`} checked={limited} disabled={busy} onChange={() => setLimited(true)} /> {t.limit}
         </label>
         <label htmlFor={limitId} className="visually-hidden">
-          {policyLocal.limitField}
+          {t.limitField}
         </label>
         <input
           id={limitId}
@@ -280,12 +279,18 @@ function PolicyForm({
           {limited && (limitValue === null ? <p role="alert">{t.limitInvalid}</p> : <p>{humanDuration(limitValue)}</p>)}
         </div>
       </fieldset>
-      {conflict && (
+      {conflict && busy && (
+        // A save is already on its way, against the earlier policy: nothing can be chosen until the control plane answers.
         <div id={storedId} role="alert" className={styles.notice}>
-          <p>{policyLocal.storedChanged(seconds(latest.canary_soak_seconds), seconds(latest.max_stale_seconds))}</p>
-          <p className={styles.muted}>{policyLocal.storedReason}</p>
+          <p>{t.storedChangedWhileSaving(seconds(latest.canary_soak_seconds), seconds(latest.max_stale_seconds))}</p>
+        </div>
+      )}
+      {conflict && !busy && (
+        <div id={storedId} role="alert" className={styles.notice}>
+          <p>{t.storedChanged(seconds(latest.canary_soak_seconds), seconds(latest.max_stale_seconds))}</p>
+          <p className={styles.muted}>{t.storedReason}</p>
           <Button variant="secondary" onPress={() => onRebase(true)}>
-            {policyLocal.useStored}
+            {t.useStored}
           </Button>
         </div>
       )}
