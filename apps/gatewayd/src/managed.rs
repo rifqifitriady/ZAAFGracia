@@ -31,8 +31,9 @@ use gateway_distribution::{
 };
 use gateway_runtime::{
     AccessLog, Level, Loaded, METRICS_EXPOSED, Mode, PREPARE_TIMEOUT, ReloadOutcome, Reloader,
-    TLS_KEY_FILE_IN_MANAGED_MODE, Trigger, emit, emit_lifecycle, managed_warnings, serve_gate,
-    set_level, startup_warnings, unavailable_capabilities_in,
+    SecretsFingerprint, TLS_KEY_FILE_IN_MANAGED_MODE, Trigger, emit, emit_lifecycle,
+    managed_warnings, secrets_fingerprint, serve_gate, set_level, startup_warnings,
+    unavailable_capabilities_in,
 };
 use gateway_telemetry::{Handler, HttpServer, Metrics, Reply};
 use serde_json::json;
@@ -488,6 +489,9 @@ struct FirstSnapshot {
     first: FirstGeneration,
     sha256: String,
     level: Level,
+    /// Ids, versions and digests of the first bundle (no values), for the
+    /// reloader's `changed` field.
+    secrets: SecretsFingerprint,
     /// Fired by the readiness thread once every listener accepts.
     acked: mpsc::Sender<()>,
 }
@@ -573,6 +577,7 @@ impl ManagedApply {
             first,
             sha256,
             level,
+            secrets: secrets_fingerprint(&snapshot.secrets),
             acked,
         };
         if sender.send(handed).is_err() {
@@ -928,6 +933,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
         .backends_published(handed.first.backend_ids());
     let acked = handed.acked;
     let reload_bootstrap = bootstrap.clone();
+    let first_secrets = handed.secrets;
     let apply_slot = Arc::clone(&apply);
     let code = serve::serve_generation(
         handed.first,
@@ -940,6 +946,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
                     parts,
                     Box::new(move |bytes: &[u8]| load_snapshot(&reload_bootstrap, bytes)),
                 )
+                .with_first_secrets(first_secrets)
             }),
             telemetry,
             metrics_address,
@@ -1144,6 +1151,87 @@ mod tests {
         assert!(
             apply.pins.lock().unwrap().check(&other).is_none(),
             "a refused bundle is not remembered"
+        );
+    }
+
+    /// A certificate and key for `edge.test`, generated here, valid for a day.
+    fn pem_pair() -> (Vec<u8>, Vec<u8>) {
+        use openssl::asn1::Asn1Time;
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::hash::MessageDigest;
+        use openssl::nid::Nid;
+        use openssl::pkey::PKey;
+        use openssl::x509::{X509, X509NameBuilder};
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "edge.test").unwrap();
+        let name = name.build();
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+        (
+            builder.build().to_pem().unwrap(),
+            key.private_key_to_pem_pkcs8().unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_first_snapshot_that_fails_after_its_certificates_loaded_leaves_no_cell_behind() {
+        // The Lua demo with a plugin root that does not exist next to this
+        // bootstrap: the prepare fails after the listener's certificate was
+        // read, and before any socket is bound.
+        let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../examples/standalone/gateway-lua.json"
+        ))
+        .unwrap();
+        let id = "first-fails-after-tls";
+        doc["spec"]["plugin_root"] = serde_json::json!("plugins");
+        doc["spec"]["listeners"][0]["id"] = serde_json::json!(id);
+        doc["spec"]["listeners"][0]["protocol"] = serde_json::json!("HTTPS");
+        doc["spec"]["listeners"][0]["tls"] =
+            serde_json::json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" });
+        for route in doc["spec"]["routes"].as_array_mut().unwrap() {
+            route["listener_id"] = serde_json::json!(id);
+        }
+        let (cert, key) = pem_pair();
+        let entry = |id: &str, pem: Vec<u8>| gateway_config::SecretEntry {
+            id: id.into(),
+            version: "1".into(),
+            media_type: "application/x-pem-file".into(),
+            sha256: openssl::sha::sha256(&pem),
+            value: gateway_config::Secret::new(pem),
+        };
+        let mut snapshot = verified(doc.to_string().as_bytes());
+        snapshot.secrets = Arc::new(
+            gateway_config::SecretBundle::from_entries(vec![
+                entry("edge-cert", cert),
+                entry("edge-key", key),
+            ])
+            .unwrap(),
+        );
+        let (tx, _rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        let ApplyOutcome::Rejected(errors) = apply.apply(&snapshot) else {
+            panic!("the plugin root does not exist")
+        };
+        assert_eq!(
+            errors.iter().map(|e| e.code.as_str()).collect::<Vec<_>>(),
+            ["PLUGIN_UNAVAILABLE"],
+            "the certificates loaded, so the refusal comes from the plugin root"
+        );
+        assert!(
+            gateway_runtime::listener_certs().current(id).is_none(),
+            "a refused first snapshot must not leave its key in the registry"
         );
     }
 

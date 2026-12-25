@@ -226,24 +226,85 @@ pub struct ListenerCerts {
 }
 
 /// Leaves checked and waiting for the generation that uses them to publish.
-pub struct Staged {
+pub struct Staged<'a> {
+    certs: &'a ListenerCerts,
     updates: Vec<(Arc<CertCell>, LeafMaterial)>,
+    /// The listeners of the staged configuration that name their material by
+    /// reference.
+    configured: Vec<String>,
+    /// Cells of the configuration being replaced that the staged one has no
+    /// listener for.
+    gone: Vec<String>,
 }
 
-impl std::fmt::Debug for Staged {
+impl std::fmt::Debug for Staged<'_> {
     // Never prints material: only how many listeners are waiting.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Staged({} listeners)", self.updates.len())
     }
 }
 
-impl Staged {
-    /// Swaps every staged leaf in. Called after the snapshot is published.
+impl Staged<'_> {
+    /// Names the configuration this one replaces: at the commit, the cells
+    /// of its reference listeners that the staged configuration does not have
+    /// are forgotten.
+    pub fn replacing(mut self, active: &CompiledConfig) -> Self {
+        self.gone = reference_listener_ids(&active.listeners)
+            .into_iter()
+            .filter(|id| !self.configured.contains(id))
+            .collect();
+        self
+    }
+
+    /// Swaps every staged leaf in and forgets the cells of listeners the
+    /// published configuration no longer has (their key is dropped, and
+    /// their expiry leaves the gauge). Called after the snapshot is
+    /// published.
     pub fn commit(self) {
         for (cell, leaf) in self.updates {
             cell.replace(leaf);
         }
+        if !self.gone.is_empty() {
+            self.certs.forget(&self.gone);
+        }
     }
+}
+
+/// The cells a first generation registered, forgotten again unless `keep` is
+/// called: a first prepare that fails after its listeners were built must
+/// not leave their keys in the registry.
+pub struct RegisteredCells<'a> {
+    certs: &'a ListenerCerts,
+    ids: Vec<String>,
+}
+
+impl RegisteredCells<'_> {
+    /// The first generation is built; its cells stay.
+    pub fn keep(mut self) {
+        self.ids.clear();
+    }
+}
+
+impl Drop for RegisteredCells<'_> {
+    fn drop(&mut self) {
+        if !self.ids.is_empty() {
+            self.certs.forget(&self.ids);
+        }
+    }
+}
+
+/// The ids of the listeners that name their material by reference.
+fn reference_listener_ids(config_listeners: &[gateway_config::CompiledListener]) -> Vec<String> {
+    config_listeners
+        .iter()
+        .filter(|listener| {
+            listener
+                .tls
+                .as_ref()
+                .is_some_and(|tls| matches!(tls.source(), Some(TlsSource::Refs { .. })))
+        })
+        .map(|listener| listener.id.clone())
+        .collect()
 }
 
 impl ListenerCerts {
@@ -251,13 +312,27 @@ impl ListenerCerts {
         self.cells.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Creates (or replaces) the cell of `listener_id`; used when the first
-    /// generation builds the listener's settings.
-    pub fn register(&self, listener_id: &str, leaf: LeafMaterial) -> Arc<CertCell> {
-        let cell = Arc::new(CertCell::new(leaf));
-        self.lock()
-            .insert(listener_id.to_string(), Arc::clone(&cell));
-        cell
+    /// Registers the cells of a first generation together, after every
+    /// listener's settings were built.
+    pub(crate) fn install(&self, cells: Vec<(String, Arc<CertCell>)>) {
+        self.lock().extend(cells);
+    }
+
+    /// Removes the cells of `ids`.
+    pub fn forget(&self, ids: &[String]) {
+        self.lock().retain(|id, _| !ids.contains(id));
+    }
+
+    /// Forgets the cells of `listeners` when dropped, unless `keep` is
+    /// called first. Taken once the cells are registered.
+    pub fn registered_for<'a>(
+        &'a self,
+        listeners: &[gateway_config::CompiledListener],
+    ) -> RegisteredCells<'a> {
+        RegisteredCells {
+            certs: self,
+            ids: reference_listener_ids(listeners),
+        }
     }
 
     pub fn current(&self, listener_id: &str) -> Option<Arc<LeafMaterial>> {
@@ -273,7 +348,7 @@ impl ListenerCerts {
         &self,
         config: &CompiledConfig,
         bundle: &SecretBundle,
-    ) -> Result<Staged, Vec<Problem>> {
+    ) -> Result<Staged<'_>, Vec<Problem>> {
         let cells = self.lock();
         let mut updates = Vec::new();
         let mut problems = Vec::new();
@@ -307,7 +382,12 @@ impl ListenerCerts {
             }
         }
         if problems.is_empty() {
-            Ok(Staged { updates })
+            Ok(Staged {
+                certs: self,
+                updates,
+                configured: reference_listener_ids(&config.listeners),
+                gone: Vec::new(),
+            })
         } else {
             Err(problems)
         }
@@ -676,7 +756,10 @@ mod tests {
             format!(
                 "{:?}",
                 Staged {
-                    updates: Vec::new()
+                    certs: listener_certs(),
+                    updates: Vec::new(),
+                    configured: Vec::new(),
+                    gone: Vec::new(),
                 }
             ),
             "Staged(0 listeners)"

@@ -474,3 +474,109 @@ fn a_file_listener_has_nothing_to_stage() {
         .commit();
     assert!(certs.not_after().is_empty());
 }
+
+/// Two reference listeners: `http` (edge-cert, edge-key) and `second`
+/// (second-cert, second-key).
+fn two_refs_config() -> CompiledConfig {
+    let mut doc = minimal();
+    doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+    doc["spec"]["listeners"][0]["tls"] =
+        json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" });
+    let mut second = doc["spec"]["listeners"][0].clone();
+    second["id"] = json!("second");
+    second["address"] = json!("127.0.0.1:8081");
+    second["tls"] = json!({ "certificate_ref": "second-cert", "private_key_ref": "second-key" });
+    doc["spec"]["listeners"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    compile(&doc)
+}
+
+fn two_bundle(first: &PKey<Private>, second: &PKey<Private>) -> SecretBundle {
+    SecretBundle::from_entries(vec![
+        entry(
+            "edge-cert",
+            certificate(first, -60, 86_400).to_pem().unwrap(),
+        ),
+        entry("edge-key", first.private_key_to_pem_pkcs8().unwrap()),
+        entry(
+            "second-cert",
+            certificate(second, -60, 86_400).to_pem().unwrap(),
+        ),
+        entry("second-key", second.private_key_to_pem_pkcs8().unwrap()),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn a_later_listener_that_fails_leaves_no_cell_of_an_earlier_one() {
+    let certs = ListenerCerts::default();
+    let config = two_refs_config();
+    let first = key();
+    // The second listener's secrets are not in the bundle.
+    let bundle = bundle(&first, -60, 86_400);
+    let problem = match listener_tls_with(&config.listeners, &bundle, &certs) {
+        Ok(_) => panic!("the second listener has no secrets"),
+        Err(problem) => problem,
+    };
+    assert_eq!(problem.code, SECRET_MISSING);
+    assert_eq!(problem.pointer, "/spec/listeners/1/tls/certificate_ref");
+    assert!(
+        certs.current("http").is_none() && certs.not_after().is_empty(),
+        "the first listener's key must not stay in the registry"
+    );
+}
+
+#[test]
+fn committing_a_stage_forgets_the_cells_of_listeners_that_are_no_longer_configured() {
+    let certs = ListenerCerts::default();
+    let (first, second) = (key(), key());
+    listener_tls_with(
+        &two_refs_config().listeners,
+        &two_bundle(&first, &second),
+        &certs,
+    )
+    .unwrap();
+    assert_eq!(certs.not_after().len(), 2);
+    // The next configuration has the `http` listener only.
+    let staged = certs
+        .stage(&refs_config(), &bundle(&first, -60, 86_400))
+        .unwrap()
+        .replacing(&two_refs_config());
+    assert_eq!(
+        certs.not_after().len(),
+        2,
+        "nothing is forgotten before the commit"
+    );
+    staged.commit();
+    assert!(certs.current("http").is_some());
+    assert!(certs.current("second").is_none());
+    assert_eq!(
+        certs
+            .not_after()
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["http"]
+    );
+}
+
+#[test]
+fn the_cells_of_a_first_generation_are_forgotten_unless_it_is_kept() {
+    let certs = ListenerCerts::default();
+    let (first, second) = (key(), key());
+    let config = two_refs_config();
+    listener_tls_with(&config.listeners, &two_bundle(&first, &second), &certs).unwrap();
+    {
+        let _failed = certs.registered_for(&config.listeners);
+    }
+    assert!(
+        certs.not_after().is_empty(),
+        "a failed prepare leaves no cell"
+    );
+
+    listener_tls_with(&config.listeners, &two_bundle(&first, &second), &certs).unwrap();
+    certs.registered_for(&config.listeners).keep();
+    assert_eq!(certs.not_after().len(), 2);
+}

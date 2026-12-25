@@ -15,7 +15,7 @@ use pingora::listeners::tls::TlsSettings;
 use pingora::protocols::ALPN;
 use pingora::protocols::tls::CaType;
 
-use crate::cert_cell::{CellAccept, LeafMaterial, ListenerCerts, listener_certs};
+use crate::cert_cell::{CellAccept, CertCell, LeafMaterial, ListenerCerts, listener_certs};
 
 /// A TLS file is missing or cannot be read. `serve` exits 3.
 pub const TLS_UNAVAILABLE: &str = "TLS_UNAVAILABLE";
@@ -42,14 +42,19 @@ pub fn listener_tls_with(
     bundle: &SecretBundle,
     certs: &ListenerCerts,
 ) -> Result<Vec<Option<TlsSettings>>, Problem> {
-    listeners
+    // The cells are registered only once every listener was built: a failure
+    // on a later listener leaves nothing behind.
+    let mut cells = Vec::new();
+    let settings = listeners
         .iter()
         .enumerate()
         .map(|(i, listener)| match &listener.tls {
-            Some(tls) => listener_settings(i, listener, tls, bundle, certs).map(Some),
+            Some(tls) => listener_settings(i, listener, tls, bundle, &mut cells).map(Some),
             None => Ok(None),
         })
-        .collect()
+        .collect::<Result<Vec<_>, Problem>>()?;
+    certs.install(cells);
+    Ok(settings)
 }
 
 /// `(listener id, Unix seconds)` of each HTTPS listener's leaf certificate
@@ -107,7 +112,7 @@ fn listener_settings(
     listener: &CompiledListener,
     tls: &ListenerTls,
     bundle: &SecretBundle,
-    certs: &ListenerCerts,
+    cells: &mut Vec<(String, Arc<CertCell>)>,
 ) -> Result<TlsSettings, Problem> {
     let alpn = if listener.http2 { ALPN::H2H1 } else { ALPN::H1 };
     match tls.source() {
@@ -167,7 +172,8 @@ fn listener_settings(
                 &cert_pointer,
                 &key_pointer,
             )?;
-            let cell = certs.register(&listener.id, leaf);
+            let cell = Arc::new(CertCell::new(leaf));
+            cells.push((listener.id.clone(), Arc::clone(&cell)));
             let mut settings = TlsSettings::with_callbacks(Box::new(CellAccept::new(cell)))
                 .map_err(|_| leaf_problem(&cert_pointer))?;
             settings.set_alpn(alpn);

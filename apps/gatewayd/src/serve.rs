@@ -404,6 +404,9 @@ pub(crate) fn prepare_first(
         secrets,
         gateway_runtime::listener_certs(),
     )?;
+    // The listeners' certificate cells are registered now; a later failure
+    // of this prepare takes them (and their keys) out again.
+    let registered = gateway_runtime::listener_certs().registered_for(&config.listeners);
     // Plugin bundles are read and compiled, and the Lua executor started,
     // before any socket is bound.
     let plugins = PluginSet::prepare(&config, config_dir)?.map(Arc::new);
@@ -427,6 +430,7 @@ pub(crate) fn prepare_first(
     let snapshot = Snapshot::prepare(config, 1)?
         .with_plugins(plugins)
         .with_python(python);
+    registered.keep();
     Ok(FirstGeneration {
         snapshot,
         tls,
