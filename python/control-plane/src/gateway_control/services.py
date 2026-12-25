@@ -24,7 +24,6 @@ class Services:
     validator: Validator
     gatewayd_version: str = ""  # `gatewayd --version`, read once at startup
     key_wrap: FileKeyWrap | None = None  # set when the config has a `secrets` section
-    key_wrap: FileKeyWrap | None = None  # set when the config has a `secrets` section
 
 
 def get_services(request: Request) -> Services:

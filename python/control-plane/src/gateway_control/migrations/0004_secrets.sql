@@ -32,6 +32,7 @@ CREATE TABLE secret_versions (
     retired_at timestamptz NULL,
     revoked_at timestamptz NULL,
     revoked_by text NULL,
+    CHECK ((revoked_at IS NULL) = (revoked_by IS NULL)),
     PRIMARY KEY (set_id, secret_id, version),
     FOREIGN KEY (set_id, secret_id) REFERENCES secrets (set_id, secret_id)
 );
@@ -46,8 +47,12 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE = 'restrict_violation',
             MESSAGE = 'secret_versions: only the key wrapping, retired_at and revoked_at may change';
     END IF;
-    IF OLD.revoked_at IS NOT NULL AND NEW.revoked_at IS DISTINCT FROM OLD.revoked_at THEN
+    IF OLD.revoked_at IS NOT NULL
+       AND (NEW.revoked_at, NEW.revoked_by) IS DISTINCT FROM (OLD.revoked_at, OLD.revoked_by) THEN
         RAISE EXCEPTION USING ERRCODE = 'restrict_violation', MESSAGE = 'secret_versions: a revocation is final';
+    END IF;
+    IF OLD.retired_at IS NOT NULL AND NEW.retired_at IS DISTINCT FROM OLD.retired_at THEN
+        RAISE EXCEPTION USING ERRCODE = 'restrict_violation', MESSAGE = 'secret_versions: a retirement is final';
     END IF;
     RETURN NEW;
 END

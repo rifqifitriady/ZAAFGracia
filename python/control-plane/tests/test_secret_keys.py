@@ -193,6 +193,19 @@ def test_a_setting_error_never_echoes_the_path_or_the_key(tmp_path: Path) -> Non
     assert "secret-name-xyz" not in str(caught.value) and "canary" not in str(caught.value)
 
 
+def test_an_unreadable_key_file_error_carries_no_cause_with_the_path(tmp_path: Path) -> None:
+    missing = tmp_path / "missing-key-path-xyz"
+    with pytest.raises(ConfigError) as caught:
+        load_keks(SecretsSettings({"kek-a": missing}, "kek-a"))
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert "missing-key-path-xyz" not in str(caught.value) and "kek-a" in str(caught.value)
+
+
+def test_the_settings_repr_shows_no_key_file_path(tmp_path: Path) -> None:
+    settings = SecretsSettings({"kek-a": tmp_path / "kek-path-xyz"}, "kek-a")
+    assert "kek-path-xyz" not in repr(settings)
+
+
 def test_the_app_builds_its_key_wrap_from_the_section(make_app: Callable[..., Any], make_settings: Callable[..., Settings], secrets_section: dict[str, Any]) -> None:
     assert make_app().state.services.key_wrap is None
     wrapped = make_app(settings=make_settings(secrets=secrets_section)).state.services.key_wrap
@@ -252,6 +265,31 @@ def test_the_key_wrapping_may_change_and_a_revocation_is_final(database: str) ->
     execute(database, "UPDATE secret_versions SET revoked_at = now(), revoked_by = 't' WHERE set_id = %s", (set_id,))
     with pytest.raises(psycopg.errors.RestrictViolation, match="final"):
         execute(database, "UPDATE secret_versions SET revoked_at = NULL WHERE set_id = %s", (set_id,))
+
+
+def test_a_revocation_and_a_retirement_keep_their_time_and_actor(database: str) -> None:
+    set_id = insert_set(database, "finality")
+    execute(database, "INSERT INTO secrets (set_id, secret_id, kind, created_by) VALUES (%s, 'edge-key', 'tls_private_key', 't')", (set_id,))
+    execute(
+        database,
+        """INSERT INTO secret_versions (set_id, secret_id, version, media_type, sha256, ciphertext, nonce, wrapped_key, wrap_nonce, kek_id, created_by)
+           VALUES (%s, 'edge-key', 1, 'application/octet-stream', %s, %s, %s, %s, %s, 'kek-a', 't')""",
+        (set_id, b"\x01" * 32, b"c" * 17, b"n" * 12, b"w" * 48, b"m" * 12),
+    )
+    with pytest.raises(psycopg.errors.CheckViolation):  # both or neither
+        execute(database, "UPDATE secret_versions SET revoked_at = now() WHERE set_id = %s", (set_id,))
+    with pytest.raises(psycopg.errors.CheckViolation):
+        execute(database, "UPDATE secret_versions SET revoked_by = 'a' WHERE set_id = %s", (set_id,))
+    execute(database, "UPDATE secret_versions SET retired_at = '2026-01-01T00:00:00Z' WHERE set_id = %s", (set_id,))
+    execute(database, "UPDATE secret_versions SET retired_at = '2026-01-01T00:00:00Z' WHERE set_id = %s", (set_id,))  # the same value is no change
+    for statement in ("retired_at = NULL", "retired_at = now()"):
+        with pytest.raises(psycopg.errors.RestrictViolation, match="retirement is final"):
+            execute(database, f"UPDATE secret_versions SET {statement} WHERE set_id = %s", (set_id,))
+    execute(database, "UPDATE secret_versions SET revoked_at = '2026-01-02T00:00:00Z', revoked_by = 'alice' WHERE set_id = %s", (set_id,))
+    for statement in ("revoked_by = 'mallory'", "revoked_at = now()", "revoked_at = NULL, revoked_by = NULL"):
+        with pytest.raises(psycopg.errors.RestrictViolation, match="revocation is final"):
+            execute(database, f"UPDATE secret_versions SET {statement} WHERE set_id = %s", (set_id,))
+    assert rows(database, "SELECT revoked_by FROM secret_versions WHERE set_id = %s", (set_id,)) == [("alice",)]
 
 
 def test_a_revision_pin_is_append_only_and_follows_its_revision_and_version(database: str) -> None:

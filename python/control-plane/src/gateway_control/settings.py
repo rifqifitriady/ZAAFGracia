@@ -51,7 +51,7 @@ class DistributorSettings:
     host: str
     port: int
     tls_cert_file: Path
-    tls_key_file: Path
+    tls_key_file: Path = field(repr=False)
     client_ca_file: Path
     health_host: str
     health_port: int
@@ -62,7 +62,7 @@ class SecretsSettings:
     """The optional `secrets` section (E2a): key-encryption key files by id, and which one wraps new
     data keys. Older ids stay listed while rows still use them (rotation, `rewrap-secrets`)."""
 
-    keks: dict[str, Path]
+    keks: dict[str, Path] = field(repr=False)  # key file paths stay out of any repr
     active: str
 
 
@@ -71,7 +71,7 @@ class Settings:
     host: str
     port: int
     tls_cert_file: Path | None
-    tls_key_file: Path | None
+    tls_key_file: Path | None = field(repr=False)
     dsn: str = field(repr=False)
     gatewayd: Path
     oidc: OidcSettings
@@ -198,9 +198,9 @@ def _read_kek(path: Path, key: str) -> bytes:
     and opened without following a symbolic link or waiting on a pipe (the key file is the root of every stored
     secret; the regular-file check below refuses a pipe or a device)."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)  # a FIFO at the path must not block the open
-    except (OSError, ValueError) as error:
-        raise ConfigError(f"{key}: cannot be read") from error
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY)  # a FIFO at the path must not block the open
+    except (OSError, ValueError):  # the cause would carry the path: leave it out
+        raise ConfigError(f"{key}: cannot be read") from None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -210,8 +210,8 @@ def _read_kek(path: Path, key: str) -> bytes:
         if info.st_uid != os.geteuid():
             raise ConfigError(f"{key}: must be owned by the user this process runs as")
         data = os.read(fd, KEK_BYTES + 1)
-    except OSError as error:
-        raise ConfigError(f"{key}: cannot be read") from error
+    except OSError:
+        raise ConfigError(f"{key}: cannot be read") from None
     finally:
         os.close(fd)
     if len(data) != KEK_BYTES:
