@@ -29,7 +29,8 @@ export function StepUpNotice() {
     document.getElementById('main')?.focus();
   };
   return (
-    <div role="status" aria-label={t.noticeLabel} className={result === 'ok' ? styles.notice : styles.problem}>
+    // A step-up that did not work is announced at once; the one that did is a polite note.
+    <div role={result === 'ok' ? 'status' : 'alert'} aria-label={t.noticeLabel} className={result === 'ok' ? styles.notice : styles.problem}>
       <p>{t.results[result]}</p>
       <Button variant="quiet" onPress={dismiss}>
         {t.dismiss}

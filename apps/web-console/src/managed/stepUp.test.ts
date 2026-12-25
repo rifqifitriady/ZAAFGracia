@@ -12,8 +12,13 @@ describe('stepUpHref', () => {
     expect(decodeURIComponent(href.split('return=')[1]!)).toBe('/sets/prod/configuration/policy?a=1');
   });
 
-  it('never builds an address outside this origin', () => {
-    expect(stepUpHref({ pathname: '/x', search: '', hash: '' }).startsWith('/auth/step-up?return=')).toBe(true);
+  it('keeps the fixed address of this origin, whatever the page address looks like', () => {
+    // The console server is what refuses an unsafe return path; here the path only ever follows the fixed address, encoded, so
+    // slashes and a scheme cannot become the start of another address.
+    expect(stepUpHref({ pathname: '//evil.example/x', search: '', hash: '' })).toBe('/auth/step-up?return=%2F%2Fevil.example%2Fx');
+    expect(stepUpHref({ pathname: '/x', search: '?next=https://evil.example', hash: '' })).toBe(
+      `/auth/step-up?return=${encodeURIComponent('/x?next=https%3A%2F%2Fevil.example')}`,
+    );
   });
 });
 

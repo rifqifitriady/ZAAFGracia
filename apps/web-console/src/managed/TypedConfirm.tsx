@@ -1,5 +1,6 @@
 import { useId } from 'react';
 import { opsStrings } from '../i18n/managedOps';
+import forms from '../ui/forms.module.css';
 import styles from './Managed.module.css';
 
 const t = opsStrings.typed;
@@ -18,6 +19,7 @@ export function TypedConfirm({ name, value, onChange, reasonId = 'typed-reason' 
       <label htmlFor={field}>{t.label(name)}</label>
       <input
         id={field}
+        className={forms.input}
         type="text"
         value={value}
         autoComplete="off"

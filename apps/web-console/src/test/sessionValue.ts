@@ -27,6 +27,7 @@ export function fakeSessionValue(
     logout: async () => undefined,
     stepUpUntil: '2999-01-01T00:00:00Z',
     startStepUp: () => undefined,
+    stepUpHold: 'none',
     canAtLeast: makeCanAtLeast(role),
     ...rest,
   };

@@ -1,4 +1,5 @@
 import { createContext, useContext, type ReactNode } from 'react';
+import type { HoldResult } from './heldDraft';
 import type { ManagedApi } from './ManagedApi';
 import { canAtLeast } from './roles';
 import type { ManagedRole, Me, SetSummary } from './types';
@@ -49,8 +50,13 @@ export interface ManagedSessionValue {
   logout: () => Promise<void>;
   /** When the last sign-in or step-up stops being recent enough for a dangerous action (ISO time); read at load. */
   stepUpUntil: string;
-  /** Saves the unsaved edits in this tab, then goes to the identity provider and comes back to this page (spec D5). */
+  /**
+   * Saves the unsaved edits in this tab, then goes to the identity provider and comes back to this page (spec D5). When the
+   * edits cannot be kept (`stepUpHold` becomes 'too_large' or 'unavailable') it does not go: the next press does.
+   */
   startStepUp: () => void;
+  /** What keeping the unsaved edits came to at the last press of `startStepUp`; 'none' until a press found edits that could not be kept. */
+  stepUpHold: HoldResult;
   canAtLeast: (required: ManagedRole) => boolean;
 }
 

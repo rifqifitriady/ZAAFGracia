@@ -8,6 +8,7 @@ import { fakeSessionValue } from '../test/sessionValue';
 import { ManagedSessionContext } from './ManagedContext';
 import { StepUpNotice } from './StepUpNotice';
 import { StepUpPanel } from './StepUpPanel';
+import { STEP_UP_RESULTS } from './stepUp';
 import { TypedConfirm, typedMatches } from './TypedConfirm';
 
 const t = opsStrings;
@@ -25,6 +26,37 @@ describe('StepUpPanel', () => {
     await userEvent.click(screen.getByRole('button', { name: t.stepUp.start }));
     expect(startStepUp).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['too_large', 'unavailable'] as const)('does not say edits are kept when keeping them failed (%s), and offers to go on anyway', (hold) => {
+    render(
+      <ManagedSessionContext.Provider value={fakeSessionValue({ role: 'admin', stepUpHold: hold })}>
+        <StepUpPanel />
+      </ManagedSessionContext.Provider>,
+    );
+    expect(screen.queryByText(t.stepUp.draftKept)).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent(t.stepUp.holdFailed[hold]);
+    expect(screen.queryByRole('button', { name: t.stepUp.start })).toBeNull();
+    expect(screen.getByRole('button', { name: t.stepUp.startAnyway })).toBeInTheDocument();
+  });
+
+  it('keeps the claim when the edits were kept or there was nothing to keep', () => {
+    render(
+      <ManagedSessionContext.Provider value={fakeSessionValue({ role: 'admin', stepUpHold: 'held' })}>
+        <StepUpPanel />
+      </ManagedSessionContext.Provider>,
+    );
+    expect(screen.getByText(t.stepUp.draftKept)).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
+describe('the sentences for the results of a step-up', () => {
+  it('has one for each result the console server sends, no other, each non-empty and each different', () => {
+    expect(Object.keys(t.stepUp.results).sort()).toEqual([...STEP_UP_RESULTS].sort());
+    const sentences = Object.values(t.stepUp.results);
+    expect(sentences.every((sentence) => sentence.trim() !== '')).toBe(true);
+    expect(new Set(sentences).size).toBe(STEP_UP_RESULTS.length);
+  });
 });
 
 describe('StepUpNotice', () => {
@@ -40,7 +72,7 @@ describe('StepUpNotice', () => {
         <Where />
       </MemoryRouter>,
     );
-    expect(await screen.findByText(t.stepUp.results.step_up_failed!)).toBeInTheDocument();
+    expect(await screen.findByText(t.stepUp.results.step_up_failed)).toBeInTheDocument();
     await waitFor(() => expect(screen.getByLabelText('search')).toHaveTextContent('?a=1'));
     expect(screen.getByLabelText('search')).not.toHaveTextContent('stepup');
   });
@@ -51,9 +83,36 @@ describe('StepUpNotice', () => {
         <StepUpNotice />
       </MemoryRouter>,
     );
-    expect(await screen.findByText(t.stepUp.results.ok!)).toBeInTheDocument();
+    expect(await screen.findByText(t.stepUp.results.ok)).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: t.stepUp.dismiss }));
-    expect(screen.queryByText(t.stepUp.results.ok!)).toBeNull();
+    expect(screen.queryByText(t.stepUp.results.ok)).toBeNull();
+  });
+
+  it('moves focus to the page when it is dismissed, because the button goes away with the notice', async () => {
+    render(
+      <MemoryRouter initialEntries={['/p?stepup=ok']}>
+        <StepUpNotice />
+        <main id="main" tabIndex={-1} />
+      </MemoryRouter>,
+    );
+    await userEvent.click(await screen.findByRole('button', { name: t.stepUp.dismiss }));
+    expect(document.getElementById('main')).toHaveFocus();
+  });
+
+  it('announces a result that failed at once and the one that worked politely', async () => {
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/p?stepup=idp_unavailable']}>
+        <StepUpNotice />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByRole('alert')).toHaveTextContent(t.stepUp.results.idp_unavailable);
+    unmount();
+    render(
+      <MemoryRouter initialEntries={['/p?stepup=ok']}>
+        <StepUpNotice />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByRole('status')).toHaveTextContent(t.stepUp.results.ok);
   });
 
   it('shows nothing for a value it does not know', () => {
@@ -63,6 +122,7 @@ describe('StepUpNotice', () => {
       </MemoryRouter>,
     );
     expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });
 

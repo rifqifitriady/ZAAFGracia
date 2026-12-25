@@ -19,6 +19,7 @@ const t = opsStrings.stepUp;
 
 beforeEach(() => window.sessionStorage.clear());
 afterEach(() => {
+  vi.restoreAllMocks();
   window.sessionStorage.clear();
   window.history.pushState({}, '', '/');
 });
@@ -46,22 +47,32 @@ const serverApi = (over: Partial<ManagedApi> = {}) =>
     'editor',
   );
 
+/** An editor with an edit the control plane has not got (the save never answers), then the page that shows the panel. */
+async function editThenOpenPanel(document: typeof example = example) {
+  const assign = vi.fn();
+  const api = serverApi({
+    getDraft: async () => draftRead({ document }),
+    getRevision: async (_s, g) => ({ ...revision(g), document }),
+    putDraft: () => new Promise<never>(() => undefined),
+  });
+  const user = userEvent.setup();
+  const { router } = mountAt(`${BASENAME}/routes/new`, api, assign);
+  await screen.findByRole('heading', { level: 1, name: 'New route' });
+  await user.type(screen.getByLabelText('Route ID'), 'orders');
+  await user.type(screen.getByLabelText('Hostnames'), 'shop.localhost');
+  await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+  await waitFor(() => expect(api.putDraft).toHaveBeenCalled());
+  window.history.pushState({}, '', `${PROBE}?a=1`);
+  await router.navigate('/stepup-probe?a=1');
+  await screen.findByRole('group', { name: t.title });
+  return { api, assign, user };
+}
+
 describe('the step-up round trip keeps the edits that were not saved', () => {
   it('holds them in this tab before it leaves, goes to the identity provider and comes back to the same page', async () => {
-    const assign = vi.fn();
     // The save never answers, so the edit is not on the control plane when the person presses the button.
-    const api = serverApi({ putDraft: () => new Promise<never>(() => undefined) });
-    const user = userEvent.setup();
-    const { router } = mountAt(`${BASENAME}/routes/new`, api, assign);
-    await screen.findByRole('heading', { level: 1, name: 'New route' });
-    await user.type(screen.getByLabelText('Route ID'), 'orders');
-    await user.type(screen.getByLabelText('Hostnames'), 'shop.localhost');
-    await user.click(screen.getByRole('button', { name: 'Save to draft' }));
-    await waitFor(() => expect(api.putDraft).toHaveBeenCalled());
-
-    window.history.pushState({}, '', `${PROBE}?a=1`);
-    await router.navigate('/stepup-probe?a=1');
-    expect(await screen.findByText(t.draftKept)).toBeInTheDocument();
+    const { assign, user } = await editThenOpenPanel();
+    expect(screen.getByText(t.draftKept)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: t.start }));
 
     expect(assign).toHaveBeenCalledTimes(1);
@@ -90,5 +101,44 @@ describe('the step-up round trip keeps the edits that were not saved', () => {
     expect(api.putDraft.mock.calls[0]![3]).toBe(3);
     expect((api.putDraft.mock.calls[0]![2] as typeof example).spec.routes[0]!.hostnames).toEqual(['kept.example']);
     expect(await screen.findByText(t.results.ok!)).toBeInTheDocument();
+  });
+
+  it('says the edits are lost, and does not go, when this browser cannot keep them; the next press goes on', async () => {
+    const real = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key === 'zaaf.managed.heldDraft') throw new Error('storage blocked');
+      return real.call(this, key, value);
+    });
+    const { assign, user } = await editThenOpenPanel();
+    expect(screen.getByText(t.draftKept)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: t.start }));
+    // Said, not gone: the claim is replaced by the loss warning and the button changes.
+    expect(await screen.findByText(t.holdFailed.unavailable)).toBeInTheDocument();
+    expect(screen.queryByText(t.draftKept)).toBeNull();
+    expect(assign).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: t.startAnyway }));
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(assign).toHaveBeenCalledWith(`/auth/step-up?return=${encodeURIComponent(`${PROBE}?a=1`)}`);
+  });
+
+  it('says the edits are too large to keep, and does not go, until the second press', async () => {
+    const big = structuredClone(example);
+    big.spec.routes[0]!.hostnames = ['x'.repeat(2_100_000)];
+    const { assign, user } = await editThenOpenPanel(big);
+    await user.click(screen.getByRole('button', { name: t.start }));
+    expect(await screen.findByText(t.holdFailed.too_large)).toBeInTheDocument();
+    expect(screen.queryByText(t.draftKept)).toBeNull();
+    expect(assign).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: t.startAnyway }));
+    expect(assign).toHaveBeenCalledTimes(1);
+  });
+
+  it('goes on the first press when there is nothing to lose', async () => {
+    const assign = vi.fn();
+    const user = userEvent.setup();
+    mountAt(`${PROBE}`, serverApi(), assign);
+    await user.click(await screen.findByRole('button', { name: t.start }));
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(t.holdFailed.too_large)).toBeNull();
   });
 });

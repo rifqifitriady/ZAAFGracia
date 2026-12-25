@@ -3,8 +3,20 @@
  * what the page says when an answer was lost. Plain sentences; the words are Publish, Roll back, Halt, Promote, Rollout,
  * Deployment set, Generation and Node. Spec sentences that are quoted in the spec are quoted here.
  */
+import type { StepUpResult } from '../managed/stepUp';
 
 const warning = 'The canary is a safety net against mistakes, not a security boundary.';
+
+/** One sentence for every result the console server can put in the address: a code without one does not compile. */
+const stepUpResults: Record<StepUpResult, string> = {
+  ok: 'The sign-in again step finished. You can repeat the action now.',
+  // Five causes end here: the identity provider refused the exchange, its token was not valid, it was another person, it sent no sign-in time, or the sign-in time was old.
+  step_up_failed: 'The identity check did not complete, so nothing changed. Try again and sign in as yourself when the identity provider asks. If it keeps failing, ask an administrator to check the identity provider settings.',
+  idp_unavailable: 'The identity provider could not be reached, so nothing changed. Try again in a moment.',
+  // Every error the identity provider sends back except a refusal, not only a cancel.
+  login_cancelled: 'The sign-in did not complete at the identity provider: it was cancelled or ended with an error. Nothing changed.',
+  access_denied: 'The identity provider refused the sign-in. Nothing changed.',
+};
 
 export const opsStrings = {
   stepUp: {
@@ -13,14 +25,14 @@ export const opsStrings = {
     start: 'Sign in again',
     starting: 'Going to your identity provider…',
     draftKept: 'Unsaved edits stay in this browser tab while you sign in again.',
+    // Said instead of `draftKept` when keeping the edits did not work. They are lost if the person goes on.
+    holdFailed: {
+      too_large: 'Your unsaved edits are too large to keep in this browser tab, so they are lost when you sign in again. Save them to the draft first if you can, or sign in anyway.',
+      unavailable: 'This browser does not let the console keep your unsaved edits, so they are lost when you sign in again. Save them to the draft first if you can, or sign in anyway.',
+    },
+    startAnyway: 'Sign in anyway',
     noticeLabel: 'Identity check',
-    results: {
-      ok: 'The sign-in again step finished. You can repeat the action now.',
-      step_up_failed: 'The identity check did not match this session, so nothing changed. Try again and sign in as the same person.',
-      idp_unavailable: 'The identity provider could not be reached, so nothing changed. Try again in a moment.',
-      login_cancelled: 'The sign-in was cancelled. Nothing changed.',
-      access_denied: 'The identity provider refused the sign-in. Nothing changed.',
-    } as Record<string, string>,
+    results: stepUpResults,
     dismiss: 'Dismiss',
   },
   typed: {
