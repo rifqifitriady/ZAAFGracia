@@ -1998,14 +1998,20 @@ export const opsStrings = {
     start: 'Sign in again',
     starting: 'Going to your identity provider…',
     draftKept: 'Unsaved edits stay in this browser tab while you sign in again.',
+    // Said instead of `draftKept` when keeping the edits did not work. They are lost if the person goes on.
+    holdFailed: {
+      too_large: 'Your unsaved edits are too large to keep in this browser tab, so they are lost when you sign in again. Save them to the draft first if you can, or sign in anyway.',
+      unavailable: 'This browser does not let the console keep your unsaved edits, so they are lost when you sign in again. Save them to the draft first if you can, or sign in anyway.',
+    },
+    startAnyway: 'Sign in anyway',
     noticeLabel: 'Identity check',
     results: {
       ok: 'The sign-in again step finished. You can repeat the action now.',
-      step_up_failed: 'The identity check did not match this session, so nothing changed. Try again and sign in as the same person.',
+      step_up_failed: 'The identity check did not complete, so nothing changed. Try again and sign in as yourself when the identity provider asks. If it keeps failing, ask an administrator to check the identity provider settings.',
       idp_unavailable: 'The identity provider could not be reached, so nothing changed. Try again in a moment.',
-      login_cancelled: 'The sign-in was cancelled. Nothing changed.',
+      login_cancelled: 'The sign-in did not complete at the identity provider: it was cancelled or ended with an error. Nothing changed.',
       access_denied: 'The identity provider refused the sign-in. Nothing changed.',
-    } as Record<string, string>,
+    },
     dismiss: 'Dismiss',
   },
   typed: {
@@ -2159,7 +2165,7 @@ Spec: D5, D12, §6 item 4, §15 (the typed-confirmation field has a visible labe
 
 **Interfaces:**
 - Consumes: `ManagedSession.step_up_until`, `ManagedSessionValue`, the draft `holder`, `opsStrings`, `isRecord`.
-- Produces: `STEP_UP_PATH`, `StepUpResult`, `stepUpHref(location)`, `readStepUpResult(search)`, `withoutStepUpResult(search)`, `stepUpFresh(until, now)`; `ManagedSessionValue.stepUpUntil` and `.startStepUp()`; `<StepUpPanel />` (the "sign in again" block that a dialog shows); `<StepUpNotice />` (the banner after the return); `<TypedConfirm name value onChange id />` and `typedMatches(name, value)`.
+- Produces: `STEP_UP_PATH`, `StepUpResult`, `stepUpHref(location)`, `readStepUpResult(search)`, `withoutStepUpResult(search)`, `stepUpFresh(until, now)`; `ManagedSessionValue.stepUpUntil`, `.startStepUp()` and `.stepUpHold` (a `HoldResult`: what keeping the unsaved edits came to at the last press); `<StepUpPanel />` (the "sign in again" block that a dialog shows); `<StepUpNotice />` (the banner after the return); `<TypedConfirm name value onChange id />` and `typedMatches(name, value)`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -2383,18 +2389,24 @@ import { useRequiredManaged } from './ManagedContext';
 
 const t = opsStrings.stepUp;
 
-/** What a dialog shows when the action needs a recent sign-in: one button, and the sentence that edits are kept. */
+/**
+ * What a dialog shows when the action needs a recent sign-in: one button, and what is true about the unsaved edits. Every dialog
+ * renders this panel and none calls `startStepUp` itself, so the sentence about the edits is said in one place. When the edits
+ * could not be kept, the first press said so and did not go; the button then reads "Sign in anyway".
+ */
 export function StepUpPanel() {
   const session = useRequiredManaged();
+  const hold = session.stepUpHold;
+  const lost = hold === 'too_large' || hold === 'unavailable' ? hold : null;
   return (
     <div role="group" aria-label={t.title} className={styles.notice}>
       <p>
         <strong>{t.title}</strong>
       </p>
       <p>{t.body}</p>
-      <p className={styles.muted}>{t.draftKept}</p>
+      {lost === null ? <p className={styles.muted}>{t.draftKept}</p> : <p role="alert">{t.holdFailed[lost]}</p>}
       <Button variant="primary" onPress={session.startStepUp}>
-        {t.start}
+        {lost === null ? t.start : t.startAnyway}
       </Button>
     </div>
   );
@@ -2429,7 +2441,8 @@ export function StepUpNotice() {
   }, [found, location.pathname, location.search, location.hash, navigate]);
   if (result === null) return null;
   return (
-    <div role="status" className={result === 'ok' ? styles.notice : styles.problem}>
+    // A step-up that did not work is announced at once; the one that did is a polite note.
+    <div role={result === 'ok' ? 'status' : 'alert'} aria-label={t.noticeLabel} className={result === 'ok' ? styles.notice : styles.problem}>
       <p>{t.results[result]}</p>
       <Button variant="quiet" onPress={() => setResult(null)}>
         {t.dismiss}
@@ -2444,6 +2457,7 @@ export function StepUpNotice() {
 ```tsx
 import { useId } from 'react';
 import { opsStrings } from '../i18n/managedOps';
+import forms from '../ui/forms.module.css';
 import styles from './Managed.module.css';
 
 const t = opsStrings.typed;
@@ -2463,6 +2477,7 @@ export function TypedConfirm({ name, value, onChange, reasonId }: { name: string
       <label htmlFor={field}>{t.label(name)}</label>
       <input
         id={field}
+        className={forms.input}
         type="text"
         value={value}
         autoComplete="off"
@@ -2492,15 +2507,27 @@ export function TypedConfirm({ name, value, onChange, reasonId }: { name: string
 
 ```ts
     stepUpUntil: mode.session.step_up_until,
+    stepUpHold,
     startStepUp: () => {
-      holder.current?.(); // the same hold as an ended session: unsaved edits survive the redirect (spec §6 item 4)
+      // The same hold as an ended session: unsaved edits survive the redirect in this tab (spec §6 item 4).
+      const held = holder.current?.() ?? 'none';
+      // Edits that could not be kept are not lost without being told: the first press only says so (the panel reads `stepUpHold`),
+      // and the press after it goes on anyway.
+      if ((held === 'too_large' || held === 'unavailable') && stepUpHold === 'none') {
+        setStepUpHold(held);
+        return;
+      }
       env.assign(stepUpHref(window.location));
     },
 ```
 
+with `const [stepUpHold, setStepUpHold] = useState<HoldResult>('none');` next to `heldResult`, and `stepUpHold: HoldResult` added to `ManagedSessionValue` in `ManagedContext.tsx` (`startStepUp` stays `() => void`).
+
 and in `banners` after the `AccessStaleBanner` line: `<StepUpNotice />`.
 
-`sessionValue.ts`, add to the default object: `stepUpUntil: '2999-01-01T00:00:00Z', startStepUp: () => undefined,`.
+`sessionValue.ts`, add to the default object: `stepUpUntil: '2999-01-01T00:00:00Z', startStepUp: () => undefined, stepUpHold: 'none',`.
+
+Tests that go with the amendments above (they are in the code, `StepUp.test.tsx`, `stepUp.test.ts` and `ManagedRoot.stepUp.test.tsx`): the panel with `stepUpHold` `too_large` and `unavailable` does not show `draftKept`, shows the matching `holdFailed` sentence and offers only "Sign in anyway"; against the real root, a hold that fails does not call `assign` on the first press and does on the second, and a hold that works calls it on the first; the five `results` sentences are non-empty, different and keyed exactly like `STEP_UP_RESULTS` (the catalogue types them `Record<StepUpResult, string>`, so a missing one does not compile); a dismissed notice moves focus to `#main`; a failed result is announced with `role="alert"` and `ok` with `role="status"`; the held draft written before the redirect is offered again after the return.
 
 - [ ] **Step 4: Run the tests and see them pass**
 
@@ -3041,6 +3068,7 @@ Spec: §11 (Actions: Halt, Force promote), D12, §7, §15.
 **Interfaces:**
 - Consumes: Tasks 6 to 8 (`opsStrings`, `haltRollout`, `promoteRollout`, `stepUpFresh`, `StepUpPanel`, `TypedConfirm`, `typedMatches`), `DisabledWithReason`, `ProblemCardBody`, `UntrustedText`, `targetText`.
 - Produces: `OperationDialog`, `CancelButton`, `OutcomeProblem` (shared with Task 10); `RolloutOperation({kind, rollout, onChanged})`; `RolloutActions({rollout, onChanged})`.
+- Step-up rule (Force promote): the dialog renders `<StepUpPanel />` and nothing else for the sign-in again step. It never calls `session.startStepUp` itself, never calls `session.assign` with the step-up address, and carries no copy of the sentence about the unsaved edits: `StepUpPanel` says it, and says the opposite (and offers "Sign in anyway") when `session.stepUpHold` is `too_large` or `unavailable`. The first press that cannot keep the edits does not navigate (proved once, against the real root, in Task 7's `ManagedRoot.stepUp.test.tsx`).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -3284,6 +3312,21 @@ describe('Force promote', () => {
     await userEvent.click(screen.getByRole('button', { name: t.stepUp.start }));
     expect(startStepUp).toHaveBeenCalledTimes(1);
     expect(api.promoteRollout).not.toHaveBeenCalled();
+  });
+
+  it('when keeping the unsaved edits failed, the panel does not say they are kept, offers to sign in anyway and the dialog does not navigate by itself', async () => {
+    const startStepUp = vi.fn();
+    const assign = vi.fn();
+    const { api } = mount('admin', refused, undefined, { stepUpUntil: '2000-01-01T00:00:00Z', stepUpHold: 'too_large', startStepUp, assign });
+    await userEvent.click(screen.getByRole('button', { name: t.promote.button }));
+    expect(screen.queryByText(t.stepUp.draftKept)).toBeNull();
+    expect(screen.getByText(t.stepUp.holdFailed.too_large)).toBeVisible();
+    expect(screen.queryByRole('button', { name: t.stepUp.start })).toBeNull();
+    expect(assign).not.toHaveBeenCalled();
+    expect(startStepUp).not.toHaveBeenCalled();
+    expect(api.promoteRollout).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: t.stepUp.startAnyway }));
+    expect(startStepUp).toHaveBeenCalledTimes(1);
   });
 
   it('when the server says step_up_required although the page thought it was fresh, the same panel appears and nothing else changes', async () => {
@@ -3698,6 +3741,7 @@ Spec: D13, §9, §11 (Rollback dialog), §7.
 
 **Interfaces:**
 - Consumes: Tasks 6 to 9 (`rollBack`, `OperationDialog`, `OutcomeProblem`, `StepUpPanel`, `stepUpFresh`), `pointerDiff`, `useRolloutProgress`, `rolloutPath`, `revisionsTabPath`.
+- Step-up rule (Rollback): the dialog renders `<StepUpPanel />` and nothing else for the sign-in again step. It never calls `session.startStepUp` itself, never calls `session.assign` with the step-up address, and carries no copy of the sentence about the unsaved edits: `StepUpPanel` says it, and says the opposite (and offers "Sign in anyway") when `session.stepUpHold` is `too_large` or `unavailable`. The first press that cannot keep the edits does not navigate (proved once, against the real root, in Task 7's `ManagedRoot.stepUp.test.tsx`).
 - Produces: `RollbackAction({ generation, onRolledBack })` (the trigger and the dialog); `RollbackResultCard`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -3831,6 +3875,22 @@ describe('the Rollback dialog', () => {
     expect(within(dialog).getByRole('button', { name: t.confirm })).toBeDisabled();
     await userEvent.click(within(dialog).getByRole('button', { name: opsStrings.stepUp.start }));
     expect(startStepUp).toHaveBeenCalled();
+    expect(api.rollback).not.toHaveBeenCalled();
+  });
+
+  it('when keeping the unsaved edits failed, the panel does not say they are kept, offers to sign in anyway and the dialog does not navigate by itself', async () => {
+    const startStepUp = vi.fn();
+    const assign = vi.fn();
+    const { api } = mount(apiFor(), { stepUpUntil: '2000-01-01T00:00:00Z', stepUpHold: 'unavailable', startStepUp, assign });
+    const dialog = await openIt();
+    await within(dialog).findByText(t.publishes('7', '3'));
+    expect(within(dialog).queryByText(opsStrings.stepUp.draftKept)).toBeNull();
+    expect(within(dialog).getByText(opsStrings.stepUp.holdFailed.unavailable)).toBeVisible();
+    expect(assign).not.toHaveBeenCalled();
+    expect(startStepUp).not.toHaveBeenCalled();
+    expect(within(dialog).getByRole('button', { name: t.confirm })).toBeDisabled();
+    await userEvent.click(within(dialog).getByRole('button', { name: opsStrings.stepUp.startAnyway }));
+    expect(startStepUp).toHaveBeenCalledTimes(1);
     expect(api.rollback).not.toHaveBeenCalled();
   });
 
@@ -4280,6 +4340,7 @@ Spec: §11 (Policy tab), D5, §9.
 
 **Interfaces:**
 - Consumes: `savePolicy`, `StepUpPanel`, `stepUpFresh`, `humanDuration`, `usePolled`'s `read.refresh`.
+- Step-up rule (the policy save): the dialog renders `<StepUpPanel />` and nothing else for the sign-in again step. It never calls `session.startStepUp` itself, never calls `session.assign` with the step-up address, and carries no copy of the sentence about the unsaved edits: `StepUpPanel` says it, and says the opposite (and offers "Sign in anyway") when `session.stepUpHold` is `too_large` or `unavailable`. The first press that cannot keep the edits does not navigate (proved once, against the real root, in Task 7's `ManagedRoot.stepUp.test.tsx`).
 - Produces: `parseSoak(text)`, `parseLimit(text)`, `SOAK_MAX`, `LIMIT_MIN`, `LIMIT_MAX`; `PolicyEditor({ policy, onChanged })`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -4444,6 +4505,23 @@ describe('saving', () => {
     await userEvent.click(await screen.findByRole('button', { name: opsStrings.stepUp.start }));
     expect(startStepUp).toHaveBeenCalled();
     expect(stale.api.putPolicy).not.toHaveBeenCalled();
+  });
+
+  it('when keeping the unsaved edits failed, the panel does not say they are kept, offers to sign in anyway and the page does not navigate by itself', async () => {
+    const startStepUp = vi.fn();
+    const assign = vi.fn();
+    const stale = mount('admin', undefined, undefined, { stepUpUntil: '2000-01-01T00:00:00Z', stepUpHold: 'too_large', startStepUp, assign });
+    await edit();
+    await userEvent.clear(soakField());
+    await userEvent.type(soakField(), '5');
+    await userEvent.click(screen.getByRole('button', { name: t.save }));
+    expect(await screen.findByText(opsStrings.stepUp.holdFailed.too_large)).toBeVisible();
+    expect(screen.queryByText(opsStrings.stepUp.draftKept)).toBeNull();
+    expect(assign).not.toHaveBeenCalled();
+    expect(startStepUp).not.toHaveBeenCalled();
+    expect(stale.api.putPolicy).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: opsStrings.stepUp.startAnyway }));
+    expect(startStepUp).toHaveBeenCalledTimes(1);
   });
 
   it('shows the control planes refusal for a bound the page did not catch, with the field it names', async () => {
@@ -4756,6 +4834,7 @@ Spec: D12, §7, §11 (Publish dialog), §9.
 **Interfaces:**
 - Consumes: Tasks 6 and 7, `PublishTarget`, `publishDraft`.
 - Produces: `PublishTarget.mode?: 'canary' | 'immediate'`; `SkipCanaryOption`.
+- Step-up rule (Skip canary): the dialog renders `<StepUpPanel />` and nothing else for the sign-in again step. It never calls `session.startStepUp` itself, never calls `session.assign` with the step-up address, and carries no copy of the sentence about the unsaved edits: `StepUpPanel` says it, and says the opposite (and offers "Sign in anyway") when `session.stepUpHold` is `too_large` or `unavailable`. The first press that cannot keep the edits does not navigate (proved once, against the real root, in Task 7's `ManagedRoot.stepUp.test.tsx`).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -4831,6 +4910,22 @@ describe('PublishDialog: Skip canary', () => {
     await userEvent.click(screen.getByRole('button', { name: opsStrings.stepUp.start }));
     expect(startStepUp).toHaveBeenCalled();
     expect(api.publish).not.toHaveBeenCalled();
+  });
+
+  it('when keeping the unsaved edits failed, the panel does not say they are kept, offers to sign in anyway and the dialog does not navigate by itself', async () => {
+    const startStepUp = vi.fn();
+    const assign = vi.fn();
+    const { api } = mountAs('admin', undefined, { stepUpUntil: '2000-01-01T00:00:00Z', stepUpHold: 'too_large', startStepUp, assign });
+    await userEvent.click(screen.getByRole('checkbox', { name: s.label }));
+    await userEvent.type(screen.getByLabelText(opsStrings.typed.label('payments')), 'payments');
+    expect(screen.queryByText(opsStrings.stepUp.draftKept)).toBeNull();
+    expect(screen.getByText(opsStrings.stepUp.holdFailed.too_large)).toBeVisible();
+    expect(screen.getByRole('button', { name: s.confirm })).toBeDisabled();
+    expect(assign).not.toHaveBeenCalled();
+    expect(startStepUp).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: opsStrings.stepUp.startAnyway }));
+    expect(startStepUp).toHaveBeenCalledTimes(1);
   });
 
   it('shows the same panel when the server says step_up_required', async () => {
@@ -5940,8 +6035,8 @@ test.describe('step-up', () => {
   test('an identity check that does not match changes nothing and says so', async ({ page }) => {
     const id = await openRolloutAs(page, 'adm', ['nack']);
     const cases: { setting: Parameters<typeof stack.idp>[0]; text: string }[] = [
-      { setting: { auth_time_offset: -300 }, text: 'The identity check did not match this session, so nothing changed.' },
-      { setting: { auth_time_offset: 0, login_as: 'vera' }, text: 'The identity check did not match this session, so nothing changed.' },
+      { setting: { auth_time_offset: -300 }, text: 'The identity check did not complete, so nothing changed. Try again and sign in as yourself when the identity provider asks. If it keeps failing, ask an administrator to check the identity provider settings.' },
+      { setting: { auth_time_offset: 0, login_as: 'vera' }, text: 'The identity check did not complete, so nothing changed. Try again and sign in as yourself when the identity provider asks. If it keeps failing, ask an administrator to check the identity provider settings.' },
       { setting: { login_as: 'adm', deny: 'access_denied' }, text: 'The identity provider refused the sign-in. Nothing changed.' },
     ];
     for (const { setting, text } of cases) {
