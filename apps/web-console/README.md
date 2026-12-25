@@ -136,3 +136,24 @@ and accepts the five writes of the console. Its stack-control server (8196) gain
 `{"name": "editing" | "advance" | "other_saves" | "other_publishes", "set": "payments"}` plays what another editor or the
 nodes do, and `GET /calls` lists the writes the fake control plane has received, oldest first. The server script has its
 own tests: `../../python/managed-console/.venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_managed_fake_stack.py`.
+
+U3m-c added the rollout operations and the step-up. `tests/e2e-managed-fake/operations.spec.ts` covers halt, force promote,
+rollback, the rollout policy and "Skip canary", the lost answers of each, the role matrix and the step-up round trip, at the
+four widths; the scenario with a sign-in older than the step-up window waits 61 real seconds and runs at 1440 px only. The
+fake stack gained scenarios for `POST /scenario` (`open_rollout`, `nack`, `other_halts`, `other_promotes`, `other_policy`),
+two reads (`GET /rollout?set=NAME`, the id, version and state of the newest rollout of a set, and `GET /idp/queries`, the
+`prompt` and `max_age` of each sign-in request the identity provider received) and the `auth_time_offset` key of `POST /idp`,
+which shifts the `auth_time` of the next sign-ins. It also runs a second console server on port 8098 with
+`step_up.window_seconds: 60` for that one scenario; the ordinary console (8094) keeps the default of 600. The fake control
+plane now also accepts rollback, halt, force promote and the policy write.
+`tests/e2e-managed/operations.spec.ts` runs against the real control plane at one width: a scripted node that refuses the
+revision halts the rollout and an administrator promotes it by force, a publisher halts and cannot promote, the role matrix
+on an open rollout, a rollback with "replace the draft", the policy, and one real `gatewayd` canary node that applies a
+revision. The stack-control server of the real stack (port 8197) gained `POST /fleet`, with the actions `fresh_set` (the
+next scratch set; a test that changes a set takes its own), `canary` (registers a canary node that never connects and
+publishes, so the rollout stays open), `nack` (as `canary`, then a scripted node refuses the revision and the call returns
+once the rollout is halted), `real_node` (sets the soak, registers a canary node, starts a real `gatewayd serve --managed`
+node and publishes a revision it can apply), `publish_twice` and `reset_nodes` (stops every scripted and real node), and
+`POST /idp` accepts `auth_time_offset` there too. `pnpm test:e2e:managed` now also needs the control plane's gRPC
+dependencies (the control plane's lock file, `python/control-plane/requirements.lock`) in the console server's environment,
+and the real node uses the same `gatewayd` binary (`ZAAF_GATEWAYD`) as the validator: the helper does not build one.

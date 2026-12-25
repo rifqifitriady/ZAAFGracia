@@ -56,6 +56,8 @@ One JSON file, read once. Unknown keys are rejected.
 | `oidc.extra_authorize_params` | Extra authorization parameters, for example `{"audience": "gateway-control"}`. The parameters the server sets itself cannot be overridden. |
 | `oidc.ca_file`, `oidc.algorithms` | A private CA for the IdP; `RS256` and `ES256` by default. |
 | `session.absolute_seconds` (28800), `session.idle_seconds` (1800), `session.max_sessions` (1000) | Session limits. |
+| `step_up.enabled` (true) | Whether the server asks for a recent sign-in before a forced promotion, a publish with `rollout.mode` `immediate`, a rollback or a policy update. `false` turns the check off: it lowers the protection against a left-open or borrowed browser session, nothing else, and the server does not log that it is off at start-up. |
+| `step_up.window_seconds` (600; 60 to 3600) | How recent the last sign-in or step-up must be. A sign-in counts only when the identity provider reports an `auth_time` at most 60 s old (and not earlier than the moment that sign-in began, less 30 s); one that reuses a single sign-on session does not, and the first dangerous action asks for a step-up. |
 | `static_dir` | The built SPA; `apps/web-console/dist` by default. |
 
 The limits in "Limits and slow clients" below are not configuration: they are constants of the program.
@@ -218,8 +220,32 @@ location / {
   said no), which is where to look when every user lands on `login_failed`. Never a token, code or state.
 - **Sign-out.** `POST /api/auth/logout` ends the session and answers with the IdP's logout URL, which carries the
   ID token as `id_token_hint` (the IdP needs it to end its own session). It is the one response that holds a token,
-  and it goes only to the user whose session it was. `GET /api/auth/session` also reports `step_up_until`; nothing
-  uses it until step-up exists (U3m-c).
+  and it goes only to the user whose session it was. `GET /api/auth/session` reports `step_up_until`: the time
+  until which the session counts as recently signed in (the end of the session when `step_up.enabled` is `false`), which
+  the SPA uses to decide whether to ask before it shows a destructive button as ready.
+- **Step-up.** `GET /auth/step-up?return=PATH` (404 when `step_up.enabled` is `false`; the same rate limit as the
+  sign-in) sends the browser through the identity provider again with `prompt=login` and `max_age=0`. The session
+  cookie is `SameSite=Strict`, so the browser does not send it on the way back from the provider; the server therefore
+  stores the id of the session in the pending sign-in when the step-up starts, and the `__Host-zaaf_login` cookie
+  still ties that pending state to one browser. On the callback the ID token is checked as for a sign-in, and in
+  addition its `sub` must equal the session's and its `auth_time` must be present, at most 60 seconds old and not
+  more than 30 seconds in the future. Then, and only then, `stepped_up_at` becomes now. The session keeps its tokens,
+  id and CSRF token. Every result is a redirect to the return path with `?stepup=ok` or `?stepup=<code>`
+  (`step_up_failed`, `idp_unavailable`, `login_cancelled`, `access_denied`); a state that is unknown, used or older
+  than 10 minutes, or a session that ended in between, goes to `/signin?error=state_invalid`. A failed step-up
+  changes nothing. The log line `step_up_failed` carries a fixed `reason` (`subject_mismatch`, `auth_time_missing`,
+  `auth_time_out_of_range`, ...), never a token or a claim. An identity provider whose clock runs more than 60
+  seconds behind the console server's makes every step-up fail with `auth_time_out_of_range`: keep both clocks on
+  the same time source. The step-up route shares the sign-in rate limit; when it is exceeded the browser shows the
+  JSON problem the sign-in route gives in the same case. The pending step-up is tied to the browser by the single
+  `__Host-zaaf_login` cookie, so two step-ups started in two tabs overwrite each other's cookie and the second
+  to come back ends in `/signin?error=state_invalid`: start one at a time.
+- **The check.** For a forced promotion, a rollback, a policy update and a publish whose body names
+  `rollout.mode` `immediate`, the server answers 403 `step_up_required` unless the session signed in or stepped up
+  within `step_up.window_seconds`, before it forwards anything. This check comes before the control plane's role
+  check: a role that is too low with a stale session is told to step up first, and is then refused by the control
+  plane. A body that is malformed is refused as such (400 or 422) before the check is made on a publish, a halt or a
+  promotion. Halting a rollout needs no step-up.
 - **Session.** 256-bit id in `__Host-zaaf_session` (`HttpOnly; Secure; SameSite=Strict; Path=/`, no `Domain`;
   a loopback `http` origin uses `zaaf_session` without `Secure`). In memory: a restart signs everyone out and
   there is no sharing between instances (E9). The access token is refreshed 60 s before it ends, one refresh at
@@ -230,7 +256,7 @@ location / {
   `Origin` equal to `public_origin`, and no `Sec-Fetch-Site: cross-site`. CORS is never enabled; `OPTIONS` is 405.
 - **Forwarding** is an allow-list (`zaaf_console_managed/forward.py`): validated path and query parameters, the
   user's own `Authorization`, the browser's `If-Match` and JSON body, no redirects, 4 MiB in and 8 MiB out,
-  timeouts, 6 calls in flight per session and 64 in total. Writes (set creation, `PUT` draft, validate, publish) have a 20-second deadline once the body has arrived (30 seconds at most), are never retried, and a publish body that carries any `rollout` key (even `null`) is refused with 403 `step_up_required` until step-up exists (U3m-c). Everything else is 404.
+  timeouts, 6 calls in flight per session and 64 in total. Writes (set creation, `PUT` draft, validate, publish, rollback, halt, promote, `PUT` policy) have a 20-second deadline once the body has arrived (30 seconds at most) and are never retried. A publish body is checked strictly (`draft_version` and, optionally, a `rollout` object holding only `mode`; a repeated key is 400, anything else 422). A halt or promote body must be `{}`. Everything else is 404.
 - **Headers.** `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, HSTS on https,
   `Cache-Control: no-store` on `/api/*`, `/auth/*`, `/health/*` and the SPA shell, and the CSP
   `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self';
@@ -255,7 +281,7 @@ location / {
   the session.
 - **Other codes that mean wait.** 429 `console_busy` (`Retry-After`), 408 (the body did not arrive in 30 s),
   502 and 504 from the control plane, 503 from the control plane (`validator_busy` and others, passed through).
-- **A write is sent once.** The SPA sends `PUT draft`, validate and publish without retrying them. When a publish gets no answer, it reads the newest revisions twice, 3 seconds apart, and reports a new generation only when it is `expected + 1`, was published by the same user and carries the reviewed content hash. Two reads that find nothing mean "no new generation has appeared yet", not "none was created": the control plane can still commit a slow publish afterwards, so the person is told to check Revisions before publishing again (a second publish is refused with 412 `generation_conflict` if the first one landed). It sends the CSRF token of `GET /api/auth/session` with every write and never keeps it outside memory.
+- **A write is sent once.** The SPA sends `PUT draft`, validate and publish without retrying them. When a publish gets no answer, it reads the newest revisions twice, 3 seconds apart, and reports a new generation only when it is `expected + 1`, was published by the same user and carries the reviewed content hash. Two reads that find nothing mean "no new generation has appeared yet", not "none was created": the control plane can still commit a slow publish afterwards, so the person is told to check Revisions before publishing again (a second publish is refused with 412 `generation_conflict` if the first one landed). Halt, force promote, rollback and the policy write follow the same rule: when no answer comes, the SPA reads the rollout, the revisions or the policy twice, 3 seconds apart, and says what it found; 'nothing changed' means nothing changed in those two reads, and the dialog never sends a second time by itself. It sends the CSRF token of `GET /api/auth/session` with every write and never keeps it outside memory.
 - **The held draft.** When a session ends while the browser holds edits the control plane does not have, the SPA stores the draft in `sessionStorage` of that tab (8 hours at most) and offers it back after sign-in. The entry holds the configuration document only.
 
 ## Risks to know about
@@ -263,11 +289,11 @@ location / {
 - **R1** A compromised console server exposes the tokens of live sessions. It has no database, no `gatewayd` and
   needs no writable filesystem: run it read-only, as an unprivileged user, with short sessions.
 - **R2** A user's access token also works directly against the control plane, so anything the console server
-  adds on top of the control plane's own RBAC (such as the step-up of U3m-c) does not stop a token thief. Keep
+  adds on top of the control plane's own RBAC (such as the step-up) does not stop a token thief. The step-up protects a session that is left open or borrowed in a browser; it does not protect against a stolen access token, which works against the control plane without the console. Keep
   access-token lifetimes short at the IdP. The control plane still enforces roles and audits every action.
 - **R4** IdPs differ (audience, refresh tokens, `auth_time`, `max_age`, end-session). Without a refresh token a
   session lasts as long as the access token. Sign-ins and sign-outs are in the IdP's log, not in the control
-  plane's audit log.
+  plane's audit log. Step-up needs the identity provider to honour `prompt=login` and `max_age=0` and to return `auth_time`; one that does not makes every step-up fail with `step_up_failed` and the operations that need it unusable, and the owner then chooses between a different provider setting and `step_up.enabled: false`. Test this against the provider before the first release (it was only tested against a fake one).
 - **R14** A draft kept in `sessionStorage` after a session ends is readable by any script of the same origin until the user restores or discards it. The CSP allows only the console's own scripts, and the entry never holds a token.
 
 ## Tests
@@ -279,11 +305,14 @@ location / {
 # (once `cargo build --release --locked -p gatewayd` has built the binary and PostgreSQL 17 is installed)
 .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r ../control-plane/requirements.lock
 .venv/bin/python -m pip install --no-deps --no-build-isolation -e ../control-plane
-ZAAF_MANAGED_REAL=1 ZAAF_GATEWAYD=../../target/release/gatewayd PG_BIN=/opt/homebrew/bin .venv/bin/python -W error -m pytest -q tests/test_real_control_plane.py
+ZAAF_MANAGED_REAL=1 ZAAF_GATEWAYD=../../target/release/gatewayd PG_BIN=/opt/homebrew/bin .venv/bin/python -W error -m pytest -q tests/test_real_control_plane.py tests/test_real_fleet.py tests/test_real_operations.py
 ```
 
-Without `ZAAF_MANAGED_REAL=1` the real-control-plane file is skipped (4 tests); with it, a missing PostgreSQL
+Without `ZAAF_MANAGED_REAL=1` the three real-control-plane files are skipped (39 tests); with it, a missing PostgreSQL
 or `gatewayd` is a failure, never a skip. `GATEWAY_CONTROL_TEST_DSN` points the harness at an existing
 PostgreSQL 17 instead of an `initdb` cluster. `tests/real_stack.py` is the harness (PostgreSQL, the real
 `gateway_control`, a real `gatewayd` for validation, the fake IdP) and is reused by the Playwright server
-script of `apps/web-console`.
+script of `apps/web-console`. `tests/real_fleet.py` adds nodes to it: scripted gRPC nodes, and one real `gatewayd serve --managed`
+process per deployment set document (a document has one listener port, so a second real node in the same set is not possible).
+`test_real_fleet.py` tests that module; `test_real_operations.py` sends halt, force promote, rollback and the policy write
+through the console server to the real control plane, per role.

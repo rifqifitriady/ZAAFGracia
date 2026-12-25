@@ -1,8 +1,13 @@
 # Changelog dokumentasi
 
+## U3-managed, bagian c — 26 Desember 2026
+
+- Console managed kini punya operasi rollout dan step-up: halt (publisher), force promote dengan konfirmasi ketik nama set (admin), rollback ke revisi dengan opsi mengganti draft (admin), editor kebijakan rollout (admin) dan "Skip canary" pada publish (admin), semuanya dengan rekonsiliasi saat jawaban hilang. Step-up IdP (`prompt=login`, `max_age=0`, `auth_time` paling lama 60 detik, `sub` sama) menjaga force promote, publish immediate, rollback dan kebijakan; dikonfigurasi lewat `step_up.enabled` dan `step_up.window_seconds`. Console server menambah empat route ke allow-list dan `GET /auth/step-up`. Rollout yang halted tetap di-poll tiap 5 detik. Uji skenario nyata memakai distributor, node skrip dan satu node `gatewayd` asli. Panduan uji aksesibilitas manual (NFR-11) ada di `docs/evidence/console-u3-managed/README.md`; ujinya belum dijalankan.
+- Diselaraskan: OPERATIONS, README console server dan web console, PROJECT_STRUCTURE, IMPLEMENTATION_PLAN, ACCEPTANCE_MATRIX, WEB_CONSOLE_DESIGN; bukti browser di `docs/evidence/console-u3-managed/`.
+
 ## U3-managed, bagian b — 24 Desember 2026
 
-- Console managed kini bisa mengedit draft (editor yang sama dengan console lokal, autosave dengan `If-Match`), validasi dengan `gatewayd` control plane, review diff pointer terhadap revisi saat ini, publish canary-only, "Use as draft", "Compare with draft" dan "New deployment set" (global admin). Console server menambah lima route ke allow-list (buat set, baca dan simpan draft, validate, publish). Rollback, publish immediate, halt, promote, kebijakan rollout dan step-up (U3m-c) belum ada.
+- Console managed kini bisa mengedit draft (editor yang sama dengan console lokal, autosave dengan `If-Match`), validasi dengan `gatewayd` control plane, review diff pointer terhadap revisi saat ini, publish canary-only, "Use as draft", "Compare with draft" dan "New deployment set" (global admin). Console server menambah lima route ke allow-list (buat set, baca dan simpan draft, validate, publish). Rollback, publish immediate, halt, promote, kebijakan rollout dan step-up dibuat kemudian di U3m-c (bagian c di atas).
 - Diselaraskan: OPERATIONS, README console server dan web console, PROJECT_STRUCTURE, IMPLEMENTATION_PLAN, ACCEPTANCE_MATRIX; bukti browser di `docs/evidence/console-u3-managed/`.
 
 ## C4c — 21 Desember 2026
