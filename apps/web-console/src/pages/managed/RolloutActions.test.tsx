@@ -28,7 +28,7 @@ function mount(role: ManagedRole, rollout: RolloutDetail, api = fakeManagedApi({
   );
   const view = render(tree(rollout));
   // What the page does when its poll reads the rollout again.
-  return { api, onChanged, rerender: (next: RolloutDetail) => view.rerender(tree(next)) };
+  return { api, onChanged, unmount: view.unmount, rerender: (next: RolloutDetail) => view.rerender(tree(next)) };
 }
 
 afterEach(() => vi.useRealTimers());
@@ -195,6 +195,29 @@ describe('what the dialog was opened on', () => {
     await waitFor(() => expect(onChanged).toHaveBeenCalled());
     await waitFor(() => expect(screen.getByRole('group', { name: t.actions.label })).toHaveFocus());
   });
+
+  it('a page left right after an operation went through cancels the pending focus move', async () => {
+    const frames: FrameRequestCallback[] = [];
+    const request = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => frames.push(callback));
+    const cancel = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined);
+    try {
+      const view = mount('publisher', open());
+      // The group asks the page to read again and then waits one frame: the first frame requested after that is its own.
+      let ours = -1;
+      view.onChanged.mockImplementation(() => {
+        ours = frames.length + 1;
+      });
+      await userEvent.click(screen.getByRole('button', { name: t.halt.button }));
+      await userEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: t.halt.confirm }));
+      await waitFor(() => expect(ours).toBeGreaterThan(0));
+      expect(cancel).not.toHaveBeenCalledWith(ours);
+      view.unmount();
+      expect(cancel).toHaveBeenCalledWith(ours);
+    } finally {
+      request.mockRestore();
+      cancel.mockRestore();
+    }
+  });
 });
 
 describe('Force promote', () => {
@@ -225,6 +248,7 @@ describe('Force promote', () => {
     mount('admin', open());
     await userEvent.click(screen.getByRole('button', { name: t.promote.button }));
     expect(screen.getByText(t.promote.noRefusals)).toBeVisible();
+    expect(screen.queryByText(t.promote.refused)).toBeNull();
   });
 
   it('when the step-up is no longer fresh, shows the sign-in-again panel instead of a usable Confirm, and pressing it starts the step-up', async () => {
@@ -384,12 +408,27 @@ describe('dialog behaviour', () => {
   });
 });
 
+describe('the reason Confirm is off names the operation', () => {
+  it('a halt that is asked to sign in again says Halt, not Force promote', async () => {
+    const api = fakeManagedApi({ haltRollout: async () => { throw new ApiError(403, 'step_up_required', '', { code: 'step_up_required' }, null); } }, 'publisher');
+    mount('publisher', open(), api);
+    await userEvent.click(screen.getByRole('button', { name: t.halt.button }));
+    await userEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: t.halt.confirm }));
+    const confirm = await screen.findByRole('button', { name: t.halt.confirm });
+    await waitFor(() => expect(confirm).toBeDisabled());
+    expect(screen.getByText(t.halt.needsStepUp)).toBeVisible();
+    expect(screen.queryByText(t.promote.needsStepUp)).toBeNull();
+    expect(confirm).toHaveAccessibleDescription(t.halt.needsStepUp);
+  });
+});
+
 describe('Force promote: what is listed and what is said once', () => {
   it('does not list a manual halt as something a node refused', async () => {
     mount('admin', open({ state: 'halted', halt_reason: [{ node_id: null, code: 'MANUAL_HALT', pointer: '' }] }));
     await userEvent.click(screen.getByRole('button', { name: t.promote.button }));
     expect(screen.getByText(t.promote.noRefusals)).toBeVisible();
     expect(screen.queryByText('MANUAL_HALT')).toBeNull();
+    expect(screen.queryByText(t.promote.refused)).toBeNull();
   });
 
   it('the sign-in-again panel says the unsaved edits are kept exactly once, and Confirm points at the reason it is off', async () => {

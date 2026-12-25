@@ -178,7 +178,7 @@ export function RolloutOperation({ kind, rollout, disabledReason, onEngage, onCh
             <p role="note" className={styles.notice}>
               {opsStrings.promote.warning}
             </p>
-            <p>{opsStrings.promote.refused}</p>
+            {reasons.length > 0 && <p>{opsStrings.promote.refused}</p>}
             <h3>{opsStrings.promote.refusals}</h3>
             {reasons.length === 0 ? (
               <p>{opsStrings.promote.noRefusals}</p>
@@ -209,7 +209,7 @@ export function RolloutOperation({ kind, rollout, disabledReason, onEngage, onCh
           <>
             <StepUpPanel />
             <p id={stepUpReasonId} className={styles.muted}>
-              {opsStrings.promote.needsStepUp}
+              {s.needsStepUp}
             </p>
           </>
         )}

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { managedStrings } from '../../i18n/managed';
 import { opsStrings } from '../../i18n/managedOps';
 import { useManagedSet } from '../../managed/ManagedContext';
@@ -19,13 +19,19 @@ export function RolloutActions({ rollout, onChanged }: { rollout: RolloutDetail;
   const { session } = useManagedSet();
   const [engaged, setEngaged] = useState(false);
   const group = useRef<HTMLDivElement>(null);
+  const frame = useRef<number | null>(null);
+  // The focus move waits one frame; a page left in between must not touch a detached group.
+  useEffect(() => () => {
+    if (frame.current !== null) cancelAnimationFrame(frame.current);
+  }, []);
   const open = rollout.state === 'canary' || rollout.state === 'blocked' || rollout.state === 'halted';
   if ((!open && !engaged) || typeof rollout.version !== 'number') return null;
   const role = session.role ?? 'none';
   const haltable = rollout.state === 'canary' || rollout.state === 'blocked';
   const changed = () => {
     onChanged();
-    requestAnimationFrame(() => group.current?.focus());
+    if (frame.current !== null) cancelAnimationFrame(frame.current);
+    frame.current = requestAnimationFrame(() => group.current?.focus());
   };
   const haltReason = !allowed(session.role, 'haltRollout') ? managedStrings.roles.requires('publisher', role) : !haltable ? t.halt.reason : null;
   const promoteReason = !allowed(session.role, 'forcePromote') ? managedStrings.roles.requires('admin', role) : !open ? t.promote.reason : null;

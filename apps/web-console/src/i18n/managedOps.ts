@@ -59,6 +59,7 @@ export const opsStrings = {
     sending: 'Halting the rollout…',
     notOpen: (state: string) => `The rollout is not open any more: it is ${state}. Nothing was halted by this.`,
     reason: 'Only a rollout that is canary or blocked can be halted.',
+    needsStepUp: 'Halt stays disabled until you have signed in again.',
     done: 'The rollout is halted. Read the state below.',
     // Said when our halt is proven but the rollout has moved on since (a publish superseded it, or an administrator promoted it).
     appliedThenMoved: (state: string) => `Your halt was applied. The rollout is now ${state}.`,
