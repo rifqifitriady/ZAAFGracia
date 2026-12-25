@@ -411,6 +411,66 @@ describe('PublishDialog: Skip canary', () => {
     expect(api.publish).toHaveBeenCalledTimes(1);
   });
 
+  describe('after a busy answer while skipping', () => {
+    const busyOnce = () => {
+      let calls = 0;
+      return fakeManagedApi({
+        publish: async () => {
+          calls += 1;
+          if (calls === 1) throw new ApiError(503, 'set_busy', '', { code: 'set_busy' }, 2);
+          return publishedRevision({ generation: 6 });
+        },
+      }, 'admin');
+    };
+    const tickAndSend = async (api: ReturnType<typeof busyOnce>) => {
+      mountAs('admin', api);
+      await userEvent.click(screen.getByRole('checkbox', { name: s.label }));
+      await userEvent.type(screen.getByLabelText(opsStrings.typed.label('payments')), 'payments');
+      await userEvent.click(screen.getByRole('button', { name: s.confirm }));
+      return await screen.findByRole('button', { name: 'Try again' });
+    };
+
+    it('Try again keeps skipping the canary: the second send carries the immediate mode too', async () => {
+      const api = busyOnce();
+      const again = await tickAndSend(api);
+      expect(again).toBeEnabled();
+      await userEvent.click(again);
+      await waitFor(() => expect(api.publish).toHaveBeenCalledTimes(2));
+      expect(api.publish).toHaveBeenNthCalledWith(1, 'csrf-1', expect.any(String), { draftVersion: 3, generation: 5, mode: 'immediate' });
+      expect(api.publish).toHaveBeenNthCalledWith(2, 'csrf-1', expect.any(String), { draftVersion: 3, generation: 5, mode: 'immediate' });
+    });
+
+    it('Try again is off while the typed name no longer matches, and comes back when it matches again', async () => {
+      const api = busyOnce();
+      const again = await tickAndSend(api);
+      const field = screen.getByLabelText(opsStrings.typed.label('payments'));
+      await userEvent.type(field, 'x');
+      expect(again).toBeDisabled();
+      await userEvent.click(again);
+      expect(api.publish).toHaveBeenCalledTimes(1);
+      await userEvent.type(field, '{Backspace}');
+      expect(again).toBeEnabled();
+    });
+  });
+
+  it('locks the Skip canary box while the request is out and after the answer', async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const api = fakeManagedApi({ publish: async () => { await gate; throw new ApiError(503, 'set_busy', '', { code: 'set_busy' }, null); } }, 'admin');
+    mountAs('admin', api);
+    const box = screen.getByRole('checkbox', { name: s.label });
+    await userEvent.click(box);
+    expect(box).toBeEnabled();
+    await userEvent.type(screen.getByLabelText(opsStrings.typed.label('payments')), 'payments');
+    await userEvent.click(screen.getByRole('button', { name: s.confirm }));
+    expect(await screen.findByText('Publishing…')).toBeInTheDocument();
+    expect(box).toBeDisabled();
+    release();
+    await screen.findByRole('button', { name: 'Try again' });
+    expect(box).toBeDisabled();
+    expect(box).toBeChecked();
+  });
+
   it('starts over each time the dialog opens', async () => {
     const props = { isOpen: true, review: review(), reviewedSha: SHA, reviewedGeneration: 5, changes: { add: 0, remove: 0, replace: 0 }, refreshing: false, onClose: vi.fn(), onPublished: vi.fn(), onReviewAgain: vi.fn() };
     const api = fakeManagedApi({}, 'admin');

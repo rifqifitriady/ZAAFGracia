@@ -172,7 +172,7 @@ export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration,
               </Button>
             )}
             {outcome?.kind === 'not_published' && (
-              <Button variant="primary" isDisabled={busy} onPress={() => void send()}>
+              <Button variant="primary" isDisabled={busy || skipNotReady} onPress={() => void send()}>
                 {t.tryAgain}
               </Button>
             )}
