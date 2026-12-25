@@ -58,6 +58,15 @@ class DistributorSettings:
 
 
 @dataclass(frozen=True)
+class SecretsSettings:
+    """The optional `secrets` section (E2a): key-encryption key files by id, and which one wraps new
+    data keys. Older ids stay listed while rows still use them (rotation, `rewrap-secrets`)."""
+
+    keks: dict[str, Path]
+    active: str
+
+
+@dataclass(frozen=True)
 class Settings:
     host: str
     port: int
@@ -69,6 +78,7 @@ class Settings:
     global_roles: dict[str, str]
     set_roles: dict[str, dict[str, str]]
     distributor: DistributorSettings | None = None
+    secrets: SecretsSettings | None = None
 
 
 def load_settings(path: Path) -> Settings:
@@ -92,7 +102,7 @@ def parse_settings(document: Any) -> Settings:
 
 def _parse_settings(document: Any) -> Settings:
     top = _object(
-        document, "config", {"listen", "database", "gatewayd", "oidc", "role_mapping", "distributor"}, {"database", "gatewayd", "oidc"}
+        document, "config", {"listen", "database", "gatewayd", "oidc", "role_mapping", "distributor", "secrets"}, {"database", "gatewayd", "oidc"}
     )
     listen = _object(top.get("listen", {}), "listen", {"address", "tls_cert_file", "tls_key_file"})
     host, port = _listen_address(_string(listen.get("address", DEFAULT_LISTEN), "listen.address"))
@@ -135,6 +145,7 @@ def _parse_settings(document: Any) -> Settings:
         global_roles=global_roles,
         set_roles=set_roles,
         distributor=_distributor(top["distributor"]) if "distributor" in top else None,
+        secrets=_secrets(top["secrets"]) if "secrets" in top else None,
     )
 
 
@@ -152,6 +163,60 @@ def _distributor(value: Any) -> DistributorSettings:
     key = Path(_string(section["tls_key_file"], "distributor.tls_key_file"))
     ca = Path(_string(section["client_ca_file"], "distributor.client_ca_file"))
     return DistributorSettings(host, port, cert, key, ca, health_host, health_port)
+
+
+KEK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+KEK_BYTES = 32
+MAX_KEKS = 8
+
+
+def _secrets(value: Any) -> SecretsSettings:
+    section = _object(value, "secrets", {"keks", "active"}, {"keks", "active"})
+    raw = _object(section["keks"], "secrets.keks", None)
+    if not 1 <= len(raw) <= MAX_KEKS:
+        raise ConfigError(f"secrets.keks: must list 1 to {MAX_KEKS} key files")
+    keks: dict[str, Path] = {}
+    for kek_id, path in raw.items():
+        if not KEK_ID_RE.fullmatch(kek_id):
+            raise ConfigError("secrets.keks: every key must be a key id (lowercase letters, digits, hyphens)")
+        keks[kek_id] = Path(_string(path, f"secrets.keks.{kek_id}"))
+    active = _string(section["active"], "secrets.active")
+    if active not in keks:
+        raise ConfigError("secrets.active: must name one of secrets.keks")
+    return SecretsSettings(keks, active)
+
+
+def load_keks(settings: SecretsSettings) -> dict[str, bytes]:
+    """Reads every key-encryption key. Each file must be a regular file, mode 0600 or 0400, owned by the
+    user this process runs as, and exactly 32 bytes. Raises ConfigError naming the key id, never the path
+    or any content."""
+    return {kek_id: _read_kek(path, f"secrets.keks.{kek_id}") for kek_id, path in settings.keks.items()}
+
+
+def _read_kek(path: Path, key: str) -> bytes:
+    """One key file, checked on the open descriptor, so nothing can change between the checks and the read,
+    and opened without following a symbolic link or waiting on a pipe (the key file is the root of every stored
+    secret; the regular-file check below refuses a pipe or a device)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)  # a FIFO at the path must not block the open
+    except (OSError, ValueError) as error:
+        raise ConfigError(f"{key}: cannot be read") from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigError(f"{key}: must be a regular file")
+        if stat.S_IMODE(info.st_mode) not in (0o600, 0o400):
+            raise ConfigError(f"{key}: mode must be 0600 or 0400")
+        if info.st_uid != os.geteuid():
+            raise ConfigError(f"{key}: must be owned by the user this process runs as")
+        data = os.read(fd, KEK_BYTES + 1)
+    except OSError as error:
+        raise ConfigError(f"{key}: cannot be read") from error
+    finally:
+        os.close(fd)
+    if len(data) != KEK_BYTES:
+        raise ConfigError(f"{key}: must hold exactly 32 bytes")
+    return data
 
 
 def check_distributor_files(settings: DistributorSettings) -> None:

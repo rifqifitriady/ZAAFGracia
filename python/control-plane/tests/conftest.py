@@ -455,6 +455,20 @@ def distributor_section(test_ca: TestCa) -> dict[str, Any]:
 
 
 @pytest.fixture
+def kek_file(tmp_path: Path) -> Path:
+    path = tmp_path / "kek-test.key"
+    path.write_bytes(bytes(range(32)))
+    path.chmod(0o600)
+    return path
+
+
+@pytest.fixture
+def secrets_section(kek_file: Path) -> dict[str, Any]:
+    """A `secrets` config section with one key file (use as `make_settings(secrets=secrets_section)`)."""
+    return {"keks": {"kek-test": str(kek_file)}, "active": "kek-test"}
+
+
+@pytest.fixture
 def start_distributor(make_settings: Callable[..., Settings], distributor_section: dict[str, Any]) -> Iterator[Callable[..., RunningDistributor]]:
     started: list[RunningDistributor] = []
 

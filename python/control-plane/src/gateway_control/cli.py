@@ -18,7 +18,7 @@ from pathlib import Path
 import psycopg
 
 from gateway_control.logs import library_logs_as_json
-from gateway_control.settings import ConfigError, Settings, check_distributor_files, load_settings
+from gateway_control.settings import ConfigError, Settings, check_distributor_files, load_keks, load_settings
 from gateway_control.store.migrate import MigrationError, load_migrations, migrate, pending
 
 EXIT_OK, EXIT_PENDING, EXIT_USAGE, EXIT_UNAVAILABLE = 0, 1, 2, 3
@@ -97,11 +97,26 @@ def check_schema(settings: Settings) -> int:
     return EXIT_OK
 
 
+def check_secrets(settings: Settings) -> int:
+    """Exit 2 when the `secrets` section names an unusable key file (checked by `serve` and `distributor`
+    only: `migrate` never reads a key)."""
+    if settings.secrets is None:
+        return EXIT_OK
+    try:
+        load_keks(settings.secrets)
+    except ConfigError as error:
+        _error(str(error))
+        return EXIT_USAGE
+    return EXIT_OK
+
+
 def run_serve(settings: Settings) -> int:
     import uvicorn
 
     from gateway_control.app import create_app
 
+    if (status := check_secrets(settings)) != EXIT_OK:
+        return status
     status = check_schema(settings)
     if status != EXIT_OK:
         return status
@@ -140,6 +155,8 @@ def run_distributor(settings: Settings) -> int:
     except ConfigError as error:
         _error(str(error))
         return EXIT_USAGE
+    if (status := check_secrets(settings)) != EXIT_OK:
+        return status
     status = check_schema(settings)
     if status != EXIT_OK:
         return status

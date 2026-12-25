@@ -29,8 +29,9 @@ from gateway_control.logs import log
 from gateway_control.problems import BIGINT_MAX, CLEAN_TEXT_PATTERN, MAX_BODY_BYTES, Problem, install_problem_handlers, problem_response, read_json
 from gateway_control.publish import revision_json
 from gateway_control.rbac import Caller, SetAccess, current_caller, forbidden, meets, set_access
+from gateway_control.secret_keys import FileKeyWrap
 from gateway_control.services import Services, get_services
-from gateway_control.settings import SET_NAME_RE, Settings
+from gateway_control.settings import SET_NAME_RE, Settings, load_keks
 from gateway_control.store import audit as audit_store
 from gateway_control.store import revisions as revisions_store
 from gateway_control.store import sets as sets_store
@@ -114,6 +115,8 @@ def create_app(
         verifier=TokenVerifier(settings.oidc, keys),
         validator=Validator(runner or GatewaydRunner(settings.gatewayd)),
     )
+    if settings.secrets is not None:
+        services.key_wrap = FileKeyWrap(load_keks(settings.secrets), settings.secrets.active)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
