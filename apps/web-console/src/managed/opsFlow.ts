@@ -50,6 +50,8 @@ const READ_AGAIN = ['version_conflict', 'generation_conflict', 'rollout_not_open
 /**
  * `refused`: a 4xx, so nothing was written. `not_done`: 503 `set_busy` or `validator_busy`. `unknown`: no answer, a timeout,
  * an answer that is not JSON, or a 5xx that does not say it came before the write. An unknown outcome carries no retry hint.
+ * The text of an unknown outcome is for the log only: it names the code and can read as a failure, so the flows replace it
+ * with a sentence that is true once the reads have finished.
  */
 export function classifyWriteFailure(error: unknown): { kind: 'refused' | 'not_done' | 'unknown'; problem: ProblemView; next: 'read_again' | 'step_up' | 'none'; state: string | null; errors: ProblemItem[] } {
   const problem = describeProblem(error);
@@ -140,7 +142,9 @@ export const haltRollout = (ctx: Ctx, target: RolloutTarget) =>
     target,
     {
       call: (api, csrf, t) => api.haltRollout(csrf, t.setId, t.rolloutId, t.version),
-      ours: (rollout, subject) => rollout.state === 'halted' && rollout.halted_by === subject,
+      // `halted_by` is written once, by the halt, and the control plane never clears it: a halted rollout that a publish
+      // supersedes or an administrator promotes keeps it. So it proves the halt was this person's in every state.
+      ours: (rollout, subject) => rollout.halted_by === subject,
       unchanged: (rollout, t) => (rollout.state === 'canary' || rollout.state === 'blocked') && rollout.version === t.version,
     },
     opsStrings.halt,
@@ -228,10 +232,14 @@ export async function savePolicy({ api, csrfToken, wait = sleep }: Ctx, target: 
           ? 'ours'
           : read.version === target.version
             ? 'unchanged'
-            : 'other',
+            : // Exactly one save by someone else proves ours did not land; further away, ours may have landed and been overwritten.
+              read.version === target.version + 1
+              ? 'other'
+              : 'unclear',
       wait,
     );
     if (judged.result === 'ours' && judged.value) return { kind: 'done', value: judged.value, recovered: true };
+    // A policy has no states; `state` carries the word "changed" only to satisfy the shape.
     if (judged.result === 'other') return { kind: 'changed_by_other', problem: unknownText(failure.problem, opsStrings.policy.changedElsewhere), state: 'changed' };
     if (judged.result === 'not_applied') return { kind: 'not_applied', problem: unknownText(failure.problem, opsStrings.policy.notSaved) };
     return { kind: 'cannot_tell', problem: unknownText(failure.problem, opsStrings.policy.cannotTell) };
