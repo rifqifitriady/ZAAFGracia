@@ -21,3 +21,14 @@ Each section records one open item of the E2 spec (section 22), what was run, wh
 - `scripts/check-tls-backend.sh` on the unchanged tree: `gatewayd and gateway-distribution have one TLS backend (OpenSSL)`
 - Decision: `zeroize` (pinned `=1.9.1`), because it was present and passed every check above; Task 5 replaces the body of `wipe` with `zeroize::Zeroize::zeroize` as its note says. The in-tree volatile helper stays the fallback if the owner prefers no new dependency (plan item OD8).
 - `artifacts/dependency-baseline.json`: still not in the repository; the checks above are the baseline this slice adds to.
+
+## S3: Python-side assumptions (O5, O6)
+
+- Command: `python -m pytest -q -s python/control-plane/tests/test_e2a_assumptions.py`, with PostgreSQL 17.12 started by the test harness as a throwaway cluster, grpcio 1.85.4, cryptography 50.0.2, Python 3.15.0 on macOS. Output: `5 passed` (repeated three more times, all passed).
+- AES-256-GCM binds the associated data: PASS (a changed identifier and a different key both raise `InvalidTag`)
+- Key file owner check possible with `os.stat`: PASS (mode `0o400` and `st_uid == os.geteuid()` are readable)
+- Two revisions with identical content stored at generations 1 and 2: PASS (the `revisions` table has no uniqueness on content)
+- Distributor negotiates TLS 1.3 with a 1.3-only client: yes. Accepts a 1.2-only client: yes. Printed: `S3.tls: tls13=TLSv1.3 tls12_only_client=TLSv1.2`
+- `auth_context()` keys on a stream: `['peer_uri', 'security_level', 'ssl_negotiated_key_exchange_group', 'ssl_session_reused', 'ssl_tls_version', 'transport_security_type', 'x509_common_name', 'x509_pem_cert', 'x509_subject', 'x509_subject_alternative_name']`; `ssl_tls_version` present with `TLSv1.3`: yes (the test asserts it)
+- Consequence for D-D: case 2 (default, expected). The server accepts 1.2 and `auth_context()` names the version, so Task 15 holds a snapshot that carries secret pins back on a stream whose version is not `TLSv1.3`, stores the reason `tls_version` so `/nodes` shows it, and logs `snapshot_held`; the node keeps what it runs, and revisions without secrets are still sent.
+- Not run here: Linux (the owner check and the TLS behaviour were run on macOS only), and `ruff` (not installed in this environment).
