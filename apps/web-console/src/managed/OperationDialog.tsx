@@ -38,12 +38,16 @@ export function CancelButton({ busy, onPress, label = opsStrings.common.cancel }
   );
 }
 
-/** What a settled outcome that is not a success looks like. `text` replaces the sentence the code would give. */
+/**
+ * What a settled outcome that is not a success looks like. `text` replaces the sentence the code would give. A request that was
+ * turned away before it did anything also says how long the control plane asked to wait.
+ */
 export function OutcomeProblem({ outcome, text }: { outcome: Exclude<Outcome<unknown>, { kind: 'done' }>; text?: string }) {
   const calm = outcome.kind === 'not_applied' || outcome.kind === 'not_done';
   return (
     <div role="alert" className={calm ? styles.notice : styles.problem}>
       <ProblemCardBody problem={text === undefined ? outcome.problem : { ...outcome.problem, text }} />
+      {outcome.kind === 'not_done' && outcome.problem.retryAfter !== null && outcome.problem.retryAfter > 0 && <p>{opsStrings.common.retryAfter(outcome.problem.retryAfter)}</p>}
     </div>
   );
 }

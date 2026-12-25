@@ -137,6 +137,20 @@ describe('Halt', () => {
     expect(api.haltRollout).toHaveBeenCalledTimes(2);
   });
 
+  it('a busy set says how long the control plane asked to wait, and says nothing when it asked for no wait', async () => {
+    let wait = 2;
+    const api = fakeManagedApi({ haltRollout: async () => { throw new ApiError(503, 'set_busy', '', { code: 'set_busy' }, wait); } }, 'publisher');
+    mount('publisher', open(), api);
+    await userEvent.click(screen.getByRole('button', { name: t.halt.button }));
+    await userEvent.click(screen.getByRole('button', { name: t.halt.confirm }));
+    expect(await screen.findByText(t.common.retryAfter(2))).toBeVisible();
+    wait = 0;
+    await userEvent.click(screen.getByRole('button', { name: t.common.tryAgain }));
+    await userEvent.click(screen.getByRole('button', { name: t.halt.confirm }));
+    expect(await screen.findByRole('button', { name: t.common.tryAgain })).toBeVisible();
+    expect(screen.queryByText(/Try again in about/)).toBeNull();
+  });
+
   it('with no answer it says it is checking, reads the rollout and never sends again', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'], shouldAdvanceTime: true });
     const api = fakeManagedApi({ haltRollout: async () => { throw new NoAnswer(); }, getRollout: async () => ({ rollout: open({ state: 'canary', version: 4 }), etag: '"4"', serverNow: null }) }, 'publisher');
@@ -284,6 +298,17 @@ describe('Force promote', () => {
     await userEvent.type(screen.getByLabelText(t.typed.label('payments')), 'payments');
     await userEvent.click(screen.getByRole('button', { name: t.promote.confirm }));
     expect(await screen.findByRole('button', { name: t.stepUp.start })).toBeVisible();
+    expect(api.promoteRollout).toHaveBeenCalledTimes(1);
+  });
+
+  it('a busy set says nothing was promoted, offers Try again and says how long the control plane asked to wait', async () => {
+    const api = fakeManagedApi({ promoteRollout: async () => { throw new ApiError(503, 'validator_busy', '', { code: 'validator_busy' }, 3); } }, 'admin');
+    mount('admin', refused, api);
+    await userEvent.click(screen.getByRole('button', { name: t.promote.button }));
+    await userEvent.type(screen.getByLabelText(t.typed.label('payments')), 'payments');
+    await userEvent.click(screen.getByRole('button', { name: t.promote.confirm }));
+    expect(await screen.findByRole('button', { name: t.common.tryAgain })).toBeVisible();
+    expect(screen.getByText(t.common.retryAfter(3))).toBeVisible();
     expect(api.promoteRollout).toHaveBeenCalledTimes(1);
   });
 
