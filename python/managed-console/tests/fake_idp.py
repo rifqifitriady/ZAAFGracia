@@ -74,6 +74,8 @@ class FakeIdp:
         self.available = True
         self.delay = 0.0
         self.drip = 0.0  # seconds between the ten slices of an answer
+        self.auth_time_offset = 0  # seconds added to the `auth_time` of a browser sign-in: negative makes a step-up look old
+        self.queries: list[dict[str, str]] = []  # the `prompt` and `max_age` of each browser `GET /authorize`, oldest first
         self.fail_refresh = False
         self.rotate_refresh = True
         self.access_expires_in = 3600
@@ -199,7 +201,7 @@ class FakeIdp:
         with self._lock:
             self._codes[code] = {
                 "challenge": query["code_challenge"], "nonce": query["nonce"], "redirect_uri": query["redirect_uri"], "sub": sub,
-                "auth_time": auth_time if auth_time is not None else int(self.auth_time_now()), "claims": claims, "query": query,
+                "auth_time": auth_time if auth_time is not None else int(self.auth_time_now()) + self.auth_time_offset, "claims": claims, "query": query,
             }
         return code
 
@@ -209,6 +211,7 @@ class FakeIdp:
         a malformed one, so a test that forgot to choose a user fails loudly."""
         if not self._request_ok(query) or (self.login_as is None and self.deny is None):
             return 400, None
+        self.queries.append({name: query[name] for name in ("prompt", "max_age") if name in query})
         answer = {"error": self.deny} if self.deny else {"code": self._grant(query, self.login_as or "", None, {})}
         separator = "&" if "?" in query["redirect_uri"] else "?"
         return 302, query["redirect_uri"] + separator + urlencode({**answer, "state": query["state"]})

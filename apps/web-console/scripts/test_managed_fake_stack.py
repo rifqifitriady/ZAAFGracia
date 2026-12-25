@@ -380,3 +380,131 @@ def test_a_write_that_is_not_json_is_refused_as_the_console_server_does(cp, meth
     assert cp("GET", DRAFT, "ed")[1]["version"] == 3
     # With the header (and an empty object) the same call is not refused for its media type.
     assert cp(method, path, "ed", {}, {"If-Match": '"3"', "content-type": "application/json; charset=utf-8"})[0] != 415
+
+
+ROLLOUTS = f"/deployment-sets/{PAYMENTS}/rollouts"
+POLICY = f"/deployment-sets/{PAYMENTS}/policy"
+ROLLBACK = f"/deployment-sets/{PAYMENTS}/rollback"
+
+
+def open_one(cp) -> dict:
+    """The default data plus the `editing` data and an open canary rollout of generation 6; returns the rollout detail."""
+    stack.STATE.update(stack.editing_state())
+    stack.open_rollout(stack.STATE, PAYMENTS)
+    return stack.STATE["rollout_detail"][stack.STATE["rollouts"][PAYMENTS][0]["id"]]
+
+
+def test_halting_needs_a_publisher_the_version_and_an_open_rollout(cp):
+    detail = open_one(cp)
+    path = f"{ROLLOUTS}/{detail['id']}/halt"
+    assert cp("POST", path, "ed", {}, {"If-Match": '"1"'})[1]["code"] == "forbidden"
+    assert cp("POST", path, "pub", {})[1]["code"] == "precondition_required"
+    assert cp("POST", path, "pub", {}, {"If-Match": "1"})[1]["code"] == "if_match_invalid"
+    status, body, headers = cp("POST", path, "pub", {}, {"If-Match": '"7"'})
+    assert (status, body["code"], headers["ETag"]) == (412, "version_conflict", '"1"')
+    status, body, headers = cp("POST", path, "pub", {}, {"If-Match": '"1"'})
+    assert status == 200 and body["state"] == "halted" and body["version"] == 2 and headers["ETag"] == '"2"'
+    assert body["halted_by"] == "pub" and body["halt_reason"] == [{"node_id": None, "code": "MANUAL_HALT", "pointer": ""}]
+    again = cp("POST", path, "pub", {}, {"If-Match": '"2"'})
+    assert again[0] == 409 and again[1]["code"] == "rollout_not_open" and again[1]["state"] == "halted"
+    assert stack.STATE["audit"][0]["action"] == "rollout.halt" and stack.STATE["audit"][0]["details"]["previous_state"] == "canary"
+    assert cp("POST", f"{ROLLOUTS}/{'0' * 8}-0000-4000-8000-{'0' * 12}/halt", "pub", {}, {"If-Match": '"1"'})[1]["code"] == "rollout_not_found"
+
+
+def test_force_promote_needs_an_admin_and_works_on_a_halted_rollout(cp):
+    detail = open_one(cp)
+    stack.nack(stack.STATE, PAYMENTS)
+    path = f"{ROLLOUTS}/{detail['id']}/promote"
+    assert cp("POST", path, "pub", {}, {"If-Match": '"2"'})[1]["code"] == "forbidden"
+    status, body, _ = cp("POST", path, "adm", {}, {"If-Match": '"2"'})
+    assert status == 200 and body["state"] == "promoted" and body["promoted_by"] == "adm"
+    audit = stack.STATE["audit"][0]
+    assert audit["action"] == "rollout.promote" and audit["details"]["forced"] is True and audit["details"]["previous_state"] == "halted"
+    assert cp("POST", path, "adm", {}, {"If-Match": '"3"'})[1]["code"] == "rollout_not_open"
+
+
+def test_rollback_makes_the_next_generation_from_an_old_revision(cp):
+    stack.STATE.update(stack.editing_state())
+    assert cp("POST", ROLLBACK, "pub", {"generation": 4, "reset_draft": False, "draft_version": None}, {"If-Match": '"5"'})[1]["code"] == "forbidden"
+    assert cp("POST", ROLLBACK, "adm", {"generation": 4, "reset_draft": False, "draft_version": None})[1]["code"] == "precondition_required"
+    bad_pair = cp("POST", ROLLBACK, "adm", {"generation": 4, "reset_draft": True, "draft_version": None}, {"If-Match": '"5"'})
+    assert bad_pair[0] == 422 and bad_pair[1]["errors"][0]["pointer"] == "/draft_version"
+    assert cp("POST", ROLLBACK, "adm", {"generation": 4, "reset_draft": False, "draft_version": None}, {"If-Match": '"4"'})[1]["code"] == "generation_conflict"
+    assert cp("POST", ROLLBACK, "adm", {"generation": 9, "reset_draft": False, "draft_version": None}, {"If-Match": '"5"'})[1]["code"] == "revision_not_found"
+    assert cp("POST", ROLLBACK, "adm", {"generation": 5, "reset_draft": False, "draft_version": None}, {"If-Match": '"5"'})[1]["code"] == "no_changes"
+    assert cp("POST", ROLLBACK, "adm", {"generation": 4, "reset_draft": True, "draft_version": 1}, {"If-Match": '"5"'})[1]["code"] == "version_conflict"
+    status, body, headers = cp("POST", ROLLBACK, "adm", {"generation": 4, "reset_draft": True, "draft_version": 3}, {"If-Match": '"5"'})
+    assert status == 201 and body["generation"] == 6 and body["kind"] == "rollback" and body["rollback_of"] == 4
+    assert body["rollout"]["mode"] == "immediate" and body["rollout"]["state"] == "promoted" and body["draft_differs"] is False
+    assert headers["ETag"] == '"6"' and stack.STATE["drafts"][PAYMENTS]["version"] == 4
+    assert stack.STATE["audit"][0]["action"] == "revision.rollback" and stack.STATE["audit"][0]["details"]["rollback_of"] == 4
+
+
+def test_rollback_without_resetting_the_draft_says_whether_the_draft_differs(cp):
+    stack.STATE.update(stack.editing_state())
+    status, body, _ = cp("POST", ROLLBACK, "adm", {"generation": 4, "reset_draft": False, "draft_version": None}, {"If-Match": '"5"'})
+    assert status == 201 and body["draft_differs"] is True and stack.STATE["drafts"][PAYMENTS]["version"] == 3
+
+
+def test_a_revision_the_validator_refuses_cannot_be_rolled_back_to(cp):
+    stack.STATE.update(stack.editing_state())
+    stack.STATE["revisions"][PAYMENTS][1]["document"]["spec"]["routes"][0]["id"] = "bad-route"
+    status, body, _ = cp("POST", ROLLBACK, "adm", {"generation": 4, "reset_draft": False, "draft_version": None}, {"If-Match": '"5"'})
+    assert status == 422 and body["code"] == "revision_invalid" and body["errors"][0]["pointer"] == "/spec/routes/0"
+
+
+def test_the_policy_is_an_admins_and_both_fields_are_required(cp):
+    good = {"canary_soak_seconds": 90, "max_stale_seconds": None}
+    assert cp("PUT", POLICY, "pub", good, {"If-Match": '"2"'})[1]["code"] == "forbidden"
+    assert cp("PUT", POLICY, "adm", good)[1]["code"] == "precondition_required"
+    for bad in ({"canary_soak_seconds": 90}, {**good, "extra": 1}, {"canary_soak_seconds": 86401, "max_stale_seconds": None},
+                {"canary_soak_seconds": 90, "max_stale_seconds": 1799}, {"canary_soak_seconds": "90", "max_stale_seconds": None}):
+        assert cp("PUT", POLICY, "adm", bad, {"If-Match": '"2"'})[0] == 422
+    assert cp("PUT", POLICY, "adm", good, {"If-Match": '"1"'})[1]["code"] == "version_conflict"
+    status, body, headers = cp("PUT", POLICY, "adm", good, {"If-Match": '"2"'})
+    assert status == 200 and body["version"] == 3 and body["canary_soak_seconds"] == 90 and body["updated_by"] == "adm" and headers["ETag"] == '"3"'
+    assert stack.STATE["audit"][0]["action"] == "deployment_set.policy_update"
+
+
+def test_the_scenarios_of_other_people_move_the_versions_on(cp):
+    detail = open_one(cp)
+    stack.other_halts(stack.STATE, PAYMENTS)
+    assert detail["state"] == "halted" and detail["version"] == 2 and detail["halted_by"] == "pat-publisher"
+    stack.other_promotes(stack.STATE, PAYMENTS)
+    assert detail["state"] == "promoted" and detail["version"] == 3 and detail["promoted_by"] == "ada-admin"
+    stack.other_policy(stack.STATE, PAYMENTS)
+    assert stack.STATE["policy"][PAYMENTS]["version"] == 3 and stack.STATE["policy"][PAYMENTS]["updated_by"] == "ada-admin"
+
+
+def test_the_control_server_names_the_newest_rollout_and_the_identity_provider_queries(cp):
+    server = stack.Server(("127.0.0.1", 0), stack.Control)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    port = server.server_address[1]
+
+    def control(method: str, path: str, body: object = None, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        connection.request(method, path, body=None if body is None else json.dumps(body), headers={"content-type": "application/json", **(headers or {})})
+        response = connection.getresponse()
+        data = response.read()
+        connection.close()
+        return response.status, data
+
+    stack.IDP = type("Idp", (), {"login_as": None, "deny": None, "available": True, "fail_refresh": False, "delay": 0.0, "auth_time_offset": 0, "queries": [{"prompt": "login", "max_age": "0"}]})()
+    try:
+        detail = open_one(cp)
+        status, data = control("GET", "/rollout?set=payments")
+        assert status == 200 and json.loads(data) == {"id": detail["id"], "version": 1, "state": "canary"}
+        assert control("GET", "/rollout?set=missing")[0] == 400
+        assert control("GET", "/rollout?set=payments", headers={"Origin": "http://evil.example"})[0] == 403
+        assert json.loads(control("GET", "/idp/queries")[1]) == [{"prompt": "login", "max_age": "0"}]
+        assert control("POST", "/idp", {"auth_time_offset": -300})[0] == 204 and stack.IDP.auth_time_offset == -300
+        assert control("POST", "/idp", {"auth_time_offset": "x"})[0] == 400
+        for name in ("open_rollout", "nack", "other_halts", "other_promotes", "other_policy"):
+            stack.STATE.update(stack.editing_state())
+            if name != "open_rollout":
+                stack.open_rollout(stack.STATE, PAYMENTS)
+            assert control("POST", "/scenario", {"name": name})[0] == 204, name
+    finally:
+        server.shutdown()
+        server.server_close()
+        stack.IDP = None

@@ -7,9 +7,13 @@ the fake control plane answers and what the identity provider does, so every sta
     POST /state   {"<key>": value, ...}  replaces those keys of the control plane's data
     POST /reset                           back to the default data, identity provider and control plane up
     POST /idp     {"login_as": "vera", "deny": null, "available": true, "fail_refresh": false}
+    POST /idp     {"auth_time_offset": -300}   shifts the auth_time of the next browser sign-ins (a step-up that looks old)
     POST /cp      {"up": false}           stops (or starts) the control plane's listener
     POST /scenario {"name": "editing" | "advance" | "other_saves" | "other_publishes", "set": "payments"}
+    POST /scenario {"name": "open_rollout" | "nack" | "other_halts" | "other_promotes" | "other_policy", "set": "payments"}
     GET  /calls                           the writes the control plane has received, oldest first
+    GET  /rollout?set=NAME                the id, version and state of the newest rollout of a set
+    GET  /idp/queries                     the prompt and max_age of each sign-in request the identity provider received
 
 The control server only answers a program on this host: a request carrying an Origin header is refused (403), and
 an unknown path, an unknown key or a body that is not an object is a 400. `path_faults` makes one path under a set
@@ -17,12 +21,14 @@ an unknown path, an unknown key or a body that is not an object is a 400. `path_
 
 The fake control plane decodes the `sub` of the Bearer token (the identity provider signs it; nothing is
 verified here, the real control plane does that in the real-stack suite) and answers per user: `users`
-maps a subject to `{"global": role|null, "sets": {set name: role}}`. It keeps a draft per set and accepts the five
-writes of the console (create a set, save the draft, validate, publish); `write_faults` makes one of them misbehave
+maps a subject to `{"global": role|null, "sets": {set name: role}}`. It keeps a draft per set and accepts the nine writes of
+the console (create a set, save the draft, validate, publish, roll back, halt, force promote, edit the policy); `write_faults` makes one of them misbehave
 once (reject, with optional headers such as Retry-After; drop the answer after or before applying; answer late). A malformed
 fault is a 400 when it is added. It follows the shapes and the order of checks
 of gateway_control/publish.py and simplifies on purpose: its validator refuses a route whose id starts with `bad-`
-(the real gatewayd is in the real-stack suite), and a set with no canary node publishes straight to `promoted`.
+(the real gatewayd is in the real-stack suite), it has no distributor, and a set with no canary node publishes straight
+to `promoted`. The four operations check the same things in the order of the control plane's routes (role, If-Match,
+body, version, state); what the real routes answer is proved in the control plane's own tests and the real-stack suite.
 
 Runs until SIGTERM or SIGINT, then stops the console server and removes its temporary directory.
 """
@@ -57,6 +63,7 @@ from pki import TestCa  # noqa: E402
 CONSOLE_PORT = 8094
 CP_PORT = 8194
 CONTROL_PORT = 8196
+STALE_PORT = 8098  # a second console server with the shortest step-up window (60 s), for the one stale step-up scenario
 ROLES = ["viewer", "editor", "publisher", "admin"]
 
 PAYMENTS = "11111111-1111-4111-8111-111111111111"
@@ -348,6 +355,8 @@ def apply_write(state: dict, method: str, path: str, subject: str, raw: bytes, i
         return refusal(404, "deployment_set_not_found")
     sid, role, rest = target["id"], role_of(state, subject, target), parts[2:]
     draft = state["drafts"].setdefault(sid, {"version": 0, "document": None, "updated_by": "system:created", "updated_at": target["created_at"]})
+    if rest[0] in ("rollback", "policy") or (rest[0] == "rollouts" and len(rest) == 3):
+        return operation(state, target, role, subject, method, rest, body, if_match)
     needed = {("PUT", "draft"): "editor", ("POST", "draft/validate"): "editor", ("POST", "publish"): "publisher"}.get((method, "/".join(rest)))
     if needed is None:
         return refusal(404, "not_found")
@@ -412,12 +421,27 @@ def apply_write(state: dict, method: str, path: str, subject: str, raw: bytes, i
     revisions, policy = state["revisions"][sid], state["policy"][sid]
     if revisions and revisions[0]["content_sha256"] == sha and revisions[0]["max_stale_seconds"] == policy["max_stale_seconds"]:
         return refusal(409, "no_changes")
+    return create_revision(state, target, role, subject, document=draft["document"], sha=sha, draft_version=draft["version"], mode=mode)
+
+
+def audit_row(state: dict, subject: str, role: str | None, action: str, set_id: str, details: dict, stamp: str | None = None) -> None:
+    state["audit"].insert(0, {
+        "id": max([r["id"] for r in state["audit"]] or [0]) + 1, "ts": stamp or now(), "actor": subject, "role": role, "action": action,
+        "set_id": set_id, "result": "ok", "request_id": REQUEST_ID, "details": details,
+    })
+
+
+def create_revision(state: dict, target: dict, role: str | None, subject: str, *, document: dict, sha: str, draft_version: int, mode: str,
+                    kind: str = "publish", rollback_of: int | None = None) -> tuple[int, dict, dict]:
+    """What a publish and a rollback do once every check has passed: the next generation, its rollout and the nodes' desired state."""
+    sid, generation = target["id"], target["generation"]
+    revisions, policy = state["revisions"][sid], state["policy"][sid]
     newest = generation + 1
     revision = {
-        "set_id": sid, "generation": newest, "content_sha256": sha, "draft_version": draft["version"], "published_by": subject, "published_at": now(),
-        "kind": "publish", "rollback_of": None, "max_stale_seconds": policy["max_stale_seconds"],
+        "set_id": sid, "generation": newest, "content_sha256": sha, "draft_version": draft_version, "published_by": subject, "published_at": now(),
+        "kind": kind, "rollback_of": rollback_of, "max_stale_seconds": policy["max_stale_seconds"],
     }
-    revisions.insert(0, {**revision, "document": copy.deepcopy(draft["document"])})
+    revisions.insert(0, {**revision, "document": copy.deepcopy(document)})
     target["generation"] = newest
     items = state["nodes"][sid]["items"]
     # A canary request takes the set's canary nodes and the cohort of the open rollout it supersedes; no cohort means
@@ -441,7 +465,7 @@ def apply_write(state: dict, method: str, path: str, subject: str, raw: bytes, i
     reference = {"epoch": 1, "generation": newest, "content_sha256": sha}
     state["rollout_detail"][rollout_id] = {
         "id": rollout_id, "set_id": sid, "state": row["state"], "mode": row["mode"], "version": 1,
-        "target": {"generation": newest, "content_sha256": sha, "kind": "publish", "rollback_of": None},
+        "target": {"generation": newest, "content_sha256": sha, "kind": kind, "rollback_of": rollback_of},
         "baseline": {"generation": baseline, "content_sha256": baseline_revision["content_sha256"]} if baseline_revision else None,
         "soak_seconds": policy["canary_soak_seconds"], "gate_since": None, "promote_after": None, "created_by": subject, "created_at": stamp,
         "promoted_by": None if cohort else subject, "promoted_at": row["promoted_at"], "halted_by": None, "halt_reason": [], "ended_at": row["ended_at"],
@@ -456,11 +480,122 @@ def apply_write(state: dict, method: str, path: str, subject: str, raw: bytes, i
         if item["cohort"] or not cohort:
             item["desired"], item["converged"] = dict(reference), False
     state["nodes"][sid]["summary"] = summary_of(items)
-    state["audit"].insert(0, {"id": max([r["id"] for r in state["audit"]] or [0]) + 1, "ts": stamp, "actor": subject, "role": role, "action": "revision.publish",
-                              "set_id": sid, "result": "ok", "request_id": REQUEST_ID,
-                              "details": {"generation": newest, "rollout_id": rollout_id, "rollout_mode": row["mode"], "draft_version": draft["version"], "content_sha256": sha}})
+    details = {"generation": newest, "rollout_id": rollout_id, "rollout_mode": row["mode"], "draft_version": draft_version, "content_sha256": sha}
+    audit_row(state, subject, role, f"revision.{kind}", sid, {**details, **({"rollback_of": rollback_of} if kind == "rollback" else {})}, stamp)
     summary = {"id": rollout_id, "mode": row["mode"], "state": row["state"], "cohort_size": len(cohort), "soak_seconds": policy["canary_soak_seconds"]}
     return 201, {**revision, "rollout": summary}, {"ETag": f'"{newest}"', "Location": f"/api/v1/deployment-sets/{sid}/revisions/{newest}"}
+
+
+def whole(value: object, low: int, high: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+
+def operation(state: dict, target: dict, role: str | None, subject: str, method: str, rest: list[str], body: object, if_match: str | None) -> tuple[int, dict, dict]:
+    """Rollback, halt, force promote and the policy write, in the order of the control plane's routes: role, If-Match, body, version, state."""
+    verb = rest[-1]
+    needed = {("POST", "rollback"): "admin", ("PUT", "policy"): "admin", ("POST", "halt"): "publisher", ("POST", "promote"): "admin"}.get((method, verb))
+    if needed is None or (verb in ("halt", "promote")) != (rest[0] == "rollouts") or (rest[0] != "rollouts" and len(rest) != 1):
+        return refusal(404, "not_found")
+    if not at_least(role, needed):
+        return refusal(403, "forbidden", required_role=needed)
+    if if_match is None:
+        return refusal(428, "precondition_required")
+    found = ETAG.fullmatch(if_match.strip())
+    if not found:
+        return refusal(400, "if_match_invalid")
+    expected = int(found.group(1))
+    if verb == "policy":
+        return put_policy(state, target, role, subject, body, expected)
+    if verb == "rollback":
+        return rollback(state, target, role, subject, body, expected)
+    if body not in ({}, None):
+        return refusal(422, "request_invalid")
+    return rollout_action(state, target, role, subject, rest[1], verb, expected)
+
+
+def sync_nodes_rollout(state: dict, set_id: str, row: dict) -> None:
+    """Keeps the rollout the nodes answer carries in step with the rollout list when the newest rollout changes state."""
+    shown = state["nodes"][set_id].get("rollout")
+    if shown and shown["id"] == row["id"]:
+        shown["state"] = row["state"]
+
+
+def rollout_action(state: dict, target: dict, role: str | None, subject: str, rollout_id: str, verb: str, expected: int) -> tuple[int, dict, dict]:
+    sid = target["id"]
+    detail = state["rollout_detail"].get(rollout_id)
+    if detail is None or detail["set_id"] != sid:
+        return refusal(404, "rollout_not_found")
+    if expected != detail["version"]:
+        return refusal(412, "version_conflict", {"ETag": f'"{detail["version"]}"'})
+    if detail["state"] not in (("canary", "blocked") if verb == "halt" else OPEN_ROLLOUT):
+        return refusal(409, "rollout_not_open", state=detail["state"])
+    previous, stamp = detail["state"], now()
+    row = next(r for r in state["rollouts"][sid] if r["id"] == rollout_id)
+    details = {"rollout_id": rollout_id, "previous_state": previous, "generation": detail["target"]["generation"]}
+    if verb == "halt":
+        detail.update(state="halted", halted_by=subject, halt_reason=[{"node_id": None, "code": "MANUAL_HALT", "pointer": ""}])
+        row["state"] = "halted"
+    else:
+        detail.update(state="promoted", promoted_by=subject, promoted_at=stamp, ended_at=stamp)
+        row.update(state="promoted", promoted_at=stamp, ended_at=stamp)
+        reference = {"epoch": 1, "generation": detail["target"]["generation"], "content_sha256": detail["target"]["content_sha256"]}
+        for node in state["nodes"][sid]["items"]:
+            node["desired"], node["converged"] = dict(reference), False
+        state["nodes"][sid]["desired"] = {"set_id": sid, **reference}
+        details["forced"] = True
+    sync_nodes_rollout(state, sid, row)
+    detail["version"] += 1
+    audit_row(state, subject, role, f"rollout.{verb}", sid, details, stamp)
+    return 200, copy.deepcopy(detail), {"ETag": f'"{detail["version"]}"'}
+
+
+def rollback(state: dict, target: dict, role: str | None, subject: str, body: object, expected: int) -> tuple[int, dict, dict]:
+    sid = target["id"]
+    if not isinstance(body, dict) or set(body) - {"generation", "reset_draft", "draft_version"} or not {"generation", "reset_draft"} <= set(body):
+        return refusal(422, "request_invalid")
+    generation, reset, draft_version = body["generation"], body["reset_draft"], body.get("draft_version")
+    if not whole(generation, 1, 2**63 - 1) or not isinstance(reset, bool) or not (draft_version is None or whole(draft_version, 0, 2**63 - 1)):
+        return refusal(422, "request_invalid")
+    if reset != (draft_version is not None):
+        return refusal(422, "request_invalid", errors=[{"code": "value_error", "pointer": "/draft_version", "message": "draft_version is required with reset_draft, and only then"}])
+    if expected != target["generation"]:
+        return refusal(412, "generation_conflict", {"ETag": f'"{target["generation"]}"'})
+    old = next((r for r in state["revisions"][sid] if r["generation"] == generation), None)
+    if old is None:
+        return refusal(404, "revision_not_found")
+    errors = check(old["document"])
+    if errors:
+        return refusal(422, "revision_invalid", errors=errors)
+    newest, policy, draft = state["revisions"][sid][0], state["policy"][sid], state["drafts"][sid]
+    if newest["content_sha256"] == old["content_sha256"] and newest["max_stale_seconds"] == policy["max_stale_seconds"]:
+        return refusal(409, "no_changes")
+    if reset and draft_version != draft["version"]:
+        return refusal(412, "version_conflict", {"ETag": f'"{draft["version"]}"'})
+    status, created, headers = create_revision(
+        state, target, role, subject, document=old["document"], sha=old["content_sha256"], draft_version=draft["version"], mode="immediate", kind="rollback", rollback_of=generation,
+    )
+    if reset:
+        draft.update(version=draft["version"] + 1, document=copy.deepcopy(old["document"]), updated_by=subject, updated_at=now())
+        target["draft_version"] = draft["version"]
+    differs = not reset and draft["document"] is not None and sha_of(draft["document"]) != old["content_sha256"]
+    return status, {**created, "draft_differs": differs}, headers
+
+
+def put_policy(state: dict, target: dict, role: str | None, subject: str, body: object, expected: int) -> tuple[int, dict, dict]:
+    sid, policy = target["id"], state["policy"][target["id"]]
+    if not isinstance(body, dict) or set(body) != {"canary_soak_seconds", "max_stale_seconds"}:
+        return refusal(422, "request_invalid")
+    soak, limit = body["canary_soak_seconds"], body["max_stale_seconds"]
+    errors = [{"code": "out_of_range", "pointer": f"/{name}", "message": "out of range"} for name, ok in (
+        ("canary_soak_seconds", whole(soak, 0, 86_400)), ("max_stale_seconds", limit is None or whole(limit, 1_800, 31_536_000))) if not ok]
+    if errors:
+        return refusal(422, "request_invalid", errors=errors)
+    if expected != policy["version"]:
+        return refusal(412, "version_conflict", {"ETag": f'"{policy["version"]}"'})
+    stamp = now()
+    policy.update(canary_soak_seconds=soak, max_stale_seconds=limit, version=policy["version"] + 1, updated_by=subject, updated_at=stamp)
+    audit_row(state, subject, role, "deployment_set.policy_update", sid, {"canary_soak_seconds": soak, "max_stale_seconds": limit}, stamp)
+    return 200, dict(policy), {"ETag": f'"{policy["version"]}"'}
 
 
 def advance(state: dict, set_id: str) -> None:
@@ -518,6 +653,58 @@ def other_publishes(state: dict, set_id: str) -> None:
         "set_id": set_id, "generation": target["generation"], "content_sha256": sha_of(document), "draft_version": 0, "published_by": "pat-publisher",
         "published_at": now(), "kind": "publish", "rollback_of": None, "max_stale_seconds": None, "document": document,
     })
+
+
+def open_rollout(state: dict, set_id: str) -> None:
+    """A publish by `pat-publisher` that is still in its canary: generation + 1 with one cohort node, rollout version 1."""
+    target = next(s for s in state["sets"] if s["id"] == set_id)
+    document = with_host(EXAMPLE, f"open-{target['generation'] + 1}.example")
+    create_revision(state, target, "publisher", "pat-publisher", document=document, sha=sha_of(document), draft_version=state["drafts"][set_id]["version"], mode="canary")
+
+
+def newest_open(state: dict, set_id: str) -> tuple[dict, dict]:
+    row = next(r for r in state["rollouts"][set_id] if r["state"] in OPEN_ROLLOUT)
+    return row, state["rollout_detail"][row["id"]]
+
+
+def nack(state: dict, set_id: str) -> None:
+    """The canary node refuses the new revision and the distributor halts the rollout (rollout version + 1)."""
+    row, detail = newest_open(state, set_id)
+    node_id = detail["cohort"][0]["node_id"]
+    items = state["nodes"][set_id]["items"]
+    for item in items:
+        if item["node_id"] == node_id:
+            item["converged"] = False
+            item["last_result"] = {"status": "nack", "epoch": 1, "generation": detail["target"]["generation"], "at": now(),
+                                   "errors": [{"code": "ROUTE_BACKEND_MISSING", "pointer": "/spec/routes/0/backend"}]}
+    state["nodes"][set_id]["summary"] = summary_of(items)
+    row["state"] = "halted"
+    sync_nodes_rollout(state, set_id, row)
+    detail.update(state="halted", halted_by="system:distributor", version=detail["version"] + 1,
+                  halt_reason=[{"node_id": node_id, "code": "ROUTE_BACKEND_MISSING", "pointer": "/spec/routes/0/backend"}])
+
+
+def other_halts(state: dict, set_id: str) -> None:
+    """Somebody else halts the open rollout: its version moves on."""
+    row, detail = newest_open(state, set_id)
+    row["state"] = "halted"
+    sync_nodes_rollout(state, set_id, row)
+    detail.update(state="halted", halted_by="pat-publisher", version=detail["version"] + 1, halt_reason=[{"node_id": None, "code": "MANUAL_HALT", "pointer": ""}])
+
+
+def other_promotes(state: dict, set_id: str) -> None:
+    """An administrator promotes the open rollout by force."""
+    row, detail = newest_open(state, set_id)
+    stamp = now()
+    row.update(state="promoted", promoted_at=stamp, ended_at=stamp)
+    sync_nodes_rollout(state, set_id, row)
+    detail.update(state="promoted", promoted_by="ada-admin", promoted_at=stamp, ended_at=stamp, version=detail["version"] + 1)
+
+
+def other_policy(state: dict, set_id: str) -> None:
+    """Somebody else saves the policy: its version moves on and the soak changes."""
+    policy = state["policy"][set_id]
+    policy.update(canary_soak_seconds=policy["canary_soak_seconds"] + 60, version=policy["version"] + 1, updated_by="ada-admin", updated_at=now())
 
 
 class ControlPlane(BaseHTTPRequestHandler):
@@ -654,6 +841,9 @@ class ControlPlane(BaseHTTPRequestHandler):
             STATE["calls"].append({
                 "method": method, "path": path, "subject": subject, "if_match": self.headers.get("if-match"),
                 "draft_version": sent.get("draft_version") if isinstance(sent, dict) else None,
+                "generation": sent.get("generation") if isinstance(sent, dict) else None,
+                "reset_draft": sent.get("reset_draft") if isinstance(sent, dict) else None,
+                "mode": (sent.get("rollout") or {}).get("mode") if isinstance(sent, dict) and isinstance(sent.get("rollout"), dict) else None,
                 "sha": sha_of(sent["document"]) if isinstance(sent, dict) and isinstance(sent.get("document"), dict) else None,
                 "status": answer[0] if answer else None,
             })
@@ -674,7 +864,7 @@ class ControlPlane(BaseHTTPRequestHandler):
         self.send_json(200, {"items": out, "next_before": out[-1][key] if (more and key) else None}, headers)
 
 
-IDP_KEYS = {"login_as", "deny", "available", "fail_refresh", "delay"}
+IDP_KEYS = {"login_as", "deny", "available", "fail_refresh", "delay", "auth_time_offset"}
 
 
 class Control(BaseHTTPRequestHandler):
@@ -692,10 +882,23 @@ class Control(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         if self.headers.get("origin") is not None:
             return self.reply(403)
-        if self.path != "/calls":
+        parts = urlsplit(self.path)
+        if parts.path == "/calls":
+            with LOCK:
+                raw = json.dumps(STATE["calls"]).encode()
+        elif parts.path == "/idp/queries" and IDP is not None:
+            raw = json.dumps(IDP.queries).encode()
+        elif parts.path == "/rollout":
+            name = parse_qs(parts.query).get("set", [""])[0]
+            with LOCK:
+                target = next((s for s in STATE["sets"] if s["name"] == name), None)
+                rows = STATE["rollouts"].get(target["id"], []) if target else []
+                if target is None or not rows:
+                    return self.reply(400)
+                detail = STATE["rollout_detail"][rows[0]["id"]]
+                raw = json.dumps({"id": detail["id"], "version": detail["version"], "state": detail["state"]}).encode()
+        else:
             return self.reply(404)
-        with LOCK:
-            raw = json.dumps(STATE["calls"]).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(raw)))
@@ -731,6 +934,8 @@ class Control(BaseHTTPRequestHandler):
             assert IDP is not None
             if not set(body) <= IDP_KEYS:
                 return self.reply(400)
+            if "auth_time_offset" in body and (not isinstance(body["auth_time_offset"], int) or isinstance(body["auth_time_offset"], bool)):
+                return self.reply(400)
             for key, value in body.items():
                 setattr(IDP, key, value)
         elif self.path == "/scenario":
@@ -739,16 +944,30 @@ class Control(BaseHTTPRequestHandler):
                 target = next((s for s in STATE["sets"] if s["name"] == set_name), None)
                 if set(body) - {"name", "set"} or target is None:
                     return self.reply(400)
-                if name == "editing":
-                    STATE.update(editing_state())
-                elif name == "advance":
-                    advance(STATE, target["id"])
-                elif name == "other_saves":
-                    other_saves(STATE, target["id"])
-                elif name == "other_publishes":
-                    other_publishes(STATE, target["id"])
-                else:
-                    return self.reply(400)
+                try:
+                    if name == "editing":
+                        STATE.update(editing_state())
+                    elif name == "advance":
+                        advance(STATE, target["id"])
+                    elif name == "other_saves":
+                        other_saves(STATE, target["id"])
+                    elif name == "other_publishes":
+                        other_publishes(STATE, target["id"])
+                    elif name == "open_rollout":
+                        open_rollout(STATE, target["id"])
+                    elif name == "nack":
+                        nack(STATE, target["id"])
+                    elif name == "other_halts":
+                        other_halts(STATE, target["id"])
+                    elif name == "other_promotes":
+                        other_promotes(STATE, target["id"])
+                    elif name == "other_policy":
+                        other_policy(STATE, target["id"])
+                    else:
+                        return self.reply(400)
+                except StopIteration:
+                    # A scenario that needs an open rollout and finds none: nothing was changed.
+                    return self.reply(409)
         elif self.path == "/cp":
             if set(body) != {"up"} or not isinstance(body["up"], bool):
                 return self.reply(400)
@@ -780,6 +999,8 @@ def set_cp(up: bool) -> None:
 def reset_idp() -> None:
     assert IDP is not None
     IDP.login_as, IDP.deny, IDP.available, IDP.fail_refresh, IDP.delay = None, None, True, False, 0.0
+    IDP.auth_time_offset = 0
+    IDP.queries.clear()
 
 
 def main() -> int:
@@ -791,33 +1012,42 @@ def main() -> int:
     set_cp(True)
     control = Server(("127.0.0.1", CONTROL_PORT), Control)
     threading.Thread(target=control.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-    config = work / "console.json"
-    config.write_text(json.dumps({
-        "listen": {"address": f"127.0.0.1:{CONSOLE_PORT}"},
-        "public_origin": f"http://127.0.0.1:{CONSOLE_PORT}",
-        "control_plane": {"url": f"http://127.0.0.1:{CP_PORT}"},
-        "oidc": {"issuer": IDP.issuer, "client_id": "zaaf-console", "ca_file": str(IDP.ca_file)},
-        "static_dir": str(WEB / "dist"),
-    }))
-    # The console server logs one JSON line per request to stderr: silent unless ZAAF_E2E_STACK_LOG=1.
-    quiet = None if os.environ.get("ZAAF_E2E_STACK_LOG") == "1" else subprocess.DEVNULL
-    console = subprocess.Popen([sys.executable, "-c", LAUNCH, "serve", "--config", str(config)], stdout=quiet, stderr=quiet)
+
+    def start_console(port: int, extra: dict) -> subprocess.Popen:
+        config = work / f"console-{port}.json"
+        config.write_text(json.dumps({
+            "listen": {"address": f"127.0.0.1:{port}"},
+            "public_origin": f"http://127.0.0.1:{port}",
+            "control_plane": {"url": f"http://127.0.0.1:{CP_PORT}"},
+            "oidc": {"issuer": IDP.issuer, "client_id": "zaaf-console", "ca_file": str(IDP.ca_file)},
+            "static_dir": str(WEB / "dist"),
+            **extra,
+        }))
+        # The console server logs one JSON line per request to stderr: silent unless ZAAF_E2E_STACK_LOG=1.
+        quiet = None if os.environ.get("ZAAF_E2E_STACK_LOG") == "1" else subprocess.DEVNULL
+        return subprocess.Popen([sys.executable, "-c", LAUNCH, "serve", "--config", str(config)], stdout=quiet, stderr=quiet)
+
+    # The ordinary console keeps the default step-up window (600 s), so no other test is ever asked for a step-up by the
+    # clock; the second one, with the shortest window the configuration allows (60 s), is for the one stale step-up scenario.
+    consoles = [start_console(CONSOLE_PORT, {}), start_console(STALE_PORT, {"step_up": {"window_seconds": 60}})]
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
     status = 0
     try:
-        while not stop.is_set() and console.poll() is None:
+        while not stop.is_set() and all(c.poll() is None for c in consoles):
             time.sleep(0.2)
-        # The console server ending on its own is a failure of the stack, whatever code it gave.
-        if not stop.is_set() and console.returncode is not None:
-            status = console.returncode or 1
+        # A console server ending on its own is a failure of the stack, whatever code it gave.
+        if not stop.is_set():
+            status = next((c.returncode or 1 for c in consoles if c.returncode is not None), 0)
     finally:
-        console.terminate()
-        try:
-            console.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            console.kill()
+        for console in consoles:
+            console.terminate()
+        for console in consoles:
+            try:
+                console.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                console.kill()
         control.shutdown()
         set_cp(False)
         IDP.stop()
