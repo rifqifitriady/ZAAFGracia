@@ -15,6 +15,7 @@ mod protected;
 mod python_plugin;
 mod request;
 mod route;
+mod secret;
 mod structure;
 
 pub use cidr::{Cidr, CidrSet};
@@ -50,3 +51,7 @@ pub use python_plugin::{
 };
 pub use request::{RequestMeta, RequestMetaError};
 pub use route::{select_route, select_route_match};
+pub use secret::{
+    DuplicateSecret, MAX_SECRET_BYTES, MAX_SECRET_TOTAL_BYTES, MAX_SECRETS, SECRET_MISSING,
+    SECRET_REUSED, SECRET_UNREFERENCED, Secret, SecretBundle, SecretEntry, is_secret_id, wipe,
+};
