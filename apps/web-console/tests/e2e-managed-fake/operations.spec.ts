@@ -99,7 +99,12 @@ test.describe('halt and force promote', () => {
       await signIn(page, user, rolloutUrl(id));
       for (const [name, reason] of [['Halt rollout', expected.halt], ['Force promote', expected.promote]] as const) {
         const button = page.getByRole('button', { name, exact: true });
-        if (reason === null) await expect(button).not.toHaveAttribute('aria-disabled', 'true');
+        if (reason === null) {
+          // The control must exist and be usable, not merely be free of the disabled mark.
+          await expect(button).toBeVisible();
+          await expect(button).not.toHaveAttribute('aria-disabled', 'true');
+          await expect(button).toBeEnabled();
+        }
         else {
           await expect(button).toHaveAttribute('aria-disabled', 'true');
           await expect(button).toHaveAccessibleDescription(reason);
@@ -111,8 +116,12 @@ test.describe('halt and force promote', () => {
     await page.context().clearCookies();
     await signIn(page, 'vera', rolloutUrl(id));
     // A disabled control here is aria-disabled, so a person can press it; Playwright treats it as disabled and would wait, hence force.
-    await page.getByRole('button', { name: 'Force promote' }).click({ force: true });
-    await expect(page.getByRole('alertdialog')).toBeHidden();
+    const pressed = page.getByRole('button', { name: 'Force promote' });
+    await pressed.click({ force: true });
+    // The press landed (the control has the focus) and still no dialog is there: the refusal is the state, not a race.
+    await expect(pressed).toBeFocused();
+    await expect(page.getByRole('alertdialog')).toHaveCount(0);
+    await expect(pressed).toHaveAttribute('aria-disabled', 'true');
     expect(await writes('/promote')).toHaveLength(0);
   });
 
@@ -135,6 +144,9 @@ test.describe('when the answer is lost', () => {
     await page.getByRole('alertdialog').getByRole('button', { name: 'Halt rollout' }).click();
     await expect(page.getByRole('alertdialog')).toBeHidden({ timeout: 30_000 });
     await expect(page.getByRole('button', { name: 'Halt rollout' })).toHaveAttribute('aria-disabled', 'true');
+    // The page proved the halt itself: it does not say somebody else did it, and the rollout it reads is halted.
+    await expect(page.getByText('Someone else changed it')).toHaveCount(0);
+    expect((await stack.rollout()).state).toBe('halted');
     expect(await writes('/halt')).toHaveLength(1);
   });
 
@@ -158,6 +170,10 @@ test.describe('when the answer is lost', () => {
     await page.getByLabel('Type the deployment set name, payments, to confirm').fill('payments');
     await page.getByRole('alertdialog').getByRole('button', { name: 'Force promote' }).click();
     await expect(page.getByRole('alertdialog')).toBeHidden({ timeout: 30_000 });
+    // The write went through: the control plane holds a promoted rollout, the page's promote control is disabled now and nobody else is blamed.
+    expect((await stack.rollout()).state).toBe('promoted');
+    await expect(page.getByRole('button', { name: 'Force promote' })).toHaveAttribute('aria-disabled', 'true');
+    await expect(page.getByText('Someone else changed it')).toHaveCount(0);
     expect(await writes('/promote')).toHaveLength(1);
   });
 
@@ -267,7 +283,10 @@ test.describe('the rollout policy', () => {
     await page.getByLabel('Canary soak, in seconds').fill('90');
     await page.getByRole('button', { name: 'Save policy' }).click();
     await expect(page.getByText('The policy was changed by someone else while you edited.')).toBeVisible();
+    // Their values, not the 90 s that was typed: the fake adds 60 s to the 600 s soak.
+    await expect(page.getByText('660 s (11 min)')).toBeVisible();
     expect(await writes('/policy')).toHaveLength(1);
+    expect((await writes('/policy'))[0]).toMatchObject({ status: 412 });
   });
 
   test('a publisher sees the control disabled with the reason', async ({ page }) => {
@@ -298,8 +317,12 @@ test.describe('skip canary', () => {
     await expect(dialog.getByText('This publishes generation 6 to every node at once.')).toBeVisible();
     const confirm = dialog.getByRole('button', { name: 'Publish without a canary' });
     await expect(confirm).toBeDisabled();
+    const typed = dialog.getByLabel('Type the deployment set name, payments, to confirm');
+    await typed.fill('payment');
+    await expect(confirm).toBeDisabled();
     await checkPage(page, 'skip-canary', testInfo);
-    await dialog.getByLabel('Type the deployment set name, payments, to confirm').fill('payments');
+    await typed.fill('payments');
+    await expect(confirm).toBeEnabled();
     await confirm.click();
     await expect(dialog).toBeHidden();
     await expect(page.getByRole('heading', { name: 'Published as generation 6' })).toBeVisible();
@@ -375,9 +398,15 @@ test.describe('step-up', () => {
       await expect(page).toHaveURL(new RegExp(`${id}$`));
       await checkAccessible(page);
     }
-    // The session is the original one: still signed in as the administrator, and nothing was promoted.
+    // The session is the original one: after a reload the page still knows the administrator (the viewer of the second case did not replace
+    // it), and the promote control is usable for that role. Nothing was promoted.
     await stack.idp({ login_as: 'adm', deny: null, auth_time_offset: 0 });
-    await expect(page.getByRole('button', { name: 'Force promote' })).toBeVisible();
+    await page.reload();
+    await expect(page.getByRole('button', { name: 'Signed in as adm' })).toBeVisible();
+    const promote = page.getByRole('button', { name: 'Force promote' });
+    await expect(promote).toBeVisible();
+    await expect(promote).not.toHaveAttribute('aria-disabled', 'true');
+    await expect(promote).toBeEnabled();
     expect(await writes('/promote')).toHaveLength(0);
   });
 
@@ -386,9 +415,11 @@ test.describe('step-up', () => {
     await page.goto('/auth/step-up?return=%2Fsets%2Fpayments');
     await expect(page).toHaveURL(/\/sets\/payments$/);
     await expect(page.getByRole('banner')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Signed in as adm' })).toBeVisible();
     await page.context().clearCookies();
     await page.goto('/auth/callback?code=x&state=unknown');
     await expect(page).toHaveURL(/\/signin\?error=state_invalid/);
+    await expect(page.getByText('The sign-in attempt expired or did not match this browser. Try again.')).toBeVisible();
     await checkAccessible(page);
   });
 });
