@@ -178,11 +178,11 @@ def run_main(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *extra: str) -> in
 def test_the_script_exits_with_one_when_a_scenario_e_verdict_fails_and_with_zero_when_all_pass(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    never = {"verdicts": profile.judge_recovery(True, None, RECOVERY_LIMIT_S)}
+    never = {"verdicts": {**passed("E"), **profile.judge_recovery(True, None, RECOVERY_LIMIT_S)}}
     monkeypatch.setattr(profile, "scenario_e", lambda args: never)
     assert run_main(monkeypatch, tmp_path, "--scenarios", "E", "--duration", "60") == 1
     assert json.loads((tmp_path / "out.json").read_text())["verdicts"]["E_recovered"] == "fail"
-    fine = {"verdicts": profile.judge_recovery(True, 12.0, RECOVERY_LIMIT_S)}
+    fine = {"verdicts": {**passed("E"), **profile.judge_recovery(True, 12.0, RECOVERY_LIMIT_S)}}
     monkeypatch.setattr(profile, "scenario_e", lambda args: fine)
     assert run_main(monkeypatch, tmp_path, "--scenarios", "E", "--duration", "60") == 0
 
@@ -251,7 +251,7 @@ def test_a_load_tool_that_printed_nothing_fails_the_sample_and_exits_with_one(tm
     assert out["oha_ok"] is False
     verdicts = profile.verdicts_abc({"A": out})
     assert verdicts["A_load_tool_ok"] == "fail"
-    assert profile.exit_status(verdicts) == 1
+    assert profile.exit_status(verdicts, profile.required_verdicts("A", linux=False)) == 1
 
 
 def test_a_run_that_did_not_reach_the_offered_rate_fails(tmp_path: Path) -> None:
@@ -286,10 +286,78 @@ def test_an_error_rate_has_to_be_below_the_limit_not_at_it() -> None:
 
 
 def test_a_run_without_a_single_passed_verdict_exits_with_one() -> None:
-    assert profile.exit_status({"A_error_rate": "not measured", "B_stage_p95_ms": "not measured"}) == 1
-    assert profile.exit_status({}) == 1
-    assert profile.exit_status({"A_error_rate": "pass", "B_stage_p95_ms": "not measured"}) == 0
-    assert profile.exit_status({"A_error_rate": "pass", "B_stage_p95_ms": "fail"}) == 1
+    assert profile.exit_status({"A_error_rate": "not measured", "B_stage_p95_ms": "not measured"}, set()) == 1
+    assert profile.exit_status({}, set()) == 1
+    assert profile.exit_status({"A_error_rate": "pass", "B_stage_p95_ms": "not measured"}, {"A_error_rate"}) == 0
+    assert profile.exit_status({"A_error_rate": "pass", "B_stage_p95_ms": "fail"}, {"A_error_rate"}) == 1
+
+
+def passed(scenarios: str, *, linux: bool = True) -> dict[str, str]:
+    return dict.fromkeys(profile.required_verdicts(scenarios, linux=linux), "pass")
+
+
+def test_a_required_verdict_that_was_not_measured_or_is_missing_exits_with_one() -> None:
+    for scenarios in ("A", "B", "C", "D", "E", "ABCDE"):
+        everything = passed(scenarios)
+        required = profile.required_verdicts(scenarios, linux=True)
+        assert profile.exit_status(everything, required) == 0, scenarios
+        for name in sorted(required):
+            unjudged = {**everything, name: "not measured"}
+            assert profile.exit_status(unjudged, required) == 1, name
+            missing = {key: value for key, value in everything.items() if key != name} | {"other": "pass"}
+            assert profile.exit_status(missing, required) == 1, name
+
+
+def test_the_headline_latency_targets_are_required_for_b_and_c() -> None:
+    required = profile.required_verdicts("BC", linux=False)
+    assert {"B_stage_p95_ms", "B_stage_p99_ms", "C_stage_p99_ms", "B_plugin_stage_complete", "C_plugin_stage_complete"} <= required
+    assert "B_end_to_end_p99_over_A_ms" not in required  # a difference against A: only when A ran too
+    assert "B_end_to_end_p99_over_A_ms" in profile.required_verdicts("AB", linux=False)
+
+
+def test_memory_and_descriptor_growth_are_required_on_linux_only() -> None:
+    growth = {"E_no_gateway_rss_growth", "E_no_gateway_fd_growth"}
+    assert growth <= profile.required_verdicts("E", linux=True)
+    assert not growth & profile.required_verdicts("E", linux=False)  # macOS exports neither metric: honestly not measured
+
+
+def stage_report(tmp_path: Path, stage_lines: int | None, requests: int = 100) -> dict:
+    out = make_report(tmp_path, OHA_OK, requests=requests)
+    out["plugin_stage_ms"] = {"lines": stage_lines, "p50": None, "p95": None, "p99": None}
+    return out
+
+
+def test_a_plugin_stage_that_is_missing_from_the_access_log_fails_even_when_the_route_lines_are_complete(tmp_path: Path) -> None:
+    out = stage_report(tmp_path, 0)
+    assert profile.sample_verdicts("B", out)["B_access_log_complete"] == "pass"  # the route lines are all there ...
+    assert profile.stage_complete("B", out) == {"B_plugin_stage_complete": "fail"}  # ... but none carries the stage
+    assert profile.stage_complete("C", stage_report(tmp_path, 3, requests=300000)) == {"C_plugin_stage_complete": "fail"}  # a thin sample
+    assert profile.stage_complete("B", stage_report(tmp_path, 100)) == {"B_plugin_stage_complete": "pass"}
+    assert profile.stage_complete("B", stage_report(tmp_path, 101)) == {"B_plugin_stage_complete": "fail"}
+
+
+def test_the_script_exits_with_one_when_the_stage_field_is_missing_and_the_stage_verdicts_are_not_measured(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def scenario(stage_lines: int, p95: float | None) -> dict:
+        out = stage_report(tmp_path, stage_lines)
+        out["plugin_stage_ms"] = {"lines": stage_lines, "p50": p95, "p95": p95, "p99": p95}
+        return out
+
+    monkeypatch.setattr(profile, "scenarios_abc", lambda args: {"A": None, "B": scenario(0, None), "C": scenario(0, None)})
+    assert run_main(monkeypatch, tmp_path, "--scenarios", "BC", "--duration", "10") == 1
+    document = json.loads((tmp_path / "out.json").read_text())
+    assert document["verdicts"]["B_stage_p95_ms"] == "not measured"
+    assert document["verdicts"]["B_error_rate"] == "pass"  # the rest reads pass: only the required rule stops the exit 0
+    monkeypatch.setattr(profile, "scenarios_abc", lambda args: {"A": None, "B": scenario(100, 1.0), "C": scenario(100, 5.0)})
+    assert run_main(monkeypatch, tmp_path, "--scenarios", "BC", "--duration", "10") == 0
+
+
+def test_an_outage_that_was_never_seen_fails_scenario_e() -> None:
+    assert profile.judge_outage(True, 0, 0.0) == "fail"  # probes after the kill, all answered 200: the kill had no effect
+    assert profile.judge_outage(True, 3, 0.0) == "pass"
+    assert profile.judge_outage(True, 0, 12.0) == "pass"  # failures seen by the load tool and counted by the gateway
+    assert profile.judge_outage(False, 0, 0.0) == "not measured"
 
 
 def test_the_script_exits_with_one_when_every_verdict_is_not_measured(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -371,9 +439,15 @@ def temporary_directories(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return made
 
 
-def test_a_plugin_server_that_exits_at_start_leaves_no_directory(monkeypatch: pytest.MonkeyPatch, recorded_processes: list) -> None:
+def test_a_plugin_server_that_exits_at_start_leaves_no_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded_processes: list
+) -> None:
     made = temporary_directories(monkeypatch)
-    monkeypatch.setattr(profile, "server_environment", lambda: {"PATH": os.environ["PATH"]})  # no PYTHONPATH: it cannot start
+    # An interpreter that exits at once: independent of whether the server package is also installed in this environment.
+    fake = tmp_path / "python"
+    fake.write_text("#!/bin/sh\nexit 3\n")
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(profile.sys, "executable", str(fake))
     with pytest.raises(RuntimeError, match="exited"):
         profile.PluginServer()
     assert made and not Path(made[0]).exists()

@@ -163,7 +163,30 @@ def test_a_socket_outside_the_allowed_roots_is_refused_without_touching_the_serv
     assert result.status == NACK
     assert errors(result) == [("PATH_NOT_ALLOWED", "/spec/plugin_servers/0/socket_path")]
     assert plugin.socket not in result.errors[0].message, "a refusal never names the path"
-    assert [e for e in plugin.drain() if e["event"] in ("describe", "execute")] == [], "the server was never asked"
+    assert [e for e in plugin.settled() if e["event"] in ("describe", "execute")] == [], "the server was never asked"
+    assert node.proc.poll() is None
+    assert node.ready() == (503, {"ready": False, "reasons": ["no_snapshot"]})
+
+
+def test_the_nodes_own_admin_socket_is_refused_as_a_plugin_socket_by_name_and_through_a_symlink(
+    ca: TestCa, plane: Plane, nodes: list[ManagedNode], echo: Any, fake: Callable[..., FakePlugin]
+) -> None:
+    """By its own name the document is refused as a conflict of two addresses. A spelling that differs (a symlink in
+    an allowed root) passes that check; only the denial of the admin socket stops it, and that denial is built from
+    the canonical form of the file, which exists because the node binds its admin socket before it applies any
+    snapshot. A change of that order would let this one through."""
+    plugin = fake()
+    node = start_node(ca, plane.port, [plugin.directory])
+    nodes.append(node)
+    port, upstream = free_port(), echo("echo-a").address
+    assert plane().hello().node_id == "edge-1"
+    by_name = apply(plane(), payload(plugin_config(node, port, upstream, node.socket)), 1, required=REQUIRED)
+    assert (by_name.status, errors(by_name)) == (NACK, [("ADDRESS_CONFLICT", "/spec/plugin_servers/0/socket_path")])
+    link = Path(plugin.directory) / "admin-link.sock"
+    link.symlink_to(node.socket)
+    through_link = apply(plane(), payload(plugin_config(node, port, upstream, str(link))), 2, required=REQUIRED)
+    assert (through_link.status, errors(through_link)) == (NACK, [("PATH_NOT_ALLOWED", "/spec/plugin_servers/0/socket_path")])
+    assert node.socket not in through_link.errors[0].message, "a refusal never names the path"
     assert node.proc.poll() is None
     assert node.ready() == (503, {"ready": False, "reasons": ["no_snapshot"]})
 
@@ -236,10 +259,10 @@ def test_an_unchanged_server_is_not_asked_again_and_may_be_down_at_the_next_snap
     assert plane().hello().node_id == "edge-1"
     assert apply(plane(), payload(plugin_config(node, port, upstream, plugin.socket)), 1, required=REQUIRED).status == ACK
     wait_for(lambda: node.ready()[0] == 200, 20, "ready")
-    plugin.drain()
+    plugin.settled()
     slower = plugin_config(node, port, upstream, plugin.socket, [python_plugin("p", deadline_ms=300)])
     assert apply(plane(), payload(slower), 2, required=REQUIRED).status == ACK
-    assert [e for e in plugin.drain() if e["event"] == "describe"] == [], "a deadline change needs no new handshake"
+    assert [e for e in plugin.settled() if e["event"] == "describe"] == [], "a deadline change needs no new handshake"
     plugin.kill()
     slowest = plugin_config(node, port, upstream, plugin.socket, [python_plugin("p", deadline_ms=400)])
     result = apply(plane(), payload(slowest), 3, required=REQUIRED)
@@ -262,16 +285,16 @@ def test_a_stale_node_calls_no_plugin(
     served_and_cached(node, plane, payload(config), max_stale_seconds=LIMIT, required=REQUIRED)
     node.stop()
     plane.down()
-    managed_cache.set_contact(node.cache_dir, LIMIT - 20)  # stale 20 s after the start: room for a slow runner
+    managed_cache.set_contact(node.cache_dir, LIMIT - 45)  # stale 45 s after the start: room for a slow runner
     node.start()
     wait_for(lambda: node.ready()[0] == 200, 20, "ready from the cache")
     assert upstream_values(get(port), "x-tier") == ["gold"], "fresh: the plugin runs"
-    wait_for(lambda: get(port).status_code == 503, 40, "config_stale")
-    plugin.drain()
+    wait_for(lambda: get(port).status_code == 503, 75, "config_stale")
+    plugin.settled()
     for _ in range(5):
         response = get(port)
         assert (response.status_code, response.json()["code"]) == (503, "config_stale")
-    assert [e for e in plugin.drain() if e["event"] == "execute"] == [], "a stale node never calls the plugin"
+    assert [e for e in plugin.settled() if e["event"] == "execute"] == [], "a stale node never calls the plugin"
 
 
 def test_an_offline_restart_waits_for_the_plugin_server_and_serves_from_the_cache_once_it_is_back(

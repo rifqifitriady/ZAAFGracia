@@ -565,6 +565,23 @@ def sample_verdicts(prefix: str, out: dict) -> dict[str, str]:
     }
 
 
+def stage_complete(prefix: str, out: dict) -> dict[str, str]:
+    """The plugin-stage verdicts rest on `stage_ms.plugin`, so the sample is complete only when every request the
+    gateway counted on the route has a line that carries it. A missing field (renamed, dropped) or a thin sample
+    fails here instead of leaving the stage verdicts `not measured` beside sample verdicts that pass."""
+    lines, requests = (out.get("plugin_stage_ms") or {}).get("lines"), out.get("gateway_requests") or 0
+    return {f"{prefix}_plugin_stage_complete": "pass" if requests > 0 and lines == requests else "fail"}
+
+
+def judge_outage(probed: bool, failures: int, gateway_5xx: float) -> str:
+    """Scenario E has to see the outage: at least one probe or request answered with a failure after the kill.
+    Without it the kill did not take effect (or the route is not bound to the server) and a recovery proves nothing.
+    `not measured` only when the prober recorded nothing after the kill."""
+    if failures > 0 or gateway_5xx > 0:
+        return "pass"
+    return "fail" if probed else "not measured"
+
+
 def measure(oha: str, gw: Gateway, server: PluginServer, route: str, plugin_id: str | None, args: argparse.Namespace) -> dict:
     url = f"http://127.0.0.1:{gw.port}/{route}/x"
     if args.warmup:
@@ -750,6 +767,7 @@ def scenario_e(args: argparse.Namespace) -> dict:
             **judge_recovery(bool(probes_after_kill), out["recovery_from_kill_s"], E_OPEN_MS / 1000 + args.restart_delay + E_RECOVERY_MARGIN_S),
             **gateway_growth(before_kill, after_recovery),
             "E_queue_empty_after_recovery": judge(out["queue_depth_after_recovery"], 0) if after_recovery else "fail",
+            "E_outage_observed": judge_outage(bool(probes_after_kill), len(failures), out["gateway_5xx"]),
             **sample_verdicts("E", out),
         }
         return out
@@ -796,6 +814,7 @@ def verdicts_abc(results: dict) -> dict:
         out["B_stage_p99_ms"] = judge(stage["p99"], B_STAGE_P99_MS)
         out["B_error_rate"] = judge_error_rate(b["error_rate"])
         out.update(sample_verdicts("B", b))
+        out.update(stage_complete("B", b))
         if a:
             a99, b99 = a["oha_latency_ms"]["p99"], b["oha_latency_ms"]["p99"]
             out["B_end_to_end_p99_over_A_ms"] = judge(None if a99 is None or b99 is None else b99 - a99, B_E2E_P99_OVER_A_MS)
@@ -803,13 +822,48 @@ def verdicts_abc(results: dict) -> dict:
         out["C_stage_p99_ms"] = judge(c["plugin_stage_ms"]["p99"], C_STAGE_P99_MS)
         out["C_error_rate"] = judge_error_rate(c["error_rate"])
         out.update(sample_verdicts("C", c))
+        out.update(stage_complete("C", c))
     return out
 
 
-def exit_status(verdicts: dict[str, str]) -> int:
-    """1 when a verdict failed, and also when none passed: a run in which everything reads `not measured` (the load
-    tool produced nothing, say) has shown nothing and must not look like success."""
-    return 0 if "fail" not in verdicts.values() and "pass" in verdicts.values() else 1
+SAMPLE_CHECKS = ("load_tool_ok", "offered_rate_reached", "access_log_complete")
+
+
+def required_verdicts(scenarios: str, *, linux: bool) -> set[str]:
+    """The verdicts that must read `pass` for the run to exit 0, for the scenarios that were asked for.
+
+    They are the targets of spec section 16 and the completeness of the sample behind each (the load tool, the offered
+    rate, the access log, the plugin stage). Scenario B's end-to-end figure is required only when A ran too, since it
+    is a difference against A. In E the memory and descriptor growth are required on Linux only: the gateway exports
+    those two metrics from /proc, so elsewhere they stay `not measured` and say so. A verdict missing from the run
+    counts as not passed."""
+    required: set[str] = set()
+    for name in scenarios:
+        required.update(f"{name}_{check}" for check in SAMPLE_CHECKS)
+    if "A" in scenarios:
+        required.add("A_error_rate")
+    if "B" in scenarios:
+        required.update({"B_stage_p95_ms", "B_stage_p99_ms", "B_error_rate", "B_plugin_stage_complete"})
+        if "A" in scenarios:
+            required.add("B_end_to_end_p99_over_A_ms")
+    if "C" in scenarios:
+        required.update({"C_stage_p99_ms", "C_error_rate", "C_plugin_stage_complete"})
+    if "D" in scenarios:
+        required.update({"D_overload_answered_within_queue_timeout_plus_5_ms", "D_control_p99_within_20_percent_of_idle", "D_control_offered_rate_reached"})
+    if "E" in scenarios:
+        required.update({"E_recovered", "E_recovery_within_open_ms_plus_restart_time", "E_outage_observed", "E_queue_empty_after_recovery"})
+        if linux:
+            required.update({"E_no_gateway_rss_growth", "E_no_gateway_fd_growth"})
+    return required
+
+
+def exit_status(verdicts: dict[str, str], required: set[str]) -> int:
+    """0 only when no verdict failed and every required verdict passed. A required verdict that is `not measured` or
+    missing means a target of the spec was never judged (a missing stage field, a load tool without output), and the
+    run must not look like a success. Without any passed verdict there is nothing to call a success either."""
+    if "fail" in verdicts.values() or "pass" not in verdicts.values():
+        return 1
+    return 0 if all(verdicts.get(name) == "pass" for name in required) else 1
 
 
 def main() -> int:
@@ -863,7 +917,11 @@ def main() -> int:
     }
     args.output.write_text(json.dumps(document, indent=2))
     print(json.dumps(verdicts, indent=2))
-    return exit_status(verdicts)
+    required = required_verdicts(args.scenarios, linux=sys.platform.startswith("linux"))
+    unjudged = sorted(name for name in required if verdicts.get(name) != "pass" and verdicts.get(name) != "fail")
+    if unjudged:
+        print(f"required verdicts that were not judged: {', '.join(unjudged)}", file=sys.stderr)
+    return exit_status(verdicts, required)
 
 
 if __name__ == "__main__":
