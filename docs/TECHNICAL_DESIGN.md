@@ -225,7 +225,7 @@ FR-27/30 adalah kontrak pengujian pada V2/V3/V7/C1, bukan klaim protokol dari po
 | Tidak ada endpoint eligible, admission/executor penuh | 503, distinct internal reason codes tanpa secret |
 | Error internal atau output plugin tidak valid | 500 (`plugin_failed` untuk plugin); pesan publik generik, detail aman terikat request ID |
 | Plugin Python tidak tersedia, melewati deadline atau penuh, pada binding fail-closed | 503 dengan kode `plugin_unavailable`, `plugin_timeout` atau `plugin_overloaded`; request tidak diteruskan ke upstream. Binding fail-open melewati plugin dan membuang header milik plugin |
-| Snapshot managed menyebut plugin server di luar `files.allowed_roots`, server yang tidak dapat dihubungi, atau plugin yang tidak ada | NACK permanen `PATH_NOT_ALLOWED`, `PLUGIN_UNAVAILABLE` atau `PLUGIN_INVALID`; node tetap melayani snapshot sebelumnya dan rollout berhenti di canary |
+| Snapshot managed menyebut plugin server di luar `files.allowed_roots`, server yang tidak dapat dihubungi, atau plugin yang tidak ada | NACK permanen `PATH_NOT_ALLOWED`, `PLUGIN_UNAVAILABLE` atau `PLUGIN_INVALID`; node tetap melayani snapshot sebelumnya bila ada, dan rollout berhenti di canary |
 
 Metadata internal mencatat error origin client/gateway/upstream/dependency, stage dan retryability yang ditentukan gateway. Request ID yang datang dari luar dibatasi/diteruskan sesuai trust policy; ID tidak memuat credential. Log tidak mencatat raw query/body; diagnostic UI tidak menyimpulkan root cause hanya dari status. gRPC memakai status/trailer semantics; HTTP status 200 tidak berarti gRPC sukses. Browser tidak melakukan retry write diam-diam.
 
