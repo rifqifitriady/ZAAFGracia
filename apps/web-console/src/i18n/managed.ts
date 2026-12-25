@@ -324,8 +324,6 @@ export const managedStrings = {
       'A node without the managed_staleness capability is shown incompatible instead of receiving a limit.',
       'The default is no limit.',
     ],
-    edit: 'Edit policy',
-    editNotYet: 'Editing the policy from the console is not available yet.',
     seconds: (n: number) => `${n} s`,
   },
 

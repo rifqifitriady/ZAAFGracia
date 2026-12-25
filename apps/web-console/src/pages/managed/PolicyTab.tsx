@@ -1,14 +1,15 @@
 import { managedStrings } from '../../i18n/managed';
-import { DisabledWithReason } from '../../managed/DisabledWithReason';
 import { useManagedSet } from '../../managed/ManagedContext';
 import styles from '../../managed/Managed.module.css';
 import { isCount, isRecord } from '../../managed/shape';
 import { usePolled } from '../../managed/usePolled';
 import { ProblemCard, Skeleton, StaleBanner } from '../../managed/ui';
+import type { RolloutPolicy } from '../../managed/types';
 import { UntrustedText } from '../../managed/untrusted';
 import card from '../../ui/Card.module.css';
 import view from '../../ui/DataView.module.css';
 import { humanDuration } from './format';
+import { PolicyEditor } from './PolicyEditor';
 import { Time } from './Time';
 
 const t = managedStrings.policy;
@@ -16,12 +17,11 @@ const t = managedStrings.policy;
 /** "90 s (1 min 30 s)"; a value that is not a count of seconds is said to be unreadable, never shown as a limit. */
 const duration = (seconds: unknown) => (isCount(seconds) ? `${t.seconds(seconds)} (${humanDuration(seconds)})` : t.unreadableValue);
 
-/** The rollout policy of the set, read-only. Editing (admin, with step-up) arrives with U3m-c. */
+/** The rollout policy of the set. An administrator edits it (with a step-up); the others see why they cannot. */
 export function PolicyTab() {
   const { session, set } = useManagedSet();
   const read = usePolled((options) => session.api.getPolicy(set.id, options), `policy:${set.id}`, { intervalMs: 60_000 });
   const policy = isRecord(read.data) ? read.data : null;
-  const editReason = session.canAtLeast('admin') ? t.editNotYet : managedStrings.roles.requires('admin', session.role ?? 'none');
   return (
     <section className={`${card.card} ${styles.stack}`} aria-label={t.title}>
       <StaleBanner stale={read.stale} />
@@ -68,7 +68,9 @@ export function PolicyTab() {
               <li key={rule}>{rule}</li>
             ))}
           </ul>
-          <DisabledWithReason reason={editReason}>{t.edit}</DisabledWithReason>
+          {isCount(policy.version) && typeof policy.canary_soak_seconds === 'number' && (policy.max_stale_seconds === null || typeof policy.max_stale_seconds === 'number') && (
+            <PolicyEditor policy={policy as unknown as RolloutPolicy} onChanged={() => void read.refresh()} />
+          )}
         </>
       )}
     </section>
