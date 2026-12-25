@@ -39,6 +39,26 @@ describe('StepUpPanel', () => {
     expect(screen.getByRole('button', { name: t.stepUp.startAnyway })).toBeInTheDocument();
   });
 
+  it('makes no claim about edits for a form that keeps nothing, but still stops on a failed hold and starts on press', async () => {
+    const startStepUp = vi.fn();
+    const view = render(
+      <ManagedSessionContext.Provider value={fakeSessionValue({ role: 'admin', startStepUp })}>
+        <StepUpPanel keepsEdits={false} />
+      </ManagedSessionContext.Provider>,
+    );
+    expect(screen.getByText(t.stepUp.body)).toBeInTheDocument();
+    expect(screen.queryByText(t.stepUp.draftKept)).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: t.stepUp.start }));
+    expect(startStepUp).toHaveBeenCalledTimes(1);
+    view.unmount();
+    render(
+      <ManagedSessionContext.Provider value={fakeSessionValue({ role: 'admin', stepUpHold: 'too_large' })}>
+        <StepUpPanel keepsEdits={false} />
+      </ManagedSessionContext.Provider>,
+    );
+    expect(screen.getByRole('button', { name: t.stepUp.startAnyway })).toBeInTheDocument();
+  });
+
   it('keeps the claim when the edits were kept or there was nothing to keep', () => {
     render(
       <ManagedSessionContext.Provider value={fakeSessionValue({ role: 'admin', stepUpHold: 'held' })}>

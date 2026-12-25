@@ -14,21 +14,32 @@ import type { RolloutPolicy } from '../../managed/types';
 import { UntrustedText } from '../../managed/untrusted';
 import { Button } from '../../ui/Button';
 import { humanDuration } from './format';
+import { policyLocal } from './policyEditorLocal';
 
 const t = opsStrings.policy;
 
 type Failed = Exclude<Outcome<RolloutPolicy>, { kind: 'done' }>;
 type Values = { soak: number; limit: number | null };
 
+const seconds = (value: number | null) => (value === null ? t.noLimit : `${value} s (${humanDuration(value)})`);
+
 /**
  * The edit control of the Policy tab. Admin only (disabled with the reason for the others). This part stays mounted, so what
- * is being sent, what came back and the sentence that says what happened survive the page reading the policy again; the form
- * is keyed by the policy version, so a policy someone else saved replaces the entries instead of being saved over by accident.
+ * is being sent, what came back and the sentence that says what happened survive the page reading the policy again.
+ *
+ * `base` is the policy the form was opened on, and every save is sent against its version. When the page reads a newer policy
+ * while the form is open: entries the person has not changed are replaced by the stored values with a visible note; entries
+ * the person typed are kept, the form says what is stored now and Save stays disabled until the person uses the stored values
+ * (or cancels). Nothing the person did not type is ever sent against a version they did not see.
  */
 export function PolicyEditor({ policy, onChanged }: { policy: RolloutPolicy; onChanged: () => void }) {
   const { session, set } = useManagedSet();
   const [open, setOpen] = useState(false);
-  const [note, setNote] = useState<{ text: string; n: number } | null>(null);
+  const [base, setBase] = useState(policy);
+  const [focusFirst, setFocusFirst] = useState(true);
+  // Set after a 412: the note says the values are theirs, so the entries are replaced when the stored policy arrives.
+  const [expectTheirs, setExpectTheirs] = useState(false);
+  const [note, setNote] = useState<{ text: string; n: number; focus: boolean } | null>(null);
   const [needStepUp, setNeedStepUp] = useState(false);
   const [sending, setSending] = useState<'no' | 'sending' | 'checking'>('no');
   const [failed, setFailed] = useState<Failed | null>(null);
@@ -36,11 +47,11 @@ export function PolicyEditor({ policy, onChanged }: { policy: RolloutPolicy; onC
   const editRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
   const sendingRef = useRef(false);
-  const say = (text: string) => setNote((previous) => ({ text, n: (previous?.n ?? 0) + 1 }));
+  const say = (text: string, focus = true) => setNote((previous) => ({ text, n: (previous?.n ?? 0) + 1, focus }));
 
   // The form that held the focus is gone after a save: the focus goes to the sentence that says what happened.
   useEffect(() => {
-    if (note) noteRef.current?.focus();
+    if (note?.focus) noteRef.current?.focus();
   }, [note]);
 
   // After Cancel the form is gone: the focus goes back to the button that opened it.
@@ -59,6 +70,15 @@ export function PolicyEditor({ policy, onChanged }: { policy: RolloutPolicy; onC
     setOpen(false);
     setFailed(null);
     setNeedStepUp(false);
+    setExpectTheirs(false);
+  };
+
+  const rebase = (byPerson: boolean) => {
+    setBase(policy);
+    setFailed(null);
+    setFocusFirst(byPerson);
+    if (!byPerson && !expectTheirs) say(t.changedElsewhere, false);
+    setExpectTheirs(false);
   };
 
   const save = async ({ soak, limit }: Values) => {
@@ -79,7 +99,7 @@ export function PolicyEditor({ policy, onChanged }: { policy: RolloutPolicy; onC
           return new Promise((resolve) => setTimeout(resolve, ms));
         },
       },
-      { setId: set.id, version: policy.version, canarySoakSeconds: soak, maxStaleSeconds: limit, subject: session.subject },
+      { setId: set.id, version: base.version, canarySoakSeconds: soak, maxStaleSeconds: limit, subject: session.subject },
     );
     setSending('no');
     sendingRef.current = false;
@@ -92,9 +112,12 @@ export function PolicyEditor({ policy, onChanged }: { policy: RolloutPolicy; onC
     } else if ((outcome.kind === 'refused' && outcome.next === 'read_again') || outcome.kind === 'changed_by_other') {
       // Read the policy again: the form then holds the values somebody else saved.
       say(t.changedElsewhere);
+      setExpectTheirs(true);
       onChanged();
     } else {
       setFailed(outcome);
+      // The answer was lost and the reads did not settle it: read the policy again so the page shows what is stored.
+      if (outcome.kind === 'not_applied' || outcome.kind === 'cannot_tell') onChanged();
     }
   };
 
@@ -106,11 +129,29 @@ export function PolicyEditor({ policy, onChanged }: { policy: RolloutPolicy; onC
         </p>
       )}
       {!open ? (
-        <Button ref={editRef} variant="secondary" onPress={() => setOpen(true)}>
+        <Button
+          ref={editRef}
+          variant="secondary"
+          onPress={() => {
+            setBase(policy);
+            setFocusFirst(true);
+            setOpen(true);
+          }}
+        >
           {t.edit}
         </Button>
       ) : (
-        <PolicyForm key={policy.version} policy={policy} sending={sending} failed={failed} needStepUp={needStepUp} onSave={(values) => void save(values)}
+        <PolicyForm
+          key={base.version}
+          base={base}
+          latest={policy}
+          focusFirst={focusFirst}
+          expectTheirs={expectTheirs}
+          sending={sending}
+          failed={failed}
+          needStepUp={needStepUp}
+          onRebase={rebase}
+          onSave={(values) => void save(values)}
           onClose={() => {
             returnFocus.current = true;
             close();
@@ -122,14 +163,22 @@ export function PolicyEditor({ policy, onChanged }: { policy: RolloutPolicy; onC
 }
 
 function PolicyForm({
-  policy,
+  base,
+  latest,
+  focusFirst,
+  expectTheirs,
+  onRebase,
   sending,
   failed,
   needStepUp,
   onSave,
   onClose,
 }: {
-  policy: RolloutPolicy;
+  base: RolloutPolicy;
+  latest: RolloutPolicy;
+  focusFirst: boolean;
+  expectTheirs: boolean;
+  onRebase: (byPerson: boolean) => void;
   sending: 'no' | 'sending' | 'checking';
   failed: Failed | null;
   needStepUp: boolean;
@@ -144,15 +193,24 @@ function PolicyForm({
   const unchangedId = `${ids}-unchanged`;
   const stepUpReasonId = `${ids}-stepup`;
   const statusId = `${ids}-status`;
-  const [soak, setSoak] = useState(String(policy.canary_soak_seconds));
-  const [limited, setLimited] = useState(policy.max_stale_seconds !== null);
-  const [limit, setLimit] = useState(policy.max_stale_seconds === null ? '' : String(policy.max_stale_seconds));
+  const storedId = `${ids}-stored`;
+  const [soak, setSoak] = useState(String(base.canary_soak_seconds));
+  const [limited, setLimited] = useState(base.max_stale_seconds !== null);
+  const [limit, setLimit] = useState(base.max_stale_seconds === null ? '' : String(base.max_stale_seconds));
 
   const soakValue = parseSoak(soak);
   const limitValue = limited ? parseLimit(limit) : null;
   const valid = soakValue !== null && (!limited || limitValue !== null);
-  const same = valid && soakValue === policy.canary_soak_seconds && limitValue === policy.max_stale_seconds;
+  const same = valid && soakValue === base.canary_soak_seconds && limitValue === base.max_stale_seconds;
   const busy = sending !== 'no';
+  const dirty = soak !== String(base.canary_soak_seconds) || limited !== (base.max_stale_seconds !== null) || limit !== (base.max_stale_seconds === null ? '' : String(base.max_stale_seconds));
+  const stale = latest.version !== base.version;
+  // A newer stored policy replaces entries the person did not change (or that a 412 already said were replaced); typed ones stay.
+  const replaceable = stale && !busy && (!dirty || expectTheirs);
+  useEffect(() => {
+    if (replaceable) onRebase(false);
+  }, [replaceable, onRebase]);
+  const conflict = stale && !replaceable;
   const status = sending === 'sending' ? t.saving : sending === 'checking' ? opsStrings.common.checking : '';
   // What Save points at while it is disabled: the text that says why.
   const reasonIds = [
@@ -161,8 +219,9 @@ function PolicyForm({
     limited && limitValue === null ? limitHelpId : null,
     same ? unchangedId : null,
     needStepUp ? stepUpReasonId : null,
+    conflict ? storedId : null,
   ].filter((id): id is string => id !== null);
-  const saveDisabled = !valid || same || busy || needStepUp;
+  const saveDisabled = !valid || same || busy || needStepUp || conflict;
 
   return (
     <form
@@ -181,7 +240,7 @@ function PolicyForm({
           type="text"
           inputMode="numeric"
           autoComplete="off"
-          autoFocus
+          autoFocus={focusFirst}
           value={soak}
           readOnly={busy}
           aria-invalid={soakValue === null}
@@ -202,7 +261,7 @@ function PolicyForm({
           <input type="radio" name={`${ids}-stale`} checked={limited} disabled={busy} onChange={() => setLimited(true)} /> {t.limit}
         </label>
         <label htmlFor={limitId} className="visually-hidden">
-          {t.limit}
+          {policyLocal.limitField}
         </label>
         <input
           id={limitId}
@@ -221,6 +280,15 @@ function PolicyForm({
           {limited && (limitValue === null ? <p role="alert">{t.limitInvalid}</p> : <p>{humanDuration(limitValue)}</p>)}
         </div>
       </fieldset>
+      {conflict && (
+        <div id={storedId} role="alert" className={styles.notice}>
+          <p>{policyLocal.storedChanged(seconds(latest.canary_soak_seconds), seconds(latest.max_stale_seconds))}</p>
+          <p className={styles.muted}>{policyLocal.storedReason}</p>
+          <Button variant="secondary" onPress={() => onRebase(true)}>
+            {policyLocal.useStored}
+          </Button>
+        </div>
+      )}
       <p className={styles.muted}>{t.takesEffect}</p>
       {same && (
         <p id={unchangedId} className={styles.muted}>
@@ -229,7 +297,7 @@ function PolicyForm({
       )}
       {needStepUp && (
         <>
-          <StepUpPanel />
+          <StepUpPanel keepsEdits={false} />
           <p id={stepUpReasonId} className={styles.muted}>
             {t.needsStepUp}
           </p>
