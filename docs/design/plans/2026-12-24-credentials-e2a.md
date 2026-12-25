@@ -206,13 +206,13 @@ The full list with reasons is in the section "Spec conflicts and decisions for t
 | P3 | `secrets_sha256` when the bundle is empty | The field is empty exactly when the bundle is empty; a non-empty bundle needs the 32-byte digest | Task 4, Task 6 |
 | P4 | Where `SECRET_MISSING`, `SECRET_UNREFERENCED` and `SECRET_REUSED` run | In the node's compile stage (`load_snapshot`) and apply, not in `envelope::verify`: they need the parsed document and the node's held secrets. The NACK carries the same codes; its pointers are the reference's own pointer (`SECRET_MISSING`) and `/secrets/<id>` (`SECRET_UNREFERENCED`, `SECRET_REUSED`), which is not the spec's `/secrets/<i>`, so the text a publisher sees is not byte-identical to the spec's | Task 10 |
 | P5 | `secret_bundle` in standalone `/v1/status` | Not listed. `CAPABILITIES` keeps its 19 names; a second constant `MANAGED_ONLY_CAPABILITIES` (`secret_bundle`) is added to the managed `Hello` and the managed `/v1/status` | Task 8 |
-| P6 | File paths for listener TLS in managed mode | Still allowed. Spec 9.1 says private keys "must be secret references in managed mode", while 9.4 and conflict C-5 keep files as the offline path; the plan follows 9.4 and rejects nothing that works today | Task 7 |
+| P6 | File paths for listener TLS in managed mode | Still allowed. Spec 9.1 says private keys "must be secret references in managed mode", while 9.4 and conflict C-5 keep files as the offline path; the plan follows 9.4 and rejects nothing that works today; a managed node logs a `config_warning` `TLS_KEY_FILE_IN_MANAGED_MODE` for each listener that reads its private key from a file, so the weaker option is visible | Task 7, Task 8 |
 | P7 | Which TLS changes are hot | A change of the certificate or key reference id, or a new version of the same id, is hot (certificate cell). A change between file form and reference form, or of a file path, stays `RESTART_REQUIRED` | Task 9 |
 | P8 | Process-wide certificate registry | `listener_certs()` in `gateway-runtime`, a process-wide registry like `serve_gate()`, because the acceptor is built once and outlives generations | Task 9 |
 | P9 | How secrets reach the reloader | `Reloader::with_certs` and `Reloader::apply_snapshot(trigger, bytes, secrets)`; no new field in `ReloaderParts` (seven construction sites) | Task 9, Task 10 |
-| P10 | Minimum TLS version of the secret stream (D-D) | Node connector raises to TLS 1.3 (Task 11). The distributor side is whatever spike S3 shows grpcio can enforce; if it cannot, the distributor sends secrets only on streams whose negotiated version it can read, else the floor is enforced by the node alone | Task 3, Task 11, Task 15 |
+| P10 | Minimum TLS version of the secret stream (D-D, TLS 1.3 on both sides) | The node connector raises its minimum to TLS 1.3 (Task 11). The distributor does not send a snapshot that carries secret pins on a stream whose negotiated version, read from the gRPC auth context key `ssl_tls_version`, is not `TLSv1.3` (a missing value holds too); it stores the reason `tls_version` so `/nodes` shows it. grpcio has no minimum-version setting, so a TLS 1.2 peer still connects and receives revisions without secrets. Spike S3 checks the auth context key as an automated assertion on the pinned grpcio | Task 3, Task 11, Task 12, Task 15 |
 | P11 | Secret value format on the API | JSON string `value` holding PEM text for `tls_private_key`, `tls_certificate` and `ca_bundle`, UTF-8, at most 1,048,576 bytes (bytes, not characters); media type follows the kind | Task 13 |
-| P12 | Hold-back | At send time in the distributor and at promotion in the rollout monitor; the node stays on its active revision and `/nodes` shows `held_reason`: `secret_revoked`, `secret_provider_missing` (the distributor has no `secrets` section) or `secret_unavailable` (a value does not open) | Task 15 |
+| P12 | Hold-back | At send time in the distributor and at promotion in the rollout monitor; the node stays on its active revision and `/nodes` shows `held_reason`: `secret_revoked`, `secret_provider_missing` (the distributor has no `secrets` section), `secret_unavailable` (a value does not open) or `tls_version` (the stream is not TLS 1.3 and the snapshot carries secrets) | Task 15 |
 | P13 | `SECRET_REF_UNRESOLVED` | A `warnings` array in the JSON output of `gatewayd check` and one stderr line in text mode; nothing in `startup_warnings`, which managed nodes run on every snapshot | Task 7 |
 | P14 | arm64 | Every node-side Rust test runs on both architectures through `rust.yml`; the control-plane and PostgreSQL tests stay amd64 only (the only job with PostgreSQL); recorded in the slice README instead of adding an arm64 PostgreSQL job | Task 18 |
 | P15 | The two integration tests that expect `SECRETS_UNSUPPORTED` from a real node | Changed to expect `SECRET_UNREFERENCED`; the old code stays covered by a Rust unit test of a node without the capability | Task 18 |
@@ -577,8 +577,8 @@ This spike runs the Python-side assumptions the control-plane tasks rely on. The
 - Modify: `docs/evidence/credentials-e2a/spikes.md`
 
 **Interfaces:**
-- Consumes: `cryptography.hazmat.primitives.ciphers.aead.AESGCM`, the `revisions` table, `gateway_control.distributor.server.Distributor`, the `start_distributor` and `database` fixtures, `insert_set`, `execute`, `rows` and `test_ca` in `tests/conftest.py`.
-- Produces: recorded answers to: does AES-256-GCM with associated data reject a changed identifier (yes expected); does C1 allow two revisions with identical content at different generations (PostgreSQL); which TLS versions the distributor's gRPC server accepts and what its auth context exposes; the owner check on a key file.
+- Consumes: `cryptography.hazmat.primitives.ciphers.aead.AESGCM`, the `revisions` table, `gateway_control.distributor.server` (`Distributor`, and `peer_identity`, which the spike wraps to see the auth context), the `start_distributor`, `connect_node` and `database` fixtures, `insert_set`, `execute`, `rows` and `test_ca` in `tests/conftest.py`.
+- Produces: recorded answers to: does AES-256-GCM with associated data reject a changed identifier (yes expected); does C1 allow two revisions with identical content at different generations (PostgreSQL); which TLS versions the distributor's gRPC server accepts; whether its auth context names the negotiated version (an assertion: Task 15 enforces decision D-D with it); the owner check on a key file.
 
 - [ ] **Step 1: Write the tests**
 
@@ -595,6 +595,7 @@ import os
 import socket
 import ssl
 import stat
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -662,14 +663,42 @@ def _handshake(port: int, ca: TestCa, node: Issued, *, maximum: ssl.TLSVersion |
 def test_the_distributor_tls_versions(
     start_distributor: Callable[..., RunningDistributor], test_ca: TestCa
 ) -> None:
-    """O5: which versions the distributor's gRPC server negotiates. The result decides how D-D is
-    enforced (plan section on spec conflicts, P10); both outcomes are printed and recorded."""
+    """O5: which versions the distributor's gRPC server negotiates. Both outcomes are printed and
+    recorded; only the 1.3 handshake is asserted (grpcio has no minimum-version setting, so a 1.2 client
+    is expected to connect, and Task 15 holds secrets back on such a stream)."""
     running = start_distributor()
     node = test_ca.issue_client("s3-node", ["zaaf://node/s3-node"])
     tls13 = _handshake(running.port, test_ca, node, maximum=None, minimum=ssl.TLSVersion.TLSv1_3)
     tls12 = _handshake(running.port, test_ca, node, maximum=ssl.TLSVersion.TLSv1_2)
     print(f"S3.tls: tls13={tls13} tls12_only_client={tls12}")
     assert tls13 == "TLSv1.3"
+
+
+def test_the_auth_context_of_a_stream_names_the_tls_version(
+    start_distributor: Callable[..., RunningDistributor], connect_node: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """O5, second half, and the base of decision D-D on the distributor side (Task 15): the property
+    list grpcio gives a server handler for a stream holds the negotiated protocol version. The spike wraps
+    `peer_identity`, which the distributor calls first on every stream, and copies what it was given. The
+    node is not registered, so the distributor refuses the stream after that call; that is enough."""
+    from gateway_control.distributor import server as server_module
+
+    seen: dict[str, list[bytes]] = {}
+    real = server_module.peer_identity
+
+    def spy(auth_context: Any) -> Any:
+        seen.update({key: [bytes(value) for value in values] for key, values in auth_context.items()})
+        return real(auth_context)
+
+    monkeypatch.setattr(server_module, "peer_identity", spy)
+    running = start_distributor()
+    connect_node(running, "s3-node")
+    deadline = time.monotonic() + 10
+    while not seen:
+        assert time.monotonic() < deadline, "the distributor never read an auth context"
+        time.sleep(0.05)
+    print(f"S3.auth_context_keys: {sorted(seen)}")
+    assert seen.get("ssl_tls_version") == [b"TLSv1.3"], "the auth context does not name the TLS version: D-D cannot be enforced on the distributor (see the rule below)"
 ```
 
 - [ ] **Step 2: Run it**
@@ -678,11 +707,11 @@ def test_the_distributor_tls_versions(
 python/control-plane/.venv/bin/python -m pytest -q -s python/control-plane/tests/test_e2a_assumptions.py
 ```
 
-Expected: 4 passed (the database test needs PostgreSQL, see the note at the top of the plan) and one line `S3.tls: tls13=TLSv1.3 tls12_only_client=<None or TLSv1.2>`. A failure of the third test with a missing column or constraint means C1's table differs from what this plan read; show the failing line in the record and stop.
+Expected: 5 passed (the database test needs PostgreSQL, see the note at the top of the plan), one line `S3.tls: tls13=TLSv1.3 tls12_only_client=<None or TLSv1.2>` and one line `S3.auth_context_keys: [...]`, which holds `ssl_tls_version`. A failure of the third test with a missing column or constraint means C1's table differs from what this plan read; show the failing line in the record and stop.
 
-- [ ] **Step 3: Read the auth context of a stream (O5, second half)**
+- [ ] **Step 3: The auth context is an assertion, not an observation**
 
-Run this once in a Python shell with the same fixtures, or temporarily print inside `_connect` in `distributor/server.py`, and do not commit the print: the distributor's per-call `context.auth_context()` returns a mapping of property names to lists of byte strings. Record whether a key naming the negotiated protocol version is present (look for `tls_version`, `ssl_version` or a key containing `version`). This is the only way the distributor can know the version of a stream it serves.
+`test_the_auth_context_of_a_stream_names_the_tls_version` (Step 1) is the check. The distributor's per-call `context.auth_context()` returns a mapping of property names to lists of byte strings; on the pinned grpcio (1.85.4) it holds `ssl_tls_version` with the value `TLSv1.3` for a stream negotiated at 1.3, and the same server completes a handshake with a client limited to TLS 1.2 (the value is then `TLSv1.2`). If this test fails on the version the repository pins, stop: do not weaken the assertion. Record the printed keys and ask the owner, because the only remaining option (the floor on the node alone) is weaker than the approved decision D-D (see the rule in Step 4).
 
 - [ ] **Step 4: Record the result and the rule**
 
@@ -695,15 +724,15 @@ Append to `docs/evidence/credentials-e2a/spikes.md`:
 - Key file owner check possible with `os.stat`: PASS / FAIL
 - Two revisions with identical content stored at generations 1 and 2: PASS / FAIL
 - Distributor negotiates TLS 1.3 with a 1.3-only client: yes / no. Accepts a 1.2-only client: yes / no
-- `auth_context()` keys on a stream: <list>; names the TLS version: yes / no
-- Consequence for D-D: <one of the three below>
+- `auth_context()` keys on a stream: <list>; `ssl_tls_version` present with `TLSv1.3`: yes / no (the test asserts it)
+- Consequence for D-D: <case 2, case 1 or case 3 below>
 ```
 
-Rule for D-D (spec decision D-D, owner-approved: TLS 1.3 from the E2a release):
+Rule for D-D (spec decision D-D, owner-approved: TLS 1.3 on the distributor and the node from the E2a release):
 
-1. The server refuses a 1.2-only client: nothing more is needed on the distributor; Task 15 adds only a test that asserts it.
-2. The server accepts 1.2 and `auth_context()` names the version: Task 15 does not send a revision that carries a bundle on a stream whose version is below 1.3 (it logs `snapshot_held` with reason `tls_version`; the node keeps what it runs).
-3. The server accepts 1.2 and exposes no version: the floor is enforced by the node. The node connector's minimum becomes TLS 1.3 in Task 11, and the capability `secret_bundle` is only ever advertised by nodes that have it, so a stream that carries a bundle was negotiated by a node that cannot speak less than 1.3. Task 15 then documents that the distributor itself does not enforce the floor, and the owner is told (spec section "Spec conflicts and decisions for the owner").
+2. **Default, expected.** The server accepts 1.2 and `auth_context()` names the version (`ssl_tls_version`): Task 15 does not send a snapshot that carries secret pins on a stream whose version is not `TLSv1.3`, stores the reason `tls_version` so `/nodes` shows it, and logs `snapshot_held`; the node keeps what it runs, and revisions without secrets are still sent.
+1. The server refuses a 1.2-only client (a later grpcio): nothing more is needed on the distributor; Task 15 adds only a test that asserts it. The check of case 2 stays as a second layer.
+3. Only if the assertion of Step 1 fails: the distributor cannot read the version and the floor would be enforced by the node alone (the node connector's minimum is TLS 1.3, Task 11, and only nodes that list `secret_bundle` receive a bundle). That is weaker than D-D: the plan stops here and the owner decides before Task 15 is built.
 
 - [ ] **Step 5: Lint and commit**
 
@@ -941,6 +970,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{Ordering, compiler_fence};
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes `wipe` has overwritten on this thread. A test reads it to see that dropping a value calls
+    /// `wipe` (no allocator hook, no read after free).
+    static WIPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub const MAX_SECRET_BYTES: usize = 1_048_576;
 pub const MAX_SECRETS: usize = 64;
 pub const MAX_SECRET_TOTAL_BYTES: usize = 3_145_728;
@@ -969,6 +1005,8 @@ pub fn wipe(bytes: &mut [u8]) {
         unsafe { std::ptr::write_volatile(byte, 0) };
     }
     compiler_fence(Ordering::SeqCst);
+    #[cfg(test)]
+    WIPED.with(|wiped| wiped.set(wiped.get() + bytes.len()));
 }
 
 /// Bytes of a secret value. Wiped on drop.
@@ -1016,14 +1054,13 @@ pub struct SecretEntry {
 }
 
 impl fmt::Debug for SecretEntry {
-    // The digest is of the value, so it is printed only as a short prefix (enough to compare two
-    // log lines, not to check a guess); the value prints through `Secret`'s own redaction.
+    // No part of the digest is printed: for a short value even a prefix of it would confirm a guess.
+    // The value prints through `Secret`'s own redaction (its length only).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SecretEntry")
             .field("id", &self.id)
             .field("version", &self.version)
             .field("media_type", &self.media_type)
-            .field("sha256_prefix", &format!("{:02x}{:02x}{:02x}{:02x}", self.sha256[0], self.sha256[1], self.sha256[2], self.sha256[3]))
             .field("value", &self.value)
             .finish()
     }
@@ -1109,6 +1146,20 @@ mod tests {
         assert!(bytes.iter().all(|b| *b == 0));
     }
 
+    fn wiped() -> usize {
+        WIPED.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn dropping_a_secret_or_a_bundle_wipes_its_bytes() {
+        let before = wiped();
+        drop(Secret::new(vec![7; 32]));
+        assert_eq!(wiped() - before, 32, "Secret::drop must call wipe over the whole value");
+        let before = wiped();
+        drop(SecretBundle::from_entries(vec![entry("a", b"12345"), entry("b", b"678")]).unwrap());
+        assert_eq!(wiped() - before, 8, "every entry of a dropped bundle is wiped");
+    }
+
     #[test]
     fn debug_prints_no_bytes() {
         let secret = Secret::new(b"canary-value".to_vec());
@@ -1151,7 +1202,7 @@ pub use secret::{
 cargo test --locked -p gateway-config secret
 ```
 
-Expected: `4 passed`.
+Expected: `5 passed`.
 
 - [ ] **Step 3: Commit**
 
@@ -1914,7 +1965,7 @@ git commit -m "feat(config): let a listener name its certificate and key by secr
 ### Task 8: The `secret_bundle` capability and the mode of the capability check
 
 **Files:**
-- Modify: `crates/gateway-runtime/src/capability.rs`, `lib.rs`, `reload.rs` (one call), `crates/gateway-runtime/tests/runtime.rs`
+- Modify: `crates/gateway-runtime/src/capability.rs`, `lib.rs`, `reload.rs` (two calls), `crates/gateway-runtime/tests/runtime.rs`
 - Modify: `apps/gatewayd/src/serve.rs`, `apps/gatewayd/src/managed.rs`
 - Create: `python/control-plane/src/gateway_control/secret_refs.py`
 - Modify: `python/control-plane/src/gateway_control/distributor/capabilities.py`
@@ -1925,6 +1976,7 @@ git commit -m "feat(config): let a listener name its certificate and key by secr
 - Consumes: Task 7's `ListenerTls::source`.
 - Produces:
   - `gateway_runtime::Mode { Standalone, Managed }` and `unavailable_capabilities_in(config, mode)`. `unavailable_capabilities(config)` stays and means `Mode::Standalone`. Standalone refuses a listener that names its material by reference: `CAPABILITY_UNAVAILABLE` at `/spec/listeners/<i>/tls/certificate_ref` ("secret references need a managed node").
+  - `gateway_runtime::managed_warnings(config)`: a `config_warning` `TLS_KEY_FILE_IN_MANAGED_MODE` for each listener that reads its private key from a file (OD4); logged by a managed node only
   - `gatewayd`: `MANAGED_ONLY_CAPABILITIES = ["secret_bundle"]`; the managed node's `Hello` and `/v1/status` list `CAPABILITIES` plus those. The 19-name `CAPABILITIES` array and its test stay as they are, so a standalone `/v1/status` never claims it.
   - Python: `secret_refs.references(document) -> list[(id, pointer)]` and `secret_refs.referenced_secret_ids(document) -> list[str]` (sorted, unique; E2a: listener `tls` references) and `capabilities.required_capabilities` adds `secret_bundle` when that list is not empty. `capabilities.NAMES` gains `secret_bundle` at the end.
 
@@ -2069,6 +2121,85 @@ by
 ```
 
 (and import `Mode`, `unavailable_capabilities_in` in the `use crate::capability::{...}` line). In `apps/gatewayd/src/managed.rs`, line ~584, call `unavailable_capabilities_in(&loaded.config, Mode::Managed)` (add to the `use gateway_runtime::{...}` list).
+
+**The warning for a private key file in managed mode (OD4).** Spec 9.1 wants private keys to be references on a managed node; 9.4 keeps files, so the plan keeps them and says so. In `capability.rs`, next to `unavailable_capabilities_in`:
+
+```rust
+pub const TLS_KEY_FILE_IN_MANAGED_MODE: &str = "TLS_KEY_FILE_IN_MANAGED_MODE";
+
+/// Notes for a managed node. A listener that reads its private key from a file keeps working, but the
+/// key then lives on the node's disk and the control plane cannot rotate it (E2 spec 9.1).
+pub fn managed_warnings(config: &CompiledConfig) -> Vec<Problem> {
+    let mut warnings = Vec::new();
+    for (i, listener) in config.listeners.iter().enumerate() {
+        let by_file = listener
+            .tls
+            .as_ref()
+            .is_some_and(|tls| matches!(tls.source(), Some(gateway_config::TlsSource::Files { .. })));
+        if by_file {
+            warnings.push(Problem::new(
+                TLS_KEY_FILE_IN_MANAGED_MODE,
+                format!("/spec/listeners/{i}/tls/private_key_file"),
+                "the private key is read from a file on the node; a private_key_ref keeps it out of the node's disk and lets the control plane rotate it",
+            ));
+        }
+    }
+    warnings
+}
+```
+
+Export `managed_warnings` and `TLS_KEY_FILE_IN_MANAGED_MODE` from `lib.rs` with the others. In `reload.rs` `run_loaded`, `let warnings = startup_warnings(&loaded.config);` becomes
+
+```rust
+        let mut warnings = startup_warnings(&loaded.config);
+        if mode == Mode::Managed {
+            warnings.extend(managed_warnings(&loaded.config));
+        }
+```
+
+(`mode` is the variable defined above for the capability check; add `managed_warnings` to the `use crate::capability::{...}` line). In `apps/gatewayd/src/managed.rs`, `prepare_first` emits the same warnings for the first snapshot, after the `startup_warnings` loop, and `outcome` emits the ones of a later snapshot:
+
+```rust
+    for warning in managed_warnings(&loaded.config) {
+        emit(
+            Level::Warn,
+            "config_warning",
+            json!({ "code": warning.code, "pointer": warning.pointer, "message": warning.message }),
+        );
+    }
+```
+
+```rust
+        ReloadOutcome::Applied { warnings, .. } => {
+            for warning in warnings.iter().filter(|w| w.code == TLS_KEY_FILE_IN_MANAGED_MODE) {
+                emit(
+                    Level::Warn,
+                    "config_warning",
+                    json!({ "code": warning.code, "pointer": warning.pointer, "message": warning.message }),
+                );
+            }
+            ApplyOutcome::Applied
+        }
+```
+
+(add `managed_warnings` and `TLS_KEY_FILE_IN_MANAGED_MODE` to the `use gateway_runtime::{...}` list; the other startup warnings of a later snapshot stay ignored, as today.) Test in `crates/gateway-runtime/tests/runtime.rs`:
+
+```rust
+#[test]
+fn a_private_key_file_is_noted_for_a_managed_node_and_a_reference_is_not() {
+    let mut doc = example("gateway-minimal.json");
+    doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+    doc["spec"]["listeners"][0]["tls"] =
+        json!({ "certificate_file": "/etc/gw/cert.pem", "private_key_file": "/etc/gw/key.pem" });
+    let warnings = gateway_runtime::managed_warnings(&compile(&doc));
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].code, gateway_runtime::TLS_KEY_FILE_IN_MANAGED_MODE);
+    assert_eq!(warnings[0].pointer, "/spec/listeners/0/tls/private_key_file");
+    doc["spec"]["listeners"][0]["tls"] =
+        json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" });
+    assert!(gateway_runtime::managed_warnings(&compile(&doc)).is_empty());
+}
+```
 
 `apps/gatewayd/src/serve.rs`: after `CAPABILITIES`:
 
@@ -3375,13 +3506,12 @@ Create `apps/gatewayd/src/harden.rs`:
 //! Process hardening that needs no privilege. A node holds private keys in
 //! memory (spec 9.4), so the process asks the kernel not to dump its memory
 //! on a crash or to a debugger of the same user. The unit files of the
-//! deployment add `LimitCORE=0` and `MemoryDenyWriteExecute=` for the rest.
+//! deployment add `LimitCORE=0`, so no core file is written either.
 
 /// Clears the dumpable flag. Returns `false` when the kernel refused (the
 /// caller logs it). On a platform without the call the function does nothing
-/// and returns `true`. A process that is not dumpable also has its
-/// `/proc/<pid>` files owned by root, which hides `process_open_fds` from an
-/// unprivileged reader of its own metrics; the operations guide says so.
+/// and returns `true`. The test below also reads `/proc/self/fd` afterwards,
+/// because the `process_open_fds` gauge reads that directory at scrape time.
 pub(crate) fn process() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -3405,6 +3535,11 @@ mod tests {
             // SAFETY: PR_GET_DUMPABLE takes no pointers.
             let flag = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
             assert_eq!(flag, 0);
+            // The `process_open_fds` gauge reads this directory at scrape time (`metrics.rs`).
+            assert!(
+                std::fs::read_dir("/proc/self/fd").is_ok(),
+                "a node that is not dumpable can no longer count its own descriptors"
+            );
             return;
         }
         let exe = std::env::current_exe().unwrap();
@@ -3580,7 +3715,7 @@ git commit -m "feat(gatewayd): apply secret bundles in managed mode and report w
 ---
 ### Task 11: The node's connector takes TLS 1.3 as its minimum
 
-D-D: a stream that carries private keys does not run below TLS 1.3. The node is the client of the stream, so its connector can enforce this whatever the distributor accepts (Task 3 records what the distributor does). Because every build that advertises `secret_bundle` has this floor, a distributor that sends a bundle only to nodes that list `secret_bundle` also knows the stream is TLS 1.3 on the node's side.
+D-D: a stream that carries private keys does not run below TLS 1.3, on both sides. The node is the client of the stream, so its connector enforces its half whatever the distributor accepts; the distributor's half is Task 15 Step 8 (it reads the negotiated version from the auth context that spike S3 asserts, and holds a snapshot with secrets back on any other stream).
 
 **Files:**
 - Modify: `crates/gateway-distribution/src/connector.rs`
@@ -3676,7 +3811,7 @@ Release note (Task 19): control planes older than the E2a release whose distribu
 **Interfaces:**
 - Consumes: `cryptography.hazmat.primitives.ciphers.aead.AESGCM` (checked in Task 3).
 - Produces:
-  - tables `secrets`, `secret_versions`, `revision_secrets` (columns below), append-only `revision_secrets`, and the column `node_status.held_reason` (null, or one of `secret_revoked`, `secret_provider_missing`, `secret_unavailable`; written by Task 15)
+  - tables `secrets`, `secret_versions`, `revision_secrets` (columns below), append-only `revision_secrets`, and the column `node_status.held_reason` (null, or one of `secret_revoked`, `secret_provider_missing`, `secret_unavailable`, `tls_version`; written by Task 15)
   - `settings.SecretsSettings(keks: dict[str, Path], active: str)`, `Settings.secrets: SecretsSettings | None`, `settings.load_keks(SecretsSettings) -> dict[str, bytes]` (a regular file reached without following a symbolic link, mode 0400 or 0600, owned by the process user, exactly 32 bytes, all checked on the open descriptor; else `ConfigError` naming the key and never the path or content)
   - `secret_keys.FileKeyWrap(keks, active)` with `seal(value, *, aad) -> Sealed`, `open(sealed, *, aad) -> bytes`, `rewrap(sealed) -> Sealed`; `Sealed(ciphertext, nonce, wrapped_key, wrap_nonce, kek_id)`; `value_aad(set_id, secret_id, version, kind) -> bytes`; `KeyWrapError`
   - `Services.key_wrap: FileKeyWrap | None`
@@ -3886,7 +4021,7 @@ def test_the_tables_exist_and_the_pins_are_append_only(database: str) -> None:
         execute(database, "INSERT INTO secrets (set_id, secret_id, kind, created_by) VALUES (%s, 'ok-id', 'unknown', 't')", (set_id,))
     execute(database, "INSERT INTO node_identities (node_id, set_id, created_by, updated_by) VALUES ('held-1', %s, 't', 't')", (set_id,))
     execute(database, "INSERT INTO node_status (node_id, held_reason) VALUES ('held-1', 'secret_revoked')")
-    for reason in ("secret_provider_missing", "secret_unavailable"):
+    for reason in ("secret_provider_missing", "secret_unavailable", "tls_version"):
         execute(database, "UPDATE node_status SET held_reason = %s WHERE node_id = 'held-1'", (reason,))
     with pytest.raises(psycopg.errors.CheckViolation):
         execute(database, "UPDATE node_status SET held_reason = 'other' WHERE node_id = 'held-1'")
@@ -4021,7 +4156,7 @@ CREATE TRIGGER revision_secrets_no_truncate BEFORE TRUNCATE ON revision_secrets
 -- Why the distributor holds a node back from the revision it should run (Task 15). Cleared when the
 -- stream connects and when a snapshot is sent.
 ALTER TABLE node_status ADD COLUMN held_reason text NULL
-    CHECK (held_reason IS NULL OR held_reason IN ('secret_revoked', 'secret_provider_missing', 'secret_unavailable'));
+    CHECK (held_reason IS NULL OR held_reason IN ('secret_revoked', 'secret_provider_missing', 'secret_unavailable', 'tls_version'));
 ```
 
 The immutability trigger raises `restrict_violation` like the repository's `reject_change()`; the two `INSERT` assertions in the migration test hit the check constraints on `secret_id` and `kind`.
@@ -4077,9 +4212,10 @@ def load_keks(settings: SecretsSettings) -> dict[str, bytes]:
 
 def _read_kek(path: Path, key: str) -> bytes:
     """One key file, checked on the open descriptor, so nothing can change between the checks and the read,
-    and opened without following a symbolic link (the key file is the root of every stored secret)."""
+    and opened without following a symbolic link or waiting on a pipe (the key file is the root of every stored
+    secret; the regular-file check below refuses a pipe or a device)."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)  # a FIFO at the path must not block the open
     except (OSError, ValueError) as error:
         raise ConfigError(f"{key}: cannot be read") from error
     try:
@@ -4253,7 +4389,7 @@ git commit -m "feat(control-plane): add secret storage tables, envelope encrypti
   - `POST /secrets/{id}/versions/{version}/retire` and `/revoke` -> 200 metadata
   - `DELETE /secrets/{id}` -> 204; 409 `secret_in_use` when any revision pins a version. A secret that any revision pinned can therefore never be deleted (the pins are append-only), so an id and version that a node was ever sent are never reissued with other content: the node's `SECRET_REUSED` check (Task 10) cannot be triggered by a delete and re-create. The test `a_pinned_id_never_leaves_so_a_node_never_sees_it_reused` below pins this
   - limits: 256 secrets per set and 100 versions per secret (retired and revoked ones count), else 409 `secret_limit`; a value over 1,048,576 bytes is 422 `secret_too_large` (bytes, not characters); `GET /secrets` lists the newest 20 versions of each secret and a `versions_total`
-  - metadata: `{"id", "kind", "created_by", "created_at", "versions_total", "versions": [{"version", "media_type", "sha256_prefix" (8 hex), "created_by", "created_at", "retired_at", "revoked_at"}]}`; a value is never returned
+  - metadata: `{"id", "kind", "created_by", "created_at", "versions_total", "versions": [{"version", "media_type", "sha256_prefix" (8 hex; null for the kind `client_secret`), "created_by", "created_at", "retired_at", "revoked_at"}]}`; a value is never returned
   - audit actions `secret.create`, `secret.version`, `secret.retire`, `secret.revoke`, `secret.delete`; detail keys `secret_id`, `secret_version`, `secret_kind`
   - store functions used by Tasks 14-16: `store.secrets.get_secret`, `versions_of`, `pin_candidates(conn, set_id, ids)`, `sealed_of`, `all_versions` (names below)
 
@@ -4368,6 +4504,18 @@ def test_an_invalid_value_is_refused_without_echo(
     assert create(secret_client, headers, set_id, value="").status_code == 422
     big = create(secret_client, headers, set_id, id="too-big", kind="client_secret", value="x" * (1_048_576 + 1))
     assert big.status_code == 422 and CANARY not in big.text
+    short = create(secret_client, headers, set_id, id="short-secret", kind="client_secret", value="x" * 15)
+    assert short.status_code == 422 and short.json()["code"] == "secret_invalid"
+
+
+def test_a_client_secret_shows_no_digest_prefix(
+    secret_client: TestClient, token_for: Callable[..., dict[str, str]]
+) -> None:
+    headers = admin(token_for)
+    set_id = create_set(secret_client, headers)
+    created = create(secret_client, headers, set_id, id="api-client", kind="client_secret", value="y" * 16)
+    assert created.status_code == 201, created.text
+    assert created.json()["versions"][0]["sha256_prefix"] is None
 
 
 def test_the_size_limit_counts_bytes_not_characters(
@@ -4399,7 +4547,7 @@ def test_the_number_of_secrets_and_versions_is_bounded(
         "INSERT INTO secrets (set_id, secret_id, kind, created_by) SELECT %s, 'bulk-' || g, 'client_secret', 't' FROM generate_series(1, 255) g",
         (set_id,),
     )
-    full = create(secret_client, headers, set_id, id="one-too-many", kind="client_secret", value="x")
+    full = create(secret_client, headers, set_id, id="one-too-many", kind="client_secret", value="x" * 16)
     assert full.status_code == 409 and full.json()["code"] == "secret_limit"
     execute(
         database,
@@ -4730,6 +4878,7 @@ from gateway_control.store.pool import utc_iso
 SECRET_ID_PATTERN = r"^[a-z][a-z0-9-]{0,62}$"
 SECRET_ID_RE = re.compile(SECRET_ID_PATTERN)
 MAX_VALUE_BYTES = 1_048_576  # the same limit the node enforces per secret (SECRET_TOO_LARGE)
+MIN_CLIENT_SECRET_BYTES = 16  # the digest of a value is stored and sent as a plain SHA-256 (the node's contract), so a short, guessable `client_secret` is refused until E2c decides how such a digest is protected
 MEDIA_TYPES = ("application/x-pem-file", "application/octet-stream")
 
 router = APIRouter(prefix="/api/v1")
@@ -4774,17 +4923,20 @@ def check_form(kind: str, value: bytes) -> None:
         elif kind in ("tls_certificate", "ca_bundle"):
             if not x509.load_pem_x509_certificates(value):
                 raise invalid
+        elif kind == "client_secret" and len(value) < MIN_CLIENT_SECRET_BYTES:
+            raise invalid
     except Problem:
         raise
     except Exception:  # cryptography raises ValueError, TypeError and UnsupportedAlgorithm
         raise invalid from None
 
 
-def _version_json(version: store.VersionRow) -> dict[str, Any]:
+def _version_json(version: store.VersionRow, kind: str) -> dict[str, Any]:
     return {
         "version": version.version,
         "media_type": version.media_type,
-        "sha256_prefix": version.sha256.hex()[:8],
+        # a prefix of the digest of a client secret would help to confirm a guess: not shown for that kind
+        "sha256_prefix": None if kind == "client_secret" else version.sha256.hex()[:8],
         "created_by": version.created_by,
         "created_at": utc_iso(version.created_at),
         "retired_at": utc_iso(version.retired_at) if version.retired_at else None,
@@ -4801,7 +4953,7 @@ def secret_json(secret: store.SecretRow, versions: list[store.VersionRow], *, ne
         "created_by": secret.created_by,
         "created_at": utc_iso(secret.created_at),
         "versions_total": len(versions),
-        "versions": [_version_json(v) for v in shown],
+        "versions": [_version_json(v, secret.kind) for v in shown],
     }
 
 
@@ -4953,10 +5105,10 @@ git commit -m "feat(control-plane): add write-only secret endpoints with audit a
 - Produces:
   - `secret_digest.secrets_sha256(lines: Iterable[tuple[str, str, bytes]]) -> bytes`: SHA-256 of the sorted lines `"<id> <version> <sha256 hex>\n"`, and `b""` for no lines (the same definition as the node's `secrets_digest`)
   - `store.secrets.Pin(secret_id, version, sha256)`, `insert_pins`, `pins_of(conn, set_id, generation)`
-  - `publish` pins, in the publish transaction, for every id the draft references, the highest version that is neither retired nor revoked, writes `revision_secrets` and one audit row `secret.pin` per pin, and refuses with 409 `secret_unavailable` (errors `[{code, pointer, message}]`, `code` being `SECRET_REVOKED` when the id has a revoked version and no usable one, `SECRET_MISSING` otherwise: no such id, or only retired versions) when an id has no usable version, and with 422 `secrets_too_large` when the pins would be more than 64 secrets or 3 MiB of values (the node's own limits, Task 5)
+  - `publish` pins, in the publish transaction, for every id the draft references, the highest version that is neither retired nor revoked, writes `revision_secrets` and one audit row `secret.pin` per pin, and refuses with 422 `secret_unavailable` (spec 9.6: the publish preflight; errors `[{code, pointer, message}]`, `code` being `SECRET_REVOKED` when the id has a revoked version and no usable one, `SECRET_MISSING` otherwise: no such id, or only retired versions) when an id has no usable version, and with 422 `secrets_too_large` when the pins would be more than 64 secrets or 3 MiB of values (the node's own limits, Task 5)
   - the referenced secret rows are locked `FOR SHARE`, in id order, before the pins are chosen: a revoke, retire, new version or delete (they lock the same row `FOR UPDATE`, Task 13) either finishes before the publish reads or waits until it ends, so a version revoked while a publish is running is never pinned by it
   - `unchanged(latest, sha, policy, pins, latest_pins)` also compares the pin digests, so a publish whose only change is a new secret version is a new generation with the same content hash
-  - `rollback` re-pins the source revision's versions (taking the same shared locks first) and refuses with 409 `secret_revoked` when one is revoked
+  - `rollback` re-pins the source revision's versions (taking the same shared locks first) and refuses with 422 `secret_unavailable`, errors `SECRET_REVOKED` at `/secrets/<id>` (the same code and body as a publish, spec 9.6), when one is revoked
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -5035,7 +5187,7 @@ def publish_draft(api: TestClient, roles: dict[str, dict[str, str]], set_id: str
 def test_publish_without_the_secrets_is_refused_with_the_pointer(api: TestClient, roles: dict[str, dict[str, str]]) -> None:
     set_id = create_set(api, roles["admin"])
     response = publish_draft(api, roles, set_id, refs_document(), 0, 0)
-    assert response.status_code == 409 and response.json()["code"] == "secret_unavailable"
+    assert response.status_code == 422 and response.json()["code"] == "secret_unavailable"
     errors = response.json()["errors"]
     assert {(e["code"], e["pointer"]) for e in errors} == {
         ("SECRET_MISSING", "/spec/listeners/0/tls/certificate_ref"),
@@ -5092,7 +5244,7 @@ def test_a_revoked_or_retired_only_secret_cannot_be_pinned_and_the_two_are_told_
     assert api.post(f"{base}/edge-key/versions/1/revoke", headers=roles["admin"]).status_code == 200
     assert api.post(f"{base}/edge-cert/versions/1/retire", headers=roles["admin"]).status_code == 200
     response = publish_draft(api, roles, set_id, refs_document(), 0, 0)
-    assert response.status_code == 409 and response.json()["code"] == "secret_unavailable"
+    assert response.status_code == 422 and response.json()["code"] == "secret_unavailable"
     assert {(e["code"], e["pointer"]) for e in response.json()["errors"]} == {
         ("SECRET_MISSING", "/spec/listeners/0/tls/certificate_ref"),  # only a retired version: nothing to publish
         ("SECRET_REVOKED", "/spec/listeners/0/tls/private_key_ref"),  # revoked: the operator must replace it
@@ -5162,9 +5314,10 @@ def test_rollback_repins_the_old_versions_and_refuses_a_revoked_one(
     assert pins == [("edge-cert", 1), ("edge-key", 1)]
     api.post(f"{base}/edge-key/versions/1/revoke", headers=roles["admin"])
     refused = api.post(f"/api/v1/deployment-sets/{set_id}/rollback", json={"generation": 1}, headers={**roles["admin"], "If-Match": '"3"'})
-    assert refused.status_code == 409
+    assert refused.status_code == 422
     # The revoked-pin check runs before the "same content and pins" check, so it is not hidden by it.
-    assert refused.json()["code"] == "secret_revoked"
+    assert refused.json()["code"] == "secret_unavailable"
+    assert [(e["code"], e["pointer"]) for e in refused.json()["errors"]] == [("SECRET_REVOKED", "/secrets/edge-key")]
 ```
 
 - [ ] **Step 2: Run, expect failure**
@@ -5319,7 +5472,7 @@ def unchanged(
 
 ```python
 async def resolve_pins(conn: Connection, set_id: UUID, document: bytes) -> list[secrets_store.Pin]:
-    """The versions a draft pins. 409 `secret_unavailable` (one error per reference, with its pointer) when an
+    """The versions a draft pins. 422 `secret_unavailable` (one error per reference, with its pointer) when an
     id has no version that is neither retired nor revoked: `SECRET_REVOKED` when it has a revoked version,
     `SECRET_MISSING` when it does not exist or only has retired ones. 422 `secrets_too_large` when the pins
     would not fit one snapshot (the node would refuse it with SECRETS_TOO_LARGE)."""
@@ -5331,7 +5484,7 @@ async def resolve_pins(conn: Connection, set_id: UUID, document: bytes) -> list[
     if missing:
         revoked = await secrets_store.revoked_ids(conn, set_id, sorted({secret_id for secret_id, _ in missing}))
         raise Problem(
-            409, "secret_unavailable", "A referenced secret has no usable version.",
+            422, "secret_unavailable", "A referenced secret has no usable version.",
             errors=[
                 {
                     "code": "SECRET_REVOKED" if secret_id in revoked else "SECRET_MISSING",
@@ -5375,7 +5528,7 @@ async def resolve_pins(conn: Connection, set_id: UUID, document: bytes) -> list[
             await secrets_store.lock_referenced(conn, set_id, sorted({p.secret_id for p in pins}))
             revoked = await secrets_store.revoked_among(conn, set_id, pins)
             if revoked:
-                raise Problem(409, "secret_revoked", "A secret version this revision pins has been revoked.",
+                raise Problem(422, "secret_unavailable", "A secret version this revision pins has been revoked.",
                               errors=[{"code": "SECRET_REVOKED", "pointer": f"/secrets/{p.secret_id}", "message": "revoked"} for p in revoked])
             latest_pins = await secrets_store.pins_of(conn, set_id, latest.generation) if latest is not None else []
             if unchanged(latest, sha, policy, secrets_store.pin_digest(pins), secrets_store.pin_digest(latest_pins)):
@@ -5414,8 +5567,8 @@ git commit -m "feat(control-plane): pin secret versions per revision and treat a
 
 **Files:**
 - Create: `python/control-plane/src/gateway_control/distributor/secret_provider.py`
-- Modify: `python/control-plane/src/gateway_control/store/secrets.py` (`SealedPin`, `sealed_pins`), `store/node_status.py` (`held_reason`), `distributor/plan_cache.py`, `distributor/outbox_consumer.py`, `distributor/server.py`, `distributor/status.py`, `distributor/rollout_monitor.py`, `rollouts.py`, `nodes.py`
-- Modify: `python/control-plane/tests/conftest.py` (`seed_secret`, `publish_document(pins=...)`), `tests/test_rollout_monitor.py`, `tests/test_rollouts.py`, `tests/test_e2a_assumptions.py` (only if spike S3 recorded case 1)
+- Modify: `python/control-plane/src/gateway_control/store/secrets.py` (`SealedPin`, `sealed_pins`), `store/node_status.py` (`held_reason`), `distributor/plan_cache.py`, `distributor/outbox_consumer.py`, `distributor/server.py`, `distributor/identity.py` (`PeerIdentity.tls_version`), `distributor/status.py`, `distributor/rollout_monitor.py`, `rollouts.py`, `nodes.py`
+- Modify: `python/control-plane/tests/conftest.py` (`seed_secret`, `publish_document(pins=...)`, `restore_losing`), `tests/test_rollout_monitor.py`, `tests/test_rollouts.py`, `tests/test_e2a_assumptions.py` (only if spike S3 recorded case 1)
 - Create: `python/control-plane/tests/test_secret_provider.py`
 
 **Interfaces:**
@@ -5427,6 +5580,7 @@ git commit -m "feat(control-plane): pin secret versions per revision and treat a
   - `Distributor.secrets: SecretProvider | None` (set when the `secrets` section exists)
   - a snapshot that pins a revoked version is **not sent**; `node_status.held_reason = 'secret_revoked'`; `GET .../nodes` shows `held_reason`; a log line per revoked pin with `secret_id` and `secret_version`
   - a snapshot that needs the bundle (`secret_bundle` among its required capabilities) on a distributor that has no `secrets` section is **not sent** either: `held_reason = 'secret_provider_missing'`, log line `snapshot_held` with `reason` (without this the node would be sent a document with references and an empty bundle, and NACK it with `SECRET_MISSING`)
+  - a snapshot that carries secret pins is **not sent** on a stream whose negotiated TLS version is not `TLSv1.3`, or is unknown (decision D-D on the distributor side): `PeerIdentity.tls_version` is read from the auth context key `ssl_tls_version` (spike S3 asserts it exists), `held_reason = 'tls_version'`, log line `snapshot_held` with `reason`; revisions without pins are still sent on such a stream
   - the rollout monitor does not promote, and a forced promote answers 409 `secret_revoked`, while the target pins a revoked version
 - A snapshot whose value does not decrypt, or whose decrypted digest differs from its pin, is not sent either: logged `secret_open_failed` with the id and version, and `held_reason = 'secret_unavailable'` (a deployment fault, a wrong or missing key, not a revoked secret; the node list shows it, so the operator does not have to find the log line).
 
@@ -5475,6 +5629,14 @@ def seed_secret(
 
 Its docstring gains: "`pins` are `(secret id, version)` of stored versions the revision pins."
 
+`restore_losing` (the helper that deletes a set's revisions from a generation on) must also delete the pins of those revisions, or the foreign key from `revision_secrets` to `revisions` makes it fail for any revision that has pins. In its `switched` tuple add `("revision_secrets", "revision_secrets_append_only")` (the append-only trigger of migration 0004), and before the `DELETE FROM revisions ...` statement add
+
+```python
+        conn.execute("DELETE FROM revision_secrets WHERE set_id = %s AND generation >= %s", (set_id, from_generation))
+```
+
+(the `secret_versions` rows stay: a restore of an earlier backup would hold them too, and they are what a re-published revision pins again). No existing test pins a secret and restores, so nothing changes for them; a later test that does both relies on this.
+
 - [ ] **Step 2: Write the failing tests**
 
 Create `python/control-plane/tests/test_secret_provider.py`:
@@ -5493,7 +5655,10 @@ import pytest
 from conftest import RunningDistributor, example_document, execute, insert_set, publish_document, register_node, rows, seed_secret
 from fake_node import FakeNode, apply_result
 from fastapi.testclient import TestClient
+from pki import TestCa
 
+from gateway_control.distributor import server as server_module
+from gateway_control.distributor.identity import REQUIRED_TLS_VERSION, peer_identity
 from gateway_control.secret_digest import secrets_sha256
 
 Start = Callable[..., RunningDistributor]
@@ -5612,6 +5777,50 @@ def test_a_distributor_without_a_secrets_section_does_not_send_a_document_that_n
     assert held(database) == [("secret_provider_missing",)]
     publish_document(database, payments, plain(2))
     assert connect_node(start_distributor()).snapshot().revision.generation == 2, "a document without references is still offered"
+
+
+def test_the_peer_identity_reads_the_negotiated_tls_version(test_ca: TestCa) -> None:
+    """Decision D-D, the reader: a stubbed auth context (the key spike S3 asserts on a real stream)."""
+    pem = test_ca.issue_client("tls-node", ["zaaf://node/tls-node"]).cert_file.read_bytes()
+    assert peer_identity({"x509_pem_cert": [pem], "ssl_tls_version": [b"TLSv1.3"]}).tls_version == REQUIRED_TLS_VERSION
+    assert peer_identity({"x509_pem_cert": [pem], "ssl_tls_version": [b"TLSv1.2"]}).tls_version == "TLSv1.2"
+    assert peer_identity({"x509_pem_cert": [pem]}).tls_version is None, "absent: unknown, which the distributor treats as not 1.3"
+    assert peer_identity({"x509_pem_cert": [pem], "ssl_tls_version": [b"\xff"]}).tls_version is None
+    assert peer_identity({"x509_pem_cert": [pem], "ssl_tls_version": [b"TLSv1.3", b"TLSv1.2"]}).tls_version is None
+
+
+def test_a_stream_below_tls_13_is_not_sent_secrets(
+    start: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Decision D-D on the distributor side. A raw TLS client cannot speak the gRPC stream, so the context
+    is stubbed: the identity the stream gets says `TLSv1.2`, as it would for a client capped at 1.2."""
+    from dataclasses import replace
+
+    real = server_module.peer_identity
+    monkeypatch.setattr(server_module, "peer_identity", lambda context: replace(real(context), tls_version="TLSv1.2"))
+    seed_secret(database, payments, "edge-cert", b"fake-cert-pem", kind="tls_certificate")
+    seed_secret(database, payments, "edge-key", b"fake-key-pem")
+    publish_document(database, payments, refs(), pins=PINS)
+    node = connect_node(start())
+    node.no_snapshot(2.0)
+    assert held(database) == [("tls_version",)]
+    publish_document(database, payments, plain(2))
+    assert node.snapshot().revision.generation == 2, "a revision without secrets is still sent on that stream"
+    eventually(lambda: held(database) == [(None,)])
+
+
+def test_an_unknown_tls_version_is_treated_as_below_13(
+    start: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    real = server_module.peer_identity
+    monkeypatch.setattr(server_module, "peer_identity", lambda context: replace(real(context), tls_version=None))
+    seed_secret(database, payments, "edge-cert", b"fake-cert-pem", kind="tls_certificate")
+    seed_secret(database, payments, "edge-key", b"fake-key-pem")
+    publish_document(database, payments, refs(), pins=PINS)
+    connect_node(start()).no_snapshot(2.0)
+    assert held(database) == [("tls_version",)]
 
 
 def test_a_node_can_apply_what_it_was_sent(start: Start, connect_node: Connect, database: str, payments: str) -> None:
@@ -5733,7 +5942,7 @@ async def sealed_pins(conn: Connection, set_id: UUID, generation: int) -> list[S
 ```python
 async def held(conn: Connection, node_id: str, reason: str) -> None:
     """The distributor did not send the node's desired revision, and why (`secret_revoked`,
-    `secret_provider_missing` or `secret_unavailable`, the values the column allows)."""
+    `secret_provider_missing`, `secret_unavailable` or `tls_version`, the values the column allows)."""
     await conn.execute("UPDATE node_status SET held_reason = %s WHERE node_id = %s", (reason, node_id))
 ```
 
@@ -5913,7 +6122,7 @@ class ManagedSecrets:
 
 `distributor/server.py`:
 
-1. Imports: `from gateway_control.distributor.plan_cache import SecretOpenError, SetSnapshot` (extend the existing import), `from gateway_control.distributor.secret_provider import ManagedSecrets, SecretProvider`, `from gateway_control.secret_keys import FileKeyWrap`, `from gateway_control.settings import load_keks` (extend the existing settings import if there is one).
+1. Imports: `from gateway_control.distributor.identity import REQUIRED_TLS_VERSION, IdentityInvalid, PeerIdentity, peer_identity` (extend the existing import, line 28), `from gateway_control.distributor.plan_cache import SecretOpenError, SetSnapshot` (extend the existing import), `from gateway_control.distributor.secret_provider import ManagedSecrets, SecretProvider`, `from gateway_control.secret_keys import FileKeyWrap`, `from gateway_control.settings import load_keks` (extend the existing settings import if there is one).
 2. In `Distributor.__init__`, before `self.consumer = ...`:
 
 ```python
@@ -5928,8 +6137,9 @@ and pass `secrets=self.secrets` as the last argument of `OutboxConsumer(...)`. (
 
 ```python
 async def _held(d: Distributor, session: Session, snapshot: SetSnapshot) -> bool:
-    """True when `snapshot` is not to be sent for a reason about secrets: it pins a revoked version, or it
-    needs the bundle and this distributor has no provider. The node keeps what it runs and
+    """True when `snapshot` is not to be sent for a reason about secrets: it pins a revoked version, it
+    carries secrets on a stream that is not TLS 1.3, or it needs the bundle and this distributor has no
+    provider. The node keeps what it runs and
     `node_status.held_reason` says why. A newer revision (or a rollback) that does not have the problem
     replaces the hold: it is an ordinary offer."""
     if d.secrets is None:
@@ -5947,6 +6157,17 @@ async def _held(d: Distributor, session: Session, snapshot: SetSnapshot) -> bool
         return True
     if not snapshot.pins:
         return False
+    if session.peer.tls_version != REQUIRED_TLS_VERSION:  # also when the version is unknown: fail closed
+        await d.status.held(session, "tls_version")
+        log(
+            "snapshot_held",
+            level="warn",
+            node_id=session.node_id,
+            set_id=session.set_id,
+            snapshot_id=snapshot.snapshot_id,
+            reason="tls_version",
+        )
+        return True
     async with d.db.connection() as conn, conn.transaction():
         revoked = await d.secrets.revoked(conn, snapshot)
     if not revoked:
@@ -6045,21 +6266,36 @@ with `from gateway_control.store import secrets as secrets_store` added to the i
 
 - [ ] **Step 8: The TLS floor of the secret stream (decision D-D)**
 
-Apply the case spike S3 recorded in `docs/evidence/credentials-e2a/spikes.md`:
-
-- **Case 1 (the server refuses a TLS 1.2 client).** No distributor code. Make the spike's assertion permanent: in `tests/test_e2a_assumptions.py`, `test_the_distributor_tls_versions`, add `assert tls12 is None` after the existing `assert tls13 == "TLSv1.3"`, and rename the test to `test_the_distributor_refuses_tls_12`.
-- **Case 2 (the server accepts 1.2 and the auth context names the version).** In `distributor/identity.py` add the constant `TLS_VERSION_KEY = "<the key printed in S3 step 3>"` (use exactly the key the spike printed) and to `PeerIdentity` the field `tls_version: str | None = None`; `peer_identity` sets it from `auth_context.get(TLS_VERSION_KEY)` (first value, decoded as ASCII). In `_held` of `server.py` add, before the revoked check:
+Spike S3 (Task 3) asserts that the auth context of a stream names the negotiated version, so this is the default and no branch is needed. In `distributor/identity.py` add the two constants, the field and the reader, and pass the version to the constructor:
 
 ```python
-    if snapshot.pins and session.peer.tls_version not in ("TLSv1.3", "TLS 1.3"):
-        log("snapshot_held", level="warn", node_id=session.node_id, set_id=session.set_id, snapshot_id=snapshot.snapshot_id, reason="tls_version")
-        return True
+TLS_VERSION_KEY = "ssl_tls_version"  # grpcio's auth-context property for the negotiated version (spike S3)
+REQUIRED_TLS_VERSION = "TLSv1.3"  # decision D-D: a stream that carries secrets runs at 1.3
 ```
 
-  and a test in `test_secret_provider.py` that connects a node whose context is limited to TLS 1.2 (the spike's `_handshake` shows how to build one) and expects no snapshot. If the spike printed no key naming a version, this case does not apply: use case 3.
-- **Case 3 (the server accepts 1.2 and exposes nothing).** No distributor code. The floor is the node's: Task 11 raises the node connector's minimum to TLS 1.3, and only nodes that have `secret_bundle` receive a bundle. `docs/OPERATIONS.md` (Task 19) says that the distributor does not enforce the floor, and the report to the owner lists it (section "Spec conflicts and decisions for the owner").
+```python
+@dataclass(frozen=True)
+class PeerIdentity:
+    node_id: str
+    serial: str  # lower-case hex, no leading zeros (as gatewayd reports it)
+    not_after: datetime  # UTC
+    tls_version: str | None = None  # as grpcio reports it (`TLSv1.3`); None when the context did not say
+```
 
-Write the case that applies into the record (`docs/evidence/credentials-e2a/spikes.md`, line "Consequence for D-D").
+```python
+def _tls_version(auth_context: Mapping[str, Sequence[bytes]]) -> str | None:
+    values = auth_context.get(TLS_VERSION_KEY) or []
+    if len(values) != 1:
+        return None
+    try:
+        return bytes(values[0]).decode("ascii")
+    except UnicodeDecodeError:
+        return None
+```
+
+and the last line of `peer_identity` becomes `return PeerIdentity(node_id, format(cert.serial_number, "x"), cert.not_valid_after_utc, _tls_version(auth_context))`. The check itself is the `tls_version` branch of `_held` (Step 6). grpcio has no minimum-version setting: a TLS 1.2 peer still completes its handshake and receives the revisions that carry no secrets; it does not receive a private key. The tests are in Step 2 (`test_secret_provider.py`: `test_the_peer_identity_reads_the_negotiated_tls_version`, `test_a_stream_below_tls_13_is_not_sent_secrets`); the first real stream test, `test_a_snapshot_carries_the_pinned_values_and_their_digest`, also proves the reader against a real TLS 1.3 stream, since a reader that returned nothing would hold that snapshot.
+
+If spike S3 found that a later grpcio refuses a TLS 1.2 client altogether (case 1), keep this step and add `assert tls12 is None` to `test_the_distributor_tls_versions`, renaming it `test_the_distributor_refuses_tls_12`. If the assertion of spike S3 failed (case 3), this task stops at this step and the owner decides: the floor on the node alone is weaker than D-D. Write the case that applies into the record (`docs/evidence/credentials-e2a/spikes.md`, line "Consequence for D-D").
 
 If spike S1 recorded FAIL (Task 9, "Fallback B"), a changed listener certificate reaches the node as `RESTART_REQUIRED`. That code is permanent (it is not in `TEMPORARY`), so the distributor does not retry it and the rollout monitor halts the rollout under its existing rule; the operator rotates a certificate by restarting each node, which takes the new revision as its first snapshot. Nothing in this task changes for that case; Tasks 18 and 19 describe it.
 
@@ -6417,7 +6653,7 @@ git commit -m "feat(control-plane): add rewrap-secrets to move stored secrets to
 
 **Interfaces:**
 - Consumes: the units of the gateway as they are today (read in this task), the node's `PR_SET_DUMPABLE` call (Task 10), `logs.log`.
-- Produces: `LimitCORE=0` in both gateway units; two example units for the control plane and the distributor with `LimitCORE=0`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`, `ProtectHome=yes` and `ReadOnlyPaths` of the key and certificate directories; `deploy/tests/units-hardening.sh`, which fails when any of the four units lacks one of those lines. The control plane and the distributor are not installed by `deploy/vm/install.sh`, and `deploy/vm/package.sh` does not put them in the release archive; these units are examples a host operator copies from the repository (the runbook says so, Task 19).
+- Produces: `LimitCORE=0` in both gateway units; two example units for the control plane and the distributor with `LimitCORE=0`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`, `ProtectHome=yes` and `ReadOnlyPaths` of the key and certificate directories; `deploy/tests/units-hardening.sh`, which fails when any of the four units lacks one of those lines. The control plane and the distributor are not installed by `deploy/vm/install.sh`, and `deploy/package.sh` does not put them in the release archive; these units are examples a host operator copies from the repository (the runbook says so, Task 19).
   - `gateway_control.harden.clear_dumpable() -> bool`: `prctl(PR_SET_DUMPABLE, 0)` through `ctypes` on Linux, `True` without effect elsewhere, `False` when the call fails (never raises); `cli.main` calls it first for `serve`, `distributor` and `rewrap-secrets` and logs `dumpable_not_cleared` (warn) when it returns `False`. A process that is not dumpable cannot be read through `ptrace` by the same user and leaves no core file, whatever the unit says; the unit's `LimitCORE=0` is the second layer
 
 - [ ] **Step 1: Write the check first**
@@ -6627,6 +6863,8 @@ shellcheck deploy/tests/units-hardening.sh
 deploy/tests/install-managed-dryrun.sh
 python/control-plane/.venv/bin/python -m pytest -q python/control-plane/tests/test_harden.py python/control-plane/tests/test_cli.py python/control-plane/tests/test_logs.py
 ```
+
+The `Package` job runs only the shell script of Step 4. The Python tests run in the control-plane job (they need the virtual environment and, for `test_cli.py`, PostgreSQL); do not add them to `package.yml`.
 
 Expected: `units-hardening: ok`; shellcheck prints nothing; the dry-run test still passes (it copies the units, it does not compare their text). If `shellcheck` is not installed locally, skip that line: the workflow runs it.
 
@@ -6884,8 +7122,7 @@ def test_fallback_b_a_new_certificate_needs_a_restart_of_the_node(
     wait_for(lambda: "RESTART_REQUIRED" in json.dumps(cp.node(set_id, "edge-1")["last_result"]), 20, "the refusal")
     assert served_serial(port, ca) == serial_of(first), "the node keeps serving what it has"
     node.stop()
-    node.start()  # a restarted node takes the newest revision as its first snapshot (if `start()` cannot be
-    # called twice on a stopped node, build the node again with the same arguments)
+    node.start()  # a restarted node takes the newest revision as its first snapshot
     wait_for(lambda: converged(cp, set_id, 2), 30, "the restarted node")
     assert served_serial(port, ca) == serial_of(second)
 
@@ -7088,7 +7325,7 @@ git commit -m "test: run a real node against secret bundles, rotation, a revoked
    - line 319 (restart-required list) and line 389 (the "Restart-required changes" bullet): "TLS certificate or key path" is restart-required only for the file form, and a change between the file form and the reference form is restart-required;
    - line 470 ("Restart-only changes: certificate rotation, ..."): "certificate rotation of listeners that use files".
    If spike S1 recorded FAIL (Fallback B), none of these lines changes except that the reference form is also restart-required, and the runbook says "rotate a listener certificate by restarting each node: the restarted node takes the newest revision as its first snapshot; the distributor's publish of the new version is NACKed `RESTART_REQUIRED` and the rollout halts, which is expected".
-5. Process hardening: a node that has cleared its dumpable flag (Task 10) has `/proc/self/fd` owned by root on Linux, so `process_open_fds` (read at scrape time) may be absent from its metrics; add this sentence to the `process_open_fds` row of the metrics table (line 81) and to line 460.
+5. Process hardening: the metrics rows (line 81, line 460) stay as they are. The test of Task 10 (`harden::tests`) asserts on Linux that a node that has cleared its dumpable flag can still read `/proc/self/fd`, which is all `process_open_fds` needs. Only if that test fails on the Linux runner, add to the `process_open_fds` row and to line 460: "a node that has cleared its dumpable flag may not report this gauge".
 6. In "Known limitations" add:
 
 ```markdown
@@ -7107,7 +7344,7 @@ Prerequisites: the `secrets` section of the control-plane configuration (a key-e
 - **Store a certificate and key.** As an admin, `POST $API/deployment-sets/$SET/secrets` with `{"id":"edge-cert","kind":"tls_certificate","value":"<PEM text>"}` and the same for `edge-key` with kind `tls_private_key`. The answer lists the versions and the first 8 hex digits of each value's SHA-256, never the value. `kind` is checked (the PEM must parse; a key must not be encrypted). Limits: 1 MiB (1,048,576 bytes) per value, 256 secrets per set, 100 versions per secret, 64 secrets and 3 MiB in total per revision (the node's limits: a publish over them answers 422 `secrets_too_large`); `GET .../secrets` lists the newest 20 versions of each secret and a `versions_total`.
 - **Use them.** In the draft, set the listener's `tls` to `{"certificate_ref":"edge-cert","private_key_ref":"edge-key"}`. Publish as usual: the revision pins the highest version of each referenced secret that is neither retired nor revoked, and a publish whose only change is a newer version is a new generation (the answer's `generation` rises and the document hash stays).
 - **Rotate a certificate.** Add a version (`POST .../secrets/edge-cert/versions`, then the key), publish the same document again. Nodes apply it without a restart and answer ACK; `GET .../nodes` shows the new generation. A rollout with canary nodes soaks it like any other change.
-- **Revoke.** `POST .../secrets/edge-key/versions/1/revoke`. The distributor then does not send a revision that pins that version: each affected node stays on what it runs and `GET .../nodes` shows `held_reason: "secret_revoked"`; a rollout whose target pins it is not promoted (a forced promote answers 409 `secret_revoked`), and a rollback to a revision that pins it answers 409 `secret_revoked`. Publish a revision with a newer version to move the nodes on. Revoking does not stop a node that already serves the old key, and a TLS session that resumed with it keeps it until the session ends: after a leak, publish a revision with a new version and restart each node (a restarted node starts with no sessions and takes the newest revision as its first snapshot). A publish that references a secret whose every usable version is revoked answers 409 `secret_unavailable` with `SECRET_REVOKED` at the reference; one with no such secret or only retired versions gets `SECRET_MISSING`. `held_reason` can also be `secret_provider_missing` (the distributor has no `secrets` section) or `secret_unavailable` (a stored value does not open: a wrong or missing key file).
+- **Revoke.** `POST .../secrets/edge-key/versions/1/revoke`. The distributor then does not send a revision that pins that version: each affected node stays on what it runs and `GET .../nodes` shows `held_reason: "secret_revoked"`; a rollout whose target pins it is not promoted (a forced promote answers 409 `secret_revoked`), and a rollback to a revision that pins it answers 422 `secret_unavailable` with `SECRET_REVOKED` at `/secrets/<id>`. Publish a revision with a newer version to move the nodes on. Revoking does not stop a node that already serves the old key, and a TLS session that resumed with it keeps it until the session ends: after a leak, publish a revision with a new version and restart each node (a restarted node starts with no sessions and takes the newest revision as its first snapshot). A publish that references a secret whose every usable version is revoked answers 422 `secret_unavailable` with `SECRET_REVOKED` at the reference; one with no such secret or only retired versions gets `SECRET_MISSING`. `held_reason` can also be `secret_provider_missing` (the distributor has no `secrets` section), `secret_unavailable` (a stored value does not open: a wrong or missing key file) or `tls_version` (the node's stream is not TLS 1.3: upgrade the node, or its build is older than this release; revisions without secrets are still sent to it).
 - **Retire** (`.../retire`) only stops new publishes from pinning a version; revisions that already pin it still send it. Retiring the newest version makes the next publish pin the next older version that is neither retired nor revoked, so retire an old version, not the current one.
 - **Rotate the key-encryption key.**
   1. Create a new 32-byte key file (mode 0600, owned by the control-plane user), kept apart from database backups.
@@ -7122,7 +7359,7 @@ Prerequisites: the `secrets` section of the control-plane configuration (a key-e
 
 - [ ] **Step 3: `python/control-plane/README.md`**
 
-Add a section "## Secrets (E2a)" after "## Rollback" with: the `secrets` configuration object (example above), the six endpoints with their roles (all admin) and status codes (201 create and add version, 200 list, retire, revoke, 204 delete, 409 `secret_exists`, `secret_in_use` on delete of a pinned secret, 422 `secret_invalid`, 503 `secrets_not_configured`), the 409 `secret_unavailable` (publish; `SECRET_REVOKED` or `SECRET_MISSING` per reference), `secret_limit` and `secret_revoked` (publish of a rollback, forced promote) problems, the 422 `secret_too_large` and `secrets_too_large` problems, the audit actions `secret.create`, `secret.version`, `secret.retire`, `secret.revoke`, `secret.delete`, `secret.pin` and the `held_reason` field of the nodes view. Use the same wording as the endpoints of Task 13.
+Add a section "## Secrets (E2a)" after "## Rollback" with: the `secrets` configuration object (example above), the six endpoints with their roles (all admin) and status codes (201 create and add version, 200 list, retire, revoke, 204 delete, 409 `secret_exists`, `secret_in_use` on delete of a pinned secret, 422 `secret_invalid`, 503 `secrets_not_configured`), the 422 `secret_unavailable` (publish and rollback; `SECRET_REVOKED` or `SECRET_MISSING` per reference), the 409 `secret_limit` and `secret_revoked` (forced promote of a rollout whose target pins a revoked version) problems, the 422 `secret_too_large` and `secrets_too_large` problems, the audit actions `secret.create`, `secret.version`, `secret.retire`, `secret.revoke`, `secret.delete`, `secret.pin` and the `held_reason` field of the nodes view. Use the same wording as the endpoints of Task 13.
 
 - [ ] **Step 4: `README.md`**
 
@@ -7161,7 +7398,7 @@ Names added by this slice (for the release notes):
 | Configuration | `tls.certificate_ref`, `tls.private_key_ref` |
 | Control-plane configuration | `secrets.keks`, `secrets.active` |
 | Command | `gateway-control rewrap-secrets` |
-| API | `/deployment-sets/{id}/secrets...`, `held_reason` in the nodes view (`secret_revoked`, `secret_provider_missing`, `secret_unavailable`), problems `secret_unavailable`, `secret_revoked`, `secrets_not_configured`, `secret_limit`, `secret_too_large`, `secrets_too_large` |
+| API | `/deployment-sets/{id}/secrets...`, `held_reason` in the nodes view (`secret_revoked`, `secret_provider_missing`, `secret_unavailable`, `tls_version`), problems `secret_unavailable`, `secret_revoked`, `secrets_not_configured`, `secret_limit`, `secret_too_large`, `secrets_too_large` |
 | Process | `gateway_control.harden` (dumpable flag of the Python processes), `harden_failed` (node) and `dumpable_not_cleared` (control plane) log events |
 
 The results column is filled in by the person who runs the checks, with the date and the commit.
@@ -7230,6 +7467,7 @@ Depends on: E2a and E2b1. Meets K1a as the spec's "where E2b2 and K1a meet" says
 
 Depends on: E2a and E2b1.
 
+0. **Hard prerequisite, before any `client_secret` is used:** the digest of a secret value is a plain SHA-256 in the node's bundle contract (`SecretMaterial.sha256`, `secrets_sha256`, the K1 ledger) and in `secret_versions.sha256`, so a person who can read the database can test guesses against a low-entropy client secret offline. E2a limits the exposure (a `client_secret` of at least 16 bytes, no digest prefix in the API) but does not remove it. E2c decides, with the owner, one of: send a keyed digest for this kind (the key is held by the control plane and the node and is part of the wire contract, so K1 follows it), keep the plain digest and require the entropy of a generated secret (a documented minimum and a generator in the console), or leave the digest out of the database for this kind. No E2c task uses the kind until that is recorded.
 1. Spike: the async I/O step in the request path of `gateway-runtime` (what Pingora allows between route match and upstream).
 2. JWT `token_profile` and `required_claims`.
 3. `introspection` policy, miss limiter, client secret from a secret reference; capability `introspection`.
@@ -7263,14 +7501,17 @@ This plan was written by reading the repository at the commit named in the heade
 
 - the three tests of spike S1 (Task 1) and the certificate cell of Task 9 without `stage`: `LeafMaterial::from_pems` with the file wording and the reference wording, the two-certificate chain served whole, a TLS 1.2 client, the redaction of `Debug`, and the swap between two handshakes: 9 tests pass, clippy clean. This run found two defects of the first version, both fixed in the text: a TLS 1.3 test client that closed the pipe before the server had finished (the server's handshake failed with a broken pipe), and a deprecated OpenSSL call that `-D warnings` refuses;
 - the two tests of `secret_pins.rs` (Task 10), against stand-in types for `SecretBundle` and `ApplyFailure`;
-- `harden.py` and its tests (Task 17; the Linux-only test was skipped on macOS) and the key-file reader of Task 12 with its checks (modes, owner, size, symbolic link, directory).
+- `harden.py` and its tests (Task 17; the Linux-only test was skipped on macOS) and the key-file reader of Task 12 with its checks (modes, owner, size, symbolic link, directory, and a named pipe at the path, which no longer blocks the open);
+- `secret.rs` of Task 5 as a standalone crate (5 tests, clippy clean; the test of the drop counter fails when the call to `wipe` in `Drop` is removed);
+- migration `0004_secrets.sql` of Task 12 applied to a PostgreSQL database after `0001` to `0003` (it applies; the `held_reason` check accepts `tls_version` and refuses another value);
+- the reader of the negotiated TLS version (`PeerIdentity.tls_version`, Task 15 Step 8) against stubbed contexts, and a real grpcio 1.85.4 server with mutual TLS, whose auth context holds `ssl_tls_version` = `TLSv1.3` for a TLS 1.3 stream.
 
 Not compiled or run: everything else, including `ListenerCerts::stage`, the reloader and `serve.rs` changes, `harden.rs` on Linux (it is `cfg(target_os = "linux")`), the migration, the control-plane endpoints, the distributor and the end-to-end tests.
 
 - **Every other code block is unexecuted.** Names, signatures and file paths were read from the sources and checked with `grep`; a test or an implementation can still fail on the first run. The tasks say what to do then: stop at the first failing step and fix the plan's assumption, not the test.
 - **The certificate callback in the real tree.** Spike S1 is the test that decides between the callback-based cell and Fallback B; it passed in the scratch copy, and it must be run in the repository (Task 1 Step 2) before Task 9 starts.
-- **The distributor's TLS floor.** Whether grpcio refuses a TLS 1.2 client, or exposes the negotiated version in the auth context, was not tested. Spike S3 decides which of three outcomes of decision D-D applies.
-- **`zeroize`** is not in `Cargo.lock` and could not be fetched offline; the in-tree `wipe` helper is the default, and its effect on the optimiser is checked only by a test that cannot prove the absence of a retained copy.
+- **The distributor's TLS floor.** The pinned grpcio (1.85.4) was run with mutual TLS on macOS, by the re-review and again by the author: the server accepts a TLS 1.2 client, and `auth_context()` holds `ssl_tls_version` with `TLSv1.3` (or `TLSv1.2` for a client capped at 1.2). The plan therefore enforces D-D on the distributor by that key (Task 15 Step 8) and makes it an assertion of spike S3 (Task 3), to be run in the repository's own distributor and on Linux. The stubbed-stream tests and the real-stream test of Task 15 are not run.
+- **`zeroize`** is not in `Cargo.lock` and could not be fetched offline; the in-tree `wipe` helper is the default. That dropping a `Secret` or a bundle calls `wipe` over the whole value is tested with a counter inside `wipe` (Task 5); that the optimiser keeps the volatile writes, and that no other copy exists, cannot be proved by a test.
 - **`prost-build`'s `skip_debug`** and the regeneration of both proto trees were not run; spike S2 does it on copies.
 - **The console contract regeneration** (`pnpm gen:types`, `pnpm gen:validator`) was not run; its output is not known.
 - **`gatewayd check`'s JSON** (the `warnings` array of Task 7) was designed from the existing output; the console server's reading of it was not checked and a console test may need the new field.
@@ -7288,37 +7529,36 @@ The defaults of the table "Decisions this plan takes by default" are decisions o
 | OD1 | The spec puts `Secret` and `SecretBundle` in `gateway-distribution`; `gateway-runtime` cannot depend on that crate and both need the type | Put them in `gateway-config` (P1). Recommended: accept; the alternative is a new crate for one file |
 | OD2 | The empty-bundle digest wording in the spec is ambiguous | `secrets_sha256` is empty exactly when the bundle is empty (P3). Recommended: accept |
 | OD3 | `SECRET_MISSING`, `SECRET_UNREFERENCED` need the parsed document, so they cannot run in `envelope::verify` | They run at apply time on the node (P4); the NACK carries the same codes at the reference's own pointer and `/secrets/<id>`, not the spec's `/secrets/<i>`. Recommended: accept |
-| OD4 | Spec 9.1 says private keys must be references in managed mode, 9.4 and conflict C-5 keep file paths | File paths stay allowed (P6): nothing that works today is rejected, and a node that must restart without the control plane needs files. Recommended: accept; revisit when a node-local encrypted store exists |
+| OD4 | Spec 9.1 says private keys must be references in managed mode, 9.4 and conflict C-5 keep file paths | File paths stay allowed (P6): nothing that works today is rejected, and a node that must restart without the control plane needs files. A managed node logs the warning `TLS_KEY_FILE_IN_MANAGED_MODE` at `/spec/listeners/<i>/tls/private_key_file` when it applies a snapshot with such a listener (Task 8), so the weaker option is visible in the log. Recommended: accept; revisit when a node-local encrypted store exists |
 | OD5 | A node that restarts during a control-plane outage cannot serve a listener that uses references (no secret persistence on nodes; its cached snapshot waits as `SECRET_MISSING`) | Accepted by the spec's "no persistence"; documented in OPERATIONS. Recommended: accept, and tell operators to use files for listeners that must survive an outage |
 | OD6 | TLS session resumption skips the certificate callback: a resumed session keeps the old certificate until it ends | Accept and document. Recommended: accept; a leaked key is answered by publishing a new version and restarting each node (revoking alone does not end a running session; the runbook says so) |
-| OD7 | The minimum TLS version of the control stream becomes 1.3 on the node (D-D); whether the distributor can enforce it depends on grpcio | Node-side floor always; distributor-side only if spike S3 shows it can. If S3 shows the distributor cannot enforce it (the likely outcome, case 3 of Task 15), the floor is the node's alone, which is weaker than the spec's D-D asks for and is stated in OPERATIONS. Recommended: accept; upgrade order is control plane first |
+| OD7 | The minimum TLS version of the control stream is TLS 1.3 on both sides (D-D, owner-approved) | Node: the connector's minimum is TLS 1.3 (Task 11). Distributor: grpcio has no minimum-version setting, so the server still completes a TLS 1.2 handshake; the distributor reads the negotiated version from the auth context key `ssl_tls_version` (asserted by spike S3 on the pinned grpcio) and does not send a snapshot with secret pins on a stream that is not `TLSv1.3`, nor on one whose version is unknown; `/nodes` shows `held_reason: tls_version`. A TLS 1.2 peer therefore never receives a private key, and still receives revisions without secrets. Recommended: accept, upgrade order control plane first. The plan stops and asks the owner only if the S3 assertion fails on a later grpcio (a node-only floor would be weaker than D-D) |
 | OD8 | `zeroize` is not available offline | An in-tree volatile wipe (P2). Recommended: accept for E2a; adopting `zeroize` is one dependency review later |
 | OD9 | `secret_bundle` is not one of the 19 standalone capability names | Separate managed-only constant (P5). Recommended: accept |
-| OD10 | Hold-back semantics for a revoked version | Not sent, node stays on what it runs, `held_reason` (`secret_revoked`; also `secret_provider_missing` and `secret_unavailable` for a distributor without keys or a value that does not open), no promotion, rollback refused (P12). Recommended: accept; an automatic rollback is not done because it would change what is served without a person |
+| OD10 | Hold-back semantics for a revoked version | Not sent, node stays on what it runs, `held_reason` (`secret_revoked`; also `secret_provider_missing` and `secret_unavailable` for a distributor without keys or a value that does not open, and `tls_version` for a stream below TLS 1.3), no promotion, rollback refused (P12). Recommended: accept; an automatic rollback is not done because it would change what is served without a person |
 | OD11 | Publish pinning rule | Highest version that is neither retired nor revoked, taken under a shared lock on the secret rows so a concurrent revoke cannot slip in; a rollback re-pins the source revision's versions and refuses a revoked one. Two hazards stay with the operator: retiring a version does not stop a revision that pins it from being sent, and a certificate and key whose newest versions were added at different times can be pinned as a mismatched pair (the node refuses it with `TLS_INVALID`, which is permanent, so the rollout halts); add both versions before publishing. A publish-time check that the pinned certificate matches the pinned key needs the distributor's key and is left to E2b/E2c. Recommended: accept |
 | OD12 | Two existing integration tests change their expected NACK code from `SECRETS_UNSUPPORTED` to `SECRET_UNREFERENCED` (P15) | Recommended: accept; the old code is still covered by a unit test of a node without the capability |
 | OD13 | No arm64 PostgreSQL job (P14) | Recommended: accept; the arm64 node-side tests are the part that depends on the architecture |
-| OD14 | Secret value API format: a JSON string holding PEM text, at most 1 MiB, kinds `tls_private_key`, `tls_certificate`, `ca_bundle`, `client_secret` | Recommended: accept; binary secrets are not needed before E2c |
-| OD15 | Deleting a pinned secret is refused (409 `secret_in_use`); deleting an unpinned one removes its versions | Because pins are append-only and point at the versions with a restricting key, a secret that any revision ever pinned can never be deleted, and there is no purge job; a leaked key is revoked, not deleted. The same fact is what keeps a node from ever seeing an id and version reused with other content (Task 13). Recommended: accept; a purge of pins of revisions older than the retention window is a separate decision |
-| OD16 | The control-plane and distributor units are examples, not installed by `install.sh` and not packaged by `deploy/vm/package.sh` | Recommended: accept; an installer for the control plane is a separate task |
+| OD14 | Secret value API format: a JSON string holding PEM text, at most 1 MiB, kinds `tls_private_key`, `tls_certificate`, `ca_bundle`, `client_secret` | The kind `client_secret` is stored and sent but nothing consumes it before E2c; its value must be at least 16 bytes and the listing shows no digest prefix for it, because the stored digest is a plain SHA-256 (the node's contract and the K1 ledger's) and a database reader could use it to confirm a guess of a short secret. A keyed digest cannot be added without changing that contract: E2c must decide it before it uses the kind (hard prerequisite in the E2c outline). Recommended: accept; binary secrets are not needed before E2c |
+| OD15 | Deleting a pinned secret is refused (409 `secret_in_use`); deleting an unpinned one removes its versions | Because pins are append-only and point at the versions with a restricting key, a secret that any revision ever pinned can never be deleted, and there is no purge job; a leaked key is revoked, not deleted. The same fact is what keeps a node from ever seeing an id and version reused with other content (Task 13). The ciphertext (and the wrapped data key) of a revoked version therefore stays in the database, and in every backup, for ever; spec 9.6 expects ciphertext to be purged after a retention time. Recommended: accept for E2a, and record a follow-up: a later step "erase value" that clears `ciphertext` and `wrapped_key` of versions that are revoked (or retired and unpinned by every retained revision) after the retention window, keeping the row and its digest, which is all the node-reuse rule needs; it needs a controlled exception in the immutability trigger and a CHECK that allows the cleared form. A purge of pins of old revisions is a separate decision |
+| OD16 | The control-plane and distributor units are examples, not installed by `install.sh` and not packaged by `deploy/package.sh` | Recommended: accept; an installer for the control plane is a separate task |
 | OD17 | The repository has no dependency-baseline file | Nothing to compare; `Cargo.lock` is reviewed by hand in Task 2. Recommended: add the baseline as its own change before E2b2 |
 | OD18 | The spec asks for a shared required-capabilities vector read by Rust and Python | Not created in E2a (P18): one rule exists. Recommended: accept; E2b1 creates it with its second rule |
-| OD19 | A publish whose referenced secret has only revoked versions: which code and status | `SECRET_REVOKED` per reference, in the same 409 `secret_unavailable` as `SECRET_MISSING` (a refusal of the publisher's request in the same family as `not_validated` and `no_changes`). Alternative: 422 because the request is wrong in itself. Recommended: keep 409; **needs the owner only if the console wants 422** |
+| OD19 | A publish or rollback that pins a secret with only revoked versions: which code and status | Spec 9.6 says 422 at the publish preflight and the same code for a rollback, and the plan follows it: 422 `secret_unavailable` with one error per reference, `SECRET_REVOKED` or `SECRET_MISSING`, the same body for publish and rollback (the family of `revision_invalid`, 422). A forced promote of a rollout whose target pins a revoked version stays 409 `secret_revoked`, because it is a state conflict of the rollout, not a problem of the request. Recommended: accept; no owner action |
 | OD20 | The dumpable flag in the Python processes (spec D-I asks for it, the default plan of the first draft did not build it) | Built (P20): `harden.py`, one call in `cli.main`. Recommended: accept; alternative is to rely on `LimitCORE=0` alone and say so. Resolved by the plan, no owner action needed unless the alternative is wanted |
 | OD21 | Limits the spec does not state: 256 secrets per set, 100 versions per secret, listing of the newest 20 versions (P19) | Recommended: accept; they bound the table and the response, and a set that needs more is a design discussion. **Needs the owner if a larger set is expected** |
 
 ## Review findings not applied
 
-The review of the first version of this plan raised the findings below as Minor and they were not applied; every Blocker and Important finding was. Each has its reason.
+This section lists every Minor finding of the three reviews (A, B and the re-review, R) that is still not applied, or only in part; every Blocker and Important finding was applied. Each has its reason.
 
 | Review | Finding | Why it was not applied |
 |---|---|---|
-| A-M2 | Wipe-on-drop of `Secret` is not observed by a test | A test would need a hook into the allocator or a pointer read after drop; the property is shown by construction and by the test of the free function, and the limit is already in "What this plan could not verify" |
 | A-M5 | `register` runs inside `prepare_first` before later steps that can fail | Moving the registration after the whole first generation is prepared changes the shape of `serve::prepare_first`; a failed first attempt leaves one parsed key of a snapshot that never served in a process that is exiting or retrying, and the next attempt replaces it |
 | A-M7 | The K1 design file is absent and `Mode` has no Kubernetes variant | The K1 file belongs to the K1 work; K1 decides whether it adds a third variant, and Task 8's `Mode` is an enum a variant can be added to without touching any caller that matches with a wildcard |
 | A-M9 (part) | S3 test should set ALPN `h2` | The spike S3 handshake exists to read the TLS version and the auth context; ALPN is covered end to end in Task 18 against a listener built with a certificate callback |
 | B-M3 | Trigger on `secret_versions`: dedicated function for the rewrap path | The trigger allows exactly the key wrapping, `retired_at`, `revoked_at` and `revoked_by` to change, on purpose, and Task 12's migration test already shows that a plain `UPDATE` of `ciphertext` or `sha256` fails |
-| B-M5 | Unsalted `sha256` of a low-entropy `client_secret` is stored | The digest is the contract with the node (`SECRET_DIGEST_MISMATCH`) and with the K1 ledger; a minimum length for `client_secret` is E2c's decision, where that kind is first used, and the risk is recorded here |
+| B-M5 (part) | Unsalted `sha256` of a low-entropy `client_secret` is stored | Applied in E2a: a `client_secret` of at least 16 bytes, no digest prefix in the API (OD14). Not applied: a salted or keyed digest, because the digest is the wire contract with the node (`SECRET_DIGEST_MISMATCH`) and the K1 ledger and no consumer exists before E2c; the E2c outline carries the decision as a hard prerequisite |
 | B-M7 | Publish does not check the kind of the secret a reference names, or that certificate and key belong together | A kind check needs a new publish error code and a decision of its own; the pair hazard is stated under OD11 and the node refuses a mismatch with `TLS_INVALID` before anything is served |
 | B-M9 | `check_form` accepts extra PEM blocks | A key file with trailing certificates is a form some operators use; the node's own chain check is the authority, and a test either way would be a policy decision |
 | B-M10 | Test that `secret.create` details hold nothing but allow-listed keys | `audit.DETAIL_KEYS` is an allow-list of the keys a detail may have, and the test of the audit rows already searches the details for PEM text |
@@ -7327,6 +7567,7 @@ The review of the first version of this plan raised the findings below as Minor 
 | B-M16 | `logs.FIELDS` additions in the same task as their first use | The fields are added in Task 13 and first used in Task 15, which land in the same slice with no merge between them; nothing fails in between |
 | B-M19 | `systemd-analyze verify` in `units-hardening.sh` | The example units name binaries and directories that do not exist on a CI runner, so the tool reports errors that are not defects; the script checks the hardening lines, which is its purpose |
 | B-M20 | The canary scan omits `gatewayd explain`, `gatewayd check` output and admin-socket replies | Those commands read a configuration document, which holds secret ids and never a value; the node's secrets exist only in the managed process, which Task 18 scans through its log, status, metrics and cache |
+| R-M8 | Retiring the newest version silently makes the next publish pin an older one | The runbook line of Task 19 says so, which is enough for E2a; a warning at retire time needs a rule of its own (which versions count as "in use") |
 
 ## Self-review
 
