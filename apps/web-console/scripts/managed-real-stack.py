@@ -53,6 +53,8 @@ CONTROL_PORT = 8197
 IDP: FakeIdp | None = None
 STACK: object | None = None
 NODES: list = []
+# The control server runs a thread per request: two /fleet calls at once must not both change the list of nodes.
+NODES_LOCK = threading.Lock()
 # The two generations of `payments` and the scratch sets use variants 1 and 2; these start well above.
 VARIANTS = itertools.count(50)
 
@@ -92,7 +94,9 @@ class Control(BaseHTTPRequestHandler):
             for key, value in body.items():
                 setattr(IDP, key, value)
             return self.reply(204)
-        if self.path == "/fleet" and STACK is not None:
+        if self.path == "/fleet":
+            if STACK is None:
+                return self.reply(503, {"error": "the stack is not up yet"})
             try:
                 answer = fleet(STACK, body)
             except (KeyError, TypeError, ValueError, AssertionError) as error:
@@ -110,10 +114,23 @@ def set_id_of(stack, name: str) -> str:
     raise ValueError(f"no deployment set named {name}")
 
 
-def stop_nodes() -> None:
-    for node in NODES:
-        node.stop() if isinstance(node, RealNode) else node.close()
-    NODES.clear()
+def keep_node(node: object) -> None:
+    with NODES_LOCK:
+        NODES.append(node)
+
+
+def stop_nodes() -> list[str]:
+    """Stops every node, one failing to stop does not leave the others running; answers what went wrong, by node."""
+    with NODES_LOCK:
+        nodes = list(NODES)
+        NODES.clear()
+    problems = []
+    for node in nodes:
+        try:
+            node.stop() if isinstance(node, RealNode) else node.close()
+        except Exception as error:  # noqa: BLE001
+            problems.append(f"{type(node).__name__}: {type(error).__name__}: {error}")
+    return problems
 
 
 def fleet(stack, body: dict) -> dict:
@@ -122,7 +139,8 @@ def fleet(stack, body: dict) -> dict:
         name, set_id = stack.fresh_set()
         return {"name": name, "id": set_id}
     if action == "reset_nodes":
-        stop_nodes()
+        problems = stop_nodes()
+        assert not problems, "some nodes did not stop cleanly: " + "; ".join(problems)
         return {}
     name = body["set"]
     if not isinstance(name, str):
@@ -143,7 +161,7 @@ def fleet(stack, body: dict) -> dict:
         node_id = f"nack-{name}"
         register_node(stack, node_id, set_id, canary=True)
         node = scripted_node(stack, node_id)
-        NODES.append(node)
+        keep_node(node)
         published = stack.publish(variant(n), 0, 0, set_id=set_id)
         assert published.status_code == 201, published.text
         rollout_id = published.json()["rollout"]["id"]
@@ -157,8 +175,9 @@ def fleet(stack, body: dict) -> dict:
                              headers={"If-Match": policy.headers["ETag"]})
         assert changed.status_code == 200, changed.text
         register_node(stack, f"real-{name}", set_id, canary=True)
+        # A node that fails while starting stops its own process before the error reaches here (RealNode.__init__), so there is nothing to keep then.
         node = RealNode(stack, f"real-{name}")
-        NODES.append(node)
+        keep_node(node)
         published = stack.publish(node_document(node, n), 0, 0, set_id=set_id)
         assert published.status_code == 201, published.text
         return {"rollout_id": published.json()["rollout"]["id"], "generation": published.json()["generation"]}
@@ -203,7 +222,8 @@ def main() -> int:
                 console.wait(timeout=8)
             except subprocess.TimeoutExpired:
                 console.kill()
-        stop_nodes()
+        for problem in stop_nodes():
+            print(f"managed-real-stack: {problem}", file=sys.stderr)
         control.shutdown()
         IDP.stop()
         shutil.rmtree(work, ignore_errors=True)

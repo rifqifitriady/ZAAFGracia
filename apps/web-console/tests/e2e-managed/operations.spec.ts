@@ -11,6 +11,22 @@ async function api(page: Page, method: 'GET', path: string) {
 
 const setIdOf = async (page: Page, name: string) =>
   ((await api(page, 'GET', '/api/managed/sets')).body.items as { id: string; name: string }[]).find((item) => item.name === name)!.id;
+/** A write sent straight to the console's API with the signed-in session, the way a script of that person would send it. */
+async function send(page: Page, method: 'POST', path: string, ifMatch: string, data: unknown) {
+  const session = (await (await page.request.get('/api/auth/session')).json()) as { csrf_token: string };
+  const response = await page.request.fetch(path, {
+    method,
+    headers: { origin: new URL(page.url()).origin, 'x-zaaf-console': '1', 'x-csrf-token': session.csrf_token, 'content-type': 'application/json', 'if-match': ifMatch },
+    data,
+  });
+  return { status: response.status(), body: (await response.json()) as { code?: string; required_role?: string } };
+}
+
+/** The rollout as the control plane reports it, with the version a write has to quote. */
+async function rolloutOf(page: Page, setId: string, id: string) {
+  const response = await page.request.get(`/api/managed/sets/${setId}/rollouts/${id}`);
+  return { etag: response.headers()['etag']!, body: (await response.json()) as { state: string; halted_by: string | null; promoted_by: string | null; halt_reason: { code: string }[] } };
+}
 const rolloutPage = (set: string, id: string) => `/sets/${set}/configuration/rollouts/${id}`;
 const typed = (page: Page) => page.getByLabel(/Type the deployment set name, scratch-\d+, to confirm/);
 
@@ -58,8 +74,16 @@ test('a publisher halts an open canary rollout; the control plane records who, a
   // The page reads the halted rollout back from the control plane: the reason is the manual halt, and "Halted by" names the publisher.
   await expect(page.getByRole('listitem').filter({ hasText: 'Halted by a publisher' })).toBeVisible();
   await expect(page.getByRole('term').filter({ hasText: 'Halted by' }).locator('xpath=following-sibling::*[1]')).toHaveText('pub');
-  const audit = await api(page, 'GET', `/api/managed/audit?set_id=${await setIdOf(page, name)}&action=rollout.halt`);
+  const setId = await setIdOf(page, name);
+  const halted = await rolloutOf(page, setId, id);
+  expect(halted.body).toMatchObject({ state: 'halted', halted_by: 'pub', promoted_by: null });
+  expect(halted.body.halt_reason.map((reason) => reason.code)).toEqual(['MANUAL_HALT']);
+  const audit = await api(page, 'GET', `/api/managed/audit?set_id=${setId}&action=rollout.halt`);
   expect(audit.body.items[0]).toMatchObject({ actor: 'pub', result: 'ok' });
+  // A publisher who sends the promotion anyway is refused by the control plane, and the rollout stays halted.
+  const refused = await send(page, 'POST', `/api/managed/sets/${setId}/rollouts/${id}/promote`, halted.etag, {});
+  expect(refused).toMatchObject({ status: 403, body: { required_role: 'admin' } });
+  expect((await rolloutOf(page, setId, id)).body).toMatchObject({ state: 'halted', promoted_by: null });
   await expectNoAxeViolations(page);
 });
 
@@ -74,6 +98,7 @@ test('the role matrix on an open rollout: what each role can press, with the con
   };
   for (const [user, can] of Object.entries(expected)) {
     await signIn(page, user, rolloutPage(name, id));
+    const setId = await setIdOf(page, name);
     // The control plane's own answer about the role on this set, which the buttons must follow.
     const me = await api(page, 'GET', '/api/managed/me');
     expect((me.body.set_roles as { name: string; role: string }[]).find((entry) => entry.name === name)?.role).toBe(can.role);
@@ -82,6 +107,15 @@ test('the role matrix on an open rollout: what each role can press, with the con
       if (allowed) await expect(control).not.toHaveAttribute('aria-disabled', 'true');
       else await expect(control).toHaveAttribute('aria-disabled', 'true');
     }
+    // What the page disables, the control plane refuses when it is sent anyway, and the rollout stays open. (What each role may do is
+    // not sent here, because it would change the rollout for the next role: the halt and the forced promotion are carried out in the first two tests.)
+    const { etag } = await rolloutOf(page, setId, id);
+    for (const [action, allowed, required] of [['halt', can.halt, 'publisher'], ['promote', can.promote, 'admin']] as const) {
+      if (allowed) continue;
+      const refused = await send(page, 'POST', `/api/managed/sets/${setId}/rollouts/${id}/${action}`, etag, {});
+      expect(refused, `${user} sent ${action}`).toMatchObject({ status: 403, body: { required_role: required } });
+    }
+    expect((await rolloutOf(page, setId, id)).body).toMatchObject({ state: 'canary', halted_by: null, promoted_by: null });
     await expectNoAxeViolations(page);
   }
 });
@@ -90,7 +124,7 @@ test('an administrator rolls back to generation 1 with "replace the draft": the 
   const { name } = (await fleet({ action: 'fresh_set' })) as { name: string };
   await fleet({ action: 'publish_twice', set: name });
   await signIn(page, 'adm', `/sets/${name}/configuration/revisions`);
-  await page.getByRole('button', { name: 'Roll back to this revision: generation 1' }).click();
+  await page.getByRole('button', { name: /^Roll back to (this revision: )?generation 1$/ }).click();
   const dialog = page.getByRole('alertdialog', { name: 'Roll back to generation 1?' });
   await expect(dialog.getByText('This publishes a new generation 3 with the content of generation 1')).toBeVisible();
   await dialog.getByRole('checkbox', { name: 'Replace the draft with this revision' }).check();
@@ -98,8 +132,15 @@ test('an administrator rolls back to generation 1 with "replace the draft": the 
   await dialog.getByRole('button', { name: 'Roll back', exact: true }).click();
   await expect(dialog.getByRole('heading', { name: 'Rolled back' })).toBeVisible();
   await expect(dialog.getByText('The draft was replaced by this revision.')).toBeVisible();
-  const revisions = await api(page, 'GET', `/api/managed/sets/${await setIdOf(page, name)}/revisions`);
+  const setId = await setIdOf(page, name);
+  const revisions = await api(page, 'GET', `/api/managed/sets/${setId}/revisions`);
   expect(revisions.body.items[0]).toMatchObject({ generation: 3, kind: 'rollback', rollback_of: 1, published_by: 'adm' });
+  // "Replace the draft" really replaced it: the saved draft is the content of generation 1 (the two generations differ in their name).
+  const first = (await api(page, 'GET', `/api/managed/sets/${setId}/revisions/1`)).body as unknown as { document: { metadata: { name: string } } };
+  const second = (await api(page, 'GET', `/api/managed/sets/${setId}/revisions/2`)).body as unknown as { document: { metadata: { name: string } } };
+  const draft = (await api(page, 'GET', `/api/managed/sets/${setId}/draft`)).body as unknown as { document: unknown };
+  expect(second.document.metadata.name).not.toBe(first.document.metadata.name);
+  expect(draft.document).toEqual(first.document);
   await expectNoAxeViolations(page);
 });
 
@@ -111,14 +152,10 @@ test('a publisher and an editor cannot roll back: the button is disabled, and th
     const button = page.getByRole('button', { name: 'Roll back to this revision' });
     await expect(button).toHaveAttribute('aria-disabled', 'true');
     await expect(button).toHaveAccessibleDescription(`Requires admin role. Your role on this set: ${role}.`);
-    const session = (await (await page.request.get('/api/auth/session')).json()) as { csrf_token: string };
-    const response = await page.request.post(`/api/managed/sets/${await setIdOf(page, name)}/rollback`, {
-      headers: { origin: new URL(page.url()).origin, 'x-zaaf-console': '1', 'x-csrf-token': session.csrf_token, 'content-type': 'application/json', 'if-match': '"2"' },
-      data: { generation: 1, reset_draft: false, draft_version: null },
-    });
+    const response = await send(page, 'POST', `/api/managed/sets/${await setIdOf(page, name)}/rollback`, '"2"', { generation: 1, reset_draft: false, draft_version: null });
     // The console's step-up check comes first (a sign-in that really authenticated the person counts as a step-up), then the control plane says the role is not enough.
-    expect(response.status()).toBe(403);
-    expect(((await response.json()) as { code: string; required_role?: string }).required_role).toBe('admin');
+    expect(response.status).toBe(403);
+    expect(response.body.required_role).toBe('admin');
   }
   // Nothing was rolled back: the set still has its two generations.
   const revisions = await api(page, 'GET', `/api/managed/sets/${await setIdOf(page, name)}/revisions`);
@@ -144,7 +181,8 @@ test('a real gatewayd canary node applies the revision and the distributor promo
   const { name } = (await fleet({ action: 'fresh_set' })) as { name: string };
   const { rollout_id: id } = (await fleet({ action: 'real_node', set: name, soak: 0 })) as { rollout_id: string };
   await signIn(page, 'vera', rolloutPage(name, id));
-  // The node applies and the distributor promotes within a second or two of the publish; the page also polls every 5 s, so it shows the promotion without a reload either way.
+  // With a soak of 0 the node applies and the distributor promotes within a second or two of the publish, usually before the page has loaded, so this
+  // shows the promoted rollout as the page first reads it; it does not show the page picking the change up by itself (the fake-stack suite does that).
   const promotedBy = page.getByRole('term').filter({ hasText: 'Promoted by' }).locator('xpath=following-sibling::*[1]');
   await expect(promotedBy).toHaveText('system:distributor', { timeout: 90_000 });
   // The real node itself reports that it applied the revision: its row in the cohort table says ACK, not a refusal.
