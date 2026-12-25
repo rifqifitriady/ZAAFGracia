@@ -154,6 +154,7 @@ export const opsStrings = {
     notAdmin: 'Only an administrator can skip the canary.',
     effect: (generation: number) => `This publishes generation ${generation} to every node at once.`,
     confirm: 'Publish without a canary',
+    needsStepUp: 'Publish without a canary stays disabled until you have signed in again.',
   },
   fleet: {
     reading: 'Reading what the nodes run…',

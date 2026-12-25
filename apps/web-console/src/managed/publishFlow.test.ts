@@ -108,3 +108,12 @@ describe('publishDraft', () => {
     });
   });
 });
+
+describe('publishDraft with a mode', () => {
+  it('sends the mode only when the target has one, and an immediate publish that lost its answer is found by the same read', async () => {
+    const api = fakeManagedApi({ publish: async () => { throw new NoAnswer(); }, listRevisions: async () => ({ items: [revision(6, { content_sha256: SHA, published_by: 'user-1' })], next_before: null }) });
+    const outcome = await publishDraft({ api, csrfToken: 'c', wait: async () => undefined }, { setId: 's', draftVersion: 3, generation: 5, contentSha256: SHA, subject: 'user-1', mode: 'immediate' });
+    expect(api.publish).toHaveBeenCalledWith('c', 's', { draftVersion: 3, generation: 5, mode: 'immediate' });
+    expect(outcome).toMatchObject({ kind: 'published', recovered: true });
+  });
+});

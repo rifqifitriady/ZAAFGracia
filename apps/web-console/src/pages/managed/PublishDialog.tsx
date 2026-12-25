@@ -1,17 +1,22 @@
-import { useRef, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import { Dialog, Heading, Modal, ModalOverlay } from 'react-aria-components';
 import { Link } from 'react-router';
+import { opsStrings } from '../../i18n/managedOps';
 import { publishStrings } from '../../i18n/managedPublish';
 import { DisabledWithReason } from '../../managed/DisabledWithReason';
 import { useManagedSet } from '../../managed/ManagedContext';
 import styles from '../../managed/Managed.module.css';
 import { revisionsTabPath } from '../../managed/managedPaths';
 import { publishDraft, type PublishOutcome } from '../../managed/publishFlow';
+import { StepUpPanel } from '../../managed/StepUpPanel';
+import { stepUpFresh } from '../../managed/stepUp';
+import { typedMatches } from '../../managed/TypedConfirm';
 import type { PublishedRevision } from '../../managed/types';
 import { ProblemCardBody } from '../../managed/ui';
 import { publishEffect, type ReviewSnapshot } from '../../managed/useReviewData';
 import { Button } from '../../ui/Button';
 import dialog from '../../ui/ConfirmDialog.module.css';
+import { SkipCanaryOption } from './SkipCanaryOption';
 
 const t = publishStrings.publish;
 
@@ -38,12 +43,28 @@ type Phase = { name: 'confirm' } | { name: 'sending' } | { name: 'checking' } | 
 export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration, changes, refreshing, onClose, onPublished, onReviewAgain }: PublishDialogProps) {
   const { session, set } = useManagedSet();
   const [phase, setPhase] = useState<Phase>({ name: 'confirm' });
+  // "Skip canary" (admin): the box, the typed name, and whether a recent sign-in is missing for it.
+  const [skip, setSkip] = useState(false);
+  const [typed, setTyped] = useState('');
+  const [needStepUp, setNeedStepUp] = useState(false);
+  const stepUpReasonId = useId();
   // Each time the dialog opens it starts at the question again (state adjusted while rendering, not in an effect).
   const [wasOpen, setWasOpen] = useState(isOpen);
   if (wasOpen !== isOpen) {
     setWasOpen(isOpen);
-    if (isOpen) setPhase({ name: 'confirm' });
+    if (isOpen) {
+      setPhase({ name: 'confirm' });
+      setSkip(false);
+      setTyped('');
+      setNeedStepUp(false);
+    }
   }
+  const canSkip = session.canAtLeast('admin');
+  const chooseSkip = (next: boolean) => {
+    setSkip(next);
+    setTyped('');
+    setNeedStepUp(next && !stepUpFresh(session.stepUpUntil, Date.now()));
+  };
 
   const busy = phase.name === 'sending' || phase.name === 'checking';
   const fresh = review !== null && !refreshing;
@@ -54,11 +75,14 @@ export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration,
   const generation = review ? review.set.generation + 1 : set.generation + 1;
 
   const effect = review ? publishEffect(review) : '';
+  // An immediate publish needs the typed name and a recent sign-in; the button stays disabled until both are there.
+  const skipping = skip && canSkip;
+  const skipNotReady = skipping && (!typedMatches(set.name, typed) || needStepUp);
 
   // One send at a time: a second activation before the first answer is ignored, whatever the buttons look like.
   const sending = useRef(false);
   const send = async () => {
-    if (sending.current || !review || review.draft.content_sha256 === null) return;
+    if (sending.current || !review || review.draft.content_sha256 === null || skipNotReady) return;
     sending.current = true;
     setPhase({ name: 'sending' });
     let outcome: PublishOutcome;
@@ -73,7 +97,7 @@ export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration,
           return new Promise((resolve) => setTimeout(resolve, ms));
         },
       },
-      { setId: set.id, draftVersion: review.draft.version, generation: review.set.generation, contentSha256: review.draft.content_sha256, subject: session.subject },
+      { setId: set.id, draftVersion: review.draft.version, generation: review.set.generation, contentSha256: review.draft.content_sha256, subject: session.subject, ...(skipping ? { mode: 'immediate' as const } : {}) },
       );
     } finally {
       sending.current = false;
@@ -88,6 +112,9 @@ export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration,
   // A new review starts the dialog over: the answer it showed is about the review before.
   const reviewAgain = () => {
     setPhase({ name: 'confirm' });
+    setSkip(false);
+    setTyped('');
+    setNeedStepUp(false);
     onReviewAgain();
   };
 
@@ -106,7 +133,18 @@ export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration,
             {review && (
               <>
                 <p>{t.changes(changes.add, changes.remove, changes.replace)}</p>
-                <p>{effect}</p>
+                {!skipping && <p>{effect}</p>}
+                <SkipCanaryOption
+                  canSkip={canSkip}
+                  locked={busy || outcome !== null}
+                  skip={skip}
+                  onSkip={chooseSkip}
+                  typed={typed}
+                  onTyped={setTyped}
+                  generation={generation}
+                  needStepUp={needStepUp}
+                  stepUpReasonId={stepUpReasonId}
+                />
                 <p className={styles.muted}>
                   {t.reviewedContent}: <code>{(review.draft.content_sha256 ?? '').slice(0, 12)}</code> · {t.draftVersion(review.draft.version)}
                 </p>
@@ -148,8 +186,13 @@ export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration,
               </Button>
             )}
             {!outcome && !changed && (
-              <Button variant="primary" isDisabled={!fresh || busy || review.draft.content_sha256 === null} onPress={() => void send()}>
-                {t.publish}
+              <Button
+                variant={skipping ? 'danger' : 'primary'}
+                isDisabled={!fresh || busy || review.draft.content_sha256 === null || skipNotReady}
+                aria-describedby={skipNotReady ? [!typedMatches(set.name, typed) ? 'typed-reason' : null, needStepUp ? stepUpReasonId : null].filter(Boolean).join(' ') : undefined}
+                onPress={() => void send()}
+              >
+                {skipping ? opsStrings.skip.confirm : t.publish}
               </Button>
             )}
           </div>
@@ -179,10 +222,13 @@ function Outcome({ outcome }: { outcome: Settled }) {
     );
   }
   return (
-    <div role="alert" className={styles.problem}>
-      <p>{outcome.kind === 'not_published' ? t.notPublished : t.nothingPublished}</p>
-      {outcome.kind === 'not_published' && outcome.problem.retryAfter !== null && outcome.problem.retryAfter > 0 && <p>{t.retryAfter(outcome.problem.retryAfter)}</p>}
-      <ProblemCardBody problem={outcome.problem} />
-    </div>
+    <>
+      <div role="alert" className={styles.problem}>
+        <p>{outcome.kind === 'not_published' ? t.notPublished : t.nothingPublished}</p>
+        {outcome.kind === 'not_published' && outcome.problem.retryAfter !== null && outcome.problem.retryAfter > 0 && <p>{t.retryAfter(outcome.problem.retryAfter)}</p>}
+        <ProblemCardBody problem={outcome.problem} />
+      </div>
+      {outcome.kind === 'refused' && outcome.problem.code === 'step_up_required' && <StepUpPanel />}
+    </>
   );
 }
