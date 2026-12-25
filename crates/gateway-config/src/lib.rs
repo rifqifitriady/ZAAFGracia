@@ -53,5 +53,6 @@ pub use request::{RequestMeta, RequestMetaError};
 pub use route::{select_route, select_route_match};
 pub use secret::{
     DuplicateSecret, MAX_SECRET_BYTES, MAX_SECRET_TOTAL_BYTES, MAX_SECRETS, SECRET_MISSING,
-    SECRET_REUSED, SECRET_UNREFERENCED, Secret, SecretBundle, SecretEntry, is_secret_id, wipe,
+    SECRET_REUSED, SECRET_UNREFERENCED, Secret, SecretBundle, SecretEntry, check_refs,
+    is_secret_id, wipe,
 };

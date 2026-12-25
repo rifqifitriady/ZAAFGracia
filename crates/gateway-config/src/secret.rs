@@ -157,6 +157,46 @@ impl SecretBundle {
     }
 }
 
+/// Checks a compiled configuration against its bundle: every reference names a
+/// bundled secret, and every bundled secret is named by a reference
+/// (spec 9.3, `SECRET_MISSING` and `SECRET_UNREFERENCED`).
+pub fn check_refs(config: &crate::CompiledConfig, bundle: &SecretBundle) -> Vec<crate::Problem> {
+    let mut problems = Vec::new();
+    let mut referenced = std::collections::BTreeSet::new();
+    for (i, listener) in config.listeners.iter().enumerate() {
+        let Some(crate::TlsSource::Refs {
+            certificate,
+            private_key,
+        }) = listener.tls.as_ref().and_then(|tls| tls.source())
+        else {
+            continue;
+        };
+        for (name, id) in [
+            ("certificate_ref", certificate),
+            ("private_key_ref", private_key),
+        ] {
+            referenced.insert(id.to_string());
+            if bundle.get(id).is_none() {
+                problems.push(crate::Problem::new(
+                    SECRET_MISSING,
+                    format!("/spec/listeners/{i}/tls/{name}"),
+                    "the secret this reference names is not in the bundle",
+                ));
+            }
+        }
+    }
+    for entry in bundle.iter() {
+        if !referenced.contains(&entry.id) {
+            problems.push(crate::Problem::new(
+                SECRET_UNREFERENCED,
+                format!("/secrets/{}", entry.id),
+                "no reference names this secret",
+            ));
+        }
+    }
+    problems
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +293,13 @@ mod tests {
             DuplicateSecret("a".into())
         );
         assert!(SecretBundle::empty().is_empty());
+    }
+
+    #[test]
+    fn the_codes_are_spelled_once() {
+        assert_eq!(
+            [SECRET_MISSING, SECRET_UNREFERENCED, SECRET_REUSED],
+            ["SECRET_MISSING", "SECRET_UNREFERENCED", "SECRET_REUSED"]
+        );
     }
 }
