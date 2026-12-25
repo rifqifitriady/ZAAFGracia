@@ -1337,3 +1337,55 @@ fn a_fail_open_entry_whose_plugin_the_server_lacks_is_unverified_not_refused() {
     assert_eq!(body["plugin_servers_unverified_ids"], json!(["second"]));
     assert!(!body.to_string().contains("something-else"), "{body}");
 }
+
+#[test]
+fn check_warns_that_references_cannot_be_resolved_offline() {
+    let doc = json!({
+        "apiVersion": "gateway.example.org/v1alpha1",
+        "kind": "GatewayConfig",
+        "metadata": { "name": "refs" },
+        "spec": {
+            "listeners": [{ "id": "https", "address": "127.0.0.1:8443", "protocol": "HTTPS", "http2": false,
+                            "tls": { "certificate_ref": "edge-cert", "private_key_ref": "edge-key" } }],
+            "admin": { "socket_path": "/run/gateway/admin.sock" },
+            "telemetry": { "metrics_address": "127.0.0.1:9090", "log_level": "info" },
+            "limits": { "max_in_flight": 1024, "max_header_bytes": 32768, "max_body_bytes": 16777216 },
+            "timeouts": { "connect_ms": 1000, "upstream_header_ms": 5000, "idle_ms": 60000, "total_ms": 30000 },
+            "backends": [{ "id": "echo", "protocol": "HTTP1", "load_balancing": "round_robin",
+                           "endpoints": [{ "address": "127.0.0.1:9000", "weight": 1 }], "tls": { "enabled": false } }],
+            "routes": [{ "id": "r", "listener_id": "https", "hostnames": ["api.localhost"],
+                         "matches": [{ "path": { "type": "PathPrefix", "value": "/" }, "methods": ["GET"] }],
+                         "action": { "type": "forward", "backend_refs": [{ "backend_id": "echo", "weight": 1 }] },
+                         "policy_ids": [], "plugin_ids": [] }],
+            "policies": [], "plugins": []
+        }
+    });
+    let path = temp_file("refs.json", &serde_json::to_vec(&doc).unwrap());
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        path.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let body = stdout_json(&out);
+    assert_eq!(body["valid"], json!(true));
+    let warnings = body["warnings"].as_array().unwrap();
+    let pointers: Vec<&str> = warnings
+        .iter()
+        .map(|w| w["pointer"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        pointers,
+        [
+            "/spec/listeners/0/tls/certificate_ref",
+            "/spec/listeners/0/tls/private_key_ref"
+        ]
+    );
+    assert!(
+        warnings
+            .iter()
+            .all(|w| w["code"] == "SECRET_REF_UNRESOLVED")
+    );
+}

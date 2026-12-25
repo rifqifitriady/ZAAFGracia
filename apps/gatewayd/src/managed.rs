@@ -385,14 +385,18 @@ fn snapshot_paths(bootstrap: &Bootstrap, config: &CompiledConfig) -> Vec<(String
         ));
     }
     for (i, listener) in spec.listeners.iter().enumerate() {
-        if let Some(tls) = &listener.tls {
+        if let Some(gateway_config::TlsSource::Files {
+            certificate,
+            private_key,
+        }) = listener.tls.as_ref().and_then(|tls| tls.source())
+        {
             paths.push((
                 format!("/spec/listeners/{i}/tls/certificate_file"),
-                cwd.join(&tls.certificate_file),
+                cwd.join(certificate),
             ));
             paths.push((
                 format!("/spec/listeners/{i}/tls/private_key_file"),
-                cwd.join(&tls.private_key_file),
+                cwd.join(private_key),
             ));
         }
     }

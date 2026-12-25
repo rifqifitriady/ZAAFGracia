@@ -42,6 +42,7 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
         None
     };
     let spec = &config.native.spec;
+    let warnings = unresolved_references(&spec.listeners);
     match args.output {
         Output::Json => {
             let mut body = json!({
@@ -64,6 +65,14 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
                 if !probed.unverified.is_empty() {
                     body["plugin_servers_unverified_ids"] = json!(probed.unverified);
                 }
+            }
+            if !warnings.is_empty() {
+                body["warnings"] = json!(
+                    warnings
+                        .iter()
+                        .map(|w| json!({ "code": w.code, "pointer": w.pointer, "message": w.message }))
+                        .collect::<Vec<_>>()
+                );
             }
             output::json(&body);
         }
@@ -99,9 +108,34 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
                 ));
             }
             println!("{line}");
+            for warning in &warnings {
+                eprintln!("warning: {warning}");
+            }
         }
     }
     exit::OK
+}
+
+/// Secret references cannot be resolved by `check` (it has no bundle): each
+/// one is reported so an operator knows the check did not cover it.
+fn unresolved_references(listeners: &[gateway_config::Listener]) -> Vec<Problem> {
+    let mut warnings = Vec::new();
+    for (i, listener) in listeners.iter().enumerate() {
+        let Some(tls) = &listener.tls else { continue };
+        for (name, value) in [
+            ("certificate_ref", &tls.certificate_ref),
+            ("private_key_ref", &tls.private_key_ref),
+        ] {
+            if value.is_some() {
+                warnings.push(Problem::new(
+                    "SECRET_REF_UNRESOLVED",
+                    format!("/spec/listeners/{i}/tls/{name}"),
+                    "the secret is resolved by the control plane when the revision is published; check does not verify it",
+                ));
+            }
+        }
+    }
+    warnings
 }
 
 /// Exit 3 for a server that cannot be reached, 1 for one that answers wrongly.

@@ -23,18 +23,25 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
             c.problem(&format!("{p}/tls"), "required when protocol is HTTPS");
         }
         if let Some(tls) = &l.tls {
-            c.length(
-                &format!("{p}/tls/certificate_file"),
-                &tls.certificate_file,
-                1,
-                512,
-            );
-            c.length(
-                &format!("{p}/tls/private_key_file"),
-                &tls.private_key_file,
-                1,
-                512,
-            );
+            if tls.source().is_none() {
+                c.problems.push(Problem::new(
+                    codes::INVALID_VALUE,
+                    format!("{p}/tls"),
+                    "tls takes either certificate_file and private_key_file, or certificate_ref and private_key_ref",
+                ));
+            }
+            if let Some(file) = &tls.certificate_file {
+                c.length(&format!("{p}/tls/certificate_file"), file, 1, 512);
+            }
+            if let Some(file) = &tls.private_key_file {
+                c.length(&format!("{p}/tls/private_key_file"), file, 1, 512);
+            }
+            if let Some(id) = &tls.certificate_ref {
+                c.identifier(&format!("{p}/tls/certificate_ref"), id);
+            }
+            if let Some(id) = &tls.private_key_ref {
+                c.identifier(&format!("{p}/tls/private_key_ref"), id);
+            }
         }
         if let Some(client_ip) = &l.client_ip {
             check_client_ip(&mut c, &format!("{p}/client_ip"), client_ip);

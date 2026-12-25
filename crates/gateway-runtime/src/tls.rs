@@ -6,7 +6,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use gateway_config::{CompiledBackend, CompiledListener, ListenerTls, Problem};
+use gateway_config::{CompiledBackend, CompiledListener, ListenerTls, Problem, TlsSource};
 use openssl::asn1::Asn1Time;
 use openssl::pkey::{PKey, Private};
 use openssl::ssl::{SslAcceptor, SslMethod};
@@ -52,7 +52,10 @@ pub fn listener_certificate_not_after(listeners: &[CompiledListener]) -> Vec<(St
         .iter()
         .filter_map(|listener| {
             let tls = listener.tls.as_ref()?;
-            let pem = std::fs::read(&tls.certificate_file).ok()?;
+            let Some(TlsSource::Files { certificate, .. }) = tls.source() else {
+                return None;
+            };
+            let pem = std::fs::read(certificate).ok()?;
             let leaf = X509::stack_from_pem(&pem).ok()?.into_iter().next()?;
             let diff = epoch.diff(leaf.not_after()).ok()?;
             let seconds = i64::from(diff.days) * 86_400 + i64::from(diff.secs);
@@ -86,10 +89,23 @@ pub fn backend_cas(backends: &[CompiledBackend]) -> Result<Vec<Option<CaBundle>>
 }
 
 fn listener_settings(index: usize, tls: &ListenerTls, http2: bool) -> Result<TlsSettings, Problem> {
+    let (certificate, private_key) = match tls.source() {
+        Some(TlsSource::Files {
+            certificate,
+            private_key,
+        }) => (certificate, private_key),
+        _ => {
+            return Err(Problem::new(
+                TLS_UNAVAILABLE,
+                format!("/spec/listeners/{index}/tls"),
+                "listener TLS by reference needs the secret bundle",
+            ));
+        }
+    };
     let cert_pointer = format!("/spec/listeners/{index}/tls/certificate_file");
     let key_pointer = format!("/spec/listeners/{index}/tls/private_key_file");
-    let cert_pem = read(&tls.certificate_file, &cert_pointer, "certificate file")?;
-    let key_pem = read(&tls.private_key_file, &key_pointer, "private key file")?;
+    let cert_pem = read(certificate, &cert_pointer, "certificate file")?;
+    let key_pem = read(private_key, &key_pointer, "private key file")?;
 
     let chain = match X509::stack_from_pem(&cert_pem) {
         Ok(chain) if !chain.is_empty() => chain,
@@ -230,8 +246,10 @@ mod tests {
             },
             http2: false,
             tls: certificate_file.map(|certificate_file| ListenerTls {
-                certificate_file,
-                private_key_file: "/unused.key".into(),
+                certificate_file: Some(certificate_file),
+                private_key_file: Some("/unused.key".into()),
+                certificate_ref: None,
+                private_key_ref: None,
             }),
             client_ip: None,
         }
