@@ -26,6 +26,9 @@ fi
 if [ "$1" = restart ] && [ "$2" = "${STUB_RESTART_FAIL:-}" ]; then
   exit 1
 fi
+if [ "$1" = enable ] && [ "$2" = "${STUB_ENABLE_FAIL:-}" ]; then
+  exit 1
+fi
 exit 0
 STUB
 cat >"$sb/stubs/runuser" <<'STUB'
@@ -394,6 +397,30 @@ grep -q 'gatewayd-managed.service failed to restart' "$sb/out.log" || fail "mana
 echo "== --managed --with-python-plugins --no-start: units and drop-in installed, nothing restarted"
 run managed-python-no-start --managed --with-python-plugins --no-start
 ! grep -q 'restart' "$CALLS" || fail "managed+python --no-start: something was restarted"
+
+echo "== --no-start with the root already listed: no allowed-root hint, but the running node is still told to restart"
+printf '{"files":{"allowed_roots":["%s"]}}\n' "$RUN_PLUGIN" >"$sb/etc/bootstrap.json"
+run managed-python-no-start-listed --managed --with-python-plugins --no-start
+! grep -q 'files.allowed_roots' "$sb/out.log" || fail "managed+python --no-start: a hint was printed although the bootstrap lists the root"
+grep -q 'systemctl restart gatewayd-managed' "$sb/out.log" || fail "managed+python --no-start: no reminder that a running node must be restarted"
+run managed-python-start-listed --managed --with-python-plugins
+! grep -q 'systemctl restart gatewayd-managed' "$sb/out.log" || fail "managed+python: a restart reminder was printed although the node was restarted and the root is listed"
+
+echo "== a plugin unit that cannot be enabled is reported, the node is still restarted and the install exits 1"
+rc=0
+STUB_MANAGED_ENABLED=1 STUB_ENABLE_FAIL=gateway-plugin.service PATH="$sb/stubs:$PATH" "$release/deploy/vm/install.sh" --managed --with-python-plugins >"$sb/out.log" 2>&1 || rc=$?
+[[ "$rc" -eq 1 ]] || fail "a failed enable exited $rc, not 1"
+grep -q 'gateway-plugin.service could not be enabled' "$sb/out.log" || fail "managed+python: the failed enable was not reported"
+called "systemctl restart gateway-plugin.service" || fail "managed+python: the plugin server was not restarted after the failed enable"
+called "systemctl restart gatewayd-managed.service" || fail "managed+python: the managed unit was not restarted after the failed enable"
+[[ "$(readlink "$sb/opt/current")" == "$sb/opt/releases/0.2.0" ]] || fail "managed+python: current does not name the new release after the failed enable"
+rm -rf "${sb:?}/units/gatewayd-managed.service" "${sb:?}/units/gatewayd-managed.service.d"  # back to a standalone host
+: >"$CALLS"
+rc=0
+STUB_ENABLE_FAIL=gateway-plugin.service PATH="$sb/stubs:$PATH" "$release/deploy/vm/install.sh" --with-python-plugins >"$sb/out.log" 2>&1 || rc=$?
+[[ "$rc" -eq 1 ]] || fail "standalone: a failed enable exited $rc, not 1"
+grep -q 'gateway-plugin.service could not be enabled' "$sb/out.log" || fail "standalone: the failed enable was not reported"
+called "systemctl restart gatewayd.service" || fail "standalone: gatewayd was not restarted after the failed enable"
 
 echo "== a managed tarball without the managed drop-in stops the install (exit 3)"
 mv "$release/deploy/vm/gatewayd-managed.service.d/python-plugins.conf" "$sb/managed-dropin.hold"

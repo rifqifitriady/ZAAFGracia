@@ -16,8 +16,9 @@ if [[ $# -ne 1 ]]; then
   exit 2
 fi
 # The last step purges the install, so never start on a host that already has one.
-for existing in /opt/zaaf-gracia /etc/gateway /etc/gateway-plugin /var/lib/gateway /etc/systemd/system/gatewayd.service \
-  /etc/systemd/system/gatewayd-managed.service /etc/systemd/system/gateway-plugin.service; do
+for existing in /opt/zaaf-gracia /etc/gateway /etc/gateway-plugin /var/lib/gateway /run/gateway-plugin /etc/systemd/system/gatewayd.service \
+  /etc/systemd/system/gatewayd-managed.service /etc/systemd/system/gateway-plugin.service \
+  /etc/systemd/system/gateway-plugin.service.d; do
   if [[ -e "$existing" ]]; then
     echo "refusing to run: ZAAF Gracia is already installed on this host ($existing exists)" >&2
     exit 2
@@ -60,7 +61,7 @@ sudo "$release/deploy/vm/install.sh" --managed --with-python-plugins --no-start
 [[ "$(sudo stat -c '%a %U:%G' /run/gateway-plugin)" == "750 gateway-plugin:gateway-plugin" ]] || fail "the installer did not create /run/gateway-plugin"
 # Only a problem with how systemd reads the files fails the step; warnings about sandbox options a given systemd lacks do not.
 verify="$(systemd-analyze verify /etc/systemd/system/gateway-plugin.service /etc/systemd/system/gatewayd-managed.service 2>&1 || true)"
-if grep -E -i 'unknown (key|section)|failed to parse|invalid' <<<"$verify"; then
+if grep -E -i 'unknown (key|section)|failed to parse|unit .* is not loaded|bad unit file' <<<"$verify"; then
   fail "systemd-analyze verify found a problem in the units"
 fi
 

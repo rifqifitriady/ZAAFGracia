@@ -262,7 +262,11 @@ if [[ $managed -eq 1 ]]; then
   failed=0
   plugin_failed=0
   if [[ $with_python -eq 1 ]]; then
-    systemctl enable gateway-plugin.service
+    # `current` has moved: a failure here is reported and the rest still runs, as for the restarts below.
+    if ! systemctl enable gateway-plugin.service; then
+      echo "gateway-plugin.service could not be enabled and will not start at boot; see: journalctl -xe, then run: systemctl enable gateway-plugin.service" >&2
+      failed=1
+    fi
     if [[ $start -eq 1 ]]; then
       # The plugin server first, so the node's handshake finds it (restart: an upgrade switches to the new code).
       if ! systemctl restart gateway-plugin.service; then
@@ -283,10 +287,17 @@ if [[ $managed -eq 1 ]]; then
       echo "gatewayd-managed.service is not enabled yet: write $BOOTSTRAP_FILE, then 'systemctl enable --now gatewayd-managed.service'"
     fi
   fi
-  # The hint is withheld only when the bootstrap file lists exactly this directory as an entry (a longer path that
-  # merely starts with it does not count).
-  if [[ $with_python -eq 1 ]] && { [[ ! -e "$BOOTSTRAP_FILE" ]] || ! grep -Eq "\"$PLUGIN_RUNTIME_DIR/?\"" "$BOOTSTRAP_FILE"; }; then
+  # The allowed-root hint is withheld only when the bootstrap file lists exactly this directory as an entry (a longer
+  # path that merely starts with it does not count). The restart reminder does not depend on it: a node that was not
+  # restarted here (--no-start) keeps its old groups however the bootstrap file reads.
+  root_listed=0
+  if [[ $with_python -eq 1 && -e "$BOOTSTRAP_FILE" ]] && grep -Eq "\"$PLUGIN_RUNTIME_DIR/?\"" "$BOOTSTRAP_FILE"; then
+    root_listed=1
+  fi
+  if [[ $with_python -eq 1 && $root_listed -eq 0 ]]; then
     echo "plugin server installed: add $PLUGIN_RUNTIME_DIR to files.allowed_roots in $BOOTSTRAP_FILE, or a snapshot that names its socket is refused with PATH_NOT_ALLOWED"
+  fi
+  if [[ $with_python -eq 1 && ( $root_listed -eq 0 || $start -eq 0 ) ]]; then
     echo "a node that is already running takes the plugin group and the new entry only after: systemctl restart gatewayd-managed"
   fi
   if [[ $failed -eq 1 ]]; then
@@ -311,7 +322,10 @@ systemctl daemon-reload
 # plugin server failure must not leave gatewayd on the old binary (it fails closed on its own, spec 5.1).
 failed=0
 if [[ $with_python -eq 1 ]]; then
-  systemctl enable gateway-plugin.service
+  if ! systemctl enable gateway-plugin.service; then
+    echo "gateway-plugin.service could not be enabled and will not start at boot; see: journalctl -xe, then run: systemctl enable gateway-plugin.service" >&2
+    failed=1
+  fi
   if [[ $start -eq 1 ]]; then
     # The plugin server first, so gatewayd's handshake finds it (restart: an upgrade switches to the new code).
     if ! systemctl restart gateway-plugin.service; then
