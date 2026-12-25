@@ -309,7 +309,7 @@ It samples `/metrics` every 10 s and writes one JSON file with the raw `oha` out
 python3 tests/performance/plugin_profile.py --output plugin-profile.json [--rate 1000] [--duration 300] [--warmup 60] [--concurrency 32] [--scenarios ABCDE] [--restart-delay 1.0] [--upstream HOST:PORT]
 ```
 
-The plugin stage is judged on the exact `stage_ms.plugin` of the access log, because the buckets of `gatewayd_plugin_call_seconds` are too coarse for a 1.5 ms target (their bounds are reported beside it). Scenario E needs `--duration` of at least 41 s and judges the memory and descriptors of the gateway process; a gateway that does not recover is a `fail`. The verdicts (`pass`, `fail`, `not measured`) are printed and stored with the raw output, and the exit status is 1 when one is `fail`. It is not part of CI. Run it on the lab VM, once per architecture; recorded runs are kept in `docs/evidence/python-plugin-c4d/`.
+The plugin stage is judged on the exact `stage_ms.plugin` of the access log, because the buckets of `gatewayd_plugin_call_seconds` are too coarse for a 1.5 ms target (their bounds are reported beside it). Scenario E needs `--duration` of at least 41 s and judges the memory and descriptors of the gateway process; a gateway that does not recover is a `fail`. The verdicts (`pass`, `fail`, `not measured`) are printed and stored with the raw output, and the exit status is 1 when one is `fail`. It is not part of CI. Run it on the lab VM, once per architecture; recorded runs will be kept in `docs/evidence/python-plugin-c4d/` once they exist.
 
 CI runs the same steps on Linux amd64 and arm64. Upstream h2c is verified there and on macOS arm64.
 
