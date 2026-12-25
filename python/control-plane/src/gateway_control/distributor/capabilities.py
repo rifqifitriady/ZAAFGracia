@@ -18,7 +18,7 @@ ALWAYS = ("routing", "managed")
 NAMES = (
     *ALWAYS, "https_listeners", "upstream_tls", "jwt", "local_rate_limit", "lua_plugins", "upstream_health",
     "client_ip", "ip_access", "cors", "route_filters", "managed_staleness", "python_plugins",
-    "secret_bundle",  # E2a: listed by a managed gatewayd only; required when the document references a secret.
+    "secret_bundle",  # Listed by a managed gatewayd only; required when the document references a secret.
 )
 
 
@@ -65,7 +65,7 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
     # re-appends its name at the end of NAMES, so this stays last before secret_bundle.
     if any(plugin.get("kind") == "python" for plugin in plugins) or isinstance(spec.get("plugin_servers"), list):
         required.append("python_plugins")
-    # E2a: a document that references a secret needs the node to take a bundle. Stays last, as `python_plugins` did.
+    # A document that references a secret needs the node to take a bundle. Stays last, as `python_plugins` did.
     if referenced_secret_ids(document):
         required.append("secret_bundle")
     return required

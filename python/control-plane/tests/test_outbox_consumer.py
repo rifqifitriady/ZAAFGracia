@@ -918,6 +918,10 @@ def test_a_listener_reference_requires_the_secret_bundle() -> None:
     assert secret_refs.referenced_secret_ids(document) == ["edge-cert", "edge-key"]
     assert secret_refs.referenced_secret_ids({"spec": {"listeners": "nope"}}) == []
     assert secret_refs.referenced_secret_ids(None) == []
+    odd = {"spec": {"listeners": [{"protocol": "HTTPS", "tls": {"certificate_ref": 5, "private_key_ref": None}},
+                                  "nope", None, {"protocol": "HTTPS", "tls": "nope"}]}}
+    assert secret_refs.references(odd) == []
+    assert "secret_bundle" not in capabilities.required_capabilities(odd)
 
 
 def test_references_on_a_plaintext_listener_are_not_references() -> None:
