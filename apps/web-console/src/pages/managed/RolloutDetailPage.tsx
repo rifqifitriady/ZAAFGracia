@@ -1,6 +1,7 @@
 import { Link, useParams } from 'react-router';
 import { ApiError } from '../../api/client';
 import { managedStrings } from '../../i18n/managed';
+import { opsStrings } from '../../i18n/managedOps';
 import styles from '../../managed/Managed.module.css';
 import { useManagedSet } from '../../managed/ManagedContext';
 import { rolloutsTabPath } from '../../managed/managedPaths';
@@ -16,6 +17,7 @@ import card from '../../ui/Card.module.css';
 import view from '../../ui/DataView.module.css';
 import { BarList } from '../gateways/charts/Charts';
 import { humanDuration, localTime } from './format';
+import { RolloutActions } from './RolloutActions';
 import { RolloutStateBadge, rolloutStateText } from './RolloutStateBadge';
 import { Time } from './Time';
 import { COUNT_KEYS, ResultCell, explanation, isSettled, progressSteps, readCounts, rowKeys, stepWord, targetText } from './RolloutParts';
@@ -115,6 +117,7 @@ export function RolloutDetailPage() {
             </p>
           )}
           <p>{explanation(rollout)}</p>
+          <RolloutActions rollout={rollout} onChanged={() => void read.refresh()} />
 
           <ol className={styles.strip} aria-label={t.progress}>
             {progressSteps(rollout, fleetActive).map((step) => (
@@ -203,6 +206,11 @@ export function RolloutDetailPage() {
               </div>
             )}
           </dl>
+          {rollout.state === 'promoted' && typeof rollout.promoted_by === 'string' && rollout.promoted_by !== 'system:distributor' && (
+            <p>
+              <Link to="/activity">{opsStrings.promote.auditLink}</Link>
+            </p>
+          )}
 
           {haltReasons === null ? (
             <>

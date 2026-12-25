@@ -60,6 +60,8 @@ export const opsStrings = {
     notOpen: (state: string) => `The rollout is not open any more: it is ${state}. Nothing was halted by this.`,
     reason: 'Only a rollout that is canary or blocked can be halted.',
     done: 'The rollout is halted. Read the state below.',
+    // Said when our halt is proven but the rollout has moved on since (a publish superseded it, or an administrator promoted it).
+    appliedThenMoved: (state: string) => `Your halt was applied. The rollout is now ${state}.`,
     notDone: 'No halt was seen, and the rollout is still open. A slow control plane can still apply it, so read the rollout again before you try again.',
     changed: (state: string) => `The rollout is now ${state}. Someone else changed it; this page did not.`,
     cannotTell: 'The page could not find out whether the rollout was halted. Read the rollout again before you do anything else.',
@@ -75,6 +77,7 @@ export const opsStrings = {
     confirm: 'Force promote',
     sending: 'Promoting the rollout…',
     reason: 'Only an open rollout (canary, blocked or halted) can be promoted.',
+    needsStepUp: 'Force promote stays disabled until you have signed in again.',
     notOpen: (state: string) => `The rollout is not open any more: it is ${state}. Nothing was promoted by this.`,
     done: 'The rollout was promoted by force. The node table shows what each node runs.',
     notDone: 'No promotion was seen. A slow control plane can still apply it, so read the rollout again before you try again.',

@@ -789,3 +789,48 @@ describe('Rollout detail: announcements per rollout', () => {
     expect(announced()).toBe('');
   });
 });
+
+describe('Rollout detail: actions', () => {
+  it('shows Halt and Force promote on an open rollout, disabled with the reason for a viewer', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'canary' }) }, 'viewer'));
+    const group = await screen.findByRole('group', { name: 'Rollout actions' });
+    expect(within(group).getByRole('button', { name: 'Halt rollout' })).toHaveAttribute('aria-disabled', 'true');
+    expect(within(group).getByRole('button', { name: 'Force promote' })).toHaveAttribute('aria-disabled', 'true');
+  });
+
+  it('has no actions on a rollout that has ended', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'superseded' }) }, 'admin'));
+    await screen.findByRole('heading', { name: 'Rollout of generation 5' });
+    expect(screen.queryByRole('group', { name: 'Rollout actions' })).toBeNull();
+  });
+
+  it('halts against the version it read, then reads the rollout again and shows what it finds', async () => {
+    let state: RolloutDetail['state'] = 'canary';
+    const api = fakeManagedApi(
+      {
+        getRollout: async () => ({ rollout: rolloutDetail({ state, version: state === 'canary' ? 4 : 5, halted_by: state === 'halted' ? 'user-1' : null }), etag: null, serverNow: null }),
+        haltRollout: async () => {
+          state = 'halted';
+          return { rollout: rolloutDetail({ state: 'halted', version: 5, halted_by: 'user-1' }), etag: '"5"', serverNow: null };
+        },
+      },
+      'publisher',
+    );
+    const { user } = renderManaged(PATH, api);
+    await user.click(await screen.findByRole('button', { name: 'Halt rollout' }));
+    await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Halt rollout' }));
+    await waitFor(() => expect(screen.getByText(/Halted by/)).toBeInTheDocument());
+    expect(api.haltRollout).toHaveBeenCalledWith('csrf-1', SET_ID, ID, 4);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('links to the activity list for a promotion that a person made, and not for one the distributor made', async () => {
+    const human = renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'promoted', promoted_by: 'ada-admin' }) }, 'viewer'));
+    expect(await screen.findByRole('link', { name: 'See the audit row' })).toHaveAttribute('href', '/sets/payments/activity');
+    human.unmount();
+    cleanup();
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'promoted', promoted_by: 'system:distributor' }) }, 'viewer'));
+    await screen.findByRole('heading', { name: 'Rollout of generation 5' });
+    expect(screen.queryByRole('link', { name: 'See the audit row' })).toBeNull();
+  });
+});
