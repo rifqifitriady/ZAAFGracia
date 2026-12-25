@@ -70,7 +70,7 @@ jobs:
   fake-e2e:
     name: Browser tests against the scripted fake (four widths)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -121,7 +121,7 @@ jobs:
   real-stack:
     name: Real control plane (PostgreSQL 17, gatewayd), pytest and browser smoke
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     services:
       postgres:
         # postgres:17 (17.12), image built 2026-11-24; digest of the multi-arch index, re-checked 2026-12-14.
@@ -182,13 +182,13 @@ jobs:
           ZAAF_MANAGED_REAL: "1"
           GATEWAY_CONTROL_TEST_DSN: "host=127.0.0.1 port=5432 user=postgres dbname=postgres"
           ZAAF_GATEWAYD: ${{ github.workspace }}/target/release/gatewayd
-        run: .venv/bin/python -W error -m pytest -q tests/test_real_control_plane.py
+        run: .venv/bin/python -W error -m pytest -q tests/test_real_control_plane.py tests/test_real_fleet.py tests/test_real_operations.py
       - name: Install the web console
         working-directory: apps/web-console
         run: |
           pnpm install --frozen-lockfile
           pnpm exec playwright install --with-deps chromium
-      - name: Playwright (real stack smoke)
+      - name: Playwright (real stack)
         working-directory: apps/web-console
         env:
           CI: "true"
