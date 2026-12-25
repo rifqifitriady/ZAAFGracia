@@ -101,6 +101,7 @@ export const opsStrings = {
     resetDraftOverwrites: 'The saved draft is replaced by this revision. The old draft is not kept.',
     confirm: 'Roll back',
     sending: 'Rolling back…',
+    needsStepUp: 'Roll back stays disabled until you have signed in again.',
     reading: 'Reading the revision and the current state…',
     unreadable: 'The revision or the current state could not be read, so the dialog cannot say what will change.',
     invalidTitle: 'This revision no longer passes validation; choose another or fix the draft.',

@@ -17,6 +17,7 @@ import { Button } from '../../ui/Button';
 import card from '../../ui/Card.module.css';
 import view from '../../ui/DataView.module.css';
 import { CompareWithDraft } from './CompareWithDraft';
+import { RollbackAction, RollbackUnavailable, canRollBack } from './RollbackDialog';
 import { Time } from './Time';
 import { ReplacedNote, UseAsDraftButton } from './UseAsDraftButton';
 import { asConfig, changesAgainst, copyHash, isCurrentRevision, kindText, limitText, maskedJson, readCurrent, shortHash, SUMMARY_KEYS, summarize } from './revisionView';
@@ -116,6 +117,9 @@ export function RevisionViewerPage() {
             </div>
           </dl>
           {isEditor && !canUse && <DraftUnavailable />}
+          <div className={styles.row}>
+            {canRollBack(session.role) ? <RollbackAction generation={generation} onRolledBack={() => void liveRead.refresh()} /> : <RollbackUnavailable role={session.role} />}
+          </div>
           {canUse && (
             <>
               <div className={styles.row}>

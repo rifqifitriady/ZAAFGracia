@@ -1,6 +1,8 @@
 import { act, cleanup, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../../api/client';
+import { managedStrings } from '../../i18n/managed';
+import { opsStrings } from '../../i18n/managedOps';
 import type { ManagedApi } from '../../managed/ManagedApi';
 import { fakeManagedApi, nodesResponse, revision, SET_ID, setSummary } from '../../test/fakeManagedApi';
 import { exampleDraftReads } from '../../test/exampleDraft';
@@ -525,5 +527,36 @@ describe('Revision viewer', () => {
     const ok = fakeManagedApi();
     renderManaged('/sets/payments/configuration/revisions/999999999999999', ok);
     await waitFor(() => expect(ok.getRevision).toHaveBeenCalledWith(expect.any(String), 999999999999999, expect.anything()));
+  });
+});
+
+describe('Rolling back, per role', () => {
+  const listed = { listRevisions: async () => ({ items: [revision(5), revision(4)], next_before: null }) };
+
+  it.each(['viewer', 'editor', 'publisher'] as const)('a %s sees "Roll back to this revision" on a revision page, disabled, with the requires-admin reason', async (role) => {
+    renderManaged('/sets/payments/configuration/revisions/4', fakeManagedApi({}, role));
+    const button = await screen.findByRole('button', { name: opsStrings.rollback.button });
+    expect(button).toHaveAttribute('aria-disabled', 'true');
+    expect(button).toHaveAccessibleDescription(managedStrings.roles.requires('admin', role));
+  });
+
+  it('an administrator sees it enabled on a revision page', async () => {
+    renderManaged('/sets/payments/configuration/revisions/4', fakeManagedApi({}, 'admin'));
+    const button = await screen.findByRole('button', { name: opsStrings.rollback.buttonOf('4') });
+    expect(button).not.toHaveAttribute('aria-disabled');
+  });
+
+  it('an administrator gets a button on every row of the revision list, and no sentence that says only an administrator can', async () => {
+    renderManaged('/sets/payments/configuration/revisions', fakeManagedApi(listed, 'admin'));
+    expect(await screen.findByRole('button', { name: opsStrings.rollback.buttonOf('5') })).toBeEnabled();
+    expect(screen.getByRole('button', { name: opsStrings.rollback.buttonOf('4') })).toBeEnabled();
+    expect(screen.queryByText(opsStrings.rollback.noRole)).toBeNull();
+  });
+
+  it.each(['viewer', 'publisher'] as const)('a %s gets no button in the revision list and is told who can roll back', async (role) => {
+    renderManaged('/sets/payments/configuration/revisions', fakeManagedApi(listed, role));
+    await screen.findByRole('table', { name: 'Revisions, newest first' });
+    expect(screen.queryByRole('button', { name: /Roll back/ })).toBeNull();
+    expect(screen.getByText(opsStrings.rollback.noRole)).toBeVisible();
   });
 });
