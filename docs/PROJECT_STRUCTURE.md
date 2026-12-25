@@ -46,7 +46,7 @@ api-gateway-mvp/
 ├── tests/integration/{test_python_plugin_managed.py,test_plugin_profile.py}  # C4d: skenario managed (fake control plane dan control plane nyata) dan uji helper profil
 ├── tests/performance/plugin_profile.py  # C4d: profil latensi plugin Python, skenario A sampai E (spec C4 §16); dijalankan manual di VM lab
 ├── deploy/tests/{install-managed-dryrun.sh,plugin-smoke.sh,plugin-managed-smoke.sh}  # plugin-smoke.sh: uji host Linux untuk plugin server (C4c); plugin-managed-smoke.sh: node managed dengan plugin server (C4d)
-├── docs/evidence/python-plugin-c4d/  # C4d: hasil profil dan run Linux, per arsitektur (folder dibuat saat run lab pertama dicatat)
+├── docs/evidence/python-plugin-c4d/  # C4d: catatan bukti; run Linux CI pertama sudah tercatat, hasil profil per arsitektur dari VM lab belum
 ├── tools/{check_blueprint.py,proto-gen/}
 ├── scripts/check-tls-backend.sh
 ├── artifacts/README.md
