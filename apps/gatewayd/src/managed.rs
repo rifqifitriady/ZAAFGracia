@@ -30,8 +30,9 @@ use gateway_distribution::{
     Apply, ApplyFailure, ApplyOutcome, EventLevel, Events, ManagedStatus, VerifiedSnapshot,
 };
 use gateway_runtime::{
-    AccessLog, Level, Loaded, METRICS_EXPOSED, PREPARE_TIMEOUT, ReloadOutcome, Reloader, Trigger,
-    emit, emit_lifecycle, serve_gate, set_level, startup_warnings, unavailable_capabilities,
+    AccessLog, Level, Loaded, METRICS_EXPOSED, Mode, PREPARE_TIMEOUT, ReloadOutcome, Reloader,
+    TLS_KEY_FILE_IN_MANAGED_MODE, Trigger, emit, emit_lifecycle, managed_warnings, serve_gate,
+    set_level, startup_warnings, unavailable_capabilities_in,
 };
 use gateway_telemetry::{Handler, HttpServer, Metrics, Reply};
 use serde_json::json;
@@ -39,7 +40,8 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::cli::{Output, ServeArgs};
 use crate::serve::{
-    self, ACCESS_LOG_CAPACITY, CAPABILITIES, FirstGeneration, GenerationRun, SIGNAL_UNAVAILABLE,
+    self, ACCESS_LOG_CAPACITY, CAPABILITIES, FirstGeneration, GenerationRun,
+    MANAGED_ONLY_CAPABILITIES, SIGNAL_UNAVAILABLE,
 };
 use crate::{admin, config_file, exit, output, sighup};
 
@@ -138,9 +140,18 @@ fn events() -> Events {
     })
 }
 
+/// The names a managed node enforces: the common list and the managed-only ones.
+fn capability_names() -> Vec<&'static str> {
+    CAPABILITIES
+        .iter()
+        .chain(MANAGED_ONLY_CAPABILITIES.iter())
+        .copied()
+        .collect()
+}
+
 /// The capability list a managed node enforces and sends in `Hello`.
 fn capabilities() -> Vec<String> {
-    CAPABILITIES.iter().map(|c| c.to_string()).collect()
+    capability_names().into_iter().map(str::to_string).collect()
 }
 
 /// The cache, or `None` with `cache.enabled: false`. The directory is
@@ -441,7 +452,19 @@ fn single(code: &str, message: &str) -> ApplyOutcome {
 /// The reload outcome as an ACK or NACK (spec §3.4).
 fn outcome(reload: ReloadOutcome) -> ApplyOutcome {
     match reload {
-        ReloadOutcome::Applied { .. } => ApplyOutcome::Applied,
+        ReloadOutcome::Applied { warnings, .. } => {
+            for warning in warnings
+                .iter()
+                .filter(|w| w.code == TLS_KEY_FILE_IN_MANAGED_MODE)
+            {
+                emit(
+                    Level::Warn,
+                    "config_warning",
+                    json!({ "code": warning.code, "pointer": warning.pointer, "message": warning.message }),
+                );
+            }
+            ApplyOutcome::Applied
+        }
         ReloadOutcome::Invalid(problems) | ReloadOutcome::RestartRequired(problems) => {
             rejected(problems)
         }
@@ -585,7 +608,7 @@ fn prepare_first(
     snapshot: &VerifiedSnapshot,
 ) -> Result<(FirstGeneration, String, Level), ApplyOutcome> {
     let loaded = load(bootstrap, &snapshot.payload).map_err(rejected)?;
-    let unavailable = unavailable_capabilities(&loaded.config);
+    let unavailable = unavailable_capabilities_in(&loaded.config, Mode::Managed);
     if !unavailable.is_empty() {
         return Err(rejected(unavailable));
     }
@@ -594,6 +617,13 @@ fn prepare_first(
         .into_iter()
         .filter(|w| w.code != METRICS_EXPOSED)
     {
+        emit(
+            Level::Warn,
+            "config_warning",
+            json!({ "code": warning.code, "pointer": warning.pointer, "message": warning.message }),
+        );
+    }
+    for warning in managed_warnings(&loaded.config) {
         emit(
             Level::Warn,
             "config_warning",
@@ -753,7 +783,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
     );
     register_metrics(telemetry.metrics(), &status);
     let admin = Arc::new(admin::AdminState::new(
-        CAPABILITIES.to_vec(),
+        capability_names(),
         Some(Arc::clone(&status)),
     ));
     let _admin_server = match admin::serve(admin_socket, Arc::clone(&admin)) {

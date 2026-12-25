@@ -30,9 +30,9 @@ mod weighted;
 
 pub use access_log::{ACCESS_LOG_THREAD, AccessLog};
 pub use capability::{
-    CAPABILITY_UNAVAILABLE, METRICS_EXPOSED, NOT_ENFORCED, PLUGIN_PAYLOAD_RISK,
-    PLUGIN_SERVER_CAPACITY, admin_warnings, startup_warnings, telemetry_warnings,
-    unavailable_capabilities,
+    CAPABILITY_UNAVAILABLE, METRICS_EXPOSED, Mode, NOT_ENFORCED, PLUGIN_PAYLOAD_RISK,
+    PLUGIN_SERVER_CAPACITY, TLS_KEY_FILE_IN_MANAGED_MODE, admin_warnings, managed_warnings,
+    startup_warnings, telemetry_warnings, unavailable_capabilities, unavailable_capabilities_in,
 };
 pub use deadline::{DEADLINE_EXCEEDED, Deadline};
 pub use events::{

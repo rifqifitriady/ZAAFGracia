@@ -54,6 +54,10 @@ pub(crate) const CAPABILITIES: [&str; 19] = [
     "python_plugins",
 ];
 
+/// Listed by a managed node only: the standalone `/v1/status` never claims
+/// them (E2a).
+pub(crate) const MANAGED_ONLY_CAPABILITIES: [&str; 1] = ["secret_bundle"];
+
 /// Access log queue length; entries beyond it are dropped and counted.
 pub(crate) const ACCESS_LOG_CAPACITY: usize = 4096;
 
@@ -847,10 +851,10 @@ mod tests {
     use gateway_distribution::client;
 
     use super::{
-        CAPABILITIES, FATAL, PLUGIN_UNAVAILABLE, Problem, SeriesKind, connect_target, exit_code,
-        install_panic_hook, overlaps, prepare_first, python_rows, python_server_series,
-        register_lua_queue_depth, register_python_server_metrics, safe_source_path,
-        wait_for_listeners,
+        CAPABILITIES, FATAL, MANAGED_ONLY_CAPABILITIES, PLUGIN_UNAVAILABLE, Problem, SeriesKind,
+        connect_target, exit_code, install_panic_hook, overlaps, prepare_first, python_rows,
+        python_server_series, register_lua_queue_depth, register_python_server_metrics,
+        safe_source_path, wait_for_listeners,
     };
 
     fn addr(s: &str) -> std::net::SocketAddr {
@@ -1127,6 +1131,14 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), 19, "a capability is listed twice");
+    }
+
+    #[test]
+    fn managed_only_capabilities_are_not_in_the_common_list() {
+        for name in MANAGED_ONLY_CAPABILITIES {
+            assert!(!CAPABILITIES.contains(&name), "{name}");
+        }
+        assert_eq!(MANAGED_ONLY_CAPABILITIES, ["secret_bundle"]);
     }
 
     #[test]

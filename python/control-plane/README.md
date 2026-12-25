@@ -345,6 +345,9 @@ you do that, restrict the port as described under [Exposing the distributor](#ex
   - `python_plugins` when a plugin has `kind: "python"` or the document has a `plugin_servers`
     list (even an empty one). `gatewayd` lists it since C4b; a node that does not (an older one) is
     shown `incompatible` with such a document.
+  - `secret_bundle` when a listener that is HTTPS names its certificate or key by secret reference
+    (`tls.certificate_ref`, `tls.private_key_ref`). Only a managed `gatewayd` lists it; a standalone
+    one refuses such a document with `CAPABILITY_UNAVAILABLE`.
 
   The names are emitted in the order of `NAMES` in `distributor/capabilities.py`.
 

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gateway_config::{CompiledConfig, Problem};
 use serde_json::json;
 
-use crate::capability::{startup_warnings, unavailable_capabilities};
+use crate::capability::{Mode, managed_warnings, startup_warnings, unavailable_capabilities_in};
 use crate::events::{Level, Telemetry, emit};
 use crate::generation::{GenerationTracker, Prepared, Reset, guarded, wait_for_jwks};
 use crate::health::HealthProbes;
@@ -361,7 +361,12 @@ impl Reloader {
 
     /// Every stage after load, shared by `reload` and `apply_bytes`.
     fn run_loaded(&self, loaded: Loaded) -> ReloadOutcome {
-        let unavailable = unavailable_capabilities(&loaded.config);
+        let mode = if self.bytes_loader.is_some() {
+            Mode::Managed
+        } else {
+            Mode::Standalone
+        };
+        let unavailable = unavailable_capabilities_in(&loaded.config, mode);
         if !unavailable.is_empty() {
             return ReloadOutcome::Invalid(unavailable);
         }
@@ -370,7 +375,10 @@ impl Reloader {
         if !restart.is_empty() {
             return ReloadOutcome::RestartRequired(restart);
         }
-        let warnings = startup_warnings(&loaded.config);
+        let mut warnings = startup_warnings(&loaded.config);
+        if mode == Mode::Managed {
+            warnings.extend(managed_warnings(&loaded.config));
+        }
         let previous = active.generation();
         let prepared = match self.prepare_with_deadline(loaded.config, previous + 1, active) {
             Ok(Ok(prepared)) => prepared,
