@@ -174,16 +174,25 @@ class Gateway:
         # Wait for serve's own readiness line, not for a TCP connect: the
         # startup probe sockets also accept connections. stderr goes to a file,
         # so nothing needs draining.
-        deadline = time.monotonic() + 40
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError(self._startup_failure("gatewayd exited early"))
-            if '"event":"ready"' in self.log_path.read_text():
-                starting = self.event("starting")
-                self.metrics_url = f"http://{starting['metrics_address']}/metrics"
-                return
-            time.sleep(0.05)
-        raise RuntimeError(self._startup_failure("gatewayd was not ready within 40s"))
+        # A constructor that raises returns no object, so nobody could stop a process that is still running.
+        try:
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(self._startup_failure("gatewayd exited early"))
+                if '"event":"ready"' in self.log_path.read_text():
+                    starting = self.event("starting")
+                    self.metrics_url = f"http://{starting['metrics_address']}/metrics"
+                    return
+                time.sleep(0.05)
+            raise RuntimeError(self._startup_failure("gatewayd was not ready within 40s"))
+        except BaseException:
+            if self.proc.poll() is None:
+                self.proc.kill()
+            self.proc.wait()
+            self._log.close()
+            self._stdout.close()
+            raise
 
     def _startup_failure(self, what: str) -> str:
         """`what`, the process state (still running, its exit code, or the

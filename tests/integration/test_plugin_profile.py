@@ -8,8 +8,14 @@ rest of tests/integration."""
 
 from __future__ import annotations
 
+import http.server
 import json
+import os
+import stat
+import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +23,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "performance"))
 
+import conftest  # noqa: E402
 import plugin_profile as profile  # noqa: E402
 
 METRICS = """\
@@ -202,3 +209,271 @@ def test_the_echo_child_starts_without_the_options_of_a_run(monkeypatch: pytest.
     monkeypatch.setattr(profile, "serve_echo", lambda: 0)
     monkeypatch.setattr(sys, "argv", ["plugin_profile.py", "--serve-echo"])
     assert profile.main() == 0
+
+
+# ---- the sample behind the numbers: a run that is incomplete or uncorrected must not read as a pass ------------------
+
+OHA_OK = {
+    "summary": {"successRate": 1.0, "requestsPerSec": 99.0},
+    "statusCodeDistribution": {"200": 100},
+    "latencyPercentiles": {"p50": 0.001, "p95": 0.002, "p99": 0.003, "p99.9": 0.004},
+}
+
+
+def access_log(tmp_path: Path, route: str, count: int) -> SimpleNamespace:
+    log = tmp_path / "access.log"
+    log.write_text("".join(json.dumps({"route_id": route, "duration_ms": 1.0}) + "\n" for _ in range(count)))
+    return SimpleNamespace(log_path=log)
+
+
+def metrics(route: str, ok: int, failed: int = 0, dropped: int = 0) -> str:
+    return (
+        f'gatewayd_requests_total{{route="{route}",status_class="2xx",error="none"}} {ok}\n'
+        f'gatewayd_requests_total{{route="{route}",status_class="5xx",error="plugin_failed"}} {failed}\n'
+        f"gatewayd_access_log_dropped_total {dropped}\n"
+    )
+
+
+def make_report(tmp_path: Path, raw: dict, *, requests: int = 100, lines: int | None = None, dropped: int = 0, failed: int = 0,
+                offered: float = 100) -> dict:
+    gw = access_log(tmp_path, "plain", requests + failed if lines is None else lines)
+    profile.LOG_WAIT_S = 0.0
+    return profile.report(gw, raw, "plain", None, metrics("plain", 0), metrics("plain", requests, failed, dropped), 0, [], offered)
+
+
+def test_a_complete_sample_passes_every_sample_verdict(tmp_path: Path) -> None:
+    out = make_report(tmp_path, OHA_OK)
+    assert profile.sample_verdicts("A", out) == {"A_load_tool_ok": "pass", "A_offered_rate_reached": "pass", "A_access_log_complete": "pass"}
+
+
+def test_a_load_tool_that_printed_nothing_fails_the_sample_and_exits_with_one(tmp_path: Path) -> None:
+    out = make_report(tmp_path, {"stderr": "boom", "returncode": 1}, requests=0, lines=0)
+    assert out["oha_ok"] is False
+    verdicts = profile.verdicts_abc({"A": out})
+    assert verdicts["A_load_tool_ok"] == "fail"
+    assert profile.exit_status(verdicts) == 1
+
+
+def test_a_run_that_did_not_reach_the_offered_rate_fails(tmp_path: Path) -> None:
+    slow = {**OHA_OK, "summary": {"successRate": 1.0, "requestsPerSec": 90.0}}  # 90 % of 100
+    assert profile.sample_verdicts("A", make_report(tmp_path, slow))["A_offered_rate_reached"] == "fail"
+    edge = {**OHA_OK, "summary": {"successRate": 1.0, "requestsPerSec": 95.0}}
+    assert profile.sample_verdicts("A", make_report(tmp_path, edge))["A_offered_rate_reached"] == "pass"
+
+
+def test_an_access_log_that_lost_or_lacks_lines_fails(tmp_path: Path) -> None:
+    assert profile.sample_verdicts("A", make_report(tmp_path, OHA_OK, dropped=3))["A_access_log_complete"] == "fail"
+    assert profile.sample_verdicts("A", make_report(tmp_path, OHA_OK, lines=99))["A_access_log_complete"] == "fail"
+    assert profile.sample_verdicts("A", make_report(tmp_path, OHA_OK, lines=101))["A_access_log_complete"] == "fail"
+    assert profile.sample_verdicts("A", make_report(tmp_path, OHA_OK, requests=0, lines=0))["A_access_log_complete"] == "fail"
+
+
+def test_requests_the_load_tool_could_not_complete_count_as_errors_but_its_own_cut_off_at_the_end_does_not(tmp_path: Path) -> None:
+    refused = {**OHA_OK, "errorDistribution": {"Connection refused (os error 111)": 10, "aborted due to deadline": 4}}
+    out = make_report(tmp_path, refused)
+    assert (out["oha_client_errors"], out["oha_aborted_at_end"]) == (10, 4)
+    assert out["gateway_error_rate"] == 0.0  # the gateway answered everything it saw ...
+    assert out["error_rate"] == pytest.approx(10 / 110)  # ... but ten requests never completed
+    assert profile.judge_error_rate(out["error_rate"]) == "fail"
+    cut_off = {**OHA_OK, "errorDistribution": {"aborted due to deadline": 32}}
+    assert make_report(tmp_path, cut_off)["error_rate"] == 0.0
+
+
+def test_an_error_rate_has_to_be_below_the_limit_not_at_it() -> None:
+    assert profile.judge_error_rate(0.0009) == "pass"
+    assert profile.judge_error_rate(0.001) == "fail"
+    assert profile.judge_error_rate(None) == "not measured"
+
+
+def test_a_run_without_a_single_passed_verdict_exits_with_one() -> None:
+    assert profile.exit_status({"A_error_rate": "not measured", "B_stage_p95_ms": "not measured"}) == 1
+    assert profile.exit_status({}) == 1
+    assert profile.exit_status({"A_error_rate": "pass", "B_stage_p95_ms": "not measured"}) == 0
+    assert profile.exit_status({"A_error_rate": "pass", "B_stage_p95_ms": "fail"}) == 1
+
+
+def test_the_script_exits_with_one_when_every_verdict_is_not_measured(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    nothing = {"verdicts": dict.fromkeys(profile.judge_recovery(False, None, RECOVERY_LIMIT_S), "not measured")}
+    monkeypatch.setattr(profile, "scenario_e", lambda args: nothing)
+    assert run_main(monkeypatch, tmp_path, "--scenarios", "E", "--duration", "60") == 1
+
+
+def test_the_load_tool_runs_with_latency_correction_and_is_recorded_as_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    started: list[list[str]] = []
+
+    class FakeProc:
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr(profile.subprocess, "Popen", lambda argv, **kwargs: started.append(argv) or FakeProc())
+    monkeypatch.setattr(profile, "RUNNING_LOAD_TOOLS", [])
+    proc = profile.start_oha("oha", "http://127.0.0.1:1/x", 100, 5, 4)
+    assert "--latency-correction" in started[0] and "-q" in started[0]
+    assert profile.RUNNING_LOAD_TOOLS == [proc]
+
+
+class Slow(http.server.BaseHTTPRequestHandler):
+    first = threading.Event()
+
+    def do_GET(self) -> None:
+        if not Slow.first.is_set():
+            Slow.first.set()
+            time.sleep(0.5)  # a stall of the gateway
+        self.send_response(200)
+        self.send_header("content-length", "0")
+        self.end_headers()
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+def test_a_probe_that_had_to_wait_for_a_stall_carries_the_delay() -> None:
+    Slow.first.clear()
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        with profile.Prober(f"http://127.0.0.1:{httpd.server_port}/x", 0.1) as prober:
+            time.sleep(1.2)
+        results = prober.results
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert len(results) >= 3
+    assert results[0][3] >= 400  # the stalled probe
+    assert results[1][3] >= 250  # due 0.1 s after the first, sent only when it returned: counted from when it was due
+    assert results[-1][3] < 100  # once the stall is over the delay is gone
+
+
+# ---- cleanup on the failure paths ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def recorded_processes(monkeypatch: pytest.MonkeyPatch):
+    started: list[subprocess.Popen] = []
+
+    class Recording(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+    monkeypatch.setattr(subprocess, "Popen", Recording)
+    yield started
+    for proc in started:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def temporary_directories(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    made: list[str] = []
+    real = profile.tempfile.mkdtemp
+    monkeypatch.setattr(profile.tempfile, "mkdtemp", lambda *a, **k: made.append(real(*a, **k)) or made[-1])
+    return made
+
+
+def test_a_plugin_server_that_exits_at_start_leaves_no_directory(monkeypatch: pytest.MonkeyPatch, recorded_processes: list) -> None:
+    made = temporary_directories(monkeypatch)
+    monkeypatch.setattr(profile, "server_environment", lambda: {"PATH": os.environ["PATH"]})  # no PYTHONPATH: it cannot start
+    with pytest.raises(RuntimeError, match="exited"):
+        profile.PluginServer()
+    assert made and not Path(made[0]).exists()
+
+
+def test_a_plugin_server_that_never_listens_is_stopped_and_its_directory_removed(monkeypatch: pytest.MonkeyPatch, recorded_processes: list) -> None:
+    made = temporary_directories(monkeypatch)
+    monkeypatch.setattr(profile.PluginServer, "START_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(profile.PluginServer, "_accepts", lambda self: False)
+    with pytest.raises(RuntimeError, match="did not listen"):
+        profile.PluginServer()
+    assert recorded_processes and all(proc.poll() is not None for proc in recorded_processes)
+    assert not Path(made[0]).exists()
+
+
+def test_an_upstream_that_reports_no_address_is_stopped(monkeypatch: pytest.MonkeyPatch, recorded_processes: list) -> None:
+    monkeypatch.setattr(profile.Upstream, "command", staticmethod(lambda: ["sh", "-c", "exec sleep 300"]))
+    monkeypatch.setattr(profile.Upstream, "START_TIMEOUT_S", 0.3)
+    with pytest.raises(RuntimeError, match="did not report an address"):
+        profile.Upstream(None)
+    assert recorded_processes and all(proc.poll() is not None for proc in recorded_processes)
+
+
+def test_a_load_tool_that_is_still_running_is_ended(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded_processes: list) -> None:
+    fake = tmp_path / "oha"
+    fake.write_text("#!/bin/sh\nexec sleep 300\n")
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(profile, "RUNNING_LOAD_TOOLS", [])
+    proc = profile.start_oha(str(fake), "http://127.0.0.1:1/x", 1, 1, 1)
+    assert proc.poll() is None
+    profile.stop_load_tools()
+    assert proc.poll() is not None and profile.RUNNING_LOAD_TOOLS == []
+
+
+class Part:
+    """Stands in for the upstream, the plugin server and the gateway: records that it was stopped, and can fail."""
+
+    def __init__(self, name: str, log: list[str], fail_on_stop: bool = False, fail_on_start: bool = False, **_: object) -> None:
+        if fail_on_start:
+            raise RuntimeError(f"{name} did not start")
+        self.name, self.log, self.fail_on_stop = name, log, fail_on_stop
+        self.address, self.socket = "127.0.0.1:1", "/tmp/x.sock"
+
+    def stop(self) -> None:
+        self.log.append(self.name)
+        if self.fail_on_stop:
+            raise RuntimeError(f"{self.name} would not stop")
+
+    close = stop
+
+
+def patched_parts(monkeypatch: pytest.MonkeyPatch, **flags: dict) -> list[str]:
+    log: list[str] = []
+    monkeypatch.setattr(profile, "Upstream", lambda external: Part("upstream", log, **flags.get("upstream", {})))
+    monkeypatch.setattr(profile, "PluginServer", lambda **kw: Part("server", log, **flags.get("server", {})))
+    monkeypatch.setattr(profile, "Gateway", lambda config, workdir: Part("gateway", log, **flags.get("gateway", {})))
+    monkeypatch.setattr(profile, "stop_load_tools", lambda: log.append("load tools"))
+    return log
+
+
+ARGS = SimpleNamespace(upstream=None)
+
+
+def test_everything_started_is_stopped_when_the_body_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    log = patched_parts(monkeypatch)
+
+    def body(gw, server):
+        raise ValueError("the body failed")
+
+    with pytest.raises(ValueError):
+        profile.with_gateway({}, ARGS, body)
+    assert set(log) == {"load tools", "gateway", "server", "upstream"}
+
+
+def test_what_was_started_is_stopped_when_a_later_start_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    log = patched_parts(monkeypatch, gateway={"fail_on_start": True})
+    with pytest.raises(RuntimeError, match="gateway did not start"):
+        profile.with_gateway({}, ARGS, lambda gw, server: None)
+    assert set(log) == {"load tools", "server", "upstream"}
+
+
+def test_one_stop_that_fails_does_not_keep_the_others_from_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    log = patched_parts(monkeypatch, gateway={"fail_on_stop": True})
+    with pytest.raises(RuntimeError, match="would not stop"):
+        profile.with_gateway({}, ARGS, lambda gw, server: None)
+    assert set(log) == {"load tools", "gateway", "server", "upstream"}
+
+
+def test_a_gateway_that_is_not_ready_is_killed_by_its_constructor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "gatewayd"
+    fake.write_text('#!/bin/sh\necho $$ > "$(dirname "$3")/pid"\nexec sleep 300\n')  # argv: serve --config PATH
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    pidfile = tmp_path / "pid"
+    # The 40 s of the wait pass at once, but only after the fake process is running and has written its pid.
+    clock = SimpleNamespace(monotonic=lambda: 1000.0 if pidfile.exists() else 0.0, sleep=lambda seconds: time.sleep(0.01))
+    monkeypatch.setattr(conftest, "gatewayd_bin", lambda: fake)
+    monkeypatch.setattr(conftest, "time", clock)
+    config = profile.gateway_config(profile.free_port(), "127.0.0.1:2", "/tmp/x.sock")
+    with pytest.raises(RuntimeError, match="not ready"):
+        conftest.Gateway(config, tmp_path)
+    pid = int((tmp_path / "pid").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
