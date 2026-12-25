@@ -226,7 +226,7 @@ fn path_prefix_obeys_segment_boundary() {
 
 - [x] Test deadline, queue saturation, malformed output, protected header, plugin crash dan cancelled work.
 - [x] Implementasikan UDS transport, persistent connection, max payload/in-flight/queue.
-- [ ] Plugin process tidak mendapat CP credential: user `gateway-plugin` terpisah, unit ber-hardening (`InaccessiblePaths`, tanpa capability, `AF_UNIX` saja) dan test batas credential (`python/plugin-server/tests/test_linux_boundary.py`, `deploy/tests/plugin-smoke.sh`) ada pada C4c; centang setelah kedua test itu lulus di runner atau VM Linux (lokal macOS hanya melewati).
+- [x] Plugin process tidak mendapat CP credential: user `gateway-plugin` terpisah, unit ber-hardening (`InaccessiblePaths`, tanpa capability, `AF_UNIX` saja) dan test batas credential (`python/plugin-server/tests/test_linux_boundary.py`, `deploy/tests/plugin-smoke.sh`) ada pada C4c; kedua test itu lulus di runner Linux pada commit `a1b38cc` (boundary test sebagai root, amd64; `plugin-smoke.sh` amd64 dan arm64). **Bukti:** `docs/evidence/python-plugin-c4d/README.md`.
 - [x] Uji fail-open hanya untuk optional enrichment; default fail-closed; CPU-heavy process termination terdokumentasi (`docs/runbooks/python-plugins.md`: watchdog 10 s membunuh dan me-restart server yang loop-nya terblokir).
 - [ ] Jalankan E2E dan simpan p95/p99 profil plugin terpisah; breakpoint `feat: add optional external Python plugins`.
 

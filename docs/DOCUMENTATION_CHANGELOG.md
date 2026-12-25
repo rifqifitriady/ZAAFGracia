@@ -1,5 +1,11 @@
 # Changelog dokumentasi
 
+## C4d, bukti Linux pertama — 26 Desember 2026
+
+- Run CI pertama pada commit `a1b38cc` (PR draft 23, 25 Desember 2026) lulus dan dicatat di `docs/evidence/python-plugin-c4d/README.md` (id run dan nama langkah, tanpa log): workflow Package (`plugin-smoke.sh` dan `plugin-managed-smoke.sh`, amd64 dan arm64), workflow plugin-server (422 test lulus, 2 dilewati; `test_linux_boundary.py` sebagai root, 2 lulus, amd64 saja) dan workflow Rust, control-plane dan console (amd64; Rust juga arm64).
+- Kotak batas credential pada C4 di IMPLEMENTATION_PLAN dicentang. Kotak E2E dengan p95/p99 tetap kosong.
+- Diselaraskan: ACCEPTANCE_MATRIX (FR-19), OPERATIONS ("What has been checked"), PROJECT_STRUCTURE, rencana C4d (status bukti pada ADR). Belum ada: profil latensi di VM lab per arsitektur, skenario C, D dan E, soak 24 jam; FR-19 tetap belum lengkap.
+
 ## U3-managed, bagian b — 24 Desember 2026
 
 - Console managed kini bisa mengedit draft (editor yang sama dengan console lokal, autosave dengan `If-Match`), validasi dengan `gatewayd` control plane, review diff pointer terhadap revisi saat ini, publish canary-only, "Use as draft", "Compare with draft" dan "New deployment set" (global admin). Console server menambah lima route ke allow-list (buat set, baca dan simpan draft, validate, publish). Rollback, publish immediate, halt, promote, kebijakan rollout dan step-up (U3m-c) belum ada.
