@@ -2,7 +2,7 @@
 //! listeners are bound once, and the admin socket and metrics endpoint are
 //! opened once at startup.
 
-use gateway_config::{CompiledConfig, Problem};
+use gateway_config::{CompiledConfig, CompiledListener, Problem, TlsSource};
 
 pub const RESTART_REQUIRED: &str = "RESTART_REQUIRED";
 
@@ -43,7 +43,7 @@ fn problem(pointer: String, what: &str) -> Problem {
     )
 }
 
-/// Listener id, address, protocol, `http2` and TLS path changes, one problem
+/// Listener id, address, protocol, `http2` and TLS source changes, one problem
 /// per changed pointer.
 fn listener_changes(active: &CompiledConfig, candidate: &CompiledConfig) -> Vec<Problem> {
     let mut problems = Vec::new();
@@ -75,15 +75,28 @@ fn listener_changes(active: &CompiledConfig, candidate: &CompiledConfig) -> Vec<
                     "a listener's http2 setting",
                 );
             }
-            if old.tls != new.tls {
+            if tls_needs_restart(old, new) {
                 push(
                     format!("/spec/listeners/{i}/tls"),
-                    "a listener's certificate or key path",
+                    "a listener's certificate source or file path",
                 );
             }
         }
     }
     problems
+}
+
+/// Files to files with other paths, and any change of source kind, need a
+/// restart. Reference to reference never does: the ids may change and the
+/// certificate cell takes the new material (E2 spec 9.4).
+fn tls_needs_restart(old: &CompiledListener, new: &CompiledListener) -> bool {
+    fn source(listener: &CompiledListener) -> Option<TlsSource<'_>> {
+        listener.tls.as_ref().and_then(|tls| tls.source())
+    }
+    match (source(old), source(new)) {
+        (Some(TlsSource::Refs { .. }), Some(TlsSource::Refs { .. })) => false,
+        (a, b) => a != b,
+    }
 }
 
 #[cfg(test)]
@@ -251,6 +264,30 @@ mod tests {
         assert_eq!(
             pointers(&restart_required(&active, &compile(&changed))),
             ["/spec/listeners"]
+        );
+    }
+
+    #[test]
+    fn references_may_change_but_the_source_kind_may_not() {
+        let mut files = doc();
+        files["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+        files["spec"]["listeners"][0]["tls"] =
+            json!({ "certificate_file": "/a.pem", "private_key_file": "/a.key" });
+        let mut refs = files.clone();
+        refs["spec"]["listeners"][0]["tls"] =
+            json!({ "certificate_ref": "one-cert", "private_key_ref": "one-key" });
+        let mut other_refs = files.clone();
+        other_refs["spec"]["listeners"][0]["tls"] =
+            json!({ "certificate_ref": "two-cert", "private_key_ref": "two-key" });
+        let (files, refs, other_refs) = (compile(&files), compile(&refs), compile(&other_refs));
+        assert!(restart_required_managed(&refs, &other_refs).is_empty());
+        assert_eq!(
+            pointers(&restart_required_managed(&files, &refs)),
+            ["/spec/listeners/0/tls"]
+        );
+        assert_eq!(
+            pointers(&restart_required_managed(&refs, &files)),
+            ["/spec/listeners/0/tls"]
         );
     }
 }

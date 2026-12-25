@@ -3,6 +3,7 @@
 
 mod access_log;
 mod capability;
+mod cert_cell;
 mod client_ip;
 mod cors;
 mod deadline;
@@ -34,6 +35,7 @@ pub use capability::{
     PLUGIN_SERVER_CAPACITY, TLS_KEY_FILE_IN_MANAGED_MODE, admin_warnings, managed_warnings,
     startup_warnings, telemetry_warnings, unavailable_capabilities, unavailable_capabilities_in,
 };
+pub use cert_cell::{CellAccept, CertCell, LeafMaterial, ListenerCerts, Staged, listener_certs};
 pub use deadline::{DEADLINE_EXCEEDED, Deadline};
 pub use events::{
     Level, NoTelemetry, Telemetry, emit, emit_lifecycle, install_sink, level, set_level,
@@ -71,5 +73,6 @@ pub use snapshot::{
 pub use telemetry::GatewayTelemetry;
 pub use tls::{
     CaBundle, TLS_INVALID, TLS_UNAVAILABLE, listener_certificate_not_after, listener_tls,
+    listener_tls_with,
 };
 pub use weighted::WeightedCursor;

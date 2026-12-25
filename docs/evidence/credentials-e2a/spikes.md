@@ -12,6 +12,7 @@ Each section records one open item of the E2 spec (section 22), what was run, wh
 - Not covered here: Linux, and the BoringSSL or rustls Pingora backends (the repository builds Pingora with the OpenSSL backend only).
 - Consequence: PASS. The listener certificate can be rotated in place through the certificate callback, without restarting the process.
 - Not exercised: session resumption. A resumed TLS session does not call the callback (as Pingora's acceptor is read), so a client holding a session ticket keeps the pre-rotation certificate until the ticket expires; rotation has to account for that. The concurrency test ran on a single-threaded runtime and the callback has no await point, so it cannot show a torn read; it shows only that every handshake saw one whole certificate.
+- Resumption, checked later against the real certificate cell (`cert_cell::tests::a_resumed_tls_13_session_does_not_call_the_callback` and the TLS 1.2 twin, macOS host, OpenSSL 3.6.2): the server resumed the session, the callback was not called for it, and the client kept the certificate of the session it resumed; the next full handshake got the rotated certificate. So the assumption holds: a rotated certificate reaches new full handshakes at once and resumed sessions only after their ticket ends (2 hours by default). The test client has to reuse one SSL context across its handshakes; with a new context for each one the server never resumed, with or without a certificate callback.
 
 ## S2: generated code without Debug, zeroing, dependencies (O4, O13)
 

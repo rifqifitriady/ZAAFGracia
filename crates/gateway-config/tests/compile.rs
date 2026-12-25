@@ -1698,12 +1698,25 @@ fn files_and_references_do_not_mix_and_pairs_are_whole() {
 
 #[test]
 fn a_reference_is_an_identifier() {
-    let doc = https_with(json!({ "certificate_ref": "Edge_Cert", "private_key_ref": "edge-key" }));
-    assert_eq!(
-        codes_and_pointers(compile_err(&doc)),
-        vec![(
-            codes::SCHEMA_VIOLATION,
-            "/spec/listeners/0/tls/certificate_ref".to_string()
-        )]
-    );
+    let cases = [
+        (
+            json!({ "certificate_ref": "Edge_Cert", "private_key_ref": "edge-key" }),
+            "/spec/listeners/0/tls/certificate_ref",
+        ),
+        (
+            json!({ "certificate_ref": "edge-cert", "private_key_ref": "Edge_Key" }),
+            "/spec/listeners/0/tls/private_key_ref",
+        ),
+        (
+            json!({ "certificate_ref": "edge-cert", "private_key_ref": "" }),
+            "/spec/listeners/0/tls/private_key_ref",
+        ),
+    ];
+    for (tls, pointer) in cases {
+        assert_eq!(
+            codes_and_pointers(compile_err(&https_with(tls.clone()))),
+            vec![(codes::SCHEMA_VIOLATION, pointer.to_string())],
+            "{tls}"
+        );
+    }
 }

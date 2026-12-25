@@ -631,8 +631,12 @@ fn prepare_first(
         );
     }
     let level = loaded.config.native.spec.telemetry.log_level.into();
-    let first = serve::prepare_first(loaded.config, bootstrap.directory())
-        .map_err(|problem| rejected(vec![problem]))?;
+    let first = serve::prepare_first(
+        loaded.config,
+        bootstrap.directory(),
+        &gateway_config::SecretBundle::empty(),
+    )
+    .map_err(|problem| rejected(vec![problem]))?;
     Ok((first, loaded.sha256, level))
 }
 

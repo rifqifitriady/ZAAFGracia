@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gateway_config::{CompiledConfig, Problem};
+use gateway_config::{CompiledConfig, Problem, SecretBundle};
 use serde_json::json;
 
 use crate::capability::{Mode, managed_warnings, startup_warnings, unavailable_capabilities_in};
+use crate::cert_cell::listener_certs;
 use crate::events::{Level, Telemetry, emit};
 use crate::generation::{GenerationTracker, Prepared, Reset, guarded, wait_for_jwks};
 use crate::health::HealthProbes;
@@ -278,7 +279,12 @@ impl Reloader {
         if self.bytes_loader.is_some() {
             return self.finish(trigger, ReloadOutcome::Internal);
         }
-        self.reload_with(trigger, wait, &|| (self.loader)(&self.path))
+        self.reload_with(
+            trigger,
+            wait,
+            &|| (self.loader)(&self.path),
+            &SecretBundle::empty(),
+        )
     }
 
     /// Applies configuration bytes from the control plane through the same
@@ -286,10 +292,22 @@ impl Reloader {
     /// prepare stuck past its deadline makes it `Busy`. `Internal` when this
     /// reloader was not built with `new_managed`.
     pub fn apply_bytes(&self, trigger: Trigger, bytes: &[u8]) -> ReloadOutcome {
+        self.apply_snapshot(trigger, bytes, &SecretBundle::empty())
+    }
+
+    /// `apply_bytes` with the snapshot's secret bundle (E2a): listeners that
+    /// name their certificate by reference are checked against it before the
+    /// generation is prepared and swap their certificate once it is published.
+    pub fn apply_snapshot(
+        &self,
+        trigger: Trigger,
+        bytes: &[u8],
+        secrets: &SecretBundle,
+    ) -> ReloadOutcome {
         let Some(bytes_loader) = self.bytes_loader.as_ref() else {
             return self.finish(trigger, ReloadOutcome::Internal);
         };
-        self.reload_with(trigger, true, &|| bytes_loader(bytes))
+        self.reload_with(trigger, true, &|| bytes_loader(bytes), secrets)
     }
 
     fn reload_with(
@@ -297,6 +315,7 @@ impl Reloader {
         trigger: Trigger,
         wait: bool,
         load: &dyn Fn() -> Result<Loaded, Vec<Problem>>,
+        secrets: &SecretBundle,
     ) -> ReloadOutcome {
         if !self.ready.load(Ordering::SeqCst) {
             return self.finish(trigger, ReloadOutcome::NotReady);
@@ -322,14 +341,15 @@ impl Reloader {
         // A panic anywhere in the pipeline (a post-publish hook included) is
         // outcome `internal`: the caller gets an answer, `last` is updated and
         // the SIGHUP thread survives.
-        let outcome = catch_unwind(AssertUnwindSafe(|| self.run(load))).unwrap_or_else(|_| {
-            emit(
-                Level::Error,
-                "reload_panicked",
-                json!({ "trigger": trigger.as_str() }),
-            );
-            ReloadOutcome::Internal
-        });
+        let outcome =
+            catch_unwind(AssertUnwindSafe(|| self.run(load, secrets))).unwrap_or_else(|_| {
+                emit(
+                    Level::Error,
+                    "reload_panicked",
+                    json!({ "trigger": trigger.as_str() }),
+                );
+                ReloadOutcome::Internal
+            });
         self.finish(trigger, outcome)
     }
 
@@ -349,18 +369,22 @@ impl Reloader {
         }
     }
 
-    fn run(&self, load: &dyn Fn() -> Result<Loaded, Vec<Problem>>) -> ReloadOutcome {
+    fn run(
+        &self,
+        load: &dyn Fn() -> Result<Loaded, Vec<Problem>>,
+        secrets: &SecretBundle,
+    ) -> ReloadOutcome {
         if self.prepare_is_stuck() {
             return ReloadOutcome::Busy;
         }
         match load() {
-            Ok(loaded) => self.run_loaded(loaded),
+            Ok(loaded) => self.run_loaded(loaded, secrets),
             Err(problems) => ReloadOutcome::Invalid(problems),
         }
     }
 
     /// Every stage after load, shared by `reload` and `apply_bytes`.
-    fn run_loaded(&self, loaded: Loaded) -> ReloadOutcome {
+    fn run_loaded(&self, loaded: Loaded, secrets: &SecretBundle) -> ReloadOutcome {
         let mode = if self.bytes_loader.is_some() {
             Mode::Managed
         } else {
@@ -375,6 +399,16 @@ impl Reloader {
         if !restart.is_empty() {
             return ReloadOutcome::RestartRequired(restart);
         }
+        let ref_problems = gateway_config::check_refs(&loaded.config, secrets);
+        if !ref_problems.is_empty() {
+            return ReloadOutcome::Invalid(ref_problems);
+        }
+        // Every reference leaf is parsed and checked now; it is served only
+        // once the generation that names it is published (`commit` below).
+        let staged = match listener_certs().stage(&loaded.config, secrets) {
+            Ok(staged) => staged,
+            Err(problems) => return ReloadOutcome::Invalid(problems),
+        };
         let mut warnings = startup_warnings(&loaded.config);
         if mode == Mode::Managed {
             warnings.extend(managed_warnings(&loaded.config));
@@ -401,6 +435,10 @@ impl Reloader {
         if self.store.publish_shared(Arc::clone(&snapshot)).is_err() {
             return ReloadOutcome::Internal;
         }
+        // The generation is live: its listeners now serve the staged leaves.
+        // A refused publish or a shutdown above drops `staged` and changes
+        // nothing.
+        staged.commit();
         // Report the new generation before anything that could panic runs.
         let changed = {
             let mut state = self.lock_state();
@@ -695,5 +733,206 @@ mod tests {
             state_reset_fields(&policy),
             json!({ "kind": "rate_limit", "id": "ip" })
         );
+    }
+
+    // The registry is process-wide, so each of these tests uses a listener id of its own.
+
+    /// A self-signed certificate and its key, valid for another `seconds`
+    /// (an expired one when negative), as the two PEM texts.
+    fn pems(seconds: i64) -> (Vec<u8>, Vec<u8>) {
+        use openssl::asn1::Asn1Time;
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::hash::MessageDigest;
+        use openssl::nid::Nid;
+        use openssl::pkey::PKey;
+        use openssl::x509::{X509, X509NameBuilder};
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "api.localhost").unwrap();
+        let name = name.build();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::from_unix(now - 7200).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::from_unix(now + seconds).unwrap())
+            .unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+        (
+            builder.build().to_pem().unwrap(),
+            key.private_key_to_pem_pkcs8().unwrap(),
+        )
+    }
+
+    fn secret(id: &str, pem: Vec<u8>) -> gateway_config::SecretEntry {
+        gateway_config::SecretEntry {
+            id: id.into(),
+            version: "1".into(),
+            media_type: "application/x-pem-file".into(),
+            sha256: openssl::sha::sha256(&pem),
+            value: gateway_config::Secret::new(pem),
+        }
+    }
+
+    fn bundle_of(seconds: i64) -> SecretBundle {
+        let (cert, key) = pems(seconds);
+        SecretBundle::from_entries(vec![secret("edge-cert", cert), secret("edge-key", key)])
+            .unwrap()
+    }
+
+    fn leaf_der(listener: &str) -> Vec<u8> {
+        listener_certs().current(listener).unwrap().chain[0]
+            .to_der()
+            .unwrap()
+    }
+
+    /// A reloader whose first generation serves `listener` by reference with
+    /// a first bundle; returns it with the document that names the secrets.
+    fn reference_reloader(listener: &str, prepare: Option<Box<PrepareFn>>) -> (Reloader, Value) {
+        let mut doc = doc();
+        doc["spec"]["listeners"][0]["id"] = json!(listener);
+        doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+        doc["spec"]["listeners"][0]["tls"] =
+            json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" });
+        doc["spec"]["routes"][0]["listener_id"] = json!(listener);
+        let first = compile(&bytes(&doc)).ok().unwrap().config;
+        crate::tls::listener_tls_with(&first.listeners, &bundle_of(3600), listener_certs())
+            .unwrap();
+        let snapshot = Snapshot::prepare(first, 1).unwrap();
+        let generation = Generation::new(snapshot);
+        let mut parts = parts();
+        parts.store = Arc::new(SnapshotStore::new_shared(Arc::clone(&generation.snapshot)));
+        parts.tracker = Arc::new(GenerationTracker::new(generation));
+        if let Some(prepare) = prepare {
+            parts.prepare = prepare;
+        }
+        (Reloader::new_managed(parts, Box::new(compile)), doc)
+    }
+
+    #[test]
+    fn a_new_bundle_rotates_the_certificate_once_its_generation_is_published() {
+        let (reloader, doc) = reference_reloader("rot-ok", None);
+        let before = leaf_der("rot-ok");
+        let outcome = reloader.apply_snapshot(Trigger::Managed, &bytes(&doc), &bundle_of(3600));
+        assert!(
+            matches!(outcome, ReloadOutcome::Applied { generation: 2, .. }),
+            "{outcome:?}"
+        );
+        assert_ne!(leaf_der("rot-ok"), before);
+        // The references may change too, and an unchanged document still rotates.
+        let mut renamed = doc.clone();
+        renamed["spec"]["listeners"][0]["tls"] =
+            json!({ "certificate_ref": "next-cert", "private_key_ref": "next-key" });
+        let (cert, key) = pems(3600);
+        let next =
+            SecretBundle::from_entries(vec![secret("next-cert", cert), secret("next-key", key)])
+                .unwrap();
+        let before = leaf_der("rot-ok");
+        let outcome = reloader.apply_snapshot(Trigger::Managed, &bytes(&renamed), &next);
+        assert!(
+            matches!(outcome, ReloadOutcome::Applied { generation: 3, .. }),
+            "{outcome:?}"
+        );
+        assert_ne!(leaf_der("rot-ok"), before);
+    }
+
+    #[test]
+    fn a_refused_bundle_keeps_the_generation_and_the_certificate() {
+        let (reloader, doc) = reference_reloader("rot-refused", None);
+        let before = leaf_der("rot-refused");
+        let seen = |outcome: ReloadOutcome| match outcome {
+            ReloadOutcome::Invalid(problems) => problems
+                .iter()
+                .map(|p| (p.code, p.pointer.clone()))
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        // Expired material.
+        assert_eq!(
+            seen(reloader.apply_snapshot(Trigger::Managed, &bytes(&doc), &bundle_of(-60))),
+            [(
+                crate::tls::TLS_INVALID,
+                "/spec/listeners/0/tls/certificate_ref".to_string()
+            )]
+        );
+        // A reference the bundle lacks, and a secret nothing names.
+        let (cert, _) = pems(3600);
+        let only_cert = SecretBundle::from_entries(vec![secret("edge-cert", cert)]).unwrap();
+        assert_eq!(
+            seen(reloader.apply_snapshot(Trigger::Managed, &bytes(&doc), &only_cert)),
+            [(
+                gateway_config::SECRET_MISSING,
+                "/spec/listeners/0/tls/private_key_ref".to_string()
+            )]
+        );
+        let (cert, key) = pems(3600);
+        let extra = SecretBundle::from_entries(vec![
+            secret("edge-cert", cert),
+            secret("edge-key", key),
+            secret("stray", b"x".to_vec()),
+        ])
+        .unwrap();
+        assert_eq!(
+            seen(reloader.apply_snapshot(Trigger::Managed, &bytes(&doc), &extra)),
+            [(
+                gateway_config::SECRET_UNREFERENCED,
+                "/secrets/stray".to_string()
+            )]
+        );
+        // No bundle at all (`apply_bytes`).
+        assert_eq!(
+            seen(reloader.apply_bytes(Trigger::Managed, &bytes(&doc))),
+            [
+                (
+                    gateway_config::SECRET_MISSING,
+                    "/spec/listeners/0/tls/certificate_ref".to_string()
+                ),
+                (
+                    gateway_config::SECRET_MISSING,
+                    "/spec/listeners/0/tls/private_key_ref".to_string()
+                ),
+            ]
+        );
+        assert_eq!(reloader.active().generation, 1);
+        assert_eq!(leaf_der("rot-refused"), before);
+    }
+
+    #[test]
+    fn a_generation_that_is_not_published_does_not_rotate_the_certificate() {
+        let failing: Box<PrepareFn> =
+            Box::new(|_, _, _, _| Err(Problem::new("PLUGIN_UNAVAILABLE", "/spec", "refused")));
+        let (reloader, doc) = reference_reloader("rot-unpublished", Some(failing));
+        let before = leaf_der("rot-unpublished");
+        let outcome = reloader.apply_snapshot(Trigger::Managed, &bytes(&doc), &bundle_of(3600));
+        assert!(matches!(outcome, ReloadOutcome::Invalid(_)), "{outcome:?}");
+        assert_eq!(reloader.active().generation, 1);
+        assert_eq!(leaf_der("rot-unpublished"), before);
+    }
+
+    #[test]
+    fn switching_between_files_and_references_needs_a_restart_and_rotates_nothing() {
+        let (reloader, doc) = reference_reloader("rot-switch", None);
+        let before = leaf_der("rot-switch");
+        let mut files = doc.clone();
+        files["spec"]["listeners"][0]["tls"] =
+            json!({ "certificate_file": "/a.pem", "private_key_file": "/a.key" });
+        let outcome =
+            reloader.apply_snapshot(Trigger::Managed, &bytes(&files), &SecretBundle::empty());
+        match outcome {
+            ReloadOutcome::RestartRequired(problems) => {
+                assert_eq!(problems[0].pointer, "/spec/listeners/0/tls");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(leaf_der("rot-switch"), before);
     }
 }

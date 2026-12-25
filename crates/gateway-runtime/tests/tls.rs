@@ -3,7 +3,10 @@
 use std::path::Path;
 
 use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
-use gateway_runtime::{Snapshot, TLS_INVALID, TLS_UNAVAILABLE, listener_tls};
+use gateway_config::{SECRET_MISSING, Secret, SecretBundle, SecretEntry};
+use gateway_runtime::{
+    ListenerCerts, Snapshot, TLS_INVALID, TLS_UNAVAILABLE, listener_tls, listener_tls_with,
+};
 use openssl::asn1::Asn1Time;
 use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::MessageDigest;
@@ -245,4 +248,229 @@ fn missing_or_garbage_ca_file_fails_prepare() {
         "{}",
         problem.message
     );
+}
+
+fn entry(id: &str, pem: Vec<u8>) -> SecretEntry {
+    SecretEntry {
+        id: id.into(),
+        version: "1".into(),
+        media_type: "application/x-pem-file".into(),
+        sha256: openssl::sha::sha256(&pem),
+        value: Secret::new(pem),
+    }
+}
+
+fn refs_config() -> CompiledConfig {
+    let mut doc = minimal();
+    doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+    doc["spec"]["listeners"][0]["tls"] =
+        json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" });
+    compile(&doc)
+}
+
+fn bundle(k: &PKey<Private>, from: i64, to: i64) -> SecretBundle {
+    SecretBundle::from_entries(vec![
+        entry("edge-cert", certificate(k, from, to).to_pem().unwrap()),
+        entry("edge-key", k.private_key_to_pem_pkcs8().unwrap()),
+    ])
+    .unwrap()
+}
+
+fn fingerprint(certs: &ListenerCerts, listener: &str) -> Vec<u8> {
+    certs.current(listener).unwrap().chain[0]
+        .digest(MessageDigest::sha256())
+        .unwrap()
+        .to_vec()
+}
+
+/// The problem of a reference listener built from `bundle`.
+fn reference_problem(bundle: &SecretBundle, certs: &ListenerCerts) -> gateway_config::Problem {
+    match listener_tls_with(&refs_config().listeners, bundle, certs) {
+        Ok(_) => panic!("expected a problem"),
+        Err(problem) => problem,
+    }
+}
+
+#[test]
+fn a_listener_by_reference_gets_settings_and_a_registered_cell() {
+    let certs = ListenerCerts::default();
+    let k = key();
+    let config = refs_config();
+    let settings = listener_tls_with(&config.listeners, &bundle(&k, -60, 86_400), &certs).unwrap();
+    assert!(settings[0].is_some());
+    assert_eq!(certs.not_after().len(), 1);
+    assert_eq!(certs.not_after()[0].0, config.listeners[0].id);
+}
+
+#[test]
+fn a_reference_problem_names_the_pointer_and_never_the_material() {
+    let certs = ListenerCerts::default();
+    let k = key();
+    // Expired.
+    let problem = reference_problem(&bundle(&k, -3600, -60), &certs);
+    assert_eq!(problem.code, TLS_INVALID);
+    assert_eq!(problem.pointer, "/spec/listeners/0/tls/certificate_ref");
+    assert_eq!(problem.message, "certificate has expired");
+    // The key of another certificate.
+    let other = key();
+    let mixed = SecretBundle::from_entries(vec![
+        entry("edge-cert", certificate(&k, -60, 86_400).to_pem().unwrap()),
+        entry("edge-key", other.private_key_to_pem_pkcs8().unwrap()),
+    ])
+    .unwrap();
+    let problem = reference_problem(&mixed, &certs);
+    assert_eq!(problem.code, TLS_INVALID);
+    assert_eq!(problem.pointer, "/spec/listeners/0/tls/private_key_ref");
+    assert!(!format!("{problem:?}").contains("BEGIN"));
+    // Nothing was registered by the failures.
+    assert!(certs.not_after().is_empty());
+}
+
+#[test]
+fn a_garbage_or_encrypted_secret_is_invalid_at_its_own_pointer_and_never_echoed() {
+    let certs = ListenerCerts::default();
+    let k = key();
+    let garbage_cert = SecretBundle::from_entries(vec![
+        entry("edge-cert", b"cert-canary not pem".to_vec()),
+        entry("edge-key", k.private_key_to_pem_pkcs8().unwrap()),
+    ])
+    .unwrap();
+    let problem = reference_problem(&garbage_cert, &certs);
+    assert_eq!(problem.code, TLS_INVALID);
+    assert_eq!(problem.pointer, "/spec/listeners/0/tls/certificate_ref");
+    assert_eq!(
+        problem.message,
+        "the certificate secret is not a PEM certificate chain"
+    );
+    assert!(!format!("{problem:?}").contains("canary"));
+
+    let garbage_key = SecretBundle::from_entries(vec![
+        entry("edge-cert", certificate(&k, -60, 86_400).to_pem().unwrap()),
+        entry("edge-key", b"key-canary not pem".to_vec()),
+    ])
+    .unwrap();
+    let problem = reference_problem(&garbage_key, &certs);
+    assert_eq!(problem.code, TLS_INVALID);
+    assert_eq!(problem.pointer, "/spec/listeners/0/tls/private_key_ref");
+    assert_eq!(
+        problem.message,
+        "the private key secret is not an unencrypted PEM private key"
+    );
+    assert!(!format!("{problem:?}").contains("canary"));
+
+    let encrypted = SecretBundle::from_entries(vec![
+        entry("edge-cert", certificate(&k, -60, 86_400).to_pem().unwrap()),
+        entry(
+            "edge-key",
+            k.private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b"phrase-canary")
+                .unwrap(),
+        ),
+    ])
+    .unwrap();
+    let problem = reference_problem(&encrypted, &certs);
+    assert_eq!(problem.pointer, "/spec/listeners/0/tls/private_key_ref");
+    assert!(!format!("{problem:?}").contains("canary"));
+}
+
+#[test]
+fn a_reference_with_no_bundle_yet_is_a_missing_secret_at_the_reference_that_is_absent() {
+    let certs = ListenerCerts::default();
+    // The file-only wrapper has an empty bundle.
+    let problem = match listener_tls(&refs_config().listeners) {
+        Ok(_) => panic!("expected a problem"),
+        Err(problem) => problem,
+    };
+    assert_eq!(problem.code, SECRET_MISSING);
+    assert_eq!(problem.pointer, "/spec/listeners/0/tls/certificate_ref");
+
+    let problem = reference_problem(&SecretBundle::empty(), &certs);
+    assert_eq!(problem.code, SECRET_MISSING);
+    assert_eq!(problem.pointer, "/spec/listeners/0/tls/certificate_ref");
+
+    let k = key();
+    let only_cert = SecretBundle::from_entries(vec![entry(
+        "edge-cert",
+        certificate(&k, -60, 86_400).to_pem().unwrap(),
+    )])
+    .unwrap();
+    let problem = reference_problem(&only_cert, &certs);
+    assert_eq!(problem.code, SECRET_MISSING);
+    assert_eq!(problem.pointer, "/spec/listeners/0/tls/private_key_ref");
+
+    let only_key = SecretBundle::from_entries(vec![entry(
+        "edge-key",
+        k.private_key_to_pem_pkcs8().unwrap(),
+    )])
+    .unwrap();
+    let problem = reference_problem(&only_key, &certs);
+    assert_eq!(problem.code, SECRET_MISSING);
+    assert_eq!(problem.pointer, "/spec/listeners/0/tls/certificate_ref");
+    assert!(certs.not_after().is_empty());
+}
+
+#[test]
+fn a_staged_leaf_is_served_only_after_commit_and_a_refused_one_changes_nothing() {
+    let certs = ListenerCerts::default();
+    let (first, second) = (key(), key());
+    let config = refs_config();
+    listener_tls_with(&config.listeners, &bundle(&first, -60, 86_400), &certs).unwrap();
+    let before = fingerprint(&certs, "http");
+
+    let staged = certs.stage(&config, &bundle(&second, -60, 86_400)).unwrap();
+    assert_eq!(
+        fingerprint(&certs, "http"),
+        before,
+        "staging serves nothing yet"
+    );
+    drop(staged);
+    assert_eq!(
+        fingerprint(&certs, "http"),
+        before,
+        "a dropped stage changes nothing"
+    );
+
+    let bad = certs
+        .stage(&config, &bundle(&second, -3600, -60))
+        .unwrap_err();
+    assert_eq!(bad[0].code, TLS_INVALID);
+    assert_eq!(fingerprint(&certs, "http"), before);
+
+    certs
+        .stage(&config, &bundle(&second, -60, 86_400))
+        .unwrap()
+        .commit();
+    assert_ne!(fingerprint(&certs, "http"), before);
+}
+
+#[test]
+fn staging_without_the_secrets_is_refused_and_changes_nothing() {
+    let certs = ListenerCerts::default();
+    let config = refs_config();
+    listener_tls_with(&config.listeners, &bundle(&key(), -60, 86_400), &certs).unwrap();
+    let before = fingerprint(&certs, "http");
+    let problems = certs.stage(&config, &SecretBundle::empty()).unwrap_err();
+    assert_eq!(problems[0].code, SECRET_MISSING);
+    assert_eq!(problems[0].pointer, "/spec/listeners/0/tls/certificate_ref");
+    assert_eq!(fingerprint(&certs, "http"), before);
+}
+
+#[test]
+fn staging_a_listener_that_was_never_registered_is_refused() {
+    let certs = ListenerCerts::default();
+    let config = refs_config();
+    let problems = certs
+        .stage(&config, &bundle(&key(), -60, 86_400))
+        .unwrap_err();
+    assert_eq!(problems[0].code, gateway_runtime::RESTART_REQUIRED);
+}
+
+#[test]
+fn a_file_listener_has_nothing_to_stage() {
+    let certs = ListenerCerts::default();
+    let config = https_config("/c.pem", "/k.pem");
+    certs
+        .stage(&config, &SecretBundle::empty())
+        .unwrap()
+        .commit();
+    assert!(certs.not_after().is_empty());
 }
