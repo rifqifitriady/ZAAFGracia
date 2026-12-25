@@ -224,12 +224,12 @@ location / {
   until which the session counts as recently signed in (the end of the session when `step_up.enabled` is `false`), which
   the SPA uses to decide whether to ask before it shows a destructive button as ready.
 - **Step-up.** `GET /auth/step-up?return=PATH` (404 when `step_up.enabled` is `false`; the same rate limit as the
-  sign-in) sends the browser through the identity provider again with `prompt=login` and `max_age=0`. The session
+  sign-in) sends the browser through the identity provider again with `prompt=login` and `max_age=0`. With no signed-in session it starts no step-up: it is an ordinary sign-in that returns to the same page. The session
   cookie is `SameSite=Strict`, so the browser does not send it on the way back from the provider; the server therefore
   stores the id of the session in the pending sign-in when the step-up starts, and the `__Host-zaaf_login` cookie
   still ties that pending state to one browser. On the callback the ID token is checked as for a sign-in, and in
   addition its `sub` must equal the session's and its `auth_time` must be present, at most 60 seconds old and not
-  more than 30 seconds in the future. Then, and only then, `stepped_up_at` becomes now. The session keeps its tokens,
+  more than 30 seconds in the future (the "not earlier than the request started" rule of a sign-in is not applied here). Then, and only then, `stepped_up_at` becomes now. The session keeps its tokens,
   id and CSRF token. Every result is a redirect to the return path with `?stepup=ok` or `?stepup=<code>`
   (`step_up_failed`, `idp_unavailable`, `login_cancelled`, `access_denied`); a state that is unknown, used or older
   than 10 minutes, or a session that ended in between, goes to `/signin?error=state_invalid`. A failed step-up
@@ -256,7 +256,7 @@ location / {
   `Origin` equal to `public_origin`, and no `Sec-Fetch-Site: cross-site`. CORS is never enabled; `OPTIONS` is 405.
 - **Forwarding** is an allow-list (`zaaf_console_managed/forward.py`): validated path and query parameters, the
   user's own `Authorization`, the browser's `If-Match` and JSON body, no redirects, 4 MiB in and 8 MiB out,
-  timeouts, 6 calls in flight per session and 64 in total. Writes (set creation, `PUT` draft, validate, publish, rollback, halt, promote, `PUT` policy) have a 20-second deadline once the body has arrived (30 seconds at most) and are never retried. A publish body is checked strictly (`draft_version` and, optionally, a `rollout` object holding only `mode`; a repeated key is 400, anything else 422). A halt or promote body must be `{}`. Everything else is 404.
+  timeouts, 6 calls in flight per session and 64 in total. Writes (set creation, `PUT` draft, validate, publish, rollback, halt, promote, `PUT` policy) have a 20-second deadline once the body has arrived (30 seconds at most) and are never retried. A publish body is checked strictly (`draft_version` and, optionally, a `rollout` object holding only `mode`; a body that is not JSON (an empty one included) or repeats a key is 400, a media type other than `application/json` is 415, any other JSON that does not fit is 422). A halt or promote body must be `{}`: another JSON value is 422. Everything else is 404.
 - **Headers.** `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, HSTS on https,
   `Cache-Control: no-store` on `/api/*`, `/auth/*`, `/health/*` and the SPA shell, and the CSP
   `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self';

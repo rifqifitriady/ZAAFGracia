@@ -191,7 +191,7 @@ Kontrak ini usulan, belum endpoint yang tersedia:
 
 Routes, upstreams dan policy pada UI awal adalah view atas **satu dokumen konfigurasi berversi**. Ini menghindari desain CRUD terpisah yang menghasilkan referensi setengah tersimpan. Pada mode managed, endpoint draft/revision yang telah dirancang sebelumnya dapat dipakai melalui adapter yang konsisten; tidak membuat dua sumber kebenaran.
 
-Catatan (U3-managed): adapter managed berada pada level TypeScript `ConsoleApi`, bukan pada HTTP. Permukaan HTTP managed adalah `/api/managed/*` (allow-list ke control plane `/api/v1`) dan `/api/auth/*`, `/auth/*` pada `zaaf-console-managed`; `/api/console/*` di atas tetap kontrak mode lokal. Lihat `docs/design/specs/2026-12-16-console-u3-managed-design.md`. Operasi rollout (halt, force promote, rollback, kebijakan, Skip canary) dan step-up berada di mode managed saja; mode lokal tidak punya rollout.
+Catatan (U3-managed): adapter managed berada pada level TypeScript `ConsoleApi`, bukan pada HTTP. Permukaan HTTP managed adalah `/api/managed/*` (allow-list ke control plane `/api/v1`) dan `/api/auth/*`, `/auth/*` pada `zaaf-console-managed`; `/api/console/*` di atas tetap kontrak mode lokal. Lihat `docs/design/specs/2026-12-16-console-u3-managed-design.md`. Operasi rollout (halt, force promote, kebijakan rollout, Skip canary), rollback ke revisi yang dipublikasikan, dan step-up lewat identity provider berada di mode managed saja; mode lokal tidak punya rollout (rollback di mode lokal adalah pemulihan konfigurasi yang pernah diterapkan, dan re-autentikasi kata sandinya berbeda dari step-up).
 
 ## 9. Akses dan keamanan pengelolaan
 

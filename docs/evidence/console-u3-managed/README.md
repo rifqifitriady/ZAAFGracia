@@ -74,7 +74,7 @@ the server's own tests) is lifted, because the suite signs in about 150 times fr
 | `skip-canary` | The publish dialog of an administrator with "Skip canary" ticked and the set name typed one letter short |
 | `step-up-panel` (1440 px only) | The force-promote dialog of a session whose sign-in is older than the step-up window: the "Confirm it is you" panel with "Sign in again" |
 
-The six images of U3m-c are of dialogs and forms in the state a test reached; the page behind a dialog is the rollout, review or policy page. They are full-page captures, so a dialog that is taller than the window is cut at the window's edge: at 390 px the `skip-canary` dialog shows down to its typed-name field and its buttons are below the edge of the image, and at 1440 px the `step-up-panel` dialog is cut below the panel. A dialog scrolls inside itself (`overflow-y: auto`, a maximum height of the window less a margin); `managed-write.spec.ts` checks that the Publish and Cancel buttons of the publish dialog can be scrolled into view on a 320 px high window, but no test does this for the confirm buttons of these six states. The one look at the 390 px images before they were committed found nothing sideways cut off and the focus ring on the field that had it. The sentences in them show a gap before each full stop; the strings of the catalogue have none, so this looks like the way the font is drawn in the headless browser (not investigated further).
+The six images of U3m-c are of dialogs and forms in the state a test reached; the page behind a dialog is the rollout, review or policy page. They are full-page captures, so a dialog that is taller than the window is cut at the window's edge: at 390 px the `skip-canary` dialog shows down to its typed-name field and its buttons are cut at the lower edge of the image, and at 1440 px the `step-up-panel` dialog is cut below the panel. A dialog scrolls inside itself (`overflow-y: auto`, a maximum height of the window less a margin); `managed-write.spec.ts` checks that the Publish and Cancel buttons of the publish dialog can be scrolled into view on a 320 px high window, but no test does this for the confirm buttons of these six states. The 390 px images were looked at once by eye: nothing is cut off sideways and the focus ring is on the field that has it. The sentences in them show a gap before each full stop; the strings of the catalogue have none, so this looks like the way the font is drawn in the headless browser (not investigated further).
 
 ## What running it under the policy found
 
@@ -133,8 +133,24 @@ Real-stack scenarios of the design (section 18 of the spec) that no test runs ye
 The automated checks (axe at four widths, the overflow measure, the keyboard paths of the dialogs in Playwright) do not
 replace this. It is done once per release that changes a screen, by a person, and recorded here.
 
-What to do, on the built console against the scripted fake stack (`pnpm test:e2e:managed-fake` starts it; or run
-`scripts/managed-fake-stack.py` and open `http://127.0.0.1:8094`), signed in as an administrator:
+What to do, on the built console against the scripted fake stack. The Playwright command starts the same stack only for
+the length of a test run and stops it afterwards, so start it by hand and leave it running:
+
+- From `apps/web-console`, run `pnpm build`, then `../../python/managed-console/.venv/bin/python scripts/managed-fake-stack.py`
+  (the Python of the console server's virtual environment; set up `python/managed-console` first) in a terminal that stays
+  open. It is ready when `http://127.0.0.1:8094/health/ready` answers; stop it with Ctrl-C.
+- Open `http://127.0.0.1:8094`. The fake identity provider signs in whoever it is told to: before choosing "Sign in with your organisation account", run
+  `curl -X POST http://127.0.0.1:8196/idp -d '{"login_as":"adm"}'` for the administrator (`pub` is a publisher, `ed` an
+  editor, `vera` a viewer). The header of `scripts/managed-fake-stack.py` lists every call the stack accepts.
+- An open rollout: `curl -X POST http://127.0.0.1:8196/scenario -d '{"name":"open_rollout","set":"payments"}'`; add the
+  same call with `"name":"nack"` to halt it. Reload the page afterwards.
+- A sign-in older than the step-up window, for the "Sign in again" panel and the `?stepup=` notice: run
+  `curl -X POST http://127.0.0.1:8196/idp -d '{"auth_time_offset":-300}'` before signing in, or sign in at
+  `http://127.0.0.1:8098` (a second console of the same stack whose window is 60 seconds) and wait a minute. Set
+  `{"auth_time_offset":0}` to sign in normally again.
+- A write whose answer is lost: `POST /state` with a `write_faults` list (see the header of the script).
+
+The steps:
 
 1. Keyboard only, no pointer: reach and operate Halt, Force promote (type the name, confirm), the Roll back dialog
    (open it from the revision list and from a revision page, tick and untick the draft box, confirm), Edit policy
@@ -192,9 +208,9 @@ rollout. The pytest side is `python/managed-console/tests/test_real_operations.p
 `ZAAF_MANAGED_REAL=1`.
 
 The last recorded run of the real-stack browser suite was while the operations spec was written and fixed (about commit
-2264d73): 7 of 7 for `operations.spec.ts` and 19 of 19 for the whole `tests/e2e-managed` folder, one width, on macOS. It was
+2264d73): 7 of 7 for `operations.spec.ts` and 19 of 19 for the whole `tests/e2e-managed` folder, one width, on macOS. The real-stack spec and its stack script were edited afterwards (48ab536), so these counts are of the earlier version of both. It was
 not repeated for 62cc5b2, the commit the fake-stack numbers above belong to, and the pytest files with `ZAAF_MANAGED_REAL=1`
-were not run for this documentation change either. The `gatewayd` used was the debug build of 2026-12-17 mentioned above, not
+were not run again for this commit. The `gatewayd` used was the debug build of 2026-12-17 mentioned above, not
 one built from the commit.
 
 What is still scripted: every node except one per deployment set document (a document has one listener port, so a second real
