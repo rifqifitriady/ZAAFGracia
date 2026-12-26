@@ -43,12 +43,15 @@ export interface Ctx {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/** Raised before the control plane writes anything: a busy lock or a busy validator. */
-const BEFORE_THE_WRITE = ['set_busy', 'validator_busy'];
+/**
+ * Raised before anything is forwarded to the control plane: a busy lock or a busy validator, or the identity provider being
+ * down when the console server renews the access token (mutations are never retried there).
+ */
+const BEFORE_THE_WRITE = ['set_busy', 'validator_busy', 'idp_unavailable'];
 const READ_AGAIN = ['version_conflict', 'generation_conflict', 'rollout_not_open', 'precondition_required', 'if_match_invalid'];
 
 /**
- * `refused`: a 4xx, so nothing was written. `not_done`: 503 `set_busy` or `validator_busy`. `unknown`: no answer, a timeout,
+ * `refused`: a 4xx, so nothing was written. `not_done`: 503 `set_busy`, `validator_busy` or `idp_unavailable`. `unknown`: no answer, a timeout,
  * an answer that is not JSON, or a 5xx that does not say it came before the write. An unknown outcome carries no retry hint.
  * The text of an unknown outcome is for the log only: it names the code and can read as a failure, so the flows replace it
  * with a sentence that is true once the reads have finished.

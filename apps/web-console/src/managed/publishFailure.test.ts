@@ -27,7 +27,7 @@ describe('classifyPublishFailure', () => {
     expect(classifyPublishFailure(api(status, code)).kind).toBe('refused');
   });
 
-  it.each(['set_busy', 'validator_busy'])('503 %s is raised before the control plane writes anything', (code) => {
+  it.each(['set_busy', 'validator_busy', 'idp_unavailable'])('503 %s is raised before the control plane writes anything', (code) => {
     expect(classifyPublishFailure(api(503, code, { request_id: 'r' })).kind).toBe('not_published');
   });
 

@@ -20,6 +20,7 @@ describe('classifyWriteFailure', () => {
     [problem(422, 'revision_invalid'), 'refused'],
     [problem(503, 'set_busy'), 'not_done'],
     [problem(503, 'validator_busy'), 'not_done'],
+    [problem(503, 'idp_unavailable'), 'not_done'],
     [problem(503, 'database_unavailable'), 'unknown'],
     [problem(504, 'gatewayd_timeout'), 'unknown'],
     [problem(502, 'gatewayd_failed'), 'unknown'],
@@ -70,6 +71,12 @@ describe('haltRollout', () => {
     expect(outcome).toMatchObject({ kind: 'refused', next: 'read_again' });
     expect(api.getRollout).not.toHaveBeenCalled();
     expect(api.haltRollout).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the wait the console asked for when the identity provider is down, and the problem code', () => {
+    const failure = classifyWriteFailure(new ApiError(503, 'idp_unavailable', '', { code: 'idp_unavailable' }, 5));
+    expect(failure.kind).toBe('not_done');
+    expect(failure.problem).toMatchObject({ code: 'idp_unavailable', retryAfter: 5 });
   });
 
   it('says not done for a busy set without reading', async () => {
@@ -329,7 +336,7 @@ describe.each(flowCases)('$name', (flow) => {
     expect(api[flow.readName]).not.toHaveBeenCalled();
   });
 
-  it.each(['set_busy', 'validator_busy'])('says not done for %s, reads nothing and sends the write once', async (code) => {
+  it.each(['set_busy', 'validator_busy', 'idp_unavailable'])('says not done for %s, reads nothing and sends the write once', async (code) => {
     const api = apiFor(flow, problem(503, code));
     expect((await flow.run(ctx(api))).kind).toBe('not_done');
     expect(api[flow.write]).toHaveBeenCalledTimes(1);

@@ -203,6 +203,7 @@ export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration,
 }
 
 function Outcome({ outcome }: { outcome: Settled }) {
+  const idpDown = outcome.kind === 'not_published' && outcome.problem.code === 'idp_unavailable';
   if (outcome.kind === 'not_created') {
     return (
       <div role="alert" className={styles.notice}>
@@ -224,8 +225,8 @@ function Outcome({ outcome }: { outcome: Settled }) {
   return (
     <>
       <div role="alert" className={styles.problem}>
-        <p>{outcome.kind === 'not_published' ? t.notPublished : t.nothingPublished}</p>
-        {outcome.kind === 'not_published' && outcome.problem.retryAfter !== null && outcome.problem.retryAfter > 0 && <p>{t.retryAfter(outcome.problem.retryAfter)}</p>}
+        <p>{outcome.kind === 'not_published' ? (idpDown ? t.notPublishedIdp : t.notPublished) : t.nothingPublished}</p>
+        {outcome.kind === 'not_published' && outcome.problem.retryAfter !== null && outcome.problem.retryAfter > 0 && <p>{idpDown ? t.retryAfterIdp(outcome.problem.retryAfter) : t.retryAfter(outcome.problem.retryAfter)}</p>}
         <ProblemCardBody problem={outcome.problem} />
       </div>
       {outcome.kind === 'refused' && outcome.problem.code === 'step_up_required' && <StepUpPanel />}

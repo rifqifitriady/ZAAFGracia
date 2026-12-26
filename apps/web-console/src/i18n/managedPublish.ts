@@ -114,6 +114,9 @@ export const publishStrings = {
     nothingPublished: 'Nothing was published.',
     notPublished: 'Nothing was published. The control plane was busy; try again in a moment.',
     retryAfter: (seconds: number) => `The control plane asks you to wait ${seconds} ${seconds === 1 ? 'second' : 'seconds'} before you try again.`,
+    // The console server could not reach the identity provider to renew the sign-in, and said so before it forwarded anything.
+    notPublishedIdp: 'Nothing was published. The identity provider could not be reached; try again in a moment.',
+    retryAfterIdp: (seconds: number) => `The console asks you to wait ${seconds} ${seconds === 1 ? 'second' : 'seconds'} before you try again.`,
     checkingOutcome: 'The control plane did not answer. Checking whether the revision was created…',
     recovered: (generation: number) => `The control plane did not answer, but the revision was created. Published as generation ${generation}.`,
     notCreated: 'No new generation has appeared yet. The control plane may still be finishing the publish, so open the revisions and look before you publish again. The draft is as you left it.',

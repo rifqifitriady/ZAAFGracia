@@ -128,6 +128,18 @@ describe('PublishDialog', () => {
     expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
   });
 
+  it('says the identity provider could not be reached, not that the control plane was busy, and keeps the wait it asked for', async () => {
+    const api = fakeManagedApi({ publish: async () => Promise.reject(new ApiError(503, 'idp_unavailable', 't', { code: 'idp_unavailable' }, 5)) }, 'publisher');
+    mount(api);
+    await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+    expect(await screen.findByText('Nothing was published. The identity provider could not be reached; try again in a moment.')).toBeInTheDocument();
+    expect(screen.getByText('The console asks you to wait 5 seconds before you try again.')).toBeInTheDocument();
+    expect(screen.queryByText(/control plane was busy/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+    expect(api.publish).toHaveBeenCalledTimes(1);
+    expect(api.listRevisions).not.toHaveBeenCalled();
+  });
+
   it('says nothing about waiting when the wait time is zero', async () => {
     const api = fakeManagedApi({ publish: async () => Promise.reject(new ApiError(503, 'set_busy', 't', { code: 'set_busy' }, 0)) }, 'publisher');
     mount(api);

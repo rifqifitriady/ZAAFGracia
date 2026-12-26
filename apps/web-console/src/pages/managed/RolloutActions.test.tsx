@@ -153,6 +153,18 @@ describe('Halt', () => {
     expect(screen.queryByText(/Try again in about/)).toBeNull();
   });
 
+  it('an identity provider that is down is raised before the write: nothing was halted, nothing is read, and the wait it asked for is shown', async () => {
+    const api = fakeManagedApi({ haltRollout: async () => { throw new ApiError(503, 'idp_unavailable', '', { code: 'idp_unavailable' }, 5); } }, 'publisher');
+    mount('publisher', open(), api);
+    await userEvent.click(screen.getByRole('button', { name: t.halt.button }));
+    await userEvent.click(screen.getByRole('button', { name: t.halt.confirm }));
+    expect(await screen.findByRole('button', { name: t.common.tryAgain })).toBeVisible();
+    expect(screen.getByText(t.common.retryAfter(5))).toBeVisible();
+    expect(screen.queryByText(t.halt.cannotTell)).toBeNull();
+    expect(api.haltRollout).toHaveBeenCalledTimes(1);
+    expect(api.getRollout).not.toHaveBeenCalled();
+  });
+
   it('with no answer it says it is checking, reads the rollout and never sends again', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'], shouldAdvanceTime: true });
     const api = fakeManagedApi({ haltRollout: async () => { throw new NoAnswer(); }, getRollout: async () => ({ rollout: open({ state: 'canary', version: 4 }), etag: '"4"', serverNow: null }) }, 'publisher');
