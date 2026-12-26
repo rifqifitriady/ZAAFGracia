@@ -8,7 +8,7 @@ coalesce into the newest); see [Distributor (C2)](#distributor-c2). Every publis
 (C3): the set's canary nodes get it first and the others follow after a soak; see
 [Rollouts](#rollouts-c3), [Rollback](#rollback) and [Set policy](#set-policy).
 
-- Browser console: `zaaf-console-managed` ([python/managed-console](../managed-console/README.md)) signs users in through the identity provider and forwards read calls to this API with the user's Bearer token; this service stays Bearer-only.
+- Browser console: `zaaf-console-managed` ([python/managed-console](../managed-console/README.md)) signs users in through the identity provider and forwards an allow-list of read and write calls (set creation, drafts, validate, publish, rollback, rollout halt and promote, the rollout policy) to this API with the user's Bearer token; this service stays Bearer-only.
 - Storage: PostgreSQL 17. Validation: the real `gatewayd check`, run as a bounded subprocess.
 - Admin authentication: Bearer tokens from any standard OIDC identity provider (RS256 or ES256).
   The control plane verifies tokens; it is not an OAuth server and sets no cookies.
