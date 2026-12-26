@@ -212,7 +212,7 @@ After the evidence above was stored, the browser suites and the full Vitest run 
 branch. The machine was shared and stalled for minutes at a time (single tests took 6 to 17 minutes of wall time, a build twice hit the
 180 s web-server start timeout), and no cause of any failure was found in the code. These runs are recorded because they
 failed, not because they prove anything; none of the failures is confirmed and none is explained. The first CI run, on an
-idle machine, is the reference for all of them.
+idle machine, decided them: see the next section.
 
 - Fake-stack Playwright, all four widths: no complete run. The run of 344 tests was stopped after about 150 tests with 10
   failures. The failures that were rerun alone: `managed-write.spec.ts:42` (publish with a canary node: the page shows
@@ -230,11 +230,29 @@ idle machine, is the reference for all of them.
 
 The code did not change between the commit of the numbers above (62cc5b2) and these runs, apart from documents, two READMEs and
 the workflow, and the same suite had passed on this Mac for that code (344 tests, 302 passed, 42 skipped). So the failures
-are either the load or something that only shows under load; the first clean run on an idle machine or on CI decides, and until it
-exists the fake-stack and real-stack browser results of the final code are unconfirmed.
+are either the load or something that only shows under load; the first clean run on an idle machine or on CI decides, and the first CI run
+(next section) passed everything.
 
-The timeouts of the two browser jobs in `.github/workflows/managed-console.yml` (45 minutes for `fake-e2e` and 75 for `real-stack`)
-are estimates, not measurements: no CI run exists. They are to be set to about twice the time of the first measured run.
+## First CI run (Linux, 2026-12-26)
+
+The branch was pushed as a draft pull request and every workflow that applies to it passed on the first run. The console jobs
+are in run 51926617841:
+
+| Job | Result | Time |
+|---|---|---|
+| Console server (unit tests, fake IdP and control plane) | 1449 passed, 40 skipped | 1m39s |
+| Real control plane: pytest | 39 passed | 2m23s for the whole job |
+| Real control plane: Playwright (real stack) | 19 passed | |
+| Browser tests against the scripted fake (four widths) | 302 passed, 42 skipped | 11m33s |
+
+The other workflows on the same commit also passed: web-console (5m46s), local-console (5m11s) and control-plane (11m15s).
+The fake-stack count (302 passed, 42 skipped) is the same as on the Mac for the code of 62cc5b2. None of the failures of
+the loaded-machine runs above appeared, including `managed-write.spec.ts:42`, `operations.spec.ts:357`, the two real-stack
+failures and `gatewaysNav.test.tsx`; the load of that machine is the likely cause; nothing in the code explained any of them.
+
+The time limits of the two browser jobs in `.github/workflows/managed-console.yml` are now 25 minutes for `fake-e2e` and 15
+for `real-stack`, about twice the first measured run (the real-stack job is short, so its limit also leaves room for a cold
+cache).
 
 ## What the real stack covers for nodes and rollout operations
 

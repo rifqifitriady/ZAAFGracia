@@ -70,8 +70,8 @@ jobs:
   fake-e2e:
     name: Browser tests against the scripted fake (four widths)
     runs-on: ubuntu-24.04
-    # An estimate, not a measurement: no run of this job exists yet. Set it to about twice the first measured run.
-    timeout-minutes: 45
+    # About twice the first measured run (11.5 minutes).
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -122,8 +122,8 @@ jobs:
   real-stack:
     name: Real control plane (PostgreSQL 17, gatewayd), pytest and browser smoke
     runs-on: ubuntu-24.04
-    # An estimate, not a measurement: no run of this job exists yet. Set it to about twice the first measured run.
-    timeout-minutes: 75
+    # The first measured run took 2.4 minutes; the limit leaves room for a cold cache and a slow runner.
+    timeout-minutes: 15
     services:
       postgres:
         # postgres:17 (17.12), image built 2026-11-24; digest of the multi-arch index, re-checked 2026-12-14.
