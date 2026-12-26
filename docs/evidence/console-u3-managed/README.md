@@ -105,10 +105,21 @@ the commit that stored this folder; the workflow `managed-console.yml` builds it
 extended for U3m-b (the tests of the scripted fake control plane, `contracts/diff/**` in the watched paths). The local runs
 on this page are the evidence recorded here; it states nothing about CI results.
 
-The other suites of the same run, on the same commit: `pnpm build` (types and validator checks, `tsc`, `vite build`,
-chunk budget) passed; Vitest 128 files, 1884 tests passed; `eslint src` and `pnpm typecheck` clean;
-`scripts/test_managed_fake_stack.py` 25 passed; the console server's own tests (`-W error`) 1259 passed and 10 skipped
-(the real-stack file is skipped without its flag); `python/local-console/tests/test_diff_golden.py` 18 passed.
+The other suites of the 2026-12-24 run (the U3m-b merge; these numbers are not those of the current code, which has more
+tests): `pnpm build` (types and validator checks, `tsc`, `vite build`, chunk budget) passed; Vitest 128 files, 1884 tests
+passed; `eslint src` and `pnpm typecheck` clean; `scripts/test_managed_fake_stack.py` 25 passed; the console server's own tests
+(`-W error`) 1259 passed and 10 skipped (the real-stack file is skipped without its flag);
+`python/local-console/tests/test_diff_golden.py` 18 passed.
+
+The same suites in the later run on the U3m-c branch, a few commits after 62cc5b2 (only documents, two READMEs and the workflow
+changed in between), on a machine that was shared and badly stalled (single tests took minutes; see the next section): the
+console server's own tests (`-W error`) 1448 passed and 39 skipped (the skipped ones are the three real-stack files, which need
+their flag); with `ZAAF_MANAGED_REAL=1` the three real-stack files, 39 passed in 11.8 s (with the
+`gatewayd` debug build of 2026-12-17); the scripted fake control plane tests, 33 passed; `pnpm typecheck` and `pnpm lint` clean;
+`pnpm build` and `check:chunks` passed. The full Vitest run (`--maxWorkers=2`) was not clean: run 1 had 2161 passed and 7 failed
+(2168 tests), run 2 had 2190 passed and 3 failed (2193 tests), every failure a 30 s test timeout, and the failing set differed
+between the runs. The failures that were rerun alone passed, except `gatewaysNav.test.tsx` (next section). The full Vitest
+run therefore has no clean result at this commit, and the totals above are what ran, not a pass count of the suite.
 
 ## Not covered here
 
@@ -189,10 +200,41 @@ take the owner decision "diff in a worker" listed in the plan.
 
 ## Bundle size
 
-Main chunk `index-*.js`: 778.52 kB at 9681adf (the figure recorded in the plan), 633.14 kB now (budget: 790 kB, checked
-by `pnpm check:chunks`). The managed chunk `managedRoutes-*.js` is 134.78 kB. The standalone schema validator ended up in
+Main chunk `index-*.js`: 778.52 kB at 9681adf (the figure recorded in the plan), 633.14 kB at the U3m-b merge and 634.44 kB in the
+later run of this branch (budget: 790 kB, checked by `pnpm check:chunks`). The managed chunk `managedRoutes-*.js` was 134.78 kB at the U3m-b
+merge and is 170.77 kB in the later run; no before and after comparison of the U3m-c changes was made. The standalone schema validator ended up in
 its own chunk, `nativeValidator-*.js` (201.94 kB), loaded when a draft is first checked. `grep -c "new Function"
 dist/assets/*.js` prints 0 for every chunk.
+
+## Runs on the final code, on a loaded machine
+
+After the evidence above was stored, the browser suites and the full Vitest run were repeated once on the final code of the
+branch. The machine was shared and stalled for minutes at a time (single tests took 6 to 17 minutes of wall time, a build twice hit the
+180 s web-server start timeout), and no cause of any failure was found in the code. These runs are recorded because they
+failed, not because they prove anything; none of the failures is confirmed and none is explained. The first CI run, on an
+idle machine, is the reference for all of them.
+
+- Fake-stack Playwright, all four widths: no complete run. The run of 344 tests was stopped after about 150 tests with 10
+  failures. The failures that were rerun alone: `managed-write.spec.ts:42` (publish with a canary node: the page shows
+  "Canary gate closed" and does not read the fleet again within the 25 s the step allowed) failed again;
+  `operations.spec.ts:357` (the 61-second step-up scenario: a click that hung until the test timeout after the wait) failed
+  again; `managed-write.spec.ts:243` failed once and passed on a rerun. At 1440 px `operations.spec.ts` alone gave 22 of 23
+  passed. The fleet is read every 10 s with a 10 s deadline, and one read that overruns backs the next one off to 20 s, so the
+  25 s step was fragile by construction; its wait is now 45 s, and this change has not been run.
+- Real-stack Playwright, one run of 19 tests: 10 passed, 2 failed, 7 not run (they are serial and stop after a failure).
+  The failures: `operations.spec.ts:64` (a publisher halts an open canary rollout; a click timed out) and
+  `publish.spec.ts:179` (403 on a set without a role; a click hung until the test timeout). They were not rerun alone.
+- Vitest: `gatewaysNav.test.tsx` ("/gateways/networks makes no network request, even when every control is pressed") timed
+  out when run alone, with the default 30 s and with 170 s. The file and the code it tests are not touched by this branch; an
+  earlier full run of the suite failed in the same file. Whether it fails the same way on `main` was not checked.
+
+The code did not change between the commit of the numbers above (62cc5b2) and these runs, apart from documents, two READMEs and
+the workflow, and the same suite had passed on this Mac for that code (344 tests, 302 passed, 42 skipped). So the failures
+are either the load or something that only shows under load; the first clean run on an idle machine or on CI decides, and until it
+exists the fake-stack and real-stack browser results of the final code are unconfirmed.
+
+The timeouts of the two browser jobs in `.github/workflows/managed-console.yml` (45 minutes for `fake-e2e` and 75 for `real-stack`)
+are estimates, not measurements: no CI run exists. They are to be set to about twice the time of the first measured run.
 
 ## What the real stack covers for nodes and rollout operations
 
@@ -207,10 +249,8 @@ console and kept; and one real `gatewayd serve --managed` canary node applies a 
 rollout. The pytest side is `python/managed-console/tests/test_real_operations.py` and `test_real_fleet.py`, which need
 `ZAAF_MANAGED_REAL=1`.
 
-The last recorded run of the real-stack browser suite was while the operations spec was written and fixed (about commit
-2264d73): 7 of 7 for `operations.spec.ts` and 19 of 19 for the whole `tests/e2e-managed` folder, one width, on macOS. The real-stack spec and its stack script were edited afterwards (48ab536), so these counts are of the earlier version of both. It was
-not repeated for 62cc5b2, the commit the fake-stack numbers above belong to, and the pytest files with `ZAAF_MANAGED_REAL=1`
-were not run again for this commit. The `gatewayd` used was the debug build of 2026-12-17 mentioned above, not
+The last clean run of the real-stack browser suite was while the operations spec was written and fixed (about commit
+2264d73): 7 of 7 for `operations.spec.ts` and 19 of 19 for the whole `tests/e2e-managed` folder, one width, on macOS. The real-stack spec and its stack script were edited afterwards (48ab536), so these counts are of the earlier version of both. A later run of the whole folder on the final code was not clean (see the next section). The `gatewayd` used was the debug build of 2026-12-17 mentioned above, not
 one built from the commit.
 
 What is still scripted: every node except one per deployment set document (a document has one listener port, so a second real
