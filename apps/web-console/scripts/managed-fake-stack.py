@@ -1,6 +1,7 @@
 """Starts the managed-console fake stack (playwright.managed-fake.config.ts): the real console server
 (`zaaf-console-managed`) on port 8094 serving the built console, a fake OIDC identity provider, and a
-scripted fake control plane on port 8194. A third, stack-control server on 8196 lets a test change what
+scripted fake control plane on port 8194. A second console server on port 8098, with the shortest step-up window (60 s),
+serves the one stale step-up scenario; it is started on every run, so port 8098 must be free as well. A third, stack-control server on 8196 lets a test change what
 the fake control plane answers and what the identity provider does, so every state that is hard to produce
 (canary soak, halted with NACK codes, stale nodes, control plane down, session expiry) is deterministic.
 

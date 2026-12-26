@@ -118,3 +118,37 @@ def test_the_existing_programmatic_authorize_is_unchanged(idp: FakeIdp) -> None:
     url = idp.issuer + "/authorize?" + urlencode(authorize_query())
     callback = idp.authorize(url, sub="alice")
     assert set(callback) == {"code", "state"} and callback["state"] == "st-1"
+
+
+def id_token_claims(idp: FakeIdp, query: dict[str, str]) -> dict[str, Any]:
+    _, body = idp.token({"grant_type": "authorization_code", "client_id": CLIENT_ID, "code": query["code"], "redirect_uri": REDIRECT,
+                         "code_verifier": VERIFIER}, None)
+    payload = body["id_token"].split(".")[1]
+    claims: dict[str, Any] = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    return claims
+
+
+def test_the_auth_time_of_a_browser_sign_in_is_shifted_by_the_offset(idp: FakeIdp) -> None:
+    idp.login_as = "adm"
+    idp.auth_time_now = lambda: 1_800_000_000.0
+    plain = id_token_claims(idp, redirect_query(browser_get(idp, "/authorize", authorize_query())))
+    assert plain["auth_time"] == 1_800_000_000
+    idp.auth_time_offset = -300
+    old = id_token_claims(idp, redirect_query(browser_get(idp, "/authorize", authorize_query())))
+    assert old["auth_time"] == 1_800_000_000 - 300
+    idp.auth_time_offset = 0
+    again = id_token_claims(idp, redirect_query(browser_get(idp, "/authorize", authorize_query())))
+    assert again["auth_time"] == 1_800_000_000
+
+
+def test_the_prompt_and_max_age_of_each_browser_authorize_request_are_recorded_in_order(idp: FakeIdp) -> None:
+    idp.login_as = "adm"
+    assert idp.queries == []
+    browser_get(idp, "/authorize", authorize_query())
+    browser_get(idp, "/authorize", authorize_query(prompt="login", max_age="0"))
+    browser_get(idp, "/authorize", authorize_query(prompt="login"))
+    assert idp.queries == [{}, {"prompt": "login", "max_age": "0"}, {"prompt": "login"}]
+    # A refused request (no user chosen) is not a sign-in and is not recorded.
+    idp.login_as = None
+    assert browser_get(idp, "/authorize", authorize_query(prompt="login")).status_code == 400
+    assert len(idp.queries) == 3
