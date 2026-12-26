@@ -61,13 +61,33 @@ def encode_value(text: str) -> bytes:
     return raw
 
 
+_PEM_BLOCK = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----", re.DOTALL)
+_PRIVATE_KEY_LABELS = (b"PRIVATE KEY", b"RSA PRIVATE KEY", b"EC PRIVATE KEY")
+
+
+def _pem_labels(value: bytes) -> tuple[list[bytes], bool]:
+    """The labels of the PEM blocks in `value` and whether anything but white space lies between them."""
+    labels = [match.group(1) for match in _PEM_BLOCK.finditer(value)]
+    rest = _PEM_BLOCK.sub(b"", value)
+    return labels, bool(rest.strip())
+
+
 def check_form(kind: str, value: bytes) -> None:
-    """The value has the form its kind promises. The error never repeats any part of it."""
+    """The value has the form its kind promises. The error never repeats any part of it. A certificate
+    holds CERTIFICATE blocks and nothing else (a private key next to it would be sent to a node that
+    asked for a certificate); a private key is exactly one key block and nothing else."""
     invalid = Problem(422, "secret_invalid", "The value is not valid for this kind of secret.")
     try:
         if kind == "tls_private_key":
+            labels, extra = _pem_labels(value)
+            if extra or len(labels) != 1 or labels[0] not in _PRIVATE_KEY_LABELS:
+                raise invalid
             serialization.load_pem_private_key(value, password=None)
         elif kind in ("tls_certificate", "ca_bundle"):
+            if kind == "tls_certificate":
+                labels, extra = _pem_labels(value)
+                if extra or not labels or any(label != b"CERTIFICATE" for label in labels):
+                    raise invalid
             if not x509.load_pem_x509_certificates(value):
                 raise invalid
         elif kind == "client_secret" and len(value) < MIN_CLIENT_SECRET_BYTES:
@@ -104,14 +124,19 @@ def secret_json(secret: store.SecretRow, versions: list[store.VersionRow], *, ne
     }
 
 
+MAX_VERSION_DIGITS = 10  # 2**31 - 1 has ten digits
+
+
 def _version_number(raw: str) -> int:
-    if not raw.isdigit() or not 0 < int(raw) < 2**31:
+    """ASCII digits only and a bounded length: `isdigit()` alone accepts digits of other scripts and
+    superscripts, and `int()` refuses a very long string, which would be a 500 instead of a 404."""
+    if not (raw.isascii() and raw.isdigit() and len(raw) <= MAX_VERSION_DIGITS and 0 < int(raw) < 2**31):
         raise Problem(404, "secret_not_found", "No such secret version.")
     return int(raw)
 
 
 @router.get("/deployment-sets/{set_id}/secrets")
-async def list_secrets(request: Request, access: SetAccess = Depends(set_access("admin"))) -> JSONResponse:
+async def list_secrets(request: Request, access: SetAccess = Depends(set_access("admin", "secret.list"))) -> JSONResponse:
     _key_wrap(request)
     async with get_services(request).db.connection() as conn, conn.transaction():
         found = await store.all_secrets(conn, access.deployment_set.id)

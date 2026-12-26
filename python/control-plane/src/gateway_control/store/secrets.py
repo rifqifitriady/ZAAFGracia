@@ -114,11 +114,16 @@ async def versions_of(conn: Connection, set_id: UUID, secret_id: str) -> list[Ve
 
 
 async def all_secrets(conn: Connection, set_id: UUID) -> list[tuple[SecretRow, list[VersionRow]]]:
-    cursor = await conn.execute(f"SELECT {_SECRET} FROM secrets WHERE set_id = %s ORDER BY secret_id", (set_id,))
+    """Every secret of the set with its versions, in byte order of the id (not the database collation)."""
+    cursor = await conn.execute(f'SELECT {_SECRET} FROM secrets WHERE set_id = %s ORDER BY secret_id COLLATE "C"', (set_id,))
     secrets = [SecretRow(**row) for row in await cursor.fetchall()]
-    cursor = await conn.execute(f"SELECT {_VERSION} FROM secret_versions WHERE set_id = %s ORDER BY secret_id, version", (set_id,))
-    versions = [VersionRow(**row) for row in await cursor.fetchall()]
-    return [(s, [v for v in versions if v.secret_id == s.secret_id]) for s in secrets]
+    cursor = await conn.execute(
+        f'SELECT {_VERSION} FROM secret_versions WHERE set_id = %s ORDER BY secret_id COLLATE "C", version', (set_id,)
+    )
+    grouped: dict[str, list[VersionRow]] = {}
+    for row in await cursor.fetchall():
+        grouped.setdefault(row["secret_id"], []).append(VersionRow(**row))
+    return [(s, grouped.get(s.secret_id, [])) for s in secrets]
 
 
 async def mark(conn: Connection, set_id: UUID, secret_id: str, version: int, *, revoke: bool, actor: str) -> VersionRow | None:

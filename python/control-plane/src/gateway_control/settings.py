@@ -196,24 +196,37 @@ def load_keks(settings: SecretsSettings) -> dict[str, bytes]:
 def _read_kek(path: Path, key: str) -> bytes:
     """One key file, checked on the open descriptor, so nothing can change between the checks and the read,
     and opened without following a symbolic link or waiting on a pipe (the key file is the root of every stored
-    secret; the regular-file check below refuses a pipe or a device)."""
+    secret; the regular-file check below refuses a pipe or a device). An operating-system error carries the
+    path, so it is caught, and the ConfigError is raised after the handler: it then has no cause and no
+    context that could print the path."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY)  # a FIFO at the path must not block the open
-    except (OSError, ValueError):  # the cause would carry the path: leave it out
-        raise ConfigError(f"{key}: cannot be read") from None
+    except (OSError, ValueError):
+        fd = -1
+    if fd < 0:
+        raise ConfigError(f"{key}: cannot be read")
+    data: bytes | None = None
     try:
-        info = os.fstat(fd)
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            info = None
+        if info is None:
+            raise ConfigError(f"{key}: cannot be read")
         if not stat.S_ISREG(info.st_mode):
             raise ConfigError(f"{key}: must be a regular file")
         if stat.S_IMODE(info.st_mode) not in (0o600, 0o400):
             raise ConfigError(f"{key}: mode must be 0600 or 0400")
         if info.st_uid != os.geteuid():
             raise ConfigError(f"{key}: must be owned by the user this process runs as")
-        data = os.read(fd, KEK_BYTES + 1)
-    except OSError:
-        raise ConfigError(f"{key}: cannot be read") from None
+        try:
+            data = os.read(fd, KEK_BYTES + 1)
+        except OSError:
+            data = None
     finally:
         os.close(fd)
+    if data is None:
+        raise ConfigError(f"{key}: cannot be read")
     if len(data) != KEK_BYTES:
         raise ConfigError(f"{key}: must hold exactly 32 bytes")
     return data

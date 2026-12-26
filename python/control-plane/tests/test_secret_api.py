@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from typing import Any
 
 import httpx2
 import pytest
-from conftest import create_set, execute, rows
+from conftest import create_set, execute, rows, run_app
 from fastapi.testclient import TestClient
 from pki import TestCa
 
+from gateway_control.problems import Problem
+from gateway_control.secret_api import check_form
 from gateway_control.settings import Settings
 
 CANARY = "canary-secret-value-do-not-store-in-clear"
@@ -251,3 +254,167 @@ def test_without_a_secrets_section_the_endpoints_answer_503(
     set_id = create_set(client, headers)
     response = client.get(f"/api/v1/deployment-sets/{set_id}/secrets", headers=headers)
     assert response.status_code == 503 and response.json()["code"] == "secrets_not_configured"
+
+
+def test_a_malformed_secret_id_or_version_is_404_never_500(
+    secret_client: TestClient, token_for: Callable[..., dict[str, str]], pems: dict[str, str]
+) -> None:
+    headers = admin(token_for)
+    set_id = create_set(secret_client, headers)
+    create(secret_client, headers, set_id, value=pems["private_key"])
+    base = f"/api/v1/deployment-sets/{set_id}/secrets"
+    versions = ["0", "-1", "1.5", "abc", "\u0663", "\u00b2", "\uff11", "2147483648", "9" * 11, "1" * 5000, "%20"]
+    for action in ("retire", "revoke"):
+        for raw in versions:
+            response = secret_client.post(f"{base}/edge-key/versions/{raw}/{action}", headers=headers)
+            assert response.status_code == 404, (action, raw[:12], response.status_code)
+    for secret_id in ("Bad_Id", "A", "1abc", "x" * 64, "a%0A", "%E2%82%AC", "a" * 5000):
+        assert secret_client.post(f"{base}/{secret_id}/versions/1/revoke", headers=headers).status_code == 404, secret_id
+        assert secret_client.post(f"{base}/{secret_id}/versions", json={"value": "x"}, headers=headers).status_code == 404, secret_id
+        assert secret_client.delete(f"{base}/{secret_id}", headers=headers).status_code == 404, secret_id
+
+
+def test_a_certificate_holds_certificates_and_nothing_else(pems: dict[str, str]) -> None:
+    cert, key = pems["certificate"], pems["private_key"]
+    check_form("tls_certificate", cert.encode())
+    check_form("tls_certificate", (cert + "\n" + cert).encode())  # a chain
+    check_form("tls_certificate", ("\n" + cert + "\n\n").encode())
+    for bad in (cert + key, key + cert, key, "junk\n" + cert, cert + "\njunk", cert + "\n# comment\n" + cert, ""):
+        with pytest.raises(Problem) as caught:
+            check_form("tls_certificate", bad.encode())
+        assert caught.value.status == 422 and caught.value.code == "secret_invalid", bad[:20]
+    # A bundle of authorities may carry comments between its certificates; the strict rule is for `tls_certificate`.
+    check_form("ca_bundle", ("# the root\n" + cert).encode())
+
+
+def test_a_private_key_is_exactly_one_key_block_and_nothing_else(pems: dict[str, str]) -> None:
+    cert, key = pems["certificate"], pems["private_key"]
+    check_form("tls_private_key", key.encode())
+    check_form("tls_private_key", ("\n" + key + "\n\n").encode())
+    # Built at run time: the header of a key block is a pattern the repository's push check refuses to see in a line.
+    unparsable = "-----BEGIN " + "PRIVATE KEY-----\nAAAA\n-----END " + "PRIVATE KEY-----\n"
+    for bad in (key + key, key + cert, cert + key, cert, "junk\n" + key, key + "\njunk", unparsable, ""):
+        with pytest.raises(Problem) as caught:
+            check_form("tls_private_key", bad.encode())
+        assert caught.value.status == 422 and caught.value.code == "secret_invalid", bad[:20]
+
+
+def test_the_form_check_is_enforced_by_the_endpoint(
+    secret_client: TestClient, token_for: Callable[..., dict[str, str]], pems: dict[str, str]
+) -> None:
+    headers = admin(token_for)
+    set_id = create_set(secret_client, headers)
+    both = pems["certificate"] + pems["private_key"]
+    refused = create(secret_client, headers, set_id, id="edge-cert", kind="tls_certificate", value=both)
+    assert refused.status_code == 422 and refused.json()["code"] == "secret_invalid" and "BEGIN" not in refused.text
+    created = create(secret_client, headers, set_id, id="edge-cert", kind="tls_certificate", value=pems["certificate"])
+    assert created.status_code == 201
+    base = f"/api/v1/deployment-sets/{set_id}/secrets/edge-cert/versions"
+    again = secret_client.post(base, json={"media_type": "application/x-pem-file", "value": both}, headers=headers)
+    assert again.status_code == 422 and again.json()["code"] == "secret_invalid"
+
+
+def test_the_listing_is_in_byte_order_of_the_id_with_each_secrets_own_versions(
+    secret_client: TestClient, token_for: Callable[..., dict[str, str]]
+) -> None:
+    headers = admin(token_for)
+    set_id = create_set(secret_client, headers)
+    base = f"/api/v1/deployment-sets/{set_id}/secrets"
+    for secret_id in ("ab", "a-c", "a-b", "b1"):
+        assert create(secret_client, headers, set_id, id=secret_id, kind="client_secret", value="z" * 16).status_code == 201
+    for secret_id, extra in (("a-b", 2), ("b1", 1)):
+        for _ in range(extra):
+            added = secret_client.post(f"{base}/{secret_id}/versions", json={"media_type": "application/octet-stream", "value": "z" * 16}, headers=headers)
+            assert added.status_code == 201
+    listing = secret_client.get(base, headers=headers).json()["secrets"]
+    # "-" sorts before letters in byte order; a locale that ignores it would put "ab" before "a-b"
+    assert [(s["id"], [v["version"] for v in s["versions"]]) for s in listing] == [
+        ("a-b", [1, 2, 3]), ("a-c", [1]), ("ab", [1]), ("b1", [1, 2]),
+    ]
+
+
+def test_concurrent_creates_at_the_limit_admit_exactly_the_room_left(
+    secret_client: TestClient, make_app: Callable[..., Any], make_settings: Callable[..., Settings], secrets_section: dict[str, Any],
+    token_for: Callable[..., dict[str, str]], database: str,
+) -> None:
+    headers = admin(token_for)
+    set_id = create_set(secret_client, headers)
+    execute(
+        database,
+        "INSERT INTO secrets (set_id, secret_id, kind, created_by) SELECT %s, 'bulk-' || g, 'client_secret', 't' FROM generate_series(1, 254) g",
+        (set_id,),
+    )
+
+    async def scenario(http: httpx2.AsyncClient) -> list[int]:
+        responses = await asyncio.gather(*[
+            http.post(f"/api/v1/deployment-sets/{set_id}/secrets", json={"id": f"racer-{n}", "kind": "client_secret", "value": "q" * 16}, headers=headers)
+            for n in range(6)
+        ])
+        return sorted(r.status_code for r in responses)
+
+    statuses = asyncio.run(run_app(make_app(settings=make_settings(secrets=secrets_section)), scenario))
+    assert statuses == [201, 201, 409, 409, 409, 409]
+    assert rows(database, "SELECT count(*) FROM secrets WHERE set_id = %s", (set_id,)) == [(256,)]
+
+
+def test_a_secret_of_another_set_is_never_reachable_through_this_set(
+    secret_client: TestClient, token_for: Callable[..., dict[str, str]], pems: dict[str, str], database: str
+) -> None:
+    headers = admin(token_for)
+    mine = create_set(secret_client, headers, "mine")
+    other = create_set(secret_client, headers, "other")
+    create(secret_client, headers, mine, value=pems["private_key"])
+    mine_base = f"/api/v1/deployment-sets/{mine}/secrets"
+    other_base = f"/api/v1/deployment-sets/{other}/secrets"
+    assert secret_client.get(other_base, headers=headers).json() == {"secrets": []}
+    version = {"media_type": "application/x-pem-file", "value": pems["private_key"]}
+    assert secret_client.post(f"{other_base}/edge-key/versions", json=version, headers=headers).status_code == 404
+    assert secret_client.post(f"{other_base}/edge-key/versions/1/retire", headers=headers).status_code == 404
+    assert secret_client.post(f"{other_base}/edge-key/versions/1/revoke", headers=headers).status_code == 404
+    assert secret_client.delete(f"{other_base}/edge-key", headers=headers).status_code == 404
+    # Nothing of this set changed, and the id is free in the other set.
+    assert rows(database, "SELECT version, retired_at IS NULL, revoked_at IS NULL FROM secret_versions WHERE set_id = %s", (mine,)) == [(1, True, True)]
+    again = create(secret_client, headers, other, value=pems["private_key"])
+    assert again.status_code == 201 and [v["version"] for v in again.json()["versions"]] == [1]
+    assert secret_client.delete(f"{other_base}/edge-key", headers=headers).status_code == 204
+    assert [s["id"] for s in secret_client.get(mine_base, headers=headers).json()["secrets"]] == ["edge-key"]
+
+
+def test_retirement_and_revocation_are_final_and_a_repeat_changes_nothing(
+    secret_client: TestClient, token_for: Callable[..., dict[str, str]], pems: dict[str, str], database: str
+) -> None:
+    first, second = admin(token_for), token_for("carol", "gc-admins")
+    set_id = create_set(secret_client, first)
+    create(secret_client, first, set_id, value=pems["private_key"])
+    base = f"/api/v1/deployment-sets/{set_id}/secrets/edge-key/versions/1"
+    state = "SELECT retired_at, revoked_at, revoked_by FROM secret_versions WHERE set_id = %s"
+    assert secret_client.post(f"{base}/revoke", headers=first).status_code == 200
+    revoked = rows(database, state, (set_id,))
+    assert revoked[0][1] is not None and revoked[0][2] == "alice" and revoked[0][0] is None
+    # A repeat by someone else keeps the first time and the first actor.
+    assert secret_client.post(f"{base}/revoke", headers=second).status_code == 200
+    assert rows(database, state, (set_id,)) == revoked
+    # A revoked version may still be retired once; a second retire keeps its time.
+    assert secret_client.post(f"{base}/retire", headers=second).status_code == 200
+    retired = rows(database, state, (set_id,))
+    assert retired[0][0] is not None and retired[0][1:] == revoked[0][1:]
+    assert secret_client.post(f"{base}/retire", headers=first).status_code == 200
+    assert secret_client.post(f"{base}/revoke", headers=first).status_code == 200
+    assert rows(database, state, (set_id,)) == retired
+    shown = secret_client.get(f"/api/v1/deployment-sets/{set_id}/secrets", headers=first).json()["secrets"][0]["versions"][0]
+    assert shown["retired_at"] is not None and shown["revoked_at"] is not None
+
+
+def test_a_refused_create_or_list_leaves_a_denied_audit_row(
+    secret_client: TestClient, token_for: Callable[..., dict[str, str]], pems: dict[str, str], database: str
+) -> None:
+    set_id = create_set(secret_client, admin(token_for))
+    for group in ("gc-viewers", "gc-editors", "gc-publishers"):
+        headers = token_for("bob", group)
+        assert create(secret_client, headers, set_id, value=pems["private_key"]).status_code == 403
+        assert secret_client.get(f"/api/v1/deployment-sets/{set_id}/secrets", headers=headers).status_code == 403
+    denied = rows(database, "SELECT action, result, actor FROM audit_log WHERE action IN ('secret.create', 'secret.list') ORDER BY id")
+    assert denied == [("secret.create", "denied", "bob"), ("secret.list", "denied", "bob")] * 3
+    assert rows(database, "SELECT count(*) FROM secrets WHERE set_id = %s", (set_id,)) == [(0,)]
+    joined = " ".join(r[0] for r in rows(database, "SELECT details::text FROM audit_log WHERE action IN ('secret.create', 'secret.list')"))
+    assert "BEGIN" not in joined

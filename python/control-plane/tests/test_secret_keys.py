@@ -197,7 +197,7 @@ def test_an_unreadable_key_file_error_carries_no_cause_with_the_path(tmp_path: P
     missing = tmp_path / "missing-key-path-xyz"
     with pytest.raises(ConfigError) as caught:
         load_keks(SecretsSettings({"kek-a": missing}, "kek-a"))
-    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
     assert "missing-key-path-xyz" not in str(caught.value) and "kek-a" in str(caught.value)
 
 
@@ -312,3 +312,14 @@ def test_a_revision_pin_is_append_only_and_follows_its_revision_and_version(data
     for statement in ("UPDATE revision_secrets SET version = 1", "DELETE FROM revision_secrets", "TRUNCATE revision_secrets"):
         with pytest.raises(psycopg.errors.RestrictViolation):
             execute(database, statement)
+
+
+def test_an_unreadable_key_file_error_holds_no_context_either(tmp_path: Path) -> None:
+    """`from None` hides the cause from a traceback but leaves it in `__context__`; an error reporter that
+    walks the context would then see the operating-system error with the path. The error is raised after
+    the handler, so there is nothing to walk."""
+    for path in (tmp_path / "missing-key-path-xyz", tmp_path):
+        with pytest.raises(ConfigError) as caught:
+            load_keks(SecretsSettings({"kek-a": path}, "kek-a"))
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
+        assert "missing-key-path-xyz" not in repr(caught.value.args)
