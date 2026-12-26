@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { ApiError } from '../../api/client';
 import { managedStrings } from '../../i18n/managed';
@@ -57,9 +57,9 @@ export function RolloutDetailPage() {
   // A new generation restarts the read and `usePolled` forgets the old answer while the new one is out. This rollout is
   // still the one open, and a confirmation dialog may be open on it (decision 21: it stays, says the rollout changed and
   // turns Confirm off), so the last answer for this rollout stays on screen until the new one replaces it.
-  const lastAnswer = useRef<{ subject: string; answer: NonNullable<typeof read.data> } | null>(null);
-  if (read.data) lastAnswer.current = { subject, answer: read.data };
-  const kept = read.data ?? (lastAnswer.current?.subject === subject ? lastAnswer.current.answer : null);
+  const [lastAnswer, setLastAnswer] = useState<{ subject: string; answer: NonNullable<typeof read.data> } | null>(null);
+  if (read.data && lastAnswer?.answer !== read.data) setLastAnswer({ subject, answer: read.data });
+  const kept = read.data ?? (lastAnswer?.subject === subject ? lastAnswer.answer : null);
   const rollout = kept?.rollout ?? null;
 
   if (!valid || isNotFound(read.error)) {
