@@ -118,6 +118,8 @@ describe('Halt', () => {
     await userEvent.click(screen.getByRole('button', { name: t.halt.button }));
     await userEvent.click(screen.getByRole('button', { name: t.halt.confirm }));
     expect(await screen.findByRole('button', { name: t.common.reload })).toBeVisible();
+    expect(screen.getByText(t.common.stale('The rollout'))).toBeVisible();
+    expect(screen.queryByText(/newer draft/)).toBeNull();
     expect(api.haltRollout).toHaveBeenCalledTimes(1);
   });
 
@@ -309,6 +311,18 @@ describe('Force promote', () => {
     await userEvent.click(screen.getByRole('button', { name: t.promote.confirm }));
     expect(await screen.findByRole('button', { name: t.common.tryAgain })).toBeVisible();
     expect(screen.getByText(t.common.retryAfter(3))).toBeVisible();
+    expect(api.promoteRollout).toHaveBeenCalledTimes(1);
+  });
+
+  it('a 412 is about the rollout, not about a draft, and asks to read again', async () => {
+    const api = fakeManagedApi({ promoteRollout: async () => { throw new ApiError(412, 'version_conflict', '', { code: 'version_conflict' }, null); } }, 'admin');
+    mount('admin', refused, api);
+    await userEvent.click(screen.getByRole('button', { name: t.promote.button }));
+    await userEvent.type(screen.getByLabelText(t.typed.label('payments')), 'payments');
+    await userEvent.click(screen.getByRole('button', { name: t.promote.confirm }));
+    expect(await screen.findByRole('button', { name: t.common.reload })).toBeVisible();
+    expect(screen.getAllByText(t.common.stale('The rollout')).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/newer draft/)).toBeNull();
     expect(api.promoteRollout).toHaveBeenCalledTimes(1);
   });
 

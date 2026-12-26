@@ -124,7 +124,9 @@ export function RolloutOperation({ kind, rollout, disabledReason, onEngage, onCh
   };
 
   const status = applied ? opsStrings.halt.appliedThenMoved(rolloutStateText(applied.state)) : phase.name === 'sending' ? s.sending : phase.name === 'checking' ? opsStrings.common.checking : '';
-  const refusedText = outcome?.kind === 'refused' && outcome.state !== null ? s.notOpen(outcome.state) : undefined;
+  // `version_conflict` is the draft's sentence in the shared catalogue; here it is about the rollout.
+  const refusedText =
+    outcome?.kind === 'refused' && outcome.state !== null ? s.notOpen(outcome.state) : outcome?.kind === 'refused' && outcome.problem.code === 'version_conflict' ? opsStrings.common.stale('The rollout') : undefined;
   const confirmDisabled = busy || needStepUp || !typedOk || stale;
   // Confirm points at the visible sentence that says why it is off.
   const reasonId = stale ? staleId : needStepUp ? stepUpReasonId : !typedOk ? TYPED_REASON : undefined;
