@@ -263,7 +263,7 @@ def test_a_malformed_secret_id_or_version_is_404_never_500(
     set_id = create_set(secret_client, headers)
     create(secret_client, headers, set_id, value=pems["private_key"])
     base = f"/api/v1/deployment-sets/{set_id}/secrets"
-    versions = ["0", "-1", "1.5", "abc", "\u0663", "\u00b2", "\uff11", "2147483648", "9" * 11, "1" * 5000, "%20"]
+    versions = ["0", "00", "01", "0000000001", "-1", "1.5", "abc", "\u0663", "\u00b2", "\uff11", "2147483648", "9" * 11, "1" * 5000, "%20"]
     for action in ("retire", "revoke"):
         for raw in versions:
             response = secret_client.post(f"{base}/edge-key/versions/{raw}/{action}", headers=headers)

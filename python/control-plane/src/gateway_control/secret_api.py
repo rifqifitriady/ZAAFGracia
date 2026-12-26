@@ -145,9 +145,10 @@ MAX_VERSION_DIGITS = 10  # 2**31 - 1 has ten digits
 
 
 def _version_number(raw: str) -> int:
-    """ASCII digits only and a bounded length: `isdigit()` alone accepts digits of other scripts and
-    superscripts, and `int()` refuses a very long string, which would be a 500 instead of a 404."""
-    if not (raw.isascii() and raw.isdigit() and len(raw) <= MAX_VERSION_DIGITS and 0 < int(raw) < 2**31):
+    """ASCII digits only, no leading zero (one path per version) and a bounded length: `isdigit()` alone accepts
+    digits of other scripts and superscripts, and `int()` refuses a very long string, which would be a 500
+    instead of a 404."""
+    if not (raw.isascii() and raw.isdigit() and raw[0] != "0" and len(raw) <= MAX_VERSION_DIGITS and 0 < int(raw) < 2**31):
         raise Problem(404, "secret_not_found", "No such secret version.")
     return int(raw)
 
