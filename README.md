@@ -177,7 +177,7 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | JWT (RS256): `Authorization: Bearer` (exactly one header, visible ASCII only, token at most 8192 bytes) validated against the policy's JWKS (`kid` lookup, `iss`, `aud`, `exp`/`nbf`/`iat` with `clock_skew_seconds`, `sub` required, non-empty, at most 256 bytes, no control characters); 401 `unauthorized` with `WWW-Authenticate`, 503 `jwks_unavailable` until the JWKS is fetched or once it is older than `max_stale_seconds` | Implemented (V4) |
 | Local rate limit: per-node token bucket per `client_ip` or `jwt_subject` (`rate_per_second`, `burst`); 429 `rate_limited` with `Retry-After` | Implemented (V4) |
 | Lua header plugins (SDK `gateway.lua/v1`): bundles under `plugin_root` loaded and compiled at startup (`PLUGIN_UNAVAILABLE` exit 3, `PLUGIN_INVALID` exit 1, before binding); `before_upstream` set/append/remove of non-protected request headers on a bounded executor (`lua_executor`); 503 `plugin_overloaded`, 500 `plugin_failed` | Implemented (V5) |
-| Python plugin servers (C4b): the gateway calls separate Python processes over a Unix socket (gRPC `gateway.plugin.v1`, `BEFORE_UPSTREAM`) with a persistent connection, per-server in-flight and queue limits, a per-call deadline, a circuit breaker, validated header mutations (owned headers only) and an optional bounded reject; fail-closed by default or fail-open per entry. Servers are verified at startup and reload (`PLUGIN_UNAVAILABLE` exit 3, `PLUGIN_INVALID` exit 1), `gatewayd check --probe-plugins` verifies them from the command line, and `/v1/status` and `/metrics` show their state. The plugin server and SDK (C4c) ship in the release and install with `deploy/vm/install.sh --with-python-plugins` (hardened systemd unit, runbook: [Python plugins](docs/runbooks/python-plugins.md)); the managed profile is C4d: a managed snapshot with `plugin_servers` is NACKed `PLUGIN_MANAGED_UNSUPPORTED` until then. See [Python plugins](docs/OPERATIONS.md) | Implemented (C4b client, C4c server and SDK); managed profile (C4d) not yet |
+| Python plugin servers (C4b): the gateway calls separate Python processes over a Unix socket (gRPC `gateway.plugin.v1`, `BEFORE_UPSTREAM`) with a persistent connection, per-server in-flight and queue limits, a per-call deadline, a circuit breaker, validated header mutations (owned headers only) and an optional bounded reject; fail-closed by default or fail-open per entry. Servers are verified at startup and reload (`PLUGIN_UNAVAILABLE` exit 3, `PLUGIN_INVALID` exit 1), `gatewayd check --probe-plugins` verifies them from the command line, and `/v1/status` and `/metrics` show their state. The plugin server and SDK (C4c) ship in the release and install with `deploy/vm/install.sh --with-python-plugins` (hardened systemd unit, runbook: [Python plugins](docs/runbooks/python-plugins.md)); a managed node accepts plugin servers whose sockets lie inside `files.allowed_roots` (`PATH_NOT_ALLOWED` otherwise). See [Python plugins](docs/OPERATIONS.md) | Implemented (C4b client, C4c server and SDK, C4d managed profile); Linux test results and the latency profile not yet recorded |
 | Atomic reload (`POST /v1/reload`, `gatewayd reload`, SIGHUP), admin socket (`/health/live`, `/health/ready`, `/v1/status`), drain of retired generations | Implemented (V6a); unchanged rate-limit buckets, JWKS caches and the Lua executor are carried across reloads (V6b). See [Reload and admin socket](docs/OPERATIONS.md#reload-and-admin-socket) |
 | Metrics: Prometheus text 0.0.4 on `telemetry.metrics_address` (`GET /metrics`, no auth; a non-loopback address logs `METRICS_EXPOSED`; bind failure exits 3 `METRICS_UNAVAILABLE`); requests, durations, internal `pre_upstream` stage, upstream time and responses, in-flight, overload, streams, generation, access-log drops, upstream retries, upstream health (ejections, probes, endpoint gauge), JWT/rate-limit/Lua outcomes, IP access refusals, CORS preflights, client-IP fallbacks, JWKS age, Lua queue depth; at most 1024 labelled series (`_other` beyond). See [Metrics](docs/OPERATIONS.md#metrics) | Implemented (V7) |
 | Access log schema 1 (one JSON line per request on stderr, queue 4096, drops counted) filtered by `telemetry.log_level`. See [Access log](docs/OPERATIONS.md#access-log) | Implemented (V7) |
@@ -283,13 +283,14 @@ scripts/check-tls-backend.sh
 cargo run --locked -p proto-gen && git diff --exit-code -- crates/gateway-distribution/src/proto
 ```
 
-The managed-mode end-to-end files (`test_distribution.py`, `test_fencing.py`, `test_rollout.py`, `test_cp_outage.py`, `test_secret_bootstrap.py`) need the control plane and PostgreSQL 17 (`initdb` from `PG_BIN` or `PATH`, or a server in `GATEWAY_CONTROL_TEST_DSN`). They run in the control-plane venv, as in `control-plane.yml` (details in [python/control-plane/README.md](python/control-plane/README.md#development-and-tests)):
+The managed-mode end-to-end files (`test_distribution.py`, `test_fencing.py`, `test_rollout.py`, `test_cp_outage.py`, `test_secret_bootstrap.py`, `test_python_plugin_managed.py`) need the control plane and PostgreSQL 17 (`initdb` from `PG_BIN` or `PATH`, or a server in `GATEWAY_CONTROL_TEST_DSN`). They run in the control-plane venv, as in `control-plane.yml` (details in [python/control-plane/README.md](python/control-plane/README.md#development-and-tests)):
 
 ```sh
 python/control-plane/.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r tests/integration/requirements.lock
 PG_BIN="$(brew --prefix postgresql@17)/bin" GATEWAYD_BIN="$PWD/target/release/gatewayd" \
   python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py \
-    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py
+    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py \
+    tests/integration/test_python_plugin_managed.py
 ```
 
 `tests/integration/test_cp_outage_30min.py` (a 30-minute control-plane outage, also run by the nightly workflow) is not part of that list and is skipped unless `ZAAF_RUN_30MIN=1` is set (the nightly workflow sets it), so a bare `pytest tests/integration` does not spend 35 minutes on it; run it alone with that variable, under `caffeinate -i` on a laptop.
@@ -301,6 +302,14 @@ python3 tests/performance/baseline.py --output baseline.json [--rate 1000] [--du
 ```
 
 It samples `/metrics` every 10 s and writes one JSON file with the raw `oha` output, tool versions, the RSS and open-descriptor trend and the internal `pre_upstream` p99. It is not part of CI. Results are published as measured, pass or fail, and compared against NFR-02/03; nothing is hidden.
+
+`tests/performance/plugin_profile.py` runs the latency profile of Python plugins (C4 spec section 16) in five scenarios: A a route without a plugin, B a no-op plugin with one input header, C a plugin that waits 5 ms, D load at twice the capacity of the plugin server, E the plugin server killed and restarted under load. It starts its own gateway, echo upstream (a separate process, or the one named with `--upstream`) and real plugin server (from the checkout, not through systemd) and needs what `baseline.py` needs:
+
+```sh
+python3 tests/performance/plugin_profile.py --output plugin-profile.json [--rate 1000] [--duration 300] [--warmup 60] [--concurrency 32] [--scenarios ABCDE] [--restart-delay 1.0] [--upstream HOST:PORT]
+```
+
+The plugin stage is judged on the exact `stage_ms.plugin` of the access log, because the buckets of `gatewayd_plugin_call_seconds` are too coarse for a 1.5 ms target (their bounds are reported beside it). Scenario E needs `--duration` of at least 41 s and judges the memory and descriptors of the gateway process; a gateway that does not recover is a `fail`. The verdicts (`pass`, `fail`, `not measured`) are printed and stored with the raw output, and the exit status is 1 when one is `fail`. It is not part of CI. Run it on the lab VM, once per architecture; recorded runs will be kept in `docs/evidence/python-plugin-c4d/` once they exist.
 
 CI runs the same steps on Linux amd64 and arm64. Upstream h2c is verified there and on macOS arm64.
 
@@ -323,7 +332,7 @@ Web console: see [apps/web-console/README.md](apps/web-console/README.md) (`pnpm
 | `crates/gateway-telemetry/` | Metrics registry and `/metrics` endpoint, access-log line and redaction (no Pingora) |
 | `tools/proto-gen/` | Regenerates the checked-in Rust code for `contracts/proto` (not shipped) |
 | `scripts/` | `check-tls-backend.sh` (one TLS backend for `gatewayd`) |
-| `tests/performance/` | NFR-02/03 baseline load script (not in CI) |
+| `tests/performance/` | NFR-02/03 baseline load script and the Python plugin latency profile (neither runs in CI) |
 | `tests/integration/` | End-to-end tests against the release binary |
 | `deploy/` | VM install scripts, systemd unit, container recipe, packaging and install tests |
 | `docs/OPERATIONS.md` | Operator reference for `gatewayd serve`: startup, metrics, access log, deadlines, retries, upstream health, reload, managed mode, known limitations |

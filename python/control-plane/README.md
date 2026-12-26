@@ -582,7 +582,8 @@ end-to-end tests run a real `gatewayd --managed`, `gateway-control serve` and `d
 .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r ../../tests/integration/requirements.lock
 cd ../.. && GATEWAYD_BIN=$PWD/target/release/gatewayd \
   python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py \
-    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py
+    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py \
+    tests/integration/test_python_plugin_managed.py
 ```
 
 `tests/integration/test_cp_outage_30min.py` runs a 30-minute outage on a schedule (`nightly.yml`); run it

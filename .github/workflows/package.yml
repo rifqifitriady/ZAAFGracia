@@ -118,7 +118,7 @@ jobs:
           .venv-e2e/bin/python -m pytest tests/integration -q \
             --ignore=tests/integration/test_distribution.py --ignore=tests/integration/test_fencing.py \
             --ignore=tests/integration/test_rollout.py --ignore=tests/integration/test_cp_outage.py --ignore=tests/integration/test_cp_outage_30min.py \
-            --ignore=tests/integration/test_secret_bootstrap.py
+            --ignore=tests/integration/test_secret_bootstrap.py --ignore=tests/integration/test_python_plugin_managed.py
       - name: Short soak
         id: soak
         env:
@@ -151,6 +151,8 @@ jobs:
         run: deploy/tests/vm-smoke.sh "dist/zaaf-gracia-$VERSION-linux-${{ matrix.arch }}.tar.gz"
       - name: Python plugin server host test
         run: deploy/tests/plugin-smoke.sh "dist/zaaf-gracia-$VERSION-linux-${{ matrix.arch }}.tar.gz"
+      - name: Python plugin server on a managed node, host test
+        run: deploy/tests/plugin-managed-smoke.sh "dist/zaaf-gracia-$VERSION-linux-${{ matrix.arch }}.tar.gz"
       - name: Container test
         run: deploy/tests/container-smoke.sh target/release/gatewayd "zaaf-gracia:$VERSION-${{ matrix.arch }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

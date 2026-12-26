@@ -2,7 +2,7 @@
 
 The Python plugin server is optional. It is a separate process, started by systemd, that runs plugins you write with a small SDK. `gatewayd` calls it over a Unix socket at one point of the request path (before the upstream is chosen), sees only the request headers the route lists, and may add, change or remove only the headers the route says the plugin owns. The gateway process never starts, stops or restarts the plugin server; only systemd does. `gatewayd.service` has `Wants=` and `After=` on the plugin unit, not `Requires=`, so a plugin server that fails does not stop `gatewayd`. If the server is down, the route's `failure_mode` decides what happens (`closed`: the request is answered 503 or 500; `open`: the request goes on without the plugin's headers).
 
-Targeted: Ubuntu 24.04 LTS with systemd and `python3` 3.12 or newer with the `venv` module (`sudo apt-get install python3-venv`), amd64 or arm64. A managed node cannot use it yet (see [managed.md](managed.md)); the installer refuses `--with-python-plugins` together with `--managed` until the managed profile (C4d) exists.
+Targeted: Ubuntu 24.04 LTS with systemd and `python3` 3.12 or newer with the `venv` module (`sudo apt-get install python3-venv`), amd64 or arm64. A managed node uses the same server (section 8).
 
 The gateway side of the protocol (limits, socket checks, circuit breaker, events, metrics) is described in [OPERATIONS.md](../OPERATIONS.md). This page covers the plugin server.
 
@@ -25,11 +25,12 @@ What it does on top of the normal install:
 
 Running the installer again for a newer release keeps the plugin configuration, builds the new virtualenv and restarts both units. Once `gateway-plugin.service` exists, an upgrade refreshes it even without the option.
 
+With `--managed` the installer does the same for a managed node, but installs the drop-in for `gatewayd-managed.service` (`/etc/systemd/system/gatewayd-managed.service.d/python-plugins.conf`, the same three settings) and never touches `gatewayd.service`; it does not write the bootstrap file. Section 8 lists what the operator adds.
+
 The installer refuses, before it changes anything:
 
 | Exit | Cause |
 |---|---|
-| 2 | `--with-python-plugins` together with `--managed` (or on a host that already has `gatewayd-managed.service`) |
 | 3 | `python3` older than 3.12 or without `venv`/`ensurepip`; a `python3` under `/root`, `/home` or `/run/user` (the unit cannot read it), or one the user `gateway-plugin` cannot run; an existing `gateway-plugin` user that is in group `gateway`; a tarball without the Python plugin server files |
 | 4 | the release is the running one (`current` points at it) and its plugin tree, Python lock, server sources or `python3` version differ from what is installed |
 
@@ -111,7 +112,7 @@ The texts shown are the module name of an `ImportError`, the message and line of
 - Logs: `journalctl -u gateway-plugin`. The server logs start (`plugin_loaded`, `listening`), the reason it exits, `handler_error`, `handler_deadline`, `bad_answer` and `answer_too_large` per failed call, and `loop_stalled`. It never logs a header, a body or a plugin configuration. If sending a notification to systemd fails, the server logs `notify_failed message=<kind> reason=<ExceptionClass>` once and does not repeat it.
 - State from the gateway: `gatewayd status --output json` (`python_plugins`: `state`, `circuit`, `in_flight`, `queue_depth`, `last_error_code`), for example `sudo -u gateway /opt/zaaf-gracia/current/gatewayd status --socket /run/gateway/admin.sock --output json`; and the metrics `gatewayd_plugin_server_up`, `gatewayd_plugin_circuit_state`, `gatewayd_plugin_failures_total`, `gatewayd_plugin_call_seconds`.
 - Check a configuration and the plugins without starting a server: `sudo -u gateway-plugin /opt/zaaf-gracia/current/python/venv/bin/python -I -m gateway_plugin_server.main --check --config /etc/gateway-plugin/server.json`. It prints `ok: <n> plugin(s): <names>` and exits 0, or logs the reason and exits 78. Add `--plugin-dir PATH` to check another plugin directory (for example one you are about to switch to) with the same configuration.
-- Stop: `systemctl stop gateway-plugin` drains running calls for at most 2 s, removes the socket and exits. Routes bound to it then fail as their `failure_mode` says.
+- Stop: `systemctl stop gateway-plugin` drains running calls for at most 2 s, removes the socket and exits. Routes bound to it then fail as their `failure_mode` says. The directory `/run/gateway-plugin` stays until reboot (`RuntimeDirectoryPreserve=yes`), so a managed node that lists it in `files.allowed_roots` still passes `gatewayd check --managed`.
 - Upgrade and rollback: the unit runs the interpreter at `/opt/zaaf-gracia/current/python/venv`, so after switching `current` to an older release (see [rollback.md](rollback.md)) also run `sudo systemctl restart gateway-plugin`; the older release must have been installed with `--with-python-plugins`, or the plugin server cannot start.
 
 ### Exit codes of the server
@@ -150,11 +151,43 @@ then `sudo systemctl restart gateway-plugin`. Credentials the plugin needs come 
 ## 6. Security notes
 
 - The plugin user is not in group `gateway` and the unit makes `/etc/gateway` and `/var/lib/gateway` inaccessible (and `/run/gateway` when it exists at the start of the plugin server: the path is listed with a `-` prefix and the plugin unit usually starts before `gatewayd` creates it). The admin socket is protected by its mode and group (0660, group `gateway`, in a 0750 `gateway:gateway` directory) and by the plugin user not being in group `gateway`. The server has no credential of the gateway, the identity key or the control plane. Do not add `gateway-plugin` to the group `gateway` (the installer refuses an existing user that is in it), and do not run the server as root.
-- `gatewayd` joins group `gateway-plugin` to reach the socket (mode 0660, directory 0750). Anyone else in that group can talk to the server: keep it to the gateway user.
+- `gatewayd` (on a managed node `gatewayd-managed`) joins group `gateway-plugin` to reach the socket (mode 0660, directory 0750). Anyone else in that group can talk to the server and read `/etc/gateway-plugin/server.json`: keep it to the gateway user.
 - Plugin code is trusted code. There is no sandbox inside the server. A plugin can read what `gateway-plugin` can read and can use the network only if you open it (section 5). Review plugin code like any code that runs on the host. Keep the plugin tree root-owned and not writable by group or others, so the plugin user cannot rewrite its own code and a restart never loads code someone else could write.
 - The gateway trusts the answer to be well-formed, not correct: a plugin with `allow_reject` can deny every request of its route, and a `failure_mode: open` entry is bypassed by making the plugin fail. An owned header a client sends is removed when the plugin did not answer, but the backend must still treat them as set by the gateway and never use one alone to authorize.
 - `MemoryDenyWriteExecute=yes` is not in the unit. It is to be tried on a lab host with the pinned `grpcio` (add it with `systemctl edit`, restart, and call a plugin); keep it only if everything still works.
 
 ## 7. Uninstall
 
-`sudo ./zaaf-gracia-<version>-linux-<arch>/deploy/vm/uninstall.sh` (from the extracted tarball) removes the unit and the drop-in and keeps `/etc/gateway-plugin` and the user. `--purge` also removes `/etc/gateway-plugin`, the network drop-in, the user `gateway-plugin` and its group. A `gatewayd` configuration that still binds a Python plugin then fails its checks until you remove the binding.
+`sudo ./zaaf-gracia-<version>-linux-<arch>/deploy/vm/uninstall.sh` (from the extracted tarball) removes the units and the drop-ins (for a managed node `gatewayd-managed.service` and its drop-in too) and keeps `/etc/gateway-plugin` and the user. `--purge` also removes `/etc/gateway-plugin`, the network drop-in, the user `gateway-plugin` and its group. A `gatewayd` configuration that still binds a Python plugin then fails its checks until you remove the binding. `uninstall.sh` also removes `/run/gateway-plugin`, and a managed bootstrap that is kept may still list it in `files.allowed_roots`: a later `install.sh --managed` without `--with-python-plugins` then stops at its bootstrap check (`check --managed` refuses a root that does not exist) before it installs anything. Remove the root from the bootstrap file, or reinstall with `--with-python-plugins`, which creates the directory.
+
+## 8. Managed nodes
+
+A managed node (`gatewayd serve --managed`, see [managed.md](managed.md)) calls the same plugin server as a standalone one. A snapshot from the control plane defines the server (`plugin_servers`) and binds plugins to routes; it never carries plugin code or the server's `server.json`. Those stay on the node, installed by you.
+
+**Install.** On every node of the deployment set:
+
+```bash
+sudo ./zaaf-gracia-<version>-linux-<arch>/deploy/vm/install.sh --managed --with-python-plugins
+```
+
+It installs the plugin server as in section 1 and a drop-in for `gatewayd-managed.service` (`SupplementaryGroups=gateway-plugin`, `After=` and `Wants=gateway-plugin.service`, never `Requires=`). It restarts the plugin server before the managed unit, and restarts the managed unit only when it is already enabled. It does not edit `/etc/gateway/bootstrap.json`. If the node was already running when the drop-in was added, restart it (`sudo systemctl restart gatewayd-managed`); a reload is not enough, because a process takes its supplementary groups when it starts and SIGHUP does not change them.
+
+**Allow the socket directory.** Add `/run/gateway-plugin` to `files.allowed_roots` in the bootstrap file and restart the node:
+
+```json
+"files": { "allowed_roots": ["/etc/gateway/tls", "/run/gateway-plugin"] }
+```
+
+Without it, a snapshot that names the plugin socket is refused with `PATH_NOT_ALLOWED` (pointer `/spec/plugin_servers/N/socket_path`); the default root is the directory of the bootstrap file. A root must exist when the node starts (`gatewayd check --managed` refuses a missing one). The installer creates `/run/gateway-plugin` (0750, `gateway-plugin:gateway-plugin`) before it checks the bootstrap file, so a bootstrap that lists the directory passes on a first install, after `--no-start` and after a reinstall; the plugin unit creates it again at every boot and keeps it when the server stops or fails to start, and the managed unit starts after the plugin unit. The one case it does not cover is a plugin unit that fails before systemd creates its runtime directory (for example exit status 217/USER after the user was removed, a removed unit file whose drop-in remains, or `start-limit-hit`): when the directory is missing, a bootstrap that lists the root makes `check --managed` fail and the node does not start. Fix or restart the plugin unit (after `systemctl reset-failed gateway-plugin` for `start-limit-hit`), or create the directory with the unit's owner and mode (`sudo install -d -m 0750 -o gateway-plugin -g gateway-plugin /run/gateway-plugin`), then start the node. The socket must also be the same path in the snapshot's `plugin_servers[].socket_path` and in `/etc/gateway-plugin/server.json` on each node.
+
+**What the root authorizes.** `files.allowed_roots` is one list for every path a snapshot names: plugin sockets, `plugin_root`, listener certificate and key files and the upstream CA file. `/run/gateway-plugin` is owned by the plugin user (`gateway-plugin`, mode 0750), so a compromised plugin server can create files in it, and the node accepts every path inside a listed root that a publisher names. With the root listed, a publisher who also controls what is in that directory could name a `plugin_root`, a certificate or a CA file under it. Keep nothing in `/run/gateway-plugin` except the sockets, and do not let a snapshot name another path under it.
+
+**Roll out in the right order.** Install the plugin server (and the plugins the snapshot binds) on every node before you publish a snapshot that names it. A node without the server answers `PLUGIN_UNAVAILABLE`, one whose server lacks the plugin or the hook answers `PLUGIN_INVALID`; both are permanent NACKs, so the rollout halts at the canary and the node keeps serving its previous snapshot. Fix the node and follow section 5 of the managed runbook. A fail-open binding does not NACK: the node starts with that route in bypass and logs `plugin_server_unverified`.
+
+**Restart without the control plane.** A node that restarts while the control plane is down applies its cached snapshot, and that runs the same handshake. If the plugin server is not up at that moment the apply fails (`cache_apply_failed`, error code `PLUGIN_UNAVAILABLE`), the node stays up without a listener and keeps waiting; after the plugin server is back run `sudo systemctl reload gatewayd-managed` (SIGHUP) and the cache is applied. Starting the plugin server before the node (the drop-in orders it) avoids the wait. Nothing retries on its own, so watch for it: alert on readiness (`/health/ready` answering 503 with the reason `no_snapshot`) that lasts longer than five minutes after a node start, and answer it with `sudo systemctl reload gatewayd-managed` once the plugin server is up. The installer prints the same step when the plugin server fails to restart during an install.
+
+**Later snapshots do not check the server again.** The handshake runs when a snapshot introduces a server or a Python entry that the active generation does not have, or changes an entry's plugin, config, server or failure mode. A later snapshot that leaves them unchanged (for example one that only changes a deadline) skips it and is ACKed even while the plugin server is down, and a fail-closed route then answers 503 until the server is back. An ACK therefore does not prove the plugin server is reachable now; watch `gatewayd_plugin_server_up` and the plugin servers in `/v1/status`.
+
+**A rollout halted by a plugin NACK.** `PLUGIN_UNAVAILABLE` and `PLUGIN_INVALID` are permanent, so a plugin server that is restarted at the moment a snapshot is published can halt a rollout at the canary. A node that had no snapshot yet stays `no_snapshot` and serves nothing until it gets one. After the server is back, resume the rollout as section 5 of the managed runbook says; a node that still shows `no_snapshot` after that gets its snapshot on a new stream: `sudo systemctl reload gatewayd-managed`. Avoid publishing while a plugin server is being restarted.
+
+**Independence.** A stale node (control plane unreachable for longer than the set's limit) answers 503 `config_stale` and calls no plugin. A control-plane outage does not change plugin calls, and a plugin server outage does not change the stream to the control plane or the node's readiness; the bound fail-closed routes answer 503 and the other routes serve. `/v1/status` and the node inventory show server ids and states only, never the socket path.

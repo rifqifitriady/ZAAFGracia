@@ -30,6 +30,8 @@ install -m 0644 "$repo/deploy/vm/gatewayd.service" "$repo/deploy/vm/gatewayd-man
 install -m 0644 "$repo/deploy/vm/gateway-plugin.service" "$repo/deploy/vm/plugin-server.json" "$dir/deploy/vm/"
 mkdir -p "$dir/deploy/vm/gatewayd.service.d" "$dir/python/plugin-server"
 install -m 0644 "$repo/deploy/vm/gatewayd.service.d/python-plugins.conf" "$dir/deploy/vm/gatewayd.service.d/"
+mkdir -p "$dir/deploy/vm/gatewayd-managed.service.d"
+install -m 0644 "$repo/deploy/vm/gatewayd-managed.service.d/python-plugins.conf" "$dir/deploy/vm/gatewayd-managed.service.d/"
 cp -R "$repo/python/plugin-server/src" "$dir/python/plugin-server/src"
 find "$dir/python/plugin-server/src" \( -name __pycache__ -o -name '*.egg-info' \) -prune -exec rm -rf {} +
 install -m 0644 "$repo/python/plugin-server/pyproject.toml" "$repo/python/plugin-server/README.md" \
