@@ -34,6 +34,8 @@ CREATE TABLE secret_versions (
     revoked_by text NULL,
     CHECK ((revoked_at IS NULL) = (revoked_by IS NULL)),
     PRIMARY KEY (set_id, secret_id, version),
+    -- Lets `revision_secrets` reference a version together with its digest.
+    UNIQUE (set_id, secret_id, version, sha256),
     FOREIGN KEY (set_id, secret_id) REFERENCES secrets (set_id, secret_id)
 );
 
@@ -71,8 +73,12 @@ CREATE TABLE revision_secrets (
     sha256 bytea NOT NULL CHECK (octet_length(sha256) = 32),
     PRIMARY KEY (set_id, generation, secret_id),
     FOREIGN KEY (set_id, generation) REFERENCES revisions (set_id, generation),
-    FOREIGN KEY (set_id, secret_id, version) REFERENCES secret_versions (set_id, secret_id, version)
+    -- The digest is the pinned version's own digest, so a pin cannot name bytes the version does not hold.
+    FOREIGN KEY (set_id, secret_id, version, sha256) REFERENCES secret_versions (set_id, secret_id, version, sha256)
 );
+
+-- Which revisions pin a version (the delete check and the questions an operator asks before revoking).
+CREATE INDEX revision_secrets_by_version ON revision_secrets (set_id, secret_id, version);
 
 CREATE TRIGGER revision_secrets_append_only BEFORE UPDATE OR DELETE ON revision_secrets
     FOR EACH ROW EXECUTE FUNCTION reject_change();

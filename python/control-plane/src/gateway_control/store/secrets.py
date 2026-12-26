@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
+from gateway_control.secret_digest import secrets_sha256
 from gateway_control.secret_keys import Sealed
 from gateway_control.store.pool import Connection
 
@@ -179,3 +180,90 @@ async def sealed_of(conn: Connection, set_id: UUID, secret_id: str, version: int
     if row is None:
         return None
     return row["kind"], Sealed(bytes(row["ciphertext"]), bytes(row["nonce"]), bytes(row["wrapped_key"]), bytes(row["wrap_nonce"]), row["kek_id"])
+
+
+@dataclass(frozen=True)
+class Pin:
+    secret_id: str
+    version: int
+    sha256: bytes
+
+
+def pin_digest(pins: list[Pin]) -> bytes:
+    return secrets_sha256([(p.secret_id, str(p.version), p.sha256) for p in pins])
+
+
+async def insert_pins(conn: Connection, set_id: UUID, generation: int, pins: list[Pin]) -> None:
+    """The digest of each pin must be the digest of the version it names (a foreign key enforces it)."""
+    for pin in pins:
+        await conn.execute(
+            "INSERT INTO revision_secrets (set_id, generation, secret_id, version, sha256) VALUES (%s, %s, %s, %s, %s)",
+            (set_id, generation, pin.secret_id, pin.version, pin.sha256),
+        )
+
+
+async def pins_of(conn: Connection, set_id: UUID, generation: int) -> list[Pin]:
+    cursor = await conn.execute(
+        'SELECT secret_id, version, sha256 FROM revision_secrets WHERE set_id = %s AND generation = %s ORDER BY secret_id COLLATE "C"',
+        (set_id, generation),
+    )
+    return [Pin(r["secret_id"], int(r["version"]), bytes(r["sha256"])) for r in await cursor.fetchall()]
+
+
+MAX_BUNDLE_SECRETS = 64  # the node's MAX_SECRETS (Task 5)
+MAX_BUNDLE_BYTES = 3_145_728  # the node's MAX_SECRET_TOTAL_BYTES (Task 5)
+
+
+async def lock_referenced(conn: Connection, set_id: UUID, ids: list[str]) -> None:
+    """A shared lock on each referenced secret row, in id order (the order makes two publishes that share
+    secrets wait for each other instead of deadlocking). The endpoints that change a secret lock the same
+    row `FOR UPDATE`, so one of two concurrent changes waits for the other. Statements of a transaction at the
+    default READ COMMITTED level see what was committed before the lock was granted, which is what the
+    `pin_candidates` read that follows needs. The caller sets the transaction's lock timeout."""
+    if ids:
+        await conn.execute(
+            'SELECT secret_id FROM secrets WHERE set_id = %s AND secret_id = ANY(%s) ORDER BY secret_id COLLATE "C" FOR SHARE',
+            (set_id, ids),
+        )
+
+
+async def revoked_ids(conn: Connection, set_id: UUID, ids: list[str]) -> set[str]:
+    """Which of `ids` have a revoked version."""
+    if not ids:
+        return set()
+    cursor = await conn.execute(
+        "SELECT DISTINCT secret_id FROM secret_versions WHERE set_id = %s AND secret_id = ANY(%s) AND revoked_at IS NOT NULL",
+        (set_id, ids),
+    )
+    return {row["secret_id"] for row in await cursor.fetchall()}
+
+
+async def value_bytes(conn: Connection, set_id: UUID, pins: list[Pin]) -> int:
+    """The total size of the values `pins` name, from the stored ciphertext (a GCM tag is 16 bytes)."""
+    if not pins:
+        return 0
+    cursor = await conn.execute(
+        """SELECT coalesce(sum(octet_length(v.ciphertext) - 16), 0) AS total
+           FROM secret_versions v
+           JOIN unnest(%s::text[], %s::int[]) AS p(secret_id, version) ON v.secret_id = p.secret_id AND v.version = p.version
+           WHERE v.set_id = %s""",
+        ([p.secret_id for p in pins], [p.version for p in pins], set_id),
+    )
+    row = await cursor.fetchone()
+    assert row is not None
+    return int(row["total"])
+
+
+async def revoked_among(conn: Connection, set_id: UUID, pins: list[Pin]) -> list[Pin]:
+    """The pins whose version is revoked now."""
+    if not pins:
+        return []
+    cursor = await conn.execute(
+        """SELECT v.secret_id, v.version
+           FROM secret_versions v
+           JOIN unnest(%s::text[], %s::int[]) AS p(secret_id, version) ON v.secret_id = p.secret_id AND v.version = p.version
+           WHERE v.set_id = %s AND v.revoked_at IS NOT NULL""",
+        ([p.secret_id for p in pins], [p.version for p in pins], set_id),
+    )
+    revoked = {(row["secret_id"], int(row["version"])) for row in await cursor.fetchall()}
+    return [pin for pin in pins if (pin.secret_id, pin.version) in revoked]

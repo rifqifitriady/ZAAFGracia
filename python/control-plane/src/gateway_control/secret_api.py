@@ -241,6 +241,10 @@ async def delete_secret(request: Request, secret_id: str, access: SetAccess = De
             entry.details.update(secret_id=secret_id, secret_kind=secret.kind)
             if await store.is_pinned(conn, set_id, secret_id):
                 raise Problem(409, "secret_in_use", "A published revision pins this secret; revoke its versions instead.")
-            await store.delete_secret(conn, set_id, secret_id)
+            try:
+                await store.delete_secret(conn, set_id, secret_id)
+            except psycopg.errors.ForeignKeyViolation:
+                # A publish pinned a version after the check above: the foreign key is the last word.
+                raise Problem(409, "secret_in_use", "A published revision pins this secret; revoke its versions instead.") from None
             await write(conn, entry, "ok")
     return Response(status_code=204)
