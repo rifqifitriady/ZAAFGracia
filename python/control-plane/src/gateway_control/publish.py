@@ -131,8 +131,8 @@ def unchanged(
     latest: revisions_store.Revision | None,
     sha: bytes,
     policy: policies_store.SetPolicy,
-    pins: bytes = b"",
-    latest_pins: bytes = b"",
+    pins: bytes,
+    latest_pins: bytes,
 ) -> bool:
     """True when a new revision would repeat the newest one: the same content, the same staleness limit
     AND the same secret pins. The limit and the pins are stored with the revision outside
