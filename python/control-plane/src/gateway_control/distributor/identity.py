@@ -20,6 +20,8 @@ from cryptography import x509
 
 NODE_URI_PREFIX = "zaaf://node/"
 NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+TLS_VERSION_KEY = "ssl_tls_version"  # grpcio's auth-context property for the negotiated version (spike S3)
+REQUIRED_TLS_VERSION = "TLSv1.3"  # decision D-D: a stream that carries secrets runs at 1.3
 
 
 class IdentityInvalid(Exception):
@@ -31,6 +33,7 @@ class PeerIdentity:
     node_id: str
     serial: str  # lower-case hex, no leading zeros (as gatewayd reports it)
     not_after: datetime  # UTC
+    tls_version: str | None = None  # as grpcio reports it (`TLSv1.3`); None when the context did not say
 
 
 def _is_zaaf(uri: str) -> bool:
@@ -50,6 +53,16 @@ def node_id_of(uris: Sequence[str]) -> str | None:
     return node_id if NODE_ID_RE.fullmatch(node_id) else None
 
 
+def _tls_version(auth_context: Mapping[str, Sequence[bytes]]) -> str | None:
+    values = auth_context.get(TLS_VERSION_KEY) or []
+    if len(values) != 1:
+        return None
+    try:
+        return bytes(values[0]).decode("ascii")
+    except UnicodeDecodeError:
+        return None
+
+
 def peer_identity(auth_context: Mapping[str, Sequence[bytes]]) -> PeerIdentity:
     """Parses `x509_pem_cert` from the grpc auth context."""
     pems = auth_context.get("x509_pem_cert") or []
@@ -64,4 +77,4 @@ def peer_identity(auth_context: Mapping[str, Sequence[bytes]]) -> PeerIdentity:
     node_id = node_id_of(uris)
     if node_id is None:
         raise IdentityInvalid()
-    return PeerIdentity(node_id, format(cert.serial_number, "x"), cert.not_valid_after_utc)
+    return PeerIdentity(node_id, format(cert.serial_number, "x"), cert.not_valid_after_utc, _tls_version(auth_context))

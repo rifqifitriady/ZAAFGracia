@@ -25,17 +25,19 @@ from gateway_control import plan
 from gateway_control.distributor import sessions
 from gateway_control.distributor import status as status_writes
 from gateway_control.distributor.health import start as start_health
-from gateway_control.distributor.identity import IdentityInvalid, PeerIdentity, peer_identity
+from gateway_control.distributor.identity import REQUIRED_TLS_VERSION, IdentityInvalid, PeerIdentity, peer_identity
 from gateway_control.distributor.outbox_consumer import OutboxConsumer
-from gateway_control.distributor.plan_cache import SetPlan, SetSnapshot
+from gateway_control.distributor.plan_cache import SecretOpenError, SetPlan, SetSnapshot
 from gateway_control.distributor.rollout_monitor import RolloutMonitor, utc_now
+from gateway_control.distributor.secret_provider import ManagedSecrets, SecretProvider
 from gateway_control.distributor.sessions import Close, Session, SessionRegistry, missing_for
 from gateway_control.distributor.status import StatusWriter
 from gateway_control.logs import log
 from gateway_control.problems import Problem
 from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.proto.gateway.control.v1 import control_pb2_grpc as rpc
-from gateway_control.settings import Settings
+from gateway_control.secret_keys import FileKeyWrap
+from gateway_control.settings import Settings, load_keks
 from gateway_control.store import node_identities as identities_store
 from gateway_control.store import node_status as status_store
 from gateway_control.store import rollouts as rollouts_store
@@ -120,8 +122,17 @@ class Distributor:
         self.db = Database(settings.dsn, min_size=POOL_MIN, max_size=POOL_MAX)
         self.sessions = SessionRegistry()
         self.status = StatusWriter(self.db)
+        self.secrets: SecretProvider | None = (
+            ManagedSecrets(FileKeyWrap(load_keks(settings.secrets), settings.secrets.active)) if settings.secrets is not None else None
+        )
         self.consumer = OutboxConsumer(
-            self.db, settings.dsn, self.sessions.offer, retract=self._retract, on_registry=self._registry_changed, listen=listen
+            self.db,
+            settings.dsn,
+            self.sessions.offer,
+            retract=self._retract,
+            on_registry=self._registry_changed,
+            listen=listen,
+            secrets=self.secrets,
         )
         self.monitor = RolloutMonitor(self.db, self.sessions, self.consumer.cache, self.consumer.wake, clock=clock)
         self.port: int | None = None
@@ -429,8 +440,76 @@ async def _offer(d: Distributor, session: Session, snapshot: SetSnapshot, contex
     return await _send(d, session, snapshot, context)
 
 
-async def _send(d: Distributor, session: Session, snapshot: SetSnapshot, context: grpc.aio.ServicerContext) -> float:
-    await _write(context, snapshot.message())
+async def _held(d: Distributor, session: Session, snapshot: SetSnapshot) -> bool:
+    """True when `snapshot` is not to be sent for a reason about secrets: it pins a revoked version, it
+    carries secrets on a stream that is not TLS 1.3, or it needs the bundle and this distributor has no
+    provider. The node keeps what it runs and
+    `node_status.held_reason` says why. A newer revision (or a rollback) that does not have the problem
+    replaces the hold: it is an ordinary offer."""
+    if d.secrets is None:
+        if "secret_bundle" not in snapshot.required:
+            return False
+        await d.status.held(session, "secret_provider_missing")
+        log(
+            "snapshot_held",
+            level="error",
+            node_id=session.node_id,
+            set_id=session.set_id,
+            snapshot_id=snapshot.snapshot_id,
+            reason="secret_provider_missing",
+        )
+        return True
+    if not snapshot.pins:
+        return False
+    if session.peer.tls_version != REQUIRED_TLS_VERSION:  # also when the version is unknown: fail closed
+        await d.status.held(session, "tls_version")
+        log(
+            "snapshot_held",
+            level="warn",
+            node_id=session.node_id,
+            set_id=session.set_id,
+            snapshot_id=snapshot.snapshot_id,
+            reason="tls_version",
+        )
+        return True
+    async with d.db.connection() as conn, conn.transaction():
+        revoked = await d.secrets.revoked(conn, snapshot)
+    if not revoked:
+        return False
+    await d.status.held(session, "secret_revoked")
+    for pin in revoked[:20]:
+        log(
+            "snapshot_held",
+            level="warn",
+            node_id=session.node_id,
+            set_id=session.set_id,
+            snapshot_id=snapshot.snapshot_id,
+            reason="secret_revoked",
+            secret_id=pin.secret_id,
+            secret_version=pin.version,
+        )
+    return True
+
+
+async def _send(d: Distributor, session: Session, snapshot: SetSnapshot, context: grpc.aio.ServicerContext) -> float | None:
+    """Writes `snapshot` and returns its apply deadline; None when it was held back or cannot be built."""
+    if await _held(d, session, snapshot):
+        return None
+    try:
+        message = snapshot.message(d.secrets.open_value if d.secrets is not None else None)
+    except SecretOpenError as error:
+        await d.status.held(session, "secret_unavailable")
+        log(
+            "secret_open_failed",
+            level="error",
+            node_id=session.node_id,
+            set_id=session.set_id,
+            snapshot_id=snapshot.snapshot_id,
+            secret_id=error.secret_id,
+            secret_version=error.version,
+        )
+        return None
+    await _write(context, message)
     session.in_flight = snapshot
     await d.status.sent(session, snapshot)
     log("snapshot_sent", node_id=session.node_id, set_id=session.set_id, snapshot_id=snapshot.snapshot_id)

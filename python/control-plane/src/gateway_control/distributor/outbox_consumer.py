@@ -33,9 +33,10 @@ import psycopg
 
 from gateway_control.distributor import plan_cache
 from gateway_control.distributor.plan_cache import DigestMismatch, SetPlan, load_plan
+from gateway_control.distributor.secret_provider import SecretProvider
 from gateway_control.logs import log
 from gateway_control.store import outbox as outbox_store
-from gateway_control.store.pool import Database
+from gateway_control.store.pool import Connection, Database
 
 POLL_SECONDS = 5.0
 CLAIM_LIMIT = 100
@@ -60,6 +61,7 @@ class OutboxConsumer:
         retract: Callable[[UUID, SetPlan | None], None] = lambda _set_id, _current: None,
         on_registry: Callable[[str], None] = lambda _node_id: None,
         listen: bool = True,
+        secrets: SecretProvider | None = None,
     ) -> None:
         self.db = db
         self.dsn = dsn
@@ -67,6 +69,7 @@ class OutboxConsumer:
         self.retract = retract
         self.on_registry = on_registry
         self.listen = listen
+        self.secrets = secrets
         self.cache: dict[UUID, SetPlan] = {}
         self.listening = False
         self._wake = asyncio.Event()
@@ -81,6 +84,13 @@ class OutboxConsumer:
                 self.publish(built_plan)
             except Exception as error:  # noqa: BLE001 - its rows are delivered; the next change resends
                 log("fanout_failed", level="error", set_id=built_plan.set_id, reason=type(error).__name__)
+
+    async def _load(self, conn: Connection, set_id: UUID) -> SetPlan | None:
+        """`load_plan`, then the pins of the plan's snapshots when the distributor has a provider."""
+        loaded = await load_plan(conn, set_id)
+        if loaded is not None and self.secrets is not None:
+            loaded = await self.secrets.attach(conn, loaded)
+        return loaded
 
     async def plan_for(self, set_id: UUID) -> SetPlan | None:
         """The set's plan for a new stream, as the database holds it now (spec §7.3), so a restore
@@ -97,7 +107,7 @@ class OutboxConsumer:
                     return None
                 if cached is not None and cached.key == key:
                     return cached
-                loaded = await load_plan(conn, set_id)
+                loaded = await self._load(conn, set_id)
         except DigestMismatch as error:
             log(error.event, level="error", set_id=error.set_id, generation=error.generation)
             return None
@@ -149,7 +159,7 @@ class OutboxConsumer:
                 # The plan of the newest rollout covers every claimed generation of the set.
                 for set_id in dict.fromkeys(item.set_id for item in items):
                     try:
-                        loaded = await load_plan(conn, set_id)
+                        loaded = await self._load(conn, set_id)
                     except DigestMismatch as error:
                         # The rows stay undelivered; nothing is sent for this set.
                         log(error.event, level="error", set_id=error.set_id, generation=error.generation)
@@ -179,7 +189,7 @@ class OutboxConsumer:
                 if key is not None and key == self.cache[set_id].key:
                     continue
                 try:
-                    loaded = None if key is None else await load_plan(conn, set_id)
+                    loaded = None if key is None else await self._load(conn, set_id)
                 except DigestMismatch as error:
                     log(error.event, level="error", set_id=error.set_id, generation=error.generation)
                     loaded = None

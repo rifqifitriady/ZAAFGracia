@@ -267,3 +267,35 @@ async def revoked_among(conn: Connection, set_id: UUID, pins: list[Pin]) -> list
     )
     revoked = {(row["secret_id"], int(row["version"])) for row in await cursor.fetchall()}
     return [pin for pin in pins if (pin.secret_id, pin.version) in revoked]
+
+
+@dataclass(frozen=True)
+class SealedPin:
+    """A pinned version as the distributor needs it: the pin, the kind and media type, and the stored
+    ciphertext. No plaintext."""
+
+    pin: Pin
+    kind: str
+    media_type: str
+    sealed: Sealed
+
+
+async def sealed_pins(conn: Connection, set_id: UUID, generation: int) -> list[SealedPin]:
+    cursor = await conn.execute(
+        """SELECT p.secret_id, p.version, p.sha256, s.kind, v.media_type, v.ciphertext, v.nonce, v.wrapped_key,
+                  v.wrap_nonce, v.kek_id
+           FROM revision_secrets p
+           JOIN secret_versions v ON v.set_id = p.set_id AND v.secret_id = p.secret_id AND v.version = p.version
+           JOIN secrets s ON s.set_id = v.set_id AND s.secret_id = v.secret_id
+           WHERE p.set_id = %s AND p.generation = %s ORDER BY p.secret_id COLLATE "C\"""",
+        (set_id, generation),
+    )
+    return [
+        SealedPin(
+            Pin(r["secret_id"], int(r["version"]), bytes(r["sha256"])),
+            r["kind"],
+            r["media_type"],
+            Sealed(bytes(r["ciphertext"]), bytes(r["nonce"]), bytes(r["wrapped_key"]), bytes(r["wrap_nonce"]), r["kek_id"]),
+        )
+        for r in await cursor.fetchall()
+    ]

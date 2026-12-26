@@ -284,6 +284,7 @@ def node_json(row: status_store.NodeRow, desired: dict[str, Any] | None, *, in_c
         "desired": desired,
         "converged": active is not None and active == desired,
         "stale_after": stale_after(row),
+        "held_reason": row.held_reason,
         "last_result": last_result_json(row),
     }
 

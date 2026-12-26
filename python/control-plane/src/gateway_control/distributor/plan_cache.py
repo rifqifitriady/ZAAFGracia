@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID
 
@@ -21,6 +22,7 @@ from gateway_control.distributor import PAYLOAD_FORMAT
 from gateway_control.distributor.capabilities import required_capabilities
 from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.store.pool import Connection
+from gateway_control.store.secrets import SealedPin, pin_digest
 
 PlanKey = tuple[int, UUID, int, int, bytes]
 
@@ -50,8 +52,20 @@ class RevisionMissing(DigestMismatch):
         self.generation = generation
 
 
+class SecretOpenError(Exception):
+    """A pinned value could not be opened or does not match its pin. Carries the id and the version, never a value or a key."""
+
+    def __init__(self, secret_id: str, version: int) -> None:
+        super().__init__("a pinned secret value could not be opened")
+        self.secret_id = secret_id
+        self.version = version
+
+
 @dataclass(frozen=True)
 class SetSnapshot:
+    """One revision as a node is sent it. No minimum version (C3 section 8); the secrets are the
+    revision's pins: ciphertext and digests only, a value is opened when the message is built."""
+
     set_id: UUID
     epoch: int
     generation: int
@@ -59,6 +73,7 @@ class SetSnapshot:
     document: bytes
     required: tuple[str, ...]
     max_stale_seconds: int | None = None
+    pins: tuple[SealedPin, ...] = ()
 
     @property
     def snapshot_id(self) -> str:
@@ -69,8 +84,27 @@ class SetSnapshot:
         """What identifies the snapshot in the database: (epoch, generation, content sha256)."""
         return (self.epoch, self.generation, self.sha256)
 
-    def message(self) -> pb.ControlMessage:
-        """The C1 canonical bytes, byte for byte. No secrets and no minimum version (C3 §8)."""
+    @property
+    def secrets_sha256(self) -> bytes:
+        """Empty when the revision pins nothing; else the digest the node recomputes (Task 6)."""
+        return pin_digest([p.pin for p in self.pins])
+
+    def message(self, open_value: Callable[[UUID, SealedPin], bytes] | None = None) -> pb.ControlMessage:
+        """The C1 canonical bytes, byte for byte, and the pinned values when the revision has any.
+        `open_value` decrypts one pin; a revision with pins and no way to open them is a fault."""
+        secrets = []
+        for pinned in self.pins:
+            if open_value is None:
+                raise SecretOpenError(pinned.pin.secret_id, pinned.pin.version)
+            secrets.append(
+                pb.SecretMaterial(
+                    secret_id=pinned.pin.secret_id,
+                    version=str(pinned.pin.version),
+                    media_type=pinned.media_type,
+                    value=open_value(self.set_id, pinned),
+                    sha256=pinned.pin.sha256,
+                )
+            )
         revision = pb.Revision(
             source_id=f"control-plane:{self.set_id}",
             epoch=str(self.epoch),
@@ -86,6 +120,8 @@ class SetSnapshot:
                 runtime_config_json=self.document,
                 required_capabilities=list(self.required),
                 max_stale_seconds=self.max_stale_seconds or 0,
+                secrets=secrets,
+                secrets_sha256=self.secrets_sha256,
             )
         )
 
@@ -108,6 +144,9 @@ class SetPlan:
     def view(self) -> plan.RolloutView:
         baseline = self.baseline.generation if self.baseline is not None else None
         return plan.RolloutView(self.state, self.target.generation, baseline, self.cohort)
+
+    def with_pins(self, target: SetSnapshot, baseline: SetSnapshot | None) -> SetPlan:
+        return replace(self, target=target, baseline=baseline)
 
     def desired(self, node_id: str) -> SetSnapshot | None:
         generation = plan.desired_generation(self.view(), node_id)
