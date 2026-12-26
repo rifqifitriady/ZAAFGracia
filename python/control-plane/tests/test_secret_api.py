@@ -418,3 +418,33 @@ def test_a_refused_create_or_list_leaves_a_denied_audit_row(
     assert rows(database, "SELECT count(*) FROM secrets WHERE set_id = %s", (set_id,)) == [(0,)]
     joined = " ".join(r[0] for r in rows(database, "SELECT details::text FROM audit_log WHERE action IN ('secret.create', 'secret.list')"))
     assert "BEGIN" not in joined
+
+
+def test_a_value_of_endless_begin_lines_is_refused_quickly(pems: dict[str, str]) -> None:
+    """A pattern that looks for the END of each BEGIN is quadratic on many BEGIN lines without one, and the
+    check runs on the event loop: a megabyte of them must not hold it for more than a moment."""
+    import time
+
+    begin = "-----BEGIN " + "CERTIFICATE-----\n"
+    values = [
+        (begin * (1_048_576 // len(begin))).encode(),
+        ("-----BEGIN " + "A-----\n").encode() * (1_048_576 // 17),
+        (pems["certificate"] + begin * (1_048_000 // len(begin))).encode(),
+    ]
+    for kind in ("tls_certificate", "tls_private_key"):
+        for value in values:
+            started = time.monotonic()
+            with pytest.raises(Problem) as caught:
+                check_form(kind, value)
+            assert caught.value.status == 422 and caught.value.code == "secret_invalid"
+            assert time.monotonic() - started < 2, kind
+
+
+def test_many_small_blocks_are_checked_in_linear_time(pems: dict[str, str]) -> None:
+    import time
+
+    block = "-----BEGIN " + "A-----\n-----END A-----\n"
+    started = time.monotonic()
+    with pytest.raises(Problem):
+        check_form("tls_certificate", (block * (1_048_576 // len(block))).encode())
+    assert time.monotonic() - started < 2

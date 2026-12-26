@@ -61,15 +61,32 @@ def encode_value(text: str) -> bytes:
     return raw
 
 
-_PEM_BLOCK = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----", re.DOTALL)
+_PEM_BEGIN = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----")
+_PEM_WHITE_SPACE = b" \t\n\r\x0b\x0c"
 _PRIVATE_KEY_LABELS = (b"PRIVATE KEY", b"RSA PRIVATE KEY", b"EC PRIVATE KEY")
 
 
 def _pem_labels(value: bytes) -> tuple[list[bytes], bool]:
-    """The labels of the PEM blocks in `value` and whether anything but white space lies between them."""
-    labels = [match.group(1) for match in _PEM_BLOCK.finditer(value)]
-    rest = _PEM_BLOCK.sub(b"", value)
-    return labels, bool(rest.strip())
+    """The labels of the PEM blocks that make up `value` and whether anything but white space lies outside
+    them. One left-to-right pass: each block starts where the previous one ended (after white space) and ends
+    at the first matching END line, and a block that does not end makes the value unusable at once, so the time
+    is linear in the size of the value (a pattern with a lazy body is quadratic on many BEGIN lines)."""
+    labels: list[bytes] = []
+    position, size = 0, len(value)
+    while True:
+        while position < size and value[position] in _PEM_WHITE_SPACE:
+            position += 1
+        if position == size:
+            return labels, False
+        begin = _PEM_BEGIN.match(value, position)
+        if begin is None:
+            return labels, True
+        end_marker = b"-----END " + begin.group(1) + b"-----"
+        end = value.find(end_marker, begin.end())
+        if end < 0:
+            return labels, True
+        labels.append(begin.group(1))
+        position = end + len(end_marker)
 
 
 def check_form(kind: str, value: bytes) -> None:
