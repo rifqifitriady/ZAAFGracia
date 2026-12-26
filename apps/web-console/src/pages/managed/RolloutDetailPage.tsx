@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { Link, useParams } from 'react-router';
 import { ApiError } from '../../api/client';
 import { managedStrings } from '../../i18n/managed';
@@ -43,16 +44,23 @@ export function RolloutDetailPage() {
   const { set } = useLiveSet(session.api, known, { enabled: valid });
   // The key is the rollout of the address plus the generation of the set. Opening another rollout is the user's own
   // read; a new generation of the same rollout is a background restart (it is made as a poll), so it names the subject.
+  const subject = `rollout:${set.id}:${rolloutId}`;
   const read = usePolled((options) => session.api.getRollout(set.id, rolloutId!, options), `rollout:${set.id}:${rolloutId}:${set.generation}`, {
     intervalMs: ROLLOUT_POLL_MS,
-    subject: `rollout:${set.id}:${rolloutId}`,
+    subject,
     enabled: valid,
     done: (answer) => isSettled(answer.rollout),
     stopOnError: isNotFound,
   });
   const fleet = useSetFleet(session.api, set, { enabled: valid });
   const now = useNow();
-  const rollout = read.data?.rollout ?? null;
+  // A new generation restarts the read and `usePolled` forgets the old answer while the new one is out. This rollout is
+  // still the one open, and a confirmation dialog may be open on it (decision 21: it stays, says the rollout changed and
+  // turns Confirm off), so the last answer for this rollout stays on screen until the new one replaces it.
+  const lastAnswer = useRef<{ subject: string; answer: NonNullable<typeof read.data> } | null>(null);
+  if (read.data) lastAnswer.current = { subject, answer: read.data };
+  const kept = read.data ?? (lastAnswer.current?.subject === subject ? lastAnswer.current.answer : null);
+  const rollout = kept?.rollout ?? null;
 
   if (!valid || isNotFound(read.error)) {
     return (
@@ -84,7 +92,7 @@ export function RolloutDetailPage() {
   // taken once from the newest answer (the time its Date header gave, less our clock when it arrived); `now` is only
   // the 15 s tick that redraws, and never counts as earlier than that answer. Without the header, or when the view is
   // out of date, there is no countdown.
-  const serverNow = read.data?.serverNow ?? null;
+  const serverNow = kept?.serverNow ?? null;
   const offset = serverNow !== null && read.updatedAt !== null ? serverNow - read.updatedAt : null;
   const promoteAt = rollout?.promote_after ? Date.parse(rollout.promote_after) : NaN;
   const minutesLeft =
@@ -103,7 +111,7 @@ export function RolloutDetailPage() {
       <StaleBanner stale={read.stale} />
       {/* Mounted for as long as this rollout is open, so the last state is remembered while the view restarts for a new generation; another rollout starts clean. */}
       <Announcer key={rolloutId} text={rollout ? `${t.title(generation)}: ${rolloutStateText(rollout.state)}` : ''} />
-      {read.loading && read.error === null && <Skeleton label={t.loading} />}
+      {read.loading && read.error === null && !rollout && <Skeleton label={t.loading} />}
       {read.error !== null && !rollout && <ProblemCard error={read.error} onRetry={() => void read.refresh()} />}
       {rollout && (
         <>

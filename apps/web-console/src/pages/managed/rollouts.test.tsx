@@ -516,6 +516,44 @@ describe('Rollout detail: polling', () => {
     expect(announced()).toBe('Rollout of generation 5: Superseded');
   });
 
+  it.each([
+    ['Halt rollout', 'publisher', 'canary'],
+    ['Force promote', 'admin', 'halted'],
+  ] as const)('keeps an open %s dialog, and what was typed in it, when someone else publishes a new generation, and turns Confirm off', async (button, role, state) => {
+    let generation = 5;
+    let release: () => void = () => undefined;
+    const api = fakeManagedApi(
+      {
+        getSet: async () => setSummary({ generation }),
+        getRollout: async () => {
+          if (generation === 6) await new Promise<void>((resolve) => (release = resolve));
+          return { rollout: rolloutDetail(generation === 5 ? { state, version: 4 } : { state: 'superseded', version: 5 }), etag: null, serverNow: Date.now() };
+        },
+      },
+      role,
+    );
+    renderManaged(PATH, api);
+    await tick(0);
+    fireEvent.click(screen.getByRole('button', { name: button }));
+    const dialog = screen.getByRole('alertdialog');
+    if (button === 'Force promote') fireEvent.change(within(dialog).getByLabelText('Type the deployment set name, payments, to confirm'), { target: { value: 'payments' } });
+    // The set summary is read every 10 s; the read of the rollout that follows is still out.
+    generation = 6;
+    await tick(FLEET_POLL_MS);
+    await tick(0);
+    expect(api.getRollout.mock.calls.length).toBeGreaterThan(1);
+    expect(screen.getByRole('alertdialog')).toBe(dialog);
+    if (button === 'Force promote') expect(within(dialog).getByLabelText('Type the deployment set name, payments, to confirm')).toHaveValue('payments');
+    // The answer comes: the rollout is another one now, the dialog stays and says so, and Confirm is off.
+    release();
+    await tick(0);
+    expect(screen.getByRole('alertdialog')).toBe(dialog);
+    expect(within(dialog).getByText('The rollout changed since you opened this. Read it again and look before you act.')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: button === 'Halt rollout' ? 'Halt rollout' : 'Force promote' })).toBeDisabled();
+    expect(api.haltRollout).not.toHaveBeenCalled();
+    expect(api.promoteRollout).not.toHaveBeenCalled();
+  });
+
   it('announces a change of state once, and says nothing at the start or when a poll brings the same state', async () => {
     let state: RolloutDetail['state'] = 'canary';
     const api = fakeManagedApi({ getRollout: async () => ({ rollout: rolloutDetail({ state, counts: { on_target: 1, on_baseline: 1, other: 0, none: 0 } }), etag: null, serverNow: Date.now() }) });
