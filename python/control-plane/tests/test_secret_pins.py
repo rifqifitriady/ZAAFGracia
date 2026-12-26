@@ -45,6 +45,26 @@ def test_an_opened_value_must_match_the_digest_stored_with_it() -> None:
         open_verified(key_wrap, sealed, aad=aad + b"x", sha256=hashlib.sha256(value).digest())
 
 
+def test_a_value_that_fails_its_digest_is_not_left_in_the_traceback() -> None:
+    key_wrap = FileKeyWrap({"kek-a": bytes(range(32))}, "kek-a")
+    value = b"a plaintext that must not linger"
+    aad = value_aad(uuid4(), "edge-key", 1, "client_secret")
+    sealed = key_wrap.seal(value, aad=aad)
+    with pytest.raises(KeyWrapError) as caught:
+        open_verified(key_wrap, sealed, aad=aad, sha256=hashlib.sha256(b"another value").digest())
+    error = caught.value
+    assert value.decode() not in str(error) and value.decode() not in repr(error.args)
+    assert error.__cause__ is None
+    frame = error.__traceback__  # starts at this test's own frame, which holds the value it sealed
+    checked = 0
+    while frame is not None:
+        if frame.tb_frame.f_code.co_name != "test_a_value_that_fails_its_digest_is_not_left_in_the_traceback":
+            assert all(local != value for local in frame.tb_frame.f_locals.values()), frame.tb_frame.f_code.co_name
+            checked += 1
+        frame = frame.tb_next
+    assert checked >= 1
+
+
 @pytest.fixture
 def api(make_client: Callable[..., TestClient], make_settings: Callable[..., Settings], secrets_section: dict[str, Any]) -> TestClient:
     return make_client(settings=make_settings(secrets=secrets_section))
@@ -122,6 +142,34 @@ def test_the_highest_version_that_is_not_retired_is_pinned(
     assert api.post(f"{base}/edge-key/versions/2/retire", headers=roles["admin"]).status_code == 200
     assert publish_draft(api, roles, set_id, refs_document(), 0, 0).status_code == 201
     assert rows(database, "SELECT secret_id, version FROM revision_secrets ORDER BY secret_id") == [("edge-cert", 2), ("edge-key", 1)]
+
+
+def test_a_revoked_newest_version_falls_back_to_an_older_usable_one(
+    api: TestClient, roles: dict[str, dict[str, str]], test_ca: TestCa, database: str
+) -> None:
+    set_id = create_set(api, roles["admin"])
+    add_secrets(api, roles, set_id, test_ca)
+    add_versions(api, roles, set_id, test_ca, "pins-test-revoked-newest")
+    base = f"/api/v1/deployment-sets/{set_id}/secrets"
+    for secret_id in ("edge-cert", "edge-key"):
+        assert api.post(f"{base}/{secret_id}/versions/2/revoke", headers=roles["admin"]).status_code == 200
+    assert publish_draft(api, roles, set_id, refs_document(), 0, 0).status_code == 201
+    assert rows(database, "SELECT secret_id, version FROM revision_secrets ORDER BY secret_id") == [("edge-cert", 1), ("edge-key", 1)]
+
+
+def test_a_revoked_newest_version_with_the_older_one_retired_leaves_nothing_to_pin(
+    api: TestClient, roles: dict[str, dict[str, str]], test_ca: TestCa, database: str
+) -> None:
+    set_id = create_set(api, roles["admin"])
+    add_secrets(api, roles, set_id, test_ca)
+    add_versions(api, roles, set_id, test_ca, "pins-test-revoked-retired")
+    base = f"/api/v1/deployment-sets/{set_id}/secrets/edge-key/versions"
+    assert api.post(f"{base}/2/revoke", headers=roles["admin"]).status_code == 200
+    assert api.post(f"{base}/1/retire", headers=roles["admin"]).status_code == 200
+    response = publish_draft(api, roles, set_id, refs_document(), 0, 0)
+    assert response.status_code == 422 and response.json()["code"] == "secret_unavailable"
+    assert [(e["code"], e["pointer"]) for e in response.json()["errors"]] == [("SECRET_REVOKED", "/spec/listeners/0/tls/private_key_ref")]
+    assert rows(database, "SELECT count(*) FROM revision_secrets") == [(0,)]
 
 
 def test_a_document_without_references_pins_nothing(api: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:

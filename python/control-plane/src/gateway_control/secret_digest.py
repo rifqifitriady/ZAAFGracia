@@ -28,5 +28,6 @@ def open_verified(key_wrap: FileKeyWrap, sealed: Sealed, *, aad: bytes, sha256: 
     Raises `KeyWrapError`, which carries no value."""
     value = key_wrap.open(sealed, aad=aad)
     if not hmac.compare_digest(hashlib.sha256(value).digest(), sha256):
+        del value  # the frame stays in the traceback: it must not hold the plaintext of a value that failed
         raise KeyWrapError("the value does not match its stored digest")
     return value
