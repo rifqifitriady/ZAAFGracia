@@ -64,6 +64,18 @@ describe('StepUpPanel', () => {
     expect(screen.getByText(t.stepUp.editsNotKept)).toBeInTheDocument();
   });
 
+  it('forgets a failed hold when the panel goes away, so the next dialog does not repeat it', () => {
+    const clearStepUpHold = vi.fn();
+    const view = render(
+      <ManagedSessionContext.Provider value={fakeSessionValue({ role: 'admin', stepUpHold: 'too_large', clearStepUpHold })}>
+        <StepUpPanel />
+      </ManagedSessionContext.Provider>,
+    );
+    expect(clearStepUpHold).not.toHaveBeenCalled();
+    view.unmount();
+    expect(clearStepUpHold).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the claim when the edits were kept or there was nothing to keep', () => {
     render(
       <ManagedSessionContext.Provider value={fakeSessionValue({ role: 'admin', stepUpHold: 'held' })}>

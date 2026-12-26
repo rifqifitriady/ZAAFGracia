@@ -6,6 +6,7 @@ import { OperationDialog, CancelButton, OutcomeProblem } from '../../managed/Ope
 import { haltRollout, promoteRollout, type Outcome, type RolloutDone } from '../../managed/opsFlow';
 import { isRecord } from '../../managed/shape';
 import { StepUpPanel } from '../../managed/StepUpPanel';
+import { useRecheckWait } from '../../managed/useRecheckWait';
 import { stepUpFresh } from '../../managed/stepUp';
 import { TypedConfirm, typedMatches } from '../../managed/TypedConfirm';
 import type { RolloutDetail } from '../../managed/types';
@@ -60,6 +61,7 @@ export function RolloutOperation({ kind, rollout, disabledReason, onEngage, onCh
   const [typed, setTyped] = useState('');
   const [needStepUp, setNeedStepUp] = useState(false);
   const sending = useRef(false);
+  const recheck = useRecheckWait();
   const busy = phase.name === 'sending' || phase.name === 'checking';
   const outcome = phase.name === 'done' ? phase.outcome : null;
   const applied = phase.name === 'applied' ? phase : null;
@@ -97,7 +99,7 @@ export function RolloutOperation({ kind, rollout, disabledReason, onEngage, onCh
           csrfToken: session.csrfToken,
           wait: (ms) => {
             setPhase({ name: 'checking' });
-            return new Promise((resolve) => setTimeout(resolve, ms));
+            return recheck(ms);
           },
         },
         { setId: set.id, rolloutId: rollout.id, version: seen.version, subject: session.subject },

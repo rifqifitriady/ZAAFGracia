@@ -57,6 +57,8 @@ export interface ManagedSessionValue {
   startStepUp: () => void;
   /** What keeping the unsaved edits came to at the last press of `startStepUp`; 'none' until a press found edits that could not be kept. */
   stepUpHold: HoldResult;
+  /** Forgets `stepUpHold`: the panel calls it when it goes away, so the next dialog starts from what is true then. */
+  clearStepUpHold: () => void;
   canAtLeast: (required: ManagedRole) => boolean;
 }
 

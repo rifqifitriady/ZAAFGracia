@@ -10,6 +10,7 @@ import { parseLimit, parseSoak } from '../../managed/policyInput';
 import { allowed } from '../../managed/roles';
 import { StepUpPanel } from '../../managed/StepUpPanel';
 import { stepUpFresh } from '../../managed/stepUp';
+import { useRecheckWait } from '../../managed/useRecheckWait';
 import type { RolloutPolicy } from '../../managed/types';
 import { UntrustedText } from '../../managed/untrusted';
 import { Button } from '../../ui/Button';
@@ -46,6 +47,7 @@ export function PolicyEditor({ policy, onChanged }: { policy: RolloutPolicy; onC
   const editRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
   const sendingRef = useRef(false);
+  const recheck = useRecheckWait();
   const say = (text: string, focus = true) => setNote((previous) => ({ text, n: (previous?.n ?? 0) + 1, focus }));
 
   // The form that held the focus is gone after a save: the focus goes to the sentence that says what happened.
@@ -89,19 +91,23 @@ export function PolicyEditor({ policy, onChanged }: { policy: RolloutPolicy; onC
     sendingRef.current = true;
     setFailed(null);
     setSending('sending');
-    const outcome = await savePolicy(
-      {
-        api: session.api,
-        csrfToken: session.csrfToken,
-        wait: (ms) => {
-          setSending('checking');
-          return new Promise((resolve) => setTimeout(resolve, ms));
+    let outcome: Awaited<ReturnType<typeof savePolicy>>;
+    try {
+      outcome = await savePolicy(
+        {
+          api: session.api,
+          csrfToken: session.csrfToken,
+          wait: (ms) => {
+            setSending('checking');
+            return recheck(ms);
+          },
         },
-      },
-      { setId: set.id, version: base.version, canarySoakSeconds: soak, maxStaleSeconds: limit, subject: session.subject },
-    );
-    setSending('no');
-    sendingRef.current = false;
+        { setId: set.id, version: base.version, canarySoakSeconds: soak, maxStaleSeconds: limit, subject: session.subject },
+      );
+    } finally {
+      setSending('no');
+      sendingRef.current = false;
+    }
     if (outcome.kind === 'done') {
       say(outcome.recovered ? t.otherSame : t.saved);
       close();

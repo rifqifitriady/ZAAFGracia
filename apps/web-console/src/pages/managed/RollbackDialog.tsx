@@ -12,6 +12,7 @@ import { pointerDiff } from '../../managed/pointerDiff';
 import { allowed } from '../../managed/roles';
 import { StepUpPanel } from '../../managed/StepUpPanel';
 import { stepUpFresh } from '../../managed/stepUp';
+import { useRecheckWait } from '../../managed/useRecheckWait';
 import type { Revision } from '../../managed/types';
 import { cleanShort, UntrustedText } from '../../managed/untrusted';
 import { ProblemCardBody } from '../../managed/ui';
@@ -58,6 +59,7 @@ export function RollbackAction({ generation, onRolledBack }: { generation: numbe
   // A read that was cancelled (the dialog closed, or opened again) must not fill in a dialog that moved on.
   const attempt = useRef(0);
   const stepUpReasonId = useId();
+  const recheck = useRecheckWait();
   // One request at a time, even for two presses in the same tick (the button is only disabled on the next render).
   const sending = useRef(false);
   const label = cleanShort(String(generation), 20);
@@ -97,25 +99,29 @@ export function RollbackAction({ generation, onRolledBack }: { generation: numbe
     sending.current = true;
     const resetDraft = reset && loaded.draftVersion !== null;
     setPhase({ name: 'sending' });
-    const outcome = await rollBack(
-      {
-        api: session.api,
-        csrfToken: session.csrfToken,
-        wait: (ms) => {
-          setPhase({ name: 'checking' });
-          return new Promise((resolve) => setTimeout(resolve, ms));
+    let outcome: Awaited<ReturnType<typeof rollBack>>;
+    try {
+      outcome = await rollBack(
+        {
+          api: session.api,
+          csrfToken: session.csrfToken,
+          wait: (ms) => {
+            setPhase({ name: 'checking' });
+            return recheck(ms);
+          },
         },
-      },
-      {
-        setId: set.id,
-        targetGeneration: generation,
-        currentGeneration: loaded.current.generation,
-        contentSha256: loaded.target.content_sha256,
-        draftVersion: resetDraft ? loaded.draftVersion : null,
-        subject: session.subject,
-      },
-    );
-    sending.current = false;
+        {
+          setId: set.id,
+          targetGeneration: generation,
+          currentGeneration: loaded.current.generation,
+          contentSha256: loaded.target.content_sha256,
+          draftVersion: resetDraft ? loaded.draftVersion : null,
+          subject: session.subject,
+        },
+      );
+    } finally {
+      sending.current = false;
+    }
     if (outcome.kind === 'done') {
       setPhase({ name: 'done', result: outcome.value, recovered: outcome.recovered, resetDraft });
       onRolledBack();

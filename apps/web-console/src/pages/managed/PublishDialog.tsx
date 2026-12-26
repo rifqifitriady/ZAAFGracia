@@ -10,6 +10,7 @@ import { revisionsTabPath } from '../../managed/managedPaths';
 import { publishDraft, type PublishOutcome } from '../../managed/publishFlow';
 import { StepUpPanel } from '../../managed/StepUpPanel';
 import { stepUpFresh } from '../../managed/stepUp';
+import { useRecheckWait } from '../../managed/useRecheckWait';
 import { typedMatches } from '../../managed/TypedConfirm';
 import type { PublishedRevision } from '../../managed/types';
 import { ProblemCardBody } from '../../managed/ui';
@@ -81,6 +82,7 @@ export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration,
 
   // One send at a time: a second activation before the first answer is ignored, whatever the buttons look like.
   const sending = useRef(false);
+  const recheck = useRecheckWait();
   const send = async () => {
     if (sending.current || !review || review.draft.content_sha256 === null || skipNotReady) return;
     sending.current = true;
@@ -94,7 +96,7 @@ export function PublishDialog({ isOpen, review, reviewedSha, reviewedGeneration,
         // The flow waits only when no answer came and it is about to read the revisions again: say so.
         wait: (ms) => {
           setPhase({ name: 'checking' });
-          return new Promise((resolve) => setTimeout(resolve, ms));
+          return recheck(ms);
         },
       },
       { setId: set.id, draftVersion: review.draft.version, generation: review.set.generation, contentSha256: review.draft.content_sha256, subject: session.subject, ...(skipping ? { mode: 'immediate' as const } : {}) },

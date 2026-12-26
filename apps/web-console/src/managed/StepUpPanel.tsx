@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { opsStrings } from '../i18n/managedOps';
 import { Button } from '../ui/Button';
 import styles from './Managed.module.css';
@@ -15,6 +16,10 @@ const t = opsStrings.stepUp;
 export function StepUpPanel({ keepsEdits = true }: { keepsEdits?: boolean } = {}) {
   const session = useRequiredManaged();
   const hold = session.stepUpHold;
+  // A failed hold is about the edits of the moment the button was pressed. Once the panel is gone (the dialog was closed, the
+  // edits may have been saved since) the next dialog must not repeat it.
+  const { clearStepUpHold } = session;
+  useEffect(() => clearStepUpHold, [clearStepUpHold]);
   const lost = hold === 'too_large' || hold === 'unavailable' ? hold : null;
   return (
     <div role="group" aria-label={t.title} className={styles.notice}>

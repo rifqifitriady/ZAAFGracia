@@ -64,6 +64,7 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
   const [heldResult, setHeldResult] = useState<HoldResult>('none');
   // What the last press of "Sign in again" found out about keeping the unsaved edits; 'none' until it was pressed with edits to lose.
   const [stepUpHold, setStepUpHold] = useState<HoldResult>('none');
+  const clearStepUpHold = useCallback(() => setStepUpHold('none'), []);
   /** The session is over: keep what the editors hold that the control plane does not, then replace the page. */
   const endSession = useCallback(() => {
     // Parallel 401s (an autosave and a refresh) end the session once: the second call must not hold again.
@@ -263,6 +264,7 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
     logout,
     stepUpUntil: mode.session.step_up_until,
     stepUpHold,
+    clearStepUpHold,
     startStepUp: () => {
       // The same hold as an ended session: unsaved edits survive the redirect in this tab (spec section 6 item 4).
       const held = holder.current?.() ?? 'none';

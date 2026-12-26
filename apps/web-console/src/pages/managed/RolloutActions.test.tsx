@@ -177,6 +177,20 @@ describe('Halt', () => {
     expect(api.haltRollout).toHaveBeenCalledTimes(1);
     expect(api.getRollout).toHaveBeenCalledTimes(2);
   });
+
+  it('a page left while the second check is waiting does not read again afterwards', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'], shouldAdvanceTime: true });
+    const api = fakeManagedApi({ haltRollout: async () => { throw new NoAnswer(); }, getRollout: async () => ({ rollout: open({ state: 'canary', version: 4 }), etag: '"4"', serverNow: null }) }, 'publisher');
+    const view = mount('publisher', open(), api);
+    await userEvent.setup({ advanceTimers: vi.advanceTimersByTime }).click(screen.getByRole('button', { name: t.halt.button }));
+    await userEvent.setup({ advanceTimers: vi.advanceTimersByTime }).click(screen.getByRole('button', { name: t.halt.confirm }));
+    expect(await screen.findByText(t.common.checking)).toBeVisible();
+    expect(api.getRollout).toHaveBeenCalledTimes(1);
+    view.unmount();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(RECHECK_DELAY_MS * 3)));
+    expect(api.getRollout).toHaveBeenCalledTimes(1);
+    expect(api.haltRollout).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('what the dialog was opened on', () => {
