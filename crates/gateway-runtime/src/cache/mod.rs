@@ -7,6 +7,8 @@
 // reason sets and the key are only exercised by their tests.
 #![allow(dead_code)]
 
+pub(crate) mod key;
+
 /// Why a request did not use the cache. A closed set: it is the `cache_reason`
 /// of the access log and a metric label, so a value is never derived from
 /// request data.

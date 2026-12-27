@@ -1,0 +1,248 @@
+//! The cache key (design section 6.2): length-prefixed fields, so no two
+//! splits of the fields give the same bytes, and the `Accept-Encoding` class.
+
+use pingora::cache::key::{HashBinary, hash_key};
+
+/// Format tag, first field of every key. Changing the key layout means
+/// changing this tag, which makes every older entry unreachable.
+pub(crate) const FORMAT_TAG: &[u8] = b"zgc1";
+
+/// Bits of an `Accept-Encoding` class.
+pub(crate) const BR: u32 = 1;
+pub(crate) const DEFLATE: u32 = 1 << 1;
+pub(crate) const GZIP: u32 = 1 << 2;
+pub(crate) const ZSTD: u32 = 1 << 3;
+/// `*` with a non-zero weight.
+pub(crate) const STAR: u32 = 1 << 4;
+/// The client forbids the identity coding (`identity;q=0`, or `*;q=0` with no
+/// explicit identity).
+pub(crate) const NO_IDENTITY: u32 = 1 << 5;
+
+/// The most tokens one `Accept-Encoding` may carry before the request
+/// bypasses.
+const MAX_TOKENS: usize = 16;
+
+/// Everything that makes two requests share an entry.
+pub(crate) struct KeyParts<'a> {
+    pub fingerprint: [u8; 16],
+    pub route_epoch: u64,
+    pub store_epoch: u64,
+    pub host: &'a str,
+    pub target: &'a str,
+    pub accept_encoding: u32,
+    /// `(name, value)` of each `vary` header; `None` when the request has none.
+    pub vary: &'a [(String, Option<String>)],
+    /// `0x00` for no partition (E4a).
+    pub partition: &'a [u8],
+}
+
+fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// The bytes Pingora hashes into the primary key. They are never stored,
+/// logged or exposed.
+pub(crate) fn frame(parts: &KeyParts<'_>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(96 + parts.host.len() + parts.target.len());
+    field(&mut out, FORMAT_TAG);
+    field(&mut out, &parts.fingerprint);
+    field(&mut out, &parts.route_epoch.to_be_bytes());
+    field(&mut out, &parts.store_epoch.to_be_bytes());
+    field(&mut out, parts.host.as_bytes());
+    field(&mut out, parts.target.as_bytes());
+    field(&mut out, &parts.accept_encoding.to_be_bytes());
+    for (name, value) in parts.vary {
+        // `name NUL 0x00` for an absent header, `name NUL 0x01 value` for a
+        // present one, so an absent header and an empty value differ.
+        let mut entry = Vec::with_capacity(name.len() + 2 + value.as_ref().map_or(0, String::len));
+        entry.extend_from_slice(name.as_bytes());
+        entry.push(0);
+        match value {
+            Some(value) => {
+                entry.push(1);
+                entry.extend_from_slice(value.as_bytes());
+            }
+            None => entry.push(0),
+        }
+        field(&mut out, &entry);
+    }
+    field(&mut out, parts.partition);
+    out
+}
+
+/// A second 128-bit hash of the same bytes under another salt, stored with
+/// the entry: a lookup whose verifier differs is a miss.
+pub(crate) fn verifier(frame: &[u8]) -> HashBinary {
+    let mut salted = Vec::with_capacity(frame.len() + 8);
+    salted.extend_from_slice(b"verifier");
+    salted.extend_from_slice(frame);
+    hash_key(&salted)
+}
+
+/// The class of the request's `Accept-Encoding` lines, or `None` when it has
+/// more than 16 tokens (the request bypasses). An absent header is class 0.
+pub(crate) fn accept_encoding_class(lines: &[&str]) -> Option<u32> {
+    let mut class = 0u32;
+    let mut identity: Option<bool> = None; // Some(allowed)
+    let mut star_forbidden = false;
+    let mut tokens = 0usize;
+    for line in lines {
+        for token in line.split(',') {
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            tokens += 1;
+            if tokens > MAX_TOKENS {
+                return None;
+            }
+            let (name, weight) = match token.split_once(';') {
+                Some((name, params)) => (name.trim(), weight_is_zero(params)),
+                None => (token, false),
+            };
+            let name = name.to_ascii_lowercase();
+            let accepted = !weight;
+            match name.as_str() {
+                "br" if accepted => class |= BR,
+                "deflate" if accepted => class |= DEFLATE,
+                "gzip" if accepted => class |= GZIP,
+                "zstd" if accepted => class |= ZSTD,
+                "*" if accepted => class |= STAR,
+                "*" => star_forbidden = true,
+                "identity" => identity = Some(accepted),
+                _ => {}
+            }
+        }
+    }
+    if identity == Some(false) || (star_forbidden && identity.is_none()) {
+        class |= NO_IDENTITY;
+    }
+    Some(class)
+}
+
+/// True when the parameters give `q=0`, `q=0.0`, `q=0.00` or `q=0.000`.
+fn weight_is_zero(params: &str) -> bool {
+    params.split(';').any(|param| {
+        let param = param.trim();
+        let Some((name, value)) = param.split_once('=') else {
+            return false;
+        };
+        if !name.trim().eq_ignore_ascii_case("q") {
+            return false;
+        }
+        let value = value.trim();
+        let digits = value.strip_prefix("0").unwrap_or("x");
+        match digits.strip_prefix('.') {
+            Some(fraction) => fraction.len() <= 3 && fraction.bytes().all(|b| b == b'0'),
+            None => digits.is_empty(),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parts<'a>(host: &'a str, target: &'a str) -> KeyParts<'a> {
+        KeyParts {
+            fingerprint: [7; 16],
+            route_epoch: 1,
+            store_epoch: 2,
+            host,
+            target,
+            accept_encoding: 0,
+            vary: &[],
+            partition: &[0],
+        }
+    }
+
+    #[test]
+    fn two_splits_of_the_same_bytes_are_two_keys() {
+        assert_ne!(frame(&parts("ab", "c")), frame(&parts("a", "bc")));
+        assert_ne!(frame(&parts("a", "")), frame(&parts("", "a")));
+    }
+
+    #[test]
+    fn every_input_changes_the_key() {
+        let base = frame(&parts("h", "/a"));
+        let mut other = parts("h", "/a");
+        other.fingerprint = [8; 16];
+        assert_ne!(base, frame(&other));
+        let mut other = parts("h", "/a");
+        other.route_epoch = 9;
+        assert_ne!(base, frame(&other));
+        let mut other = parts("h", "/a");
+        other.store_epoch = 9;
+        assert_ne!(base, frame(&other));
+        let mut other = parts("h", "/a");
+        other.accept_encoding = GZIP;
+        assert_ne!(base, frame(&other));
+        let mut other = parts("h", "/a");
+        other.partition = &[1];
+        assert_ne!(base, frame(&other));
+        assert_ne!(base, frame(&parts("h", "/a?")));
+        assert_ne!(base, frame(&parts("h", "/A")));
+        assert_ne!(frame(&parts("h", "/a%2f")), frame(&parts("h", "/a%2F")));
+        assert_ne!(
+            frame(&parts("h", "/a?x=1&y=2")),
+            frame(&parts("h", "/a?y=2&x=1"))
+        );
+    }
+
+    #[test]
+    fn an_absent_vary_header_differs_from_an_empty_one_and_from_another_value() {
+        let absent = [("accept-language".to_string(), None)];
+        let empty = [("accept-language".to_string(), Some(String::new()))];
+        let fr = [("accept-language".to_string(), Some("fr".to_string()))];
+        let mut a = parts("h", "/");
+        a.vary = &absent;
+        let mut b = parts("h", "/");
+        b.vary = &empty;
+        let mut c = parts("h", "/");
+        c.vary = &fr;
+        let (a, b, c) = (frame(&a), frame(&b), frame(&c));
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn the_verifier_is_not_the_hash_pingora_makes_of_the_frame() {
+        let bytes = frame(&parts("h", "/a"));
+        assert_ne!(verifier(&bytes), hash_key(&bytes));
+        assert_eq!(verifier(&bytes), verifier(&bytes));
+    }
+
+    #[test]
+    fn accept_encoding_is_a_class_not_the_text() {
+        let class = |s: &str| accept_encoding_class(&[s]).unwrap();
+        assert_eq!(class("gzip, br"), class("br,gzip"));
+        assert_eq!(class("gzip;q=0.5, br"), class("br, gzip"));
+        assert_eq!(class("GZIP"), GZIP);
+        assert_eq!(class("gzip;q=0, br"), BR);
+        assert_eq!(class("gzip;q=0.000"), 0);
+        assert_eq!(class("gzip;q=0.001"), GZIP);
+        assert_eq!(class("x-unknown, gzip"), GZIP);
+        assert_eq!(class("*"), STAR);
+        assert_eq!(class("identity;q=0"), NO_IDENTITY);
+        assert_eq!(class("gzip, *;q=0"), GZIP | NO_IDENTITY);
+        assert_eq!(class("gzip, identity, *;q=0"), GZIP);
+        assert_eq!(accept_encoding_class(&[]), Some(0));
+        assert_eq!(accept_encoding_class(&["gzip", "br"]), Some(GZIP | BR));
+    }
+
+    #[test]
+    fn more_than_sixteen_tokens_have_no_class() {
+        let many = (0..17)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(accept_encoding_class(&[many.as_str()]), None);
+        let sixteen = (0..16)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(accept_encoding_class(&[sixteen.as_str()]), Some(0));
+    }
+}
