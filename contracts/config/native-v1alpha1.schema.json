@@ -199,6 +199,36 @@
           },
           "minItems": 0,
           "default": []
+        },
+        "response_cache_store": {
+          "type": "object",
+          "properties": {
+            "max_total_bytes": {
+              "type": "integer",
+              "minimum": 1048576,
+              "maximum": 17179869184,
+              "default": 67108864
+            },
+            "max_entries": {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 10000000,
+              "default": 10000
+            },
+            "max_fill_bytes": {
+              "type": "integer",
+              "minimum": 65536,
+              "maximum": 17179869184,
+              "default": 16777216
+            },
+            "fill_timeout_ms": {
+              "type": "integer",
+              "minimum": 200,
+              "maximum": 60000,
+              "default": 2000
+            }
+          },
+          "additionalProperties": false
         }
       },
       "required": [
@@ -966,6 +996,113 @@
             "kind",
             "allow_origins",
             "allow_methods"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "kind": {
+              "const": "response_cache"
+            },
+            "ttl": {
+              "type": "object",
+              "properties": {
+                "default_seconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                },
+                "max_seconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400,
+                  "default": 300
+                },
+                "negative_max_seconds": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 3600,
+                  "default": 0
+                }
+              },
+              "additionalProperties": false
+            },
+            "max_body_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 67108864,
+              "default": 1048576
+            },
+            "max_head_bytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 65536,
+              "default": 16384
+            },
+            "max_bytes": {
+              "type": "integer",
+              "minimum": 1048576,
+              "maximum": 17179869184
+            },
+            "vary": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/headerName"
+              },
+              "maxItems": 8,
+              "uniqueItems": true,
+              "default": []
+            },
+            "ignore_request_headers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/headerName"
+              },
+              "maxItems": 16,
+              "uniqueItems": true,
+              "default": []
+            },
+            "bypass_request_headers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/headerName"
+              },
+              "maxItems": 16,
+              "uniqueItems": true,
+              "default": []
+            },
+            "bypass_query_params": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/queryName"
+              },
+              "maxItems": 16,
+              "uniqueItems": true,
+              "default": []
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647,
+              "default": 0
+            },
+            "partition": {
+              "enum": [
+                "none",
+                "principal",
+                "tenant"
+              ],
+              "default": "none"
+            }
+          },
+          "required": [
+            "id",
+            "kind"
           ],
           "additionalProperties": false
         }
