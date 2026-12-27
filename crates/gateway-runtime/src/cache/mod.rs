@@ -7,6 +7,7 @@
 // reason sets and the key are only exercised by their tests.
 #![allow(dead_code)]
 
+pub(crate) mod admission;
 pub(crate) mod eligibility;
 pub(crate) mod key;
 
