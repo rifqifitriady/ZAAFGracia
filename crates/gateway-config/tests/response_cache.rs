@@ -213,74 +213,83 @@ fn header_and_query_lists_are_bounded_lowercase_and_unique() {
     }
 }
 
+/// Every problem of a document the compiler refuses, as `(code, pointer)`.
+fn compile_problems(doc: &Value) -> Vec<(&'static str, String)> {
+    refused(compile_config(parse(doc).unwrap(), &CompileContext::standalone()).unwrap_err())
+}
+
+/// A named document and the exact problems compiling it must give.
+type Case<'a> = (&'a str, Value, Vec<(&'static str, &'a str)>);
+
 #[test]
 fn cross_field_rules_have_their_codes_and_pointers() {
-    let mut cases: Vec<(&str, Value, (&'static str, &str))> = Vec::new();
+    let mut cases: Vec<Case> = Vec::new();
     let mut doc = cached();
     doc["spec"]["policies"][0]["ttl"] = json!({ "default_seconds": 400, "max_seconds": 300 });
     cases.push((
         "default above max",
         doc,
-        (codes::INVALID_VALUE, "/spec/policies/0/ttl/default_seconds"),
+        vec![(codes::INVALID_VALUE, "/spec/policies/0/ttl/default_seconds")],
     ));
     let mut doc = cached();
     doc["spec"]["policies"][0]["ttl"] = json!({ "negative_max_seconds": 400, "max_seconds": 300 });
     cases.push((
         "negative above max",
         doc,
-        (
+        vec![(
             codes::INVALID_VALUE,
             "/spec/policies/0/ttl/negative_max_seconds",
-        ),
+        )],
     ));
     let mut doc = cached();
     doc["spec"]["response_cache_store"] = json!({ "max_total_bytes": 4_194_304 });
     cases.push((
         "object above a quarter",
         doc,
-        (codes::INVALID_VALUE, "/spec/policies/0/max_body_bytes"),
+        vec![(codes::INVALID_VALUE, "/spec/policies/0/max_body_bytes")],
     ));
     let mut doc = cached();
     doc["spec"]["response_cache_store"] = json!({ "max_fill_bytes": 1_048_576 });
     cases.push((
         "fill cannot fit",
         doc,
-        (codes::INVALID_VALUE, "/spec/policies/0/max_body_bytes"),
+        vec![(codes::INVALID_VALUE, "/spec/policies/0/max_body_bytes")],
     ));
     let mut doc = cached();
     doc["spec"]["response_cache_store"] =
         json!({ "max_total_bytes": 1_048_576, "max_fill_bytes": 2_097_152 });
+    doc["spec"]["policies"][0]["max_body_bytes"] = json!(65_536);
     cases.push((
         "fill above total",
         doc,
-        (
+        vec![(
             codes::INVALID_VALUE,
             "/spec/response_cache_store/max_fill_bytes",
-        ),
+        )],
     ));
     let mut doc = cached();
     doc["spec"]["policies"][0]["max_bytes"] = json!(134_217_728);
     cases.push((
         "share above total",
         doc,
-        (codes::INVALID_VALUE, "/spec/policies/0/max_bytes"),
+        vec![(codes::INVALID_VALUE, "/spec/policies/0/max_bytes")],
     ));
     let mut doc = cached();
     doc["spec"]["policies"][0]["vary"] = json!(["authorization"]);
     cases.push((
         "vary of a credential",
         doc,
-        (codes::INVALID_VALUE, "/spec/policies/0/vary/0"),
+        vec![(codes::INVALID_VALUE, "/spec/policies/0/vary/0")],
     ));
     let mut doc = cached();
     doc["spec"]["policies"][0]["ignore_request_headers"] = json!(["if-none-match"]);
     cases.push((
         "ignored precondition",
         doc,
-        (
+        vec![(
             codes::INVALID_VALUE,
             "/spec/policies/0/ignore_request_headers/0",
-        ),
+        )],
     ));
     let mut doc = cached();
     doc["spec"]["policies"][0]["vary"] = json!(["x-a"]);
@@ -288,20 +297,20 @@ fn cross_field_rules_have_their_codes_and_pointers() {
     cases.push((
         "one header in two lists",
         doc,
-        (
+        vec![(
             codes::CONFLICTING_POLICIES,
             "/spec/policies/0/ignore_request_headers/0",
-        ),
+        )],
     ));
     let mut doc = cached();
     doc["spec"]["response_cache_store"] = json!({ "fill_timeout_ms": 6_000 });
     cases.push((
         "three fills in half the deadline",
         doc,
-        (
+        vec![(
             codes::INVALID_VALUE,
             "/spec/response_cache_store/fill_timeout_ms",
-        ),
+        )],
     ));
     let mut doc = cached();
     doc["spec"]
@@ -311,7 +320,7 @@ fn cross_field_rules_have_their_codes_and_pointers() {
     cases.push((
         "no store",
         doc,
-        (codes::MISSING_DEPENDENCY, "/spec/routes/0/policy_ids/0"),
+        vec![(codes::MISSING_DEPENDENCY, "/spec/routes/0/policy_ids/0")],
     ));
     let mut doc = cached();
     doc["spec"]["policies"]
@@ -322,7 +331,7 @@ fn cross_field_rules_have_their_codes_and_pointers() {
     cases.push((
         "two cache policies",
         doc,
-        (codes::CONFLICTING_POLICIES, "/spec/routes/0/policy_ids"),
+        vec![(codes::CONFLICTING_POLICIES, "/spec/routes/0/policy_ids")],
     ));
     let mut doc = cached();
     doc["spec"]["plugin_root"] = json!("/etc/gateway/plugins");
@@ -333,17 +342,150 @@ fn cross_field_rules_have_their_codes_and_pointers() {
     cases.push((
         "plugins on a cached route",
         doc,
-        (codes::CONFLICTING_PLUGINS, "/spec/routes/0/plugin_ids"),
+        vec![(codes::CONFLICTING_PLUGINS, "/spec/routes/0/plugin_ids")],
     ));
     for (name, doc, expected) in cases {
-        let problems = refused(
-            compile_config(parse(&doc).unwrap(), &CompileContext::standalone()).unwrap_err(),
-        );
-        assert!(
-            problems.contains(&(expected.0, expected.1.to_string())),
-            "{name}: expected {expected:?} in {problems:?}"
-        );
+        let expected: Vec<(&'static str, String)> = expected
+            .into_iter()
+            .map(|(code, pointer)| (code, pointer.to_string()))
+            .collect();
+        assert_eq!(compile_problems(&doc), expected, "{name}");
     }
+}
+
+#[test]
+fn values_exactly_on_a_limit_compile() {
+    // An object of exactly a quarter of the store: body + head + 512 = 1 MiB
+    // in a 4 MiB store.
+    let mut doc = cached();
+    doc["spec"]["response_cache_store"] = json!({ "max_total_bytes": 4_194_304 });
+    doc["spec"]["policies"][0]["max_body_bytes"] = json!(1_031_680);
+    compile(&doc).unwrap();
+    doc["spec"]["policies"][0]["max_body_bytes"] = json!(1_031_681);
+    assert_eq!(
+        compile_problems(&doc),
+        [(
+            codes::INVALID_VALUE,
+            "/spec/policies/0/max_body_bytes".into()
+        )]
+    );
+    // A quarter of the policy's own share.
+    let mut doc = cached();
+    doc["spec"]["policies"][0]["max_bytes"] = json!(4_261_888);
+    doc["spec"]["policies"][0]["max_body_bytes"] = json!(1_048_576);
+    doc["spec"]["policies"][0]["max_head_bytes"] = json!(16_384);
+    compile(&doc).unwrap();
+    doc["spec"]["policies"][0]["max_bytes"] = json!(4_261_887);
+    assert_eq!(
+        compile_problems(&doc),
+        [(
+            codes::INVALID_VALUE,
+            "/spec/policies/0/max_body_bytes".into()
+        )]
+    );
+    // Default ttl and negative ttl equal to the maximum.
+    let mut doc = cached();
+    doc["spec"]["policies"][0]["ttl"] =
+        json!({ "default_seconds": 300, "max_seconds": 300, "negative_max_seconds": 300 });
+    compile(&doc).unwrap();
+    // 2 * body + head equal to max_fill_bytes.
+    let mut doc = cached();
+    doc["spec"]["response_cache_store"] = json!({ "max_fill_bytes": 65_536 });
+    doc["spec"]["policies"][0]["max_body_bytes"] = json!(30_000);
+    doc["spec"]["policies"][0]["max_head_bytes"] = json!(5_536);
+    compile(&doc).unwrap();
+    doc["spec"]["policies"][0]["max_body_bytes"] = json!(30_001);
+    assert_eq!(
+        compile_problems(&doc),
+        [(
+            codes::INVALID_VALUE,
+            "/spec/policies/0/max_body_bytes".into()
+        )]
+    );
+    // max_fill_bytes and max_bytes equal to max_total_bytes.
+    let mut doc = cached();
+    doc["spec"]["response_cache_store"] =
+        json!({ "max_total_bytes": 1_048_576, "max_fill_bytes": 1_048_576 });
+    doc["spec"]["policies"][0]["max_body_bytes"] = json!(65_536);
+    doc["spec"]["policies"][0]["max_bytes"] = json!(1_048_576);
+    compile(&doc).unwrap();
+    // Three fill timeouts equal to half of the total timeout.
+    let mut doc = cached();
+    doc["spec"]["routes"][0]["total_timeout_ms"] = json!(12_000);
+    doc["spec"]["response_cache_store"] = json!({ "fill_timeout_ms": 2_000 });
+    compile(&doc).unwrap();
+}
+
+#[test]
+fn the_cache_decides_these_headers_so_vary_and_ignore_refuse_them() {
+    for name in [
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "origin",
+        "range",
+        "x-zaaf-auth",
+        "x-zaaf-auth-user",
+        "x-http-method",
+        "x-http-method-override",
+        "x-method-override",
+        "cookie2",
+        "if-range",
+        "authorization",
+        "host",
+    ] {
+        for field in ["vary", "ignore_request_headers"] {
+            let mut doc = cached();
+            doc["spec"]["policies"][0][field] = json!([name]);
+            assert_eq!(
+                compile_problems(&doc),
+                [(codes::INVALID_VALUE, format!("/spec/policies/0/{field}/0"))],
+                "{field}: {name}"
+            );
+        }
+    }
+    // A header the cache does not decide is fine in both lists.
+    let mut doc = cached();
+    doc["spec"]["policies"][0]["vary"] = json!(["accept-language"]);
+    doc["spec"]["policies"][0]["ignore_request_headers"] = json!(["x-trace-flags"]);
+    compile(&doc).unwrap();
+}
+
+#[test]
+fn a_header_in_bypass_and_in_vary_or_ignore_is_a_conflict() {
+    let mut doc = cached();
+    doc["spec"]["policies"][0]["vary"] = json!(["x-a"]);
+    doc["spec"]["policies"][0]["bypass_request_headers"] = json!(["x-a"]);
+    assert_eq!(
+        compile_problems(&doc),
+        [(
+            codes::CONFLICTING_POLICIES,
+            "/spec/policies/0/bypass_request_headers/0".into()
+        )]
+    );
+    let mut doc = cached();
+    doc["spec"]["policies"][0]["ignore_request_headers"] = json!(["x-b"]);
+    doc["spec"]["policies"][0]["bypass_request_headers"] = json!(["x-c", "x-b"]);
+    assert_eq!(
+        compile_problems(&doc),
+        [(
+            codes::CONFLICTING_POLICIES,
+            "/spec/policies/0/bypass_request_headers/1".into()
+        )]
+    );
+    // A decided header in vary and in bypass: both rules report it.
+    let mut doc = cached();
+    doc["spec"]["policies"][0]["vary"] = json!(["origin"]);
+    doc["spec"]["policies"][0]["bypass_request_headers"] = json!(["origin"]);
+    assert_eq!(
+        compile_problems(&doc),
+        [
+            (codes::INVALID_VALUE, "/spec/policies/0/vary/0".into()),
+            (
+                codes::CONFLICTING_POLICIES,
+                "/spec/policies/0/bypass_request_headers/0".into()
+            )
+        ]
+    );
 }
 
 #[test]

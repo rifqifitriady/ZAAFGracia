@@ -219,6 +219,7 @@
               "type": "integer",
               "minimum": 65536,
               "maximum": 17179869184,
+              "description": "Total bytes of fills in flight. When omitted, gatewayd uses the smaller of 16777216 (16 MiB) and max_total_bytes, so the default shown here applies only to a store whose max_total_bytes is at least that large.",
               "default": 16777216
             },
             "fill_timeout_ms": {

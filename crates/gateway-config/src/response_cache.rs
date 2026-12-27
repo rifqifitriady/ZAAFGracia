@@ -219,7 +219,10 @@ fn check_policy(
             "negative_max_seconds must not exceed max_seconds",
         ));
     }
-    let object = compiled.max_body_bytes + compiled.max_head_bytes + ENTRY_OVERHEAD_BYTES;
+    let object = compiled
+        .max_body_bytes
+        .saturating_add(compiled.max_head_bytes)
+        .saturating_add(ENTRY_OVERHEAD_BYTES);
     if let Some(store) = store {
         let room = compiled
             .max_bytes
@@ -233,7 +236,11 @@ fn check_policy(
             ));
         }
         // A chunked body grows by doubling, so a fill can hold twice the body.
-        if 2 * compiled.max_body_bytes + compiled.max_head_bytes > store.max_fill_bytes {
+        let fill = compiled
+            .max_body_bytes
+            .saturating_mul(2)
+            .saturating_add(compiled.max_head_bytes);
+        if fill > store.max_fill_bytes {
             problems.push(Problem::new(
                 codes::INVALID_VALUE,
                 format!("{p}/max_body_bytes"),
@@ -280,5 +287,43 @@ fn check_policy(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_sizes_are_refused_not_wrapped() {
+        let policy = ResponseCachePolicy {
+            id: "c".into(),
+            ttl: None,
+            max_body_bytes: Some(u64::MAX),
+            max_head_bytes: Some(u64::MAX),
+            max_bytes: None,
+            vary: Vec::new(),
+            ignore_request_headers: Vec::new(),
+            bypass_request_headers: Vec::new(),
+            bypass_query_params: Vec::new(),
+            revision: None,
+            partition: None,
+        };
+        let store = compile_store(&ResponseCacheStore {
+            max_total_bytes: None,
+            max_entries: None,
+            max_fill_bytes: None,
+            fill_timeout_ms: None,
+        });
+        let mut problems = Vec::new();
+        check_policy(&policy, 0, Some(&store), &mut problems);
+        let found: Vec<_> = problems.iter().map(|p| p.pointer.as_str()).collect();
+        assert_eq!(
+            found,
+            [
+                "/spec/policies/0/max_body_bytes",
+                "/spec/policies/0/max_body_bytes"
+            ]
+        );
     }
 }

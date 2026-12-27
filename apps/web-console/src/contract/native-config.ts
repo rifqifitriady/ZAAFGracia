@@ -555,6 +555,9 @@ export interface GatewayConfig {
     response_cache_store?: {
       max_total_bytes?: number;
       max_entries?: number;
+      /**
+       * Total bytes of fills in flight. When omitted, gatewayd uses the smaller of 16777216 (16 MiB) and max_total_bytes, so the default shown here applies only to a store whose max_total_bytes is at least that large.
+       */
       max_fill_bytes?: number;
       fill_timeout_ms?: number;
     };
