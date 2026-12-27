@@ -191,6 +191,7 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | Client IP, IP access and CORS: listener `client_ip` (`trusted_proxies`, `X-Forwarded-For` or `Forwarded`, `max_hops`; a malformed or too long chain falls back to the peer and is counted); policy `ip_access` (IPv4 and IPv6 CIDR `allow` and `deny`, deny wins, 403 `ip_denied`); policy `cors` (exact origins or `*`, preflights answered 204 or 403 `cors_preflight_denied` by the gateway and never forwarded, CORS headers and `Vary: Origin` on every response of the route, gateway errors included). Access log `client_ip` is the resolved client, `peer_ip` the TCP peer. See [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors) | Implemented (E1a) |
 | Distribution and node enrollment (C2): `gatewayd serve --managed` receives published revisions from the control plane over one mTLS gRPC stream and answers ACK or NACK, with operator-issued node certificates, a node registry, epoch fencing and a nodes view in the Admin API. See [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [python/control-plane/README.md](python/control-plane/README.md#distributor-c2) | [Implemented (C2)](docs/OPERATIONS.md#managed-mode-c2) |
 | Rollout and offline behavior (C3): a publish reaches the canary nodes first and the other nodes after a soak (promoted automatically, halted by a NACK or by hand), rollback republishes old content as a new generation (admin), a set policy sets the soak and an optional staleness limit (503 `config_stale` and readiness `snapshot_stale` once a node has heard nothing for that long), and a node writes its last ACKed snapshot and fencing state to a private cache directory, restarts from it while the control plane is down, confines the paths a document names to `files.allowed_roots`, and serves a plain-HTTP readiness endpoint (`health.address`). See [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md) | [Implemented (C3)](docs/runbooks/managed.md) |
+| Secrets for managed nodes (E2a): write-only secrets per deployment set, stored encrypted in PostgreSQL under a key-encryption key file, pinned by each revision, sent to nodes in the snapshot over TLS 1.3 and kept in node memory only; listener `tls.certificate_ref` and `tls.private_key_ref` take a certificate and key from the bundle, and a new version replaces them without a restart; a revoked version is not sent. See [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md) | Implemented (E2a) |
 
 ## Roadmap
 
@@ -203,7 +204,8 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | Edge policies | E1a client IP, IP access and CORS · E1b route filters and version routing | Implemented: see [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors) (E1a) and [Route filters and version routing](docs/OPERATIONS.md#route-filters-and-version-routing) (E1b) |
 | Distribution | C2 mTLS snapshot distribution and node enrollment | Implemented (C2): see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) |
 | Rollout and offline | C3 canary rollout, rollback, control-plane outage, offline restart from the disk cache, staleness limit | Implemented (C3): see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md) |
-| Next | E2 control-plane secrets | Planned in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) |
+| Secrets | E2a write-only secrets for managed nodes and listener certificates from references | Implemented (E2a): see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md) |
+| Next | E2b to E2d: identity, API keys, introspection, client certificates | Planned in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) |
 
 ## Build
 
@@ -265,7 +267,7 @@ The main limits of v0.1.0; the full list with the reasons is in [Known limitatio
 - CORS is not authentication: an allowed preflight grants nothing, and the actual request still runs the route's JWT and rate limits. Preflights are not rate-limited.
 - `timeouts.total_ms` is best effort on Pingora 0.9.1, and WebSocket works over HTTP/1.1 `Upgrade` only (no WebSocket over HTTP/2).
 - Certificate rotation, listener changes, `admin.socket_path` and `telemetry.metrics_address` need a restart, and a reload does not follow a swapped symlink (such as a Kubernetes ConfigMap volume).
-- A managed node restarted while the control plane is unreachable serves its disk cache after a 15 s wait, and only when the TLS files the cached document names are mounted (snapshots carry no secrets). A managed node applies a listener change only after a restart, and node certificates have no revocation list (keep them short-lived).
+- A managed node restarted while the control plane is unreachable serves its disk cache after a 15 s wait, and only when the TLS files the cached document names are mounted (the cache holds no secret values, so a listener that uses `certificate_ref` waits for the control plane). A managed node applies a listener change only after a restart, and node certificates have no revocation list (keep them short-lived).
 
 ## Test
 
