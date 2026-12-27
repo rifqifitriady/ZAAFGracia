@@ -131,6 +131,9 @@ class ControlPlane:
         dsn_file = self.workdir / "dsn"
         dsn_file.write_text(self.dsn)
         dsn_file.chmod(0o600)
+        kek = self.workdir / "kek.key"
+        kek.write_bytes(os.urandom(32))
+        kek.chmod(0o600)
         self.api_port = free_port()
         self.config = self.workdir / "control-plane.json"
         self.settings: dict[str, Any] = {
@@ -148,6 +151,7 @@ class ControlPlane:
                 "tls_key_file": str(server.key_file),
                 "client_ca_file": str(ca.ca_file),
             },
+            "secrets": {"keks": {"kek-e2e": str(kek)}, "active": "kek-e2e"},
         }
         self.config.write_text(json.dumps(self.settings))
         self.port = 0
