@@ -17,7 +17,8 @@ from pathlib import Path
 
 import psycopg
 
-from gateway_control.logs import library_logs_as_json
+from gateway_control import harden
+from gateway_control.logs import library_logs_as_json, log
 from gateway_control.secret_keys import FileKeyWrap
 from gateway_control.secret_rewrap import rewrap_all
 from gateway_control.settings import ConfigError, Settings, check_distributor_files, load_keks, load_settings
@@ -231,6 +232,8 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as error:
         _error(str(error))
         return EXIT_USAGE
+    if args.command in ("serve", "distributor", "rewrap-secrets") and not harden.clear_dumpable():
+        log("dumpable_not_cleared", level="warn")
     if args.command == "migrate":
         return run_migrate(settings, check=args.check)
     if args.command == "distributor":
