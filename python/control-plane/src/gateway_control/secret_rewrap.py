@@ -24,7 +24,7 @@ class RewrapResult:
     current: int = 0  # versions already under the active key
     rewrapped: int = 0  # changed (with `dry_run`: that would be changed)
     failed: int = 0  # the key they name is not configured, or their wrapping does not open
-    failed_keys: set[str] = field(default_factory=set)  # the ids of the keys those versions name (an id is not secret)
+    failed_keys: set[str] = field(default_factory=set)  # ids of the keys that failed: the one a stored wrapping names, or the active one (an id is not secret)
 
 
 def rewrap_all(conn: psycopg.Connection, key_wrap: FileKeyWrap, *, dry_run: bool = False, batch: int = 100) -> RewrapResult:
@@ -47,10 +47,15 @@ def rewrap_all(conn: psycopg.Connection, key_wrap: FileKeyWrap, *, dry_run: bool
             sealed = Sealed(b"", b"", bytes(wrapped), bytes(wrap_nonce), kek_id)
             try:
                 new = key_wrap.rewrap(sealed)
+            except KeyWrapError:
+                result.failed += 1
+                result.failed_keys.add(kek_id)  # the key the stored wrapping names: missing, or the wrong bytes
+                continue
+            try:
                 key_wrap.rewrap(new)  # the new wrapping must open under the new key before it replaces the old one
             except KeyWrapError:
                 result.failed += 1
-                result.failed_keys.add(kek_id)
+                result.failed_keys.add(key_wrap.active)
                 continue
             if not dry_run:
                 changed = conn.execute(

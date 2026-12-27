@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from uuid import UUID
 
@@ -163,7 +164,7 @@ def test_a_page_reads_only_what_moving_a_data_key_needs(database: str, stored: s
         recording = Recording(conn)
         result = rewrap_all(recording, FileKeyWrap({"kek-test": OLD, "kek-new": NEW}, "kek-new"), batch=1)  # type: ignore[arg-type]
     assert result.rewrapped == 2 and len(recording.statements) > 2
-    assert not [q for q in recording.statements if "ciphertext" in q or "nonce," in q.replace("wrap_nonce", "")]
+    assert not [q for q in recording.statements if re.search(r"ciphertext|\bnonce\b", q.replace("wrap_nonce", ""))]
 
 
 def test_a_wrapping_that_does_not_open_under_the_old_key_is_failed_and_left_alone(database: str, stored: str) -> None:
@@ -192,6 +193,7 @@ def test_a_new_wrapping_that_does_not_open_is_failed_and_the_row_is_not_updated(
     with psycopg.connect(database, autocommit=True) as conn:
         damaged = rewrap_all(conn, Damages(keks, "kek-new"))
     assert damaged.rewrapped == 0 and damaged.failed == 2
+    assert damaged.failed_keys == {"kek-new"}, "the key that failed is the new one, not the one the rows name"
     assert rows(database, "SELECT secret_id, wrapped_key, wrap_nonce, kek_id FROM secret_versions ORDER BY secret_id") == before
 
 
@@ -202,7 +204,7 @@ def test_a_failure_names_the_key_ids_and_no_key_bytes_or_paths(
     path = config(tmp_path, database, issuer, gatewayd_bin)
     assert cli.main(["rewrap-secrets", "--config", path]) == 1
     seen = capsys.readouterr()
-    assert "key ids of the versions that failed: kek-gone" in seen.out
+    assert "key ids that failed: kek-gone" in seen.out
     text = seen.out + seen.err
     assert str(tmp_path) not in text and "edge-cert" not in text and "kek-new" not in text.split("failed: 1")[1]
 
