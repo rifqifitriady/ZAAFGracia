@@ -2,6 +2,7 @@
 //! capability gate for `serve`, and the Pingora request path.
 
 mod access_log;
+mod cache;
 mod capability;
 mod client_ip;
 mod cors;
