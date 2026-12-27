@@ -9,13 +9,13 @@ the command idempotent."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import psycopg
 
 from gateway_control.secret_keys import FileKeyWrap, KeyWrapError, Sealed
 
-_PAGE = """SELECT set_id, secret_id, version, ciphertext, nonce, wrapped_key, wrap_nonce, kek_id
+_PAGE = """SELECT set_id, secret_id, version, wrapped_key, wrap_nonce, kek_id
            FROM secret_versions WHERE kek_id <> %s {after} ORDER BY set_id, secret_id, version LIMIT %s"""
 
 
@@ -24,6 +24,7 @@ class RewrapResult:
     current: int = 0  # versions already under the active key
     rewrapped: int = 0  # changed (with `dry_run`: that would be changed)
     failed: int = 0  # the key they name is not configured, or their wrapping does not open
+    failed_keys: set[str] = field(default_factory=set)  # the ids of the keys those versions name (an id is not secret)
 
 
 def rewrap_all(conn: psycopg.Connection, key_wrap: FileKeyWrap, *, dry_run: bool = False, batch: int = 100) -> RewrapResult:
@@ -40,13 +41,16 @@ def rewrap_all(conn: psycopg.Connection, key_wrap: FileKeyWrap, *, dry_run: bool
             ).fetchall()
         if not page:
             return result
-        for set_id, secret_id, version, ciphertext, nonce, wrapped, wrap_nonce, kek_id in page:
+        for set_id, secret_id, version, wrapped, wrap_nonce, kek_id in page:
             after = (set_id, secret_id, version)
-            sealed = Sealed(bytes(ciphertext), bytes(nonce), bytes(wrapped), bytes(wrap_nonce), kek_id)
+            # Moving a data key needs neither the value nor its nonce, so a page does not read them.
+            sealed = Sealed(b"", b"", bytes(wrapped), bytes(wrap_nonce), kek_id)
             try:
                 new = key_wrap.rewrap(sealed)
+                key_wrap.rewrap(new)  # the new wrapping must open under the new key before it replaces the old one
             except KeyWrapError:
                 result.failed += 1
+                result.failed_keys.add(kek_id)
                 continue
             if not dry_run:
                 changed = conn.execute(

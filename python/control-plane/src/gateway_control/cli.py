@@ -217,6 +217,8 @@ def run_rewrap(settings: Settings, *, dry_run: bool) -> int:
     print(f"already under the active key: {result.current}")
     print(f"{'would rewrap' if dry_run else 'rewrapped'}: {result.rewrapped}")
     print(f"failed: {result.failed}")
+    if result.failed_keys:
+        print(f"key ids of the versions that failed: {', '.join(sorted(result.failed_keys))}")
     if result.rewrapped and not dry_run:
         print("restart gateway-control serve and gateway-control distributor after the old key is removed from the config")
     return EXIT_OK if result.failed == 0 else EXIT_PENDING
