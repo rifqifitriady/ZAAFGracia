@@ -8621,11 +8621,11 @@ git commit -m "feat(runtime): keep a route's cache state across generations whil
 - `decide(route, policy, request, stream, effective_target, rewritten_host) -> Result<Keyed, Bypass>`.
 - `enable(session, route, cache, stream, effective_target, ..., cctx)`: GET enables the cache with the store, the lock, the predictor and `wait_timeout = 3 x fill_timeout`; HEAD enables it with no lock and no predictor (P15).
 - `cache_key(cache, cctx) -> Result<CacheKey>`: builds the key and puts `FillFacts` into `key.extensions`.
-- `on_miss(session, cctx)`: a HEAD miss disables the cache. `hit_filter(cctx, is_fresh) -> Option<ForcedFreshness>`: a stale HEAD is a forced miss. `note_upstream_head`, `response_filter` (admission, `response_became_uncacheable` with a `NoCacheReason::Custom` name, revalidation of a 304 with `refuses_refresh`), `body_chunk` (charges each upstream chunk to the fill account; an oversize or over-budget fill is disabled so waiters are released together, P1), `observation(session, cctx) -> Option<CacheObservation>`.
+- `on_miss(session, cctx)`: a HEAD miss disables the cache. `hit_filter(cctx, is_fresh) -> Option<ForcedFreshness>`: a stale HEAD is a forced miss. `note_upstream_head`, `response_filter` (admission, `response_became_uncacheable` with a `NoCacheReason::Custom` name, revalidation of a 304 through `admission::refresh`: when it returns nothing the entry is dropped, not refreshed), `body_chunk` (charges each upstream chunk to the fill account; an oversize or over-budget fill is disabled so waiters are released together, P1), `observation(session, cctx) -> Option<CacheObservation>`.
 
 In `proxy.rs`: `RequestCtx.cache: CacheCtx`; new `ProxyHttp` hooks `request_cache_filter`, `cache_key_callback`, `cache_miss`, `cache_hit_filter`, `response_cache_filter`, `upstream_response_body_filter` and `should_serve_stale` (false: no stale serving in E4a); `upstream_request_filter` omits `x-forwarded-for` when the cache is enabled for the request and removes `origin` on routes that bind `cors` (P11); `upstream_response_filter` calls `note_upstream_head` first; `logging` fills `Observation.cache`.
 
-The hooks have no unit tests of their own: they need a live `Session`. They are covered by the end-to-end tests of Task 18, which run the real binary.
+Two small functions of the hooks have unit tests (`header_lines` keeps two different non-UTF-8 values apart, and `revalidated` asks `admission::refresh` whether a 304 may refresh the entry). The rest needs a live `Session` and is covered by the end-to-end tests of Task 18, which run the real binary: a 304 that cannot refresh, `Origin` removal, the operator's lists, and the redaction of every bypass and not-stored reason are among them.
 
 Change `crates/gateway-runtime/src/cache/mod.rs` (apply with `git apply`):
 
@@ -8665,7 +8665,7 @@ use pingora::cache::{
 use pingora::http::{Method, RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 
-use super::admission::{self, Mode};
+use super::admission;
 use super::eligibility::{self, Keyed, Request};
 use super::key::{self, KeyParts};
 use super::route::{self, RouteCache};
@@ -8720,6 +8720,8 @@ impl CacheResult {
     }
 }
 
+/// The request's header lines as text, with the bytes of a value that is not
+/// UTF-8 kept apart (`eligibility::header_text`).
 fn header_lines(request: &RequestHeader) -> Vec<(String, String)> {
     request
         .headers
@@ -8727,7 +8729,7 @@ fn header_lines(request: &RequestHeader) -> Vec<(String, String)> {
         .map(|(name, value)| {
             (
                 name.as_str().to_string(),
-                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                eligibility::header_text(value.as_bytes()),
             )
         })
         .collect()
@@ -8955,30 +8957,9 @@ fn revalidated(
         }
         RespCacheable::Uncacheable(NoCacheReason::Custom(NotStored::Uncacheable304.as_str()))
     };
-    if admission::refuses_refresh(&raw.head, resp) {
-        return refuse(cctx);
-    }
-    // Freshness comes from the 304's own Date, Age, Cache-Control and
-    // Expires when it has them, else from the stored Cache-Control with the
-    // clock reset to now, so the stored Date never extends it.
-    let mut judged = resp.clone();
-    judged.remove_header("age");
-    judged.remove_header("date");
-    let date = raw
-        .head
-        .headers
-        .get("date")
-        .and_then(|v| v.to_str().ok())
-        .map_or_else(|| httpdate::fmt_http_date(now), str::to_string);
-    if judged.insert_header("date", date).is_err() {
-        return refuse(cctx);
-    }
-    if let Some(age) = raw.head.headers.get("age").cloned() {
-        let _ = judged.insert_header("age", age);
-    }
-    match admission::admit_with(policy, &judged, now, Mode::Revalidation) {
-        Ok(admitted) => RespCacheable::Cacheable(meta_for(policy, resp, admitted, now)),
-        Err(_) => refuse(cctx),
+    match admission::refresh(policy, resp, &raw.head, now) {
+        Some(admitted) => RespCacheable::Cacheable(meta_for(policy, resp, admitted, now)),
+        None => refuse(cctx),
     }
 }
 
@@ -9074,6 +9055,37 @@ fn outcome(session: &Session, cctx: &CacheCtx) -> Option<(CacheResult, Option<&'
         CachePhase::Stale | CachePhase::StaleUpdating => (CacheResult::Expired, reason),
         CachePhase::Uninit | CachePhase::CacheKey => (CacheResult::Bypass, None),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request_with(value: &[u8]) -> RequestHeader {
+        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        request.insert_header("host", "h").unwrap();
+        request.insert_header("x-v", value).unwrap();
+        request
+    }
+
+    fn value_of(request: &RequestHeader) -> String {
+        header_lines(request)
+            .into_iter()
+            .find(|(name, _)| name == "x-v")
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn different_byte_values_of_a_header_stay_different() {
+        let (a, b) = (
+            value_of(&request_with(b"caf\xe9")),
+            value_of(&request_with(b"caf\xe8")),
+        );
+        assert_ne!(a, b, "a lossy reading would make these equal");
+        assert_eq!(value_of(&request_with(b"plain")), "plain");
+        assert_eq!(value_of(&request_with("caf\u{e9}".as_bytes())), "caf\u{e9}");
+    }
 }
 ````
 
@@ -9255,6 +9267,20 @@ cargo test --locked -p gateway-runtime
 ````
 
 Expected: `test result: ok.`
+
+Mutation check (read a request header lossily, so two different non-UTF-8 values share a key). In `crates/gateway-runtime/src/cache/hooks.rs` replace
+
+````rust
+                eligibility::header_text(value.as_bytes()),
+````
+
+with
+
+````rust
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+````
+
+then run `cargo test --locked -p gateway-runtime --lib cache::hooks`. Expected: the run fails, and the failing tests include `cache::hooks::tests::different_byte_values_of_a_header_stay_different`. Revert the edit before going on.
 
 Commit:
 
@@ -10306,7 +10332,7 @@ git commit -m "feat(gatewayd): add cache flush on the admin socket, the cache st
 
 **Files:** `python/control-plane/src/gateway_control/distributor/capabilities.py`, `python/control-plane/tests/fake_node.py`, `python/control-plane/tests/test_outbox_consumer.py`.
 
-**Interfaces.** Produces: `NAMES` ends with `"response_cache"`; `required_capabilities(document, *, max_stale_seconds=None)` appends `response_cache` (after `python_plugins`) when `/spec/response_cache_store` is an object or any policy has `kind: response_cache`. Any other shape requires nothing and never raises, as for the other names. A node that does not list the name is shown incompatible instead of being sent a document it would refuse at parse time.
+**Interfaces.** Produces: `NAMES` ends with `"response_cache"`; `required_capabilities(document, *, max_stale_seconds=None)` appends `response_cache` (after `python_plugins`) when `/spec/response_cache_store` is an object or any policy has `kind: response_cache`. Any other shape requires nothing and never raises, as for the other names. A node that does not list the name is shown incompatible instead of being sent a document it would refuse at parse time. The existing test `test_required_capabilities_follow_the_document` asserts that a document using every feature requires exactly `NAMES`; its `full` document gets `"response_cache_store": {}` in the same patch, or the whole file fails once `NAMES` has a new name.
 
 Change `python/control-plane/src/gateway_control/distributor/capabilities.py` (apply with `git apply`):
 
@@ -10362,7 +10388,15 @@ Change `python/control-plane/tests/test_outbox_consumer.py` (apply with `git app
 git apply --whitespace=nowarn <<'PATCH'
 --- a/python/control-plane/tests/test_outbox_consumer.py
 +++ b/python/control-plane/tests/test_outbox_consumer.py
-@@ -127,7 +127,26 @@
+@@ -56,6 +56,7 @@
+             "routes": [{"id": "r", "filters": []}],
+             "plugins": [{"id": "p"}, {"id": "q", "kind": "python"}],
+             "plugin_servers": [{"id": "s"}],
++            "response_cache_store": {},
+         }
+     }
+     assert capabilities.required_capabilities(full, max_stale_seconds=1800) == list(capabilities.NAMES)
+@@ -127,7 +128,26 @@
          assert capabilities.required_capabilities(document) == [*base, "lua_plugins"], kind
      # A staleness limit sorts before `python_plugins`: emission order equals `NAMES` order.
      assert capabilities.required_capabilities(python, max_stale_seconds=60) == [*base, "managed_staleness", "python_plugins"]
@@ -10393,15 +10427,17 @@ git apply --whitespace=nowarn <<'PATCH'
 PATCH
 ````
 
+Run the whole file, not only the new test (it needs no database; the rest of the control-plane suite needs PostgreSQL and runs in CI):
+
 Run:
 
 ````bash
-python/control-plane/.venv/bin/python -m pytest -q python/control-plane/tests/test_outbox_consumer.py python/control-plane/tests/test_distributor.py
+cd python/control-plane && PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_outbox_consumer.py
 ````
 
-Expected: `passed`
+Expected: `41 passed`
 
-Without the control-plane virtual environment, the new test can be run as a plain function:
+Without the control-plane virtual environment, only the new test can be run, as a plain function (this does not cover the rest of the file):
 
 Run:
 
@@ -10436,7 +10472,7 @@ git commit -m "feat(control-plane): require the response_cache capability for do
 
 **Files:** in `apps/web-console/src`: `schema/schemaCheck.ts`, `pages/policies/{policyKind,policyForm,PoliciesPage,PolicyEditorPage}.ts(x)`, `paths.ts`, `i18n/strings.ts`, and the tests `schema/schemaCheck.test.ts`, `draft/demo.test.ts`, `draft/exampleSeed.test.tsx`, `pages/demoData.test.tsx`, `pages/policies/responseCachePolicy.test.ts` (new); `examples/standalone/gateway-demo.json`.
 
-**Interfaces.** Produces: `response_cache` is a policy kind of the console (label, filter, icon, facts line, an editor note); it has no create form (P8); loading, editing the id, saving and reloading keep `response_cache_store` and every field of the policy (`toForm` returns only the id for this kind, so nested fields are not flattened); renaming the policy rewrites the route's `policy_ids`. The demo document gains `response_cache_store` and two policies (`storefront-cache`, `media-cache`), so the console's example mode shows the kind: 29 policies.
+**Interfaces.** Produces: `response_cache` is a policy kind of the console (label, filter, icon, facts line, an editor note); it has no create form (P8); loading, editing the id, saving and reloading keep `response_cache_store` and every field of the policy, including a key the console does not know (`toForm` returns only the id for this kind, so nested fields are not flattened, and `fromForm` starts from the original policy), while the schema check still names that key; renaming the policy rewrites the route's `policy_ids`. The demo document gains `response_cache_store` and two policies (`storefront-cache`, `media-cache`), so the console's example mode shows the kind: 29 policies.
 
 Write the new test first; it fails because the kind is unknown.
 
@@ -10497,6 +10533,25 @@ describe('the response cache policy in the console', () => {
     const saved = JSON.parse(JSON.stringify(next.draft)) as GatewayConfig;
     expect(saved.spec.response_cache_store).toEqual({ max_total_bytes: 134217728, max_entries: 20000 });
     expect(saved.spec.policies.find((p) => p.id === 'catalog-cache')).toEqual(cache);
+  });
+
+  it('keeps a key the console does not know through load, edit and save, and the schema check names it', () => {
+    const odd = { ...cache, future_field: { keep: true }, ttl: { ...cache.ttl, future_ttl: 1 } } as Policy;
+    const config = withCache();
+    config.spec.policies = [...config.spec.policies.filter((p) => p.id !== 'catalog-cache'), odd];
+    const state = initialDraftState(config);
+    const original = state.draft.spec.policies.find((p) => p.id === 'catalog-cache')!;
+    const next = draftReducer(state, {
+      type: 'upsertPolicy',
+      previousId: 'catalog-cache',
+      policy: fromForm({ ...toForm(original), id: 'renamed' }, original),
+    });
+    const saved = JSON.parse(JSON.stringify(next.draft)) as GatewayConfig;
+    expect(saved.spec.policies.find((p) => p.id === 'renamed')).toEqual({ ...odd, id: 'renamed' });
+    const pointers = checkSchema(saved).map((issue) => issue.pointer);
+    const index = saved.spec.policies.findIndex((p) => p.id === 'renamed');
+    expect(pointers).toContain(`/spec/policies/${index}/ttl/future_ttl`);
+    expect(pointers.some((p) => p.startsWith(`/spec/policies/${index}`) && p.endsWith('future_field'))).toBe(true);
   });
 
   it('propagates a rename to the routes that bind the policy', () => {
@@ -10934,6 +10989,20 @@ cd apps/web-console && npx eslint src
 
 Expected: the command succeeds.
 
+Mutation check (let `fromForm` rebuild a cache policy from its id alone, which would drop every other field). In `apps/web-console/src/pages/policies/policyForm.ts` replace
+
+````ts
+  const result: Record<string, unknown> = { ...original };
+````
+
+with
+
+````ts
+  const result: Record<string, unknown> = original.kind === 'response_cache' ? { id: original.id, kind: original.kind } : { ...original };
+````
+
+then run `cd apps/web-console && npx vitest run src/pages/policies/responseCachePolicy.test.ts`. Expected: the run fails, and the failing tests include `keeps every field when only the id is edited`, `keeps a key the console does not know through load, edit and save, and the schema check names it`. Revert the edit before going on.
+
 Run:
 
 ````bash
@@ -10965,7 +11034,7 @@ git commit -m "feat(console): keep the response cache fields through an edit and
 
 **Files:** `tests/integration/cache_upstream.py` (new), `tests/integration/test_response_cache.py` (new).
 
-**Interfaces.** `CacheUpstream` is a scripted upstream: `rule(path, **kwargs)` sets status, headers, body, delay, chunking, a generated body size, or an `etag` (it answers 304 to a matching `If-None-Match`); `count(path=None, method=None)` counts what it received; `headers_of(index=-1)` returns the headers of a received request; every answer ends with the number of requests the path has had, so a stored answer differs from a fresh one. `test_response_cache.py` runs the real `gatewayd serve` through the existing `start_gateway` fixture and covers, by name:
+**Interfaces.** `CacheUpstream` is a scripted upstream: `rule(path, **kwargs)` sets status, headers, body, delay, chunking, a generated body size, an `etag` (it answers 304 to a matching `If-None-Match`) or `not_modified_headers` (extra headers on that 304); `count(path=None, method=None)` counts what it received; `headers_of(index=-1)` returns the headers of a received request; every answer ends with the number of requests the path has had, so a stored answer differs from a fresh one. `test_response_cache.py` runs the real `gatewayd serve` through the existing `start_gateway` fixture and covers, by name:
 
 | Spec test | Test(s) here |
 |---|---|
@@ -10977,6 +11046,10 @@ git commit -m "feat(console): keep the response cache fields through an edit and
 | stampede, oversize, cancellation, limits | `test_concurrent_misses_share_one_upstream_request`, `test_a_chunked_body_over_the_limit_is_not_stored_and_releases_everything`, `test_a_client_that_leaves_during_a_fill_leaves_no_entry_and_no_held_bytes`, `test_entries_never_exceed_the_store_limits` |
 | stale, invalidation, reload | `test_flush_of_one_route_and_of_the_store`, `test_flush_refuses_an_unknown_route_a_big_body_and_bad_json`, `test_a_reload_that_changes_the_route_makes_old_entries_unreachable_and_an_unrelated_one_keeps_them`, `test_a_fill_that_started_before_a_flush_is_not_stored`, `test_the_store_resizes_and_is_enabled_by_a_reload_without_a_restart`, `test_a_partition_other_than_none_is_refused_until_identity_support_exists` |
 | HTTP/2 hit (V6) | `test_a_hit_is_served_over_http2_with_the_same_body_and_an_age` (cleartext HTTP/2 only) |
+| A7: a hit still passes every policy, per request | `test_a_hit_is_still_refused_by_ip_access` (200 from a hit, then an `ip_access` deny by reload: 403 `ip_denied` with no new upstream request, and a hit again after the deny is removed), `test_a_hit_still_spends_the_rate_limit` (burst 2: miss 200, hit 200, third request 429), `test_a_hit_still_needs_a_valid_token` (a `jwt` policy bound by reload: 401 `unauthorized` although the entry exists; with a token 200 and a bypass for `authorization`), `test_a_hit_carries_the_cors_headers_of_this_request_and_the_upstream_never_sees_origin` (the `Access-Control-Allow-Origin` of each caller's own `Origin` on one stored entry, `Vary: Origin`, and the upstream never receives `Origin` on a `cors` route: P11) |
+| the request lists and keys | `test_a_request_with_two_host_lines_is_never_keyed` (Pingora answers such a request with 400 before the cache sees it, so the test accepts that or a `host_mismatch` bypass), `test_different_non_utf8_values_of_a_vary_header_do_not_share_an_entry`, `test_the_operators_lists_decide_what_bypasses_and_what_is_ignored` (`bypass_request_headers`, `bypass_query_params`, `ignore_request_headers`), `test_a_listed_accept_encoding_bypasses_although_the_cache_reads_it_itself`, `test_accept_encoding_classes_are_separate_entries` (gzip, identity, `identity;q=0`), `test_an_event_stream_request_bypasses_the_cache` |
+| what is stored | `test_a_reflected_allow_origin_is_not_stored_and_a_wildcard_is`, `test_a_404_is_stored_only_with_negative_caching` (also the negative lifetime cap), `test_a_304_that_cannot_refresh_removes_the_entry_and_does_not_loop` (a 304 with `Set-Cookie`, `private`, `no-store` or `no-cache`: one revalidation, the entry gone, the next request a plain miss, `uncacheable_304` counted) |
+| explain and redaction of every reason | `test_explain_names_the_reason_a_request_would_not_use_the_cache` (the reason name and no value, in JSON and text), `test_no_secret_reaches_the_log_the_metrics_or_the_status_for_any_reason` (a canary in 15 request variants, one for every bypass reason, and five responses that are not stored) |
 
 The workflows run all of `tests/integration` except a fixed list of managed files, so these tests need no workflow change.
 
@@ -11010,6 +11083,7 @@ class Rule:
     chunk_delay: float = 0.0
     total_bytes: int | None = None  # a generated body of this size instead of `body`
     etag: str | None = None  # answers 304 to a matching If-None-Match
+    not_modified_headers: list[tuple[str, str]] | None = None  # the 304's headers (default: `headers`)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -11033,7 +11107,8 @@ class _Handler(BaseHTTPRequestHandler):
             headers.append(("ETag", rule.etag))
             if self.headers.get("If-None-Match") == rule.etag:
                 self.send_response(304)
-                for name, value in headers:
+                sent = headers if rule.not_modified_headers is None else [*rule.not_modified_headers, ("ETag", rule.etag)]
+                for name, value in sent:
                     self.send_header(name, value)
                 self.send_header("Date", formatdate(usegmt=True))
                 self.send_header("Content-Length", "0")
@@ -11129,8 +11204,10 @@ access log, never by the body alone."""
 
 from __future__ import annotations
 
+import copy
 import json
 import socket
+import subprocess
 import threading
 import time
 
@@ -11141,8 +11218,10 @@ import httpx
 import pytest
 
 from cache_upstream import CacheUpstream
-from conftest import backend, make_config
+from conftest import backend, gatewayd_bin, make_config
+from test_cors import APP, WEB
 from test_ip_access import reload_to
+from test_policy import jwks, jwt_policy, signing_key, trust, wait_for  # noqa: F401  (fixtures)
 
 HOST = {"host": "api.localhost"}
 CANARY = "canary-9f3a7c1e-do-not-log"  # an obviously fake secret, never a credential
@@ -11564,6 +11643,316 @@ def test_a_client_conditional_request_is_answered_304_from_a_hit_without_the_ups
     assert r.status_code == 304 and r.content == b""
     assert get(gw, "/api/cond", {"if-none-match": '"other"'}).status_code == 200
     assert up.count("/api/cond") == 1
+
+
+# ---- a hit is still subject to every policy (A7) -----------------------------------------------
+
+
+def with_policy(config: dict, policy: dict) -> dict:
+    """`config` with one more policy bound to the route, after the cache."""
+    out = copy.deepcopy(config)
+    out["spec"]["policies"].append(policy)
+    out["spec"]["routes"][0]["policy_ids"].append(policy["id"])
+    return out
+
+
+def test_a_hit_is_still_refused_by_ip_access(start_gateway, up, port):
+    config = cache_config(port, up.address)
+    gw = start_gateway(config)
+    assert get(gw, "/api/ip").text == "/api/ip#1"
+    assert "age" in get(gw, "/api/ip").headers  # the entry is there and fresh
+    # `ip_access` is not part of the route's fingerprint, so the entry survives the reload.
+    reload_to(gw, with_policy(config, {"id": "deny-local", "kind": "ip_access", "deny": ["127.0.0.1/32"]}), 2)
+    refused = get(gw, "/api/ip")
+    assert refused.status_code == 403 and refused.json()["code"] == "ip_denied"
+    assert "age" not in refused.headers
+    assert up.count("/api/ip") == 1  # nothing went upstream either
+    reload_to(gw, config, 3)
+    again = get(gw, "/api/ip")
+    assert again.status_code == 200 and "age" in again.headers and up.count("/api/ip") == 1
+
+
+def test_a_hit_still_spends_the_rate_limit(start_gateway, up, port):
+    limit = {"id": "limit", "kind": "local_rate_limit", "rate_per_second": 1, "burst": 2, "key": "client_ip"}
+    gw = start_gateway(with_policy(cache_config(port, up.address), limit))
+    first, second, third = (get(gw, "/api/rl") for _ in range(3))
+    assert (first.status_code, second.status_code) == (200, 200)
+    assert "age" not in first.headers and "age" in second.headers  # a miss, then a hit
+    assert third.status_code == 429  # the entry is fresh, and the limit still decides
+    assert up.count("/api/rl") == 1
+
+
+def test_a_hit_still_needs_a_valid_token(start_gateway, up, port, jwks, trust, signing_key):
+    config = cache_config(port, up.address)
+    gw = start_gateway(config, env=trust)
+    assert get(gw, "/api/jwt").text == "/api/jwt#1"
+    reload_to(gw, with_policy(config, jwt_policy(jwks.url)), 2)
+    refused = get(gw, "/api/jwt")
+    assert refused.status_code == 401 and refused.json()["code"] == "unauthorized"
+    assert up.count("/api/jwt") == 1
+    token = f"Bearer {signing_key.token('alice')}"
+    # With a token the request is served, but it carries `Authorization`, so it bypasses the cache.
+    ok = wait_for(lambda: (r := get(gw, "/api/jwt", {"authorization": token})).status_code == 200 and r)
+    assert "age" not in ok.headers and ok.text == "/api/jwt#2"
+    assert get(gw, "/api/jwt").status_code == 401  # and the stored entry never answers without one
+    assert logged(gw, "/api/jwt", 4)[-2]["cache_reason"] == "authorization"
+
+
+def test_a_hit_carries_the_cors_headers_of_this_request_and_the_upstream_never_sees_origin(start_gateway, up, port):
+    gw = start_gateway(with_policy(cache_config(port, up.address), WEB))
+    other = "http://localhost:5173"
+    first = get(gw, "/api/cors", {"origin": APP})
+    assert first.headers["access-control-allow-origin"] == APP and "age" not in first.headers
+    second = get(gw, "/api/cors", {"origin": other})
+    assert "age" in second.headers  # one stored entry for both origins
+    assert second.headers["access-control-allow-origin"] == other  # this request's origin, not the first one's
+    assert second.headers.get_list("vary") == ["Origin"]
+    assert "access-control-allow-origin" not in get(gw, "/api/cors").headers  # no Origin, no CORS headers
+    refused = get(gw, "/api/cors", {"origin": "https://evil.example"})
+    assert "age" in refused.headers and "access-control-allow-origin" not in refused.headers
+    assert up.count("/api/cors") == 1
+    assert "origin" not in up.headers_of(0)  # the gateway removed it before the upstream saw the request
+
+
+# ---- keys and bypasses ----------------------------------------------------------------------------
+
+
+def raw_exchange(port: int, head: bytes) -> tuple[int, dict[str, str], bytes]:
+    """One request sent byte for byte; the status, the lowercase headers and the body of the answer."""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(head)
+        data = b""
+        while chunk := sock.recv(65536):
+            data += chunk
+    top, _, body = data.partition(b"\r\n\r\n")
+    lines = top.decode("latin-1").split("\r\n")
+    headers = {k.lower(): v.strip() for k, _, v in (line.partition(":") for line in lines[1:])}
+    return int(lines[0].split()[1]), headers, body
+
+
+def test_a_request_with_two_host_lines_is_never_keyed(start_gateway, up, port):
+    config = cache_config(port, up.address)
+    config["spec"]["routes"][0]["hostnames"] = ["api.localhost", "other.localhost"]
+    gw = start_gateway(config)
+    assert get(gw, "/api/dup", {"host": "other.localhost"}).text == "/api/dup#1"
+    # Routing reads the first line; a key built from the last would find the entry above.
+    status, _, body = raw_exchange(
+        gw.port,
+        b"GET /api/dup HTTP/1.1\r\nhost: api.localhost\r\nhost: other.localhost\r\nconnection: close\r\n\r\n",
+    )
+    # Pingora 0.9.1 refuses the request before the gateway sees it; should a later version let it through,
+    # the cache must bypass it (`eligibility.rs` has the unit test) and never serve the stored answer.
+    assert status in (200, 400), status
+    assert b"#1" not in body
+    if status == 200:
+        assert body == b"/api/dup#2" and up.count("/api/dup") == 2
+        assert logged(gw, "/api/dup", 2)[-1]["cache_reason"] == "host_mismatch"
+    else:
+        assert up.count("/api/dup") == 1
+
+
+def test_different_non_utf8_values_of_a_vary_header_do_not_share_an_entry(start_gateway, up, port):
+    gw = start_gateway(cache_config(port, up.address, {"vary": ["x-v"]}))
+    up.rule("/api/nv", headers=[("Cache-Control", "max-age=60"), ("Vary", "x-v")])
+
+    def ask(value: bytes) -> bytes:
+        head = b"GET /api/nv HTTP/1.1\r\nhost: api.localhost\r\nx-v: " + value + b"\r\nconnection: close\r\n\r\n"
+        status, _, body = raw_exchange(gw.port, head)
+        assert status == 200
+        return body
+
+    e9, e8 = ask(b"caf\xe9"), ask(b"caf\xe8")
+    assert e9 != e8 and up.count("/api/nv") == 2  # two byte values, two entries
+    assert ask(b"caf\xe9") == e9 and up.count("/api/nv") == 2  # the same bytes hit
+
+
+def test_the_operators_lists_decide_what_bypasses_and_what_is_ignored(start_gateway, up, port):
+    policy = {"bypass_query_params": ["session"], "bypass_request_headers": ["x-listed"], "ignore_request_headers": ["x-trace"]}
+    gw = start_gateway(cache_config(port, up.address, policy))
+    for path, headers, reason in [
+        ("/api/l1?session=1", {}, "query_credential"),
+        ("/api/l2", {"x-listed": "1"}, "listed_header"),
+    ]:
+        get(gw, path, headers)
+        get(gw, path, headers)
+        assert up.count(path) == 2, path
+        assert {e["cache_reason"] for e in logged(gw, path, 2)} == {reason}
+    # An ignored header neither bypasses nor changes the key.
+    get(gw, "/api/l3", {"x-trace": "a"})
+    assert "age" in get(gw, "/api/l3", {"x-trace": "b"}).headers and "age" in get(gw, "/api/l3").headers
+    assert up.count("/api/l3") == 1
+
+
+def test_a_listed_accept_encoding_bypasses_although_the_cache_reads_it_itself(start_gateway, up, port):
+    gw = start_gateway(cache_config(port, up.address, {"bypass_request_headers": ["accept-encoding"]}))
+    get(gw, "/api/ae", {"accept-encoding": "gzip"})
+    get(gw, "/api/ae", {"accept-encoding": "gzip"})
+    assert up.count("/api/ae") == 2
+    assert {e["cache_reason"] for e in logged(gw, "/api/ae", 2)} == {"listed_header"}
+
+
+def test_accept_encoding_classes_are_separate_entries(start_gateway, up, port):
+    gw = start_gateway(cache_config(port, up.address))
+    bodies = {}
+    for name in ("gzip", "identity", "identity;q=0"):
+        bodies[name] = get(gw, "/api/enc", {"accept-encoding": name}).text
+    assert len(set(bodies.values())) == 3 and up.count("/api/enc") == 3  # three classes, three entries
+    for name, body in bodies.items():
+        again = get(gw, "/api/enc", {"accept-encoding": name})
+        assert again.text == body and "age" in again.headers, name
+    assert up.count("/api/enc") == 3
+
+
+def test_an_event_stream_request_bypasses_the_cache(start_gateway, up, port):
+    gw = start_gateway(cache_config(port, up.address))
+    get(gw, "/api/sse", {"accept": "text/event-stream"})
+    get(gw, "/api/sse", {"accept": "text/event-stream"})
+    assert up.count("/api/sse") == 2
+    assert {e["cache_reason"] for e in logged(gw, "/api/sse", 2)} == {"stream"}
+
+
+# ---- what is stored ------------------------------------------------------------------------------
+
+
+def test_a_reflected_allow_origin_is_not_stored_and_a_wildcard_is(start_gateway, up, port):
+    gw = start_gateway(cache_config(port, up.address))
+    up.rule("/api/acao", headers=[("Cache-Control", "max-age=60"), ("Access-Control-Allow-Origin", "https://other.example")])
+    up.rule("/api/star", headers=[("Cache-Control", "max-age=60"), ("Access-Control-Allow-Origin", "*")])
+    for path in ("/api/acao", "/api/star"):
+        get(gw, path)
+        get(gw, path)
+    assert up.count("/api/acao") == 2  # one caller's origin must not become every caller's
+    assert up.count("/api/star") == 1
+    assert metric(gw, 'gatewayd_cache_not_stored_total{reason="cors_reflected"}') >= 1
+
+
+def test_a_404_is_stored_only_with_negative_caching(start_gateway, up, port):
+    gw = start_gateway(cache_config(port, up.address))
+    up.rule("/api/missing", status=404, headers=[("Cache-Control", "max-age=60")])
+    get(gw, "/api/missing")
+    get(gw, "/api/missing")
+    assert up.count("/api/missing") == 2
+    reload_to(gw, cache_config(port, up.address, {"ttl": {"negative_max_seconds": 2}}), 2)
+    first = get(gw, "/api/missing")
+    second = get(gw, "/api/missing")
+    assert (first.status_code, second.status_code) == (404, 404) and "age" in second.headers
+    assert up.count("/api/missing") == 3
+    # The upstream asked for 60 seconds; the negative cap of 2 seconds is what counts.
+    time.sleep(2.4)
+    get(gw, "/api/missing")
+    assert up.count("/api/missing") == 4
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("Set-Cookie", f"sid={CANARY}"),
+        ("Cache-Control", "private, max-age=60"),
+        ("Cache-Control", "no-store"),
+        ("Cache-Control", "no-cache"),
+    ],
+)
+def test_a_304_that_cannot_refresh_removes_the_entry_and_does_not_loop(start_gateway, up, port, name, value):
+    gw = start_gateway(cache_config(port, up.address))
+    up.rule("/api/r304", headers=[("Cache-Control", "max-age=1")], etag='"v1"', not_modified_headers=[(name, value)])
+    assert get(gw, "/api/r304").text == "/api/r304#1"
+    time.sleep(1.3)
+    revalidating = get(gw, "/api/r304")  # the 304 is answered from the stored body, once
+    assert revalidating.text == "/api/r304#1" and up.count("/api/r304") == 2
+    assert "if-none-match" in up.headers_of(1)
+    # The entry is gone: the next request is a plain miss, not another revalidation.
+    third = get(gw, "/api/r304")
+    assert third.text == "/api/r304#3" and up.count("/api/r304") == 3
+    assert "if-none-match" not in up.headers_of(2)
+    assert metric(gw, 'gatewayd_cache_not_stored_total{reason="uncacheable_304"}') >= 1
+
+
+# ---- explain, and the redaction of every reason ----------------------------------------------------
+
+
+def explain(config: dict, tmp_path, *extra: str, output: str = "json") -> subprocess.CompletedProcess:
+    path = tmp_path / "explain.json"
+    path.write_text(json.dumps(config))
+    args = ["explain", "--config", str(path), "--host", "api.localhost", "--method", "GET", "--path", "/api/x", "--output", output]
+    return subprocess.run([str(gatewayd_bin()), *args, *extra], capture_output=True, text=True, timeout=30)
+
+
+def test_explain_names_the_reason_a_request_would_not_use_the_cache(up, port, tmp_path):
+    config = cache_config(port, up.address)
+    plain = json.loads(explain(config, tmp_path).stdout)["cache"]
+    assert plain["lookup"] is True and plain["bypass_reason"] is None and plain["policy_id"] == "cache"
+    for header, reason in [
+        (f"Authorization: Bearer {CANARY}", "authorization"),
+        (f"Cookie: sid={CANARY}", "cookie"),
+        (f"X-Api-Key: {CANARY}", "unknown_header"),
+        ("Range: bytes=0-1", "range"),
+    ]:
+        out = explain(config, tmp_path, "--header", header)
+        assert out.returncode == 0, out.stderr
+        body = json.loads(out.stdout)["cache"]
+        assert (body["lookup"], body["bypass_reason"]) == (False, reason), header
+        assert CANARY not in out.stdout + out.stderr  # the reason is named, the value never is
+    text = explain(config, tmp_path, "--header", "Authorization: x", output="text")
+    assert "cache: the request would not use the cache, authorization" in text.stdout
+    assert "cache: the request would be looked up" in explain(config, tmp_path, output="text").stdout
+    # A route with no cache policy has no cache block at all.
+    uncached = cache_config(port, up.address)
+    uncached["spec"]["routes"][0]["policy_ids"] = []
+    assert "cache" not in json.loads(explain(uncached, tmp_path).stdout)
+
+
+def test_no_secret_reaches_the_log_the_metrics_or_the_status_for_any_reason(start_gateway, up, port):
+    policy = {"vary": ["x-v"], "bypass_request_headers": ["x-listed"], "bypass_query_params": ["session"]}
+    gw = start_gateway(cache_config(port, up.address, policy))
+    c = CANARY
+    requests = {  # path: (method, headers, body, expected reason)
+        "method": ("PUT", {"x-token": c}, None, "method"),
+        "stream": ("GET", {"accept": "text/event-stream", "x-token": c}, None, "stream"),
+        "request_body": ("GET", {}, c.encode(), "request_body"),
+        "range": ("GET", {"range": f"bytes=0-1,{c}"}, None, "range"),
+        "precondition": ("GET", {"if-match": f'"{c}"'}, None, "precondition"),
+        "request_no_store": ("GET", {"cache-control": f"no-store, {c}"}, None, "request_no_store"),
+        "authorization": ("GET", {"authorization": f"Bearer {c}"}, None, "authorization"),
+        "cookie": ("GET", {"cookie": f"sid={c}"}, None, "cookie"),
+        "origin": ("GET", {"origin": f"https://{c}.example"}, None, "origin"),
+        "listed_header": ("GET", {"x-listed": c}, None, "listed_header"),
+        "unknown_header": ("GET", {"x-api-key": c}, None, "unknown_header"),
+        "query_credential": ("GET", {}, None, "query_credential"),
+        "method_override": ("GET", {"x-http-method-override": c}, None, "method_override"),
+        "vary_value_too_long": ("GET", {"x-v": c * 20}, None, "vary_value_too_long"),
+        "accept_encoding": ("GET", {"accept-encoding": ", ".join(f"{c}{i}" for i in range(20))}, None, "accept_encoding"),
+    }
+    seen = {}
+    for name, (method, headers, body, reason) in requests.items():
+        path = f"/api/canary/{name}" + (f"?session={c}&access_token={c}" if name == "query_credential" else "")
+        with httpx.Client(timeout=10) as client:
+            client.request(method, f"{gw.url}{path}", headers={**HOST, **headers}, content=body)
+        seen[name] = (path, reason)
+    # Responses that are refused for storage, each with the canary in the part that decides it.
+    for name, headers in {
+        "set_cookie": [("Cache-Control", "max-age=60"), ("Set-Cookie", f"sid={c}")],
+        "private": [("Cache-Control", f"private, max-age=60, x-{c}=1")],
+        "no_store": [("Cache-Control", f"no-store, x-{c}=1")],
+        "vary_star": [("Cache-Control", "max-age=60"), ("Vary", "*"), ("X-Echo", c)],
+        "cors_reflected": [("Cache-Control", "max-age=60"), ("Access-Control-Allow-Origin", f"https://{c}.example")],
+    }.items():
+        up.rule(f"/api/canary/{name}", headers=headers)
+        get(gw, f"/api/canary/{name}")
+        get(gw, f"/api/canary/{name}")
+    for name, (path, reason) in seen.items():
+        entry = logged(gw, path, 1)[-1]
+        assert (entry["cache"], entry["cache_reason"]) == ("bypass", reason), name
+    flushed = flush(gw)
+    assert flushed[0] == 200
+    code, status = gw.admin("GET", "/v1/status")
+    assert code == 200
+    everything = gw.log_path.read_text() + gw.metrics() + json.dumps(status) + json.dumps(flushed[1])
+    assert c not in everything
+    assert {"set_cookie", "private", "no_store", "vary_star", "cors_reflected"} <= {
+        reason for reason in ("set_cookie", "private", "no_store", "vary_star", "cors_reflected")
+        if metric(gw, f'gatewayd_cache_not_stored_total{{reason="{reason}"}}') >= 1
+    }
+
 ````
 
 Run:
@@ -11580,11 +11969,13 @@ Run:
 GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py
 ````
 
-Expected: `29 passed`
+Expected: `47 passed`
 
 Run the file twice more; the timing-based tests (stampede, cancellation, a fill racing a flush) must pass every time.
 
-Mutation check (send the caller's address upstream on a cached route; rebuild `gatewayd` with `cargo build --locked -p gatewayd` before the run and after the revert). In `crates/gateway-runtime/src/proxy.rs` replace
+Mutation checks. Each one changes the product code, rebuilds, runs the file and must fail the named tests; revert the edit and rebuild before the next one. They show that each test above can fail.
+
+Mutation check (send the caller's address upstream on a cached route). In `crates/gateway-runtime/src/proxy.rs` replace
 
 ````rust
             _ if ctx.cache.enabled => None,
@@ -11596,7 +11987,249 @@ with
             _ if ctx.cache.enabled && false => None,
 ````
 
-then run `GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_the_caller_address_is_not_sent_upstream_on_a_cached_route_but_is_on_a_bypassed_request`. Revert the edit before going on.
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_the_caller_address_is_not_sent_upstream_on_a_cached_route_but_is_on_a_bypassed_request`. Revert the edit before going on.
+
+Mutation check (the upstream request keeps the `Origin` header on a route that binds `cors`). In `crates/gateway-runtime/src/proxy.rs` replace
+
+````rust
+upstream_request.remove_header("origin");
+````
+
+with
+
+````rust
+let _ = &*upstream_request;
+````
+
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_a_hit_carries_the_cors_headers_of_this_request_and_the_upstream_never_sees_origin`. Revert the edit before going on.
+
+Mutation check (a cached answer skips the `ip_access` check). In `crates/gateway-runtime/src/proxy.rs` replace
+
+````rust
+if !route.ip_access.iter().all(|p| p.admits(client, fallback)) {
+````
+
+with
+
+````rust
+if false && !route.ip_access.iter().all(|p| p.admits(client, fallback)) {
+````
+
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_a_hit_is_still_refused_by_ip_access`. Revert the edit before going on.
+
+Mutation check (a rejection by the rate limit or the token check is ignored). In `crates/gateway-runtime/src/proxy.rs` replace
+
+````rust
+            Ok(identity) => ctx.identity = identity,
+            Err(rejection) => {
+````
+
+with
+
+````rust
+            Ok(identity) => ctx.identity = identity,
+            Err(_) if ctx.cache.enabled || true => {}
+            Err(rejection) => {
+````
+
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_a_hit_still_spends_the_rate_limit`, `test_a_hit_still_needs_a_valid_token`. Revert the edit before going on.
+
+Mutation check (`Accept-Encoding` is not read, so every client shares one entry). In `crates/gateway-runtime/src/cache/eligibility.rs` replace
+
+````rust
+    let accept_encoding = accept_encoding_class(&lines).ok_or(Bypass::AcceptEncoding)?;
+````
+
+with
+
+````rust
+    let accept_encoding = {
+        let _ = &lines;
+        0u32
+    };
+````
+
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_accept_encoding_classes_are_separate_entries`. Revert the edit before going on.
+
+Mutation check (the operator's `bypass_request_headers` list is checked too late to apply to `accept-encoding`). In `crates/gateway-runtime/src/cache/eligibility.rs` replace
+
+````rust
+        if policy.bypass_request_headers.iter().any(|b| b == name) {
+            scan.listed = true;
+        }
+        if REMOVED_BY_GATEWAY
+````
+
+with
+
+````rust
+        if REMOVED_BY_GATEWAY
+````
+
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_a_listed_accept_encoding_bypasses_although_the_cache_reads_it_itself`, `test_the_operators_lists_decide_what_bypasses_and_what_is_ignored`. Revert the edit before going on.
+
+Mutation check (the operator's `bypass_query_params` list is ignored). In `crates/gateway-runtime/src/cache/eligibility.rs` replace
+
+````rust
+            || policy
+                .bypass_query_params
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(name))
+````
+
+with
+
+````rust
+
+````
+
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_the_operators_lists_decide_what_bypasses_and_what_is_ignored`. Revert the edit before going on.
+
+Mutation check (a request for an event stream is looked up like any other). In `crates/gateway-runtime/src/cache/eligibility.rs` replace
+
+````rust
+    if request.stream {
+````
+
+with
+
+````rust
+    if false && request.stream {
+````
+
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_an_event_stream_request_bypasses_the_cache`. Revert the edit before going on.
+
+Mutation check (a reflected `Access-Control-Allow-Origin` is stored). In `crates/gateway-runtime/src/cache/admission.rs` replace
+
+````rust
+    if cors_reflected(policy, head) {
+````
+
+with
+
+````rust
+    if false && cors_reflected(policy, head) {
+````
+
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_a_reflected_allow_origin_is_not_stored_and_a_wildcard_is`. Revert the edit before going on.
+
+Mutation check (a 404 is never stored, whatever `negative_max_seconds` says). In `crates/gateway-runtime/src/cache/admission.rs` replace
+
+````rust
+(policy.negative_max_seconds > 0 && matches!(status, 404 | 410))
+````
+
+with
+
+````rust
+(false && matches!(status, 404 | 410))
+````
+
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_a_404_is_stored_only_with_negative_caching`. Revert the edit before going on.
+
+Mutation check (a 404 keeps the lifetime the upstream asked for instead of `negative_max_seconds`). In `crates/gateway-runtime/src/cache/admission.rs` replace
+
+````rust
+fn is_negative(status: u16) -> bool {
+    matches!(status, 404 | 410)
+````
+
+with
+
+````rust
+fn is_negative(status: u16) -> bool {
+    false && matches!(status, 404 | 410)
+````
+
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_a_404_is_stored_only_with_negative_caching`. Revert the edit before going on.
+
+Mutation check (a 304 that sets a cookie refreshes the entry). In `crates/gateway-runtime/src/cache/admission.rs` replace
+
+````rust
+    if raw.headers.contains_key("set-cookie") {
+        return true;
+    }
+````
+
+with
+
+````rust
+
+````
+
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_a_304_that_cannot_refresh_removes_the_entry_and_does_not_loop`. Revert the edit before going on.
+
+Mutation check (an entry a 304 cannot refresh stays in the store). In `crates/gateway-runtime/src/cache/hooks.rs` replace
+
+````rust
+.remove(&session.cache.cache_key().combined_bin());
+````
+
+with
+
+````rust
+.remove(&[0u8; 16]);
+````
+
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_a_304_that_cannot_refresh_removes_the_entry_and_does_not_loop`. Revert the edit before going on.
+
+Mutation check (`gatewayd explain` never names a bypass reason). In `crates/gateway-runtime/src/cache/admin.rs` replace
+
+````rust
+bypass: decision.err().map(|b| b.as_str()),
+````
+
+with
+
+````rust
+bypass: None,
+````
+
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_explain_names_the_reason_a_request_would_not_use_the_cache`. Revert the edit before going on.
+
+Mutation check (a header value that is not UTF-8 is read lossily when it is keyed). In `crates/gateway-runtime/src/cache/hooks.rs` replace
+
+````rust
+eligibility::header_text(value.as_bytes()),
+````
+
+with
+
+````rust
+String::from_utf8_lossy(value.as_bytes()).into_owned(),
+````
+
+then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_different_non_utf8_values_of_a_vary_header_do_not_share_an_entry`. Revert the edit before going on.
+
+Mutation check (the access log writes the path with its query string). Make all of these edits together.
+
+In `crates/gateway-runtime/src/proxy.rs` replace
+
+````rust
+            path: request.uri.path(),
+            route_id,
+````
+
+with
+
+````rust
+            path: request.uri.path_and_query().map_or("/", |p| p.as_str()),
+            route_id,
+````
+
+In `crates/gateway-telemetry/src/redaction.rs` replace
+
+````rust
+    let path = path.split('?').next().unwrap_or(path);
+````
+
+with
+
+````rust
+    let path = path;
+````
+
+Then run `cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py`. Expected: the run fails, and the failing tests include `test_a_credential_in_the_query_bypasses_the_cache`, `test_no_request_secret_reaches_the_log_the_metrics_or_the_status`, `test_no_secret_reaches_the_log_the_metrics_or_the_status_for_any_reason`. Revert the edits before going on.
 
 Run the older end-to-end files that touch the changed code paths, to show nothing else moved:
 
@@ -11622,7 +12255,7 @@ git commit -m "test: end-to-end tests of the response cache"
 
 **Interfaces.** Consumes: the fixtures `cp`, `start_node`, `echo`, and the helpers `enrolled`, `converged`, `document` of that file. Produces `test_a_node_applies_the_response_cache_hot_and_flushes_it_while_managed`: a managed node takes four snapshots in a row (no cache; store and policy; resized store; the first document again) and the test checks `status["cache"]` after each, that a flush answers 200 on a managed node, and that the process was never restarted.
 
-**This test needs PostgreSQL 17 and the control plane, so it runs only in `control-plane.yml` (Linux).** It was not run while this plan was written (no PostgreSQL on the author's Mac); the reload path it exercises (enable, resize, remove) is covered locally by `test_the_store_resizes_and_is_enabled_by_a_reload_without_a_restart` in Task 18. **Decision rule:** if the managed run reports `RESTART_REQUIRED` for any of the four snapshots, the restart-only comparison in `restart.rs` sees a cache field it must ignore; fix that comparison, do not weaken the test.
+**This test needs PostgreSQL 17 and the control plane, so it runs only in `control-plane.yml` (Linux).** It has not been run: this plan was written on a host with no PostgreSQL, so the managed rollout of the cache fields is untested; the reload path it exercises (enable, resize, remove) is covered locally by `test_the_store_resizes_and_is_enabled_by_a_reload_without_a_restart` in Task 18. **Decision rule:** if the managed run reports `RESTART_REQUIRED` for any of the four snapshots, the restart-only comparison in `restart.rs` sees a cache field it must ignore; fix that comparison, do not weaken the test.
 
 Change `tests/integration/test_distribution.py` (apply with `git apply`):
 
@@ -11699,7 +12332,7 @@ git commit -m "test: the response cache applies hot on a managed node"
 - `cache_hit_miss.py --output FILE [--rate 1000] [--duration 60] [--oha oha]` runs `oha` once per scenario against three routes of one gateway: `/plain` (no cache), `/hit` (always a hit) and `/miss` (a new path every request, so every request is a miss and a fill), a 1 KiB object, and writes the raw `oha` output, the versions and the cache metrics. It judges nothing. Exit 2 when `oha` is not installed.
 - `cache_soak.py --output FILE [--duration 600] [--workers 8]` sends mixed object sizes (512 bytes to 256 KiB, 2,000 objects, TTL 5 to 14 s) at a store of 64 MiB and 1,000 entries, reloads an unrelated change every 20 s and flushes every 60 s, and samples `/metrics` every 5 s. It fails when `gatewayd_cache_bytes` or `gatewayd_cache_entries` is above its limit at any sample, when a reload or flush does not answer 200, when fills still hold bytes after the clients stop, and (after a 30 s warm-up) when resident memory grows more than a factor of 1.25 plus 8 MiB or open files grow by more than 16. The last two read `process_resident_memory_bytes` and `process_open_fds`, which gatewayd reads from `/proc`: they are meaningful on Linux only.
 
-**What was measured while this plan was written:** a 70-second `cache_soak.py` run against a debug build on macOS: no failure, no client error, `gatewayd_cache_bytes` at 67,088,282 of a 67,108,864 limit. The benchmark was **not run** (`oha` is not installed there) and no performance figure is claimed. **Decision rule:** the acceptance figures of the spec (A14, proposed: hit path at most 100 microseconds p99 over the same route without the cache, miss path at most 150 microseconds, 1 KiB at 1,000 requests per second) are compared by whoever runs the benchmark on the reference Linux host; record the raw JSON next to the other NFR-10 evidence and write the measured numbers, whatever they are, in `docs/ACCEPTANCE_MATRIX.md`. If the hit path fails, profile the hit handler before changing the design.
+**What was measured while this plan was written:** a 40-second `cache_soak.py` run against a debug build on macOS: no failure and no client error. The benchmark was **not run** (`oha` was not installed) and no performance figure is claimed. **Decision rule:** the acceptance figures of the spec (A14, proposed: hit path at most 100 microseconds p99 over the same route without the cache, miss path at most 150 microseconds, 1 KiB at 1,000 requests per second) are compared by whoever runs the benchmark on the reference Linux host; record the raw JSON next to the other NFR-10 evidence and write the measured numbers, whatever they are, in `docs/ACCEPTANCE_MATRIX.md`. If the hit path fails, profile the hit handler before changing the design.
 
 Create `tests/performance/cache_hit_miss.py`:
 
