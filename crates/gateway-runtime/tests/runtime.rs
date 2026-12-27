@@ -39,6 +39,7 @@ fn every_example_is_servable() {
         "gateway-edge.json",
         "gateway-versioning.json",
         "gateway-python.json",
+        "gateway-cache.json",
     ] {
         let unavailable = unavailable_capabilities(&compile(&example(name)));
         assert!(
