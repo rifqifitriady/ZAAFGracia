@@ -271,11 +271,11 @@ git commit -m "build: enable the Pingora cache feature and add httpdate for the 
 | V3 oversize while streaming | `v3_the_hook_releases_oversize_waiters_together`, `v3_oversize_by_content_length_is_not_stored` | Without a hook, a chunked body that grows past the limit ends in the storage-error path and waiters are released one writer after another. With `response_became_uncacheable(NoCacheReason::ResponseTooLarge)` plus `disable` from `upstream_response_body_filter`, they are released together and nothing is stored. | The accounting hook of Task 10 and 13 (P1) must be re-designed; do not weaken the tests. |
 | V4 HEAD | `v4_head_miss_goes_upstream_as_head_and_a_head_hit_needs_no_lock` | A cache enabled for a HEAD request with no lock and no predictor works; a HEAD miss goes upstream as HEAD; a HEAD hit needs no lock. | HEAD handling in `hooks.rs` (Task 13) changes. |
 | V5 age | `v5_a_hit_carries_age_from_the_epoch_override` | `CacheMeta::set_epoch_override` makes a hit carry the right `Age`. | The way an entry is stored with its initial age (Task 9, 10) changes. |
-| V8 lock timeout | `v8_one_fill_serves_all_waiters`, `v8_a_slow_writer_lets_waiters_recompete_at_most_twice` | One fill serves all waiters when it is fast. When the lock age timeout passes, waiters recompete at most twice and then go upstream uncached. Every client may therefore cause one upstream request: never more than without the cache, bounded by `limits.max_in_flight`. | The spec's A10/A11/D17 claims ("at most three upstream requests", "herd capped at three fills") are false as written; see "Spec conflicts and open points". |
+| V8 lock timeout | `v8_one_fill_serves_all_waiters`, `v8_a_slow_writer_lets_waiters_recompete_at_most_twice` | One fill serves all waiters when it is fast. When the lock age timeout passes, waiters recompete at most twice and then go upstream uncached. Every client may therefore cause one upstream request: never more than without the cache, bounded by `limits.max_in_flight`. The test asserts more than three upstream requests (12 for 12 clients with a 600 ms lock age and a 1.5 s upstream), so that a Pingora that caps the herd fails it; "at most one per client" holds by construction and cannot fail. What it pins beyond a count is time: the slowest client took 3.3 s, asserted between 1.8 s (somebody waited behind the lock and then went upstream itself) and 5 s (no waiter waits more than 3 x the lock age plus one upstream answer, with margin). A waiter can wait about 3 x `fill_timeout_ms`. | The spec's A10/A11/D17 claims ("at most three upstream requests", "herd capped at three fills") are false as written; see "Spec conflicts and open points". |
 | V2 client leaves | `v2_a_client_that_hangs_up_during_a_miss_leaves_no_entry_and_one_waiter_takes_over` | HTTP/1: no entry is stored and one waiter becomes the writer. HTTP/2 is not covered here (see Task 18). | The cancellation tests of Task 18 must be re-run first. |
-| V7 revalidation | `v7_revalidation_sends_the_stored_validator_and_a_304_refreshes_the_entry` | The stored validator replaces the client's conditional header upstream; a 304 refreshes the entry. Pingora merges only `cache-control`, `expires`, `cache-tag`, `cdn-cache-control` and `etag` from a 304 into the stored head. | Revalidation in `admission.rs` and `hooks.rs` changes. |
+| V7 revalidation | `v7_revalidation_sends_the_stored_validator_and_a_304_refreshes_the_entry` | The stored validator replaces the client's conditional header upstream; a 304 refreshes the entry: the next request is a hit and the upstream is not asked again. Pingora merges only `cache-control`, `expires`, `cache-tag`, `cdn-cache-control` and `etag` from a 304 into the stored head: the revalidated answer carries the 304's `cache-control` and the stored value of every other header (`x-marker`). | Revalidation in `admission.rs` and `hooks.rs` changes. |
 | V9 marked keys | `v9_a_marked_key_skips_the_lookup_and_a_cacheable_answer_clears_the_mark` | A predictor-marked key skips the lookup and a cacheable answer clears the mark. `mark_cacheable` returns the inverse of what its documentation says. | The predictor filter in `route.rs` (Task 12) changes. |
-| V11 stored head | `v11_the_stored_head_keeps_duplicates_and_obs_text_and_fails_late_when_too_large` | Duplicate header lines and non-UTF-8 bytes survive serialisation; 128 headers round-trip; 300 headers serialise but fail when read back. | The 128-header limit of `admission.rs` and the unreadable-entry drop of `store.rs` change. |
+| V11 stored head | `v11_the_stored_head_keeps_duplicates_and_obs_text_and_fails_late_when_too_large` | Duplicate header lines and non-UTF-8 bytes survive serialisation; 128 headers round-trip; 300 headers serialise (asserted) but cannot be read back (asserted). | The 128-header limit of `admission.rs` and the unreadable-entry drop of `store.rs` change. |
 
 V12 is answered by reading (next step), not by a test.
 
@@ -1033,7 +1033,7 @@ fn v3_the_hook_releases_oversize_waiters_together() {
     assert_eq!(rig().store.commits_for(hooked_port), 0, "nothing stored");
     eprintln!("V3 herd of 20: without the hook {plain_time:?}, with the hook {hooked_time:?}");
     assert!(
-        plain_time >= hooked_time + Duration::from_millis(300),
+        plain_time >= hooked_time + Duration::from_millis(150),
         "the hook should save about two failed fills: {plain_time:?} against {hooked_time:?}"
     );
 }
@@ -1118,11 +1118,38 @@ fn v8_a_slow_writer_lets_waiters_recompete_at_most_twice() {
         full(&[("x-ttl", "60")], b"slow")
     });
     let port = upstream.port;
-    let answers = concurrently(12, move |_| request(port, "GET", "/slow", &[], None));
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&times);
+    let answers = concurrently(12, move |_| {
+        let started = Instant::now();
+        let answer = request(port, "GET", "/slow", &[], None);
+        seen.lock().unwrap().push(started.elapsed());
+        answer
+    });
     assert!(answers.iter().all(|a| a.status == 200 && a.body == b"slow"));
     let n = upstream.count("GET");
-    assert!((3..=12).contains(&n), "{n}");
-    eprintln!("V8 slow writer: {n} upstream requests for 12 clients");
+    let slowest = times.lock().unwrap().iter().max().copied().unwrap();
+    eprintln!("V8 slow writer: {n} upstream requests for 12 clients, slowest {slowest:?}");
+    // The time bound is what the design relies on instead of a count: some
+    // client waited for the lock (past the 1.5 s the upstream takes) and then
+    // went upstream itself, and none waited longer than `wait_timeout`
+    // (3 x the lock age) plus one upstream answer, with margin.
+    // The design's first claim was "at most three upstream requests". It is
+    // false on 0.9.1: past the lock age the waiters do not stay behind one
+    // writer, so more than three reach the upstream. The test pins that, so a
+    // Pingora version that does cap the herd shows up as a failure here and
+    // lets the design (A10, A11, D17) be reconsidered. It is never more than
+    // one request per client.
+    assert!(n > 3, "{n} upstream requests: the herd is capped after all");
+    assert!(n <= 12, "{n}");
+    assert!(
+        slowest >= Duration::from_millis(1800),
+        "{slowest:?}: nobody waited behind the lock"
+    );
+    assert!(
+        slowest <= LOCK_AGE * 3 + Duration::from_millis(1500) + Duration::from_millis(1700),
+        "{slowest:?}: a waiter waited longer than 3 x the lock age plus an upstream answer"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,11 +1202,25 @@ fn v7_revalidation_sends_the_stored_validator_and_a_304_refreshes_the_entry() {
     let upstream = spawn_upstream(|seen, index| {
         let conditional = seen.headers.iter().any(|(n, _)| n == "if-none-match");
         if index == 0 {
-            full(&[("x-ttl", "1"), ("etag", "\"v1\"")], b"body")
+            full(
+                &[
+                    ("x-ttl", "1"),
+                    ("etag", "\"v1\""),
+                    ("x-marker", "first"),
+                    ("cache-control", "max-age=1"),
+                ],
+                b"body",
+            )
         } else if conditional {
+            // A 304 that carries a new `cache-control` and a header of its own.
             Reply::Full {
                 status: 304,
-                headers: vec![("etag", "\"v1\"".into()), ("x-ttl", "60".into())],
+                headers: vec![
+                    ("etag", "\"v1\"".into()),
+                    ("x-ttl", "60".into()),
+                    ("x-marker", "from-the-304".into()),
+                    ("cache-control", "max-age=77".into()),
+                ],
                 body: vec![],
             }
         } else {
@@ -1188,6 +1229,7 @@ fn v7_revalidation_sends_the_stored_validator_and_a_304_refreshes_the_entry() {
     });
     let first = get(&upstream, "GET", "/reval", &[]);
     assert_eq!(first.body, b"body");
+    assert_eq!(first.header("x-marker"), Some("first"));
     std::thread::sleep(Duration::from_millis(1100));
     let second = get(&upstream, "GET", "/reval", &[("if-none-match", "\"zzz\"")]);
     assert_eq!(
@@ -1207,6 +1249,27 @@ fn v7_revalidation_sends_the_stored_validator_and_a_304_refreshes_the_entry() {
         validators,
         vec!["\"v1\""],
         "the client's validator is replaced by the stored one"
+    );
+    // Pingora merges `cache-control`, `expires`, `cache-tag`, `cdn-cache-control`
+    // and `etag` from the 304 into the stored head and nothing else: the
+    // answer has the 304's `cache-control` and the stored `x-marker`. This is
+    // why the gateway keeps the raw 304 itself and decides from that.
+    assert_eq!(second.header("cache-control"), Some("max-age=77"));
+    assert_eq!(second.header("x-marker"), Some("first"));
+    // The entry was refreshed: the next request is a hit and the upstream is
+    // not asked again (a stale entry would have been revalidated a third time).
+    let third = get(&upstream, "GET", "/reval", &[]);
+    assert_eq!(third.body, b"body");
+    assert_eq!(third.header("x-marker"), Some("first"));
+    assert_eq!(
+        upstream.seen.lock().unwrap().len(),
+        2,
+        "the refreshed entry answered without the upstream"
+    );
+    assert_eq!(phases_of(&upstream).last().copied(), Some("hit"));
+    assert!(
+        rig().store.updates.load(Ordering::SeqCst) >= 1,
+        "the 304 updated the stored head"
     );
 }
 
@@ -1279,10 +1342,11 @@ fn v11_the_stored_head_keeps_duplicates_and_obs_text_and_fails_late_when_too_lar
         .as_ref()
         .ok()
         .map(|(i, h)| CacheMeta::deserialize(i, h).is_ok());
-    eprintln!(
-        "V11 300 headers: serialise ok = {}, deserialise ok = {read:?}",
-        wrote.is_ok()
-    );
+    // It fails late: writing succeeds and reading does not, so an entry that
+    // was stored cannot be read back. The gateway therefore refuses a head with
+    // more than 128 lines when it is stored and drops an unreadable entry.
+    assert!(wrote.is_ok(), "300 headers serialise");
+    assert_eq!(read, Some(false), "and cannot be read back");
 }
 ````
 
@@ -1294,7 +1358,52 @@ cargo test --locked -p gateway-runtime --test cache_contract -- --test-threads=4
 
 Expected: `test result: ok. 10 passed` and `v3_the_hook_releases_oversize_waiters_together ... ok`
 
-Run it three more times; the suite must pass every time (it passed eight consecutive runs while this plan was written).
+Run it three more times; the suite must pass every time. V3 is the only test that compares durations: the plain run must be at least 150 ms slower than the hooked one, a margin chosen well below the 0.4 s observed on a loaded machine.
+
+Three mutation checks show that the repaired tests can fail. Each edit is reverted before the next.
+
+Mutation check (the store ignores `update_meta`, so a 304 would refresh nothing). In `crates/gateway-runtime/tests/cache_contract.rs` replace
+
+````rust
+                entry.0 = internal;
+                entry.1 = header;
+````
+
+with
+
+````rust
+                let _ = (internal, header);
+````
+
+then run `cargo test --locked -p gateway-runtime --test cache_contract -- --test-threads=4`. Expected: the run fails, and the failing tests include `v7_revalidation_sends_the_stored_validator_and_a_304_refreshes_the_entry`. Revert the edit before going on.
+
+Mutation check (the lock age is longer than the slow upstream, so the herd is held to one request and the claim that it is not capped would not be noticed). In `crates/gateway-runtime/tests/cache_contract.rs` replace
+
+````rust
+const LOCK_AGE: Duration = Duration::from_millis(600);
+````
+
+with
+
+````rust
+const LOCK_AGE: Duration = Duration::from_millis(6000);
+````
+
+then run `cargo test --locked -p gateway-runtime --test cache_contract -- --test-threads=4`. Expected: the run fails, and the failing tests include `v8_a_slow_writer_lets_waiters_recompete_at_most_twice`. Revert the edit before going on.
+
+Mutation check (300 headers become 100, which read back fine, so the late failure is no longer shown). In `crates/gateway-runtime/tests/cache_contract.rs` replace
+
+````rust
+    for i in 0..300 {
+````
+
+with
+
+````rust
+    for i in 0..100 {
+````
+
+then run `cargo test --locked -p gateway-runtime --test cache_contract -- --test-threads=4`. Expected: the run fails, and the failing tests include `v11_the_stored_head_keeps_duplicates_and_obs_text_and_fails_late_when_too_large`. Revert the edit before going on.
 
 **V12 by reading.** The request header modifier of a route can only set, add or remove fixed strings; it cannot copy a value from another request header, so a header it sets is constant per route and cannot make two callers differ:
 
@@ -1325,7 +1434,7 @@ git commit -m "test: pin the Pingora cache behaviour the response cache design r
 - `CompiledConfig.cache_store: Option<CompiledCacheStore>` and `CompiledRoute.cache: Option<Arc<CompiledCache>>`.
 - `CompiledCacheStore { max_total_bytes: u64, max_entries: u64, max_fill_bytes: u64, fill_timeout_ms: u64 }`.
 - `CompiledCache { policy_id, default_ttl_seconds: Option<u64>, max_ttl_seconds, negative_max_seconds, max_body_bytes, max_head_bytes, max_bytes: Option<u64>, vary, ignore_request_headers, bypass_request_headers, bypass_query_params, revision, partition, route_binds_cors }`.
-- Constants `DEFAULT_*` and `ENTRY_OVERHEAD_BYTES = 512`.
+- Constants `DEFAULT_*` and `ENTRY_OVERHEAD_BYTES`, provisionally 512 here; Task 10 measures the real overhead and changes it.
 
 Validation follows spec section 5.3: ranges in `structure.rs`, cross-field rules in `compile.rs` through `response_cache::check`. Messages never contain values.
 
@@ -1504,15 +1613,6 @@ fn every_range_is_enforced_with_its_own_pointer() {
         if pointer.contains("/ttl/") {
             doc["spec"]["policies"][0]["ttl"] = json!({});
         }
-        *doc.pointer_mut(pointer.rsplit_once('/').unwrap().0)
-            .unwrap()
-            .as_object_mut()
-            .unwrap() = doc
-            .pointer(pointer.rsplit_once('/').unwrap().0)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .clone();
         doc.pointer_mut(pointer.rsplit_once('/').unwrap().0)
             .unwrap()[pointer.rsplit_once('/').unwrap().1] = bad;
         let problems = refused(parse(&doc).unwrap_err());
@@ -1543,6 +1643,19 @@ fn header_and_query_lists_are_bounded_lowercase_and_unique() {
         codes::SCHEMA_VIOLATION,
         "/spec/policies/0/bypass_query_params/1".into()
     )));
+    // The schema's `queryName` refuses these characters; so must the binary,
+    // or a name the console rejects would pass `gatewayd check` and never match.
+    for bad in ["a=b", "a&b", "a#b", "a\"b", "a<b", "a b", ""] {
+        let mut doc = cached();
+        doc["spec"]["policies"][0]["bypass_query_params"] = json!([bad]);
+        assert!(
+            refused(parse(&doc).unwrap_err()).contains(&(
+                codes::SCHEMA_VIOLATION,
+                "/spec/policies/0/bypass_query_params/0".into()
+            )),
+            "{bad:?}"
+        );
+    }
 }
 
 #[test]
@@ -1995,7 +2108,7 @@ git apply --whitespace=nowarn <<'PATCH'
      }
      if let Some(root) = &spec.plugin_root {
          c.length("/spec/plugin_root", root, 1, 512);
-@@ -462,6 +490,66 @@
+@@ -462,6 +490,67 @@
          0,
          86_400,
      );
@@ -2051,12 +2164,13 @@ git apply --whitespace=nowarn <<'PATCH'
 +        0,
 +        16,
 +    );
-+    // Query parameter names are matched byte for byte, so only the count and
-+    // the length are bounded.
++    // Query parameter names are matched byte for byte against the undecoded
++    // query, so they follow the same character rule as the route filters (the
++    // schema's `queryName`): a name with `=` could never match.
 +    let params = format!("{p}/bypass_query_params");
 +    c.max_items(&params, cache.bypass_query_params.len(), 16);
 +    for (j, name) in cache.bypass_query_params.iter().enumerate() {
-+        c.length(&format!("{params}/{j}"), name, 1, 128);
++        check_query_name(c, &format!("{params}/{j}"), name);
 +    }
 +    c.unique(&params, &cache.bypass_query_params);
  }
@@ -2380,6 +2494,8 @@ fn check_policy(
     }
 }
 ````
+
+`ENTRY_OVERHEAD_BYTES` is a placeholder until Task 10 measures it.
 
 Run:
 
@@ -3458,10 +3574,11 @@ git commit -m "feat(runtime): add the response cache key framing and its verifie
 
 - `pub(crate) struct Request<'a> { method, stream, headers: &[(String, String)] (names lowercase), modifier: Option<&Operations>, rewritten_host: Option<&str>, authority: Option<&str>, target: &str }`.
 - `pub(crate) struct Keyed { host, target, accept_encoding: u32, vary: Vec<(String, Option<String>)> }`.
-- `pub(crate) fn decide(policy: &CompiledCache, request: &Request<'_>) -> Result<Keyed, Bypass>`: the one function the request path and `gatewayd explain` both call. The first matching reason wins, in this order: method, stream, request body, `Range`, preconditions, `Cache-Control: no-store`, `Authorization`, `Cookie`, `Origin` on a `cors` route, listed headers, method override, credential in the query, any header not on the allow-list (P6: the specific reasons come before the catch-all), host mismatch, over-long `vary` value, `Accept-Encoding`.
+- `pub(crate) fn decide(policy: &CompiledCache, request: &Request<'_>) -> Result<Keyed, Bypass>`: the one function the request path and `gatewayd explain` both call. The first matching reason wins, in this order: method, stream, request body, `Range`, preconditions, `Cache-Control: no-store`, `Authorization`, `Cookie`, `Origin` on a route that does not bind `cors` (on a route that does, the gateway removes it before the request goes upstream and the cache ignores it), headers listed in `bypass_request_headers`, method override, credential in the query, any header not on the allow-list (P6: the specific reasons come before the catch-all), host mismatch (a second `Host` line is one: routing reads the first line, a key would read the last, so such a request is never keyed), over-long `vary` value, `Accept-Encoding`. A header listed in `bypass_request_headers` bypasses even when the cache handles it itself (`accept-encoding`, `host`, `content-length`, `origin` on a `cors` route, the headers the gateway removes).
 - `pub(crate) const MAX_VARY_VALUE_BYTES: usize = 256`.
+- `pub(crate) fn header_text(bytes: &[u8]) -> String`: the text `decide` works on for one header value. A value that is valid UTF-8 is itself; any other value keeps its lossy reading (so a directive such as `no-store` is still found) followed by a NUL and the hex of its bytes. Two different byte values therefore never become the same text and never share a key.
 
-The headers the gateway removes before the upstream sees the request (`forwarded`, `x-forwarded-for`, `x-forwarded-host`, `x-forwarded-proto`, `x-real-ip`) are not inputs, so they are not a reason to bypass.
+The headers the gateway removes before the upstream sees the request (`forwarded`, `x-forwarded-for`, `x-forwarded-host`, `x-forwarded-proto`, `x-real-ip`) are not inputs, so they are not a reason to bypass, unless the operator lists them.
 
 Change `crates/gateway-runtime/src/cache/mod.rs` (apply with `git apply`):
 
@@ -3487,6 +3604,8 @@ Create `crates/gateway-runtime/src/cache/eligibility.rs`:
 //! pure function of the request, the route's modifier and the policy. The
 //! request path, `gatewayd explain` and the tests all call `decide`.
 
+use std::fmt::Write;
+
 use gateway_config::{CompiledCache, Operations};
 
 use super::Bypass;
@@ -3494,6 +3613,25 @@ use super::key::accept_encoding_class;
 
 /// Longest value of a keyed (`vary`) header, in bytes.
 pub(crate) const MAX_VARY_VALUE_BYTES: usize = 256;
+
+/// A header value as the text `decide` works on. A value that is valid UTF-8
+/// is itself. Any other value keeps its lossy reading, so a directive such as
+/// `no-store` is still found, followed by a NUL and the hex of its bytes: a
+/// value read off the wire never holds a NUL, so two different byte values
+/// never become the same text and never share a key.
+pub(crate) fn header_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => {
+            let mut out = String::from_utf8_lossy(bytes).into_owned();
+            out.push('\0');
+            for byte in bytes {
+                let _ = write!(out, "{byte:02x}");
+            }
+            out
+        }
+    }
+}
 
 /// Headers forwarded and not keyed because no sensible upstream varies on
 /// them (class B of the design), plus the two conditional headers the cache
@@ -3579,6 +3717,8 @@ struct Scan {
     unknown: bool,
     method_override: bool,
     host: Option<String>,
+    /// A second `Host` line: routing reads the first, a key would read the last.
+    duplicate_host: bool,
     accept_encoding: Vec<String>,
 }
 
@@ -3625,6 +3765,11 @@ pub(crate) fn decide(policy: &CompiledCache, request: &Request<'_>) -> Result<Ke
     if scan.unknown {
         return Err(Bypass::UnknownHeader);
     }
+    // Routing and the upstream may read one `Host` line and a key another, so
+    // a request with two is never keyed.
+    if scan.duplicate_host {
+        return Err(Bypass::HostMismatch);
+    }
     let host = effective_host(request, scan.host.as_deref())?;
     let lines: Vec<&str> = scan.accept_encoding.iter().map(String::as_str).collect();
     let accept_encoding = accept_encoding_class(&lines).ok_or(Bypass::AcceptEncoding)?;
@@ -3648,11 +3793,21 @@ fn scan(policy: &CompiledCache, request: &Request<'_>) -> Scan {
         {
             continue;
         }
+        // The operator's stop list comes before every `continue` below: a
+        // header the cache handles itself (`accept-encoding`, `host`,
+        // `content-length`, `origin` on a `cors` route, the headers the
+        // gateway removes) still bypasses when it is listed.
+        if policy.bypass_request_headers.iter().any(|b| b == name) {
+            scan.listed = true;
+        }
         if REMOVED_BY_GATEWAY.contains(&name) {
             continue;
         }
         match name {
             "host" => {
+                if scan.host.is_some() {
+                    scan.duplicate_host = true;
+                }
                 scan.host = Some(value.clone());
                 continue;
             }
@@ -3685,9 +3840,6 @@ fn scan(policy: &CompiledCache, request: &Request<'_>) -> Scan {
         }
         if METHOD_OVERRIDE.contains(&name) {
             scan.method_override = true;
-        }
-        if policy.bypass_request_headers.iter().any(|b| b == name) {
-            scan.listed = true;
         }
         if name == "cache-control" || is_known(policy, name) {
             continue;
@@ -3924,6 +4076,11 @@ mod tests {
                 vec![host, ("upgrade", "h2c")],
                 Bypass::UnknownHeader,
             ),
+            (
+                "two host lines",
+                vec![host, ("host", "other")],
+                Bypass::HostMismatch,
+            ),
         ];
         for (name, list, expected) in cases {
             assert_eq!(run(&p, &list).unwrap_err(), expected, "{name}");
@@ -4109,6 +4266,70 @@ mod tests {
         req.authority = None;
         assert_eq!(decide(&p, &req).unwrap_err(), Bypass::HostMismatch);
     }
+    #[test]
+    fn a_listed_header_bypasses_even_when_the_cache_handles_it_itself() {
+        // Each of these is read by `scan` before any allow-list test, so only a
+        // check at the top of the loop honours the operator's stop list.
+        for (name, value, cors) in [
+            ("accept-encoding", "gzip", false),
+            ("origin", "https://a", true),
+            ("host", "h", false),
+            ("content-length", "0", false),
+            ("x-forwarded-for", "1.2.3.4", false),
+            ("accept", "*/*", false),
+            ("user-agent", "curl", false),
+        ] {
+            let mut p = policy();
+            p.route_binds_cors = cors;
+            let list: Vec<(&str, &str)> = if name == "host" {
+                vec![("host", "h")]
+            } else {
+                vec![("host", "h"), (name, value)]
+            };
+            assert!(run(&p, &list).is_ok(), "{name} is fine when not listed");
+            p.bypass_request_headers = vec![name.to_string()];
+            assert_eq!(
+                run(&p, &list).unwrap_err(),
+                Bypass::ListedHeader,
+                "{name} is listed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_with_two_host_lines_is_never_keyed() {
+        let p = policy();
+        // Routing reads the first line; a key built from the last would store
+        // the first host's answer under the second host.
+        let two = [("host", "a.example"), ("host", "b.example")];
+        assert_eq!(run(&p, &two).unwrap_err(), Bypass::HostMismatch);
+        assert_eq!(
+            run(&p, &[("host", "a.example"), ("host", "a.example")]).unwrap_err(),
+            Bypass::HostMismatch,
+            "even an identical repeat"
+        );
+        assert_eq!(run(&p, &[("host", "a.example")]).unwrap().host, "a.example");
+    }
+
+    #[test]
+    fn different_byte_values_of_a_vary_header_do_not_share_a_key() {
+        let mut p = policy();
+        p.vary = vec!["x-v".into()];
+        let host = ("host", "h");
+        let (e9, e8) = (header_text(b"caf\xe9"), header_text(b"caf\xe8"));
+        let a = run(&p, &[host, ("x-v", e9.as_str())]).unwrap();
+        let b = run(&p, &[host, ("x-v", e8.as_str())]).unwrap();
+        assert_ne!(a.vary, b.vary, "a lossy reading would make these equal");
+        // A value that is valid UTF-8 is itself, and never equals an escaped one.
+        assert_eq!(header_text("caf\u{e9}".as_bytes()), "caf\u{e9}");
+        assert_ne!(header_text(b"\xe9"), header_text("\u{fffd}".as_bytes()));
+        // A directive in a value that is not UTF-8 is still found.
+        let cc = header_text(b"no-store, x=\xe9");
+        assert_eq!(
+            run(&policy(), &[host, ("cache-control", cc.as_str())]).unwrap_err(),
+            Bypass::RequestNoStore
+        );
+    }
 }
 ````
 
@@ -4131,6 +4352,7 @@ Mutation check (stop bypassing requests that carry `Authorization`). In `crates/
 with
 
 ````rust
+
 ````
 
 then run `cargo test --locked -p gateway-runtime --lib cache::eligibility`. Expected: the run fails, and the failing tests include `cache::eligibility::tests::every_bypass_has_a_request_that_reaches_it`. Revert the edit before going on.
@@ -4146,9 +4368,64 @@ Mutation check (stop bypassing requests that carry `Cookie`). In `crates/gateway
 with
 
 ````rust
+
 ````
 
 then run `cargo test --locked -p gateway-runtime --lib cache::eligibility`. Expected: the run fails, and the failing tests include `cache::eligibility::tests::every_bypass_has_a_request_that_reaches_it`. Revert the edit before going on.
+
+Mutation check (check the operator's list only after the headers the cache handles itself, so listing `accept-encoding` or `host` has no effect). In `crates/gateway-runtime/src/cache/eligibility.rs` replace
+
+````rust
+        if policy.bypass_request_headers.iter().any(|b| b == name) {
+            scan.listed = true;
+        }
+        if REMOVED_BY_GATEWAY
+````
+
+with
+
+````rust
+        if REMOVED_BY_GATEWAY
+````
+
+then run `cargo test --locked -p gateway-runtime --lib cache::eligibility`. Expected: the run fails, and the failing tests include `cache::eligibility::tests::a_listed_header_bypasses_even_when_the_cache_handles_it_itself`. Revert the edit before going on.
+
+Mutation check (key a request that has two `Host` lines). In `crates/gateway-runtime/src/cache/eligibility.rs` replace
+
+````rust
+    if scan.duplicate_host {
+        return Err(Bypass::HostMismatch);
+    }
+````
+
+with
+
+````rust
+
+````
+
+then run `cargo test --locked -p gateway-runtime --lib cache::eligibility`. Expected: the run fails, and the failing tests include `cache::eligibility::tests::a_request_with_two_host_lines_is_never_keyed`. Revert the edit before going on.
+
+Mutation check (read a value that is not UTF-8 lossily only, so two different byte values share a key). In `crates/gateway-runtime/src/cache/eligibility.rs` replace
+
+````rust
+        Err(_) => {
+            let mut out = String::from_utf8_lossy(bytes).into_owned();
+            out.push('\0');
+            for byte in bytes {
+                let _ = write!(out, "{byte:02x}");
+            }
+            out
+        }
+````
+
+with
+
+````rust
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+````
+
+then run `cargo test --locked -p gateway-runtime --lib cache::eligibility`. Expected: the run fails, and the failing tests include `cache::eligibility::tests::different_byte_values_of_a_vary_header_do_not_share_a_key`. Revert the edit before going on.
 
 Commit:
 
@@ -4167,7 +4444,7 @@ git commit -m "feat(runtime): decide which requests may use the response cache"
 - `pub(crate) struct Admitted { fresh_for: Duration, initial_age: Duration }`.
 - `pub(crate) fn admit(policy, head: &ResponseHeader, now: SystemTime) -> Result<Admitted, NotStored>` and `admit_with(policy, head, now, mode: Mode)` with `Mode::{Fresh, Revalidation}` (a stored head has lost the headers framing rules read, so a revalidation checks only freshness and sharing).
 - `pub(crate) fn stored_head(head, route_binds_cors: bool) -> ResponseHeader`: the head as stored (no hop-by-hop or per-request header, no `Age`, and no `access-control-*` on a route that binds `cors`).
-- `pub(crate) fn head_wire_len(head) -> usize`, `pub(crate) fn refuses_refresh(raw_304: &ResponseHeader, stored: &ResponseHeader) -> bool` (a 304 that sets a cookie, forbids sharing or storing, asks for revalidation or zero freshness, or names another `Vary` must drop the entry instead of refreshing it).
+- `pub(crate) fn head_wire_len(head) -> usize`, `pub(crate) fn refuses_refresh(raw_304: &ResponseHeader, stored: &ResponseHeader) -> bool` (a 304 that sets a cookie, forbids sharing or storing, asks for revalidation or zero freshness, or names another `Vary` must drop the entry instead of refreshing it), and `pub(crate) fn refresh(policy, stored: &ResponseHeader, raw_304: &ResponseHeader, now) -> Option<Admitted>`: the decision for a 304 in revalidation mode. `None` means the entry is dropped. Otherwise the new lifetime is judged from the stored head with the 304's own `Date` (or `now`) and `Age`, never from the stored `Date`, without the framing rules a stored head cannot meet.
 
 The rules follow spec section 7.2 in their listed order: status 200, 204, 301, 308 (404 and 410 only with `negative_max_seconds` above 0); `Set-Cookie`, `no-store`, `private`; lifetime from `s-maxage`, `max-age` (an invalid value is zero), `Expires` minus `Date`, or the policy's default, capped at `ttl.max_seconds`; initial age from `Age` and `Date`; `Vary` only on keyed headers (and never `*`); `Access-Control-Allow-Origin` only `*` or on a route that binds `cors`; framing (`Content-Length` or chunked, never both, never ambiguous); `Content-Range`, event streams; size limits; at most 128 headers.
 
@@ -4533,6 +4810,37 @@ pub(crate) fn refuses_refresh(raw: &ResponseHeader, stored: &ResponseHeader) -> 
         names
     };
     raw.headers.contains_key("vary") && names(raw) != names(stored)
+}
+
+/// What an upstream 304 does to the entry it validated: `Some` with the new
+/// lifetime when the entry is refreshed, `None` when it must be dropped.
+/// `stored` is the stored head with the few headers Pingora merges from the
+/// 304; `raw_304` is the 304 as the upstream sent it. Freshness comes from
+/// the 304's own `Date`, `Age`, `Cache-Control` and `Expires` when it has
+/// them, else from the stored `Cache-Control` with the clock set to `now`, so
+/// the stored `Date` never shortens or extends it.
+pub(crate) fn refresh(
+    policy: &CompiledCache,
+    stored: &ResponseHeader,
+    raw_304: &ResponseHeader,
+    now: SystemTime,
+) -> Option<Admitted> {
+    if refuses_refresh(raw_304, stored) {
+        return None;
+    }
+    let mut judged = stored.clone();
+    judged.remove_header("age");
+    judged.remove_header("date");
+    let date = raw_304
+        .headers
+        .get("date")
+        .and_then(|v| v.to_str().ok())
+        .map_or_else(|| httpdate::fmt_http_date(now), str::to_string);
+    judged.insert_header("date", date).ok()?;
+    if let Some(age) = raw_304.headers.get("age").cloned() {
+        let _ = judged.insert_header("age", age);
+    }
+    admit_with(policy, &judged, now, Mode::Revalidation).ok()
 }
 
 /// Applies the rules of section 7.2 in their listed order to the head the
@@ -5085,6 +5393,134 @@ mod tests {
                 .contains_key("access-control-allow-origin")
         );
     }
+
+    fn at(seconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    /// The stored head of an entry, as Pingora hands it to the revalidation.
+    fn stored(headers: &[(&str, &str)]) -> ResponseHeader {
+        let mut all = vec![("content-type", "text/plain"), ("etag", "\"v1\"")];
+        all.extend_from_slice(headers);
+        head(200, &all)
+    }
+
+    #[test]
+    fn a_304_that_sets_a_cookie_or_forbids_sharing_does_not_refresh() {
+        let mut p = policy();
+        p.default_ttl_seconds = Some(60);
+        let now = at(1_000_000);
+        let entry = stored(&[("cache-control", "max-age=60")]);
+        // A plain 304 refreshes.
+        assert!(refresh(&p, &entry, &head(304, &[("etag", "\"v1\"")]), now).is_some());
+        for (name, value) in [
+            ("set-cookie", "sid=canary-not-a-secret"),
+            ("cache-control", "private"),
+            ("cache-control", "no-store"),
+            ("cache-control", "no-cache"),
+            ("cache-control", "max-age=0"),
+            ("cache-control", "s-maxage=0"),
+            ("cache-control", "public, no-store"),
+        ] {
+            let raw = head(304, &[(name, value)]);
+            assert!(refuses_refresh(&raw, &entry), "{name}: {value}");
+            assert!(refresh(&p, &entry, &raw, now).is_none(), "{name}: {value}");
+        }
+    }
+
+    #[test]
+    fn a_304_that_names_another_vary_does_not_refresh() {
+        let mut p = policy();
+        p.vary = vec!["accept-language".into()];
+        let now = at(1_000_000);
+        let entry = stored(&[("cache-control", "max-age=60"), ("vary", "Accept-Language")]);
+        // The same set of names in another spelling or order still matches.
+        for same in ["accept-language", "Accept-Language"] {
+            let raw = head(304, &[("vary", same)]);
+            assert!(refresh(&p, &entry, &raw, now).is_some(), "{same}");
+        }
+        // A 304 that says nothing about Vary leaves it as stored.
+        assert!(refresh(&p, &entry, &head(304, &[]), now).is_some());
+        for other in ["Accept-Language, Cookie", "Accept-Encoding", "*"] {
+            let raw = head(304, &[("vary", other)]);
+            assert!(refresh(&p, &entry, &raw, now).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_304s_own_date_and_expires_decide_the_new_lifetime_not_the_stored_date() {
+        let p = policy();
+        let now = at(1_000_000);
+        // The entry was stored 500 s ago; Pingora merged the 304's Expires
+        // (now + 100 s) into it. Read against the stored Date the entry would
+        // look 500 s old, and be dropped.
+        let old = httpdate::fmt_http_date(now - Duration::from_secs(500));
+        let expires = httpdate::fmt_http_date(now + Duration::from_secs(100));
+        let entry = stored(&[("date", old.as_str()), ("expires", expires.as_str())]);
+        let fresh = httpdate::fmt_http_date(now);
+        let raw = head(
+            304,
+            &[("date", fresh.as_str()), ("expires", expires.as_str())],
+        );
+        let admitted = refresh(&p, &entry, &raw, now).expect("refreshed");
+        assert_eq!(admitted.fresh_for.as_secs(), 100);
+        assert_eq!(admitted.initial_age, Duration::ZERO);
+        // A 304 with no Date is dated now; the stored Date is still ignored.
+        let raw = head(304, &[("expires", expires.as_str())]);
+        assert_eq!(
+            refresh(&p, &entry, &raw, now).unwrap().fresh_for.as_secs(),
+            100
+        );
+        // The 304's Age counts against the lifetime.
+        let raw = head(304, &[("date", fresh.as_str()), ("age", "30")]);
+        let aged = refresh(&p, &entry, &raw, now).unwrap();
+        assert_eq!(aged.initial_age.as_secs(), 30);
+        assert_eq!(aged.fresh_for.as_secs(), 70);
+        // The stored lifetime is capped like any other.
+        let long = httpdate::fmt_http_date(now + Duration::from_secs(5_000));
+        let entry = stored(&[("expires", long.as_str())]);
+        let raw = head(304, &[("date", fresh.as_str())]);
+        assert_eq!(
+            refresh(&p, &entry, &raw, now).unwrap().fresh_for.as_secs(),
+            300
+        );
+    }
+
+    #[test]
+    fn a_304_that_leaves_nothing_fresh_drops_the_entry() {
+        let p = policy();
+        let now = at(1_000_000);
+        // No freshness information at all and no default: nothing to keep.
+        assert!(refresh(&p, &stored(&[]), &head(304, &[]), now).is_none());
+        // Already older than its lifetime when the 304 arrives.
+        let entry = stored(&[("cache-control", "max-age=60")]);
+        let raw = head(304, &[("age", "100")]);
+        assert!(refresh(&p, &entry, &raw, now).is_none());
+    }
+
+    #[test]
+    fn a_revalidation_skips_the_framing_rules_a_stored_head_cannot_meet() {
+        let p = policy();
+        let now = at(1_000_000);
+        // A stored head has lost `content-length`; a fresh response without
+        // one is refused as unframed, a revalidation is not.
+        let h = head(200, &[("cache-control", "max-age=60")]);
+        assert_eq!(admit(&p, &h, now), Err(NotStored::Unframed));
+        assert!(admit_with(&p, &h, now, Mode::Revalidation).is_ok());
+        // The sharing and freshness rules still apply in both modes.
+        for (name, value, reason) in [
+            ("set-cookie", "a=b", NotStored::SetCookie),
+            ("cache-control", "private, max-age=60", NotStored::Private),
+            ("cache-control", "no-store", NotStored::NoStore),
+        ] {
+            let h = head(200, &[("cache-control", "max-age=60"), (name, value)]);
+            assert_eq!(
+                admit_with(&p, &h, now, Mode::Revalidation),
+                Err(reason),
+                "{name}"
+            );
+        }
+    }
 }
 ````
 
@@ -5107,6 +5543,7 @@ Mutation check (store `private` responses). In `crates/gateway-runtime/src/cache
 with
 
 ````rust
+
 ````
 
 then run `cargo test --locked -p gateway-runtime --lib cache::admission`. Expected: the run fails, and the failing tests include `cache::admission::tests::directives_that_forbid_sharing_win_over_any_ttl`. Revert the edit before going on.
@@ -5125,6 +5562,50 @@ with
 
 then run `cargo test --locked -p gateway-runtime --lib cache::admission`. Expected: the run fails, and the failing tests include `cache::admission::tests::directives_that_forbid_sharing_win_over_any_ttl`. Revert the edit before going on.
 
+Mutation check (refresh an entry with a 304 that sets a cookie, forbids sharing or names another `Vary`). In `crates/gateway-runtime/src/cache/admission.rs` replace
+
+````rust
+    if refuses_refresh(raw_304, stored) {
+        return None;
+    }
+````
+
+with
+
+````rust
+
+````
+
+then run `cargo test --locked -p gateway-runtime --lib cache::admission`. Expected: the run fails, and the failing tests include `cache::admission::tests::a_304_that_sets_a_cookie_or_forbids_sharing_does_not_refresh`, `cache::admission::tests::a_304_that_names_another_vary_does_not_refresh`. Revert the edit before going on.
+
+Mutation check (judge the new lifetime against the stored `Date` instead of the 304's). In `crates/gateway-runtime/src/cache/admission.rs` replace
+
+````rust
+    judged.insert_header("date", date).ok()?;
+````
+
+with
+
+````rust
+
+````
+
+then run `cargo test --locked -p gateway-runtime --lib cache::admission`. Expected: the run fails, and the failing tests include `cache::admission::tests::a_304s_own_date_and_expires_decide_the_new_lifetime_not_the_stored_date`. Revert the edit before going on.
+
+Mutation check (apply the framing rules to a stored head on revalidation, so a 304 could never refresh anything). In `crates/gateway-runtime/src/cache/admission.rs` replace
+
+````rust
+    admit_with(policy, &judged, now, Mode::Revalidation).ok()
+````
+
+with
+
+````rust
+    admit_with(policy, &judged, now, Mode::Fresh).ok()
+````
+
+then run `cargo test --locked -p gateway-runtime --lib cache::admission`. Expected: the run fails, and the failing tests include `cache::admission::tests::a_304s_own_date_and_expires_decide_the_new_lifetime_not_the_stored_date`, `cache::admission::tests::a_304_that_sets_a_cookie_or_forbids_sharing_does_not_refresh`, `cache::admission::tests::a_304_that_names_another_vary_does_not_refresh`. Revert the edit before going on.
+
 Commit:
 
 ````bash
@@ -5135,7 +5616,7 @@ git commit -m "feat(runtime): decide which responses the response cache may stor
 
 ### Task 10: The store: strict bounds, fills, hits and sweeps
 
-**Files:** `crates/gateway-runtime/src/cache/store.rs` (new), `crates/gateway-runtime/src/cache/mod.rs`.
+**Files:** `crates/gateway-runtime/src/cache/store.rs` (new), `crates/gateway-runtime/src/cache/mod.rs`, `crates/gateway-config/src/response_cache.rs` (the overhead constant).
 
 **Interfaces.** Consumes: `key::verifier`, `NotStored`, Pingora's `Storage`, `HandleHit`, `HandleMiss`, `CacheKey`, `CacheMeta`. Produces:
 
@@ -5146,6 +5627,8 @@ git commit -m "feat(runtime): decide which responses the response cache may stor
 - `pub(crate) struct RouteState { fingerprint, epoch, ... }` with `epoch`, `set_max_bytes`, `bytes`, `entries`, `retire`, `is_retired`.
 
 Behaviour the tests pin: totals never pass the limits at any sampling (eviction happens inside the commit section, before insertion); an entry larger than the store is refused; a commit made after a flush is refused (`flushed`); an incomplete body is never stored; the fill budget is charged by capacity and returned; entries that were hit survive entries nobody asked for; a route's `max_bytes` evicts that route's own oldest entries first; a lowered limit converges in chunks of 256; zero-copy hits.
+
+**The per-entry overhead is measured here (A9).** The store charges an entry `serialised head + body buffer capacity + overhead`. The tests install a counting allocator for the test binary (per thread, switched on only inside a measurement), fill 200 to 500 entries, and compare the bytes the store accounts for them with the heap bytes the thread holds because of them. Three tests state the rule: `test_entry_cost_matches_counting_allocator` (one chunk, and a body that arrives without a length), `test_many_small_chunks_are_accounted` (1-byte and 3-byte chunks, with the buffer charged by capacity and reserved once) and `test_slice_of_large_buffer_is_copied` (a piece that is a slice of a larger buffer is copied, so the stored body does not keep the larger buffer alive). Each requires: accounted size at least the measured heap, at most 10 % above it, and `ENTRY_OVERHEAD_BYTES` at least the measured overhead of an entry beyond its body and head. The constant of Task 3 is the first estimate, 512; the tests fail with it because it over-accounts by 14 to 58 %. The rule for the value: the largest measured overhead plus about 64 bytes of headroom (the map and the ring grow in steps), rounded up to a multiple of 32. The measurement printed 239 to 252 bytes; the constant becomes 320. Run it again after a change of Rust, Pingora or the allocator, and again on the Linux CI host; the tests, not this number, are the rule.
 
 Change `crates/gateway-runtime/src/cache/mod.rs` (apply with `git apply`):
 
@@ -5215,8 +5698,9 @@ pub(crate) struct Limits {
     pub max_total_bytes: u64,
     pub max_entries: u64,
     pub max_fill_bytes: u64,
-    /// What an entry costs besides its head and body (the key, the map slot,
-    /// the metadata): the plan measures it and keeps 512 until it has.
+    /// What an entry costs besides its head and body (the entry, the map and
+    /// ring slots, the allocator's bookkeeping): `ENTRY_OVERHEAD_BYTES`, which
+    /// the accounting tests keep within 10 % of the measured heap use.
     pub entry_overhead: u64,
 }
 
@@ -6105,6 +6589,8 @@ mod tests {
     use pingora::cache::trace::Span;
     use pingora::http::ResponseHeader;
 
+    use gateway_config::ENTRY_OVERHEAD_BYTES;
+
     use super::super::key::{KeyParts, frame};
     use super::*;
 
@@ -6576,6 +7062,219 @@ mod tests {
         );
     }
 
+    // ---- accounting against the real heap (design criterion A9) ------------
+
+    /// Counts the live heap bytes of the calling thread, so tests running side
+    /// by side do not see each other's allocations. The accounting tests fill
+    /// and measure on one thread.
+    struct CountingAllocator;
+
+    thread_local! {
+        static LIVE: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    }
+
+    fn live() -> i64 {
+        LIVE.try_with(std::cell::Cell::get).unwrap_or(0)
+    }
+
+    fn adjust(delta: i64) {
+        let _ = LIVE.try_with(|live| live.set(live.get() + delta));
+    }
+
+    // SAFETY: every call is forwarded unchanged to the system allocator; only
+    // a thread-local counter is updated around it.
+    unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            let ptr = unsafe { std::alloc::System.alloc(layout) };
+            if !ptr.is_null() {
+                adjust(layout.size() as i64);
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe { std::alloc::System.dealloc(ptr, layout) };
+            adjust(-(layout.size() as i64));
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new: usize) -> *mut u8 {
+            let moved = unsafe { std::alloc::System.realloc(ptr, layout, new) };
+            if !moved.is_null() {
+                adjust(new as i64 - layout.size() as i64);
+            }
+            moved
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: CountingAllocator = CountingAllocator;
+
+    /// What `count` fills of `body` bytes cost: the bytes the store accounts
+    /// for them, the heap bytes the thread holds because of them, and the
+    /// serialised head each entry carries.
+    struct Measured {
+        count: i64,
+        body: i64,
+        accounted: i64,
+        heap: i64,
+        head: i64,
+    }
+
+    impl Measured {
+        /// The heap an entry holds besides its body and head.
+        fn overhead(&self) -> i64 {
+            self.heap / self.count - self.body - self.head
+        }
+
+        fn check(&self, what: &str) {
+            eprintln!(
+                "{what}: accounted {} bytes, heap {} bytes per entry (overhead {}, constant {ENTRY_OVERHEAD_BYTES})",
+                self.accounted / self.count,
+                self.heap / self.count,
+                self.overhead()
+            );
+            assert!(
+                self.accounted >= self.heap,
+                "{what}: the store accounts {} bytes for {} bytes of heap",
+                self.accounted,
+                self.heap
+            );
+            assert!(
+                self.accounted * 100 <= self.heap * 110,
+                "{what}: the store accounts {} bytes for {} bytes of heap, more than 10 % above",
+                self.accounted,
+                self.heap
+            );
+            assert!(
+                self.overhead() <= ENTRY_OVERHEAD_BYTES as i64,
+                "{what}: an entry holds {} bytes beyond its body and head, more than ENTRY_OVERHEAD_BYTES",
+                self.overhead()
+            );
+        }
+    }
+
+    /// How a body arrives.
+    #[derive(Clone, Copy)]
+    struct Arrival {
+        /// Bytes per piece.
+        chunk: usize,
+        /// Each piece is a slice of a larger buffer.
+        slice: bool,
+        /// The response had a `Content-Length`.
+        known_length: bool,
+    }
+
+    fn whole(chunk: usize) -> Arrival {
+        Arrival {
+            chunk,
+            slice: false,
+            known_length: true,
+        }
+    }
+
+    /// Fills `count` entries of `body` bytes, the body arriving as `arrival` says.
+    fn measure(count: usize, body: usize, arrival: Arrival) -> Measured {
+        let Arrival {
+            chunk,
+            slice,
+            known_length,
+        } = arrival;
+        let store = leak(Limits {
+            entry_overhead: ENTRY_OVERHEAD_BYTES,
+            ..limits(1 << 30, 1_000_000)
+        });
+        let route = store.new_route([1; 16], None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let big = vec![7u8; chunk + 4096];
+        let fill_one = |target: String| {
+            let (store, route, big) = (store, &route, &big);
+            async move {
+                let account = FillAccount::new(store, 1 << 20);
+                account.expect_length(known_length.then_some(body as u64));
+                let key = fill_key(store, route, &target, &account);
+                let mut miss = store
+                    .get_miss_handler(&key, &meta(60), &span())
+                    .await
+                    .unwrap();
+                let mut sent = 0;
+                while sent < body {
+                    let n = chunk.min(body - sent);
+                    account.charge(n).unwrap();
+                    let piece = if slice {
+                        Bytes::from(big.clone()).slice(100..100 + n)
+                    } else {
+                        Bytes::copy_from_slice(&big[..n])
+                    };
+                    sent += n;
+                    miss.write_body(piece, sent == body).await.unwrap();
+                }
+                miss.finish().await.unwrap();
+            }
+        };
+        // One fill first, so what the process sets up once is not charged to the entries.
+        runtime.block_on(fill_one("/warm-up".to_string()));
+        let (bytes_before, heap_before) = (store.bytes() as i64, live());
+        runtime.block_on(async {
+            for i in 0..count {
+                fill_one(format!("/entry/{i:08}")).await;
+            }
+        });
+        let (internal, header) = meta(60).serialize().unwrap();
+        Measured {
+            count: count as i64,
+            body: body as i64,
+            accounted: store.bytes() as i64 - bytes_before,
+            heap: live() - heap_before,
+            head: (internal.len() + header.len()) as i64,
+        }
+    }
+
+    /// The accounted size of an entry is within 10 % of what it holds on the
+    /// heap, and never below it. Bodies of 1 KiB and more: a smaller entry is
+    /// over-counted, which only makes the bound safer.
+    #[test]
+    fn test_entry_cost_matches_counting_allocator() {
+        for body in [1_000, 20_000] {
+            measure(500, body, whole(body)).check(&format!("one chunk of {body}"));
+        }
+        // No Content-Length: the buffer grows by doubling and is trimmed at commit.
+        let streamed = Arrival {
+            chunk: 700,
+            slice: false,
+            known_length: false,
+        };
+        measure(500, 5_000, streamed).check("streamed, 5,000 bytes");
+    }
+
+    #[test]
+    fn test_many_small_chunks_are_accounted() {
+        // One byte at a time: the buffer is charged by capacity and reserved
+        // once, so a body that arrives in many pieces holds no more.
+        measure(500, 1_000, whole(1)).check("1,000 chunks of 1 byte");
+        measure(500, 4_000, whole(3)).check("1,334 chunks of 3 bytes");
+        let streamed = Arrival {
+            chunk: 1,
+            slice: false,
+            known_length: false,
+        };
+        measure(300, 1_000, streamed).check("streamed, 1,000 chunks of 1 byte");
+    }
+
+    #[test]
+    fn test_slice_of_large_buffer_is_copied() {
+        // The stored body is a copy; it does not keep the larger buffer the
+        // upstream's piece was sliced from.
+        let sliced = |chunk| Arrival {
+            chunk,
+            slice: true,
+            known_length: true,
+        };
+        measure(500, 1_000, sliced(100)).check("slices of a larger buffer, 100 bytes");
+        measure(200, 20_000, sliced(20_000)).check("slices of a larger buffer, 20,000 bytes");
+    }
+
     #[test]
     fn concurrent_fills_lookups_and_flushes_keep_the_totals_within_the_limits() {
         let store = leak(limits(30_000, 20));
@@ -6642,7 +7341,60 @@ Run:
 cargo test --locked -p gateway-runtime --lib cache::store
 ````
 
-Expected: `test result: ok.` and `cache::store::tests::totals_never_pass_the_limits_whatever_is_committed ... ok`
+Expected: the command fails with `test_entry_cost_matches_counting_allocator`.
+
+The three accounting tests fail because the constant of Task 3 is still 512. Read the measurement:
+
+Run:
+
+````bash
+cargo test --locked -p gateway-runtime --lib cache::store::tests::test_entry_cost -- --nocapture 2>&1 | grep -E 'overhead [0-9]+'
+````
+
+Expected: `constant 512`
+
+The overhead the lines print is about 250 bytes for every size. Set the constant to 320:
+
+Change `crates/gateway-config/src/response_cache.rs` (apply with `git apply`):
+
+````bash
+git apply --whitespace=nowarn <<'PATCH'
+--- a/crates/gateway-config/src/response_cache.rs
++++ b/crates/gateway-config/src/response_cache.rs
+@@ -14,9 +14,12 @@
+ pub const DEFAULT_MAX_TTL_SECONDS: u64 = 300;
+ pub const DEFAULT_MAX_BODY_BYTES: u64 = 1_048_576;
+ pub const DEFAULT_MAX_HEAD_BYTES: u64 = 16_384;
+-/// What an entry costs besides its body and head until the store measures it
+-/// (the key, the map slot, the metadata and the buffer's bookkeeping).
+-pub const ENTRY_OVERHEAD_BYTES: u64 = 512;
++/// What an entry costs besides its body and head: the entry itself, its slot
++/// in the map and in the eviction ring, and the allocator's bookkeeping. The
++/// store tests measure it with a counting allocator (about 250 bytes) and fail
++/// when this is below the measured value or more than 10 % above an entry's
++/// real size; the rest is headroom for the map and the ring growing.
++pub const ENTRY_OVERHEAD_BYTES: u64 = 320;
+ 
+ /// `spec.response_cache_store` with every default resolved.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+PATCH
+````
+
+Run:
+
+````bash
+cargo test --locked -p gateway-runtime --lib cache::store
+````
+
+Expected: `test result: ok.` and `cache::store::tests::totals_never_pass_the_limits_whatever_is_committed ... ok` and `cache::store::tests::test_slice_of_large_buffer_is_copied ... ok`
+
+Run:
+
+````bash
+cargo test --locked -p gateway-config
+````
+
+Expected: `test result: ok.`
 
 Mutation check (commit a fill that started before a flush). In `crates/gateway-runtime/src/cache/store.rs` replace
 
@@ -6655,6 +7407,7 @@ Mutation check (commit a fill that started before a flush). In `crates/gateway-r
 with
 
 ````rust
+
 ````
 
 then run `cargo test --locked -p gateway-runtime --lib cache::store`. Expected: the run fails, and the failing tests include `cache::store::tests::a_fill_that_started_before_a_flush_is_refused_at_commit`. Revert the edit before going on.
@@ -6697,6 +7450,7 @@ Mutation check (ignore a route's share). In `crates/gateway-runtime/src/cache/st
 with
 
 ````rust
+
 ````
 
 then run `cargo test --locked -p gateway-runtime --lib cache::store`. Expected: the run fails, and the failing tests include `cache::store::tests::a_route_share_evicts_the_routes_own_oldest_first`. Revert the edit before going on.
@@ -6715,13 +7469,28 @@ with
 
 then run `cargo test --locked -p gateway-runtime --lib cache::store`. Expected: the run fails, and the failing tests include `cache::store::tests::entries_that_were_hit_outlive_entries_nobody_asked_for`. Revert the edit before going on.
 
+Mutation check (charge no per-entry overhead, so the accounted size is below the heap). In `crates/gateway-runtime/src/cache/store.rs` replace
+
+````rust
+        let overhead = self.store.overhead.load(Ordering::Acquire);
+````
+
+with
+
+````rust
+        let overhead = 0u64;
+````
+
+then run `cargo test --locked -p gateway-runtime --lib cache::store`. Expected: the run fails, and the failing tests include `cache::store::tests::test_entry_cost_matches_counting_allocator`, `cache::store::tests::test_many_small_chunks_are_accounted`, `cache::store::tests::test_slice_of_large_buffer_is_copied`. Revert the edit before going on.
+
 Run the store tests five times; the concurrent test samples the totals from another thread and must pass every time.
 
 Commit:
 
 ````bash
 git add crates/gateway-runtime/src/cache/store.rs \
-  crates/gateway-runtime/src/cache/mod.rs
+  crates/gateway-runtime/src/cache/mod.rs \
+  crates/gateway-config/src/response_cache.rs
 git commit -m "feat(runtime): add the response cache store with strict byte and entry bounds"
 ````
 
@@ -7201,7 +7970,7 @@ git commit -m "feat(telemetry): add the response cache fields and metric familie
 
 - `pub(crate) struct CacheRuntime { store: &'static ResponseCacheStore, predictor: &'static (dyn CacheablePredictor + Sync) }` with `lock(&self) -> (&'static CacheKeyLockImpl, Duration)` and `apply(&self, &CompiledCacheStore)`; `runtime() -> Option<&'static CacheRuntime>`; `runtime_for(&CompiledCacheStore) -> &'static CacheRuntime` (creates the runtime on first use and never frees it, P4).
 - `pub(crate) struct RouteCache { policy: Arc<CompiledCache>, handle: Arc<RouteHandle> }`; `RouteHandle { state: Arc<RouteState> }` whose `Drop` retires the state and requests a sweep.
-- `pub(crate) fn prepare_routes(config: &CompiledConfig, previous: Option<&[Option<RouteCache>]>) -> Vec<Option<RouteCache>>`: a route whose fingerprint equals the one of the same route in `previous` keeps its state, its entries and its flush epoch. Preparing touches nothing in the store, so a rejected reload changes nothing.
+- `pub(crate) fn prepare_routes(config: &CompiledConfig, previous: Option<&[Option<RouteCache>]>) -> Vec<Option<RouteCache>>`: a route whose fingerprint equals the one of a route in `previous` (found by fingerprint, which starts with the route id, not by position) keeps its state, its entries and its flush epoch. Preparing changes no entry, so a rejected reload leaves every entry alone; it does create the process-wide runtime (store, lock and predictor, P4) the first time a document with a cache is prepared, so a rejected first document leaves an idle runtime sized from its limits, and the predictor is not resized later.
 - `pub(crate) fn publish(config, routes)`: applies the limits and route shares of a generation that is being published, and flushes the store when no route uses it (removing the store or the last policy empties it; it stays allocated and dormant).
 - `pub(crate) fn fingerprint(config, route, policy) -> [u8; 16]`: route id; each backend's id, protocol, `tls` block and `ca_file` path and endpoint addresses as written; the route's `filters`; whether the route binds `cors`; every policy field except `max_bytes`; the partition. It leaves out weights, health, listeners, hostnames, other policies, `ip_access`, the content of the `cors` policy and rate limits.
 - `Snapshot.cache: Vec<Option<RouteCache>>` and `Snapshot::cache(&self, index) -> Option<&RouteCache>`; `SnapshotStore::new_shared` and `publish_shared` call `publish`.
@@ -7368,14 +8137,17 @@ pub(crate) fn prepare_routes(
     config
         .routes
         .iter()
-        .enumerate()
-        .map(|(index, route)| {
+        .map(|route| {
             let policy = route.cache.as_ref()?;
             let fingerprint = fingerprint(config, route, policy);
+            // The fingerprint starts with the route id, so a route is found by
+            // what it is, not by its position: a route inserted before it
+            // leaves its entries alone.
             let kept = previous
-                .and_then(|routes| routes.get(index))
-                .and_then(Option::as_ref)
-                .filter(|old| {
+                .into_iter()
+                .flatten()
+                .flatten()
+                .find(|old| {
                     old.handle.state.fingerprint == fingerprint && !old.handle.state.is_retired()
                 })
                 .map(|old| Arc::clone(&old.handle));
@@ -7649,6 +8421,28 @@ mod tests {
     }
 
     #[test]
+    fn a_route_inserted_before_a_cached_route_leaves_its_state_alone() {
+        let first_config = compile(&base());
+        let first = prepare_routes(&first_config, None);
+        let mut doc = base();
+        let mut other = doc["spec"]["routes"][0].clone();
+        other["id"] = json!("first-route");
+        other["hostnames"] = json!(["other.localhost"]);
+        other["policy_ids"] = json!([]);
+        doc["spec"]["routes"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, other);
+        let config = compile(&doc);
+        let next = prepare_routes(&config, Some(&first));
+        assert!(next[0].is_none());
+        assert!(Arc::ptr_eq(
+            &first[0].as_ref().unwrap().handle,
+            &next[1].as_ref().unwrap().handle
+        ));
+    }
+
+    #[test]
     fn the_last_holder_of_a_route_retires_it_and_asks_for_a_sweep() {
         let config = compile(&base());
         let routes = prepare_routes(&config, None);
@@ -7784,7 +8578,7 @@ Run:
 cargo test --locked -p gateway-runtime --lib cache::route
 ````
 
-Expected: `test result: ok. 6 passed` and `binding_cors_changes_the_fingerprint ... ok`
+Expected: `test result: ok. 7 passed` and `binding_cors_changes_the_fingerprint ... ok` and `a_route_inserted_before_a_cached_route_leaves_its_state_alone ... ok`
 
 Mutation check (leave the `cors` binding out of the fingerprint). In `crates/gateway-runtime/src/cache/route.rs` replace
 
@@ -7795,6 +8589,7 @@ Mutation check (leave the `cors` binding out of the fingerprint). In `crates/gat
 with
 
 ````rust
+
 ````
 
 then run `cargo test --locked -p gateway-runtime --lib cache::route`. Expected: the run fails, and the failing tests include `cache::route::tests::binding_cors_changes_the_fingerprint`. Revert the edit before going on.
