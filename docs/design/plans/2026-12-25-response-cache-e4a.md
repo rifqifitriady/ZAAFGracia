@@ -89,21 +89,21 @@ The owner said the spec's recommendations are working choices to be asked again 
 | P16 | **(ask)** The admin socket parser accepts a request body on one path, `POST /v1/cache/flush`, up to 256 bytes (413 above); every other path still refuses a body with `body_not_allowed`, and `Transfer-Encoding` is refused everywhere. | Security surface: until now the admin parser read a head only. The flush needs an optional `route_id`. The socket is local and owner-only, but this is the first body it parses. |
 | P17 | **(ask)** `x-request-id`, `traceparent`, `tracestate` and `baggage` are on the allow-list: they are forwarded upstream and are not part of the key (D7, spec section 9). | Compatibility and residual risk: a request without them would never reuse an entry. An upstream that renders one of them into a cacheable body stores the first caller's identifier and serves it to others; the cache cannot detect that. The operator can list the header in `bypass_request_headers`. |
 
-### Owner decisions still open
+### Owner decisions
 
-These lines are not decided by this plan. The text and the tests of the tasks follow the stated default until the owner answers; a different answer changes the named task.
+The owner accepted the four decisions below on 2026-12-27; the text and tests of the tasks follow them. P16 and P17 are working choices that stay open until the owner confirms them; a different answer changes the named task.
 
-OWNER DECISION PENDING: P11/D20. Cache-enabled requests go upstream without `x-forwarded-for` (and without `Origin` on routes that bind `cors`). Default in this plan: as stated in P11 (Task 8, Task 13, Task 18).
+Decided by the owner on 2026-12-27: P11/D20. Cache-enabled requests go upstream without `x-forwarded-for` (and without `Origin` on routes that bind `cors`). Default in this plan: as stated in P11 (Task 8, Task 13, Task 18).
 
-OWNER DECISION PENDING: P12/D7. The request header allow-list is closed: an unknown header bypasses the cache. Default in this plan: as stated in P12 (Task 8).
+Decided by the owner on 2026-12-27: P12/D7. The request header allow-list is closed: an unknown header bypasses the cache. Default in this plan: as stated in P12 (Task 8).
 
-OWNER DECISION PENDING: P13/D21. E4a ships the public cache only; `partition` other than `none` is refused with `CAPABILITY_UNAVAILABLE`, and identity partitions are E4b. Default in this plan: as stated in P13 (Task 14).
+Decided by the owner on 2026-12-27: P13/D21. E4a ships the public cache only; `partition` other than `none` is refused with `CAPABILITY_UNAVAILABLE`, and identity partitions are E4b. Default in this plan: as stated in P13 (Task 14).
 
-OWNER DECISION PENDING: A10/A11/D17. The spec's "at most 3 upstream requests per herd" does not hold on Pingora 0.9.1. This plan replaces it with a time bound: waiters can wait about 3 x `fill_timeout_ms`, and the upstream load a herd can cause is bounded by `limits.max_in_flight`, not by a count of three. Reproduced in Task 2 (V8): with a 600 ms lock age and an upstream that took 1.5 s, 12 clients caused 12 upstream requests. Default in this plan: the time bound, as worded in "Spec conflicts and open points", item 1.
+Decided by the owner on 2026-12-27: A10/A11/D17. The spec's "at most 3 upstream requests per herd" does not hold on Pingora 0.9.1. This plan replaces it with a time bound: waiters can wait about 3 x `fill_timeout_ms`, and the upstream load a herd can cause is bounded by `limits.max_in_flight`, not by a count of three. Reproduced in Task 2 (V8): with a 600 ms lock age and an upstream that took 1.5 s, 12 clients caused 12 upstream requests. Default in this plan: the time bound, as worded in "Spec conflicts and open points", item 1.
 
-OWNER DECISION PENDING: P16 (the admin body on one path).
+Open working choice: P16 (the admin body on one path).
 
-OWNER DECISION PENDING: P17 (the correlation identifiers left out of the key).
+Open working choice: P17 (the correlation identifiers left out of the key).
 
 The metric reason sets stay smaller than spec section 10.1 (P5).
 
@@ -13137,7 +13137,7 @@ Before release, with the owner: the answers to the rows marked **(ask)** in "Dec
 
 1. **A10, A11 and D17 claim bounds the code cannot give.** After the lock age timeout Pingora lets waiters recompete at most twice and then sends each uncached to the upstream (Task 2, V8): a herd is not "capped at three fills" and the upstream can see up to one request per waiting client, never more than without the cache and always bounded by `limits.max_in_flight`. When the first fill is fast, a herd makes one upstream request (tested with 30 clients). The honest criterion is time and held bytes, not a count: a waiter can wait about 3 x `fill_timeout_ms` (`wait_timeout`), the upstream load a herd can cause is bounded by `limits.max_in_flight`, waiters are released together on an oversize or over-budget fill (V3), `gatewayd_cache_fill_bytes` returns to 0, and nothing is stored. Reproduced in Task 2 (V8): with a lock age of 600 ms and an upstream that took 1.5 s, 12 clients caused 12 upstream requests. The plan tests the time and byte bounds.
 
-   OWNER DECISION PENDING: A10/A11/D17. The owner has not accepted the corrected wording (availability and performance); the spec text and this plan differ until the owner decides.
+   Decided by the owner on 2026-12-27: A10/A11/D17. The owner accepted the corrected wording (availability and performance); the spec text is updated to match in the commit that builds this task.
 2. **Pingora's documentation of `mark_cacheable` is inverted** (its return value is the opposite of what the comment says); Task 2 pins the real behaviour.
 3. **Metric reason sets differ from spec section 10.1** (P5): fewer eviction reasons and derived lock-wait outcomes. **(ask)** only if the owner wants the longer lists; they need Pingora to report what it does not report today.
 4. **The last `NOT_ENFORCED` row of spec section 5.3 does not exist** (V12): the request header modifier cannot copy a request value.
