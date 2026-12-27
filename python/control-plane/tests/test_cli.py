@@ -128,7 +128,7 @@ def test_a_malformed_dsn_is_a_config_error_not_a_crash(config_for: Any, capsys: 
 
 def test_help_exits_0(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["--help"]) == 0
-    assert "{serve,migrate,distributor}" in capsys.readouterr().out
+    assert "{serve,migrate,distributor,rewrap-secrets}" in capsys.readouterr().out
 
 
 def test_serve_starts_uvicorn_with_the_config(database: str, config_for: Any, monkeypatch: pytest.MonkeyPatch) -> None:

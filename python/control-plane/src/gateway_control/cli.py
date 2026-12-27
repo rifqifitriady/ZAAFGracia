@@ -1,5 +1,5 @@
 """`gateway-control serve --config FILE`, `gateway-control migrate --config FILE [--check]` and
-`gateway-control distributor --config FILE` (C2).
+`gateway-control distributor --config FILE` (C2), and `gateway-control rewrap-secrets --config FILE [--dry-run]` (E2a).
 
 Exit codes mirror gatewayd: 0 ok, 1 `--check` found pending migrations, 2 invalid config or
 arguments, 3 database unreachable within 10 s, any other database error, a changed or unknown
@@ -18,6 +18,8 @@ from pathlib import Path
 import psycopg
 
 from gateway_control.logs import library_logs_as_json
+from gateway_control.secret_keys import FileKeyWrap
+from gateway_control.secret_rewrap import rewrap_all
 from gateway_control.settings import ConfigError, Settings, check_distributor_files, load_keks, load_settings
 from gateway_control.store.migrate import MigrationError, load_migrations, migrate, pending
 
@@ -46,6 +48,9 @@ def _parser() -> argparse.ArgumentParser:
     migrate_cmd.add_argument("--check", action="store_true", help="exit 1 if migrations are pending; change nothing")
     distributor = commands.add_parser("distributor", help="distribute snapshots to managed nodes over mTLS gRPC")
     distributor.add_argument("--config", required=True, type=Path)
+    rewrap = commands.add_parser("rewrap-secrets", help="wrap the data keys of stored secrets again under the active key-encryption key")
+    rewrap.add_argument("--config", required=True, type=Path)
+    rewrap.add_argument("--dry-run", action="store_true", help="count what would change; change nothing")
     return parser
 
 
@@ -180,6 +185,42 @@ def run_distributor(settings: Settings) -> int:
     return EXIT_OK
 
 
+def run_rewrap(settings: Settings, *, dry_run: bool) -> int:
+    """Exit 2 without a `secrets` section or with an unusable key file, the database exit codes of the
+    other commands, and 1 when some version could not be moved (a key it names is not configured).
+
+    A running `serve` or `distributor` keeps the keys it started with and its cached ciphertext, so it
+    needs no change while the old key is still listed; both are restarted after the old key is removed
+    from the config (the output says so), because a process that has no old key cannot open a cached
+    value that is still wrapped under it."""
+    if settings.secrets is None:
+        _error("secrets: the config file has no secrets section")
+        return EXIT_USAGE
+    try:
+        keks = load_keks(settings.secrets)
+    except ConfigError as error:
+        _error(str(error))
+        return EXIT_USAGE
+    status = check_schema(settings)
+    if status != EXIT_OK:
+        return status
+    try:
+        with _connect(settings) as conn:
+            result = rewrap_all(conn, FileKeyWrap(keks, settings.secrets.active), dry_run=dry_run)
+    except psycopg.OperationalError:
+        _error("database_unavailable: cannot connect to the database")
+        return EXIT_UNAVAILABLE
+    except psycopg.Error as error:
+        _database_error(error)
+        return EXIT_UNAVAILABLE
+    print(f"already under the active key: {result.current}")
+    print(f"{'would rewrap' if dry_run else 'rewrapped'}: {result.rewrapped}")
+    print(f"failed: {result.failed}")
+    if result.rewrapped and not dry_run:
+        print("restart gateway-control serve and gateway-control distributor after the old key is removed from the config")
+    return EXIT_OK if result.failed == 0 else EXIT_PENDING
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = _parser().parse_args(argv)
@@ -194,6 +235,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_migrate(settings, check=args.check)
     if args.command == "distributor":
         return run_distributor(settings)
+    if args.command == "rewrap-secrets":
+        return run_rewrap(settings, dry_run=args.dry_run)
     return run_serve(settings)
 
 
