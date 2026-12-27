@@ -87,9 +87,10 @@ async def compatibility(conn: Connection, node_id: str, missing: list[str]) -> N
     )
 
 
-async def held(conn: Connection, node_id: str, reason: str) -> None:
+async def held(conn: Connection, node_id: str, reason: str | None) -> None:
     """The distributor did not send the node's desired revision, and why (`secret_revoked`,
-    `secret_provider_missing`, `secret_unavailable` or `tls_version`, the values the column allows)."""
+    `secret_provider_missing`, `secret_unavailable` or `tls_version`, the values the column allows).
+    None clears the hold: the node is offered nothing that is held any more."""
     await conn.execute("UPDATE node_status SET held_reason = %s WHERE node_id = %s", (reason, node_id))
 
 

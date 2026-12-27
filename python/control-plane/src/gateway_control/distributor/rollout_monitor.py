@@ -159,7 +159,7 @@ class RolloutMonitor:
                     revoked = await secrets_store.revoked_among(conn, set_id, pins)
                     if not revoked:
                         self._held_logged.discard(rollout.id)
-                    if revoked:
+                    else:
                         if rollout.id not in self._held_logged:
                             if len(self._held_logged) >= 1024:
                                 self._held_logged.clear()  # a repeated line at worst; the set never grows without bound

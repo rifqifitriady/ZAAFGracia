@@ -424,6 +424,7 @@ async def _offer(d: Distributor, session: Session, snapshot: SetSnapshot, contex
     """Sends `snapshot` now (returns its apply deadline), keeps it as the waiting one, or drops it
     for an incompatible node. A snapshot not newer than one this stream already had is ignored."""
     if not session.is_new(snapshot):
+        await _release(d, session, snapshot)
         return None
     session.newest = (snapshot.epoch, snapshot.generation)
     session.reset_retry()  # a newer revision replaces a pending retry (D3)
@@ -440,6 +441,23 @@ async def _offer(d: Distributor, session: Session, snapshot: SetSnapshot, contex
     return await _send(d, session, snapshot, context)
 
 
+async def _hold(d: Distributor, session: Session, snapshot: SetSnapshot, reason: str) -> None:
+    await d.status.held(session, reason)
+    session.held = snapshot.key
+
+
+async def _release(d: Distributor, session: Session, snapshot: SetSnapshot) -> None:
+    """The offer is not newer than what this stream had, so nothing is sent. A hold written for another
+    revision is out of date when the node's desired one changed (a halted rollout puts it back on its
+    baseline, which it already runs): it is cleared unless that revision is held too."""
+    if session.held is None or session.held == snapshot.key:
+        return
+    if await _held(d, session, snapshot):
+        return
+    await d.status.held(session, None)
+    session.held = None
+
+
 async def _held(d: Distributor, session: Session, snapshot: SetSnapshot) -> bool:
     """True when `snapshot` is not to be sent for a reason about secrets: it pins a revoked version, it
     carries secrets on a stream that is not TLS 1.3, or it needs the bundle and this distributor has no
@@ -449,7 +467,7 @@ async def _held(d: Distributor, session: Session, snapshot: SetSnapshot) -> bool
     if d.secrets is None:
         if "secret_bundle" not in snapshot.required:
             return False
-        await d.status.held(session, "secret_provider_missing")
+        await _hold(d, session, snapshot, "secret_provider_missing")
         log(
             "snapshot_held",
             level="error",
@@ -462,7 +480,7 @@ async def _held(d: Distributor, session: Session, snapshot: SetSnapshot) -> bool
     if not snapshot.pins:
         return False
     if session.peer.tls_version != REQUIRED_TLS_VERSION:  # also when the version is unknown: fail closed
-        await d.status.held(session, "tls_version")
+        await _hold(d, session, snapshot, "tls_version")
         log(
             "snapshot_held",
             level="warn",
@@ -476,7 +494,7 @@ async def _held(d: Distributor, session: Session, snapshot: SetSnapshot) -> bool
         revoked = await d.secrets.revoked(conn, snapshot)
     if not revoked:
         return False
-    await d.status.held(session, "secret_revoked")
+    await _hold(d, session, snapshot, "secret_revoked")
     for pin in revoked[:20]:
         log(
             "snapshot_held",
@@ -495,22 +513,28 @@ async def _send(d: Distributor, session: Session, snapshot: SetSnapshot, context
     """Writes `snapshot` and returns its apply deadline; None when it was held back or cannot be built."""
     if await _held(d, session, snapshot):
         return None
+    failed: tuple[str, int] | None = None
     try:
         message = snapshot.message(d.secrets.open_value if d.secrets is not None else None)
     except SecretOpenError as error:
-        await d.status.held(session, "secret_unavailable")
+        failed = (error.secret_id, error.version)
+    if failed is not None:
+        # Outside the handler: while it runs, the traceback keeps the frame that built the message, and
+        # with it the values of the pins opened before the one that failed, for the whole database round trip.
+        await _hold(d, session, snapshot, "secret_unavailable")
         log(
             "secret_open_failed",
             level="error",
             node_id=session.node_id,
             set_id=session.set_id,
             snapshot_id=snapshot.snapshot_id,
-            secret_id=error.secret_id,
-            secret_version=error.version,
+            secret_id=failed[0],
+            secret_version=failed[1],
         )
         return None
     await _write(context, message)
     session.in_flight = snapshot
+    session.held = None
     await d.status.sent(session, snapshot)
     log("snapshot_sent", node_id=session.node_id, set_id=session.set_id, snapshot_id=snapshot.snapshot_id)
     return asyncio.get_running_loop().time() + sessions.APPLY_TIMEOUT_SECONDS

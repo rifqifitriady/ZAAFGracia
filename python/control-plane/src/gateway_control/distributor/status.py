@@ -55,7 +55,7 @@ class StatusWriter:
         async with self.db.connection() as conn, conn.transaction():
             await status_store.compatibility(conn, session.node_id, missing)
 
-    async def held(self, session: Session, reason: str) -> None:
+    async def held(self, session: Session, reason: str | None) -> None:
         async with self.db.connection() as conn, conn.transaction():
             await status_store.held(conn, session.node_id, reason)
 

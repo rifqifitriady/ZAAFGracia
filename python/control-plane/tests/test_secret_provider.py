@@ -3,9 +3,15 @@ digest, and the hold-back of a node from a revoked version."""
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
+import sys
 import time
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
 from conftest import RunningDistributor, example_document, execute, insert_set, publish_document, register_node, rows, seed_secret
@@ -15,7 +21,10 @@ from pki import TestCa
 
 from gateway_control.distributor import server as server_module
 from gateway_control.distributor.identity import REQUIRED_TLS_VERSION, peer_identity
+from gateway_control.distributor.plan_cache import SecretOpenError, SetSnapshot
 from gateway_control.secret_digest import secrets_sha256
+from gateway_control.secret_keys import FileKeyWrap, value_aad
+from gateway_control.store.secrets import Pin, SealedPin
 
 Start = Callable[..., RunningDistributor]
 Connect = Callable[..., FakeNode]
@@ -192,3 +201,147 @@ def test_the_node_list_shows_why_a_node_is_held(make_client: Callable[..., TestC
     execute(database, "INSERT INTO node_status (node_id, held_reason) VALUES ('edge-1', 'secret_revoked')")
     body = make_client().get(f"/api/v1/deployment-sets/{payments}/nodes", headers=token_for("root", "gc-admins")).json()
     assert [(item["node_id"], item["held_reason"]) for item in body["items"]] == [("edge-1", "secret_revoked")]
+
+
+def log_lines(capsys: pytest.CaptureFixture[str], event: str) -> list[dict[str, Any]]:
+    return [json.loads(x) for x in capsys.readouterr().err.splitlines() if f'"event":"{event}"' in x]
+
+
+def test_a_hold_is_cleared_when_the_node_is_put_back_on_a_revision_it_is_not_sent_again(
+    start: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    """A node held at a canary target is put back on its baseline when a newer rollout leaves it outside the
+    cohort (a halt does the same for a node that is not in the cohort). That offer is older than the one the
+    stream had, so nothing is sent, and the hold must not stay in `/nodes` until the node reconnects."""
+    seed_secret(database, payments, "edge-cert", b"fake-cert-pem", kind="tls_certificate")
+    seed_secret(database, payments, "edge-key", b"fake-key-pem")
+    publish_document(database, payments, plain(1))
+    publish_document(database, payments, refs(2), cohort=("edge-1",), pins=PINS)
+    execute(database, "UPDATE secret_versions SET revoked_at = now(), revoked_by = 'tester' WHERE set_id = %s AND secret_id = 'edge-key'", (payments,))
+    node = connect_node(start())
+    node.no_snapshot(1.0)
+    assert held(database) == [("secret_revoked",)]
+    publish_document(database, payments, plain(3), cohort=("another-node",))  # edge-1 is back on generation 1
+    eventually(lambda: held(database) == [(None,)])
+    node.no_snapshot(0.5)
+
+
+def test_a_hold_stays_when_the_revision_the_node_is_put_back_on_is_held_too(
+    start: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    seed_secret(database, payments, "edge-cert", b"fake-cert-pem", kind="tls_certificate")
+    seed_secret(database, payments, "edge-key", b"fake-key-pem")
+    publish_document(database, payments, refs(1), pins=PINS)
+    publish_document(database, payments, refs(2), cohort=("edge-1",), pins=PINS)
+    execute(database, "UPDATE secret_versions SET revoked_at = now(), revoked_by = 'tester' WHERE set_id = %s AND secret_id = 'edge-key'", (payments,))
+    node = connect_node(start())
+    node.no_snapshot(1.0)
+    publish_document(database, payments, plain(3), cohort=("another-node",))
+    node.no_snapshot(1.0)
+    assert held(database) == [("secret_revoked",)], "generation 1 pins the same revoked version"
+
+
+def test_a_held_snapshot_is_logged_with_ids_and_versions_only(
+    start: Start, connect_node: Connect, database: str, payments: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_secret(database, payments, "edge-cert", b"fake-cert-pem", kind="tls_certificate")
+    seed_secret(database, payments, "edge-key", b"fake-key-pem")
+    publish_document(database, payments, refs(), pins=PINS)
+    execute(database, "UPDATE secret_versions SET revoked_at = now(), revoked_by = 'tester' WHERE set_id = %s AND secret_id = 'edge-key'", (payments,))
+    capsys.readouterr()
+    connect_node(start()).no_snapshot(1.0)
+    seen = capsys.readouterr().err
+    events = [json.loads(x) for x in seen.splitlines() if '"event":"snapshot_held"' in x]
+    assert [(e["reason"], e["secret_id"], e["secret_version"], e["node_id"]) for e in events] == [("secret_revoked", "edge-key", 1, "edge-1")]
+    assert "fake-key-pem" not in seen and "fake-cert-pem" not in seen
+
+
+def test_a_snapshot_held_for_a_missing_provider_is_logged(
+    start_distributor: Callable[..., RunningDistributor], connect_node: Connect, database: str, payments: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_secret(database, payments, "edge-cert", b"fake-cert-pem", kind="tls_certificate")
+    seed_secret(database, payments, "edge-key", b"fake-key-pem")
+    publish_document(database, payments, refs(), pins=PINS)
+    capsys.readouterr()
+    connect_node(start_distributor()).no_snapshot(1.0)
+    seen = capsys.readouterr().err
+    events = [json.loads(x) for x in seen.splitlines() if '"event":"snapshot_held"' in x]
+    assert [(e["reason"], e["node_id"]) for e in events] == [("secret_provider_missing", "edge-1")]
+    assert "fake-" not in seen
+
+
+def test_a_value_that_cannot_be_opened_is_logged_with_its_id_and_version_only(
+    start: Start, connect_node: Connect, database: str, payments: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_secret(database, payments, "edge-cert", b"fake-cert-pem", kind="tls_certificate", kek=b"\x09" * 32)
+    seed_secret(database, payments, "edge-key", b"fake-key-pem", kek=b"\x09" * 32)
+    publish_document(database, payments, refs(), pins=PINS)
+    capsys.readouterr()
+    connect_node(start()).no_snapshot(1.0)
+    seen = capsys.readouterr().err
+    events = [json.loads(x) for x in seen.splitlines() if '"event":"secret_open_failed"' in x]
+    assert [(e["secret_id"], e["secret_version"], e["node_id"]) for e in events] == [("edge-cert", 1, "edge-1")]
+    assert "fake-" not in seen
+
+
+def test_a_value_whose_digest_differs_from_its_pin_is_held_and_not_sent(
+    start: Start, connect_node: Connect, database: str, payments: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The stored digest says one value and the ciphertext opens to another: the pin copies that digest, and the
+    distributor must hold the node back instead of sending bytes the node would reject."""
+    from conftest import KEK_TEST
+
+    key_wrap = FileKeyWrap({"kek-test": KEK_TEST}, "kek-test")
+    for secret_id, kind in (("edge-cert", "tls_certificate"), ("edge-key", "tls_private_key")):
+        sealed = key_wrap.seal(b"fake-" + secret_id.encode(), aad=value_aad(UUID(payments), secret_id, 1, kind))
+        execute(database, "INSERT INTO secrets (set_id, secret_id, kind, created_by) VALUES (%s, %s, %s, 'test')", (payments, secret_id, kind))
+        execute(
+            database,
+            """INSERT INTO secret_versions (set_id, secret_id, version, media_type, sha256, ciphertext, nonce, wrapped_key,
+                                            wrap_nonce, kek_id, created_by)
+               VALUES (%s, %s, 1, 'application/x-pem-file', %s, %s, %s, %s, %s, %s, 'test')""",
+            (payments, secret_id, hashlib.sha256(b"another value").digest(), sealed.ciphertext, sealed.nonce,
+             sealed.wrapped_key, sealed.wrap_nonce, sealed.kek_id),
+        )
+    publish_document(database, payments, refs(), pins=PINS)
+    capsys.readouterr()
+    node = connect_node(start())
+    node.no_snapshot(1.0)
+    assert held(database) == [("secret_unavailable",)]
+    assert rows(database, "SELECT last_sent_generation FROM node_status WHERE node_id = 'edge-1'") == [(None,)]
+    seen = capsys.readouterr().err
+    assert '"event":"secret_open_failed"' in seen and "fake-edge" not in seen
+
+
+def test_the_hold_is_written_after_the_failure_is_handled_so_no_opened_value_stays_in_a_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The first pin opens and the second fails. While the status write is awaited, no exception is being
+    handled, so no traceback keeps the frame that holds the first value."""
+    first = b"fake-first-value"
+    handled: list[BaseException | None] = []
+
+    async def no_hold(d: Any, session: Any, snapshot: Any) -> bool:
+        return False
+
+    async def write_hold(session: Any, reason: str | None) -> None:
+        handled.append(sys.exception())
+        await asyncio.sleep(0)
+
+    def open_value(set_id: UUID, pinned: SealedPin) -> bytes:
+        if pinned.pin.secret_id == "edge-cert":
+            return first
+        raise SecretOpenError(pinned.pin.secret_id, pinned.pin.version)
+
+    monkeypatch.setattr(server_module, "_held", no_hold)
+    pins = tuple(
+        SealedPin(Pin(secret_id, 1, hashlib.sha256(first).digest()), "tls_private_key", "application/x-pem-file", None)  # type: ignore[arg-type]
+        for secret_id in ("edge-cert", "edge-key")
+    )
+    snapshot = SetSnapshot(uuid4(), 1, 1, b"\x00" * 32, b"{}", (), None, pins)
+    d = SimpleNamespace(secrets=SimpleNamespace(open_value=open_value), status=SimpleNamespace(held=write_hold))
+    session = SimpleNamespace(node_id="edge-1", set_id=snapshot.set_id, held=None)
+    assert asyncio.run(server_module._send(d, session, snapshot, None)) is None  # type: ignore[arg-type]
+    assert handled == [None]
+    assert session.held == snapshot.key
+    assert first.decode() not in capsys.readouterr().err
