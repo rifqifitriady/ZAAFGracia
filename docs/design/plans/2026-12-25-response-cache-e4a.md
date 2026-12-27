@@ -24,23 +24,15 @@
 - The existing exact-list tests that this work must update: `apps/gatewayd/src/serve.rs` (capability list), `apps/gatewayd/tests/managed_cli.rs` (19 capabilities), `crates/gateway-telemetry/src/metrics.rs` (`BUILT_IN.len()`), `python/control-plane/tests/test_outbox_consumer.py` (`NAMES[-3:]`), `python/control-plane/tests/fake_node.py`, `python/local-console/tests/test_apply_real_gateway.py` (the set of `/v1/status` keys), and in `apps/web-console/src` `schemaCheck.test.ts`, `draft/demo.test.ts`, `draft/exampleSeed.test.tsx` and `pages/demoData.test.tsx`.
 - Every cargo command in the repository's workflows uses `--locked`; adding a dependency therefore needs the `Cargo.lock` change in the same commit (Task 1).
 
-## Checked before this plan was written / Not run
+## Verification status
 
-Checked on a copy of the repository, by compiling and running the code this plan contains:
+The code and tests in Tasks 1 to 20 were built as one final tree and run: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `scripts/check-tls-backend.sh`, the end-to-end file `tests/integration/test_response_cache.py` (47 tests), the older end-to-end files, the console type check, unit suite and `eslint`, and the two console generators with `--check`. Each mutation check quoted in a task was run and made the named tests fail. The commands that need a Python control-plane environment with PostgreSQL (Task 19) and the parse of the workflow file in Task 21 were not run as part of that.
 
-- Every Rust file and edit in Tasks 1 to 14 compiles; `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` pass on the final state; `scripts/check-tls-backend.sh` passes.
-- The Pingora contract tests of Task 2 (ten tests) passed in eight consecutive runs.
-- `tests/integration/test_response_cache.py` (29 tests, including an HTTP/2 hit over cleartext) passed repeatedly against a debug build; the existing `test_admin.py`, `test_telemetry.py`, `test_proxy.py`, `test_cors.py`, `test_route_filters.py` and `test_reload.py` (91 tests) pass with the change.
-- A 70-second run of `tests/performance/cache_soak.py` against a debug build ended with no failure.
-- The console type check, the whole console unit suite, `eslint`, and the two generators with `--check` pass.
-- The mutation checks quoted in Tasks 7 to 10, 12 and 18 each make the named tests fail.
-- The plan itself was replayed from the first task to the last on a clean copy of the starting commit: every diff applies, every file is written as shown, every command printed what its task says it prints (or failed as the task says), every mutation check made the named tests fail, the files produced by the generators equal the ones shown, and the tree at the end equals the tree the checks above ran on. Not replayed: the commands that need the Python control-plane environment or PostgreSQL (the first command of Task 16 and Task 19), the parse of the workflow file in Task 21, and the commit steps.
-
-Not run (see "What this plan could not verify"): any CI run on Linux, the managed-mode test that needs PostgreSQL (Task 19), the Python control-plane suite through `pytest` (the new capability test was run as a function), the performance benchmark (the load generator is not installed on the author's machine), resident-memory and open-file checks of the soak (they read `/proc`, so they were vacuous on macOS), and any 24-hour run.
+Not run, and not claimed: any CI run on Linux, the managed-mode test of Task 19, the performance benchmark of Task 20 (the load generator was not installed), the resident-memory and open-file checks of the soak (they read `/proc`, which a macOS host does not have), and any 24-hour run. "What this plan could not verify", at the end, lists what that leaves open.
 
 ## Build environment
 
-CI runs Linux. On a Mac with Homebrew, build with `export OPENSSL_DIR="$(brew --prefix openssl@3)" OPENSSL_NO_VENDOR=1`; if the build of `libz-ng-sys` fails because the installed `cmake` is too new, set `CMAKE` to an older 3.x `cmake`. There is no container runtime on the author's Mac, so the packaging, systemd and PostgreSQL checks run only in CI (Linux): `package.yml`, `control-plane.yml` and the Linux job of `rust.yml`. Python tests need a virtual environment with `tests/integration/requirements.txt`, and a debug or release `gatewayd` named by `GATEWAYD_BIN` (default `target/release/gatewayd`).
+CI runs Linux. On macOS with Homebrew, build with `export OPENSSL_DIR="$(brew --prefix openssl@3)" OPENSSL_NO_VENDOR=1`; if the build of `libz-ng-sys` fails because the installed `cmake` is too new, set `CMAKE` to an older 3.x `cmake`. The packaging, systemd and PostgreSQL checks need Linux, a container runtime or a PostgreSQL server, and run in CI: `package.yml`, `control-plane.yml` and the Linux job of `rust.yml`. Python tests need a virtual environment with `tests/integration/requirements.txt`, and a debug or release `gatewayd` named by `GATEWAYD_BIN` (default `target/release/gatewayd`).
 
 ## Global constraints (copied from the spec)
 
@@ -68,7 +60,7 @@ Policy (`kind: response_cache`):
 | `revision` | 0 | 2147483647 | 0 |
 | `partition` | `none` only in E4a | | `none` |
 
-- The object size of an entry is `body + head + overhead`; the overhead starts at 512 bytes and is replaced by the measured value once the store exists. The largest object (`max_body_bytes + max_head_bytes + overhead`) must not exceed a quarter of `max_total_bytes` (or of `max_bytes` when set), and `2 x max_body_bytes + max_head_bytes` must not exceed `max_fill_bytes`.
+- The object size of an entry is `body + head + overhead`; the per-entry overhead (`ENTRY_OVERHEAD_BYTES`) starts at 512 bytes in Task 3 and is replaced in Task 10 by a value measured with a counting allocator (about 250 bytes measured, 320 set; the rule is in Task 10). The largest object (`max_body_bytes + max_head_bytes + overhead`) must not exceed a quarter of `max_total_bytes` (or of `max_bytes` when set), and `2 x max_body_bytes + max_head_bytes` must not exceed `max_fill_bytes`.
 - Built-in credential query names: `access_token`, `api_key`, `apikey`, `token`, `signature` (case-insensitive, undecoded). Built-in request header allow-list (all else bypasses): `accept`, `accept-charset`, `accept-language`, `user-agent`, `cache-control`, `pragma`, `connection`, `keep-alive`, `te`, `via`, `referer`, `dnt`, `priority`, `upgrade-insecure-requests`, `traceparent`, `tracestate`, `baggage`, `x-request-id`, `if-none-match`, `if-modified-since`, every `sec-*`, and the headers named in `vary` or `ignore_request_headers`.
 - `fill_timeout_ms` times three is the longest a waiter waits (`wait_timeout`); admin flush body is at most 256 bytes; `/v1/status` and metrics carry no key, URL or per-key count; at most 128 response headers are stored.
 - Metrics and log names: `gatewayd_cache_requests_total{route,result}`, `gatewayd_cache_bypass_total{reason}`, `gatewayd_cache_not_stored_total{reason}`, `gatewayd_cache_lock_waits_total{outcome}`, `gatewayd_cache_lock_wait_seconds`, `gatewayd_cache_evictions_total{reason}`, `gatewayd_cache_entries`, `gatewayd_cache_bytes`, `gatewayd_cache_limit_bytes`, `gatewayd_cache_limit_entries`, `gatewayd_cache_route_bytes{route}`, `gatewayd_cache_fill_bytes`, `gatewayd_cache_fills_in_flight`, `gatewayd_cache_verifier_mismatch_total`; access-log fields `cache`, `cache_reason`, `cache_age_seconds`, `cache_wait_ms`; lifecycle event `cache_flushed`; capability name `response_cache`.
@@ -94,6 +86,26 @@ The owner said the spec's recommendations are working choices to be asked again 
 | P13 | **(ask)** E4a ships with plan box 3 half open (D21): public cache only; partitions and their leak tests are E4b. | Scope. |
 | P14 | `httpdate` 1 is added to `gateway-runtime` for HTTP dates. | `Cargo.lock` gains one line; no new package enters the tree. |
 | P15 | The wait bound `3 x fill_timeout_ms` is applied through `CacheOptionOverrides::wait_timeout`; HEAD requests enable the cache with no lock and no predictor. | Verified in Task 2 (V4, V8). |
+| P16 | **(ask)** The admin socket parser accepts a request body on one path, `POST /v1/cache/flush`, up to 256 bytes (413 above); every other path still refuses a body with `body_not_allowed`, and `Transfer-Encoding` is refused everywhere. | Security surface: until now the admin parser read a head only. The flush needs an optional `route_id`. The socket is local and owner-only, but this is the first body it parses. |
+| P17 | **(ask)** `x-request-id`, `traceparent`, `tracestate` and `baggage` are on the allow-list: they are forwarded upstream and are not part of the key (D7, spec section 9). | Compatibility and residual risk: a request without them would never reuse an entry. An upstream that renders one of them into a cacheable body stores the first caller's identifier and serves it to others; the cache cannot detect that. The operator can list the header in `bypass_request_headers`. |
+
+### Owner decisions still open
+
+These lines are not decided by this plan. The text and the tests of the tasks follow the stated default until the owner answers; a different answer changes the named task.
+
+OWNER DECISION PENDING: P11/D20. Cache-enabled requests go upstream without `x-forwarded-for` (and without `Origin` on routes that bind `cors`). Default in this plan: as stated in P11 (Task 8, Task 13, Task 18).
+
+OWNER DECISION PENDING: P12/D7. The request header allow-list is closed: an unknown header bypasses the cache. Default in this plan: as stated in P12 (Task 8).
+
+OWNER DECISION PENDING: P13/D21. E4a ships the public cache only; `partition` other than `none` is refused with `CAPABILITY_UNAVAILABLE`, and identity partitions are E4b. Default in this plan: as stated in P13 (Task 14).
+
+OWNER DECISION PENDING: A10/A11/D17. The spec's "at most 3 upstream requests per herd" does not hold on Pingora 0.9.1. This plan replaces it with a time bound: waiters can wait about 3 x `fill_timeout_ms`, and the upstream load a herd can cause is bounded by `limits.max_in_flight`, not by a count of three. Reproduced in Task 2 (V8): with a 600 ms lock age and an upstream that took 1.5 s, 12 clients caused 12 upstream requests. Default in this plan: the time bound, as worded in "Spec conflicts and open points", item 1.
+
+OWNER DECISION PENDING: P16 (the admin body on one path).
+
+OWNER DECISION PENDING: P17 (the correlation identifiers left out of the key).
+
+The metric reason sets stay smaller than spec section 10.1 (P5).
 
 ## File structure
 
@@ -12651,16 +12663,19 @@ git commit -m "test(performance): add the response cache benchmark and soak"
 
 **Files:** `.github/workflows/package.yml`.
 
+**Interfaces.** Consumes: `tests/performance/cache_soak.py` (Task 20) and the end-to-end files of Task 18, which the soak imports. Produces: the step `cache-soak` of the packaging job, its evidence upload and the wider `paths` lists.
+
 **What runs where.** No workflow change is needed for these checks, because the workflows already glob them:
 
 | Check | Workflow | Notes |
 |---|---|---|
 | `cargo fmt`, `clippy -D warnings`, `scripts/check-tls-backend.sh`, `cargo test --workspace --locked` (every Rust test of this plan, including `cache_contract` and the cache unit tests) | `rust.yml`, both Linux jobs (amd64, arm64) | Triggered by `Cargo.toml`, `Cargo.lock`, `crates/**`, `apps/gatewayd/**`, `contracts/config/**`, `examples/standalone/**`, `tests/integration/**`. |
 | `tests/integration/test_response_cache.py` | `rust.yml` ("End-to-end proxy tests", the whole `tests/integration` directory) and `package.yml` (same, after the release build) | Linux only. |
-| Console type check, unit suite, generators with `--check` | `web.yml` | Triggered by `apps/web-console/**` and `contracts/config/**`. |
+| Console: `pnpm check:types`, `check:validator`, `typecheck`, `lint`, `test`, `build` (generators with `--check`, `tsc`, `vite build` and the chunk budget) and the Playwright browser tests `test:e2e` | `web.yml` | Triggered by `apps/web-console/**`, `contracts/config/**` and `examples/standalone/**`. The demo document (29 policies, with the cache kind) feeds the console and its browser tests. |
+| A release `gatewayd` with the admin status keys (`test_apply_real_gateway.py`, edited in Task 15), then the browser tests against `zaaf-console` and `gatewayd` | `local-console.yml` | Triggered by `python/local-console/**`, `apps/web-console/**`, `apps/gatewayd/**`, `crates/**`; Linux amd64. |
 | Capability derivation (`test_outbox_consumer.py`), the managed test of Task 19 | `control-plane.yml` | Needs PostgreSQL 17; Linux only. |
 
-The only change: `package.yml` runs `cache_soak.py` after the existing short soak, for `soak-seconds` (default 120) on each architecture, with `tests/performance/cache_soak.py` added to both `paths` lists. The report goes to `dist/` and ships with the other artifacts when the job succeeds. This step reads `/proc`, so its memory and file checks run for real only there. None of these workflows can run on a Mac without a container runtime.
+The only change: `package.yml` runs `cache_soak.py` after the existing short soak, for `soak-seconds` (default 120) on each architecture. The step has an `id` (`cache-soak`), so a failing cache soak uploads its evidence like a failing short soak: the upload condition names both steps and the upload paths include `dist/cache-soak-${{ matrix.arch }}.json`. Both `paths` lists (pull request and push) gain the script and the files it imports (`tests/integration/cache_upstream.py`, `tests/integration/test_response_cache.py`, `tests/integration/conftest.py`), so a change to any of them runs the workflow. The report ships with the other artifacts when the job succeeds. This step reads `/proc`, so its memory and file checks run for real only on Linux. None of these workflows can run on a host without a container runtime or PostgreSQL.
 
 Change `.github/workflows/package.yml` (apply with `git apply`):
 
@@ -12668,43 +12683,65 @@ Change `.github/workflows/package.yml` (apply with `git apply`):
 git apply --whitespace=nowarn <<'PATCH'
 --- a/.github/workflows/package.yml
 +++ b/.github/workflows/package.yml
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,10 @@
        - "docs/runbooks/**"
        - "examples/standalone/**"
        - "tests/performance/short_soak.py"
 +      - "tests/performance/cache_soak.py"
++      - "tests/integration/cache_upstream.py"
++      - "tests/integration/test_response_cache.py"
++      - "tests/integration/conftest.py"
        - ".github/workflows/package.yml"
        - ".github/workflows/release.yml"
    push:
-@@ -30,6 +31,7 @@
+@@ -30,6 +34,10 @@
        - "docs/runbooks/**"
        - "examples/standalone/**"
        - "tests/performance/short_soak.py"
 +      - "tests/performance/cache_soak.py"
++      - "tests/integration/cache_upstream.py"
++      - "tests/integration/test_response_cache.py"
++      - "tests/integration/conftest.py"
        - ".github/workflows/package.yml"
        - ".github/workflows/release.yml"
    workflow_dispatch:
-@@ -127,6 +129,13 @@
+@@ -127,16 +135,25 @@
            mkdir -p dist
            .venv-e2e/bin/python tests/performance/short_soak.py --binary target/release/gatewayd \
              --duration "$SOAK_SECONDS" --rate 200 --report "dist/soak-${{ matrix.arch }}.json"
+-      # On success the report and the gateway log ship in the dist artifact
 +      - name: Response cache soak
++        id: cache-soak
 +        env:
 +          SOAK_SECONDS: ${{ inputs.soak-seconds || 120 }}
 +        run: |
 +          mkdir -p dist
 +          GATEWAYD_BIN="$PWD/target/release/gatewayd" .venv-e2e/bin/python tests/performance/cache_soak.py \
 +            --duration "$SOAK_SECONDS" --output "dist/cache-soak-${{ matrix.arch }}.json"
-       # On success the report and the gateway log ship in the dist artifact
++      # On success the reports and the gateway log ship in the dist artifact
        # below; a failed soak skips that upload, so keep its evidence here.
        - name: Upload soak evidence
+-        if: ${{ failure() && steps.soak.conclusion == 'failure' }}
++        if: ${{ failure() && (steps.soak.conclusion == 'failure' || steps.cache-soak.conclusion == 'failure') }}
+         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+         with:
+           name: soak-failure-${{ matrix.arch }}
+           path: |
+             dist/soak-${{ matrix.arch }}.json
+             dist/soak-${{ matrix.arch }}-gateway.log
++            dist/cache-soak-${{ matrix.arch }}.json
+           if-no-files-found: warn
+           retention-days: 14
+       - name: Package tarball
 PATCH
 ````
+
+Check that the file still parses and that the new step has its `id` (this needs PyYAML, for example in the virtual environment of the integration tests):
 
 Run:
 
 ````bash
-python3 -c "import yaml; d=yaml.safe_load(open('.github/workflows/package.yml')); names=[s.get('name') for j in d['jobs'].values() for s in j['steps']]; assert 'Response cache soak' in names; print('workflow parses')"
+python3 -c "import yaml; d=yaml.safe_load(open('.github/workflows/package.yml')); steps=[s for j in d['jobs'].values() for s in j['steps']]; assert any(s.get('id') == 'cache-soak' and s.get('name') == 'Response cache soak' for s in steps); print('workflow parses')"
 ````
 
 Expected: `workflow parses`
@@ -12718,15 +12755,19 @@ git commit -m "ci: run the response cache soak in the package workflow"
 
 ### Task 22: Documentation
 
-**Files:** `docs/OPERATIONS.md`, `README.md`, `examples/standalone/README.md`, `docs/ACCEPTANCE_MATRIX.md`, `docs/IMPLEMENTATION_PLAN.md`, `docs/DOCUMENTATION_CHANGELOG.md`, `docs/adr/DECISIONS.md`.
+**Files:** `docs/OPERATIONS.md`, `README.md`, `examples/standalone/README.md`, `docs/ACCEPTANCE_MATRIX.md`, `docs/IMPLEMENTATION_PLAN.md`, `docs/DOCUMENTATION_CHANGELOG.md`, `docs/adr/DECISIONS.md`, `docs/PROJECT_STRUCTURE.md`, `python/control-plane/README.md`.
+
+**Interfaces.** Consumes: the behaviour of Tasks 3 to 20 (nothing in this task is code). Produces: documentation only; every claim in it names a command or a test that shows it, or says that it has not been run.
 
 What changes, in the language each file already uses:
 
 - `docs/OPERATIONS.md` (English): a new "Response cache" section before "Reload and admin socket" (what is cached, what bypasses it and the closed header allow-list, what the upstream no longer sees, limits, coalescing, invalidation and flush, status, metrics, access-log fields); the cache rows of the Metrics table; the `cache*` rows of the Access log table; one bullet under "Known limitations" (per node, wall clock, no invalidation by writes, `User-Agent` and `Accept-Language` allowed without being keyed).
-- `README.md` (English): a feature row, a status row and a link; `examples/standalone/README.md` (Indonesian): the demo counts (29 policies) and a paragraph on `gateway-cache.json`.
+- The text states what the code does and what has not been run: an `Origin` header bypasses the cache on a route that does not bind `cors` (on a route that does, the cache ignores it and the gateway removes it before the request goes upstream); the capability list has 20 names (`response_cache` is the last); a reload applies every cache field without a restart on a standalone gateway, and the managed rollout is expected to work the same way but has not been tested (Task 19 has not been run).
+- `README.md` (English): a feature row, a status row and a link; both cells say "Implemented (E4a)" together with what is still pending (the Linux CI run, the managed test, the owner's confirmation of the scope), not a bare "Implemented"; `examples/standalone/README.md` (Indonesian): the demo counts (29 policies) and a paragraph on `gateway-cache.json`.
 - `docs/ACCEPTANCE_MATRIX.md` (Indonesian): FR-37 gets the E4a evidence and stays partial until E4b; **no performance number is written** because none was measured.
 - `docs/IMPLEMENTATION_PLAN.md` (Indonesian): an evidence line under E4. Boxes 1 and 2 of E4 are met for the public cache; box 3 splits into 3a (public cache tests, met) and 3b (partitions and tenant tests, E4b): tick the boxes when the owner confirms D21.
 - `docs/DOCUMENTATION_CHANGELOG.md` and `docs/adr/DECISIONS.md` (Indonesian): the changelog entry and ADR-021 (status: working choice, confirmed by the owner at release).
+- `docs/PROJECT_STRUCTURE.md` (Indonesian): the runtime row lists `cache/{admin,admission,eligibility,hooks,key,route,store}.rs`. `python/control-plane/README.md`: the list of capabilities a document can require gains `response_cache`.
 
 The text is part of the diffs below. Check each claim against the code before committing: the status list, the allow-list and the metric names in `docs/OPERATIONS.md` must equal the ones in `eligibility.rs`, `admission.rs` and `admin.rs`.
 
@@ -12736,6 +12777,15 @@ Change `docs/OPERATIONS.md` (apply with `git apply`):
 git apply --whitespace=nowarn <<'PATCH'
 --- a/docs/OPERATIONS.md
 +++ b/docs/OPERATIONS.md
+@@ -26,7 +26,7 @@
+   - Reload. An unchanged server definition keeps its connection, circuit and queue across a reload (no new `Describe`); a changed definition gets a new client and logs `state_reset` with `kind` `plugin_server` and `id` the server id. A reload with a server down succeeds when nothing about that server or the bindings on it changed; a reload that changes a binding (its plugin, config, server or `failure_mode`) or adds an entry or a server verifies it with a handshake of at most 1 s per server, run in parallel. The handshake checks every bound entry of that server, not only the new one, so when one entry of a server is new all its entries are verified again, and a problem in an older fail-closed entry of the same server (or the server being down) also refuses the change; an entry that only warned while fail-open is verified again when it becomes fail-closed.
+   - Events (stderr, JSON): `plugin_server_connected` (info), `plugin_server_disconnected` (warn, with `reason` and `retry_in_ms`; info with `reason: "shutdown"`, when the client is released), `plugin_server_incompatible` (error), `plugin_server_unverified` (warn, with `code` and `pointer`), `plugin_server_root_peer` (warn), `plugin_circuit_open` (warn), `plugin_circuit_closed` (info) and `plugin_client_fault` (error, with `server`: a call task of the client panicked or was cancelled, which is a gateway bug and is not counted against the server; written once per server client, not per request). They carry the server id and a closed code, never a socket path or a message from the plugin; the `pointer` of `plugin_server_unverified` is a configuration location (`/spec/plugin_servers/N/socket_path` for an unreachable server, `/spec/plugins/N/plugin` or `/spec/plugins/N/config...`, where the part after `config` can name a property of the plugin's own config schema, at most 128 bytes).
+   - `gatewayd check --probe-plugins` (needs `--config`; not with `--managed`) also connects to every plugin server a route binds and runs the handshake: exit 0 when all pass, 3 for `PLUGIN_UNAVAILABLE`, 1 for `PLUGIN_INVALID`. The JSON output then has `validation_scope: "static+plugin_servers"` and `plugin_servers_probed` (the number of servers probed), and `plugin_servers_unverified` (a count) with `plugin_servers_unverified_ids` (the server ids, sorted; only when the count is above 0). A server that only fail-open entries bind and that fails the probe does not fail the check: the command exits 0 and lists the server as unverified, as `serve` would start it. When several servers fail, the first fatal problem in the document order of `plugin_servers` decides the exit code (3 for `PLUGIN_UNAVAILABLE`, 1 for `PLUGIN_INVALID`), so a server that is unreachable after one that holds a wrong plugin exits 1. Without the flag `check` and `explain` open no socket.
+-  - Capability: the control plane requires `python_plugins` for a document with a `kind: "python"` entry or any `plugin_servers` list, and `lua_plugins` only for entries that are not Python. `gatewayd` lists `python_plugins` (19 names, see [Managed mode](#managed-mode-c2)), so a node that is not older than C4b receives such a document, and answers it with `PLUGIN_MANAGED_UNSUPPORTED` until C4d.
++  - Capability: the control plane requires `python_plugins` for a document with a `kind: "python"` entry or any `plugin_servers` list, and `lua_plugins` only for entries that are not Python. `gatewayd` lists `python_plugins` (20 names, see [Managed mode](#managed-mode-c2)), so a node that is not older than C4b receives such a document, and answers it with `PLUGIN_MANAGED_UNSUPPORTED` until C4d.
+   - Nodes older than C4a: they do not know `plugin_servers` or `kind: "python"` and reject the document at parse time. The control plane requires `python_plugins` for every `plugin_servers` list, even an empty one, so such a node is shown as incompatible and is sent nothing. An explicit `kind: "lua"` on a plugin is still not detected; leave it out (an entry without `kind` is Lua) until every node runs C4a or later.
+   - The Python generated trees (`python/control-plane/src/gateway_control/proto/` and `python/plugin-server/src/gateway_plugin_server/proto/`) are produced by `grpcio-tools`, which both packages pin to the same version. A `grpcio-tools` bump means regenerating both: `python/control-plane/scripts/gen_proto.sh` and `python/plugin-server/scripts/gen_proto.sh`, each given the Python of an environment that has the `codegen` extra, plus `cargo run -p proto-gen` for the Rust trees when `plugin.proto` or `control.proto` itself changed.
+ - Listener ports are probed and held until just before Pingora binds. A busy or overlapping listener address (for example `0.0.0.0:P` together with `127.0.0.1:P`) fails with `LISTENER_UNAVAILABLE` and exit 3.
 @@ -79,6 +79,13 @@
  | `gatewayd_plugin_queue_depth` | gauge | none | Lua invocations waiting for a thread of the active generation's executor (0 without plugins). An executor shared across generations has one queue and is counted once, including calls queued by requests on retired generations; a replaced executor that is still draining is not counted. Lua only: a Python server's queue is `gatewayd_plugin_server_queue_depth`. |
  | `gatewayd_reload_total`, `gatewayd_last_reload_timestamp_seconds`, `gatewayd_retained_generations` | counter, gauge, gauge | `result` on the first | Fed by the reloads. `reload_total` counts each reload that ran by `result` (`ok`, `invalid`, `restart_required`, `not_ready`, `shutting_down`, `timeout`, `internal`; a `reload_in_progress` answer is not counted); `last_reload_timestamp_seconds` is the Unix time of the last one. Both are absent until the first reload. `retained_generations` counts the retired generations still held (still in use, draining, or waiting for the janitor), not the active one; it is set at each reload and by the janitor once a second, so it appears about a second after startup. |
@@ -12759,11 +12809,10 @@ git apply --whitespace=nowarn <<'PATCH'
  | `stream` | Present at `debug` only: whether the request was a stream request. |
  
  - `client_ip` and `peer_ip` are personal data (PRD NFR-08). The gateway does not rotate, anonymise or expire logs: retention and access control for the log are the operator's job.
-@@ -303,6 +312,40 @@
- - **Version in a header with a path default** (`orders-v2-header` on `/orders` with `api-version: 2`, `orders-default` on `/orders`): the header route wins on equal path length because it has one more predicate, and it removes `api-version` before forwarding. A request with no header, or with a version no route asks for (`api-version: 3`), takes the default route. When a request repeats the header, a route matches if any value is equal (and the modifier removes every line).
+@@ -304,6 +313,40 @@
  
  Authorization follows the route that matched, and a request for `/v1%2Forders/7` matches none of them (404 `no_route`): paths are never decoded.
-+
+ 
 +## Response cache
 +
 +The response cache is opt-in and local to one gateway process. A route uses it when it binds a `response_cache` policy and the document has a `response_cache_store` object. It stores only public answers to `GET` and `HEAD` requests, and a request that carries anything that could make two callers differ is not looked up and stores nothing.
@@ -12776,7 +12825,7 @@ git apply --whitespace=nowarn <<'PATCH'
 +
 +### Requests that bypass the cache
 +
-+A request is not looked up, and its answer is not stored, when it has a body, a `Range` or precondition header (`If-Match`, `If-Unmodified-Since`, `If-Range`), `Cache-Control: no-store`, an `Authorization` or `Cookie` header, an `Origin` header on a route that binds `cors`, a method override header, a credential in the query (`access_token`, `api_key`, `apikey`, `token`, `signature`, or a name in `bypass_query_params`), a header named in `bypass_request_headers`, a `Host` that differs from the route's effective host, or any header that is not on the allow-list. The allow-list is closed: `accept`, `accept-charset`, `accept-language`, `user-agent`, `cache-control`, `pragma`, `connection`, `keep-alive`, `te`, `via`, `referer`, `dnt`, `priority`, `upgrade-insecure-requests`, `traceparent`, `tracestate`, `baggage`, `x-request-id`, `if-none-match`, `if-modified-since`, every `sec-*` header, and the headers named in `vary` or `ignore_request_headers`. `forwarded`, `x-forwarded-*` and `x-real-ip` are removed by the gateway before the request is sent upstream, so they cannot make two callers differ. The reason of each bypass is in the access log (`cache_reason`) and in `gatewayd_cache_bypass_total`; `gatewayd explain --header "Name: Value"` prints it for a request.
++A request is not looked up, and its answer is not stored, when it has a body, a `Range` or precondition header (`If-Match`, `If-Unmodified-Since`, `If-Range`), `Cache-Control: no-store`, an `Authorization` or `Cookie` header, an `Origin` header on a route that does not bind `cors` (on a route that does, the cache ignores it and the gateway removes it before the request goes upstream, see below), a method override header, a credential in the query (`access_token`, `api_key`, `apikey`, `token`, `signature`, or a name in `bypass_query_params`), a header named in `bypass_request_headers`, a `Host` that differs from the route's effective host or a second `Host` line, or any header that is not on the allow-list. The allow-list is closed: `accept`, `accept-charset`, `accept-language`, `user-agent`, `cache-control`, `pragma`, `connection`, `keep-alive`, `te`, `via`, `referer`, `dnt`, `priority`, `upgrade-insecure-requests`, `traceparent`, `tracestate`, `baggage`, `x-request-id`, `if-none-match`, `if-modified-since`, every `sec-*` header, and the headers named in `vary` or `ignore_request_headers`. `forwarded`, `x-forwarded-*` and `x-real-ip` are removed by the gateway before the request is sent upstream, so they cannot make two callers differ. The reason of each bypass is in the access log (`cache_reason`) and in `gatewayd_cache_bypass_total`; `gatewayd explain --header "Name: Value"` prints it for a request.
 +
 +### What the upstream does not see
 +
@@ -12784,7 +12833,7 @@ git apply --whitespace=nowarn <<'PATCH'
 +
 +### Limits
 +
-+`response_cache_store` sets `max_total_bytes` (default 64 MiB, counted with a fixed overhead per entry), `max_entries` (default 10,000), `max_fill_bytes` (default 16 MiB, the bytes that fills in progress may hold), and `fill_timeout_ms` (default 2,000, how long a request waits behind another fill of the same object; a waiter waits at most three times this). The totals are strict: an entry that does not fit makes the store evict first, and an entry larger than the store is not stored. A policy's `max_bytes` bounds one route's share. Every field is applied by a reload, including in a managed rollout, without a restart.
++`response_cache_store` sets `max_total_bytes` (default 64 MiB, counted with a fixed overhead per entry), `max_entries` (default 10,000), `max_fill_bytes` (default 16 MiB, the bytes that fills in progress may hold), and `fill_timeout_ms` (default 2,000, how long a request waits behind another fill of the same object; a waiter waits at most three times this). The totals are strict: an entry that does not fit makes the store evict first, and an entry larger than the store is not stored. A policy's `max_bytes` bounds one route's share. A reload applies every field without a restart (tested on a standalone gateway). Applying them through a managed rollout is expected to work the same way, but that path has not been tested yet.
 +
 +### Coalescing
 +
@@ -12797,9 +12846,19 @@ git apply --whitespace=nowarn <<'PATCH'
 +### Operating it
 +
 +`GET /v1/status` has a `cache` object (`entries`, `bytes`, `max_total_bytes`, `max_entries`, `fill_bytes`, `fills_in_flight` and one row per route), `null` when no route uses the cache. The metrics are `gatewayd_cache_requests_total{route,result}`, `gatewayd_cache_bypass_total{reason}`, `gatewayd_cache_not_stored_total{reason}`, `gatewayd_cache_lock_waits_total{outcome}`, `gatewayd_cache_lock_wait_seconds`, `gatewayd_cache_evictions_total{reason}`, the gauges `gatewayd_cache_entries`, `_bytes`, `_limit_bytes`, `_limit_entries`, `_route_bytes{route}`, `_fill_bytes`, `_fills_in_flight`, and `gatewayd_cache_verifier_mismatch_total`, which should stay 0. The access log has `cache` (`hit`, `miss`, `expired`, `revalidated`, `bypass`), `cache_reason`, `cache_age_seconds` and `cache_wait_ms`. A `partition` other than `none` is refused with `CAPABILITY_UNAVAILABLE` until the identity work of E2 exists.
- 
++
  ## Reload and admin socket
  
+ `serve` applies a new configuration without restarting and without dropping connections.
+@@ -407,7 +450,7 @@
+   If the restarted client cannot get a runtime, it logs `managed_client_failed` with `reason: "runtime"` and stays disconnected. A panic while a later snapshot is applied, on the `managed-apply` thread, logs `managed_apply_panic`, and that snapshot is NACKed `INTERNAL`.
+ - **Status and metrics.**
+   - `/v1/status` adds `managed`, which is `null` in standalone mode. Its fields are `node_id`, `deployment_set_id`, `state` (`waiting_for_snapshot`, `active` or `active_from_cache`), `control_plane{endpoint, connected, connected_at_ms, last_error, next_attempt_at_ms}`, `active`, `last_apply`, `identity{serial, not_after_ms, loaded_at_ms}`, `staleness{max_stale_seconds, last_contact_at_ms, stale_at_ms, stale}`, `cache{enabled, directory, stored{generation, stored_at_ms}, last_write_at_ms, last_write_error, last_load{at_ms, result, reason}}` (`result`: `servable`, `intact`, `rejected` or `absent`), `startup{wait_seconds, source}` (`control_plane`, `cache` or `null`) and `health_address`.
+-  - The capability list includes `managed`, `upstream_health` and `managed_staleness` (19 names, with `client_ip`, `ip_access` and `cors` from E1a, `route_filters` from E1b and `python_plugins` from C4b). The distributor requires `upstream_health` from a node only when a backend of the document has `health`, `client_ip` only when a listener has `client_ip`, `ip_access` or `cors` only when a policy of that kind exists, `route_filters` only when a route has a `filters` list (even an empty one), and `managed_staleness` only when the revision has a staleness limit; a node without the name is shown as incompatible and is sent nothing. The distributor requires `python_plugins` when a document has a `kind: "python"` entry or any `plugin_servers` list.
++  - The capability list includes `managed`, `upstream_health` and `managed_staleness` (20 names, with `client_ip`, `ip_access` and `cors` from E1a, `route_filters` from E1b, `python_plugins` from C4b and `response_cache` from E4a). The distributor requires `upstream_health` from a node only when a backend of the document has `health`, `client_ip` only when a listener has `client_ip`, `ip_access` or `cors` only when a policy of that kind exists, `route_filters` only when a route has a `filters` list (even an empty one), and `managed_staleness` only when the revision has a staleness limit; a node without the name is shown as incompatible and is sent nothing. The distributor requires `python_plugins` when a document has a `kind: "python"` entry or any `plugin_servers` list, and `response_cache` when it has a `response_cache_store` object or a policy of kind `response_cache`.
+   - Metrics: `gatewayd_managed_connected`, `gatewayd_managed_epoch`, `gatewayd_managed_generation`, `gatewayd_managed_apply_total{result="ack|nack"}`, `gatewayd_managed_reconnects_total`, `gatewayd_managed_stale` (0/1), `gatewayd_managed_last_contact_age_seconds` (seconds since the last control-plane message; after a restart with an intact cache it counts from the persisted last contact, `contact.v1` or else the snapshot's `stored_at_ms`, so it shows that age, not NaN, before the first contact of the new process; NaN only for a node with no persisted contact (no cache, `cache.enabled: false` or a rejected cache) that has not yet heard from the control plane), `gatewayd_managed_max_stale_seconds` (0: none), `gatewayd_managed_serving_from_cache` (0/1), `gatewayd_managed_cache_writes_total{result="ok|error"}` and `gatewayd_managed_identity_not_after_seconds`; `gatewayd_listener_certificate_not_after_seconds{listener}` is exported in standalone mode too; it is read once from the first generation's certificate files when the listeners are bound (listener TLS changes need a restart), not at scrape time.
+ - **Python plugin servers.** A managed node does not call plugin servers yet: a snapshot (from the control plane or the cache) with a non-empty `plugin_servers` is NACKed `PLUGIN_MANAGED_UNSUPPORTED` at `/spec/plugin_servers` and never prepared, because the paths a publisher could choose (`socket_path`) are not confined by `files.allowed_roots` until C4d. The code is permanent, so a rollout that reaches such a node halts and a canary stops there. The node keeps serving its previous snapshot. It still advertises `python_plugins`, so the control plane sends it such documents and the node answers them with this NACK.
+ - **Logs.** Besides the standalone lines, a managed node writes these events:
 @@ -515,3 +558,4 @@
  - A client that disconnects does not cancel a plugin call that is running; the call ends at its `deadline_ms` (at most 1000 ms) or earlier, and the server's in-flight and queue limits bound how many such calls exist.
  - The `plugin_call_seconds{plugin}` series of a plugin that a reload removes stays in `/metrics` until the process restarts (it is keyed by the plugin id, not by route).
@@ -12818,7 +12877,7 @@ git apply --whitespace=nowarn <<'PATCH'
  | Control plane C1 (`python/control-plane`, `gateway-control`): Bearer tokens from any OIDC identity provider (RS256, ES256) with four roles (`viewer` < `editor` < `publisher` < `admin`), one draft per deployment set, validation with the real `gatewayd check`, publish to immutable revisions, an audit log and a transactional outbox in PostgreSQL 17. C1 sends nothing to any node and never changes a gateway. See [python/control-plane/README.md](python/control-plane/README.md) | Implemented (C1, merged after v0.1.0) |
  | Upstream health: optional `backends[].health` with active probes (TCP or TLS connect, or HTTP `GET` with an `expected_status` range; healthy and unhealthy thresholds; one `upstream-health` thread, at most 64 probes at once) and passive outlier detection (consecutive real-traffic failures, ejection doubling up to `max_ejection_ms` with ±10 % jitter, a half-open budget), and `max_ejected_percent`. A route skips a backend with no usable endpoint and answers 503 `no_healthy_upstream` only when every backend is down. No retry is added. See [Upstream health](docs/OPERATIONS.md#upstream-health) | Implemented (E3) |
  | Route filters and version routing: route `filters` (`url_rewrite` of the upstream path by prefix or full path and of the upstream host; request and response header modifiers; request query modifier; at most 16 operations per modifier, protected names refused), computed once and applied to the upstream request, the matched route's policies always running on the original request; access log `original_path`, `effective_path` and `effective_host`; `gatewayd explain` shows the rewrite. See [Route filters and version routing](docs/OPERATIONS.md#route-filters-and-version-routing) and `examples/standalone/gateway-versioning.json` | Implemented (E1b) |
-+| Response cache (E4a): opt-in local cache of public `GET` and `HEAD` answers (`response_cache_store` and the `response_cache` policy), one strict byte and entry bound for the process, a closed list of request headers that may be present, no cache of anything that carries identity, coalescing of concurrent misses, revalidation with the stored validator, flush of a route or the store on the admin socket, `cache` status, metrics and access-log fields, and a `cache` block in `gatewayd explain`. See [Response cache](docs/OPERATIONS.md#response-cache) and `examples/standalone/gateway-cache.json`. Partitions by principal or tenant wait for E2 (E4b) | Implemented (E4a) |
++| Response cache (E4a): opt-in local cache of public `GET` and `HEAD` answers (`response_cache_store` and the `response_cache` policy), one strict byte and entry bound for the process, a closed list of request headers that may be present, no cache of anything that carries identity, coalescing of concurrent misses, revalidation with the stored validator, flush of a route or the store on the admin socket, `cache` status, metrics and access-log fields, and a `cache` block in `gatewayd explain`. See [Response cache](docs/OPERATIONS.md#response-cache) and `examples/standalone/gateway-cache.json`. Partitions by principal or tenant wait for E2 (E4b) | Implemented (E4a); the Linux CI run, the managed test and the owner's confirmation of the scope are pending |
  | Client IP, IP access and CORS: listener `client_ip` (`trusted_proxies`, `X-Forwarded-For` or `Forwarded`, `max_hops`; a malformed or too long chain falls back to the peer and is counted); policy `ip_access` (IPv4 and IPv6 CIDR `allow` and `deny`, deny wins, 403 `ip_denied`); policy `cors` (exact origins or `*`, preflights answered 204 or 403 `cors_preflight_denied` by the gateway and never forwarded, CORS headers and `Vary: Origin` on every response of the route, gateway errors included). Access log `client_ip` is the resolved client, `peer_ip` the TCP peer. See [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors) | Implemented (E1a) |
  | Distribution and node enrollment (C2): `gatewayd serve --managed` receives published revisions from the control plane over one mTLS gRPC stream and answers ACK or NACK, with operator-issued node certificates, a node registry, epoch fencing and a nodes view in the Admin API. See [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [python/control-plane/README.md](python/control-plane/README.md#distributor-c2) | [Implemented (C2)](docs/OPERATIONS.md#managed-mode-c2) |
  | Rollout and offline behavior (C3): a publish reaches the canary nodes first and the other nodes after a soak (promoted automatically, halted by a NACK or by hand), rollback republishes old content as a new generation (admin), a set policy sets the soak and an optional staleness limit (503 `config_stale` and readiness `snapshot_stale` once a node has heard nothing for that long), and a node writes its last ACKed snapshot and fencing state to a private cache directory, restarts from it while the control plane is down, confines the paths a document names to `files.allowed_roots`, and serves a plain-HTTP readiness endpoint (`health.address`). See [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md) | [Implemented (C3)](docs/runbooks/managed.md) |
@@ -12826,7 +12885,7 @@ git apply --whitespace=nowarn <<'PATCH'
  | Control plane | C1 drafts, validate, publish, audit, outbox | **On `main`** since PR #18 |
  | Upstream health | E3 active and passive health checks, ejection, circuit breaker | Implemented (E3): see [Upstream health](docs/OPERATIONS.md#upstream-health) |
  | Edge policies | E1a client IP, IP access and CORS · E1b route filters and version routing | Implemented: see [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors) (E1a) and [Route filters and version routing](docs/OPERATIONS.md#route-filters-and-version-routing) (E1b) |
-+| Response cache | E4a local response cache for public GET and HEAD | Implemented: see [Response cache](docs/OPERATIONS.md#response-cache); partitions by identity are E4b |
++| Response cache | E4a local response cache for public GET and HEAD | Implemented (E4a), pending the Linux CI run and the owner's confirmation: see [Response cache](docs/OPERATIONS.md#response-cache); partitions by identity are E4b |
  | Distribution | C2 mTLS snapshot distribution and node enrollment | Implemented (C2): see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) |
  | Rollout and offline | C3 canary rollout, rollback, control-plane outage, offline restart from the disk cache, staleness limit | Implemented (C3): see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md) |
  | Next | E2 control-plane secrets | Planned in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) |
@@ -12871,7 +12930,7 @@ git apply --whitespace=nowarn <<'PATCH'
  | FR-35 | E2, V3 | Client CA/chain/expiry/mapping, wrong cert rejection, rotation, revocation/freshness dan long-lived connection behavior |
  | FR-36 | E3 | Probe/half-open cap, fail/eject/recover, flapping/slow backend, all unavailable 503 dan zero implicit POST replay. **Bukti E3:** unit `crates/gateway-runtime/src/health/{state,select,registry,probe}.rs`, `crates/gateway-runtime/tests/health.rs`; E2E `tests/integration/test_upstream_health.py` (half-open storm, flapping, slow probe, batas 64 probe, failover backend, 503 `no_healthy_upstream`, tanpa replay POST/PATCH) |
 -| FR-37 | E4 | GET/HEAD/conditional subset, no cross-user cache leak, byte/entry/TTL cap, invalidation, private/no-store/Vary dan stream bypass |
-+| FR-37 | E4 | GET/HEAD/conditional subset, no cross-user cache leak, byte/entry/TTL cap, invalidation, private/no-store/Vary dan stream bypass | **Bukti E4a (sebagian; baris tetap sebagian sampai E4b):** unit `crates/gateway-runtime/src/cache/{key,eligibility,admission,store,route}.rs`, `crates/gateway-config/tests/response_cache.rs`; kontrak Pingora `crates/gateway-runtime/tests/cache_contract.rs`; E2E `tests/integration/test_response_cache.py` (hit/miss, kebocoran antarpemanggil, header tak terkunci, canary di log/metrik/status, stampede, oversize, pembatalan, flush, reload, HTTP/2); managed `tests/integration/test_distribution.py`; soak `tests/performance/cache_soak.py`. Belum ada: partisi principal/tenant (E4b), angka performa NFR-12 (belum diukur), soak 24 jam.
++| FR-37 | E4 | GET/HEAD/conditional subset, no cross-user cache leak, byte/entry/TTL cap, invalidation, private/no-store/Vary dan stream bypass. **Bukti E4a (sebagian; baris tetap sebagian sampai E4b):** unit `crates/gateway-runtime/src/cache/{key,eligibility,admission,store,route}.rs`, `crates/gateway-config/tests/response_cache.rs`; kontrak Pingora `crates/gateway-runtime/tests/cache_contract.rs`; E2E `tests/integration/test_response_cache.py` (hit/miss, kebocoran antarpemanggil, header tak terkunci, hit tetap tunduk pada `ip_access`, rate limit, JWT dan CORS, `Origin` tidak sampai ke upstream, kelas `Accept-Encoding`, daftar bypass operator, 304 yang tidak boleh menyegarkan, canary di log/metrik/status untuk setiap alasan, stampede, oversize, pembatalan, flush, reload, HTTP/2); managed `tests/integration/test_distribution.py`; soak `tests/performance/cache_soak.py`. Belum ada: partisi principal/tenant (E4b), angka performa NFR-12 (belum diukur), soak 24 jam. |
  | FR-38 | V7, H1, U4 | Prometheus/log/OTel opt-in export fixtures, bounded labels/queue, collector outage, source/time-window/freshness/no-data dan safe correlation |
  | FR-39 | E5 | Supported OpenAPI subset, no arbitrary remote refs, hostile/deep schema caps, draft+diff+Rust check, opt-in request validation budget |
  | FR-40 | V8, C3 | Reproducible curl/Postman/Next.js-backend/IdP/collector guide; gateway tidak menjalankan backend code atau SQL |
@@ -12942,6 +13001,45 @@ git apply --whitespace=nowarn <<'PATCH'
 PATCH
 ````
 
+Change `docs/PROJECT_STRUCTURE.md` (apply with `git apply`):
+
+````bash
+git apply --whitespace=nowarn <<'PATCH'
+--- a/docs/PROJECT_STRUCTURE.md
++++ b/docs/PROJECT_STRUCTURE.md
+@@ -78,7 +78,7 @@
+ | Binary | `apps/gatewayd/Cargo.toml`, `apps/gatewayd/src/{main,cli,lifecycle,admin}.rs` | Wiring dan proses; algoritma routing tidak berada di CLI |
+ | Config | `crates/gateway-config/Cargo.toml`, `crates/gateway-config/src/{lib,model,error,parse,compile,route,runtime_ir}.rs` | Native config → compiled/runtime model; bebas Pingora/Lua |
+ | Policy | `crates/gateway-policy/Cargo.toml`, `crates/gateway-policy/src/{lib,identity,jwt,jwks,rate_limit,decision}.rs` | Native policy dan state; JWT fetcher terpisah dari pure evaluation |
+-| Runtime | `crates/gateway-runtime/Cargo.toml`, `crates/gateway-runtime/src/{lib,proxy,context,snapshot,upstream,tls,distribution,plugin_step,python_set,python_plugin}.rs`, `crates/gateway-runtime/src/python_plugin/{circuit,client,describe,error,gate,output,request,socket}.rs` | Adapter Pingora, resource registry dan bounded I/O |
++| Runtime | `crates/gateway-runtime/Cargo.toml`, `crates/gateway-runtime/src/{lib,proxy,context,snapshot,upstream,tls,distribution,plugin_step,python_set,python_plugin}.rs`, `crates/gateway-runtime/src/python_plugin/{circuit,client,describe,error,gate,output,request,socket}.rs`, `crates/gateway-runtime/src/cache/{admin,admission,eligibility,hooks,key,route,store}.rs` | Adapter Pingora, resource registry dan bounded I/O; cache respons lokal (E4a): kunci, kelayakan request, admisi respons, store ber-batas, hook Pingora |
+ | Distribution | `crates/gateway-distribution/src/{bootstrap,identity,connector,client,envelope,fence,backoff,status}.rs`, `apps/gatewayd/src/managed.rs` | C2: managed node; tonic over the OpenSSL connector, no Pingora; applies snapshots through the `Apply` trait |
+ | Offline and staleness | `crates/gateway-distribution/src/{cache,clock,staleness,paths}.rs`, `crates/gateway-runtime/src/serve_gate.rs`, `crates/gateway-telemetry/src/server.rs` | C3b: disk cache and persisted fencing, startup wait and cache fallback, staleness limit and 503 `config_stale`, allowed roots, readiness endpoint on the metrics server's handler |
+ | Lua | `crates/gateway-lua/Cargo.toml`, `crates/gateway-lua/src/{lib,manifest,executor,capability,output}.rs` | Executor, budget, SDK output; tanpa route mutation |
+PATCH
+````
+
+Change `python/control-plane/README.md` (apply with `git apply`):
+
+````bash
+git apply --whitespace=nowarn <<'PATCH'
+--- a/python/control-plane/README.md
++++ b/python/control-plane/README.md
+@@ -344,7 +344,10 @@
+     [Set policy](#set-policy));
+   - `python_plugins` when a plugin has `kind: "python"` or the document has a `plugin_servers`
+     list (even an empty one). `gatewayd` lists it since C4b; a node that does not (an older one) is
+-    shown `incompatible` with such a document.
++    shown `incompatible` with such a document;
++  - `response_cache` when the document has a `response_cache_store` object or a policy of kind
++    `response_cache`. `gatewayd` lists it since E4a; an older node is shown `incompatible` with such a
++    document instead of being sent one it would refuse at parse time.
+ 
+   The names are emitted in the order of `NAMES` in `distributor/capabilities.py`.
+ 
+PATCH
+````
+
 Commit:
 
 ````bash
@@ -12951,11 +13049,17 @@ git add docs/OPERATIONS.md \
   docs/ACCEPTANCE_MATRIX.md \
   docs/IMPLEMENTATION_PLAN.md \
   docs/DOCUMENTATION_CHANGELOG.md \
-  docs/adr/DECISIONS.md
+  docs/adr/DECISIONS.md \
+  docs/PROJECT_STRUCTURE.md \
+  python/control-plane/README.md
 git commit -m "docs: describe the response cache, its metrics and its limits"
 ````
 
 ### Task 23: Final check
+
+**Files:** none changed.
+
+**Interfaces.** Consumes: every task above. Produces: nothing; this task has no commit. It is the list of what must be green before the branch is merged.
 
 From a clean checkout of the branch, run everything that can run on the machine, and read the CI results for the rest.
 
@@ -12994,7 +13098,7 @@ Expected: `test result: ok.`
 Run:
 
 ````bash
-cd apps/web-console && npx tsc -p tsconfig.json --noEmit && node scripts/gen-types.mjs --check && node scripts/gen-validator.mjs --check && npx vitest run && npx eslint src
+cd apps/web-console && npx tsc -p tsconfig.json --noEmit && node scripts/gen-types.mjs --check && node scripts/gen-validator.mjs --check && npx vitest run && npx eslint .
 ````
 
 Expected: `passed`
@@ -13005,9 +13109,17 @@ Run:
 cargo build --locked -p gatewayd && GATEWAYD_BIN="$PWD/target/debug/gatewayd" python3 -m pytest -q tests/integration/test_response_cache.py
 ````
 
-Expected: `29 passed`
+Expected: `47 passed`
 
-Then, in CI (Linux): `rust.yml` on both architectures, `web.yml`, `control-plane.yml` (including the managed test of Task 19 and the capability tests), and `package.yml` (the end-to-end suite on the release build and the cache soak with real memory and file checks). Do not mark the plan done on a Mac run alone: the definition of done of the spec (section 16) names Linux-only checks.
+Run:
+
+````bash
+cd apps/web-console && pnpm build && CI=true pnpm test:e2e
+````
+
+Expected: `passed`
+
+Then, in CI (Linux): `rust.yml` on both architectures, `web.yml` (the same console commands and the browser tests), `local-console.yml` (a release `gatewayd` and the browser tests against it), `control-plane.yml` (including the managed test of Task 19 and the capability tests), and `package.yml` (the end-to-end suite on the release build and the cache soak with real memory and file checks). Do not mark the plan done on a macOS run alone: the definition of done of the spec (section 16) names Linux-only checks.
 
 Before release, with the owner: the answers to the rows marked **(ask)** in "Decisions this plan takes by default", the performance run of Task 20 on the reference host, and the 24-hour soak (`cache_soak.py --duration 86400`), recorded as raw results.
 
@@ -13023,25 +13135,28 @@ Before release, with the owner: the answers to the rows marked **(ask)** in "Dec
 
 ## Spec conflicts and open points
 
-1. **A10, A11 and D17 claim bounds the code cannot give.** After the lock age timeout Pingora lets waiters recompete at most twice and then sends each uncached to the upstream (Task 2, V8): a herd is not "capped at three fills" and the upstream can see up to one request per waiting client, never more than without the cache and always bounded by `limits.max_in_flight`. When the first fill is fast, a herd makes one upstream request (tested with 20 clients). The honest criterion is time and held bytes, not a count: waiters are released together on an oversize or over-budget fill (V3), `gatewayd_cache_fill_bytes` returns to 0, and nothing is stored. The plan tests that. **(ask)** the owner should accept the corrected wording of A10 and A11 (availability and performance).
+1. **A10, A11 and D17 claim bounds the code cannot give.** After the lock age timeout Pingora lets waiters recompete at most twice and then sends each uncached to the upstream (Task 2, V8): a herd is not "capped at three fills" and the upstream can see up to one request per waiting client, never more than without the cache and always bounded by `limits.max_in_flight`. When the first fill is fast, a herd makes one upstream request (tested with 30 clients). The honest criterion is time and held bytes, not a count: a waiter can wait about 3 x `fill_timeout_ms` (`wait_timeout`), the upstream load a herd can cause is bounded by `limits.max_in_flight`, waiters are released together on an oversize or over-budget fill (V3), `gatewayd_cache_fill_bytes` returns to 0, and nothing is stored. Reproduced in Task 2 (V8): with a lock age of 600 ms and an upstream that took 1.5 s, 12 clients caused 12 upstream requests. The plan tests the time and byte bounds.
+
+   OWNER DECISION PENDING: A10/A11/D17. The owner has not accepted the corrected wording (availability and performance); the spec text and this plan differ until the owner decides.
 2. **Pingora's documentation of `mark_cacheable` is inverted** (its return value is the opposite of what the comment says); Task 2 pins the real behaviour.
 3. **Metric reason sets differ from spec section 10.1** (P5): fewer eviction reasons and derived lock-wait outcomes. **(ask)** only if the owner wants the longer lists; they need Pingora to report what it does not report today.
 4. **The last `NOT_ENFORCED` row of spec section 5.3 does not exist** (V12): the request header modifier cannot copy a request value.
-5. **Open owner decisions that concern security, scope or compatibility:** P11 (no caller address and no `Origin` upstream on cached requests, D20), P12 (closed header allow-list, D7), P13 (E4a ships with plan box 3 half open, D21), and the corrected A10 and A11. Everything else in the P-table is internal.
+5. **Open owner decisions that concern security, scope or compatibility:** P11 (no caller address and no `Origin` upstream on cached requests, D20), P12 (closed header allow-list, D7), P13 (E4a ships with plan box 3 half open, D21), the corrected A10 and A11 (D17), P16 (the admin socket parser accepts a body of at most 256 bytes on one path) and P17 (correlation identifiers are forwarded and not keyed). They are listed with their default in "Owner decisions still open" at the top. Everything else in the P-table is internal.
 6. **Not measured, so not claimed:** NFR-12 figures (A14), the 24-hour soak, behaviour on Linux CI, managed hot enablement (V13).
+7. **Known simplifications this plan keeps.** The generated TypeScript contract has the `response_cache` policy as an anonymous member of `Policy`, because `gen-types.mjs` is not changed (the console code works with it). A fill's byte budget is returned when its cache key is dropped, not at `finish`, so a slow client keeps up to `max_body_bytes` of the budget for a little longer: conservative, and it only lowers the concurrency of fills. The runtime of the cache is created when a document is prepared (Task 12), so a rejected first document leaves an idle runtime.
 
 ## What this plan could not verify
 
-- **Linux and CI.** Every command ran on macOS with a debug build. Nothing ran in GitHub Actions: not the amd64 and arm64 jobs, not `package.yml` with the soak, not `web.yml`. The memory and open-file checks of the soak read `/proc` and were vacuous on macOS.
-- **Managed mode (V13).** The managed test of Task 19 needs PostgreSQL 17 and the control plane. It was written against the helpers of that file and not run.
-- **The Python control-plane suite through `pytest`.** Only the new capability test was run, as a plain function; `test_distributor.py` and the rest were not run. The `python/local-console` test that lists the `/v1/status` keys was edited and not run (it needs that package's environment).
+- **Linux and CI.** Every command ran on macOS with a debug build. Nothing ran in GitHub Actions: not the amd64 and arm64 jobs, not `package.yml` with the soak, not `web.yml`, not `local-console.yml`. The Playwright browser tests of `web.yml` were run locally against the final tree and pass. The memory and open-file checks of the soak read `/proc` and were vacuous on macOS.
+- **Managed mode (V13).** The managed test of Task 19 needs PostgreSQL 17 and the control plane. It was written against the helpers of that file and not run, so "a managed rollout applies the cache fields without a restart" is expected from reading `restart.rs` and from the standalone reload test, and is not tested. The documentation says so.
+- **The Python control-plane suite through `pytest`.** `tests/test_outbox_consumer.py` (the whole file, 41 tests) was run in a virtual environment; the rest of the suite, which needs PostgreSQL (`test_distributor.py` and others), was not. The `python/local-console` test that lists the `/v1/status` keys was edited and not run (it needs that package's environment).
 - **Performance (V14).** `cache_hit_miss.py` was only compiled and its missing-tool exit checked: `oha` is not installed. No latency figure exists.
-- **Duration.** The longest soak run was 70 seconds, in a debug build; no 24-hour run exists.
+- **Duration.** The longest soak run was well under two minutes, in a debug build; no 24-hour run exists.
 - **HTTP/2 with TLS, client disconnects over HTTP/2, and gRPC or WebSocket routes.** The HTTP/2 hit was tested over cleartext only; a disconnect during a fill was tested over HTTP/1 only (V2).
 - **Release builds.** Every number and timing in this plan comes from debug builds.
-- **The console in a browser.** Unit tests, the type check and `eslint` pass; no browser test ran for the new kind.
-- **Memory accounting against the real heap (A9).** The store accounts by capacity and a fixed overhead of 512 bytes per entry; the measured overhead the spec asks for was not measured.
+- **The console in a browser.** Unit tests, the type check, `eslint`, `vite build` and the existing Playwright tests pass with the new demo document; no browser test exercises the new policy kind itself.
+- **Memory accounting against the real heap (A9).** The store accounts by capacity and a fixed overhead per entry. Task 10 measures that overhead with a counting allocator (about 250 bytes, 320 set) and fails when the accounted size is below the measured heap or more than 10 % above it, for one chunk, many 1-byte chunks and slices of a larger buffer. It was measured in a debug build on macOS; resident memory of the process (page granularity, fragmentation, the allocator in a release build on Linux) was not compared with the accounted bytes, because the soak's memory check reads `/proc`.
 
 ## Outline of E4b (not part of this plan)
 
-E4b adds `partition: principal | tenant` once E2 provides identity. It needs: the identity value in the key (`KeyParts.partition` already carries bytes), the authentication policies' canonical settings in the fingerprint (so a subject of another issuer never inherits a partition), removal of the `CAPABILITY_UNAVAILABLE` refusal in `unavailable_capabilities`, the `partition needs an authentication policy` validation (already compiled), and the partition and tenant leak tests of plan box 3b: two principals and two tenants, token replay across tenants, a partition value that is a prefix of another, and redaction of the identity in logs, metrics and status. It reuses the store, the hooks and the tests of this plan unchanged.
+E4b adds `partition: principal | tenant` once E2 provides identity. It needs: the identity value in the key (`KeyParts.partition` already carries bytes), the authentication policies' canonical settings in the fingerprint (so a subject of another issuer never inherits a partition), removal of the `CAPABILITY_UNAVAILABLE` refusal in `unavailable_capabilities`, the `partition needs an authentication policy` validation (Task 3 does not compile it; E4a refuses every partition other than `none` before it could matter), and the partition and tenant leak tests of plan box 3b: two principals and two tenants, token replay across tenants, a partition value that is a prefix of another, and redaction of the identity in logs, metrics and status. It reuses the store, the hooks and the tests of this plan unchanged.
