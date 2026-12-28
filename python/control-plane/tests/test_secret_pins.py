@@ -172,6 +172,41 @@ def test_a_revoked_newest_version_with_the_older_one_retired_leaves_nothing_to_p
     assert rows(database, "SELECT count(*) FROM revision_secrets") == [(0,)]
 
 
+def test_a_reference_to_a_secret_of_another_kind_is_refused_with_its_pointer(
+    api: TestClient, roles: dict[str, dict[str, str]], test_ca: TestCa, database: str
+) -> None:
+    set_id = create_set(api, roles["admin"])
+    add_secrets(api, roles, set_id, test_ca)
+    swapped = refs_document()
+    swapped["spec"]["listeners"][0]["tls"] = {"certificate_ref": "edge-key", "private_key_ref": "edge-cert"}
+    response = publish_draft(api, roles, set_id, swapped, 0, 0)
+    assert response.status_code == 422 and response.json()["code"] == "secret_kind_mismatch", response.text
+    assert {(e["code"], e["pointer"]) for e in response.json()["errors"]} == {
+        ("SECRET_KIND_MISMATCH", "/spec/listeners/0/tls/certificate_ref"),
+        ("SECRET_KIND_MISMATCH", "/spec/listeners/0/tls/private_key_ref"),
+    }
+    assert rows(database, "SELECT count(*) FROM revision_secrets") == [(0,)]
+    assert rows(database, "SELECT count(*) FROM revisions WHERE set_id = %s", (set_id,)) == [(0,)]
+
+
+def test_a_certificate_reference_may_not_name_a_bundle_or_a_client_secret(
+    api: TestClient, roles: dict[str, dict[str, str]], test_ca: TestCa
+) -> None:
+    set_id = create_set(api, roles["admin"])
+    add_secrets(api, roles, set_id, test_ca)
+    base = f"/api/v1/deployment-sets/{set_id}/secrets"
+    authority = test_ca.issue("pins-test-authority", ["api.localhost"]).cert_file.read_text()
+    for draft_version, (secret_id, kind, value) in enumerate((("edge-bundle", "ca_bundle", authority), ("edge-client", "client_secret", "c" * 16))):
+        created = api.post(base, json={"id": secret_id, "kind": kind, "media_type": "application/octet-stream", "value": value}, headers=roles["admin"])
+        assert created.status_code == 201, created.text
+        document = refs_document(secret_id)
+        document["spec"]["listeners"][0]["tls"]["certificate_ref"] = secret_id
+        response = publish_draft(api, roles, set_id, document, draft_version, 0)
+        assert response.status_code == 422 and response.json()["code"] == "secret_kind_mismatch", response.text
+        assert [(e["code"], e["pointer"]) for e in response.json()["errors"]] == [("SECRET_KIND_MISMATCH", "/spec/listeners/0/tls/certificate_ref")]
+        assert kind in response.json()["errors"][0]["message"]
+
+
 def test_a_document_without_references_pins_nothing(api: TestClient, roles: dict[str, dict[str, str]], database: str) -> None:
     set_id = create_set(api, roles["admin"])
     assert publish_draft(api, roles, set_id, example_document(), 0, 0).status_code == 201

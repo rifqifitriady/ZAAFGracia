@@ -26,7 +26,7 @@ from gateway_control.audit import AuditEntry, audited, write
 from gateway_control.logs import log
 from gateway_control.problems import BIGINT_MAX, Problem, if_match_of, parse_if_match, read_json
 from gateway_control.rbac import SetAccess, forbidden, meets, set_access
-from gateway_control.secret_refs import references
+from gateway_control.secret_refs import reference_kind, references
 from gateway_control.services import Services, get_services
 from gateway_control.store import drafts as drafts_store
 from gateway_control.store import outbox as outbox_store
@@ -158,7 +158,9 @@ async def lock_secrets(conn: Connection, set_id: UUID, ids: list[str]) -> None:
 async def resolve_pins(conn: Connection, set_id: UUID, document: bytes) -> list[secrets_store.Pin]:
     """The versions a draft pins. 422 `secret_unavailable` (one error per reference, with its pointer) when an
     id has no version that is neither retired nor revoked: `SECRET_REVOKED` when it has a revoked version,
-    `SECRET_MISSING` when it does not exist or only has retired ones. 422 `secrets_too_large` when the pins
+    `SECRET_MISSING` when it does not exist or only has retired ones. 422 `secret_kind_mismatch` (one error per
+    reference) when a secret is not of the kind its reference field needs: a certificate chain for
+    `certificate_ref`, a private key for `private_key_ref`. 422 `secrets_too_large` when the pins
     would not fit one snapshot (the node would refuse it with SECRETS_TOO_LARGE)."""
     refs = references(json.loads(document))
     ids = sorted({secret_id for secret_id, _ in refs})
@@ -180,6 +182,20 @@ async def resolve_pins(conn: Connection, set_id: UUID, document: bytes) -> list[
                     ),
                 }
                 for secret_id, pointer in missing
+            ],
+        )
+    kinds = await secrets_store.kinds_of(conn, set_id, ids)
+    mismatched = [(secret_id, pointer) for secret_id, pointer in refs if kinds[secret_id] != reference_kind(pointer)]
+    if mismatched:
+        raise Problem(
+            422, "secret_kind_mismatch", "A referenced secret is not of the kind its reference needs.",
+            errors=[
+                {
+                    "code": "SECRET_KIND_MISMATCH",
+                    "pointer": pointer,
+                    "message": f"this reference needs a secret of kind {reference_kind(pointer)}, not {kinds[secret_id]}",
+                }
+                for secret_id, pointer in mismatched
             ],
         )
     pins = [secrets_store.Pin(c.secret_id, c.version, c.sha256) for c in (candidates[i] for i in sorted(candidates))]

@@ -7,6 +7,10 @@ from __future__ import annotations
 from typing import Any
 
 
+# The kind of secret each reference field must name.
+REFERENCE_KINDS = {"certificate_ref": "tls_certificate", "private_key_ref": "tls_private_key"}
+
+
 def references(document: Any) -> list[tuple[str, str]]:
     """`(secret id, JSON pointer of the reference)` in document order: `tls.certificate_ref` and
     `tls.private_key_ref` of each HTTPS listener. The node keeps `tls` for HTTPS listeners only, so a
@@ -21,7 +25,7 @@ def references(document: Any) -> list[tuple[str, str]]:
             tls = listener.get("tls")
             if not isinstance(tls, dict):
                 continue
-            for key in ("certificate_ref", "private_key_ref"):
+            for key in REFERENCE_KINDS:
                 value = tls.get(key)
                 if isinstance(value, str):
                     found.append((value, f"/spec/listeners/{index}/tls/{key}"))
@@ -31,3 +35,8 @@ def references(document: Any) -> list[tuple[str, str]]:
 def referenced_secret_ids(document: Any) -> list[str]:
     """Sorted, unique ids named by `references(document)`."""
     return sorted({secret_id for secret_id, _ in references(document)})
+
+
+def reference_kind(pointer: str) -> str:
+    """The kind of secret the reference at `pointer` (as `references` returns it) must name."""
+    return REFERENCE_KINDS[pointer.rsplit("/", 1)[-1]]

@@ -168,18 +168,12 @@ async def pin_candidates(conn: Connection, set_id: UUID, ids: list[str]) -> dict
     return {row["secret_id"]: VersionRow(**row) for row in await cursor.fetchall()}
 
 
-async def sealed_of(conn: Connection, set_id: UUID, secret_id: str, version: int) -> tuple[str, Sealed] | None:
-    """`(kind, sealed)` of one stored version, for the distributor and rewrap."""
-    cursor = await conn.execute(
-        """SELECT s.kind, v.ciphertext, v.nonce, v.wrapped_key, v.wrap_nonce, v.kek_id
-           FROM secret_versions v JOIN secrets s ON s.set_id = v.set_id AND s.secret_id = v.secret_id
-           WHERE v.set_id = %s AND v.secret_id = %s AND v.version = %s""",
-        (set_id, secret_id, version),
-    )
-    row = await cursor.fetchone()
-    if row is None:
-        return None
-    return row["kind"], Sealed(bytes(row["ciphertext"]), bytes(row["nonce"]), bytes(row["wrapped_key"]), bytes(row["wrap_nonce"]), row["kek_id"])
+async def kinds_of(conn: Connection, set_id: UUID, ids: list[str]) -> dict[str, str]:
+    """The kind of each of `ids` that exists."""
+    if not ids:
+        return {}
+    cursor = await conn.execute("SELECT secret_id, kind FROM secrets WHERE set_id = %s AND secret_id = ANY(%s)", (set_id, ids))
+    return {row["secret_id"]: row["kind"] for row in await cursor.fetchall()}
 
 
 @dataclass(frozen=True)
@@ -210,8 +204,8 @@ async def pins_of(conn: Connection, set_id: UUID, generation: int) -> list[Pin]:
     return [Pin(r["secret_id"], int(r["version"]), bytes(r["sha256"])) for r in await cursor.fetchall()]
 
 
-MAX_BUNDLE_SECRETS = 64  # the node's MAX_SECRETS (Task 5)
-MAX_BUNDLE_BYTES = 3_145_728  # the node's MAX_SECRET_TOTAL_BYTES (Task 5)
+MAX_BUNDLE_SECRETS = 64  # the node's limit on secrets in one bundle
+MAX_BUNDLE_BYTES = 3_145_728  # the node's limit on the total size of the values of one bundle
 
 
 async def lock_referenced(conn: Connection, set_id: UUID, ids: list[str]) -> None:
