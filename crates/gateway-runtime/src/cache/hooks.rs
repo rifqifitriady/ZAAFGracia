@@ -101,6 +101,9 @@ pub(crate) struct CacheCtx {
     not_stored: Option<NotStored>,
     raw_304: Option<Raw304>,
     entered: Option<Entered>,
+    /// The sequence of the stale entry this request found, so that removing
+    /// it later cannot remove an entry a waiter stored in between.
+    stale_version: Option<u64>,
     /// The `Age` of the response a hit sent.
     age_sent: Option<u64>,
 }
@@ -400,6 +403,12 @@ pub(crate) fn response_filter(
     // request came in.
     if cctx.entered.is_none() {
         cctx.entered = Entered::of(session.cache.phase());
+        if cctx.entered == Some(Entered::Stale) {
+            cctx.stale_version = session
+                .cache
+                .maybe_cache_meta()
+                .and_then(ResponseCacheStore::entry_version);
+        }
     }
     if let Some(raw) = cctx.raw_304.take()
         && matches!(session.cache.phase(), CachePhase::Stale)
@@ -461,8 +470,9 @@ fn drop_stale_entry(session: &Session, cctx: &CacheCtx) {
         .as_ref()
         .map(|account| account.store())
         .or_else(|| route::runtime().map(|runtime| runtime.store));
-    if let Some(store) = store {
-        store.remove(&session.cache.cache_key().combined_bin());
+    // Only the entry this request found: one a waiter stored since is fresh.
+    if let (Some(store), Some(version)) = (store, cctx.stale_version) {
+        store.remove_version(&session.cache.cache_key().combined_bin(), version);
     }
 }
 
@@ -564,6 +574,9 @@ fn disabled_reason(reason: NoCacheReason) -> Option<NotStored> {
         }
         NoCacheReason::StorageError | NoCacheReason::InternalError => Some(NotStored::StorageError),
         NoCacheReason::Custom("head_miss") => None,
+        // A 304 answered a request that carried no validator: not a response
+        // that can be stored.
+        NoCacheReason::Custom("304 on miss") => Some(NotStored::Status),
         NoCacheReason::Custom(name) => Some(
             NotStored::ALL
                 .iter()
@@ -1036,6 +1049,8 @@ mod tests {
         assert_eq!(name(Custom("nonsense")), Some("storage_error"));
         // A HEAD that is forwarded is a plain miss.
         assert_eq!(name(Custom("head_miss")), None);
+        // A 304 to a request that was not conditional is an uncacheable status.
+        assert_eq!(name(Custom("304 on miss")), Some("status"));
         assert_eq!(name(UpstreamError), None);
         for name in NotStored::ALL.iter().map(|r| r.as_str()) {
             assert_ne!(name, "lock_timeout");
@@ -2013,6 +2028,37 @@ mod tests {
             );
         }
         assert_eq!(fx.store().entries(), 0);
+    }
+
+    /// A waiter that recompeted after the lock aged out may store a fresh
+    /// entry between this request's lookup and its uncacheable answer; that
+    /// entry is not the one the request found and must stay.
+    #[tokio::test]
+    async fn a_stale_removal_leaves_an_entry_stored_since_the_lookup() {
+        let fx = Fixture::new();
+        let path = "/raced";
+        stale_entry(&fx, path, Duration::ZERO).await;
+        let (mut session, _c) = get_session(path).await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut session, &mut cctx);
+        found(&mut session, HitStatus::Expired).await;
+
+        // The fresh entry takes the key over while the request is upstream.
+        stale_entry(&fx, path, Duration::from_secs(60)).await;
+
+        let refused = head(
+            200,
+            &[("content-length", "3"), ("cache-control", "no-store")],
+        );
+        let RespCacheable::Uncacheable(why) =
+            response_filter(&session, &refused, fx.cache(), &mut cctx, SystemTime::now()).unwrap()
+        else {
+            panic!("a no-store answer is not cacheable");
+        };
+        session.cache.disable(why);
+        assert_eq!(cctx.not_stored, Some(NotStored::NoStore));
+        assert!(the_key_is_stored(&fx, path).await);
+        assert_eq!(fx.store().entries(), 1);
     }
 
     #[tokio::test]

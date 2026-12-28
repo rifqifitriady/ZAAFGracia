@@ -57,15 +57,10 @@ const ALLOW_LIST: [&str; 20] = [
     "if-modified-since",
 ];
 
-/// Removed by `sanitize_forwarding_headers` before the upstream sees the
-/// request (class R), so they cannot make two callers differ.
-const REMOVED_BY_GATEWAY: [&str; 5] = [
-    "forwarded",
-    "x-forwarded-for",
-    "x-forwarded-host",
-    "x-forwarded-proto",
-    "x-real-ip",
-];
+// Removed by `sanitize_forwarding_headers` before the upstream sees the
+// request (class R), so they cannot make two callers differ. It is the very
+// list that function removes, so the two cannot drift apart.
+use crate::proxy::FORWARDING_HEADERS as REMOVED_BY_GATEWAY;
 
 const METHOD_OVERRIDE: [&str; 3] = [
     "x-http-method-override",

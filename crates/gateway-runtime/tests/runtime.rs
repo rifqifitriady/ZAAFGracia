@@ -447,6 +447,42 @@ fn the_response_cache_example_is_servable_and_warns_about_nothing() {
 }
 
 #[test]
+fn a_partition_is_refused_for_a_managed_node_and_for_a_standalone_one() {
+    let mut doc = example("gateway-jwt.json");
+    doc["spec"]["response_cache_store"] = json!({});
+    doc["spec"]["policies"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "cache", "kind": "response_cache", "partition": "tenant"}));
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["jwt-orders", "ip-limit", "cache"]);
+    let config = compile(&doc);
+    for mode in [
+        gateway_runtime::Mode::Standalone,
+        gateway_runtime::Mode::Managed,
+    ] {
+        let refused = gateway_runtime::unavailable_capabilities_in(&config, mode);
+        assert_eq!(
+            refused
+                .iter()
+                .map(|p| (p.code, p.pointer.as_str()))
+                .collect::<Vec<_>>(),
+            [("CAPABILITY_UNAVAILABLE", "/spec/policies/2/partition")],
+            "{mode:?}"
+        );
+    }
+
+    // The same document with the partition none is accepted in both modes.
+    doc["spec"]["policies"][2]["partition"] = json!("none");
+    let config = compile(&doc);
+    for mode in [
+        gateway_runtime::Mode::Standalone,
+        gateway_runtime::Mode::Managed,
+    ] {
+        assert!(gateway_runtime::unavailable_capabilities_in(&config, mode).is_empty());
+    }
+}
+
+#[test]
 fn a_partition_is_refused_and_unreachable_cache_settings_warn() {
     // Partitions by identity wait for E2.
     let mut doc = example("gateway-jwt.json");
@@ -553,8 +589,8 @@ fn explain_gives_the_decision_of_the_request_path() {
 
     let plain = explain_cache(route, "GET", &host, "/api/items", None).unwrap();
     assert_eq!(plain.bypass, None);
-    // The request path needs the host the route serves; without it the
-    // request bypasses the cache.
+    // The request path needs a host to key on; a request without a `Host`
+    // header (or an authority) bypasses the cache.
     assert_eq!(
         explain_cache(route, "GET", &[], "/api/items", None)
             .unwrap()

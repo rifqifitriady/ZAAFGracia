@@ -335,7 +335,13 @@ impl ResponseCacheStore {
 
     /// Evicts one entry by second chance; `false` when the store is empty.
     /// Inside the commit section.
-    fn evict_one(&self, commit: &mut Commit, dropped: &mut Vec<Arc<Entry>>) -> bool {
+    /// `counter` is the eviction reason the removal is counted under.
+    fn evict_one(
+        &self,
+        commit: &mut Commit,
+        dropped: &mut Vec<Arc<Entry>>,
+        counter: fn(&Counters) -> &AtomicU64,
+    ) -> bool {
         let mut budget: usize = commit.rings.iter().map(VecDeque::len).sum::<usize>() * 2 + 8;
         let mut skipped_shards = 0;
         while budget > 0 && skipped_shards < SHARDS {
@@ -364,9 +370,7 @@ impl ResponseCacheStore {
             }
             if let Some(removed) = self.remove_exact(&key, seq) {
                 self.account_removed(&removed);
-                self.counters
-                    .evicted_capacity
-                    .fetch_add(1, Ordering::Relaxed);
+                counter(&self.counters).fetch_add(1, Ordering::Relaxed);
                 dropped.push(removed);
                 commit.cursor = commit.cursor.wrapping_add(1);
                 return true;
@@ -460,7 +464,7 @@ impl ResponseCacheStore {
         while self.bytes.load(Ordering::Acquire) + entry.cost > max_total
             || self.entries.load(Ordering::Acquire) + 1 > max_entries
         {
-            if !self.evict_one(&mut commit, dropped) {
+            if !self.evict_one(&mut commit, dropped, |c| &c.evicted_capacity) {
                 return Err(NotStored::StorageError);
             }
         }
@@ -502,24 +506,37 @@ impl ResponseCacheStore {
 
     // ----- invalidation ----------------------------------------------------
 
-    /// Removes the entry stored under `hash`, if any (a 304 that may no longer
-    /// refresh it). Returns whether one was removed.
-    pub(crate) fn remove(&self, hash: &HashBinary) -> bool {
+    /// The sequence of the entry a lookup returned `meta` for, when it came
+    /// from this store.
+    pub(crate) fn entry_version(meta: &CacheMeta) -> Option<u64> {
+        meta.extensions().get::<EntryVersion>().map(|v| v.0)
+    }
+
+    /// Removes the entry stored under `hash` only if it is still the one with
+    /// sequence `seq` (the one a request found stale): an entry committed
+    /// meanwhile by a request that recompeted is another one and stays.
+    /// Returns whether one was removed.
+    pub(crate) fn remove_version(&self, hash: &HashBinary, seq: u64) -> bool {
         let removed = {
             let _commit = lock(&self.commit);
-            let seq = self
-                .shard(hash)
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(hash)
-                .map(|e| e.seq);
-            seq.and_then(|seq| self.remove_exact(hash, seq))
-                .inspect(|entry| {
-                    self.account_removed(entry);
-                    self.counters.purged.fetch_add(1, Ordering::Relaxed);
-                })
+            self.remove_exact(hash, seq).inspect(|entry| {
+                self.account_removed(entry);
+                self.counters.purged.fetch_add(1, Ordering::Relaxed);
+            })
         };
         removed.is_some()
+    }
+
+    /// Removes the entry stored under `hash`, whichever it is.
+    #[cfg(test)]
+    pub(crate) fn remove(&self, hash: &HashBinary) -> bool {
+        let seq = self
+            .shard(hash)
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(hash)
+            .map(|e| e.seq);
+        seq.is_some_and(|seq| self.remove_version(hash, seq))
     }
 
     /// What is reachable now, among the entries `counted` selects. An entry
@@ -634,7 +651,7 @@ impl ResponseCacheStore {
             while dropped.len() < SWEEP_CHUNK
                 && (self.bytes() > max_total || self.entries() > max_entries)
             {
-                if !self.evict_one(&mut commit, &mut dropped) {
+                if !self.evict_one(&mut commit, &mut dropped, |c| &c.evicted_swept) {
                     break;
                 }
             }
@@ -1504,6 +1521,9 @@ mod tests {
         }
         assert_eq!(steps, 2, "600 entries down to 100 in chunks of 256");
         assert_eq!(store.entries(), 100);
+        // The surplus is counted as `sweep`, not as a capacity eviction.
+        assert_eq!(store.counters.evicted_swept.load(Ordering::Relaxed), 500);
+        assert_eq!(store.counters.evicted_capacity.load(Ordering::Relaxed), 0);
         store.audit();
         store.set_limits(limits(10_000, 1000));
         while store.over_limits() {
@@ -1838,6 +1858,36 @@ mod tests {
         assert!(hit(store, &route, "/a").await.is_none());
         assert!(hit(store, &route, "/b").await.is_some());
         assert_eq!(store.counters.purged.load(Ordering::Relaxed), 1);
+        store.audit();
+    }
+
+    #[tokio::test]
+    async fn a_stale_removal_by_version_leaves_an_entry_committed_since() {
+        let store = leak(limits(1 << 20, 100));
+        let route = store.new_route([1; 16], None);
+        fill(store, &route, "/a", b"old").await.unwrap();
+        let key = lookup_key(store, &route, "/a");
+        let (meta, _) = store.lookup(&key, &span()).await.unwrap().unwrap();
+        let read = ResponseCacheStore::entry_version(&meta).unwrap();
+        let hash = key.combined_bin();
+
+        // A request that recompeted stored a fresh entry meanwhile.
+        fill(store, &route, "/a", b"fresh").await.unwrap();
+        assert!(!store.remove_version(&hash, read));
+        assert_eq!(
+            hit(store, &route, "/a").await.unwrap(),
+            Bytes::from_static(b"fresh")
+        );
+        assert_eq!(store.entries(), 1);
+        assert_eq!(store.counters.purged.load(Ordering::Relaxed), 0);
+
+        // The version of the entry that is there removes it.
+        let key = lookup_key(store, &route, "/a");
+        let (meta, _) = store.lookup(&key, &span()).await.unwrap().unwrap();
+        let current = ResponseCacheStore::entry_version(&meta).unwrap();
+        assert_ne!(current, read);
+        assert!(store.remove_version(&hash, current));
+        assert!(hit(store, &route, "/a").await.is_none());
         store.audit();
     }
 

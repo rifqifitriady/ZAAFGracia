@@ -1154,7 +1154,10 @@ fn forward_headers(
     Ok(())
 }
 
-const FORWARDING_HEADERS: [&str; 5] = [
+/// The client-supplied forwarding headers the gateway removes (or rewrites)
+/// before the upstream sees a request; the cache's eligibility scan skips the
+/// same names.
+pub(crate) const FORWARDING_HEADERS: [&str; 5] = [
     "forwarded",
     "x-forwarded-for",
     "x-forwarded-host",

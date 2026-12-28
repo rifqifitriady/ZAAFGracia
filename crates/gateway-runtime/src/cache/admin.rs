@@ -2,13 +2,13 @@
 //! need from the cache (design sections 7.9, 10 and 12).
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gateway_telemetry::Metrics;
 use serde_json::{Value, json};
 
 use super::route::{CacheRuntime, runtime};
-use super::store::ResponseCacheStore;
+use super::store::{Counters, ResponseCacheStore};
 use crate::snapshot::{Snapshot, SnapshotStore};
 
 /// One janitor tick: sweeps what became unreachable, then evicts while a
@@ -215,23 +215,14 @@ fn register_with(
         "Entries removed from the cache, by reason.",
         "reason",
         move || {
-            let Some(runtime) = runtime() else {
-                return Vec::new();
+            // Zeros without a runtime, like the gauges above.
+            let count = |f: fn(&Counters) -> &AtomicU64| {
+                runtime().map_or(0.0, |r| f(&r.store.counters).load(Ordering::Relaxed) as f64)
             };
-            let c = &runtime.store.counters;
             vec![
-                (
-                    "capacity".to_string(),
-                    c.evicted_capacity.load(Ordering::Relaxed) as f64,
-                ),
-                (
-                    "route_share".to_string(),
-                    c.evicted_share.load(Ordering::Relaxed) as f64,
-                ),
-                (
-                    "sweep".to_string(),
-                    c.evicted_swept.load(Ordering::Relaxed) as f64,
-                ),
+                ("capacity".to_string(), count(|c| &c.evicted_capacity)),
+                ("route_share".to_string(), count(|c| &c.evicted_share)),
+                ("sweep".to_string(), count(|c| &c.evicted_swept)),
             ]
         },
     );
@@ -464,7 +455,9 @@ mod tests {
         maintain(store);
         assert!(!store.over_limits());
         assert_eq!(store.entries(), 2);
-        assert_eq!(store.counters.evicted_capacity.load(Ordering::Relaxed), 4);
+        // The surplus after a lowered limit is the janitor's work: `sweep`.
+        assert_eq!(swept(store), 4);
+        assert_eq!(store.counters.evicted_capacity.load(Ordering::Relaxed), 0);
 
         let mut limits: Limits = store.limits();
         limits.max_total_bytes = 1;
@@ -527,6 +520,28 @@ mod tests {
         assert!(text.contains("gatewayd_cache_evictions_total{reason=\"capacity\"} 0\n"));
         assert!(text.contains("gatewayd_cache_evictions_total{reason=\"route_share\"} 0\n"));
         assert_eq!(sample(&text, "cache_verifier_mismatch_total"), 0.0);
+    }
+
+    #[tokio::test]
+    async fn a_gateway_without_a_cache_exposes_zeros() {
+        fn none() -> Option<&'static CacheRuntime> {
+            None
+        }
+        let metrics = Metrics::new("test");
+        let snapshots = Arc::new(SnapshotStore::new(
+            Snapshot::prepare(config(|_| {}), 1).unwrap(),
+        ));
+        register_with(&metrics, &snapshots, none);
+        let text = metrics.render();
+        assert_eq!(sample(&text, "cache_entries"), 0.0);
+        for reason in ["capacity", "route_share", "sweep"] {
+            assert!(
+                text.contains(&format!(
+                    "gatewayd_cache_evictions_total{{reason=\"{reason}\"}} 0\n"
+                )),
+                "{reason}\n{text}"
+            );
+        }
     }
 
     #[tokio::test]
