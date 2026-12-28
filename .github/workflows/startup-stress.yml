@@ -2,8 +2,10 @@ name: startup-stress
 
 # Starts and stops the release gatewayd thousands of times with the configurations of the end-to-end
 # suite, and counts the processes that die from a signal. It exists to measure how often gatewayd
-# crashes at start-up (a SIGSEGV seen on Linux amd64, about once in a few thousand starts) and to
-# catch a crash with a core dump and a native backtrace. Opt-in: run it by hand from the Actions tab.
+# crashes and to catch one with a core dump and a native backtrace. Opt-in: run it by hand from the
+# Actions tab. `compare_refs` builds other branches too (for example the commit before a fix) and
+# alternates between the builds, so that a difference between them is not a difference between
+# machines. Any crash fails the job.
 on:
   workflow_dispatch:
     inputs:
@@ -20,18 +22,12 @@ on:
         description: "Branches to build as well and run against this one, comma separated (cycles alternate between the builds, so all see the same machine); empty for none"
         default: ""
 
-  # TEMPORARY: lets this pull request run the job once, before the workflow is on main.
-  pull_request:
-    paths:
-      - ".github/workflows/startup-stress.yml"
-
 permissions:
   contents: read
 
 env:
   RUST_TOOLCHAIN: "1.99.1"
-  # TEMPORARY with the pull_request trigger: the pull request run compares against main and the response cache branch.
-  COMPARE_REFS: ${{ inputs.compare_refs || (github.event_name == 'pull_request' && 'main,feat/cache-e4a') || '' }}
+  COMPARE_REFS: ${{ inputs.compare_refs }}
   OPENSSL_NO_VENDOR: "1"
   CARGO_TERM_COLOR: always
 
@@ -98,7 +94,7 @@ jobs:
         env:
           CYCLES: ${{ inputs.cycles || '12000' }}
           PARALLEL: ${{ inputs.parallel || '6' }}
-          MAX_MINUTES: ${{ inputs.max_minutes || (github.event_name == 'pull_request' && '2') || '14' }}
+          MAX_MINUTES: ${{ inputs.max_minutes || '14' }}
         run: |
           ulimit -c unlimited
           cd tests/integration

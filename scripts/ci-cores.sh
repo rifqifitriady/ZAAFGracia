@@ -23,10 +23,9 @@ enable() {
     return 0
   fi
   # A throwaway process that dies from SIGSEGV must leave a core file in DIR.
-  (
-    ulimit -c unlimited
-    sh -c 'kill -SEGV $$'
-  ) >/dev/null 2>&1
+  {
+    sh -c 'ulimit -c unlimited; kill -SEGV $$'
+  } >/dev/null 2>&1
   local found=("$dir"/core.sh.*)
   if [ -e "${found[0]}" ]; then
     rm -f "${found[@]}"
