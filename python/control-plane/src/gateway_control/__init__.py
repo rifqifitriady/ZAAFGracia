@@ -13,6 +13,6 @@ except ModuleNotFoundError as error:
     if error.name != "gateway_distributor":
         raise
     raise ModuleNotFoundError(
-        "the distributor core package is not installed; from python/control-plane run `pip install --no-deps -e ../distributor-core`",
+        "the distributor core package is not installed; from python/control-plane run `pip install --no-deps --no-build-isolation -e ../distributor-core`",
         name="gateway_distributor",
     ) from None

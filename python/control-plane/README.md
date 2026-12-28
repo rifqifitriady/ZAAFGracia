@@ -17,7 +17,7 @@ coalesce into the newest); see [Distributor (C2)](#distributor-c2). Every publis
 
 Python 3.12 or newer. Every third-party dependency is pinned with hashes in `requirements.lock`. The
 control plane imports the distributor core, the sibling package `python/distributor-core`
-(`gateway_distributor`), which the Kubernetes controller shares; install it after the lock file, also
+(`gateway_distributor`), which the Kubernetes controller will share; install it after the lock file, also
 without dependencies (its pins are the same as this package's, and a test keeps them equal).
 
 ```sh
@@ -30,7 +30,7 @@ python3 -m venv .venv
 
 A checkout that is updated with `git pull` alone, without that last command, cannot import the core:
 importing `gateway_control` raises a `ModuleNotFoundError` whose message names the command, and the
-`gateway-control` command prints that message as one line and exits 1. An environment installed before
+`gateway-control` command prints that message as one line and exits 4. An environment installed before
 K1a runs the `-e .` line once more, so that its `gateway-control` command is the new one.
 
 ## Configuration
@@ -114,6 +114,7 @@ the database is unreachable within 10 s. Exit codes, the same for both commands:
 | 1 | `migrate --check` found pending migrations; nothing was changed. |
 | 2 | Invalid arguments, or a config file that cannot be read, is not JSON, has an unknown key or a bad value, or whose `database.dsn_file` is not a connection string libpq can parse. The message names the key, never the value. |
 | 3 | The database is unreachable within 10 s (`database_unavailable`), any other database error such as a failed statement or a missing privilege (`database_error`, with the error class and SQLSTATE but never the server's message), a migration file changed after it was applied (`migration_checksum_mismatch`), the database has a migration this release does not ship (`migration_unknown`), or `serve` found the schema not current (`schema_outdated`). |
+| 4 | The distributor core package is not installed: the command prints one line that names the install command and does nothing else. |
 
 `serve` also reads `gatewayd --version` and opens the database pool at startup; if either fails,
 the process stops during startup instead of serving. Logs are JSON lines on stderr; the access log is
