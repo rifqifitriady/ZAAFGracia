@@ -701,6 +701,7 @@ impl ProxyHttp for GatewayProxy {
                         .and_then(|r| r.effective.host.as_deref()),
                 }
             }),
+            cache: None,
         };
         self.telemetry.observe(&obs);
         if let Some(line) = access_line(events::level().into(), &obs) {
