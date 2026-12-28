@@ -4,12 +4,15 @@ Not part of the regular test run; the package workflow runs it for a short
 time, and a manual run of 24 hours is recorded with the other NFR-10 evidence.
 Checks, at every sample: `gatewayd_cache_bytes` is within
 `gatewayd_cache_limit_bytes`, entries are within the entry limit; and at the
-end: fill bytes and fills in flight are back to 0, resident memory did not
+end: no more client errors than a small allowance, entries survive an
+unrelated reload, fill bytes and fills in flight are back to 0, resident
+memory did not
 grow more than the allowed factor after warm-up, and the open file count did
 not grow more than the allowed slack. The last two read
 `process_resident_memory_bytes` and `process_open_fds`, which gatewayd takes
 from /proc: they are meaningful on Linux only. The report is written as
-measured.
+measured. The gateway's stderr is kept next to the report
+(`<report stem>-gateway.log`), so a failed run leaves its evidence behind.
 
     python3 tests/performance/cache_soak.py --output cache-soak.json [--duration 600]
 
@@ -23,6 +26,7 @@ import argparse
 import copy
 import json
 import random
+import shutil
 import sys
 import tempfile
 import threading
@@ -44,6 +48,9 @@ SAMPLE_EVERY_S = 5
 RSS_GROWTH_FACTOR = 1.25
 RSS_GROWTH_SLACK_KIB = 8 * 1024
 FD_GROWTH_MAX = 16
+# Client errors the run tolerates: a handful, plus one per 10,000 requests.
+CLIENT_ERROR_ALLOWANCE = 5
+CLIENT_ERROR_PER_REQUESTS = 10_000
 OBJECTS = 2000
 SIZES = (512, 4 * 1024, 64 * 1024, 256 * 1024)
 STORE = {"max_total_bytes": 64 * 1024 * 1024, "max_entries": 1000}
@@ -76,12 +83,14 @@ def main() -> int:
     gw = Gateway(config, workdir)
     stop = threading.Event()
     errors: list[str] = []
+    requests = [0]
 
     def worker(seed: int) -> None:
         rng = random.Random(seed)
         with httpx.Client(timeout=10, base_url=gw.url, headers={"host": "api.localhost"}) as client:
             while not stop.is_set():
                 try:
+                    requests[0] += 1
                     r = client.get(f"/api/o/{rng.randrange(OBJECTS)}")
                     if r.status_code != 200:
                         errors.append(f"status {r.status_code}")
@@ -121,10 +130,13 @@ def main() -> int:
                 unrelated["spec"]["policies"].append(
                     {"id": f"spare{generation}", "kind": "ip_access", "allow": ["127.0.0.0/8"]}
                 )
+                before = sample(gw.metrics(), "gatewayd_cache_entries")
                 gw.write_config(unrelated)
                 code, _ = gw.admin("POST", "/v1/reload")
                 if code != 200:
                     failures.append(f"reload answered {code}")
+                elif before > 0 and sample(gw.metrics(), "gatewayd_cache_entries") == 0:
+                    failures.append(f"an unrelated reload at {row['t']}s emptied the cache")
                 last_reload = now
             if now - last_flush >= 60:
                 code, _ = flush(gw)
@@ -140,6 +152,12 @@ def main() -> int:
         stop.set()
         gw.stop()
         upstream.close()
+        # Keep the gateway's log with the report; the rest of the working
+        # directory is scratch.
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        log_copy = args.output.with_name(f"{args.output.stem}-gateway.log")
+        shutil.copyfile(gw.log_path, log_copy)
+        shutil.rmtree(workdir, ignore_errors=True)
 
     settled = [s for s in samples if s["t"] >= WARMUP_S]
     if settled:
@@ -148,11 +166,15 @@ def main() -> int:
             failures.append("resident memory grew past the allowed factor")
         if last["open_fds"] - first["open_fds"] > FD_GROWTH_MAX:
             failures.append("open files grew past the allowed slack")
+    allowed_errors = CLIENT_ERROR_ALLOWANCE + requests[0] // CLIENT_ERROR_PER_REQUESTS
+    if len(errors) > allowed_errors:
+        failures.append(f"{len(errors)} client errors in {requests[0]} requests (allowed {allowed_errors})")
     if sample(final, "gatewayd_cache_fill_bytes") != 0 or sample(final, "gatewayd_cache_fills_in_flight") != 0:
         failures.append("fills still hold bytes after the clients stopped")
     result = {
         "profile": {"duration_s": args.duration, "workers": args.workers, "objects": OBJECTS, "store": STORE},
         "samples": samples,
+        "requests": requests[0],
         "client_errors": len(errors),
         "client_error_kinds": sorted(set(errors))[:10],
         "upstream_requests": upstream.count(),

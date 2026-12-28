@@ -17,6 +17,10 @@ on:
       - "tests/performance/cache_soak.py"
       - "tests/integration/cache_upstream.py"
       - "tests/integration/test_response_cache.py"
+      - "tests/integration/upstreams.py"
+      - "tests/integration/test_cors.py"
+      - "tests/integration/test_ip_access.py"
+      - "tests/integration/test_policy.py"
       - "tests/integration/conftest.py"
       - ".github/workflows/package.yml"
       - ".github/workflows/release.yml"
@@ -37,6 +41,10 @@ on:
       - "tests/performance/cache_soak.py"
       - "tests/integration/cache_upstream.py"
       - "tests/integration/test_response_cache.py"
+      - "tests/integration/upstreams.py"
+      - "tests/integration/test_cors.py"
+      - "tests/integration/test_ip_access.py"
+      - "tests/integration/test_policy.py"
       - "tests/integration/conftest.py"
       - ".github/workflows/package.yml"
       - ".github/workflows/release.yml"
@@ -132,6 +140,8 @@ jobs:
             --ignore=tests/integration/test_python_plugin_managed.py
       - name: Short soak
         id: soak
+        # The release call passes 600 s; the rest of the step is start-up and the report.
+        timeout-minutes: 25
         env:
           SOAK_SECONDS: ${{ inputs.soak-seconds || 120 }}
         run: |
@@ -140,6 +150,7 @@ jobs:
             --duration "$SOAK_SECONDS" --rate 200 --report "dist/soak-${{ matrix.arch }}.json"
       - name: Response cache soak
         id: cache-soak
+        timeout-minutes: 25
         env:
           SOAK_SECONDS: ${{ inputs.soak-seconds || 120 }}
         run: |
@@ -157,6 +168,7 @@ jobs:
             dist/soak-${{ matrix.arch }}.json
             dist/soak-${{ matrix.arch }}-gateway.log
             dist/cache-soak-${{ matrix.arch }}.json
+            dist/cache-soak-${{ matrix.arch }}-gateway.log
           if-no-files-found: warn
           retention-days: 14
       - name: Package tarball

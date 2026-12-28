@@ -92,6 +92,7 @@ def main() -> int:
     finally:
         gw.stop()
         upstream.close()
+        shutil.rmtree(workdir, ignore_errors=True)
     result = {
         "versions": {
             "gatewayd": next((l for l in final.splitlines() if l.startswith("gatewayd_build_info")), None),
