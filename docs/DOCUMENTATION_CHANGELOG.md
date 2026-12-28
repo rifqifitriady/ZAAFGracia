@@ -1,5 +1,15 @@
 # Changelog dokumentasi
 
+## E2a — 28 Desember 2026
+
+- Secret write-only per deployment set: endpoint admin `/deployment-sets/{id}/secrets` (buat, tambah versi, retire, revoke, hapus, daftar metadata), nilai dienkripsi dengan envelope (data key per versi dibungkus key-encryption key dari file `secrets.keks`) dan tidak pernah dikembalikan, ditulis ke log atau audit. Perintah baru `gateway-control rewrap-secrets [--dry-run]` untuk rotasi key. Migrasi `0004_secrets.sql` (tanpa down-migration).
+- Listener HTTPS dapat menamai sertifikat dan key dengan `tls.certificate_ref` dan `tls.private_key_ref`; publish mem-pin versi secret per revision (dan menolak secret yang jenisnya tidak cocok dengan referensinya), snapshot membawa bundle dan `secrets_sha256` (field proto 9), dan node dengan kapabilitas `secret_bundle` memeriksanya (kode NACK `SECRET_*`), menyimpannya hanya di memori, dan mengganti sertifikat untuk handshake berikutnya tanpa restart. Node standalone menolak referensi dengan `CAPABILITY_UNAVAILABLE`.
+- Node managed terhubung ke distributor dengan TLS 1.3 sebagai minimum; distributor tidak mengirim snapshot ber-secret lewat stream yang bukan TLS 1.3 (`held_reason: "tls_version"`) dan tidak mengirim versi yang di-revoke (`held_reason: "secret_revoked"`).
+- Hardening proses: flag dumpable dimatikan pada node dan pada proses Python `serve`, `distributor` dan `rewrap-secrets`; `LimitCORE=0` pada unit gateway; dua unit contoh baru `deploy/vm/gateway-control.service` dan `gateway-distributor.service` (tidak dipasang `install.sh`); `deploy/tests/units-hardening.sh` memeriksa baris hardening (nilai terakhir yang berlaku).
+- Test: `tests/integration/test_secret_bundle.py` (node nyata, rotasi tanpa restart, versi yang di-revoke tidak pernah dikirim, canary redaksi pada semua output) dan `tests/test_secret_*.py`, `tests/test_rewrap.py`, `tests/test_harden.py` pada control plane; CI (`control-plane.yml`, `rust.yml`, `package.yml`) diperluas.
+- Status bukti: dijalankan di macOS (arm64) saja; cabang Linux (`prctl`, `/proc/self/fd`), `units-hardening.sh` di CI dan `test_secret_bundle.py` di Linux belum dijalankan. Hasil run CI pertama dicatat di `docs/evidence/credentials-e2a/README.md`, pada checkbox IMPLEMENTATION_PLAN dan pada baris README setelah run itu.
+- Diselaraskan: OPERATIONS, runbook managed (bagian 14a), README, README control plane, TECHNICAL_DESIGN (§8), PROJECT_STRUCTURE, spec E2 (keputusan D-D, D-H, D-I) dan rencana E2a; bukti di `docs/evidence/credentials-e2a/`. IMPLEMENTATION_PLAN dan baris "Implemented (E2a)" pada README sengaja belum diubah sampai run CI pertama.
+
 ## U3-managed, bagian b — 24 Desember 2026
 
 - Console managed kini bisa mengedit draft (editor yang sama dengan console lokal, autosave dengan `If-Match`), validasi dengan `gatewayd` control plane, review diff pointer terhadap revisi saat ini, publish canary-only, "Use as draft", "Compare with draft" dan "New deployment set" (global admin). Console server menambah lima route ke allow-list (buat set, baca dan simpan draft, validate, publish). Rollback, publish immediate, halt, promote, kebijakan rollout dan step-up (U3m-c) belum ada.
