@@ -1,5 +1,6 @@
 """The distributor's plain-HTTP health endpoint (C2 spec §7.1): `GET /health/live` 200, and
-`GET /health/ready` 200 or 503 with `reasons[]` from `database_unavailable`, `listen_unavailable`."""
+`GET /health/ready` 200 or 503 with the `reasons[]` the host supplies (the control plane's are
+`database_unavailable` and `listen_unavailable`)."""
 
 from __future__ import annotations
 

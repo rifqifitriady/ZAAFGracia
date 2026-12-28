@@ -1,5 +1,6 @@
 """A set's rollout plan, built from `rollouts`, `revisions` and `set_epochs` (C3 spec §9; replaces
-C2's `snapshots.py`).
+C2's `snapshots.py`). `SetSnapshot` and `SecretOpenError` live in `gateway_distributor.snapshot`; they
+are imported here because the plan is built from them.
 
 A `SetPlan` holds the set's epoch, its newest rollout (id, version, state, cohort) and that rollout's
 target and baseline snapshots, each read from `revisions` and digest-checked as in C2: at most two
@@ -12,17 +13,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID
 
 from gateway_control import plan
-from gateway_control.distributor import PAYLOAD_FORMAT
 from gateway_control.distributor.capabilities import required_capabilities
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.store.pool import Connection
-from gateway_control.store.secrets import SealedPin, pin_digest
+
+from gateway_distributor.snapshot import SecretOpenError, SetSnapshot
+
+__all__ = ["DigestMismatch", "RevisionMissing", "SecretOpenError", "SetPlan", "SetSnapshot", "load_plan", "plan_keys"]
 
 PlanKey = tuple[int, UUID, int, int, bytes]
 
@@ -50,80 +51,6 @@ class RevisionMissing(DigestMismatch):
         Exception.__init__(self, f"revision {generation} of {set_id} is gone")
         self.set_id = set_id
         self.generation = generation
-
-
-class SecretOpenError(Exception):
-    """A pinned value could not be opened or does not match its pin. Carries the id and the version, never a value or a key."""
-
-    def __init__(self, secret_id: str, version: int) -> None:
-        super().__init__("a pinned secret value could not be opened")
-        self.secret_id = secret_id
-        self.version = version
-
-
-@dataclass(frozen=True)
-class SetSnapshot:
-    """One revision as a node is sent it. No minimum version (C3 section 8); the secrets are the
-    revision's pins: ciphertext and digests only, a value is opened when the message is built."""
-
-    set_id: UUID
-    epoch: int
-    generation: int
-    sha256: bytes
-    document: bytes
-    required: tuple[str, ...]
-    max_stale_seconds: int | None = None
-    pins: tuple[SealedPin, ...] = ()
-
-    @property
-    def snapshot_id(self) -> str:
-        return f"{self.set_id}/{self.epoch}/{self.generation}"
-
-    @property
-    def key(self) -> tuple[int, int, bytes]:
-        """What identifies the snapshot in the database: (epoch, generation, content sha256)."""
-        return (self.epoch, self.generation, self.sha256)
-
-    @property
-    def secrets_sha256(self) -> bytes:
-        """Empty when the revision pins nothing; else the digest the node recomputes."""
-        return pin_digest([p.pin for p in self.pins])
-
-    def message(self, open_value: Callable[[UUID, SealedPin], bytes] | None = None) -> pb.ControlMessage:
-        """The C1 canonical bytes, byte for byte, and the pinned values when the revision has any.
-        `open_value` decrypts one pin; a revision with pins and no way to open them is a fault."""
-        secrets = []
-        for pinned in self.pins:
-            if open_value is None:
-                raise SecretOpenError(pinned.pin.secret_id, pinned.pin.version)
-            secrets.append(
-                pb.SecretMaterial(
-                    secret_id=pinned.pin.secret_id,
-                    version=str(pinned.pin.version),
-                    media_type=pinned.media_type,
-                    value=open_value(self.set_id, pinned),
-                    sha256=pinned.pin.sha256,
-                )
-            )
-        revision = pb.Revision(
-            source_id=f"control-plane:{self.set_id}",
-            epoch=str(self.epoch),
-            generation=self.generation,
-            snapshot_id=self.snapshot_id,
-            payload_sha256=self.sha256,
-        )
-        return pb.ControlMessage(
-            snapshot=pb.Snapshot(
-                deployment_set_id=str(self.set_id),
-                revision=revision,
-                payload_format=PAYLOAD_FORMAT,
-                runtime_config_json=self.document,
-                required_capabilities=list(self.required),
-                max_stale_seconds=self.max_stale_seconds or 0,
-                secrets=secrets,
-                secrets_sha256=self.secrets_sha256,
-            )
-        )
 
 
 @dataclass(frozen=True)

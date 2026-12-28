@@ -1,26 +1,48 @@
 """`node_status` writes (C2 spec §7.4): on accept, on send, on ApplyResult, on close, and one
 `last_seen_at` statement for every open stream every 30 s. C3 (§9): accept writes only while the
-node is still registered to the stream's set (review L1) and resets the compatibility (review N-6).
+node is still registered to the stream's set and resets the compatibility.
 
-`SEEN_FLUSH_SECONDS` is read at use time, so tests can shorten it."""
+`SEEN_FLUSH_SECONDS` is read at use time, so tests can shorten it.
+
+`StatusWriter` is the control plane's `StatusSink` (`gateway_distributor.interfaces`). `after` is called
+with the session after an accepted stream, after an ApplyResult is written and after a stream is
+closed: the rollout monitor's wake-up (`Distributor.poke_if_cohort`), which the core knows nothing of."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import psycopg
 
-from gateway_control.distributor.sessions import Session, errors_of, revision_of
 from gateway_control.distributor.plan_cache import SetSnapshot
 from gateway_control.problems import storable_text
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.store import node_status as status_store
 from gateway_control.store.pool import Database
 
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.sessions import Session, revision_of
+
 SEEN_FLUSH_SECONDS = 30.0
+MAX_ERRORS = 200
+
+
+def errors_of(result: pb.ApplyResult) -> list[dict[str, str]]:
+    """The NACK errors as stored in `node_status.last_errors`: at most `MAX_ERRORS`, each field cut
+    to the spec's length, characters PostgreSQL cannot store (NUL, other controls) replaced."""
+    return [
+        {"code": storable_text(e.code[:64]), "pointer": storable_text(e.pointer[:512]), "message": storable_text(e.message[:512])}
+        for e in list(result.errors)[:MAX_ERRORS]
+    ]
+
+
+def _nothing(session: Session) -> None:
+    return None
 
 
 class StatusWriter:
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, after: Callable[[Session], None] = _nothing) -> None:
         self.db = db
+        self.after = after
 
     async def accepted(self, session: Session) -> bool:
         """False when the node is no longer registered to the stream's set: deleted, or moved to
@@ -45,6 +67,7 @@ class StatusWriter:
         if connected_at is None:
             return False
         session.connected_at = connected_at
+        self.after(session)
         return True
 
     async def sent(self, session: Session, snapshot: SetSnapshot) -> None:
@@ -72,12 +95,16 @@ class StatusWriter:
                 errors=[] if ack else errors_of(result),
                 active=active,
             )
+        self.after(session)
 
     async def closed(self, session: Session) -> None:
         if session.connected_at is None:
             return  # never accepted: there is no row of this stream
-        async with self.db.connection() as conn, conn.transaction():
-            await status_store.closed(conn, session.node_id, session.connected_at)
+        try:
+            async with self.db.connection() as conn, conn.transaction():
+                await status_store.closed(conn, session.node_id, session.connected_at)
+        finally:
+            self.after(session)
 
     async def flush_seen(self, sessions: list[Session]) -> None:
         seen = [s for s in sessions if s.seen]

@@ -305,6 +305,7 @@ location / {
 # (once `cargo build --release --locked -p gatewayd` has built the binary and PostgreSQL 17 is installed)
 .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r ../control-plane/requirements.lock
 .venv/bin/python -m pip install --no-deps --no-build-isolation -e ../control-plane
+.venv/bin/python -m pip install --no-deps --no-build-isolation -e ../distributor-core   # the control plane imports it
 ZAAF_MANAGED_REAL=1 ZAAF_GATEWAYD=../../target/release/gatewayd PG_BIN=/opt/homebrew/bin .venv/bin/python -W error -m pytest -q tests/test_real_control_plane.py tests/test_real_fleet.py tests/test_real_operations.py
 ```
 

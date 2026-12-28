@@ -40,11 +40,11 @@ async def accepted(
     reported: Revision,
 ) -> datetime | None:
     """Returns the row's new `connected_at`, which identifies this stream to `closed`; None when
-    `node_id` is no longer registered to `set_id` (deleted or moved meanwhile, C3 review L1), and
+    `node_id` is no longer registered to `set_id` (deleted or moved meanwhile), and
     then nothing is written.
 
     `active_*` restarts from what the Hello reports as active: a node that restarted runs nothing
-    from before until it reports it. `compatibility` restarts at `unknown` (C3 review N-6): it is
+    from before until it reports it. `compatibility` restarts at `unknown`: it is
     written again on the stream's first offer, against the capabilities of this Hello."""
     cursor = await conn.execute(
         """INSERT INTO node_status (node_id, connected, connected_at, last_seen_at, runtime_version, capabilities,

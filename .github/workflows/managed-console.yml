@@ -6,6 +6,7 @@ on:
     paths:
       - "python/managed-console/**"
       - "python/control-plane/**"
+      - "python/distributor-core/**"
       - "apps/web-console/**"
       - "apps/gatewayd/**"
       - "crates/**"
@@ -20,6 +21,7 @@ on:
     paths:
       - "python/managed-console/**"
       - "python/control-plane/**"
+      - "python/distributor-core/**"
       - "apps/web-console/**"
       - "apps/gatewayd/**"
       - "crates/**"
@@ -178,6 +180,7 @@ jobs:
           .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
           .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r ../control-plane/requirements.lock
           .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e ../control-plane
+          .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e ../distributor-core
       - name: Real-stack tests (control plane behind the console server)
         working-directory: python/managed-console
         env:

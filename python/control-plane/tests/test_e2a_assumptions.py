@@ -94,7 +94,7 @@ def test_the_auth_context_of_a_stream_names_the_tls_version(
     server handler for a stream holds the negotiated protocol version. The test wraps
     `peer_identity`, which the distributor calls first on every stream, and copies what it was given. The
     node is not registered, so the distributor refuses the stream after that call; that is enough."""
-    from gateway_control.distributor import server as server_module
+    from gateway_distributor import server as server_module
 
     seen: dict[str, list[bytes]] = {}
     real = server_module.peer_identity

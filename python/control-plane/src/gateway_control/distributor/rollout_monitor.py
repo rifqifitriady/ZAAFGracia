@@ -34,7 +34,6 @@ import psycopg
 from gateway_control import plan
 from gateway_control.audit import AuditEntry, write
 from gateway_control.distributor.plan_cache import SetPlan
-from gateway_control.distributor.sessions import SessionRegistry, missing_for
 from gateway_control.logs import log
 from gateway_control.problems import Problem
 from gateway_control.store import epochs as epochs_store
@@ -44,6 +43,8 @@ from gateway_control.store import revisions as revisions_store
 from gateway_control.store import rollouts as rollouts_store
 from gateway_control.store import secrets as secrets_store
 from gateway_control.store.pool import Connection, Database
+
+from gateway_distributor.sessions import SessionRegistry, missing_for
 
 ACTOR = "system:distributor"
 TICK_SECONDS = 5.0

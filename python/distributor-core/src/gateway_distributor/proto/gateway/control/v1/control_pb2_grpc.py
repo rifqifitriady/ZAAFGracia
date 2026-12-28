@@ -3,7 +3,7 @@
 import grpc
 import warnings
 
-from gateway_control.proto.gateway.control.v1 import control_pb2 as gateway__control_dot_proto_dot_gateway_dot_control_dot_v1_dot_control__pb2
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as gateway__distributor_dot_proto_dot_gateway_dot_control_dot_v1_dot_control__pb2
 
 GRPC_GENERATED_VERSION = '1.85.4'
 GRPC_VERSION = grpc.__version__
@@ -18,7 +18,7 @@ except ImportError:
 if _version_not_supported:
     raise RuntimeError(
         f'The grpc package installed is at version {GRPC_VERSION},'
-        + ' but the generated code in gateway_control/proto/gateway/control/v1/control_pb2_grpc.py depends on'
+        + ' but the generated code in gateway_distributor/proto/gateway/control/v1/control_pb2_grpc.py depends on'
         + f' grpcio>={GRPC_GENERATED_VERSION}.'
         + f' Please upgrade your grpc module to grpcio>={GRPC_GENERATED_VERSION}'
         + f' or downgrade your generated code using grpcio-tools<={GRPC_VERSION}.'
@@ -38,8 +38,8 @@ class ConfigurationServiceStub:
         """
         self.Connect = channel.stream_stream(
                 '/gateway.control.v1.ConfigurationService/Connect',
-                request_serializer=gateway__control_dot_proto_dot_gateway_dot_control_dot_v1_dot_control__pb2.NodeMessage.SerializeToString,
-                response_deserializer=gateway__control_dot_proto_dot_gateway_dot_control_dot_v1_dot_control__pb2.ControlMessage.FromString,
+                request_serializer=gateway__distributor_dot_proto_dot_gateway_dot_control_dot_v1_dot_control__pb2.NodeMessage.SerializeToString,
+                response_deserializer=gateway__distributor_dot_proto_dot_gateway_dot_control_dot_v1_dot_control__pb2.ControlMessage.FromString,
                 _registered_method=True)
 
 
@@ -59,8 +59,8 @@ def add_ConfigurationServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
             'Connect': grpc.stream_stream_rpc_method_handler(
                     servicer.Connect,
-                    request_deserializer=gateway__control_dot_proto_dot_gateway_dot_control_dot_v1_dot_control__pb2.NodeMessage.FromString,
-                    response_serializer=gateway__control_dot_proto_dot_gateway_dot_control_dot_v1_dot_control__pb2.ControlMessage.SerializeToString,
+                    request_deserializer=gateway__distributor_dot_proto_dot_gateway_dot_control_dot_v1_dot_control__pb2.NodeMessage.FromString,
+                    response_serializer=gateway__distributor_dot_proto_dot_gateway_dot_control_dot_v1_dot_control__pb2.ControlMessage.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -90,8 +90,8 @@ class ConfigurationService:
             request_iterator,
             target,
             '/gateway.control.v1.ConfigurationService/Connect',
-            gateway__control_dot_proto_dot_gateway_dot_control_dot_v1_dot_control__pb2.NodeMessage.SerializeToString,
-            gateway__control_dot_proto_dot_gateway_dot_control_dot_v1_dot_control__pb2.ControlMessage.FromString,
+            gateway__distributor_dot_proto_dot_gateway_dot_control_dot_v1_dot_control__pb2.NodeMessage.SerializeToString,
+            gateway__distributor_dot_proto_dot_gateway_dot_control_dot_v1_dot_control__pb2.ControlMessage.FromString,
             options,
             channel_credentials,
             insecure,

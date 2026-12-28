@@ -17,7 +17,7 @@ the cache and are fanned out. A new stream always gets a plan read from the data
 restore the restored history is what nodes are offered, and a fence makes it win. At the end of
 every pass, each set whose cached plan the pass replaced or dropped is reported through `retract`,
 so a stream's pending D3 retry of any revision other than its node's desired one is cancelled: a
-retry never resends a revision a restore removed (review N1).
+retry never resends a revision a restore removed.
 
 Memory: `cache` holds one plan (at most two documents) per deployment set, nothing else grows with
 the outbox.
@@ -92,10 +92,14 @@ class OutboxConsumer:
             loaded = await self.secrets.attach(conn, loaded)
         return loaded
 
+    async def current(self, set_id: UUID) -> SetPlan | None:
+        """`SnapshotSource.current` (`gateway_distributor.interfaces`): the set's plan for a new stream."""
+        return await self.plan_for(set_id)
+
     async def plan_for(self, set_id: UUID) -> SetPlan | None:
         """The set's plan for a new stream, as the database holds it now (spec §7.3), so a restore
         is seen at once. It first reads only the plan key and returns the cached plan when that
-        matches; only a miss reads, hashes and parses the documents (review N2: a reconnect storm
+        matches; only a miss reads, hashes and parses the documents (a reconnect storm
         must not do that once per Hello). It fills the cache only for a set not cached yet:
         replacing an entry is the pass's job, so a lookup that read before a pass can never put its
         older read back."""

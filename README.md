@@ -328,6 +328,7 @@ Web console: see [apps/web-console/README.md](apps/web-console/README.md) (`pnpm
 | `apps/web-console/` | Browser console: U1 example mode alone, U2 local console when served by `zaaf-console` |
 | `python/local-console/` | `zaaf-console`: local console backend (FastAPI, 127.0.0.1 only) |
 | `python/control-plane/` | `gateway-control`: Admin API (C1: FastAPI, PostgreSQL 17, OIDC) and the snapshot distributor (C2: mTLS gRPC) |
+| `python/distributor-core/` | `gateway-distributor` (`gateway_distributor`): the node stream server that `gateway-control` runs on, with no database; installed next to the control plane (see [python/control-plane/README.md](python/control-plane/README.md#install)) |
 | `python/plugin-server/` | `gateway-plugin-server`: the optional Python plugin server (`gateway_plugin_server`) and the plugin SDK (`gateway_plugin_sdk`), run by `gateway-plugin.service` |
 | `crates/gateway-config/` | Native config parser, compiler and route matcher (no I/O) |
 | `crates/gateway-distribution/` | Managed mode client: bootstrap, node identity, OpenSSL connector for tonic, envelope and fencing checks, backoff (no Pingora) |

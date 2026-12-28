@@ -13,8 +13,8 @@ from pathlib import Path
 
 import grpc
 
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
-from gateway_control.proto.gateway.control.v1 import control_pb2_grpc as rpc
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.proto.gateway.control.v1 import control_pb2_grpc as rpc
 
 PAYLOAD_FORMAT = "gateway.example.org/v1alpha1+json"
 # What gatewayd 0.2 lists in /v1/status (apps/gatewayd/src/serve.rs CAPABILITIES).
