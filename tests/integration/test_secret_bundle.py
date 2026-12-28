@@ -139,10 +139,9 @@ def enrolled(cp: ControlPlane) -> str:
 def test_a_listener_serves_the_certificate_from_the_bundle_and_a_new_version_replaces_it_without_a_restart(
     cp: ControlPlane, start_node: Callable[..., ManagedNode], ca: TestCa, echo: Any
 ) -> None:
-    """Needs the callback-based certificate cell (spike S1, Task 9). With Fallback B the second publish is
-    NACKed `RESTART_REQUIRED` (a permanent code: the rollout halts and the distributor does not retry), and
-    this test is replaced by the one after it. The new serial is read right after the node reports the second
-    revision converged: the node acknowledges only after the certificate cell holds the new certificate."""
+    """A new version of the certificate is served by the running listener, with no restart of the node. The new
+    serial is read right after the node reports the second revision converged: the node acknowledges only
+    after the certificate cell holds the new certificate."""
     set_id = enrolled(cp)
     first, second = ca.issue("listener-1", ["127.0.0.1"]), ca.issue("listener-2", ["127.0.0.1"])
     store(cp, set_id, first, first=True)
@@ -161,26 +160,6 @@ def test_a_listener_serves_the_certificate_from_the_bundle_and_a_new_version_rep
     assert served_serial(port, ca) == serial_of(second)
     assert node.proc.poll() is None and len(node.events("managed_started")) == 1, "the node restarted"
     assert node.status()["managed"]["control_plane"]["connected"] is True
-
-
-@pytest.mark.skip(reason="replaces the test above only when spike S1 recorded FAIL (Task 9, Fallback B); remove the marker then")
-def test_fallback_b_a_new_certificate_needs_a_restart_of_the_node(
-    cp: ControlPlane, start_node: Callable[..., ManagedNode], ca: TestCa, echo: Any
-) -> None:
-    set_id = enrolled(cp)
-    first, second = ca.issue("listener-1", ["127.0.0.1"]), ca.issue("listener-2", ["127.0.0.1"])
-    store(cp, set_id, first, first=True)
-    node, port = start_node(), free_port()
-    cp.publish(set_id, refs_document(node, port, echo))
-    wait_for(lambda: converged(cp, set_id, 1), 20, "the first revision")
-    store(cp, set_id, second, first=False)
-    cp.publish(set_id, refs_document(node, port, echo))
-    wait_for(lambda: "RESTART_REQUIRED" in json.dumps(cp.node(set_id, "edge-1")["last_result"]), 20, "the refusal")
-    assert served_serial(port, ca) == serial_of(first), "the node keeps serving what it has"
-    node.stop()
-    node.start()  # a restarted node takes the newest revision as its first snapshot
-    wait_for(lambda: converged(cp, set_id, 2), 30, "the restarted node")
-    assert served_serial(port, ca) == serial_of(second)
 
 
 def test_a_node_is_held_back_from_a_revoked_version_until_a_newer_revision_replaces_it(
