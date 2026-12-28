@@ -31,3 +31,6 @@ apps/web-console/.local-e2e-apply-listener
 apps/web-console/.local-e2e-apply-stack.json
 apps/web-console/.local-e2e-traffic-state/
 apps/web-console/.local-e2e-traffic-listener
+
+# Implementation plans are kept in the local checkout only.
+/docs/design/plans/
