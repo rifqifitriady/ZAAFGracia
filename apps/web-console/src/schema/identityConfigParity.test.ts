@@ -32,7 +32,8 @@ const validate = ajv.compile(schema);
 describe('identity configuration parity cases', () => {
   it('is a version 1 file with enough cases and unique ids', () => {
     expect(cases.version).toBe(1);
-    expect(all.length).toBeGreaterThanOrEqual(50);
+    // The exact count: a case dropped, or a schema field added without one, is a deliberate edit of this file.
+    expect(all.length).toBe(94);
     expect(new Set(all.map((entry) => entry.id)).size).toBe(all.length);
   });
 
@@ -50,8 +51,8 @@ describe('identity configuration parity cases', () => {
       }
     }
     expect(accepted + refused).toBe(all.length);
-    expect(accepted).toBeGreaterThanOrEqual(10);
-    expect(refused).toBeGreaterThanOrEqual(30);
+    expect(accepted).toBe(30);
+    expect(refused).toBe(64);
   });
 
   it('agrees with the bare Ajv verdict, so the console filter hides no refusal', () => {
@@ -66,18 +67,27 @@ describe('identity configuration parity cases', () => {
       const differ = entry.schema !== entry.rust;
       expect(differ, `${entry.id}: divergence and verdicts disagree`).toBe(Boolean(entry.divergence));
     }
-    // The schema is stricter where the compile step, not the parser, refuses a value or an explicit null is absent.
+    // The schema is stricter where the compile step, not the parser, refuses a value, or where an explicit null is refused.
     const stricter = all.filter((entry) => entry.schema === 'refuse' && entry.rust === 'accept').map((entry) => entry.id);
     expect(stricter.sort()).toEqual([
       'authz_consumer_64_characters',
+      'authz_consumer_64_characters_require',
       'authz_consumer_leading_hyphen',
+      'authz_consumer_leading_hyphen_require',
       'authz_consumer_underscore',
+      'authz_consumer_underscore_require',
       'authz_consumer_unknown_method',
+      'authz_consumer_unknown_method_require',
       'authz_consumer_uppercase_slug',
+      'authz_consumer_uppercase_slug_require',
       'authz_consumer_uppercase_uuid',
+      'authz_consumer_uppercase_uuid_require',
       'authz_consumer_without_method',
+      'authz_consumer_without_method_require',
       'authz_tenant_leading_digit',
+      'authz_tenant_leading_digit_deny',
       'authz_tenant_not_slug',
+      'authz_tenant_not_slug_deny',
       'jwt_identity_null',
     ]);
     expect(all.some((entry) => entry.schema === 'accept' && entry.rust === 'refuse')).toBe(false);

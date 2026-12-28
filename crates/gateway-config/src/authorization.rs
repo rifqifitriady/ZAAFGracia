@@ -24,10 +24,9 @@ pub fn is_slug(value: &str) -> bool {
 }
 
 /// `^[a-z0-9][a-z0-9-]{0,62}$`: the id inside a qualified consumer. The slug
-/// grammar with one widening: the first
-/// character may be a digit, so that a lower-case UUID subject has a
-/// consumer. Everything else is unchanged (lower case, digits and `-`, at
-/// most 63 characters); tenants stay slugs.
+/// grammar with one widening: the first character may be a digit, so that a
+/// lower-case UUID subject has a consumer. Everything else is unchanged
+/// (lower case, digits and `-`, at most 63 characters); tenants stay slugs.
 pub fn is_consumer_id(value: &str) -> bool {
     let b = value.as_bytes();
     !b.is_empty()
@@ -89,7 +88,14 @@ struct Needs<'a> {
     roles: bool,
     tenants: bool,
     claims: Vec<&'a str>,
+    /// The methods named by `consumers_any` entries, once each, in order.
+    consumer_methods: Vec<&'a str>,
 }
+
+/// The consumer methods a route can authenticate: the route's `jwt` policy
+/// is the only authenticator in this slice, so a consumer of any other method
+/// is never the caller.
+const VERIFIED_METHODS: [&str; 1] = ["jwt"];
 
 fn needs(policy: &AuthorizationPolicy) -> Needs<'_> {
     let mut n = Needs::default();
@@ -99,6 +105,15 @@ fn needs(policy: &AuthorizationPolicy) -> Needs<'_> {
         n.tenants |= rule.tenants_any.is_some();
         for claim in rule.claims.iter().flatten() {
             n.claims.push(claim.name.as_str());
+        }
+        for consumer in rule.consumers_any.iter().flatten() {
+            // An entry that is not `<method>:<id>` is `INVALID_VALUE`, reported elsewhere.
+            if let Some((method, _)) = consumer.split_once(':')
+                && CONSUMER_METHODS.contains(&method)
+                && !n.consumer_methods.contains(&method)
+            {
+                n.consumer_methods.push(method);
+            }
         }
     }
     n
@@ -124,6 +139,13 @@ fn missing(jwt: &JwtPolicy, n: &Needs<'_>) -> Vec<String> {
     for name in &n.claims {
         if !identity.is_some_and(|i| i.claims.iter().any(|c| c == name)) {
             out.push(format!("the claim `{name}` (not in identity.claims)"));
+        }
+    }
+    for method in &n.consumer_methods {
+        if !VERIFIED_METHODS.contains(method) {
+            out.push(format!(
+                "consumers of method `{method}` (the route authenticates only `jwt` consumers)"
+            ));
         }
     }
     out

@@ -806,19 +806,24 @@ fn check_policy_binding(
     }
     for (j, policy) in &bound {
         if let Policy::LocalRateLimit(limit) = policy
-            && limit.key != RateLimitKey::ClientIp
             && jwt_count == 0
         {
-            problems.push(Problem::new(
-                codes::MISSING_DEPENDENCY,
-                format!("{pointer}/{j}"),
-                match limit.key {
-                    RateLimitKey::Consumer => {
-                        "a consumer rate limit needs a JWT policy on the same route"
-                    }
-                    _ => "a jwt_subject rate limit needs a JWT policy on the same route",
-                },
-            ));
+            let message = match limit.key {
+                RateLimitKey::Consumer => {
+                    Some("a consumer rate limit needs a JWT policy on the same route")
+                }
+                RateLimitKey::JwtSubject => {
+                    Some("a jwt_subject rate limit needs a JWT policy on the same route")
+                }
+                RateLimitKey::ClientIp => None,
+            };
+            if let Some(message) = message {
+                problems.push(Problem::new(
+                    codes::MISSING_DEPENDENCY,
+                    format!("{pointer}/{j}"),
+                    message,
+                ));
+            }
         }
     }
 }

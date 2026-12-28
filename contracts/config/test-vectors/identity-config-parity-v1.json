@@ -1,5 +1,5 @@
 {
-  "$comment": "Parity cases for the E2b1 configuration shapes: the jwt `identity` block, the `authorization` policy, the rate-limit key `consumer` and the reserved `x-zaaf-auth` header names. The JSON Schema (contracts/config/native-v1alpha1.schema.json) and the Rust parser (gateway_config::parse_config, which runs the structure check but not the compile step) must give each case the verdict written here. Consumed by crates/gateway-config/tests/identity_config_parity.rs and apps/web-console/src/schema/identityConfigParity.test.ts. A case whose two verdicts differ must carry a `divergence` that says why; a case whose verdicts agree must not. The cross-reference rules (what a rule needs from the route's jwt policy, one issuer per authorization policy) are compile-time and are tested in crates/gateway-config/tests/authorization.rs.",
+  "$comment": "Parity cases for the E2b1 configuration shapes: the jwt `identity` block, the `authorization` policy, the rate-limit key `consumer` and the reserved `x-zaaf-auth` header names. The JSON Schema (contracts/config/native-v1alpha1.schema.json) and the Rust parser (gateway_config::parse_config, which runs the structure check but not the compile step) must give each case the verdict written here. Consumed by crates/gateway-config/tests/identity_config_parity.rs and apps/web-console/src/schema/identityConfigParity.test.ts. A case whose two verdicts differ must carry a `divergence` that says why; a case whose verdicts agree must not. The cross-reference rules (what a rule needs from the route's jwt policy, one issuer per authorization policy) are compile-time and are tested in crates/gateway-config/tests/authorization.rs; a case that carries `compile` is also held to that verdict by compile_config in identity_config_parity.rs (the schema cannot express it, so the console accepts it and the compile step refuses it).",
   "version": 1,
   "base": {
     "apiVersion": "gateway.example.org/v1alpha1",
@@ -1841,6 +1841,932 @@
       },
       "schema": "accept",
       "rust": "accept"
+    },
+    {
+      "id": "authz_every_field_deny",
+      "what": "every rule field (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "scopes_all": [
+                "a"
+              ],
+              "scopes_any": [
+                "b"
+              ],
+              "roles_any": [
+                "c"
+              ],
+              "tenants_any": [
+                "acme"
+              ],
+              "consumers_any": [
+                "jwt:alice",
+                "api_key:svc-1"
+              ],
+              "claims": [
+                {
+                  "name": "dept",
+                  "one_of": [
+                    "billing",
+                    "ops"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "authz_require_empty_deny",
+      "what": "an empty rule (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {}
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "authz_list_empty_deny",
+      "what": "an empty list (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "scopes_any": []
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "authz_list_33_deny",
+      "what": "at most 32 values (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "scopes_any": [
+                "s0",
+                "s1",
+                "s2",
+                "s3",
+                "s4",
+                "s5",
+                "s6",
+                "s7",
+                "s8",
+                "s9",
+                "s10",
+                "s11",
+                "s12",
+                "s13",
+                "s14",
+                "s15",
+                "s16",
+                "s17",
+                "s18",
+                "s19",
+                "s20",
+                "s21",
+                "s22",
+                "s23",
+                "s24",
+                "s25",
+                "s26",
+                "s27",
+                "s28",
+                "s29",
+                "s30",
+                "s31",
+                "s32"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "authz_list_32_deny",
+      "what": "32 values (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "scopes_any": [
+                "s0",
+                "s1",
+                "s2",
+                "s3",
+                "s4",
+                "s5",
+                "s6",
+                "s7",
+                "s8",
+                "s9",
+                "s10",
+                "s11",
+                "s12",
+                "s13",
+                "s14",
+                "s15",
+                "s16",
+                "s17",
+                "s18",
+                "s19",
+                "s20",
+                "s21",
+                "s22",
+                "s23",
+                "s24",
+                "s25",
+                "s26",
+                "s27",
+                "s28",
+                "s29",
+                "s30",
+                "s31"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "authz_list_duplicate_deny",
+      "what": "unique values (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "scopes_any": [
+                "a",
+                "a"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "authz_value_space_deny",
+      "what": "visible ASCII without spaces (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "scopes_any": [
+                "a b"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "authz_value_129_deny",
+      "what": "129 characters (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "scopes_any": [
+                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "authz_unknown_field_deny",
+      "what": "unknown rule field (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "scope": [
+                "a"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "authz_tenant_not_slug_deny",
+      "what": "a tenant is a slug (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "tenants_any": [
+                "Acme-Corp"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "accept",
+      "divergence": "The schema pattern covers the grammar of this value; the Rust structure check leaves it to the compile step (INVALID_VALUE), which parse_config does not run. See consumers_and_tenants_must_use_their_grammar in crates/gateway-config/tests/authorization.rs."
+    },
+    {
+      "id": "authz_tenant_leading_digit_deny",
+      "what": "a tenant is still a slug: no leading digit (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "tenants_any": [
+                "1acme"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "accept",
+      "divergence": "The schema pattern covers the grammar of this value; the Rust structure check leaves it to the compile step (INVALID_VALUE), which parse_config does not run. See consumers_and_tenants_must_use_their_grammar in crates/gateway-config/tests/authorization.rs."
+    },
+    {
+      "id": "authz_claims_empty_deny",
+      "what": "at least one claim entry (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "claims": []
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "authz_claims_nine_deny",
+      "what": "at most eight entries (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "claims": [
+                {
+                  "name": "c0",
+                  "one_of": [
+                    "x"
+                  ]
+                },
+                {
+                  "name": "c1",
+                  "one_of": [
+                    "x"
+                  ]
+                },
+                {
+                  "name": "c2",
+                  "one_of": [
+                    "x"
+                  ]
+                },
+                {
+                  "name": "c3",
+                  "one_of": [
+                    "x"
+                  ]
+                },
+                {
+                  "name": "c4",
+                  "one_of": [
+                    "x"
+                  ]
+                },
+                {
+                  "name": "c5",
+                  "one_of": [
+                    "x"
+                  ]
+                },
+                {
+                  "name": "c6",
+                  "one_of": [
+                    "x"
+                  ]
+                },
+                {
+                  "name": "c7",
+                  "one_of": [
+                    "x"
+                  ]
+                },
+                {
+                  "name": "c8",
+                  "one_of": [
+                    "x"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "authz_claim_one_of_empty_deny",
+      "what": "one_of has a value (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "claims": [
+                {
+                  "name": "dept",
+                  "one_of": []
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "authz_claim_one_of_17_deny",
+      "what": "at most 16 values (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "claims": [
+                {
+                  "name": "dept",
+                  "one_of": [
+                    "v0",
+                    "v1",
+                    "v2",
+                    "v3",
+                    "v4",
+                    "v5",
+                    "v6",
+                    "v7",
+                    "v8",
+                    "v9",
+                    "v10",
+                    "v11",
+                    "v12",
+                    "v13",
+                    "v14",
+                    "v15",
+                    "v16"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "authz_claim_missing_name_deny",
+      "what": "name is required (deny)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "claims": [
+                {
+                  "one_of": [
+                    "x"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "authz_consumer_without_method_require",
+      "what": "a consumer needs a method prefix (require)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "consumers_any": [
+                "alice"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "accept",
+      "divergence": "The schema pattern covers the grammar of this value; the Rust structure check leaves it to the compile step (INVALID_VALUE), which parse_config does not run. See consumers_and_tenants_must_use_their_grammar in crates/gateway-config/tests/authorization.rs."
+    },
+    {
+      "id": "authz_consumer_unknown_method_require",
+      "what": "an unknown method (require)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "consumers_any": [
+                "ldap:alice"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "accept",
+      "divergence": "The schema pattern covers the grammar of this value; the Rust structure check leaves it to the compile step (INVALID_VALUE), which parse_config does not run. See consumers_and_tenants_must_use_their_grammar in crates/gateway-config/tests/authorization.rs."
+    },
+    {
+      "id": "authz_consumer_uppercase_slug_require",
+      "what": "the slug is lowercase (require)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "consumers_any": [
+                "jwt:Alice"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "accept",
+      "divergence": "The schema pattern covers the grammar of this value; the Rust structure check leaves it to the compile step (INVALID_VALUE), which parse_config does not run. See consumers_and_tenants_must_use_their_grammar in crates/gateway-config/tests/authorization.rs."
+    },
+    {
+      "id": "authz_consumer_leading_digit_require",
+      "what": "a consumer id may start with a digit (require)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "consumers_any": [
+                "jwt:1alice"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "authz_consumer_uuid_require",
+      "what": "a lower-case UUID subject is a consumer (require)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "consumers_any": [
+                "jwt:123e4567-e89b-12d3-a456-426614174000"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "authz_consumer_uppercase_uuid_require",
+      "what": "upper case is still refused (require)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "consumers_any": [
+                "jwt:123E4567-E89B-12D3-A456-426614174000"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "accept",
+      "divergence": "The schema pattern covers the grammar of this value; the Rust structure check leaves it to the compile step (INVALID_VALUE), which parse_config does not run. See consumers_and_tenants_must_use_their_grammar in crates/gateway-config/tests/authorization.rs."
+    },
+    {
+      "id": "authz_consumer_underscore_require",
+      "what": "only letters, digits and hyphens (require)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "consumers_any": [
+                "jwt:1_a"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "accept",
+      "divergence": "The schema pattern covers the grammar of this value; the Rust structure check leaves it to the compile step (INVALID_VALUE), which parse_config does not run. See consumers_and_tenants_must_use_their_grammar in crates/gateway-config/tests/authorization.rs."
+    },
+    {
+      "id": "authz_consumer_leading_hyphen_require",
+      "what": "the first character is a letter or a digit (require)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "consumers_any": [
+                "jwt:-a"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "accept",
+      "divergence": "The schema pattern covers the grammar of this value; the Rust structure check leaves it to the compile step (INVALID_VALUE), which parse_config does not run. See consumers_and_tenants_must_use_their_grammar in crates/gateway-config/tests/authorization.rs."
+    },
+    {
+      "id": "authz_consumer_64_characters_require",
+      "what": "at most 63 characters (require)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "consumers_any": [
+                "jwt:1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "accept",
+      "divergence": "The schema pattern covers the grammar of this value; the Rust structure check leaves it to the compile step (INVALID_VALUE), which parse_config does not run. See consumers_and_tenants_must_use_their_grammar in crates/gateway-config/tests/authorization.rs."
+    },
+    {
+      "id": "authz_consumer_63_characters_require",
+      "what": "63 characters (require)",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "consumers_any": [
+                "jwt:1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "authz_require_consumer_other_method_is_dead",
+      "what": "a require entry whose method no policy of the route produces can never match",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://issuer.example.test",
+            "audience": "orders",
+            "jwks_url": "https://issuer.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30
+          },
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "consumers_any": [
+                "api_key:svc-1"
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "jwt",
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "refuse"
+    },
+    {
+      "id": "authz_require_consumer_jwt_is_live",
+      "what": "a require entry of the jwt method on a route with a jwt policy",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://issuer.example.test",
+            "audience": "orders",
+            "jwks_url": "https://issuer.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30
+          },
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "consumers_any": [
+                "jwt:alice"
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "jwt",
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    },
+    {
+      "id": "authz_deny_consumer_other_method_is_dead",
+      "what": "a deny entry whose method no policy of the route produces can never match",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://issuer.example.test",
+            "audience": "orders",
+            "jwks_url": "https://issuer.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30
+          },
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "consumers_any": [
+                "api_key:svc-1"
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "jwt",
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "refuse"
+    },
+    {
+      "id": "authz_deny_consumer_jwt_is_live",
+      "what": "a deny entry of the jwt method on a route with a jwt policy",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://issuer.example.test",
+            "audience": "orders",
+            "jwks_url": "https://issuer.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30
+          },
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "consumers_any": [
+                "jwt:alice"
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "jwt",
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
     }
   ]
 }

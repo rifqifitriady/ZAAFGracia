@@ -247,12 +247,26 @@ fn consumers_and_tenants_must_use_their_grammar() {
     let ok = authz(
         "authz",
         json!({"require": {"consumers_any": [
-            "api_key:svc-1", "client_cert:edge",
             // A leading digit is allowed: lower-case UUID subjects have a consumer.
             "jwt:1alice", "jwt:123e4567-e89b-12d3-a456-426614174000", "jwt:0",
         ]}}),
     );
-    assert_eq!(problems(&doc(json!([base, ok]), &["jwt", "authz"])), []);
+    assert_eq!(
+        problems(&doc(json!([base.clone(), ok]), &["jwt", "authz"])),
+        []
+    );
+    // The other methods have the same grammar; a route that authenticates only with a JWT cannot
+    // produce them, which is refused on its own (see the dead-consumer test below).
+    for entry in ["api_key:svc-1", "client_cert:edge"] {
+        let dead = authz("authz", json!({"require": {"consumers_any": [entry]}}));
+        let found = problems(&doc(json!([base.clone(), dead]), &["jwt", "authz"]));
+        assert!(
+            found
+                .iter()
+                .all(|(code, _)| *code == codes::MISSING_DEPENDENCY),
+            "{entry}: {found:?}"
+        );
+    }
 }
 
 #[test]
@@ -324,6 +338,91 @@ fn a_consumer_rule_needs_no_identity_block() {
         authz("authz", json!({"deny": {"consumers_any": ["jwt:mallory"]}}))
     ]);
     assert_eq!(problems(&doc(policies, &["jwt", "authz"])), []);
+}
+
+#[test]
+fn a_consumer_of_a_method_the_route_cannot_authenticate_is_refused_on_both_sides() {
+    let at = (
+        codes::MISSING_DEPENDENCY,
+        "/spec/routes/0/policy_ids/1".to_string(),
+    );
+    for method in ["api_key", "introspection", "client_cert"] {
+        for side in ["require", "deny"] {
+            let entry = format!("{method}:alice");
+            let policies = json!([
+                jwt("jwt", "https://issuer.example.test", None),
+                authz("authz", json!({ side: {"consumers_any": [entry]} }))
+            ]);
+            let found = problems(&doc(policies, &["jwt", "authz"]));
+            assert_eq!(found, std::slice::from_ref(&at), "{side} {method}");
+        }
+    }
+    // One dead entry among live ones is still a dead entry.
+    let policies = json!([
+        jwt("jwt", "https://issuer.example.test", None),
+        authz(
+            "authz",
+            json!({"deny": {"consumers_any": ["jwt:mallory", "api_key:alice"]}})
+        )
+    ]);
+    assert_eq!(
+        problems(&doc(policies, &["jwt", "authz"])),
+        std::slice::from_ref(&at)
+    );
+    // A `jwt` consumer is live, and a route without a JWT policy refuses the policy whatever it names.
+    for side in ["require", "deny"] {
+        let policies = json!([
+            jwt("jwt", "https://issuer.example.test", None),
+            authz("authz", json!({ side: {"consumers_any": ["jwt:alice"]} }))
+        ]);
+        assert_eq!(problems(&doc(policies.clone(), &["jwt", "authz"])), []);
+        let without_jwt = problems(&doc(policies, &["authz"]));
+        assert_eq!(
+            without_jwt,
+            [(
+                codes::MISSING_DEPENDENCY,
+                "/spec/routes/0/policy_ids/0".to_string()
+            )]
+        );
+    }
+}
+
+/// The schema's `authorization` branch with the `title` keys removed (the
+/// generated TypeScript types add them).
+fn without_titles(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "title")
+                .map(|(key, value)| (key.clone(), without_titles(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_titles).collect()),
+        other => other.clone(),
+    }
+}
+
+#[test]
+fn require_and_deny_are_the_same_rule_in_the_schema() {
+    let path = format!(
+        "{}/../../contracts/config/native-v1alpha1.schema.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let schema: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let branch = schema["$defs"]["policy"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|branch| branch["properties"]["kind"]["const"] == "authorization")
+        .expect("authorization branch");
+    let require = without_titles(&branch["properties"]["require"]);
+    let deny = without_titles(&branch["properties"]["deny"]);
+    assert!(
+        require["properties"]
+            .as_object()
+            .is_some_and(|p| p.len() == 6)
+    );
+    assert_eq!(require, deny);
 }
 
 #[test]
