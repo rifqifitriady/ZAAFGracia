@@ -758,6 +758,7 @@ fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        413 => "Content Too Large",
         422 => "Unprocessable Content",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -771,6 +772,15 @@ fn reason(status: u16) -> &'static str {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn every_status_the_admin_socket_sends_has_its_own_reason_phrase() {
+        for status in [200, 400, 404, 405, 409, 413, 422, 431, 500, 503, 504] {
+            assert_ne!(reason(status), "Status", "{status}");
+        }
+        assert_eq!(reason(413), "Content Too Large");
+    }
+
     use std::os::unix::net::UnixStream;
 
     fn private_dir() -> PathBuf {
