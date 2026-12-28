@@ -210,7 +210,7 @@ def test_oversized_and_non_json_answers_are_refused(sockdir: Path) -> None:
         run(scenario(Reply(200, b"[1,2]"), cap=1024))
 
 
-# --- review fixes: _parse hardening ---------------------------------------------------------
+# --- _parse hardening ---------------------------------------------------------
 
 
 def answer(body: bytes, *headers: bytes, status: bytes = b"200 OK", length: int | None = None) -> bytes:
@@ -427,5 +427,5 @@ def test_a_connect_timeout_is_unreachable_and_not_sent(monkeypatch) -> None:
 
 
 def test_parse_accepts_a_zero_padded_length_of_any_size() -> None:
-    """Review N1: the length is compared as digits, so leading zeros (valid HTTP) never reach the int limit."""
+    """The length is compared as digits, so leading zeros (valid HTTP) never reach the int limit."""
     assert _parse(b"HTTP/1.1 200 OK\r\ncontent-length: " + b"0" * 5000 + b"2\r\n\r\n{}").body == {}

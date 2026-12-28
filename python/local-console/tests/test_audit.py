@@ -102,7 +102,7 @@ def test_query_limit_is_clamped_and_kind_filters(tmp_path: Path) -> None:
     assert {r["kind"] for r in log.query(kind="rollback", limit=200)} == {"rollback"}
 
 
-# --- Task 3 review I1: readers take the append lock ---------------------------------------------
+# --- Readers take the append lock ---------------------------------------------
 
 
 def test_readers_see_a_consistent_log_while_another_thread_appends_and_rotates(tmp_path: Path) -> None:
@@ -138,7 +138,7 @@ def test_readers_see_a_consistent_log_while_another_thread_appends_and_rotates(t
     assert not failures, failures[:5]
 
 
-# --- Task 3 review I2: two instances on one state dir do not fork the chain ---------------------
+# --- Two instances on one state dir do not fork the chain ---------------------
 
 
 def test_a_second_instance_on_the_same_dir_does_not_fork_the_chain(tmp_path: Path) -> None:
@@ -150,7 +150,7 @@ def test_a_second_instance_on_the_same_dir_does_not_fork_the_chain(tmp_path: Pat
     assert a.verify() and b.verify()
 
 
-# --- Task 3 review I3: only the record fields, only short scalar values -------------------------
+# --- Only the record fields, only short scalar values -------------------------
 
 
 @pytest.mark.parametrize(
@@ -214,7 +214,7 @@ def test_find_outcome_finds_an_adopt_but_never_a_refusal(tmp_path: Path) -> None
 
 
 def test_find_outcome_skips_a_write_time_refusal_but_finds_the_retry(tmp_path: Path) -> None:
-    """Task 5 review I1 / Task 4 M5: a `finished` record with state `refused` closes the pair, never an outcome."""
+    """A `finished` record with state `refused` closes the pair, never an outcome."""
     log = AuditLog(tmp_path)
     log.append({"kind": "apply", "phase": "started", "operation_id": "op-1"})
     log.append({"kind": "apply", "phase": "finished", "state": "refused", "code": "file_write_failed",
@@ -225,7 +225,7 @@ def test_find_outcome_skips_a_write_time_refusal_but_finds_the_retry(tmp_path: P
     assert log.find_outcome("op-1")["state"] == "active"
 
 
-# --- U3a final review I1: a damaged or torn line never takes the console down ---------------------
+# --- A damaged or torn line never takes the console down ---------------------
 
 
 def _three_outcomes(tmp_path: Path) -> AuditLog:

@@ -80,7 +80,7 @@ class BaseHolder:
 
 
 class RunningConfig:
-    """The configuration gatewayd runs: the one live traffic reads `telemetry.metrics_address` from (U3c I4).
+    """The configuration gatewayd runs: the one live traffic reads `telemetry.metrics_address` from.
 
     U2 mode: the --config document, which is what gatewayd serves. Apply mode: the document whose sha256 is the
     `config_sha256` of gatewayd's last `/v1/status` answer, found among the live file and the kept revisions.
