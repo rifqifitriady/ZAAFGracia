@@ -2292,7 +2292,7 @@ mod tests {
     async fn an_outcome_after_the_stream_ended_still_moves_the_active_revision() {
         let ca = testpki::ca_named("loop CA 3");
         let mut cp = FakeCp::start(&ca).await;
-        let mut node = start("client-late", &cp, ca);
+        let mut node = start_with("client-late", &cp, ca, None, patient());
         let (first, _) = cp.opened().await;
         cp.hello(first).await;
         cp.send(snap(1));
@@ -2344,7 +2344,7 @@ mod tests {
         // Taken before the client starts its 300 ms wait: a lower bound
         // that a slow connect cannot break.
         let started = Instant::now();
-        let mut node = start_full("cache-wait", &cp, ca, None, fast(), |_| {
+        let mut node = start_full("cache-wait", &cp, ca, None, patient(), |_| {
             (None, cached_seven(Duration::from_millis(300)))
         });
         let (first, _) = cp.opened().await;
@@ -2388,7 +2388,9 @@ mod tests {
     async fn a_snapshot_in_time_is_applied_and_cached_and_the_cache_is_not_used() {
         let ca = testpki::ca_named("cache CA 2");
         let mut cp = FakeCp::start(&ca).await;
-        let mut node = start_full("cache-in-time", &cp, ca, None, fast(), |dir| {
+        // Silence from the control plane must not end the stream while the
+        // apply is held: this test is about the cache, not about reconnecting.
+        let mut node = start_full("cache-in-time", &cp, ca, None, patient(), |dir| {
             (
                 Some(cache_in(dir)),
                 cached_seven(Duration::from_millis(300)),
@@ -2924,9 +2926,11 @@ mod tests {
     async fn consecutive_crashes_back_off_and_a_stable_stream_starts_over() {
         let ca = testpki::ca_named("loop CA 8");
         let mut cp = FakeCp::start(&ca).await;
+        // The idle timer is not under test: a stalled runner must not end
+        // the streams before the delays are read.
         let timing = Timing {
             stable: Duration::from_millis(300),
-            ..fast()
+            ..patient()
         };
         // Two crashes right after Hello, then one in a stream that had
         // stayed open longer than `stable`.
@@ -2967,9 +2971,11 @@ mod tests {
         let mut cp = FakeCp::start(&ca).await;
         // Each answer to Hello takes 500 ms; the stream then ends at once.
         cp.answer_after(Duration::from_millis(500));
+        // The idle timer is not under test: a stalled runner must not end
+        // the streams before the delays are read.
         let timing = Timing {
             stable: Duration::from_millis(300),
-            ..fast()
+            ..patient()
         };
         let node = start_with("client-stable", &cp, ca, None, timing);
         let mut delays = Vec::new();
