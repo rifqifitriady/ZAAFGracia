@@ -433,7 +433,7 @@ impl Metrics {
             if let Some(wait) = cache.wait {
                 let outcome = match (cache.result, cache.reason) {
                     (_, Some("lock_retry_limit")) => "retry_limit",
-                    (_, Some("lock_give_up" | "lock_timeout")) => "give_up",
+                    (_, Some("lock_give_up")) => "give_up",
                     ("hit", _) => "done",
                     _ => "retry",
                 };
@@ -718,7 +718,8 @@ impl Metrics {
     }
 
     /// Adds a gauge with one label (a configuration id) read at scrape time.
-    /// Returns `false`, and adds nothing, when `name` is already taken (see
+    /// Once the scrape would pass `MAX_SERIES`, the rows that do not fit fold
+    /// into one `_other` row holding their sum. Returns `false`, and adds nothing, when `name` is already taken (see
     /// `register`).
     pub fn register_labelled_gauge(
         &self,
@@ -1110,7 +1111,19 @@ impl Metrics {
         let mut rendered = inner.series;
         for source in &sources.labelled {
             header(&mut out, source.name, source.help, source.kind);
-            for (label, value) in (source.read)() {
+            let mut rows = (source.read)();
+            // A scrape-time family has no cap of its own (cached routes, for
+            // one). Once its rows would pass `MAX_SERIES`, the ones that do
+            // not fit fold into one `_other` row holding their sum.
+            if rendered + rows.len() > MAX_SERIES {
+                let keep = MAX_SERIES.saturating_sub(rendered + 1).min(rows.len());
+                let folded: f64 = rows.split_off(keep).iter().map(|(_, v)| *v).sum();
+                match rows.iter_mut().find(|(label, _)| label == OTHER) {
+                    Some((_, value)) => *value += folded,
+                    None => rows.push((OTHER.to_string(), folded)),
+                }
+            }
+            for (label, value) in rows {
                 rendered += 1;
                 let _ = writeln!(
                     out,
@@ -1506,7 +1519,7 @@ mod tests {
             ..obs(Some(route), 200)
         };
         m.observe(&cached("a", "miss", Some("lock_retry_limit"), Some(5)));
-        m.observe(&cached("a", "miss", Some("lock_timeout"), Some(5)));
+        m.observe(&cached("a", "miss", Some("lock_give_up"), Some(5)));
         m.observe(&cached("a", "expired", None, Some(5)));
         m.observe(&cached("a", "miss", Some("encoding_not_accepted"), None));
         m.observe(&cached("a", "bypass", Some("authorization"), None));
@@ -2154,6 +2167,48 @@ mod tests {
                 let series = line.rsplit_once(' ').unwrap().0;
                 assert!(seen.insert(series.to_string()), "repeated: {line}");
             }
+        }
+    }
+
+    /// A one-label gauge read at scrape time (the cache's bytes per route)
+    /// has as many rows as the reader returns; past the budget the rest fold
+    /// into one `_other` row, so the scrape stays within `MAX_SERIES` and
+    /// nothing is lost from the total.
+    #[test]
+    fn a_labelled_family_past_the_budget_folds_into_other() {
+        for rows_before in [0, MAX_SERIES / 2] {
+            let m = Metrics::new("t");
+            for i in 0..rows_before {
+                m.upstream_probe(leak(format!("b{i}")), "failure", None);
+            }
+            let base = m.series();
+            m.register_labelled_gauge("route_bytes", "Test.", "route", || {
+                (0..2 * MAX_SERIES)
+                    .map(|i| (format!("r{i}"), 2.0))
+                    .collect()
+            });
+            let text = m.render();
+            let rows: Vec<&str> = text
+                .lines()
+                .filter(|l| l.starts_with("gatewayd_route_bytes{"))
+                .collect();
+            assert!(base + rows.len() <= MAX_SERIES, "{base} + {}", rows.len());
+            let total: f64 = rows
+                .iter()
+                .map(|l| l.rsplit_once(' ').unwrap().1.parse::<f64>().unwrap())
+                .sum();
+            assert_eq!(total, 4.0 * MAX_SERIES as f64);
+            assert_eq!(
+                rows.iter()
+                    .filter(|l| l.contains("route=\"_other\""))
+                    .count(),
+                1
+            );
+            let mut seen = std::collections::HashSet::new();
+            assert!(
+                rows.iter()
+                    .all(|l| seen.insert(l.rsplit_once(' ').unwrap().0))
+            );
         }
     }
 
