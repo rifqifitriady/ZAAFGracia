@@ -187,6 +187,20 @@ jobs:
         run: deploy/tests/plugin-managed-smoke.sh "dist/zaaf-gracia-$VERSION-linux-${{ matrix.arch }}.tar.gz"
       - name: Container test
         run: deploy/tests/container-smoke.sh target/release/gatewayd "zaaf-gracia:$VERSION-${{ matrix.arch }}"
+      # Same scanner, version and settings as the controller image in controller.yml. The image built by
+      # the container test is still in the local daemon; a fixed high or critical finding fails Package
+      # (and so a release). Findings with no upstream fix are not reported.
+      - name: Scan the gateway image for known vulnerabilities (fails on a fixed high or critical finding)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: zaaf-gracia:${{ env.VERSION }}-${{ matrix.arch }}
+          version: v0.70.0
+          scan-type: image
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          ignore-unfixed: "true"
+          exit-code: "1"
+          hide-progress: true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.arch }}

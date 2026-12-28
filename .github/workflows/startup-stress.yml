@@ -1,0 +1,143 @@
+name: startup-stress
+
+# Starts and stops the release gatewayd thousands of times with the configurations of the end-to-end
+# suite, and counts the processes that die from a signal. It exists to measure how often gatewayd
+# crashes and to catch one with a core dump and a native backtrace. Opt-in: run it by hand from the
+# Actions tab. `compare_refs` builds other branches too (for example the commit before a fix) and
+# alternates between the builds, so that a difference between them is not a difference between
+# machines. Any crash fails the job.
+on:
+  workflow_dispatch:
+    inputs:
+      cycles:
+        description: "Starts per architecture"
+        default: "12000"
+      parallel:
+        description: "Processes at a time"
+        default: "6"
+      max_minutes:
+        description: "Stop starting new processes after this many minutes"
+        default: "14"
+      compare_refs:
+        description: "Branches to build as well and run against this one, comma separated (cycles alternate between the builds, so all see the same machine); empty for none"
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  COMPARE_REFS: ${{ inputs.compare_refs }}
+  OPENSSL_NO_VENDOR: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stress:
+    name: Start-up stress ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake libssl-dev pkg-config python3-venv gdb libc6-dbg
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+      - name: Build release binary
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+        run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
+      - name: Build the release binaries of the branches to compare
+        if: env.COMPARE_REFS != ''
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+        run: |
+          # Each branch in its own folder and target directory; a branch that is not in this repository fails the step.
+          n=0
+          for ref in ${COMPARE_REFS//,/ }; do
+            n=$((n + 1))
+            git fetch --depth=1 origin "$ref"
+            git worktree add --detach "compare-$n" FETCH_HEAD
+            cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd --manifest-path "compare-$n/Cargo.toml"
+            echo "compare-$n is $ref"
+          done
+      - name: Install the test dependencies
+        run: |
+          python3 -m venv .venv-e2e
+          .venv-e2e/bin/pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r tests/integration/requirements.lock
+      - name: Keep core dumps of crashed processes
+        run: scripts/ci-cores.sh enable "$RUNNER_TEMP/cores"
+      - name: Prove the capture on a gatewayd that is aborted
+        run: |
+          ulimit -c unlimited
+          cd tests/integration
+          ../../.venv-e2e/bin/python startup_stress.py --canary
+          cd ../..
+          scripts/ci-cores.sh report "$RUNNER_TEMP/cores" "$PWD/target/release/gatewayd" | tee "$RUNNER_TEMP/canary.txt"
+          # The backtrace must name gatewayd's own functions with a source line, or the capture is useless.
+          grep -q "gatewayd::" "$RUNNER_TEMP/canary.txt"
+          grep -qE "apps/gatewayd/src/[a-z_]+\.rs:[0-9]+" "$RUNNER_TEMP/canary.txt"
+          rm -rf "$RUNNER_TEMP/cores"
+          mkdir -p "$RUNNER_TEMP/cores"
+      - name: Start and stop gatewayd many times
+        env:
+          CYCLES: ${{ inputs.cycles || '12000' }}
+          PARALLEL: ${{ inputs.parallel || '6' }}
+          MAX_MINUTES: ${{ inputs.max_minutes || '14' }}
+        run: |
+          ulimit -c unlimited
+          cd tests/integration
+          binaries=(--gatewayd "this-branch=$PWD/../../target/release/gatewayd")
+          n=0
+          for ref in ${COMPARE_REFS//,/ }; do
+            n=$((n + 1))
+            label=$(echo "$ref" | tr -c 'A-Za-z0-9\n' '-')
+            binaries+=(--gatewayd "$label=$PWD/../../compare-$n/target/release/gatewayd")
+            # Only a build that has the response cache can run its configuration.
+            if grep -q response_cache "$PWD/../../compare-$n/crates/gateway-config/src/model.rs" 2>/dev/null; then
+              binaries+=(--with-cache "$label")
+            fi
+          done
+          ../../.venv-e2e/bin/python startup_stress.py "${binaries[@]}" \
+            --cycles "$CYCLES" --parallel "$PARALLEL" --max-minutes "$MAX_MINUTES" \
+            --summary "$RUNNER_TEMP/stress-summary.json"
+      - name: Start and stop gatewayd while another thread reads the environment
+        if: always()
+        env:
+          PARALLEL: ${{ inputs.parallel || '6' }}
+        run: |
+          ulimit -c unlimited
+          cd tests/integration
+          binaries=(--gatewayd "this-branch=$PWD/../../target/release/gatewayd")
+          n=0
+          for ref in ${COMPARE_REFS//,/ }; do
+            n=$((n + 1))
+            label=$(echo "$ref" | tr -c 'A-Za-z0-9\n' '-')
+            binaries+=(--gatewayd "$label=$PWD/../../compare-$n/target/release/gatewayd")
+          done
+          ../../.venv-e2e/bin/python startup_stress.py "${binaries[@]}" --hammer --configs minimal,http2 \
+            --cycles 2400 --parallel "$PARALLEL" --max-minutes 8
+      - name: Backtraces of crashed processes
+        if: failure()
+        run: scripts/ci-cores.sh report "$RUNNER_TEMP/cores" "$PWD/target/release/gatewayd"
+      - name: Upload the cores, binaries, backtraces and summary
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-evidence-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/cores
+            ${{ runner.temp }}/stress-summary.json
+          if-no-files-found: ignore
+          retention-days: 14

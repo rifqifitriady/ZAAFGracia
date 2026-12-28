@@ -1,5 +1,11 @@
 # Changelog dokumentasi
 
+## CI: pemindaian image gateway — 28 Desember 2026
+
+- `.github/workflows/package.yml`: setelah langkah "Container test", job Package (amd64 dan arm64) memindai image gateway yang baru dibangun dengan Trivy, memakai action, versi dan pengaturan yang sama persis dengan image controller di `controller.yml` (severity HIGH,CRITICAL, `ignore-unfixed`, exit code 1, keluaran tabel). Temuan HIGH atau CRITICAL yang sudah punya perbaikan menggagalkan Package, dan karena `release.yml` memanggil `package.yml`, juga menggagalkan rilis. Permission tetap `contents: read` dan semua action tetap terpin dengan SHA; filter path sudah mencakup `deploy/**` (termasuk `Dockerfile.gatewayd`) dan `package.yml`.
+- `docs/runbooks/release.md`: daftar isi run Package pada rilis kini menyebut pemindaian image gateway beserta akibatnya. Sebelumnya hanya image controller yang dipindai.
+- Status bukti: Docker dan action tidak dijalankan secara lokal; hanya sintaks YAML yang diperiksa. Bukti satu-satunya adalah run Package di CI untuk amd64 dan arm64.
+
 ## Rilis v0.2.0 — 28 Desember 2026
 
 - Catatan rilis `docs/releases/v0.2.0.md` ditulis final (judul `# ZAAF Gracia v0.2.0`, tanpa teks draf): isi rilis (M2: C1, C2, C3a, C3b, C4a sampai C4d, U3m-a sampai U3m-c, E2a, ditambah E3, E1a dan E1b), instalasi, upgrade dari v0.1.0, perubahan perilaku, batas yang diketahui dan tabel bukti. Pernyataan jumlah kapabilitas dikoreksi menurut kode (`apps/gatewayd/src/serve.rs`): 19 nama pada node standalone (v0.1.0: 11) dan 20 pada node managed, yang menambah `secret_bundle`.

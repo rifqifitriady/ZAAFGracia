@@ -11,6 +11,7 @@ on:
       - "crates/**"
       - "tools/**"
       - "scripts/check-tls-backend.sh"
+      - "scripts/ci-cores.sh"
       - "contracts/proto/**"
       - "contracts/config/**"
       - "examples/standalone/**"
@@ -28,6 +29,7 @@ on:
       - "crates/**"
       - "tools/**"
       - "scripts/check-tls-backend.sh"
+      - "scripts/ci-cores.sh"
       - "contracts/proto/**"
       - "contracts/config/**"
       - "examples/standalone/**"
@@ -97,9 +99,16 @@ jobs:
       - name: Test
         run: cargo "+$RUST_TOOLCHAIN" test --workspace --locked
       - name: Build release binary
+        # Line tables only: the optimised code is the same, and a crash backtrace names file and line.
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
         run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
+      - name: Keep core dumps of crashed processes
+        run: scripts/ci-cores.sh enable "$RUNNER_TEMP/cores"
       - name: End-to-end proxy tests
         run: |
+          # A process that dies from a signal leaves a core in $RUNNER_TEMP/cores (see the next step on failure).
+          ulimit -c unlimited
           python3 -m venv .venv-e2e
           .venv-e2e/bin/pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r tests/integration/requirements.lock
           ZAAF_INTEROP_PYTHON="$PWD/.venv-e2e/bin/python" cargo "+$RUST_TOOLCHAIN" test --locked -p gateway-distribution --test interop -- --ignored
@@ -122,3 +131,14 @@ jobs:
         run: |
           sudo -E env ZAAF_REQUIRE_LINUX_BOUNDARY=1 PATH="$PATH" .venv-e2e/bin/python -m pytest -q -rs \
             tests/integration/test_python_plugin_real.py -k "owned_by_another_user or not_silently_skipped"
+      - name: Backtraces of crashed processes
+        if: failure()
+        run: scripts/ci-cores.sh report "$RUNNER_TEMP/cores" "$PWD/target/release/gatewayd"
+      - name: Upload the cores, binaries and backtraces
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crash-evidence-${{ matrix.arch }}
+          path: ${{ runner.temp }}/cores
+          if-no-files-found: ignore
+          retention-days: 14
