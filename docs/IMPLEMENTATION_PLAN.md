@@ -243,6 +243,8 @@ fn path_prefix_obeys_segment_boundary() {
 - [ ] Implementasikan Kubernetes config adapter dan distributor tanpa CP database dependency.
 - [ ] `python3 -m pytest python/controller/tests -q`; uji dua replica controller pada cluster test; breakpoint `feat: establish Kubernetes controller lifecycle`.
 
+**Bukti K1b (kerangka controller):** paket `python/controller` (settings, klien Kubernetes, informer, antrean, leader election, health, metrik), `contracts/config/controller-v1alpha1.schema.json`, `deploy/Dockerfile.controller` dan `.github/workflows/controller.yml`; 155 test lulus di macOS (Python 3.12) terhadap fake API server (`python/controller/tests/fake_kube.py`), catatan di `docs/evidence/kubernetes-k1b/README.md`. Kontrak konfigurasi `controller-v1alpha1` hanya memuat kunci yang dipakai K1b; image runtime hanya berisi paket dari `requirements-runtime.lock` dan dipindai di CI. Belum dijalankan: CI Linux, build image dan pemindaian, serta `kind`. Checkbox di atas tetap terbuka: deduplication, retry, 410/relist dan leader failover baru terbukti terhadap fake server; source ownership conflict dan adapter ada di K1c, dua replica pada cluster test di K1d.
+
 ### K2 — HTTPRoute/GRPCRoute translation dan status
 
 **Files:** `python/controller/src/gateway_controller/{translate,reconcile,status}.py`, `crates/gateway-config/src/runtime_ir.rs`, `tests/kubernetes/{test_http_route,test_grpc_route,test_status}.py`.

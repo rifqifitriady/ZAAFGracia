@@ -23,7 +23,7 @@ api-gateway-mvp/
 │   └── gateway-telemetry/{Cargo.toml,src/lib.rs,README.md}
 ├── python/
 │   ├── control-plane/{pyproject.toml,requirements.lock,src/gateway_control/,tests/,README.md}  # C1, C2
-│   ├── controller/README.md
+│   ├── controller/{pyproject.toml,requirements.lock,src/gateway_controller/,tests/,README.md}  # K1b: kerangka (settings, kube, watch, queue, leader, health, metrics)
 │   └── plugin-server/{pyproject.toml,requirements.lock,requirements-dev.lock,src/{gateway_plugin_sdk/,gateway_plugin_server/},scripts/gen_proto.sh,tests/,README.md}  # C4a: kontrak; C4c: server, SDK, loader, limits, watchdog
 ├── experiments/pingora-spike/{Cargo.toml,src/,README.md}
 ├── contracts/
@@ -31,12 +31,13 @@ api-gateway-mvp/
 │   ├── config/lua-plugin-v1.schema.json
 │   ├── config/python-plugin-v1.schema.json
 │   ├── config/managed-bootstrap-v1alpha1.schema.json
+│   ├── config/controller-v1alpha1.schema.json  # K1b: konfigurasi controller
 │   └── proto/gateway/{control,plugin}/v1/*.proto
 ├── plugins/lua/add-header/{manifest.json,plugin.lua}
 ├── plugins/python/{add-header,tier}/{manifest.json,plugin.py}  # C4c: plugin referensi
 ├── examples/
 │   ├── standalone/{gateway.json,gateway-lua.json,gateway-jwt.json}
-│   └── kubernetes/gateway-api-demo.json
+│   └── kubernetes/{gateway-api-demo.json,controller-config.json}  # controller-config.json: K1b
 ├── deploy/vm/{gatewayd.service,gatewayd-managed.service,gateway-plugin.service,gatewayd.service.d/python-plugins.conf,gatewayd-managed.service.d/python-plugins.conf,gateway-control.service,gateway-distributor.service,plugin-server.json,install.sh,uninstall.sh}  # gatewayd-managed.service: C3; gateway-plugin.service dan drop-in: C4c (install.sh --with-python-plugins); drop-in node managed: C4d (install.sh --managed --with-python-plugins); gateway-control.service dan gateway-distributor.service: unit contoh untuk control plane (E2a), tidak dipasang oleh install.sh
 ├── deploy/kubernetes/
 ├── tests/{contract,integration,protocol,kubernetes}/README.md
@@ -103,7 +104,7 @@ Semua path berikut relatif terhadap root project. Path ini adalah peta target ke
 | Linux packaging | `deploy/vm/{gatewayd.service,gatewayd-managed.service,gateway-plugin.service,gatewayd.service.d/python-plugins.conf,gatewayd-managed.service.d/python-plugins.conf,gateway-control.service,gateway-distributor.service,plugin-server.json,install.sh,uninstall.sh}` | User, directories, permissions, lifecycle; uninstall tidak menghapus config tanpa opsi eksplisit; `gatewayd-managed.service` untuk node managed (C3, `docs/runbooks/managed.md`); opsi `--with-python-plugins` memasang plugin server dan hanya itu yang dihapus `uninstall.sh` (C4c, `docs/runbooks/python-plugins.md`); pada node managed dipasang bersama drop-in `gatewayd-managed.service.d` (C4d, bagian 8 runbook yang sama); `gateway-control.service` dan `gateway-distributor.service` adalah unit contoh untuk control plane dan distributor dengan core dump mati (E2a, `docs/runbooks/managed.md` bagian 14a), tidak dipasang dan tidak ikut tarball rilis |
 | Container | `deploy/Dockerfile.gatewayd`, `deploy/Dockerfile.control-plane`, `deploy/Dockerfile.controller` | Non-root multi-stage build dengan base image terpin |
 | Kubernetes | `deploy/kubernetes/base/{deployment,service,rbac,controller}.yaml`, `deploy/helm/` | Preview pre-provisioned, kemudian packaging setelah uji |
-| CI | `.github/workflows/{rust,python,contracts,protocol,kubernetes,release,nightly}.yml` (`nightly.yml`: outage CP 30 menit dengan timeline sebagai artifact, C3) | Pemeriksaan sesuai scope, tidak melewati gate konformansi |
+| CI | `.github/workflows/{rust,python,contracts,protocol,kubernetes,controller,release,nightly}.yml` (`nightly.yml`: outage CP 30 menit dengan timeline sebagai artifact, C3) | Pemeriksaan sesuai scope, tidak melewati gate konformansi |
 
 ## Kepemilikan dan interface
 
