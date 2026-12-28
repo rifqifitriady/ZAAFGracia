@@ -1,6 +1,6 @@
 # ZAAF Gracia — E2: API credential lifecycle, identity integrations, client certificates and secret distribution (M2-extension)
 
-Date: 2026-12-24 (revised after review). Status: proposed. The text is written to the recommendation of each open decision in §21; none of them is decided until the owner confirms it. Statements about code refer to `main` at e35ebdd; statements about libraries are split in §22 into confirmed and still to be checked.
+Date: 2026-12-24 (revised after review). Status: proposed. The text is written to the recommendation of each decision in §21; the owner approved all 27 recommendations on 2026-12-24. Statements about code refer to `main` at e35ebdd; statements about libraries are split in §22 into confirmed and still to be checked.
 Builds on: V4 (JWT, JWKS, local rate limit), E1 (request order, protected headers, capability names), C1 (revision store, RBAC, audit), C2 (mTLS distribution, outbox consumer, fencing), C3 (staleness anchor, disk cache, `files.allowed_roots`). Sources: `docs/IMPLEMENTATION_PLAN.md` §1, §4 (C3), §8 E2, §11, `docs/PRD.md` FR-18, FR-31, FR-32, FR-33, FR-35, FR-43, FR-46, FR-47, FR-49, FR-50, NFR-02, NFR-03, NFR-05, NFR-08, NFR-12, NFR-15, `docs/ACCEPTANCE_MATRIX.md` rows FR-31, FR-32, FR-33, FR-35, FR-43, FR-49, `docs/TECHNICAL_DESIGN.md` §4, §7, §8, §11 (E2 paragraphs), `docs/adr/DECISIONS.md` ADR-004, ADR-005, ADR-011, `docs/OPERATIONS.md` (Access log, Managed mode, Known limitations), `docs/CAPABILITY_GAP_ANALYSIS.md` rows S4, `contracts/config/native-v1alpha1.schema.json`, `contracts/proto/gateway/control/v1/control.proto`, `crates/gateway-policy/src/{jwt,jwks,policy_set,decision,rate_limit}.rs`, `crates/gateway-config/src/{model,structure,compile,protected,error}.rs`, `crates/gateway-runtime/src/{proxy,policy_step,tls,restart,capability,jwks_refresh,snapshot}.rs`, `crates/gateway-distribution/src/{envelope,client,cache,staleness}.rs`, `crates/gateway-lua/src/input.rs`, `crates/gateway-telemetry/src/{observation,redaction}.rs`, `apps/gatewayd/src/serve.rs`, `python/control-plane/src/gateway_control/{audit,logs,rbac,settings,publish,validate}.py`, `python/control-plane/src/gateway_control/store/outbox.py`, `python/control-plane/src/gateway_control/distributor/{capabilities,plan_cache,sessions}.py`, the specs C1, C2, C3 and E1, and the Kubernetes K1 design (`2026-12-24-kubernetes-k1-design.md`), which depends on slice E2a (§9.7).
 Scope: one design, five slices (§18). **E2a** secret transport to nodes (`Snapshot.secrets`, a source-neutral provider seam, listener certificates from references). **E2b1** the identity model, JWT identity extraction, `authorization` policy, identity-header stripping and the `consumer` rate-limit key (no secrets, no database). **E2b2** API keys, consumers and the credential-set channel. **E2c** JWT token profiles and opaque-token introspection. **E2d** downstream client certificates (mTLS). OAuth authorization servers, user databases, developer portals, usage plans and quotas (E7, E8), IAM-style identity (E10) and WAF (E12) are out (§19).
 
@@ -443,7 +443,7 @@ New tables (migration `0004_secrets.sql` for E2a, `0005_credentials.sql` for E2b
 
 ### 9.3 Transport and envelope
 
-- Encryption in transit is the existing CP–DP mTLS stream (TLS 1.2 minimum on the node side, `crates/gateway-distribution/src/connector.rs`; the minimum on the distributor side is an open check, §22 O5). **Decision D-D (open):** a stream that carries private keys and verifier keys should not run below TLS 1.3. Recommendation: raise the minimum to TLS 1.3 on both the distributor and the node in the E2a release (the stream is gateway-to-gateway, so no third-party client is affected) and say so in the upgrade notes. Until the owner decides, the spec's text and tests assume the recommendation. No secret travels on any other channel, and none is added to the HTTP admin API's responses.
+- Encryption in transit is the existing CP–DP mTLS stream (TLS 1.2 minimum on the node side, `crates/gateway-distribution/src/connector.rs`; the minimum on the distributor side is checked in §22 O5). **Decision D-D (decided 2026-12-24):** a stream that carries private keys and verifier keys does not run below TLS 1.3. The owner chose TLS 1.3 on both the distributor and the node in the E2a release (the stream is gateway-to-gateway, so no third-party client is affected), and the upgrade notes say so. As built: the node's minimum is TLS 1.3; the distributor's gRPC server cannot set a minimum version, so the distributor does not send a snapshot that carries secrets on a stream whose negotiated version is not `TLSv1.3` and shows `held_reason: "tls_version"`. No secret travels on any other channel, and none is added to the HTTP admin API's responses.
 - The node's `Hello` lists `secret_bundle`; the distributor sends non-empty `Snapshot.secrets` only to such nodes, and only secrets that the revision's document references (least privilege). A revision that references a secret needs `secret_bundle` in `required_capabilities`.
 - **The bundle is bound to the snapshot.** `Snapshot` gains `bytes secrets_sha256`: SHA-256 over the lines `"<secret_id> <version> <sha256 hex>\n"` of the bundle sorted by `secret_id` (an empty bundle has an empty field, not the digest of the empty input; a node refuses a non-empty digest for an empty bundle and an empty one for a non-empty bundle). It is the same definition the Kubernetes source ledger uses (§9.7). `envelope::verify` recomputes it from `Snapshot.secrets` and rejects a difference (`SECRETS_DIGEST_MISMATCH`). The duplicate-delivery rule of C2 §6 (same `(epoch, generation)`) now requires an equal payload digest **and** an equal `secrets_sha256`, else `GENERATION_CONFLICT`, and the node's `unchanged()` comparison includes it. Without this, a bundle could be swapped under an unchanged payload hash (TD §11 asks that every secret reference be bound to a version and a SHA-256; conflict C-7).
 - `envelope::verify` replaces the early `SECRETS_UNSUPPORTED` return for capable nodes by these checks, in this order, each failure a NACK with a pointer `/secrets/<i>` and a fixed message that never contains a value:
@@ -503,7 +503,7 @@ The Kubernetes source (`2026-12-24-kubernetes-k1-design.md`) is sequenced after 
 | A source-neutral provider | The distributor's snapshot assembly calls `secrets_for(snapshot) -> (list[SecretMaterial], secrets_sha256)`; the PostgreSQL tables of §9.2 are one implementation (the managed provider), the Kubernetes source supplies another; the node, the envelope and the checks do not depend on which one ran |
 | Names that do not collide | The capability and NACK names of this spec are the only new ones E2 adds; K1 adds `kubernetes_source` and its source kind. One table of names (capabilities, NACK codes, the `control.proto` descriptor pin) is kept in the release notes so the two lines of work cannot claim one name twice |
 
-K1's own decisions (which Secrets to read, RBAC, `tls_secrets` allow-list, how ids and versions are derived from Secret content) stay in the K1 spec. Open decision **D-H**: whether the provider seam exists from the start (recommended) or the PostgreSQL store is the only provider in E2a and K1 reaches the distributor core by its own extraction; the recommendation costs one small interface and removes a later rewrite of the envelope path.
+K1's own decisions (which Secrets to read, RBAC, `tls_secrets` allow-list, how ids and versions are derived from Secret content) stay in the K1 spec. Decision **D-H** (decided 2026-12-24): the provider seam exists from the start, rather than the PostgreSQL store being the only provider in E2a with K1 reaching the distributor core by its own extraction; it costs one small interface and removes a later rewrite of the envelope path.
 
 ### 9.8 KEK and verifier-key rotation
 
@@ -514,7 +514,7 @@ K1's own decisions (which Secrets to read, RBAC, `tls_secrets` allow-list, how i
 | Compromised verifier key | Retiring a `vk_version` without waiting forces every credential that still uses it to be revoked and re-issued (the console states the number affected before it proceeds); a runbook step, with a test that a retired version no longer verifies on any node after the delta of §5.2. |
 | Compromised KEK | Treat all secrets as exposed: re-upload secrets, rotate listener keys, retire all verifier keys, re-issue API keys; the runbook lists the order. |
 
-D-I (open): whether E2a ships this procedure, the re-wrap command and the control-plane hardening units (recommended: yes, because a key that cannot be rotated is not a lifecycle), or documents a manual procedure and defers the command.
+D-I (decided 2026-12-24): E2a ships this procedure, the re-wrap command and the control-plane hardening units, because a key that cannot be rotated is not a lifecycle; the alternative was a manual procedure with the command deferred.
 
 ## 10. Control-plane API, data and audit
 
@@ -825,7 +825,7 @@ OAuth/OIDC server and refresh handling; Basic and HMAC signing; API keys in URLs
 
 ## 21. Decisions for the owner
 
-Each has a recommendation; the spec is written to the recommendation. D1 to D17 are as proposed (D12 and D17 reworded below); D-A to D-J were raised by review and are **open**: none is decided, the text follows the recommendation and changes if the owner decides otherwise.
+Each has a recommendation; the spec is written to the recommendation. D1 to D17 are as proposed (D12 and D17 reworded below); D-A to D-J were raised by review. The owner approved all 27 recommendations on 2026-12-24, so the text follows them.
 
 | # | Decision | Options | Recommendation |
 |---|---|---|---|
@@ -847,19 +847,19 @@ Each has a recommendation; the spec is written to the recommendation. D1 to D17 
 | D16 | Bearer credential forwarding defaults | (a) keep forwarding for `jwt`/`introspection` (b) strip by default | **(a)** for compatibility; API keys are stripped by default |
 | D17 | Hot rotation of listener certificates and client CA bundles | (a) hot rotation is the target, with the documented restart path as an accepted fallback; acceptance is the outcome of O1 recorded in the feature matrix (b) restart only | **(a)** |
 
-**Open owner decisions raised by review** (not decided):
+**Owner decisions raised by review** (all approved on 2026-12-24):
 
 | # | Decision | Options | Recommendation |
 |---|---|---|---|
 | D-A | Persist non-secret credential state on nodes (`credentials.v1`: fence, tombstones, revoked fingerprints) | (a) persist (b) memory only | **(a)**: without it a restart revives revoked keys that the node had already been told about; it holds no secret (§5.2) |
 | D-B | Authenticated-only routes | (a) new kinds (`api_key`, `introspection`, `client_cert`) require `authorization` or `allow_any_authenticated: true`; `jwt` unchanged with a `check` warning (b) any valid identity passes everywhere | **(a)** (§7.4) |
 | D-C | Cold-start behaviour when no credential set has arrived | (a) node ready, 503 `credentials_unavailable` only on bound routes (b) node not ready until sets arrive | **(a)**: keeps public routes and the C3 offline-restart guarantee (§5.4) |
-| D-D | Minimum TLS version of the stream that carries secrets | (a) TLS 1.3 on distributor and node from the E2a release (b) keep 1.2 | **(a)** (§9.3) |
+| D-D | Minimum TLS version of the stream that carries secrets | (a) TLS 1.3 on distributor and node from the E2a release (b) keep 1.2 | **(a)** (§9.3). Decided 2026-12-24: (a) |
 | D-E | Bound on `accept_last_known` | (a) hard cap through `stale_grace_seconds` (default 86,400, max 604,800) (b) unbounded | **(a)** (§5.4) |
 | D-F | Where the freshness posture lives | (a) configuration document only (b) also on the key set in the database | **(a)**: it rolls out, rolls back and is audited as a revision (§5.4, §11.1) |
 | D-G | Split of E2b and the home of console work | (a) E2b1 (identity, authorization, strip; no secrets) and E2b2 (api key and channel); console screens as a named follow-up in U3 and U4 (b) one E2b slice including console | **(a)** (§10.1, §18) |
-| D-H | Secret source | (a) a provider seam from the start (PostgreSQL is the managed provider, K1 supplies another) (b) PostgreSQL only in E2a | **(a)** (§9.7) |
-| D-I | Scope of E2a for key lifecycle and hardening | (a) KEK and verifier-key rotation procedure, re-wrap command and control-plane hardening units in E2a (b) manual procedure now, command later | **(a)** (§9.8, §9.4) |
+| D-H | Secret source | (a) a provider seam from the start (PostgreSQL is the managed provider, K1 supplies another) (b) PostgreSQL only in E2a | **(a)** (§9.7). Decided 2026-12-24: (a) |
+| D-I | Scope of E2a for key lifecycle and hardening | (a) KEK and verifier-key rotation procedure, re-wrap command and control-plane hardening units in E2a (b) manual procedure now, command later | **(a)** (§9.8, §9.4). Decided 2026-12-24: (a) |
 | D-J | Consumer namespace across methods | (a) method-qualified (`api_key:acme`, `jwt:<sub>`) in rules and rate-limit buckets (b) one flat namespace | **(a)** (§7.1, §7.4) |
 
 ## 22. Pre-coding verification

@@ -1,6 +1,6 @@
 # Secret transport to nodes and listener certificates from references (E2a) Implementation Plan
 
-**How to use this plan:** execute the tasks in order, one at a time, and have each task reviewed before the next one starts. A task is done when its tests pass, its commit is made and the reviewer has no open finding. The first three tasks are spikes: each ends with a pass or fail recorded in `docs/evidence/credentials-e2a/spikes.md`, and each says what to do when it fails; do not start Task 4 before the three are recorded. The slices E2b1, E2b2, E2c and E2d are outlined at the end; each gets its own detailed plan once the slice before it has merged.
+**About this plan:** these are the design notes of E2a as they were written, kept as the record of the order of the work and of the decisions. The first three tasks were spikes (the certificate callback, the TLS facts on the Python side, and the generated-code and dependency checks); each ended with a pass or fail recorded in `docs/evidence/credentials-e2a/spikes.md`, and each states which fallback applied if it had failed. The slices E2b1, E2b2, E2c and E2d are outlined at the end; each gets its own detailed plan once the slice before it has merged.
 
 **Goal:** a managed node can receive TLS private keys and certificates as secrets over the existing mutually authenticated stream, verifies them by digest, keeps them in memory only, serves an HTTPS listener from them and rotates the certificate without a restart (or, if the spikes say it cannot, with the documented restart path). The control plane stores the secrets encrypted under a key held outside the database, pins the versions each revision uses, refuses to send or promote a revision whose pinned version was revoked, and has a procedure and a command to rotate its key-encryption key. The same node-side transport serves the Kubernetes source (`docs/design/specs/2026-12-24-kubernetes-k1-design.md`), which supplies the same `SecretMaterial` messages from Kubernetes Secrets.
 
@@ -482,8 +482,8 @@ Fill in the three lines with what was printed.
 - [ ] **Step 4: What to do if it fails**
 
 - First test fails with the first certificate served twice, or the call count below 2: the callback does not run for this acceptor build (spec O14), or `ArcSwap` is not read per handshake. Do not build the callback path. Task 9 then takes its "Fallback B" branch (written out there): the acceptor is built once from the first generation's material with `set_certificate` and `set_private_key`, any change of a reference or its version is `RESTART_REQUIRED`, and Task 10 and Task 19 say so. Spec D17 accepts this outcome.
-- Second test hangs or passes with a certificate: stop and report; a handshake that succeeds without a certificate means the test client is not verifying and the finding needs a human.
-- Third test fails: concurrency problem in the cell: do not use `ArcSwap<Leaf>` shared across the callback; report it.
+- Second test hangs or passes with a certificate: that result is not valid evidence. A handshake that succeeds without a certificate means the test client is not verifying the server, so the test itself is wrong and the finding is not worked around.
+- Third test fails: the cell is shared incorrectly across the callback. An `ArcSwap<Leaf>` shared across the callback is not an accepted design; the swap is of one whole `Arc` value per handshake.
 
 - [ ] **Step 5: Format, lint, commit**
 
@@ -557,7 +557,7 @@ Append to `docs/evidence/credentials-e2a/spikes.md`:
 
 - [ ] **Step 4: What to do if it fails**
 
-- `skip_debug` is not applied (no attribute in the generated file): stop. A derived `Debug` on `SecretMaterial` prints secret bytes, and a change of the generated type is a decision for the owner: either a hand-written prost message for `SecretMaterial` in `gateway-distribution`, or `bytes` fields of a redacting wrapper type through `Builder::bytes`. Do not continue with Task 4 until one is chosen and recorded here.
+- `skip_debug` is not applied (no attribute in the generated file): the work cannot go on from there. A derived `Debug` on `SecretMaterial` prints secret bytes, and a change of the generated type is a decision for the owner: either a hand-written prost message for `SecretMaterial` in `gateway-distribution`, or `bytes` fields of a redacting wrapper type through `Builder::bytes`. The later tasks depend on one of them being chosen and recorded here.
 - The guard fails for a reason unrelated to this plan: record it and fix it separately; do not hide it.
 
 - [ ] **Step 5: Commit**
