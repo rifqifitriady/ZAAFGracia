@@ -401,6 +401,39 @@ def test_the_distributor_process_writes_json_lines_only(
     assert "stream_refused" in events
 
 
+@pytest.mark.parametrize(
+    ("command", "runner", "clears"),
+    [
+        (["serve"], "run_serve", True),
+        (["distributor"], "run_distributor", True),
+        (["rewrap-secrets"], "run_rewrap", True),
+        (["migrate"], "run_migrate", False),
+    ],
+    ids=["serve", "distributor", "rewrap-secrets", "migrate"],
+)
+def test_the_commands_that_hold_keys_clear_the_dumpable_flag_before_they_run(
+    command: list[str], runner: str, clears: bool, database: str, config_for: Any, distributor_section: dict[str, Any],
+    secrets_section: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(cli.harden, "clear_dumpable", lambda: events.append("clear") or True)
+    monkeypatch.setattr(cli, runner, lambda *args, **kwargs: events.append("run") or 0)
+    config = config_for(database, secrets=secrets_section, distributor=distributor_section)
+    assert cli.main([*command, "--config", config]) == 0
+    assert events == (["clear", "run"] if clears else ["run"])
+    assert "dumpable_not_cleared" not in capsys.readouterr().err
+
+
+def test_a_refusal_to_clear_the_dumpable_flag_is_logged_and_the_command_still_runs(
+    database: str, config_for: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli.harden, "clear_dumpable", lambda: False)
+    monkeypatch.setattr(cli, "run_serve", lambda *args, **kwargs: 0)
+    assert cli.main(["serve", "--config", config_for(database)]) == 0
+    events = [json.loads(line)["event"] for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    assert "dumpable_not_cleared" in events
+
+
 def test_serve_and_the_distributor_exit_2_when_a_key_file_is_unusable(
     database: str, config_for: Any, distributor_section: dict[str, Any], tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
