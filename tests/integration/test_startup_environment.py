@@ -28,7 +28,7 @@ pytestmark = pytest.mark.skipif(not env_hammer.available(), reason="needs Linux 
 STARTS = 60
 
 
-def start_and_stop(config: dict, tmp_path, library) -> str:
+def start_and_stop(config: dict, tmp_path, library, padding: int) -> str:
     """Starts gatewayd with the reader thread, waits for the ready line, stops it. Returns how it ended."""
     path = tmp_path / "gateway.json"
     path.write_text(json.dumps(config))
@@ -38,7 +38,9 @@ def start_and_stop(config: dict, tmp_path, library) -> str:
             [str(gatewayd_bin()), "serve", "--config", str(path)],
             stdout=subprocess.DEVNULL,
             stderr=stderr,
-            env={"LD_PRELOAD": str(library), "PATH": "/usr/bin:/bin"},
+            # glibc's setenv frees the old environment array only when the grown array no longer fits its
+            # allocation, which depends on how many variables there are: vary the count.
+            env={"LD_PRELOAD": str(library), "PATH": "/usr/bin:/bin", **{f"ZAAF_PAD_{i}": "x" for i in range(padding)}},
         )
         deadline = time.monotonic() + 30
         ready = False
@@ -67,7 +69,7 @@ def test_gatewayd_starts_every_time_while_another_thread_reads_the_environment(t
     for index in range(STARTS):
         directory = tmp_path_factory.mktemp("start")
         config = make_config(free_port(), [backend("up", "127.0.0.1:9")])
-        outcome = start_and_stop(config, directory, library)
+        outcome = start_and_stop(config, directory, library, index % 4)
         if outcome != "ready":
             failures.append(f"start {index}: {outcome}")
     assert not failures, f"{len(failures)} of {STARTS} starts failed:\n" + "\n".join(failures[:5])

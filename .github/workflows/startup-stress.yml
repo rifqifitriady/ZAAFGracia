@@ -98,7 +98,7 @@ jobs:
         env:
           CYCLES: ${{ inputs.cycles || '12000' }}
           PARALLEL: ${{ inputs.parallel || '6' }}
-          MAX_MINUTES: ${{ inputs.max_minutes || '14' }}
+          MAX_MINUTES: ${{ inputs.max_minutes || (github.event_name == 'pull_request' && '2') || '14' }}
         run: |
           ulimit -c unlimited
           cd tests/integration
@@ -131,7 +131,7 @@ jobs:
             binaries+=(--gatewayd "$label=$PWD/../../compare-$n/target/release/gatewayd")
           done
           ../../.venv-e2e/bin/python startup_stress.py "${binaries[@]}" --hammer --configs minimal,http2 \
-            --cycles 1200 --parallel "$PARALLEL" --max-minutes 6
+            --cycles 2400 --parallel "$PARALLEL" --max-minutes 8
       - name: Backtraces of crashed processes
         if: failure()
         run: scripts/ci-cores.sh report "$RUNNER_TEMP/cores" "$PWD/target/release/gatewayd"

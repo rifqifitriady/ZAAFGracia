@@ -201,7 +201,12 @@ def one_cycle(
     result = {"cycle": index, "config": name, "port": port, "phase": "start", "outcome": "ok", "pid": None}
     started = time.monotonic()
     with open(log_path, "wb") as log, open(out_path, "wb") as out:
-        env = {**os.environ, "LD_PRELOAD": str(preload)} if preload else None
+        env = None
+        if preload:
+            # glibc's setenv frees the old environment array only when the grown array no longer fits its
+            # allocation, which depends on how many variables there are: vary the count.
+            env = {**os.environ, "LD_PRELOAD": str(preload)}
+            env.update({f"ZAAF_PAD_{i}": "x" for i in range(random.randrange(4))})
         proc = subprocess.Popen([str(gatewayd), "serve", "--config", str(config_path)], stdout=out, stderr=log, env=env)
         result["pid"] = proc.pid
         try:
