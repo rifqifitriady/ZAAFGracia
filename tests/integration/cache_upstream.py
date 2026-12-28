@@ -34,6 +34,17 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:  # silence
         pass
 
+    def _head(self, status: int, headers: list[tuple[str, str]]) -> None:
+        """The status line and headers, with one `Server` and one `Date`
+        (the rule's own `Date`, when it sets one, replaces the current time)."""
+        self.send_response_only(status)
+        self.send_header("Server", "cache-upstream")
+        names = {name.lower() for name, _ in headers}
+        for name, value in headers:
+            self.send_header(name, value)
+        if "date" not in names:
+            self.send_header("Date", formatdate(usegmt=True))
+
     def _serve(self) -> None:
         server: CacheUpstream = self.server.owner  # type: ignore[attr-defined]
         path = self.path
@@ -48,21 +59,15 @@ class _Handler(BaseHTTPRequestHandler):
         if rule.etag:
             headers.append(("ETag", rule.etag))
             if self.headers.get("If-None-Match") == rule.etag:
-                self.send_response(304)
                 sent = headers if rule.not_modified_headers is None else [*rule.not_modified_headers, ("ETag", rule.etag)]
-                for name, value in sent:
-                    self.send_header(name, value)
-                self.send_header("Date", formatdate(usegmt=True))
+                self._head(304, sent)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
         body = rule.body if rule.body is not None else f"{path.split('?')[0]}#{n}".encode()
         if rule.total_bytes is not None:
             body = b"x" * rule.total_bytes
-        self.send_response(rule.status)
-        for name, value in headers:
-            self.send_header(name, value)
-        self.send_header("Date", formatdate(usegmt=True))
+        self._head(rule.status, headers)
         try:
             if rule.chunked:
                 self.send_header("Transfer-Encoding", "chunked")

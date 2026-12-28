@@ -152,6 +152,8 @@ def test_an_expired_entry_is_revalidated_and_a_304_refreshes_it(start_gateway, u
         ({"range": "bytes=0-1"}, "range"),
         ({"cache-control": "no-store"}, "request_no_store"),
         ({"x-http-method-override": "DELETE"}, "method_override"),
+        ({"x-http-method": "DELETE"}, "method_override"),
+        ({"x-method-override": "DELETE"}, "method_override"),
         ({"proxy-authorization": f"Basic {CANARY}"}, "authorization"),
         ({"x-original-url": "/admin"}, "unknown_header"),
         ({"x-rewrite-url": "/admin"}, "unknown_header"),
@@ -180,9 +182,10 @@ def test_requests_that_carry_identity_or_unkeyed_inputs_bypass_the_cache(start_g
     assert logged(gw, cold, 3)[0]["cache_reason"] == reason
 
 
-def test_inputs_the_gateway_removes_cannot_poison_an_entry(start_gateway, up, port):
-    """The gateway removes these inputs for every route; the test shows that on a cached route the upstream
-    never sees them and so they cannot shape the stored answer. It is not a test of the cache's own rules."""
+def test_forwarding_headers_a_caller_spoofs_never_reach_the_upstream_of_a_cached_route(start_gateway, up, port):
+    """The gateway removes these headers for every route, so on a cached route the upstream never sees them and
+    they cannot shape the stored answer. It checks the gateway's header clean-up, not the cache's own rules
+    (those are the bypass tests above)."""
     gw = start_gateway(cache_config(port, up.address))
     path = "/api/poison"
     spoofed = {"x-forwarded-host": "evil.example", "x-forwarded-proto": "https", "x-real-ip": "203.0.113.9",
@@ -239,6 +242,60 @@ def test_two_different_hosts_do_not_share_an_entry(start_gateway, up, port):
     a = get(gw, "/api/hosts", {"host": "api.localhost"}).text
     b = get(gw, "/api/hosts", {"host": "other.localhost"}).text
     assert a != b and up.count("/api/hosts") == 2
+
+
+@pytest.mark.parametrize("name", ["X-Unkeyed", "Cookie", "Authorization", "Accept-Language"])
+def test_a_vary_outside_the_keyed_set_is_not_stored(start_gateway, up, port, name):
+    # The key holds only the headers the policy lists in `vary`; an answer that varies on anything else
+    # cannot be told apart by it, so it is never stored.
+    gw = start_gateway(cache_config(port, up.address))
+    path = f"/api/vo-{name.lower()}"
+    up.rule(path, headers=[("Cache-Control", "max-age=60"), ("Vary", name)])
+    for _ in range(2):
+        r = get(gw, path)
+        assert r.status_code == 200 and "age" not in r.headers
+    assert up.count(path) == 2
+    # The first answer is judged and refused; the predictor then sends the second one upstream unjudged.
+    assert metric(gw, 'gatewayd_cache_not_stored_total{reason="vary_unsupported"}') == 1
+    assert [e["cache"] for e in logged(gw, path, 2)] == ["miss", "bypass"]
+    assert (status_cache(gw) or {"entries": 0})["entries"] == 0
+
+
+def test_a_set_cookie_added_by_the_response_header_modifier_is_never_stored_or_shared(start_gateway, up, port):
+    config = cache_config(port, up.address)
+    session = f"sid={CANARY}"
+    config["spec"]["routes"][0]["filters"] = [{
+        "type": "response_header_modifier",
+        "add": [{"name": "set-cookie", "value": session}],
+    }]
+    gw = start_gateway(config)
+    # The upstream's answer is public; the cookie exists only because the route adds it, after the upstream.
+    up.rule("/api/modcookie", headers=[("Cache-Control", "max-age=60")])
+    for _ in range(2):
+        r = get(gw, "/api/modcookie")
+        assert r.status_code == 200 and "age" not in r.headers
+        assert r.headers.get_list("set-cookie") == [session]
+    assert up.count("/api/modcookie") == 2  # nothing was stored, so no caller got another's cookie
+    assert (status_cache(gw) or {"entries": 0})["entries"] == 0
+    # The first answer is judged and refused; the predictor then sends the second one upstream unjudged.
+    assert metric(gw, 'gatewayd_cache_not_stored_total{reason="set_cookie"}') == 1
+    assert [e["cache"] for e in logged(gw, "/api/modcookie", 2)] == ["miss", "bypass"]
+
+
+def test_a_client_that_refused_gzip_is_never_given_a_gzip_entry_stored_for_star(start_gateway, up, port):
+    gw = start_gateway(cache_config(port, up.address))
+    up.rule("/api/star", headers=[("Cache-Control", "max-age=60"), ("Content-Encoding", "gzip")], body=GZIPPED)
+    # A client that accepts anything fills an entry, and the next one of its class is served from it.
+    assert get(gw, "/api/star", {"accept-encoding": "*"}).status_code == 200
+    assert "age" in get(gw, "/api/star", {"accept-encoding": "*"}).headers and up.count("/api/star") == 1
+    # `gzip;q=0, *` accepts everything but gzip: it is another class, so the gzip entry is not served to it
+    # and what it gets from the upstream is not stored under its key.
+    refused = {"accept-encoding": "gzip;q=0, *"}
+    for _ in range(2):
+        r = get(gw, "/api/star", refused)
+        assert r.status_code == 200 and "age" not in r.headers
+    assert up.count("/api/star") == 3
+    assert metric(gw, 'gatewayd_cache_not_stored_total{reason="encoding_not_accepted"}') >= 2
 
 
 # ---- nothing secret is logged, measured or reported -----------------------------------------------
@@ -571,25 +628,22 @@ def raw_exchange(port: int, head: bytes) -> tuple[int, dict[str, str], bytes]:
     return int(lines[0].split()[1]), headers, body
 
 
-def test_a_request_with_two_host_lines_is_never_keyed(start_gateway, up, port):
+def test_a_request_with_two_host_lines_is_refused_and_never_gets_the_stored_answer(start_gateway, up, port):
     config = cache_config(port, up.address)
     config["spec"]["routes"][0]["hostnames"] = ["api.localhost", "other.localhost"]
     gw = start_gateway(config)
     assert get(gw, "/api/dup", {"host": "other.localhost"}).text == "/api/dup#1"
-    # Routing reads the first line; a key built from the last would find the entry above.
+    # Routing reads the first line; a key built from the last would find the entry above. Pingora 0.9.1
+    # refuses the request before the gateway sees it, so this checks that behaviour of the server. The
+    # cache's own rule for a second Host line (bypass `host_mismatch`) is tested in `eligibility.rs`, where
+    # it runs.
     status, _, body = raw_exchange(
         gw.port,
         b"GET /api/dup HTTP/1.1\r\nhost: api.localhost\r\nhost: other.localhost\r\nconnection: close\r\n\r\n",
     )
-    # Pingora 0.9.1 refuses the request before the gateway sees it; should a later version let it through,
-    # the cache must bypass it (`eligibility.rs` has the unit test) and never serve the stored answer.
-    assert status in (200, 400), status
+    assert status == 400, status
     assert b"#1" not in body
-    if status == 200:
-        assert body == b"/api/dup#2" and up.count("/api/dup") == 2
-        assert logged(gw, "/api/dup", 2)[-1]["cache_reason"] == "host_mismatch"
-    else:
-        assert up.count("/api/dup") == 1
+    assert up.count("/api/dup") == 1
 
 
 def test_different_non_utf8_values_of_a_vary_header_do_not_share_an_entry(start_gateway, up, port):
