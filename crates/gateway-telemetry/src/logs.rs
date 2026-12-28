@@ -75,6 +75,25 @@ pub fn access_line(level: LogLevel, obs: &Observation<'_>) -> Option<Value> {
     if let Some(reason) = obs.client_ip_fallback {
         map.insert("client_ip_fallback".into(), Value::from(reason));
     }
+    // Why a JWT was refused with 401: `missing`, `invalid` (it failed validation) or `identity` (it is
+    // genuine, its identity claims cannot be read safely). Only for that outcome.
+    if let Some(crate::observation::PolicyOutcome::AuthRejected { reason }) = obs.policy {
+        map.insert("auth_reason".into(), Value::from(reason));
+    }
+    // Who was authenticated, for every request a `jwt` policy accepted, with or without an `identity`
+    // block, also when a later policy refused it.
+    if let Some(method) = obs.auth_method {
+        map.insert("auth_method".into(), Value::from(method));
+    }
+    if let Some(consumer) = obs.consumer_id {
+        map.insert("consumer_id".into(), Value::from(consumer));
+    }
+    if obs.identity_headers_dropped > 0 {
+        map.insert(
+            "identity_headers_dropped".into(),
+            Value::from(obs.identity_headers_dropped),
+        );
+    }
     if let Some(cors) = obs.cors {
         map.insert("cors".into(), Value::from(cors.as_str()));
     }
@@ -257,6 +276,81 @@ mod tests {
         assert_eq!(line["client_ip_fallback"], "too_many_hops");
         assert_eq!(line["cors"], "preflight_denied");
         assert_eq!(line["policy"], "ip_denied");
+    }
+
+    #[test]
+    fn who_was_authenticated_is_written_only_when_there_is_someone() {
+        let known = Observation {
+            auth_method: Some("jwt"),
+            consumer_id: Some("jwt:alice"),
+            policy: Some(crate::observation::PolicyOutcome::Forbidden),
+            ..obs(Some(403), Some("forbidden"))
+        };
+        let line = access_line(LogLevel::Info, &known).unwrap();
+        assert_eq!(line["auth_method"], "jwt");
+        assert_eq!(line["consumer_id"], "jwt:alice");
+        assert_eq!(line["policy"], "forbidden");
+        // A subject that is not a consumer id has a method and no consumer.
+        let odd = Observation {
+            auth_method: Some("jwt"),
+            ..obs(Some(200), None)
+        };
+        let line = access_line(LogLevel::Info, &odd).unwrap();
+        assert_eq!(line["auth_method"], "jwt");
+        assert!(line.get("consumer_id").is_none());
+        let nobody = access_line(LogLevel::Info, &obs(Some(401), Some("unauthorized"))).unwrap();
+        assert!(nobody.get("auth_method").is_none() && nobody.get("consumer_id").is_none());
+    }
+
+    #[test]
+    fn a_refused_token_says_why_and_no_other_line_has_the_field() {
+        use crate::observation::PolicyOutcome;
+        for reason in ["missing", "invalid", "identity"] {
+            let refused = Observation {
+                policy: Some(PolicyOutcome::AuthRejected { reason }),
+                ..obs(Some(401), Some("unauthorized"))
+            };
+            let line = access_line(LogLevel::Info, &refused).unwrap();
+            assert_eq!(line["policy"], "auth_rejected");
+            assert_eq!(line["auth_reason"], reason);
+        }
+        for policy in [
+            None,
+            Some(PolicyOutcome::Allowed),
+            Some(PolicyOutcome::RateLimited),
+        ] {
+            let line = access_line(
+                LogLevel::Info,
+                &Observation {
+                    policy,
+                    ..obs(Some(200), None)
+                },
+            )
+            .unwrap();
+            assert!(line.get("auth_reason").is_none());
+        }
+    }
+
+    #[test]
+    fn identity_fields_are_written_only_for_an_authenticated_request() {
+        let plain = access_line(LogLevel::Info, &obs(Some(200), None)).unwrap();
+        for key in ["auth_method", "consumer_id", "identity_headers_dropped"] {
+            assert!(plain.get(key).is_none(), "{key}");
+        }
+        let refused = Observation {
+            jwt_policy: Some("jwt"),
+            auth_method: Some("jwt"),
+            consumer_id: Some("jwt:alice"),
+            identity_headers_dropped: 1,
+            policy: Some(crate::observation::PolicyOutcome::Forbidden),
+            ..obs(Some(403), Some("forbidden"))
+        };
+        let line = access_line(LogLevel::Info, &refused).unwrap();
+        assert_eq!(line["auth_method"], "jwt");
+        assert_eq!(line["consumer_id"], "jwt:alice");
+        assert_eq!(line["identity_headers_dropped"], 1);
+        assert_eq!(line["policy"], "forbidden");
+        assert_eq!(line["error"], "forbidden");
     }
 
     #[test]

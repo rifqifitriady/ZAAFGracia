@@ -8,11 +8,13 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use gateway_config::{JwksUrl, Policy, RateLimitKey, parse_jwks_url};
+use gateway_config::{JwksUrl, JwtPolicy, Policy, RateLimitKey, parse_jwks_url};
 
-use crate::decision::{Identity, Rejection};
+use crate::authorization::Authorization;
+use crate::decision::Rejection;
+use crate::identity::{Identity, IdentityRules};
 use crate::jwks::JwksCache;
-use crate::jwt::{JwtError, JwtRules, bearer_token, validate};
+use crate::jwt::{JwtError, JwtRules, bearer_token, validate_verified};
 use crate::rate_limit::{Admission, RateLimiter};
 
 /// One configured JWT policy's JWKS source, for the refresher.
@@ -31,6 +33,10 @@ pub struct JwksSource {
 #[derive(Debug)]
 struct Prepared {
     fingerprint: u64,
+    /// The fingerprint of the settings that decide which keys a JWT policy
+    /// trusts; the identity fields are left out. Equal to `fingerprint` for
+    /// every other kind.
+    keys_fingerprint: u64,
     state: Arc<PolicyState>,
 }
 
@@ -38,12 +44,17 @@ struct Prepared {
 enum PolicyState {
     Jwt {
         rules: JwtRules,
+        /// Carries the policy's `forward_credential` as well.
+        identity: IdentityRules,
         source: JwksSource,
     },
     RateLimit {
         key: RateLimitKey,
         limiter: RateLimiter,
     },
+    /// An `authorization` policy (E2b1): stateless, evaluated after the
+    /// route's JWT policy and before its rate limits.
+    Authorization(Authorization),
     /// `ip_access` and `cors` (E1a): stateless and evaluated by the
     /// runtime's own steps, so `evaluate` skips them. Present so a bound
     /// policy id is known (an unknown id fails closed).
@@ -98,6 +109,22 @@ pub fn policy_fingerprint(policy: &Policy) -> u64 {
     hasher.finish()
 }
 
+/// `policy_fingerprint` without the fields of a `jwt` policy that only decide
+/// what is read from a verified token (`identity`, `allow_any_authenticated`,
+/// `forward_credential`). Changing them leaves the JWKS cache valid.
+fn keys_fingerprint(policy: &Policy) -> u64 {
+    match policy {
+        Policy::Jwt(jwt) => {
+            let mut keys_only = jwt.clone();
+            keys_only.identity = None;
+            keys_only.allow_any_authenticated = None;
+            keys_only.forward_credential = None;
+            policy_fingerprint(&Policy::Jwt(keys_only))
+        }
+        other => policy_fingerprint(other),
+    }
+}
+
 /// A policy whose runtime state a reload rebuilt because its settings
 /// changed. `kind` is `rate_limit` or `jwks`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,27 +133,45 @@ pub struct StateReset {
     pub policy_id: String,
 }
 
+/// The state of a `jwt` policy: the rules that decide which tokens are valid,
+/// what is read from a valid token (and whether the credential is forwarded),
+/// and the key source. One place builds it, for a new policy and for one whose
+/// identity fields alone changed.
+fn jwt_state(jwt: &JwtPolicy, rules: JwtRules, source: JwksSource) -> PolicyState {
+    PolicyState::Jwt {
+        rules,
+        identity: jwt
+            .identity
+            .as_ref()
+            .map_or_else(IdentityRules::disabled, IdentityRules::from_config)
+            .with_forward_credential(jwt.forward_credential.unwrap_or(true)),
+        source,
+    }
+}
+
 /// Fresh runtime state for one policy; `None` when its `jwks_url` does not
 /// parse (`compile_config` rejects those, so this is defensive).
 fn build_state(policy: &Policy) -> Option<PolicyState> {
     Some(match policy {
-        Policy::Jwt(jwt) => PolicyState::Jwt {
-            rules: JwtRules {
+        Policy::Jwt(jwt) => jwt_state(
+            jwt,
+            JwtRules {
                 issuer: jwt.issuer.clone(),
                 audience: jwt.audience.clone(),
                 clock_skew: Duration::from_secs(jwt.clock_skew_seconds),
             },
-            source: JwksSource {
+            JwksSource {
                 policy_id: jwt.id.clone(),
                 url: parse_jwks_url(&jwt.jwks_url)?,
                 refresh: Duration::from_secs(jwt.refresh_seconds),
                 cache: Arc::new(JwksCache::new(jwt.refresh_seconds, jwt.max_stale_seconds)),
             },
-        },
+        ),
         Policy::LocalRateLimit(limit) => PolicyState::RateLimit {
             key: limit.key,
             limiter: RateLimiter::new(limit.rate_per_second, limit.burst),
         },
+        Policy::Authorization(a) => PolicyState::Authorization(Authorization::from_config(a)),
         Policy::IpAccess(_) | Policy::Cors(_) | Policy::ResponseCache(_) => PolicyState::Native,
     })
 }
@@ -152,13 +197,33 @@ impl PolicySet {
         for policy in policies {
             let id = policy.id().to_string();
             let fingerprint = policy_fingerprint(policy);
+            let keys_fingerprint = keys_fingerprint(policy);
             if let Some(prev) = previous.and_then(|p| p.by_id.get(&id)) {
                 if prev.fingerprint == fingerprint {
                     by_id.insert(
                         id,
                         Prepared {
                             fingerprint,
+                            keys_fingerprint,
                             state: Arc::clone(&prev.state),
+                        },
+                    );
+                    continue;
+                }
+                // Only the identity fields of a `jwt` policy changed: the keys and the
+                // JWKS cache stay, so an edit of what is read from a token cannot
+                // leave the route without keys while the issuer is slow.
+                if prev.keys_fingerprint == keys_fingerprint
+                    && let (Policy::Jwt(jwt), PolicyState::Jwt { rules, source, .. }) =
+                        (policy, prev.state.as_ref())
+                {
+                    let state = jwt_state(jwt, rules.clone(), source.clone());
+                    by_id.insert(
+                        id,
+                        Prepared {
+                            fingerprint,
+                            keys_fingerprint,
+                            state: Arc::new(state),
                         },
                     );
                     continue;
@@ -167,7 +232,10 @@ impl PolicySet {
                 let kind = match policy {
                     Policy::Jwt(_) => Some("jwks"),
                     Policy::LocalRateLimit(_) => Some("rate_limit"),
-                    Policy::IpAccess(_) | Policy::Cors(_) | Policy::ResponseCache(_) => None,
+                    Policy::IpAccess(_)
+                    | Policy::Cors(_)
+                    | Policy::Authorization(_)
+                    | Policy::ResponseCache(_) => None,
                 };
                 if let Some(kind) = kind {
                     resets.push(StateReset {
@@ -181,6 +249,7 @@ impl PolicySet {
                     id,
                     Prepared {
                         fingerprint,
+                        keys_fingerprint,
                         state: Arc::new(state),
                     },
                 );
@@ -195,7 +264,9 @@ impl PolicySet {
             .values()
             .filter_map(|prepared| match prepared.state.as_ref() {
                 PolicyState::Jwt { source, .. } => Some(source.clone()),
-                PolicyState::RateLimit { .. } | PolicyState::Native => None,
+                PolicyState::RateLimit { .. }
+                | PolicyState::Authorization(_)
+                | PolicyState::Native => None,
             })
             .collect()
     }
@@ -216,11 +287,51 @@ impl PolicySet {
         request: RequestFacts<'_>,
         now: Now,
     ) -> Result<Option<Identity>, Rejection> {
+        let Evaluation {
+            identity,
+            rejection,
+        } = self.decide(policy_ids, request, now);
+        match rejection {
+            Some(rejection) => Err(rejection),
+            None => Ok(identity),
+        }
+    }
+
+    /// `evaluate`, keeping the identity of a request that was authenticated
+    /// and then refused (by authorization or a rate limit), so the access log
+    /// can say who was refused. Order: authentication, authorization, rate
+    /// limits. A refusal by an authorization policy spends no rate-limit
+    /// token.
+    pub fn decide(&self, policy_ids: &[String], request: RequestFacts<'_>, now: Now) -> Evaluation {
         let mut identity = None;
         for id in policy_ids {
-            let prepared = self.by_id.get(id).ok_or(Rejection::InvalidToken)?;
-            if let PolicyState::Jwt { rules, source } = prepared.state.as_ref() {
-                identity = Some(check_jwt(id, rules, source, request, now)?);
+            let Some(prepared) = self.by_id.get(id) else {
+                return Evaluation::refused(None, Rejection::InvalidToken);
+            };
+            if let PolicyState::Jwt {
+                rules,
+                identity: identity_rules,
+                source,
+            } = prepared.state.as_ref()
+            {
+                match check_jwt(id, rules, identity_rules, source, request, now) {
+                    Ok(found) => identity = Some(found),
+                    Err(rejection) => return Evaluation::refused(None, rejection),
+                }
+            }
+        }
+        for id in policy_ids {
+            if let Some(PolicyState::Authorization(authorization)) =
+                self.by_id.get(id).map(|p| p.state.as_ref())
+            {
+                // compile_config guarantees a JWT policy on the route; a
+                // route without an identity is refused all the same.
+                let allowed = identity
+                    .as_ref()
+                    .is_some_and(|identity| authorization.allows(identity));
+                if !allowed {
+                    return Evaluation::refused(identity, Rejection::Forbidden);
+                }
             }
         }
         for id in policy_ids {
@@ -235,24 +346,56 @@ impl PolicySet {
                     // The subject is scoped by the policy that validated it,
                     // so equal `sub` values of different issuers never share
                     // a bucket. Policy ids cannot contain NUL.
-                    RateLimitKey::JwtSubject => identity
-                        .as_ref()
-                        .map(|i| format!("{}\u{0}{}", i.policy_id, i.subject))
-                        .ok_or(Rejection::InvalidToken)?,
+                    RateLimitKey::JwtSubject => match identity.as_ref() {
+                        Some(i) => format!("{}\u{0}{}", i.policy_id, i.subject),
+                        None => return Evaluation::refused(None, Rejection::InvalidToken),
+                    },
+                    // The qualified consumer, scoped by the authenticating
+                    // policy as the subject is. A subject that is not a slug
+                    // has no consumer and is keyed by its method and subject,
+                    // so such a caller still gets a bucket of its own.
+                    RateLimitKey::Consumer => match identity.as_ref() {
+                        Some(i) => format!("{}\u{0}{}", i.policy_id, i.rate_limit_principal()),
+                        None => return Evaluation::refused(None, Rejection::InvalidToken),
+                    },
                 };
                 if let Admission::Limited { retry_after_secs } = limiter.check(&key, now.monotonic)
                 {
-                    return Err(Rejection::RateLimited { retry_after_secs });
+                    return Evaluation::refused(
+                        identity,
+                        Rejection::RateLimited { retry_after_secs },
+                    );
                 }
             }
         }
-        Ok(identity)
+        Evaluation {
+            identity,
+            rejection: None,
+        }
+    }
+}
+
+/// What `PolicySet::decide` found: the identity when authentication
+/// succeeded, and the refusal when a later step refused the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evaluation {
+    pub identity: Option<Identity>,
+    pub rejection: Option<Rejection>,
+}
+
+impl Evaluation {
+    fn refused(identity: Option<Identity>, rejection: Rejection) -> Self {
+        Self {
+            identity,
+            rejection: Some(rejection),
+        }
     }
 }
 
 fn check_jwt(
     policy_id: &str,
     rules: &JwtRules,
+    identity_rules: &IdentityRules,
     source: &JwksSource,
     request: RequestFacts<'_>,
     now: Now,
@@ -262,11 +405,13 @@ fn check_jwt(
         .cache
         .keys(now.monotonic)
         .ok_or(Rejection::KeysUnavailable)?;
-    match validate(token, rules, &keys, now.wall) {
-        Ok(claims) => Ok(Identity {
-            policy_id: policy_id.to_string(),
-            subject: claims.subject,
-        }),
+    match validate_verified(token, rules, &keys, now.wall) {
+        // An identity that cannot be read safely refuses the token: see
+        // `IdentityInvalid`. Its own rejection, so the log can tell it from
+        // a token that failed validation.
+        Ok(verified) => identity_rules
+            .extract(policy_id, verified.subject, &verified.claims)
+            .map_err(|_| Rejection::InvalidIdentity),
         Err(JwtError::UnknownKeyId) => {
             // The issuer may have rotated keys: fetch early, but never wait.
             source.cache.request_early_refresh(now.monotonic);

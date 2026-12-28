@@ -1691,3 +1691,87 @@ fn plugin_server_and_circuit_unknown_fields_point_at_the_field() {
         (codes::MISSING_FIELD, "/spec/plugin_servers/0/socket_path")
     );
 }
+
+fn jwt_with_identity(identity: Value) -> Value {
+    json!({
+        "id": "jwt-orders", "kind": "jwt", "algorithm": "RS256",
+        "issuer": "https://issuer.example.test", "audience": "orders",
+        "jwks_url": "https://issuer.example.test/jwks",
+        "refresh_seconds": 300, "max_stale_seconds": 900, "clock_skew_seconds": 30,
+        "identity": identity
+    })
+}
+
+#[test]
+fn jwt_identity_bounds_are_schema_violations() {
+    let p = "/spec/policies/0/identity";
+    let names = |n: usize| -> Vec<String> { (0..n).map(|i| format!("c{i}")).collect() };
+    let name_rule = "must be 1 to 128 visible ASCII characters without spaces";
+    let cases = [
+        (
+            json!({ "scope_claims": names(5) }),
+            violation(
+                &format!("{p}/scope_claims"),
+                "must contain at most 4 item(s)",
+            ),
+        ),
+        (
+            json!({ "scope_claims": ["scope", "scope"] }),
+            violation(&format!("{p}/scope_claims/1"), "items must be unique"),
+        ),
+        (
+            json!({ "role_claim": [] }),
+            violation(
+                &format!("{p}/role_claim"),
+                "must contain at least 1 item(s)",
+            ),
+        ),
+        (
+            json!({ "role_claim": names(5) }),
+            violation(&format!("{p}/role_claim"), "must contain at most 4 item(s)"),
+        ),
+        (
+            json!({ "tenant_claim": "t".repeat(129) }),
+            violation(&format!("{p}/tenant_claim"), name_rule),
+        ),
+        (
+            json!({ "tenant_claim": "" }),
+            violation(&format!("{p}/tenant_claim"), name_rule),
+        ),
+        (
+            json!({ "claims": ["ok", "has space"] }),
+            violation(&format!("{p}/claims/1"), name_rule),
+        ),
+        (
+            json!({ "claims": ["caf\u{e9}"] }),
+            violation(&format!("{p}/claims/0"), name_rule),
+        ),
+        (
+            json!({ "claims": names(9) }),
+            violation(&format!("{p}/claims"), "must contain at most 8 item(s)"),
+        ),
+        (
+            json!({ "claims": ["dept", "dept"] }),
+            violation(&format!("{p}/claims/1"), "items must be unique"),
+        ),
+    ];
+    for (identity, expected) in cases {
+        assert_eq!(
+            problems(&with_policy(jwt_with_identity(identity.clone()))),
+            [expected],
+            "{identity}"
+        );
+    }
+    // The edges are accepted: the limits themselves, a path that names a claim twice, a 128-byte name.
+    for identity in [
+        json!({ "scope_claims": names(4), "claims": names(8) }),
+        json!({ "role_claim": ["roles", "roles"] }),
+        json!({ "tenant_claim": "t".repeat(128), "claims": ["c".repeat(128)] }),
+        json!({ "role_claim": names(4) }),
+    ] {
+        parse_config(&common::bytes(&with_policy(jwt_with_identity(
+            identity.clone(),
+        ))))
+        .unwrap_or_else(|e| panic!("{identity}: {e}"));
+    }
+}

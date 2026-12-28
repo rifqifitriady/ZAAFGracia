@@ -825,7 +825,8 @@
             "key": {
               "enum": [
                 "client_ip",
-                "jwt_subject"
+                "jwt_subject",
+                "consumer"
               ]
             }
           },
@@ -880,6 +881,56 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 30
+            },
+            "identity": {
+              "type": "object",
+              "properties": {
+                "scope_claims": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "maxItems": 4,
+                  "uniqueItems": true,
+                  "default": [
+                    "scope",
+                    "scp"
+                  ]
+                },
+                "role_claim": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 4
+                },
+                "tenant_claim": {
+                  "$ref": "#/$defs/claimName"
+                },
+                "claims": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "maxItems": 8,
+                  "uniqueItems": true,
+                  "default": []
+                },
+                "forward": {
+                  "type": "boolean",
+                  "default": false
+                }
+              },
+              "additionalProperties": false
+            },
+            "allow_any_authenticated": {
+              "type": "boolean",
+              "default": false
+            },
+            "forward_credential": {
+              "type": "boolean",
+              "default": true
             }
           },
           "required": [
@@ -1045,6 +1096,159 @@
             "allow_methods"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "kind": {
+              "const": "authorization"
+            },
+            "require": {
+              "type": "object",
+              "properties": {
+                "scopes_all": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "scopes_any": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "roles_any": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "tenants_any": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,62}$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "consumers_any": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(api_key|jwt|introspection|client_cert):[a-z0-9][a-z0-9-]{0,62}$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "claims": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimMatch"
+                  },
+                  "minItems": 1,
+                  "maxItems": 8
+                }
+              },
+              "minProperties": 1,
+              "additionalProperties": false
+            },
+            "deny": {
+              "type": "object",
+              "properties": {
+                "scopes_all": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "scopes_any": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "roles_any": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "tenants_any": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,62}$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "consumers_any": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(api_key|jwt|introspection|client_cert):[a-z0-9][a-z0-9-]{0,62}$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "claims": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimMatch"
+                  },
+                  "minItems": 1,
+                  "maxItems": 8
+                }
+              },
+              "minProperties": 1,
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "id",
+            "kind"
+          ],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "require"
+              ]
+            },
+            {
+              "required": [
+                "deny"
+              ]
+            }
+          ]
         },
         {
           "type": "object",
@@ -1360,9 +1564,35 @@
       "type": "string",
       "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]{1,128}$"
     },
+    "claimName": {
+      "type": "string",
+      "pattern": "^[!-~]{1,128}$"
+    },
+    "claimMatch": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/claimName"
+        },
+        "one_of": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/claimName"
+          },
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "name",
+        "one_of"
+      ],
+      "additionalProperties": false
+    },
     "requestHeaderName": {
       "type": "string",
-      "pattern": "^(?!x-forwarded-)[a-z0-9!#$%&'*+.^_`|~-]{1,128}$",
+      "pattern": "^(?!x-forwarded-)(?!x[-_]zaaf[-_]auth(?:[-_]|$))[a-z0-9!#$%&'*+.^_`|~-]{1,128}$",
       "not": {
         "enum": [
           "host",

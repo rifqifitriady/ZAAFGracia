@@ -1,5 +1,16 @@
 # Changelog dokumentasi
 
+## E2b1 — identity JWT dan otorisasi — 28 Desember 2026
+
+- Policy `jwt` mendapat blok `identity`, `allow_any_authenticated` dan `forward_credential`; policy baru `authorization` (`require` dan `deny`, 403 `forbidden`); kunci rate limit `consumer`; header `x-zaaf-auth*` dari klien selalu dibuang dan `identity.forward` mengisinya dari identity yang sudah diverifikasi. Console menampilkan policy `authorization` hanya-baca dan menjaga blok `identity`, `allow_any_authenticated` dan `forward_credential` tetap utuh saat policy `jwt` diedit.
+- Perubahan perilaku untuk dokumen yang sudah ada: `auth_method`, `consumer_id` dan `jwt_policy` kini tercatat di access log untuk setiap request yang diautentikasi policy `jwt`, dengan atau tanpa blok `identity`, termasuk pada 403 dan pada 429 (sebelumnya 429 tidak membawa field itu); `consumer_id` adalah data pribadi bila subjek berupa orang (retensi log tugas operator); field log baru `auth_reason`; label `reason` pada `gatewayd_auth_rejections_total` mendapat nilai `identity`; id consumer boleh diawali angka; peringatan `AUTHORIZATION_NOT_BOUND` pada setiap start dan pada `gatewayd check`.
+- Ketidakcocokan dengan dokumen lama: dokumen yang menyebut varian nama `x-zaaf-auth*` (huruf besar atau kecil, `_` sebagai `-`) pada filter route atau pada `owned_headers` plugin Python tidak lagi lolos validasi; ubah dokumennya sebelum upgrade.
+- Aturan `consumers_any` yang memakai method yang tidak diautentikasi route (misalnya `api_key:x` selama hanya JWT yang ada) ditolak dengan `MISSING_DEPENDENCY`, pada `require` maupun `deny`.
+- Catatan rilis `docs/releases/v0.3.0.md` dibuka sebagai draf (bagian E2b1). Catatan v0.2.0 yang sudah final tidak diubah.
+- `examples/standalone/gateway-demo.json` kini menghasilkan 11 peringatan `AUTHORIZATION_NOT_BOUND` pada `gatewayd check` (valid, exit code 0); penjelasannya ada di README contoh standalone.
+- Digabung dengan cache respons (E4a): daftar `CAPABILITIES` berisi 22 nama (23 pada node managed, dengan `secret_bundle`); control plane meminta `response_cache`, `jwt_identity` dan `authorization` hanya bila dokumen memakainya. Request dengan identity JWT selalu membawa `Authorization`, sehingga selalu melewati cache dan tidak disimpan di dalamnya. `examples/standalone/gateway-demo.json` memuat 31 policy (dua `authorization`, dua `response_cache`). Vektor kapabilitas bersama mendapat tiga kasus `response_cache`. Catatan rilis v0.3.0 digabung menjadi satu berkas draf.
+- Diselaraskan: OPERATIONS (bagian "Identity and authorization (E2b1)", kolom log, metrik), README, ACCEPTANCE_MATRIX (FR-33), IMPLEMENTATION_PLAN dan README contoh standalone.
+
 ## Rancangan E5 — 28 Desember 2026
 
 - Spec baru `docs/design/specs/2026-12-28-openapi-e5-design.md` (import draft OpenAPI dan validasi skema request), diterima pemilik: OpenAPI 3.0.x dan 3.1.x dalam JSON, subset JSON Schema (kata kunci inti, `allOf`/`anyOf`/`oneOf`, `pattern` dengan batas keras; `format` dilaporkan tanpa ditegakkan), validator terbatas milik proyek, body tervalidasi maksimal 64 KiB (batas buffer Pingora 0.9.1), WebSocket dan gRPC ditolak secara default pada rute tervalidasi, import lewat `gatewayd import openapi` yang hanya menambah. Irisan E5a, E5b1, E5b2, E5c dan E5d; E5e (YAML, import managed) hanya atas permintaan.

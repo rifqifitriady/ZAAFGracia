@@ -3,15 +3,17 @@
 //! A gateway must never look like it protects a route with a policy it does
 //! not run, so `serve` refuses configurations that bind unavailable
 //! capabilities, and warns about configured values it does not apply yet.
-//! JWT and rate-limit policies, Lua plugins and Python plugins are enforced
-//! by this build. The response cache is enforced for public responses only:
-//! a `partition` other than `none` needs the identity work of E2 and is
-//! refused until then.
+//! JWT and rate-limit policies, JWT identity and authorization policies, Lua
+//! plugins and Python plugins are enforced by this build. The response cache
+//! is enforced for public responses only: a `partition` other than `none`
+//! needs the identity work of E2 and is refused until then.
 
-use gateway_config::{CachePartition, CompiledConfig, ListenerProtocol, Method, Problem};
+use gateway_config::{CachePartition, CompiledConfig, ListenerProtocol, Method, Policy, Problem};
 
 pub const CAPABILITY_UNAVAILABLE: &str = "CAPABILITY_UNAVAILABLE";
 pub const NOT_ENFORCED: &str = "NOT_ENFORCED";
+/// A route authenticates callers with a JWT policy and binds no authorization policy (E2b1).
+pub const AUTHORIZATION_NOT_BOUND: &str = "AUTHORIZATION_NOT_BOUND";
 /// A plugin server may accept more concurrent calls than the whole gateway.
 pub const PLUGIN_SERVER_CAPACITY: &str = "PLUGIN_SERVER_CAPACITY";
 /// A bound Python plugin can build a request larger than its server accepts.
@@ -43,7 +45,7 @@ pub fn unavailable_capabilities(config: &CompiledConfig) -> Vec<Problem> {
 pub fn unavailable_capabilities_in(config: &CompiledConfig, mode: Mode) -> Vec<Problem> {
     let mut problems = Vec::new();
     for (i, policy) in config.native.spec.policies.iter().enumerate() {
-        let gateway_config::Policy::ResponseCache(cache) = policy else {
+        let Policy::ResponseCache(cache) = policy else {
             continue;
         };
         if cache.partition.is_some_and(|p| p != CachePartition::None) {
@@ -106,6 +108,43 @@ pub fn startup_warnings(config: &CompiledConfig) -> Vec<Problem> {
     let mut warnings = admin_warnings(config);
     warnings.extend(telemetry_warnings(config));
     warnings.extend(other_warnings(config));
+    warnings.extend(authorization_warnings(config));
+    warnings
+}
+
+/// A route whose JWT policy authenticates every caller, and that binds no
+/// `authorization` policy, lets every valid token through. That is a
+/// legitimate setup (authentication only), so it only warns, and the JWT
+/// policy can say it is intended with `allow_any_authenticated`. `gatewayd
+/// check` prints these too.
+pub fn authorization_warnings(config: &CompiledConfig) -> Vec<Problem> {
+    let spec = &config.native.spec;
+    let policy = |id: &str| spec.policies.iter().find(|p| p.id() == id);
+    let mut warnings = Vec::new();
+    for (i, route) in spec.routes.iter().enumerate() {
+        let bound: Vec<&Policy> = route
+            .policy_ids
+            .iter()
+            .filter_map(|id| policy(id))
+            .collect();
+        let open_jwt = bound.iter().find_map(|p| match p {
+            Policy::Jwt(jwt) if jwt.allow_any_authenticated != Some(true) => Some(jwt),
+            _ => None,
+        });
+        let has_authorization = bound.iter().any(|p| matches!(p, Policy::Authorization(_)));
+        if let Some(jwt) = open_jwt
+            && !has_authorization
+        {
+            warnings.push(Problem::new(
+                AUTHORIZATION_NOT_BOUND,
+                format!("/spec/routes/{i}/policy_ids"),
+                format!(
+                    "the route lets every valid token of the JWT policy `{}` through: bind an authorization policy, or set allow_any_authenticated on the JWT policy to say this is intended",
+                    jwt.id
+                ),
+            ));
+        }
+    }
     warnings
 }
 
@@ -210,10 +249,10 @@ fn response_cache_warnings(config: &CompiledConfig) -> Vec<Problem> {
                 "response_cache never applies: the route does not match GET or HEAD",
             ));
         }
-        let authenticated = spec.policies.iter().any(|p| {
-            matches!(p, gateway_config::Policy::Jwt(_))
-                && route.policy_ids.iter().any(|id| id == p.id())
-        });
+        let authenticated = spec
+            .policies
+            .iter()
+            .any(|p| matches!(p, Policy::Jwt(_)) && route.policy_ids.iter().any(|id| id == p.id()));
         if authenticated
             && cache.partition == CachePartition::None
             && let Some(position) = spec.policies.iter().position(|p| p.id() == cache.policy_id)

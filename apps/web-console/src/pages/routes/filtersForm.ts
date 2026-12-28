@@ -1,5 +1,6 @@
 import schema from '../../../../../contracts/config/native-v1alpha1.schema.json';
 import type { RouteFilter, RouteMatch } from '../../contract/native-config';
+import { isReservedIdentityHeader } from '../../schema/identityPrefix';
 
 /** At most this many changes per table: one table is one modifier (the schema's and the Rust compiler's `maxItems`). */
 export const MAX_CHANGES = 16;
@@ -185,7 +186,7 @@ export function filterIssues(form: FiltersForm): FilterIssue[] {
       if (!query) {
         const owned =
           protectedNames.includes(name) ||
-          (table === 'requestHeaders' && name.startsWith('x-forwarded-')) ||
+          (table === 'requestHeaders' && (name.startsWith('x-forwarded-') || isReservedIdentityHeader(name))) ||
           (table === 'responseHeaders' && name.startsWith('access-control-'));
         if (owned) issues.push({ table, row: index, message: MANAGED });
       }

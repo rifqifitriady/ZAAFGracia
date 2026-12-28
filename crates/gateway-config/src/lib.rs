@@ -2,6 +2,7 @@
 //! compilation and pure route selection. No network, filesystem or proxy
 //! dependencies live in this crate.
 
+mod authorization;
 mod cidr;
 mod compile;
 mod cors;
@@ -19,6 +20,7 @@ mod route;
 mod secret;
 mod structure;
 
+pub use authorization::{consumer_ok, is_consumer_id, is_slug};
 pub use cidr::{Cidr, CidrSet};
 pub use compile::{
     CompileContext, CompiledActiveHealth, CompiledBackend, CompiledBackendRef, CompiledBackendTls,
@@ -41,7 +43,7 @@ pub use parse::parse_config;
 pub use path::has_dot_segment;
 pub use protected::{
     PROTECTED_REQUEST_HEADERS, PROTECTED_RESPONSE_HEADERS, is_protected_request_header,
-    is_protected_response_header,
+    is_protected_response_header, is_reserved_identity_header,
 };
 pub use python_plugin::{
     CREDENTIAL_HEADERS, CompiledPluginServer, CompiledPythonPlugin,

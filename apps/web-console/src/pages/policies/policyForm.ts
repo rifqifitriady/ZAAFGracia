@@ -1,9 +1,9 @@
 import type { CorsPolicy, IpAccessPolicy, JwtPolicy, LocalRateLimitPolicy, Policy } from '../../contract/native-config';
 import { listEntries } from '../../ui/listText';
 import { ALL_METHODS, isWholeNumber } from '../routes/routeForm';
-import type { PolicyKind } from './policyKind';
+import type { EditablePolicyKind } from './policyKind';
 
-export function blankPolicy(kind: PolicyKind): Policy {
+export function blankPolicy(kind: EditablePolicyKind): Policy {
   switch (kind) {
     case 'jwt':
       return {
@@ -34,6 +34,7 @@ export const NUMERIC_FIELDS = {
   jwt: ['refresh_seconds', 'max_stale_seconds', 'clock_skew_seconds'] as const satisfies (keyof JwtPolicy)[],
   ip_access: [] as const satisfies (keyof IpAccessPolicy)[],
   cors: ['max_age_seconds'] as const satisfies (keyof CorsPolicy)[],
+  authorization: [] as const,
   response_cache: [] as const,
 };
 
@@ -61,12 +62,26 @@ export function toForm(policy: Policy): PolicyForm {
   // `fromForm` keeps every other field of the original untouched.
   if (policy.kind === 'response_cache') return { id: policy.id };
   return Object.fromEntries(
-    Object.entries(policy).map(([k, v]) => [k, Array.isArray(v) ? v.join(METHOD_FIELDS.has(k) ? ',' : '\n') : String(v)]),
+    Object.entries(policy)
+      .filter(([k, v]) => isFormValue(k, v))
+      .map(([k, v]) => [k, Array.isArray(v) ? v.join(METHOD_FIELDS.has(k) ? ',' : '\n') : String(v)]),
   );
 }
 
+/**
+ * Whether the form edits this field. An object (`identity`), a list of objects, or a boolean the
+ * form has no checkbox for (`allow_any_authenticated`) is not text: turning it into text and back
+ * would save "[object Object]" or the string "true" over it. Such a field has no key in the form,
+ * and `fromForm` keeps it from the original policy.
+ */
+function isFormValue(key: string, value: unknown): boolean {
+  if (Array.isArray(value)) return value.every((entry) => typeof entry === 'string');
+  if (typeof value === 'boolean') return BOOLEAN_FIELDS.has(key);
+  return typeof value !== 'object' || value === null;
+}
+
 /** Integer fields whose text is not a whole decimal integer, in form order. These block saving. */
-export function invalidNumberFields(form: PolicyForm, kind: PolicyKind): string[] {
+export function invalidNumberFields(form: PolicyForm, kind: Policy['kind']): string[] {
   return (NUMERIC_FIELDS[kind] as readonly string[]).filter((name) => {
     const text = form[name] ?? '';
     return !isWholeNumber(text) && !(OPTIONAL_NUMBERS.has(name) && text.trim() === '');

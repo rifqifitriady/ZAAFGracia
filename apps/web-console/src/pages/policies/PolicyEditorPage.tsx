@@ -16,7 +16,7 @@ import { useBlockedSubmit } from '../../ui/useBlockedSubmit';
 import { ALL_METHODS } from '../routes/routeForm';
 import { entryLine, listEntries } from '../../ui/listText';
 import { blankPolicy, fromForm, invalidNumberFields, NUMERIC_FIELDS, toForm, type PolicyForm } from './policyForm';
-import { isPolicyKind, policyKindLabel } from './policyKind';
+import { isEditablePolicyKind, policyKindLabel } from './policyKind';
 
 const t = strings.policies;
 
@@ -43,6 +43,7 @@ const FIELDS: Record<Policy['kind'], FieldSpec[]> = {
       options: [
         { value: 'client_ip', label: t.keyClientIp },
         { value: 'jwt_subject', label: t.keyJwtSubject },
+        { value: 'consumer', label: t.keyConsumer },
       ],
     },
   ],
@@ -66,6 +67,8 @@ const FIELDS: Record<Policy['kind'], FieldSpec[]> = {
     { name: 'allow_credentials', label: t.credentialsLabel, type: 'checkbox', help: t.credentialsHelp },
     { name: 'max_age_seconds', label: t.maxAge, type: 'number', help: t.maxAgeHelp },
   ],
+  // Listed and kept, never edited here: `original` is never an authorization policy.
+  authorization: [],
   response_cache: [],
 };
 
@@ -99,10 +102,10 @@ function PolicyEditor() {
     () =>
       isNew
         ? // A cache policy has no create form: it is added in the configuration file.
-          isPolicyKind(kind) && kind !== 'response_cache'
+          isEditablePolicyKind(kind) && kind !== 'response_cache'
           ? blankPolicy(kind)
           : undefined
-        : draft.spec.policies.find((p) => p.id === policyId),
+        : draft.spec.policies.find((p) => p.id === policyId && p.kind !== 'authorization'),
     // The original is captured once per policy; later draft changes must not reset the form.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [policyId, kind],

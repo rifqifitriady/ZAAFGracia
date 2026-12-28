@@ -4,9 +4,12 @@ capabilities, plan building and the outbox consumer, against real PostgreSQL 17 
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
+import json
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -49,6 +52,31 @@ def test_the_peer_identity_is_the_single_node_uri(test_ca: TestCa) -> None:
         identity.peer_identity({})
 
 
+VECTORS = Path(__file__).resolve().parents[3] / "contracts/config/test-vectors/required-capabilities-v1.json"
+
+
+def _vector_document(vector: dict[str, Any], case: dict[str, Any]) -> dict[str, Any]:
+    document = copy.deepcopy(vector["base"])
+    document["spec"]["policies"] = case["policies"]
+    document["spec"]["routes"][0]["policy_ids"] = case["route_policy_ids"]
+    if "listeners" in case:
+        document["spec"]["listeners"] = case["listeners"]
+        document["spec"]["routes"][0]["listener_id"] = case["listeners"][0]["id"]
+    if "response_cache_store" in case:
+        document["spec"]["response_cache_store"] = case["response_cache_store"]
+    return document
+
+
+def test_required_capabilities_match_the_shared_capability_vector() -> None:
+    vector = json.loads(VECTORS.read_text())
+    assert len(vector["cases"]) >= 6
+    assert any(case["required"].count("response_cache") for case in vector["cases"])
+    for case in vector["cases"]:
+        derived = capabilities.required_capabilities(_vector_document(vector, case))
+        assert derived == case["required"], case["name"]
+        assert set(derived) <= set(capabilities.NAMES), case["name"]
+
+
 def test_required_capabilities_follow_the_document() -> None:
     assert capabilities.required_capabilities(DOCUMENT) == ["routing", "managed"]
     full = {
@@ -56,7 +84,10 @@ def test_required_capabilities_follow_the_document() -> None:
             "listeners": [{"protocol": "HTTPS", "client_ip": {"trusted_proxies": ["10.0.0.0/8"]},
                            "tls": {"certificate_ref": "edge-cert", "private_key_ref": "edge-key"}}],
             "backends": [{"tls": {"enabled": True}}, {"health": {"passive": {"consecutive_failures": 5}}}],
-            "policies": [{"kind": "jwt"}, {"kind": "local_rate_limit"}, {"kind": "ip_access"}, {"kind": "cors"}],
+            "policies": [
+                {"kind": "jwt", "identity": {}}, {"kind": "local_rate_limit"}, {"kind": "ip_access"}, {"kind": "cors"},
+                {"kind": "authorization"},
+            ],
             "routes": [{"id": "r", "filters": []}],
             "plugins": [{"id": "p"}, {"id": "q", "kind": "python"}],
             "plugin_servers": [{"id": "s"}],
@@ -104,6 +135,41 @@ def test_route_filters_require_their_capability() -> None:
         assert capabilities.required_capabilities({"spec": {"routes": routes}}) == ["routing", "managed"], routes
 
 
+def test_jwt_identity_fields_require_their_capability() -> None:
+    """E2b1: the `identity` block, `allow_any_authenticated` and `forward_credential` are unknown to a node
+    without E2b1, which would NACK the document at parse time; a plain `jwt` policy keeps requiring `jwt` only."""
+    base = ["routing", "managed", "jwt"]
+    plain = {"spec": {"policies": [{"kind": "jwt"}]}}
+    assert capabilities.required_capabilities(plain) == base
+    fields = (
+        {"identity": {}}, {"identity": {"scope_claims": []}}, {"allow_any_authenticated": False},
+        {"forward_credential": True}, {"forward_credential": False},
+    )
+    for field in fields:
+        document = {"spec": {"policies": [{"kind": "jwt", **field}]}}
+        assert capabilities.required_capabilities(document) == [*base, "jwt_identity"], field
+    # The rate-limit key `consumer` is unknown to an older node too.
+    limit = {"spec": {"policies": [{"kind": "jwt"}, {"kind": "local_rate_limit", "key": "consumer"}]}}
+    assert capabilities.required_capabilities(limit) == [*base, "local_rate_limit", "jwt_identity"]
+    for key in ("client_ip", "jwt_subject"):
+        old = {"spec": {"policies": [{"kind": "jwt"}, {"kind": "local_rate_limit", "key": key}]}}
+        assert capabilities.required_capabilities(old) == [*base, "local_rate_limit"], key
+    # The field on another kind is not an identity field of a jwt policy.
+    other = {"spec": {"policies": [{"kind": "cors", "identity": {}}]}}
+    assert capabilities.required_capabilities(other) == ["routing", "managed", "cors"]
+    assert capabilities.NAMES.index("jwt_identity") < capabilities.NAMES.index("authorization")
+
+
+def test_the_authorization_kind_requires_its_capability() -> None:
+    """E2b1: a node without the `authorization` kind rejects the document at parse time."""
+    document = {"spec": {"policies": [{"kind": "jwt"}, {"kind": "authorization"}]}}
+    assert capabilities.required_capabilities(document) == ["routing", "managed", "jwt", "authorization"]
+    both = {"spec": {"policies": [{"kind": "jwt", "identity": {}}, {"kind": "authorization"}]}}
+    assert capabilities.required_capabilities(both) == ["routing", "managed", "jwt", "jwt_identity", "authorization"]
+    other = {"spec": {"policies": [{"kind": "cors", "authorization": {}}]}}
+    assert capabilities.required_capabilities(other) == ["routing", "managed", "cors"]
+
+
 def test_plugin_kinds_require_their_own_capability() -> None:
     """C4a: a Python entry or a plugin server needs `python_plugins` and not `lua_plugins`; a node
     without the name is shown incompatible, never sent a document it would NACK at parse time."""
@@ -132,9 +198,9 @@ def test_plugin_kinds_require_their_own_capability() -> None:
         assert capabilities.required_capabilities(document) == [*base, "lua_plugins"], kind
     # A staleness limit sorts before `python_plugins`: emission order equals `NAMES` order.
     assert capabilities.required_capabilities(python, max_stale_seconds=60) == [*base, "managed_staleness", "python_plugins"]
-    order = ("route_filters", "managed_staleness", "python_plugins", "response_cache", "secret_bundle")
-    positions = [capabilities.NAMES.index(name) for name in order]
-    assert positions == sorted(positions), "NAMES keeps the order in which required_capabilities appends"
+    # The relative order is what matters; another branch may add names around these.
+    ordered = ("route_filters", "managed_staleness", "python_plugins", "response_cache", "secret_bundle")
+    assert [name for name in capabilities.NAMES if name in ordered] == list(ordered)
 
 
 def test_the_response_cache_requires_its_own_capability() -> None:

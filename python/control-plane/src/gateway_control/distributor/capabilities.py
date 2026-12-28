@@ -20,7 +20,11 @@ NAMES = (
     "client_ip", "ip_access", "cors", "route_filters", "managed_staleness", "python_plugins",
     "response_cache",  # Listed by every gatewayd since E4a.
     "secret_bundle",  # Listed by a managed gatewayd only; required when the document references a secret.
+    "jwt_identity", "authorization",
 )
+
+# The `jwt` policy fields a node without E2b1 rejects at parse time (it denies unknown fields).
+JWT_IDENTITY_FIELDS = ("identity", "allow_any_authenticated", "forward_credential")
 
 
 def _objects(value: Any) -> list[dict[str, Any]]:
@@ -62,15 +66,26 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
     if max_stale_seconds:
         required.append("managed_staleness")
     # C4: Python entries and `plugin_servers` are fields an older node rejects at parse time, even an empty
-    # list (as for `filters`), so a list is enough to require the name. Each branch that merges after another
-    # re-appends its name at the end of NAMES, so `python_plugins` stays ahead of the names that follow it.
+    # list (as for `filters`), so a list is enough to require the name.
     if any(plugin.get("kind") == "python" for plugin in plugins) or isinstance(spec.get("plugin_servers"), list):
         required.append("python_plugins")
     # E4: `response_cache_store` and the `response_cache` policy kind are fields an older node rejects at
-    # parse time, so either one requires the name. It follows `python_plugins` and precedes `secret_bundle` in NAMES.
+    # parse time, so either one requires the name.
     if isinstance(spec.get("response_cache_store"), dict) or "response_cache" in kinds:
         required.append("response_cache")
-    # A document that references a secret needs the node to take a bundle. Stays last: `secret_bundle` closes NAMES.
+    # A document that references a secret needs the node to take a bundle.
     if referenced_secret_ids(document):
         required.append("secret_bundle")
-    return required
+    # E2b1: the identity fields of a `jwt` policy are unknown to an older node, which would NACK the document.
+    # The rate-limit key `consumer` is a value an older node does not know either.
+    if any(
+        (policy.get("kind") == "jwt" and any(field in policy for field in JWT_IDENTITY_FIELDS))
+        or (policy.get("kind") == "local_rate_limit" and policy.get("key") == "consumer")
+        for policy in _objects(spec.get("policies"))
+    ):
+        required.append("jwt_identity")
+    # E2b1: the `authorization` kind is unknown to an older node, which would NACK the document.
+    if "authorization" in kinds:
+        required.append("authorization")
+    # The names come back in `NAMES` order, whatever the order of the checks above.
+    return [name for name in NAMES if name in required]

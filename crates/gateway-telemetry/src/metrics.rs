@@ -119,6 +119,7 @@ struct Inner {
     upstream_responses: BTreeMap<(String, &'static str), u64>,
     upstream_retries: BTreeMap<String, u64>,
     overload: u64,
+    identity_headers_dropped: u64,
     reloads: BTreeMap<&'static str, u64>,
     last_reload_seconds: Option<f64>,
     retained_generations: Option<u64>,
@@ -169,7 +170,7 @@ impl HealthBackends {
 }
 
 /// Family names `render` writes itself (without `PREFIX`).
-const BUILT_IN: [&str; 29] = [
+const BUILT_IN: &[&str] = &[
     "build_info",
     "requests_total",
     "request_duration_seconds",
@@ -181,6 +182,7 @@ const BUILT_IN: [&str; 29] = [
     "upstream_probes_total",
     "upstream_probe_duration_seconds",
     "overload_rejections_total",
+    "identity_headers_dropped_total",
     "active_streams",
     "reload_total",
     "last_reload_timestamp_seconds",
@@ -319,6 +321,7 @@ impl Metrics {
             upstream_responses,
             upstream_retries,
             overload,
+            identity_headers_dropped,
             auth_rejections,
             rate_limited,
             ip_denied,
@@ -381,6 +384,7 @@ impl Metrics {
         if obs.error == Some("overloaded") {
             *overload += 1;
         }
+        *identity_headers_dropped += u64::from(obs.identity_headers_dropped);
         let count = match obs.policy {
             Some(PolicyOutcome::AuthRejected { reason }) => slot(
                 auth_rejections,
@@ -915,6 +919,17 @@ impl Metrics {
             "counter",
         );
         let _ = writeln!(out, "{PREFIX}overload_rejections_total {}", inner.overload);
+        header(
+            &mut out,
+            "identity_headers_dropped_total",
+            "Identity header values left out of an upstream request because they were over their size limit.",
+            "counter",
+        );
+        let _ = writeln!(
+            out,
+            "{PREFIX}identity_headers_dropped_total {}",
+            inner.identity_headers_dropped
+        );
         header(&mut out, "active_streams", "Open stream requests.", "gauge");
         let _ = writeln!(
             out,
@@ -1568,6 +1583,43 @@ mod tests {
         assert!(text.contains("gatewayd_rate_limited_total{route=\"api\"} 1"));
         assert!(text.contains(
             "gatewayd_plugin_failures_total{route=\"api\",code=\"plugin_overloaded\"} 1"
+        ));
+    }
+
+    #[test]
+    fn dropped_identity_headers_are_counted_without_labels() {
+        let m = Metrics::new("t");
+        assert!(
+            m.render()
+                .contains("gatewayd_identity_headers_dropped_total 0")
+        );
+        m.observe(&Observation {
+            identity_headers_dropped: 2,
+            ..obs(Some("api"), 200)
+        });
+        m.observe(&Observation {
+            identity_headers_dropped: 1,
+            ..obs(Some("other"), 200)
+        });
+        m.observe(&obs(Some("api"), 200));
+        let text = m.render();
+        assert!(
+            text.contains("gatewayd_identity_headers_dropped_total 3"),
+            "{text}"
+        );
+        assert!(text.contains("# TYPE gatewayd_identity_headers_dropped_total counter"));
+    }
+
+    #[test]
+    fn a_forbidden_request_is_counted_in_requests_total_by_its_error() {
+        let m = Metrics::new("t");
+        m.observe(&Observation {
+            policy: Some(PolicyOutcome::Forbidden),
+            error: Some("forbidden"),
+            ..obs(Some("api"), 403)
+        });
+        assert!(m.render().contains(
+            "gatewayd_requests_total{route=\"api\",status_class=\"4xx\",error=\"forbidden\"} 1"
         ));
     }
 
@@ -2333,7 +2385,13 @@ mod tests {
         ] {
             assert!(sources.taken(name), "{name}");
         }
-        assert_eq!(BUILT_IN.len(), 29);
+        // The list has no pinned size: every name is unique and the E2b1 counter is reserved against
+        // scrape-time sources.
+        let mut names = BUILT_IN.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), BUILT_IN.len(), "a family is listed twice");
+        assert!(sources.taken("identity_headers_dropped_total"));
     }
 
     #[test]

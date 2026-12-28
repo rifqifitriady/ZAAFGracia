@@ -1211,6 +1211,8 @@
         },
         "policy_ids": [
           "api-jwt",
+          "orders-read",
+          "suspended-deny",
           "per-user-standard",
           "api-cors"
         ],
@@ -1257,6 +1259,8 @@
         },
         "policy_ids": [
           "api-jwt",
+          "orders-read",
+          "suspended-deny",
           "per-user-standard",
           "api-cors"
         ],
@@ -1309,6 +1313,8 @@
         },
         "policy_ids": [
           "api-jwt",
+          "orders-read",
+          "suspended-deny",
           "per-user-standard",
           "api-cors"
         ],
@@ -1354,6 +1360,8 @@
         },
         "policy_ids": [
           "api-jwt",
+          "orders-read",
+          "suspended-deny",
           "per-user-standard",
           "api-cors"
         ],
@@ -1406,6 +1414,7 @@
         },
         "policy_ids": [
           "api-jwt",
+          "suspended-deny",
           "per-user-standard",
           "api-cors"
         ],
@@ -2328,7 +2337,31 @@
         "jwks_url": "https://idp.example.org/jwks.json",
         "refresh_seconds": 600,
         "max_stale_seconds": 7200,
-        "clock_skew_seconds": 30
+        "clock_skew_seconds": 30,
+        "identity": {
+          "role_claim": [
+            "roles"
+          ]
+        }
+      },
+      {
+        "id": "orders-read",
+        "kind": "authorization",
+        "require": {
+          "scopes_any": [
+            "orders:read",
+            "orders:write"
+          ]
+        }
+      },
+      {
+        "id": "suspended-deny",
+        "kind": "authorization",
+        "deny": {
+          "roles_any": [
+            "suspended"
+          ]
+        }
       },
       {
         "id": "grpc-jwt",

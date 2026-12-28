@@ -11,6 +11,7 @@ mod deadline;
 mod events;
 mod generation;
 mod health;
+mod identity_headers;
 mod jwks_refresh;
 mod lifecycle;
 mod limits;
@@ -36,9 +37,10 @@ pub use cache::admin::{
     explain_cache, flush_cache, register_cache_metrics,
 };
 pub use capability::{
-    CAPABILITY_UNAVAILABLE, METRICS_EXPOSED, Mode, NOT_ENFORCED, PLUGIN_PAYLOAD_RISK,
-    PLUGIN_SERVER_CAPACITY, TLS_KEY_FILE_IN_MANAGED_MODE, admin_warnings, managed_warnings,
-    startup_warnings, telemetry_warnings, unavailable_capabilities, unavailable_capabilities_in,
+    AUTHORIZATION_NOT_BOUND, CAPABILITY_UNAVAILABLE, METRICS_EXPOSED, Mode, NOT_ENFORCED,
+    PLUGIN_PAYLOAD_RISK, PLUGIN_SERVER_CAPACITY, TLS_KEY_FILE_IN_MANAGED_MODE, admin_warnings,
+    authorization_warnings, managed_warnings, startup_warnings, telemetry_warnings,
+    unavailable_capabilities, unavailable_capabilities_in,
 };
 pub use cert_cell::{
     CellAccept, CertCell, LeafMaterial, ListenerCerts, RegisteredCells, Staged, listener_certs,

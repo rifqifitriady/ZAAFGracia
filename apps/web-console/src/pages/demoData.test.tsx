@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { ApiProvider } from '../api/ApiContext';
 import { loadDemoConfig } from '../draft/demo';
 import { ExampleSeedProvider } from '../draft/exampleSeed';
+import { strings } from '../i18n/strings';
 import { appRoutes } from '../routes';
 
 /** The whole app in example mode over the demonstration configuration, at `path`. */
@@ -79,15 +80,27 @@ describe('the pages of example mode over the demonstration configuration', () =>
     expect(screen.queryByRole('heading', { name: 'spare-svc' })).toBeNull();
   });
 
-  it('shows 29 policies grouped by kind, each kind with its own tab', async () => {
+  it('shows 31 policies grouped by kind, each kind with its own tab', async () => {
     const { user } = renderDemo('/policies');
-    expect(await screen.findByRole('radio', { name: /^All 29/ })).toBeChecked();
+    expect(await screen.findByRole('radio', { name: /^All 31/ })).toBeChecked();
     const titles = () => screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent);
-    expect(titles()).toHaveLength(29);
-    for (const [name, count] of [['Rate limit', 9], ['JWT', 7], ['IP access', 7], ['CORS', 4], ['Response cache', 2]] as const) {
+    expect(titles()).toHaveLength(31);
+    for (const [name, count] of [['Rate limit', 9], ['JWT', 7], ['IP access', 7], ['CORS', 4]] as const) {
       await user.click(screen.getByRole('radio', { name: new RegExp(`^${name} ${count}`) }));
       expect(titles()).toHaveLength(count);
     }
+    expect(titles()).toEqual(['shop-cors', 'api-cors', 'search-cors', 'auth-cors']);
+    // An authorization policy is listed with the fields each side sets and cannot be edited here.
+    await user.click(screen.getByRole('radio', { name: /^Authorization 2/ }));
+    expect(titles()).toEqual(['orders-read', 'suspended-deny']);
+    expect(screen.queryByRole('link', { name: /^Edit orders-read/ })).toBeNull();
+    expect(screen.getAllByText(strings.policies.authorizationNote)).toHaveLength(2);
+    const facts = (id: string) => screen.getByRole('heading', { level: 2, name: id }).closest('li')?.textContent ?? '';
+    expect(facts('orders-read')).toContain(`${strings.policies.requireConditions}scopes_any (2)`);
+    expect(facts('orders-read')).toContain(`${strings.policies.denyConditions}${strings.policies.none}`);
+    expect(facts('suspended-deny')).toContain(`${strings.policies.requireConditions}${strings.policies.none}`);
+    expect(facts('suspended-deny')).toContain(`${strings.policies.denyConditions}roles_any (1)`);
+    await user.click(screen.getByRole('radio', { name: /^Response cache 2/ }));
     expect(titles()).toEqual(['storefront-cache', 'media-cache']);
   });
 

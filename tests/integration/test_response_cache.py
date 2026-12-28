@@ -596,6 +596,44 @@ def test_a_hit_still_needs_a_valid_token(start_gateway, up, port, jwks, trust, s
     ), "the request that carried a token was not logged as a bypass"
 
 
+def test_a_request_with_a_verified_identity_never_reads_or_fills_the_cache(
+    start_gateway, up, port, jwks, trust, signing_key  # noqa: F811
+):
+    """E2b1: a route that authenticates with JWT, forwards the identity headers and authorizes by scope. Every
+    request that carries a token is answered for that caller alone: nothing is stored for it, nothing is
+    served from the cache, and the upstream sees the identity of this request only."""
+    config = cache_config(port, up.address)
+    config["spec"]["policies"] += [
+        jwt_policy(jwks.url, identity={"forward": True}),
+        {"id": "catalog-read", "kind": "authorization", "require": {"scopes_any": ["catalog:read"]}},
+    ]
+    config["spec"]["routes"][0]["policy_ids"] += ["jwt", "catalog-read"]
+    gw = start_gateway(config, env=trust)
+
+    def call(sub: str, scope: str, path: str = "/api/identity") -> httpx.Response:
+        token = signing_key.token(sub, scope=scope)
+        return get(gw, path, {"authorization": f"Bearer {token}"})
+
+    first = wait_for(lambda: (r := call("alice", "catalog:read")).status_code == 200 and r)
+    assert "age" not in first.headers and first.text == "/api/identity#1"
+    assert up.headers_of()["x-zaaf-auth-consumer"] == ["jwt:alice"]
+    second = call("bob", "catalog:read")
+    # The second caller gets its own answer and its own identity; the first caller's answer was not stored.
+    assert second.status_code == 200 and "age" not in second.headers and second.text == "/api/identity#2"
+    assert up.headers_of()["x-zaaf-auth-consumer"] == ["jwt:bob"]
+    assert up.count("/api/identity") == 2
+    assert status_cache(gw)["entries"] == 0
+
+    # A refusal by the authorization policy never reaches the upstream and is not stored either.
+    refused = call("mallory", "catalog:write")
+    assert refused.status_code == 403 and refused.json()["code"] == "forbidden"
+    assert up.count("/api/identity") == 2
+    assert status_cache(gw)["entries"] == 0
+    # The reason a request with an identity did not use the cache is the credential it carried.
+    entries = [e for e in logged(gw, "/api/identity", 3) if e.get("status") == 200]
+    assert entries and all(e.get("cache") == "bypass" and e.get("cache_reason") == "authorization" for e in entries)
+
+
 def test_a_hit_carries_the_cors_headers_of_this_request_and_the_upstream_never_sees_origin(start_gateway, up, port):
     gw = start_gateway(with_policy(cache_config(port, up.address), WEB))
     other = "http://localhost:5173"

@@ -22,6 +22,9 @@ fn jwt_policy() -> Policy {
         refresh_seconds: 300,
         max_stale_seconds: 900,
         clock_skew_seconds: 30,
+        identity: None,
+        allow_any_authenticated: None,
+        forward_credential: None,
     })
 }
 
@@ -214,6 +217,9 @@ fn subject_limits_are_per_issuer() {
             refresh_seconds: 300,
             max_stale_seconds: 900,
             clock_skew_seconds: 30,
+            identity: None,
+            allow_any_authenticated: None,
+            forward_credential: None,
         })
     };
     let (key_a, key_b) = (common::rsa_key(2048), common::rsa_key(2048));
@@ -301,7 +307,7 @@ fn fingerprint_covers_every_setting() {
         unreachable!()
     };
     let fp = |p: &JwtPolicy| policy_fingerprint(&Policy::Jwt(p.clone()));
-    let changes: [Change<JwtPolicy>; 7] = [
+    let changes: [Change<JwtPolicy>; 10] = [
         ("id", |p| p.id = "other".into()),
         ("issuer", |p| p.issuer.push('/')),
         ("audience", |p| p.audience = "billing".into()),
@@ -309,6 +315,11 @@ fn fingerprint_covers_every_setting() {
         ("refresh_seconds", |p| p.refresh_seconds += 1),
         ("max_stale_seconds", |p| p.max_stale_seconds += 1),
         ("clock_skew_seconds", |p| p.clock_skew_seconds += 1),
+        ("identity", |p| p.identity = Some(Default::default())),
+        ("allow_any_authenticated", |p| {
+            p.allow_any_authenticated = Some(true)
+        }),
+        ("forward_credential", |p| p.forward_credential = Some(false)),
     ];
     for (name, change) in changes {
         let mut p = base.clone();

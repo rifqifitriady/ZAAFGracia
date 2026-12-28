@@ -29,6 +29,7 @@ use crate::cors::{self, CorsState};
 use crate::deadline::{DEADLINE_EXCEEDED, Deadline};
 use crate::events::{self, Telemetry};
 use crate::health::{self, Cause, HealthTicket, NO_HEALTHY_UPSTREAM, PassiveOutcome};
+use crate::identity_headers;
 use crate::lifecycle::Lifecycle;
 use crate::limits::{InFlight, InFlightPermit, request_head_bytes};
 use crate::plugin_step::{self, Stop};
@@ -101,6 +102,8 @@ pub struct RequestCtx {
     header_mutations: Vec<gateway_lua::HeaderMutation>,
     /// Set by the policy step when the route's JWT policy accepted the token.
     identity: Option<Identity>,
+    /// Identity headers dropped for size when they were set (E2b1).
+    identity_headers_dropped: u8,
     /// What the route's native policies decided; `None` when it binds none.
     policy_outcome: Option<PolicyOutcome>,
     /// What the route's plugins did; `None` when it binds none.
@@ -165,6 +168,7 @@ impl RequestCtx {
             rewrite: None,
             header_mutations: Vec::new(),
             identity: None,
+            identity_headers_dropped: 0,
             policy_outcome: None,
             plugin_outcome: None,
             plugin_id: None,
@@ -219,6 +223,12 @@ impl ProxyHttp for GatewayProxy {
         let client = resolved.client;
         let fallback = resolved.fallback.is_some();
         ctx.client = Some(resolved);
+
+        // 1b. The reserved `x-zaaf-auth` request headers are removed in every
+        // spelling, on every route and listener, before anything reads the
+        // headers: the policies, the plugins and the upstream see only what
+        // the gateway itself sets from a validated identity (E2b1).
+        identity_headers::strip_reserved(session.req_header_mut());
 
         // 1a. A managed node past its staleness limit (C3 spec §10.6, E1 spec
         // §7 row 1a) refuses every new request before admission, `ip_access`
@@ -346,14 +356,15 @@ impl ProxyHttp for GatewayProxy {
 
         // 9. JWT, then rate limits; the `client_ip` key is the resolved client.
         ctx.policy_outcome = (!route.policy_ids.is_empty()).then_some(PolicyOutcome::Allowed);
-        match policy_step::enforce(&snapshot, route, session.req_header(), client) {
-            Ok(identity) => ctx.identity = identity,
-            Err(rejection) => {
-                ctx.policy_outcome = Some(policy_outcome(&rejection));
-                let headers = rejection.headers();
-                return respond_with(session, ctx, rejection.status(), rejection.code(), &headers)
-                    .await;
-            }
+        let evaluation = policy_step::enforce(&snapshot, route, session.req_header(), client);
+        // The identity is kept for a request refused after authentication,
+        // so the access log says who was refused.
+        ctx.identity = evaluation.identity;
+        if let Some(rejection) = evaluation.rejection {
+            ctx.policy_outcome = Some(policy_outcome(&rejection));
+            let headers = rejection.headers();
+            return respond_with(session, ctx, rejection.status(), rejection.code(), &headers)
+                .await;
         }
 
         // Plugins run last, after routing and policies (V5 spec §2, C4 §10).
@@ -503,14 +514,26 @@ impl ProxyHttp for GatewayProxy {
             ctx.cache.enabled,
             cors_bound,
         )?;
-        shape_upstream_request(
-            &ctx.snapshot,
-            ctx.route_index,
-            ctx.rewrite.as_ref(),
-            &ctx.header_mutations,
-            &ctx.request_id,
+        // Shape the request (route filters, plugins' header changes), then
+        // strip the reserved family again, remove the credential of a policy
+        // with `forward_credential: false` and set the identity headers, in
+        // that order: nothing the shaping added survives (E2b1).
+        let dropped = identity_headers::finish_upstream_request(
             upstream_request,
-        )
+            ctx.identity.as_ref(),
+            |request| {
+                shape_upstream_request(
+                    &ctx.snapshot,
+                    ctx.route_index,
+                    ctx.rewrite.as_ref(),
+                    &ctx.header_mutations,
+                    &ctx.request_id,
+                    request,
+                )
+            },
+        )?;
+        ctx.identity_headers_dropped = dropped;
+        Ok(())
     }
 
     fn request_cache_filter(&self, session: &mut Session, ctx: &mut RequestCtx) -> Result<()> {
@@ -802,6 +825,9 @@ impl ProxyHttp for GatewayProxy {
             stream: ctx.stream,
             deadline_exceeded: error == Some(DEADLINE_EXCEEDED),
             jwt_policy: ctx.identity.as_ref().map(|i| i.policy_id.as_str()),
+            auth_method: ctx.identity.as_ref().map(|i| i.method.as_str()),
+            consumer_id: ctx.identity.as_ref().and_then(|i| i.consumer.as_deref()),
+            identity_headers_dropped: ctx.identity_headers_dropped,
             policy: ctx.policy_outcome,
             plugin: ctx.plugin_outcome,
             plugin_id: ctx.plugin_id.as_deref(),
@@ -836,7 +862,9 @@ fn policy_outcome(rejection: &Rejection) -> PolicyOutcome {
     match rejection {
         Rejection::MissingToken => PolicyOutcome::AuthRejected { reason: "missing" },
         Rejection::InvalidToken => PolicyOutcome::AuthRejected { reason: "invalid" },
+        Rejection::InvalidIdentity => PolicyOutcome::AuthRejected { reason: "identity" },
         Rejection::KeysUnavailable => PolicyOutcome::Unavailable,
+        Rejection::Forbidden => PolicyOutcome::Forbidden,
         Rejection::RateLimited { .. } => PolicyOutcome::RateLimited,
     }
 }
@@ -2216,6 +2244,33 @@ mod tests {
         )
         .unwrap();
         upstream
+    }
+
+    #[test]
+    fn a_refusal_by_authorization_is_logged_as_forbidden_not_as_an_auth_failure() {
+        use super::policy_outcome;
+        use gateway_policy::Rejection;
+        use gateway_telemetry::PolicyOutcome;
+        assert_eq!(
+            policy_outcome(&Rejection::Forbidden),
+            PolicyOutcome::Forbidden
+        );
+        assert_eq!(PolicyOutcome::Forbidden.as_str(), "forbidden");
+    }
+
+    #[test]
+    fn a_token_refused_for_its_identity_is_logged_apart_from_a_forged_one() {
+        use super::policy_outcome;
+        use gateway_policy::Rejection;
+        use gateway_telemetry::PolicyOutcome;
+        assert_eq!(
+            policy_outcome(&Rejection::InvalidIdentity),
+            PolicyOutcome::AuthRejected { reason: "identity" }
+        );
+        assert_eq!(
+            policy_outcome(&Rejection::InvalidToken),
+            PolicyOutcome::AuthRejected { reason: "invalid" }
+        );
     }
 
     #[test]

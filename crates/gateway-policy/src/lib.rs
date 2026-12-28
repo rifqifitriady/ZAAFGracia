@@ -3,16 +3,28 @@
 //! or filesystem code lives here: callers pass in request facts, the current
 //! time and fetched JWKS bytes, and get a typed decision back.
 
+mod authorization;
 mod decision;
+mod identity;
 mod jwks;
 mod jwt;
 mod policy_set;
 mod rate_limit;
 
-pub use decision::{Identity, Rejection};
+pub use authorization::Authorization;
+pub use decision::Rejection;
+pub use identity::{
+    AuthMethod, Identity, IdentityInvalid, IdentityRules, MAX_VALUE_BYTES, MAX_VALUES,
+    is_consumer_id, is_slug,
+};
 pub use jwks::{
     EARLY_REFRESH_INTERVAL, JwksCache, JwksError, KeySet, MAX_JWKS_BYTES, MAX_JWKS_ENTRIES,
 };
-pub use jwt::{Claims, JwtError, JwtRules, MAX_TOKEN_BYTES, bearer_token, validate};
-pub use policy_set::{JwksSource, Now, PolicySet, RequestFacts, StateReset, policy_fingerprint};
+pub use jwt::{
+    Claims, JwtError, JwtRules, MAX_TOKEN_BYTES, Verified, bearer_token, validate,
+    validate_verified,
+};
+pub use policy_set::{
+    Evaluation, JwksSource, Now, PolicySet, RequestFacts, StateReset, policy_fingerprint,
+};
 pub use rate_limit::{Admission, MAX_TRACKED_KEYS, RateLimiter};

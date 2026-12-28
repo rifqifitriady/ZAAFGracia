@@ -75,6 +75,8 @@ fn the_schema_names_exactly_the_protected_lists() {
             .to_string()
     };
     assert!(pattern("requestHeaderName").starts_with("^(?!x-forwarded-)"));
+    // The reserved identity prefix, in the hyphen and underscore spellings.
+    assert!(pattern("requestHeaderName").contains("(?!x[-_]zaaf[-_]auth(?:[-_]|$))"));
     assert!(pattern("responseHeaderName").starts_with("^(?!access-control-)"));
 }
 

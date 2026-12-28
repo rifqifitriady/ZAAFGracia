@@ -32,7 +32,7 @@ const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced (and a managed node sends in
 /// `Hello`).
-pub(crate) const CAPABILITIES: [&str; 20] = [
+pub(crate) const CAPABILITIES: [&str; 22] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -52,6 +52,8 @@ pub(crate) const CAPABILITIES: [&str; 20] = [
     "route_filters",
     "managed_staleness",
     "python_plugins",
+    "jwt_identity",
+    "authorization",
     "response_cache",
 ];
 
@@ -1155,13 +1157,17 @@ mod tests {
     }
 
     #[test]
-    fn the_capability_list_is_unique_and_ends_with_response_cache() {
+    fn the_capability_list_is_unique_and_lists_every_name_once() {
         let mut names = CAPABILITIES.to_vec();
-        assert_eq!(names.len(), 20);
-        assert_eq!(names.last(), Some(&"response_cache"));
+        // The list has no pinned order: each name has to be there once.
+        assert!(names.contains(&"python_plugins"));
+        assert!(names.contains(&"jwt_identity"));
+        assert!(names.contains(&"authorization"));
+        assert!(names.contains(&"response_cache"));
+        let listed = names.len();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 20, "a capability is listed twice");
+        assert_eq!(names.len(), listed, "a capability is listed twice");
     }
 
     #[test]
@@ -1170,6 +1176,45 @@ mod tests {
             assert!(!CAPABILITIES.contains(&name), "{name}");
         }
         assert_eq!(MANAGED_ONLY_CAPABILITIES, ["secret_bundle"]);
+    }
+
+    #[test]
+    fn every_name_the_shared_capability_vector_requires_is_listed_and_the_document_compiles() {
+        use gateway_config::{CompileContext, compile_config, parse_config};
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/config/test-vectors/required-capabilities-v1.json"
+        );
+        let vector: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let cases = vector["cases"].as_array().unwrap();
+        assert!(cases.len() >= 6);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let mut document = vector["base"].clone();
+            document["spec"]["policies"] = case["policies"].clone();
+            document["spec"]["routes"][0]["policy_ids"] = case["route_policy_ids"].clone();
+            if let Some(listeners) = case.get("listeners") {
+                document["spec"]["listeners"] = listeners.clone();
+                document["spec"]["routes"][0]["listener_id"] = listeners[0]["id"].clone();
+            }
+            if let Some(store) = case.get("response_cache_store") {
+                document["spec"]["response_cache_store"] = store.clone();
+            }
+            let native = parse_config(&serde_json::to_vec(&document).unwrap())
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            compile_config(native, &CompileContext::standalone())
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            for required in case["required"].as_array().unwrap() {
+                let required = required.as_str().unwrap();
+                // A name only a managed node lists is not in the common list.
+                assert!(
+                    CAPABILITIES.contains(&required)
+                        || MANAGED_ONLY_CAPABILITIES.contains(&required),
+                    "{name}: {required} is not listed"
+                );
+            }
+        }
     }
 
     #[test]
