@@ -36,22 +36,30 @@ pub(crate) struct KeyParts<'a> {
     pub partition: &'a [u8],
 }
 
-fn field(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+/// The 4-byte big-endian length of a field, or `None` when the field is too
+/// long for it: a truncated length would let two different fields frame alike.
+fn length_prefix(len: usize) -> Option<[u8; 4]> {
+    u32::try_from(len).ok().map(u32::to_be_bytes)
+}
+
+fn field(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
+    out.extend_from_slice(&length_prefix(bytes.len())?);
     out.extend_from_slice(bytes);
+    Some(())
 }
 
 /// The bytes Pingora hashes into the primary key. They are never stored,
-/// logged or exposed.
-pub(crate) fn frame(parts: &KeyParts<'_>) -> Vec<u8> {
+/// logged or exposed. `None` when a field is longer than `u32::MAX` bytes:
+/// such a request has no key, so it must bypass the cache.
+pub(crate) fn frame(parts: &KeyParts<'_>) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(96 + parts.host.len() + parts.target.len());
-    field(&mut out, FORMAT_TAG);
-    field(&mut out, &parts.fingerprint);
-    field(&mut out, &parts.route_epoch.to_be_bytes());
-    field(&mut out, &parts.store_epoch.to_be_bytes());
-    field(&mut out, parts.host.as_bytes());
-    field(&mut out, parts.target.as_bytes());
-    field(&mut out, &parts.accept_encoding.to_be_bytes());
+    field(&mut out, FORMAT_TAG)?;
+    field(&mut out, &parts.fingerprint)?;
+    field(&mut out, &parts.route_epoch.to_be_bytes())?;
+    field(&mut out, &parts.store_epoch.to_be_bytes())?;
+    field(&mut out, parts.host.as_bytes())?;
+    field(&mut out, parts.target.as_bytes())?;
+    field(&mut out, &parts.accept_encoding.to_be_bytes())?;
     for (name, value) in parts.vary {
         // `name NUL 0x00` for an absent header, `name NUL 0x01 value` for a
         // present one, so an absent header and an empty value differ.
@@ -65,10 +73,10 @@ pub(crate) fn frame(parts: &KeyParts<'_>) -> Vec<u8> {
             }
             None => entry.push(0),
         }
-        field(&mut out, &entry);
+        field(&mut out, &entry)?;
     }
-    field(&mut out, parts.partition);
-    out
+    field(&mut out, parts.partition)?;
+    Some(out)
 }
 
 /// A second 128-bit hash of the same bytes under another salt, stored with
@@ -157,37 +165,101 @@ mod tests {
         }
     }
 
+    fn framed(parts: &KeyParts<'_>) -> Vec<u8> {
+        frame(parts).unwrap()
+    }
+
     #[test]
     fn two_splits_of_the_same_bytes_are_two_keys() {
-        assert_ne!(frame(&parts("ab", "c")), frame(&parts("a", "bc")));
-        assert_ne!(frame(&parts("a", "")), frame(&parts("", "a")));
+        assert_ne!(framed(&parts("ab", "c")), framed(&parts("a", "bc")));
+        assert_ne!(framed(&parts("a", "")), framed(&parts("", "a")));
     }
 
     #[test]
     fn every_input_changes_the_key() {
-        let base = frame(&parts("h", "/a"));
+        let base = framed(&parts("h", "/a"));
         let mut other = parts("h", "/a");
         other.fingerprint = [8; 16];
-        assert_ne!(base, frame(&other));
+        assert_ne!(base, framed(&other));
         let mut other = parts("h", "/a");
         other.route_epoch = 9;
-        assert_ne!(base, frame(&other));
+        assert_ne!(base, framed(&other));
         let mut other = parts("h", "/a");
         other.store_epoch = 9;
-        assert_ne!(base, frame(&other));
+        assert_ne!(base, framed(&other));
         let mut other = parts("h", "/a");
         other.accept_encoding = GZIP;
-        assert_ne!(base, frame(&other));
+        assert_ne!(base, framed(&other));
         let mut other = parts("h", "/a");
         other.partition = &[1];
-        assert_ne!(base, frame(&other));
-        assert_ne!(base, frame(&parts("h", "/a?")));
-        assert_ne!(base, frame(&parts("h", "/A")));
-        assert_ne!(frame(&parts("h", "/a%2f")), frame(&parts("h", "/a%2F")));
+        assert_ne!(base, framed(&other));
+        assert_ne!(base, framed(&parts("h", "/a?")));
+        assert_ne!(base, framed(&parts("h", "/A")));
+        assert_ne!(framed(&parts("h", "/a%2f")), framed(&parts("h", "/a%2F")));
         assert_ne!(
-            frame(&parts("h", "/a?x=1&y=2")),
-            frame(&parts("h", "/a?y=2&x=1"))
+            framed(&parts("h", "/a?x=1&y=2")),
+            framed(&parts("h", "/a?y=2&x=1"))
         );
+    }
+
+    #[test]
+    fn the_host_alone_changes_the_key() {
+        // Everything else is equal, so only the host field can tell them apart.
+        let base = framed(&parts("a.example", "/a"));
+        assert_ne!(base, framed(&parts("b.example", "/a")));
+        assert_ne!(base, framed(&parts("A.example", "/a")));
+        assert_ne!(base, framed(&parts("a.example:8080", "/a")));
+        assert_ne!(base, framed(&parts("", "/a")));
+        assert_eq!(base, framed(&parts("a.example", "/a")));
+    }
+
+    #[test]
+    fn host_and_target_cannot_trade_bytes() {
+        // The same bytes, split at a different place between host and target.
+        assert_ne!(
+            framed(&parts("a.example/x", "/y")),
+            framed(&parts("a.example", "/x/y"))
+        );
+        assert_ne!(framed(&parts("ab", "ab")), framed(&parts("abab", "")));
+        assert_ne!(framed(&parts("ab", "ab")), framed(&parts("", "abab")));
+    }
+
+    #[test]
+    fn the_vary_name_value_and_order_change_the_key() {
+        let entry = |name: &str, value: Option<&str>| (name.to_string(), value.map(String::from));
+        let key = |vary: &[(String, Option<String>)]| {
+            let mut p = parts("h", "/");
+            p.vary = vary;
+            framed(&p)
+        };
+        let region_eu = [entry("x-region", Some("eu"))];
+        let zone_eu = [entry("x-zone", Some("eu"))];
+        let region_us = [entry("x-region", Some("us"))];
+        assert_ne!(key(&region_eu), key(&zone_eu), "name");
+        assert_ne!(key(&region_eu), key(&region_us), "value");
+        assert_ne!(key(&[]), key(&region_eu), "an entry versus none");
+        let ab = [entry("x-a", Some("1")), entry("x-b", Some("2"))];
+        let ba = [entry("x-b", Some("2")), entry("x-a", Some("1"))];
+        assert_ne!(key(&ab), key(&ba), "order");
+        // Bytes moved from one entry to the next do not make the same key.
+        let moved = [entry("x-a", Some("1x-b")), entry("", Some("2"))];
+        assert_ne!(key(&ab), key(&moved));
+        // The value of one entry cannot pass for the name of another.
+        let one = [entry("x-a", Some("1"))];
+        let two = [entry("x-a", None), entry("1", None)];
+        assert_ne!(key(&one), key(&two));
+    }
+
+    #[test]
+    fn a_field_the_length_prefix_cannot_hold_has_no_key() {
+        assert_eq!(length_prefix(0), Some([0, 0, 0, 0]));
+        assert_eq!(length_prefix(258), Some([0, 0, 1, 2]));
+        assert_eq!(length_prefix(u32::MAX as usize), Some([255; 4]));
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(length_prefix(u32::MAX as usize + 1), None);
+            assert_eq!(length_prefix(usize::MAX), None);
+        }
     }
 
     #[test]
@@ -201,7 +273,7 @@ mod tests {
         b.vary = &empty;
         let mut c = parts("h", "/");
         c.vary = &fr;
-        let (a, b, c) = (frame(&a), frame(&b), frame(&c));
+        let (a, b, c) = (framed(&a), framed(&b), framed(&c));
         assert_ne!(a, b);
         assert_ne!(b, c);
         assert_ne!(a, c);
@@ -209,7 +281,7 @@ mod tests {
 
     #[test]
     fn the_verifier_is_not_the_hash_pingora_makes_of_the_frame() {
-        let bytes = frame(&parts("h", "/a"));
+        let bytes = framed(&parts("h", "/a"));
         assert_ne!(verifier(&bytes), hash_key(&bytes));
         assert_eq!(verifier(&bytes), verifier(&bytes));
     }
