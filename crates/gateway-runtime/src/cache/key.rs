@@ -17,6 +17,14 @@ pub(crate) const STAR: u32 = 1 << 4;
 /// The client forbids the identity coding (`identity;q=0`, or `*;q=0` with no
 /// explicit identity).
 pub(crate) const NO_IDENTITY: u32 = 1 << 5;
+/// A coding the client refused by name (`q=0`) while also sending `*`
+/// with a non-zero weight: `gzip;q=0, *` accepts everything except gzip, so it
+/// is not the class of `*` alone. Set only together with `STAR`; without `*`
+/// a refused coding is the same as an unmentioned one.
+pub(crate) const NOT_BR: u32 = 1 << 6;
+pub(crate) const NOT_DEFLATE: u32 = 1 << 7;
+pub(crate) const NOT_GZIP: u32 = 1 << 8;
+pub(crate) const NOT_ZSTD: u32 = 1 << 9;
 
 /// The most tokens one `Accept-Encoding` may carry before the request
 /// bypasses.
@@ -94,6 +102,7 @@ pub(crate) fn accept_encoding_class(lines: &[&str]) -> Option<u32> {
     let mut class = 0u32;
     let mut identity: Option<bool> = None; // Some(allowed)
     let mut star_forbidden = false;
+    let mut refused = 0u32; // the known codings named with q=0
     let mut tokens = 0usize;
     for line in lines {
         for token in line.split(',') {
@@ -113,9 +122,13 @@ pub(crate) fn accept_encoding_class(lines: &[&str]) -> Option<u32> {
             let accepted = !weight;
             match name.as_str() {
                 "br" if accepted => class |= BR,
+                "br" => refused |= BR,
                 "deflate" if accepted => class |= DEFLATE,
+                "deflate" => refused |= DEFLATE,
                 "gzip" if accepted => class |= GZIP,
+                "gzip" => refused |= GZIP,
                 "zstd" if accepted => class |= ZSTD,
+                "zstd" => refused |= ZSTD,
                 "*" if accepted => class |= STAR,
                 "*" => star_forbidden = true,
                 "identity" => identity = Some(accepted),
@@ -125,6 +138,12 @@ pub(crate) fn accept_encoding_class(lines: &[&str]) -> Option<u32> {
     }
     if identity == Some(false) || (star_forbidden && identity.is_none()) {
         class |= NO_IDENTITY;
+    }
+    // A coding named both ways is refused. The refusal is kept in the class
+    // only next to `*`, where it changes what the client accepts.
+    class &= !refused;
+    if class & STAR != 0 {
+        class |= refused << 6;
     }
     Some(class)
 }
@@ -302,6 +321,27 @@ mod tests {
         assert_eq!(class("gzip, identity, *;q=0"), GZIP);
         assert_eq!(accept_encoding_class(&[]), Some(0));
         assert_eq!(accept_encoding_class(&["gzip", "br"]), Some(GZIP | BR));
+    }
+
+    #[test]
+    fn a_coding_refused_by_name_next_to_a_star_is_its_own_class() {
+        let class = |s: &str| accept_encoding_class(&[s]).unwrap();
+        assert_eq!(class("gzip;q=0, *"), STAR | NOT_GZIP);
+        assert_eq!(class("*, gzip;q=0"), STAR | NOT_GZIP);
+        assert_eq!(
+            class("br;q=0, gzip;q=0.000, *;q=0.5"),
+            STAR | NOT_BR | NOT_GZIP
+        );
+        assert_ne!(class("gzip;q=0, *"), class("*"));
+        assert_ne!(class("gzip;q=0, *"), class("br;q=0, *"));
+        // Refusal wins when a coding is named both ways, with or without `*`.
+        assert_eq!(class("gzip, gzip;q=0"), 0);
+        assert_eq!(class("gzip, gzip;q=0, *"), STAR | NOT_GZIP);
+        // Without a star the refusal is the same as silence.
+        assert_eq!(class("gzip;q=0"), 0);
+        assert_eq!(class("gzip;q=0, br"), BR);
+        // `*;q=0` is not a star.
+        assert_eq!(class("gzip;q=0, *;q=0"), NO_IDENTITY);
     }
 
     #[test]

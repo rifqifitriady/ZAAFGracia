@@ -8,7 +8,9 @@ use gateway_config::CompiledCache;
 use pingora::http::ResponseHeader;
 
 use super::NotStored;
-use super::key::{BR, DEFLATE, GZIP, NO_IDENTITY, STAR, ZSTD};
+use super::key::{
+    BR, DEFLATE, GZIP, NO_IDENTITY, NOT_BR, NOT_DEFLATE, NOT_GZIP, NOT_ZSTD, STAR, ZSTD,
+};
 
 /// Most header lines a stored head may have (Pingora's serialiser stops at 256).
 const MAX_HEAD_HEADERS: usize = 128;
@@ -486,15 +488,19 @@ pub(crate) fn encoding_accepted(
     }
     let identity_allowed = accept_encoding_class & NO_IDENTITY == 0;
     let star = accept_encoding_class & STAR != 0;
-    let accepts = |bit: u32| accept_encoding_class & bit != 0 || star;
+    // `*` covers a coding the client did not name; one it refused by name is
+    // not covered.
+    let accepts = |bit: u32, not: u32| {
+        accept_encoding_class & bit != 0 || (star && accept_encoding_class & not == 0)
+    };
     let accepted = match tokens.as_slice() {
         [] => identity_allowed,
         [token] => match token.as_str() {
             "identity" => identity_allowed,
-            "br" => accepts(BR),
-            "deflate" => accepts(DEFLATE),
-            "gzip" => accepts(GZIP),
-            "zstd" => accepts(ZSTD),
+            "br" => accepts(BR, NOT_BR),
+            "deflate" => accepts(DEFLATE, NOT_DEFLATE),
+            "gzip" => accepts(GZIP, NOT_GZIP),
+            "zstd" => accepts(ZSTD, NOT_ZSTD),
             _ => false,
         },
         _ => false,
@@ -1183,7 +1189,7 @@ mod tests {
     #[test]
     fn a_response_is_stored_only_in_an_encoding_the_request_accepts() {
         use crate::cache::key::{
-            BR, DEFLATE, GZIP, NO_IDENTITY, STAR, ZSTD, accept_encoding_class,
+            BR, DEFLATE, GZIP, NO_IDENTITY, NOT_BR, NOT_GZIP, STAR, ZSTD, accept_encoding_class,
         };
         let class = |line: &str| accept_encoding_class(&[line]).unwrap();
         let encoded = |value: &str| head(200, &[("content-encoding", value)]);
@@ -1218,6 +1224,12 @@ mod tests {
             (STAR, Some("gzip"), ok),
             (STAR, Some("zstd"), ok),
             (STAR | NO_IDENTITY, Some("br"), ok),
+            // A coding refused by name is not covered by `*`.
+            (STAR | NOT_GZIP, Some("gzip"), refused),
+            (STAR | NOT_GZIP, Some("br"), ok),
+            (STAR | NOT_BR | NOT_GZIP, Some("zstd"), ok),
+            (STAR | NOT_BR | NOT_GZIP, Some("br"), refused),
+            (STAR | NOT_GZIP, None, ok),
             // Anything else is refused, whatever the request accepted.
             (STAR, Some("x-gzip"), refused),
             (GZIP | STAR, Some("compress"), refused),
@@ -1258,6 +1270,14 @@ mod tests {
             encoding_accepted(class("gzip;q=0"), &encoded("gzip")),
             refused
         );
+        // The client that refused gzip while accepting the rest never gets a
+        // gzip entry, and a client that sent only `*` still does.
+        assert_eq!(
+            encoding_accepted(class("gzip;q=0, *"), &encoded("gzip")),
+            refused
+        );
+        assert_eq!(encoding_accepted(class("gzip;q=0, *"), &encoded("br")), ok);
+        assert_eq!(encoding_accepted(class("*"), &encoded("gzip")), ok);
         assert_eq!(encoding_accepted(class("identity;q=0"), &plain), refused);
         assert_eq!(encoding_accepted(class("*;q=0"), &plain), refused);
         assert_eq!(encoding_accepted(class("*;q=0, identity"), &plain), ok);
