@@ -10,8 +10,9 @@
 #   terminationGracePeriodSeconds: 30.
 # - Supply chain: the base image is pinned by digest; the runtime environment is installed from
 #   `requirements-runtime.lock` (hash-checked, no test packages, no pip, no setuptools); the distro's
-#   `python3` is not pinned, so every release build takes Ubuntu's current security fixes, and the CI
-#   job scans the built image and fails on a fixed high or critical finding.
+#   `python3` is not pinned and the final stage upgrades the packages of the base, so every release
+#   build takes Ubuntu's current security fixes, and the CI job scans the built image and fails on a
+#   fixed high or critical finding.
 FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS build
 
 # hadolint ignore=DL3008
@@ -32,8 +33,13 @@ RUN python3 -m venv /opt/build \
 
 FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
+# The digest pins the base, and a pinned base ages: `upgrade` takes the fixes Ubuntu has published for
+# the packages the base already holds (libc, login, passwd) since that digest was made, so a fixed
+# finding in the base cannot reach the image. The upgrade comes first so that the added packages are
+# the current ones too.
 # hadolint ignore=DL3008
 RUN apt-get update \
+ && apt-get -y upgrade --no-install-recommends \
  && apt-get install -y --no-install-recommends ca-certificates python3 \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 controller \
