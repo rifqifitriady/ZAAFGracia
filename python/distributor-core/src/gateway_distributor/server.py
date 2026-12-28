@@ -26,7 +26,7 @@ from gateway_distributor import sessions
 from gateway_distributor.errors import SourceError
 from gateway_distributor.health import start as start_health
 from gateway_distributor.identity import REQUIRED_TLS_VERSION, IdentityInvalid, PeerIdentity, peer_identity
-from gateway_distributor.interfaces import NodeRegistry, SecretProvider, SnapshotSource, StatusSink
+from gateway_distributor.interfaces import AlwaysServing, NodeRegistry, SecretProvider, SnapshotSource, SourceGate, StatusSink
 from gateway_distributor.logs import log
 from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_distributor.proto.gateway.control.v1 import control_pb2_grpc as rpc
@@ -111,7 +111,9 @@ class ListenConfig:
 class DistributorCore:
     """The listeners and the state the stream handlers share. `sessions` may be passed in, so a host
     that must see the open streams before the core exists (the control plane's rollout monitor) shares
-    one registry. `ready_reasons` is the host's readiness check for the health endpoint (default: only the core's own
+    one registry. `immediate_heartbeat` sends the first `Heartbeat` as soon as a stream is accepted
+    instead of after `sessions.HEARTBEAT_SECONDS` (used by the Kubernetes controller, K1 spec §11.1).
+    `ready_reasons` is the host's readiness check for the health endpoint (default: only the core's own
     `listen_unavailable`)."""
 
     def __init__(
@@ -121,16 +123,20 @@ class DistributorCore:
         source: SnapshotSource,
         registry: NodeRegistry,
         status: StatusSink,
+        gate: SourceGate | None = None,
         secrets: SecretProvider | None = None,
         sessions: SessionRegistry | None = None,
+        immediate_heartbeat: bool = False,
         ready_reasons: Callable[[], Awaitable[list[str]]] | None = None,
     ) -> None:
         self.config = listen
         self.source = source
         self.registry = registry
         self.status = status
+        self.gate: SourceGate = gate if gate is not None else AlwaysServing()
         self.secrets = secrets
         self.sessions = sessions if sessions is not None else SessionRegistry()
+        self.immediate_heartbeat = immediate_heartbeat
         self._ready_reasons = ready_reasons
         self.port: int | None = None
         self.health_port: int | None = None
@@ -226,6 +232,12 @@ async def _connect(d: DistributorCore, request_iterator: AsyncIterator[pb.NodeMe
         peer = peer_identity(context.auth_context())
     except IdentityInvalid:
         return await _refuse(context, grpc.StatusCode.UNAUTHENTICATED, "identity_invalid", None)
+    # The gate comes before the registry: a standby or a source that is not current answers every node
+    # the same way, whatever its registry knows (K1 spec §11.3).
+    if not d.gate.serving():
+        return await _refuse(context, grpc.StatusCode.UNAVAILABLE, "not_leader", peer)
+    if not d.gate.healthy():
+        return await _refuse(context, grpc.StatusCode.UNAVAILABLE, "source_unhealthy", peer)
     try:
         set_id = await d.registry.registered_set(peer.node_id)
     except SourceError as error:  # e.g. database_unavailable or database_timeout; the node backs off
@@ -506,7 +518,9 @@ async def _run(d: DistributorCore, session: Session, messages: AsyncIterator[pb.
         if snapshot is not None:
             apply_deadline = await _offer(d, session, snapshot, context)
         now = loop.time()
-        next_beat, idle_deadline, sequence = now + sessions.HEARTBEAT_SECONDS, now + sessions.IDLE_TIMEOUT_SECONDS, 0
+        # The first heartbeat is due at once when the host asked for it, else after one interval.
+        next_beat = now if d.immediate_heartbeat else now + sessions.HEARTBEAT_SECONDS
+        idle_deadline, sequence = now + sessions.IDLE_TIMEOUT_SECONDS, 0
         expiry = now + session.seconds_to_expiry()
         while True:
             now = loop.time()
@@ -517,6 +531,11 @@ async def _run(d: DistributorCore, session: Session, messages: AsyncIterator[pb.
             if now >= idle_deadline:
                 raise Close(grpc.StatusCode.UNAVAILABLE, "heartbeat_timeout")
             if now >= next_beat:
+                # The gate is read at every heartbeat tick: a standby or an unhealthy source sends nothing.
+                if not d.gate.serving():
+                    raise Close(grpc.StatusCode.UNAVAILABLE, "not_leader")
+                if not d.gate.healthy():
+                    raise Close(grpc.StatusCode.UNAVAILABLE, "source_unhealthy")
                 sequence += 1
                 await _write(context, pb.ControlMessage(heartbeat=pb.Heartbeat(sequence=sequence)))
                 next_beat = now + sessions.HEARTBEAT_SECONDS
