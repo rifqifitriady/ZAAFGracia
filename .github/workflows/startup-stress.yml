@@ -16,8 +16,8 @@ on:
       max_minutes:
         description: "Stop starting new processes after this many minutes"
         default: "14"
-      compare_ref:
-        description: "A branch to build as well and run against this one (alternating, so both see the same machine); empty for none"
+      compare_refs:
+        description: "Branches to build as well and run against this one, comma separated (cycles alternate between the builds, so all see the same machine); empty for none"
         default: ""
 
   # TEMPORARY: lets this pull request run the job once, before the workflow is on main.
@@ -30,8 +30,8 @@ permissions:
 
 env:
   RUST_TOOLCHAIN: "1.99.1"
-  # TEMPORARY with the pull_request trigger: the pull request run compares against the response cache branch.
-  COMPARE_REF: ${{ inputs.compare_ref || (github.event_name == 'pull_request' && 'feat/cache-e4a') || '' }}
+  # TEMPORARY with the pull_request trigger: the pull request run compares against main and the response cache branch.
+  COMPARE_REFS: ${{ inputs.compare_refs || (github.event_name == 'pull_request' && 'main,feat/cache-e4a') || '' }}
   OPENSSL_NO_VENDOR: "1"
   CARGO_TERM_COLOR: always
 
@@ -52,12 +52,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: env.COMPARE_REF != ''
-        with:
-          ref: ${{ env.COMPARE_REF }}
-          path: compare
-          persist-credentials: false
       - name: Install native build dependencies
         run: |
           sudo apt-get update
@@ -68,11 +62,20 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
         run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
-      - name: Build the release binary of the branch to compare
-        if: env.COMPARE_REF != ''
+      - name: Build the release binaries of the branches to compare
+        if: env.COMPARE_REFS != ''
         env:
           CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
-        run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd --manifest-path compare/Cargo.toml
+        run: |
+          # Each branch in its own folder and target directory; a branch that is not in this repository fails the step.
+          n=0
+          for ref in ${COMPARE_REFS//,/ }; do
+            n=$((n + 1))
+            git fetch --depth=1 origin "$ref"
+            git worktree add --detach "compare-$n" FETCH_HEAD
+            cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd --manifest-path "compare-$n/Cargo.toml"
+            echo "compare-$n is $ref"
+          done
       - name: Install the test dependencies
         run: |
           python3 -m venv .venv-e2e
@@ -99,10 +102,17 @@ jobs:
         run: |
           ulimit -c unlimited
           cd tests/integration
-          binaries=(--gatewayd "main=$PWD/../../target/release/gatewayd")
-          if [ -n "$COMPARE_REF" ]; then
-            binaries+=(--gatewayd "compare=$PWD/../../compare/target/release/gatewayd" --with-cache compare)
-          fi
+          binaries=(--gatewayd "this-branch=$PWD/../../target/release/gatewayd")
+          n=0
+          for ref in ${COMPARE_REFS//,/ }; do
+            n=$((n + 1))
+            label=$(echo "$ref" | tr -c 'A-Za-z0-9\n' '-')
+            binaries+=(--gatewayd "$label=$PWD/../../compare-$n/target/release/gatewayd")
+            # Only a build that has the response cache can run its configuration.
+            if grep -q response_cache "$PWD/../../compare-$n/crates/gateway-config/src/model.rs" 2>/dev/null; then
+              binaries+=(--with-cache "$label")
+            fi
+          done
           ../../.venv-e2e/bin/python startup_stress.py "${binaries[@]}" \
             --cycles "$CYCLES" --parallel "$PARALLEL" --max-minutes "$MAX_MINUTES" \
             --summary "$RUNNER_TEMP/stress-summary.json"

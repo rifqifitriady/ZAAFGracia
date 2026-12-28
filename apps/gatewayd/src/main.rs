@@ -44,6 +44,7 @@ use crate::cli::{Cli, Command};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let serving = matches!(cli.command, Command::Serve(_));
     let code = match cli.command {
         Command::Check(args) => match (&args.config, &args.managed) {
             (Some(config), None) => check::run(&args, config),
@@ -59,5 +60,9 @@ fn main() -> ExitCode {
         Command::Reload(args) => admin_client::run(&args, "POST", "/v1/reload"),
         Command::Status(args) => admin_client::run(&args, "GET", "/v1/status"),
     };
+    if serving {
+        // A server has runtime threads that are still running (see `exit::now`).
+        exit::now(code);
+    }
     ExitCode::from(code)
 }
