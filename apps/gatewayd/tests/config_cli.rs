@@ -128,6 +128,55 @@ fn check_rejects_oversized_file() {
     assert_eq!(stdout_json(&out)["errors"][0]["code"], "CONFIG_TOO_LARGE");
 }
 
+/// The Kubernetes controller's document for a Gateway without routes.
+fn empty_table_document() -> Vec<u8> {
+    let text = std::fs::read_to_string(example("gateway-minimal.json")).unwrap();
+    let mut doc: Value = serde_json::from_str(&text).unwrap();
+    doc["spec"]["backends"] = json!([]);
+    doc["spec"]["routes"] = json!([]);
+    serde_json::to_vec(&doc).unwrap()
+}
+
+#[test]
+fn check_refuses_an_empty_table_unless_the_context_is_kubernetes() {
+    let path = temp_file("empty-table.json", &empty_table_document());
+    let path = path.to_str().unwrap();
+    let plain = gatewayd(&["check", "--config", path, "--output", "json"]);
+    assert_eq!(plain.status.code(), Some(1));
+    let refused = String::from_utf8_lossy(&plain.stderr).to_string()
+        + &String::from_utf8_lossy(&plain.stdout);
+    assert!(refused.contains("/spec/routes"), "{refused}");
+
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        path,
+        "--context",
+        "kubernetes",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let body = stdout_json(&out);
+    assert_eq!(body["valid"], true);
+    assert_eq!(body["context"], "kubernetes");
+    assert_eq!(body["counts"]["routes"], 0);
+    assert_eq!(body["warnings"][0]["code"], "NO_ROUTES");
+    assert_eq!(body["warnings"][0]["pointer"], "/spec/routes");
+}
+
+#[test]
+fn check_context_belongs_to_a_configuration_file() {
+    let out = gatewayd(&[
+        "check",
+        "--managed",
+        "/nonexistent/bootstrap.json",
+        "--context",
+        "kubernetes",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
 #[test]
 fn check_without_config_flag_exits_two() {
     assert_eq!(gatewayd(&["check"]).status.code(), Some(2));

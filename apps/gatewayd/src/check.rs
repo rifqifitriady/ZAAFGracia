@@ -2,10 +2,10 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use gateway_config::{CompiledConfig, Problem};
+use gateway_config::{CompileContext, CompiledConfig, Problem};
 use serde_json::json;
 
-use crate::cli::{CheckArgs, Output};
+use crate::cli::{CheckArgs, CheckContext, Output};
 use crate::{config_file, exit, output};
 
 /// The whole `--probe-plugins` run, every server together (spec 7).
@@ -22,7 +22,11 @@ struct Probed {
 }
 
 pub fn run(args: &CheckArgs, path: &Path) -> u8 {
-    let config = match config_file::load(path) {
+    let context = match args.context {
+        CheckContext::Standalone => CompileContext::standalone(),
+        CheckContext::Kubernetes => CompileContext::kubernetes(),
+    };
+    let config = match config_file::load_in(path, &context) {
         Ok(config) => config,
         Err(error) => {
             output::problems(args.output, &error.problems);
@@ -44,6 +48,9 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
     let spec = &config.native.spec;
     let mut warnings = unresolved_references(&spec.listeners);
     warnings.extend(gateway_runtime::authorization_warnings(&config));
+    if spec.routes.is_empty() {
+        warnings.push(gateway_runtime::no_routes_warning());
+    }
     match args.output {
         Output::Json => {
             let mut body = json!({
@@ -60,6 +67,9 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
                     "python_plugins": config.python_plugins.len(),
                 }
             });
+            if args.context == CheckContext::Kubernetes {
+                body["context"] = json!("kubernetes");
+            }
             if let Some(probed) = &probed {
                 body["plugin_servers_probed"] = json!(probed.servers);
                 body["plugin_servers_unverified"] = json!(probed.unverified.len());

@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::Path;
 
 use gateway_config::{
-    CompileContext, CompiledConfig, ConfigError, Problem, compile_config, parse_config,
+    CompileContext, CompiledConfig, ConfigError, Problem, compile_config, parse_config_in,
 };
 
 use crate::exit;
@@ -31,7 +31,12 @@ impl From<ConfigError> for LoadError {
 
 /// Reads, parses and compiles a configuration file.
 pub fn load(path: &Path) -> Result<CompiledConfig, LoadError> {
-    load_with_digest(path).map(|(config, _)| config)
+    load_in(path, &CompileContext::standalone())
+}
+
+/// `load` for a document that comes from the given source.
+pub fn load_in(path: &Path, context: &CompileContext) -> Result<CompiledConfig, LoadError> {
+    compile_bytes_in(&read_bounded(path)?, context).map(|(config, _)| config)
 }
 
 /// Like `load`, and also returns the lower-case hex SHA-256 of the file bytes.
@@ -42,15 +47,21 @@ pub fn load_with_digest(path: &Path) -> Result<(CompiledConfig, String), LoadErr
 /// Parses and compiles configuration bytes (a file's, or a control-plane
 /// snapshot's) and returns them with the lower-case hex SHA-256 of the bytes.
 pub fn compile_bytes(bytes: &[u8]) -> Result<(CompiledConfig, String), LoadError> {
+    compile_bytes_in(bytes, &CompileContext::standalone())
+}
+
+/// `compile_bytes` for a document from the given source. The context decides
+/// whether the route and backend tables may be empty.
+pub fn compile_bytes_in(
+    bytes: &[u8],
+    context: &CompileContext,
+) -> Result<(CompiledConfig, String), LoadError> {
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
         return Err(too_large());
     }
     let digest = sha256_hex(bytes);
-    let native = parse_config(bytes)?;
-    Ok((
-        compile_config(native, &CompileContext::standalone())?,
-        digest,
-    ))
+    let native = parse_config_in(bytes, context)?;
+    Ok((compile_config(native, context)?, digest))
 }
 
 fn too_large() -> LoadError {
@@ -242,6 +253,22 @@ mod tests {
         let big = vec![b' '; MAX_CONFIG_BYTES as usize + 1];
         let error = compile_bytes(&big).err().unwrap();
         assert_eq!(error.problems[0].code, CONFIG_TOO_LARGE);
+    }
+
+    #[test]
+    fn only_the_kubernetes_context_loads_an_empty_table() {
+        let mut doc: serde_json::Value = serde_json::from_str(FIXED).unwrap();
+        doc["spec"]["backends"] = serde_json::json!([]);
+        doc["spec"]["routes"] = serde_json::json!([]);
+        let empty = serde_json::to_string(&doc).unwrap();
+        assert!(compile_bytes(empty.as_bytes()).is_err());
+        let context = CompileContext::kubernetes();
+        let (config, digest) = compile_bytes_in(empty.as_bytes(), &context).ok().unwrap();
+        assert!(config.routes.is_empty() && config.backends.is_empty());
+        assert_eq!(digest, sha256_hex(empty.as_bytes()));
+        let path = temp_file("empty.json", empty.as_bytes());
+        assert!(load(&path).is_err());
+        assert!(load_in(&path, &context).is_ok());
     }
 
     #[test]

@@ -26,6 +26,15 @@ pub enum Command {
     Status(AdminArgs),
 }
 
+/// Which source a checked configuration is meant for. The Kubernetes source
+/// may send an empty route and backend table; every other source may not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum CheckContext {
+    #[default]
+    Standalone,
+    Kubernetes,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum Output {
     #[default]
@@ -47,6 +56,11 @@ pub struct CheckArgs {
     /// handshake (needs the sockets to exist; plain `check` opens none).
     #[arg(long, conflicts_with = "managed")]
     pub probe_plugins: bool,
+    /// The source the configuration is meant for: `kubernetes` accepts an
+    /// empty route and backend table, as the Kubernetes controller sends
+    /// for a Gateway without routes.
+    #[arg(long, value_enum, default_value_t, conflicts_with = "managed")]
+    pub context: CheckContext,
     #[arg(long, value_enum, default_value_t)]
     pub output: Output,
 }
