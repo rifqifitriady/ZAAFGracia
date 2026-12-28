@@ -204,6 +204,24 @@ def test_a_watch_replays_history_streams_new_events_and_ends_with_a_bookmark(tmp
     run(scenario, tmp_path)
 
 
+def test_a_bookmark_never_skips_events_that_were_still_waiting_to_be_sent(tmp_path: Path) -> None:
+    async def scenario(fake: FakeKube, client: KubeClient) -> None:
+        fake.watch_cap = 0.2
+        fake.stall = True  # the server is slow to send: the event is queued, and the watch deadline passes before it goes out
+        start = str(fake.rv)
+        task = asyncio.create_task(collect(client, start))
+        await asyncio.sleep(0.1)
+        fake.apply(GW, gateway("a"))
+        fake.remove(GW, "ns", "a")
+        await asyncio.sleep(0.3)
+        fake.stall = False
+        events = await asyncio.wait_for(task, 3)
+        assert [e.type for e in events] == ["ADDED", "DELETED", "BOOKMARK"]  # the bookmark at the end must not carry the client past them
+        assert events[-1].object["metadata"]["resourceVersion"] == str(fake.rv)
+
+    run(scenario, tmp_path)
+
+
 def test_a_watch_too_old_is_gone_as_an_error_event_and_as_an_http_status(tmp_path: Path) -> None:
     async def scenario(fake: FakeKube, client: KubeClient) -> None:
         old = str(fake.rv)
