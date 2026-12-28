@@ -4,7 +4,8 @@
 mod common;
 
 use gateway_config::{
-    CachePartition, CompileContext, ConfigError, Policy, codes, compile_config, parse_config,
+    CachePartition, CompileContext, ConfigError, ENTRY_OVERHEAD_BYTES, Policy, codes,
+    compile_config, parse_config,
 };
 use serde_json::{Value, json};
 
@@ -355,13 +356,14 @@ fn cross_field_rules_have_their_codes_and_pointers() {
 
 #[test]
 fn values_exactly_on_a_limit_compile() {
-    // An object of exactly a quarter of the store: body + head + 512 = 1 MiB
-    // in a 4 MiB store.
+    // An object of exactly a quarter of the store: body + head + the per-entry
+    // overhead = 1 MiB in a 4 MiB store.
+    let body_in_a_quarter = 1_048_576 - 16_384 - ENTRY_OVERHEAD_BYTES;
     let mut doc = cached();
     doc["spec"]["response_cache_store"] = json!({ "max_total_bytes": 4_194_304 });
-    doc["spec"]["policies"][0]["max_body_bytes"] = json!(1_031_680);
+    doc["spec"]["policies"][0]["max_body_bytes"] = json!(body_in_a_quarter);
     compile(&doc).unwrap();
-    doc["spec"]["policies"][0]["max_body_bytes"] = json!(1_031_681);
+    doc["spec"]["policies"][0]["max_body_bytes"] = json!(body_in_a_quarter + 1);
     assert_eq!(
         compile_problems(&doc),
         [(
@@ -371,11 +373,12 @@ fn values_exactly_on_a_limit_compile() {
     );
     // A quarter of the policy's own share.
     let mut doc = cached();
-    doc["spec"]["policies"][0]["max_bytes"] = json!(4_261_888);
+    let share_for_a_quarter = 4 * (1_048_576 + 16_384 + ENTRY_OVERHEAD_BYTES);
+    doc["spec"]["policies"][0]["max_bytes"] = json!(share_for_a_quarter);
     doc["spec"]["policies"][0]["max_body_bytes"] = json!(1_048_576);
     doc["spec"]["policies"][0]["max_head_bytes"] = json!(16_384);
     compile(&doc).unwrap();
-    doc["spec"]["policies"][0]["max_bytes"] = json!(4_261_887);
+    doc["spec"]["policies"][0]["max_bytes"] = json!(share_for_a_quarter - 1);
     assert_eq!(
         compile_problems(&doc),
         [(

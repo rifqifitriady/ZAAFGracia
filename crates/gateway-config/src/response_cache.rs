@@ -14,9 +14,12 @@ pub const DEFAULT_FILL_TIMEOUT_MS: u64 = 2_000;
 pub const DEFAULT_MAX_TTL_SECONDS: u64 = 300;
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 1_048_576;
 pub const DEFAULT_MAX_HEAD_BYTES: u64 = 16_384;
-/// What an entry costs besides its body and head until the store measures it
-/// (the key, the map slot, the metadata and the buffer's bookkeeping).
-pub const ENTRY_OVERHEAD_BYTES: u64 = 512;
+/// What an entry costs besides its body and head: the entry itself, its slot
+/// in the map and in the eviction ring, and the allocator's bookkeeping. The
+/// store tests measure it with a counting allocator (about 250 bytes) and fail
+/// when this is below the measured value or more than 10 % above an entry's
+/// real size; the rest is headroom for the map and the ring growing.
+pub const ENTRY_OVERHEAD_BYTES: u64 = 320;
 
 /// `spec.response_cache_store` with every default resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
