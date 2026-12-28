@@ -70,7 +70,7 @@
           "minItems": 1,
           "maxItems": 16,
           "items": { "type": "string", "maxLength": 4096, "pattern": "^/" },
-          "description": "Directories that snapshot paths (listener and upstream TLS files, plugin_root) must lie in, as written and after resolving symlinks. Default: the bootstrap file's directory. The identity files, the bootstrap file and the cache directory are refused even inside a root."
+          "description": "Directories that snapshot paths (listener and upstream TLS files, plugin_root, plugin server socket_path) must lie in, as written and after resolving symlinks. Default: the bootstrap file's directory. The identity files, the bootstrap file, the node's admin socket and the cache directory are refused even inside a root."
         }
       },
       "additionalProperties": false

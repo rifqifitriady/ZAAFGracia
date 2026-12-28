@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router';
 import { managedStrings } from '../../i18n/managed';
+import { opsStrings } from '../../i18n/managedOps';
 import { publishStrings } from '../../i18n/managedPublish';
 import { DraftUnavailable } from '../../managed/DraftUnavailable';
 import { isUnavailable, useDraftSource } from '../../managed/DraftSource';
@@ -16,6 +17,7 @@ import { FLEET_POLL_MS } from '../../managed/useSetFleet';
 import { usePolled } from '../../managed/usePolled';
 import { Button } from '../../ui/Button';
 import card from '../../ui/Card.module.css';
+import { RollbackAction, canRollBack } from './RollbackDialog';
 import { Time } from './Time';
 import { ReplacedNote, UseAsDraftButton } from './UseAsDraftButton';
 import { copyHash, isCurrentRevision, kindText, limitText, readCurrent, shortHash } from './revisionView';
@@ -25,7 +27,7 @@ const PAGE = 50;
 const a = publishStrings.revisions;
 
 /**
- * Revisions, newest first. An editor can start the draft from a revision; rolling back is U3m-c. The list is read on open and on demand and
+ * Revisions, newest first. An editor can start the draft from a revision; an administrator can roll back. The list is read on open and on demand and
  * says how old it is; what decides the Current mark is read again every 10 s, like the other pages.
  */
 export function RevisionsTab() {
@@ -34,6 +36,8 @@ export function RevisionsTab() {
   // An editor whose draft cannot be had keeps the list (a roll back may be what they came for) and is told why in the page area.
   const isEditor = allowed(session.role, 'editDraft');
   const canUse = isEditor && !isUnavailable(source);
+  const isAdmin = canRollBack(session.role);
+  const showActions = canUse || isAdmin;
   const [replaced, setReplaced] = useState<number | null>(null);
   const paged = usePaged<RevisionSummary>((before, read) => session.api.listRevisions(set.id, { before, limit: PAGE }, read), `revisions:${set.id}`, (r) => r.generation);
   // What decides the Current mark: read with the list, again on Refresh and every 10 s, so a revision published by
@@ -55,6 +59,7 @@ export function RevisionsTab() {
         </Button>
       </div>
       {canUse ? <ReplacedNote generation={replaced} /> : isEditor ? <DraftUnavailable /> : <p className={styles.muted}>{a.needsEditor}</p>}
+      {!isAdmin && <p className={styles.muted}>{opsStrings.rollback.noRole}</p>}
       {paged.loading && paged.error === null && <Skeleton label={t.loading} />}
       {paged.error !== null && <ProblemCard error={paged.error} onRetry={paged.refresh} />}
       {paged.stale && paged.updatedAt !== null && (
@@ -77,7 +82,7 @@ export function RevisionsTab() {
                 <th scope="col">{t.columns.hash}</th>
                 <th scope="col">{t.columns.stale}</th>
                 <th scope="col">{t.columns.draft}</th>
-                {canUse && <th scope="col">{a.actions}</th>}
+                {showActions && <th scope="col">{a.actions}</th>}
               </tr>
             </thead>
             <tbody>
@@ -103,9 +108,12 @@ export function RevisionsTab() {
                     </td>
                     <td>{limitText(revision.max_stale_seconds)}</td>
                     <td>{cleanShort(String(revision.draft_version))}</td>
-                    {canUse && (
+                    {showActions && (
                       <td>
-                        <UseAsDraftButton generation={revision.generation} onReplaced={setReplaced} />
+                        <div className={styles.row}>
+                          {canUse && <UseAsDraftButton generation={revision.generation} onReplaced={setReplaced} />}
+                          {isAdmin && <RollbackAction generation={revision.generation} onRolledBack={refresh} />}
+                        </div>
                       </td>
                     )}
                   </tr>

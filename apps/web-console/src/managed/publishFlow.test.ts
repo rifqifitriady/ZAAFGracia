@@ -37,7 +37,7 @@ describe('publishDraft', () => {
     expect(api.listRevisions).not.toHaveBeenCalled();
   });
 
-  it.each(['set_busy', 'validator_busy'])('503 %s is "not published", and can be tried again by the person', async (code) => {
+  it.each(['set_busy', 'validator_busy', 'idp_unavailable'])('503 %s is "not published", and can be tried again by the person', async (code) => {
     const api = fakeManagedApi({ publish: async () => Promise.reject(new ApiError(503, code, 't', { code }, 2)) });
     expect(await publishDraft(deps(api), target)).toMatchObject({ kind: 'not_published', problem: { code, retryAfter: 2 } });
     expect(api.publish).toHaveBeenCalledTimes(1);
@@ -106,5 +106,14 @@ describe('publishDraft', () => {
       await publishDraft(deps(api), target);
       expect(api.publish).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe('publishDraft with a mode', () => {
+  it('sends the mode only when the target has one, and an immediate publish that lost its answer is found by the same read', async () => {
+    const api = fakeManagedApi({ publish: async () => { throw new NoAnswer(); }, listRevisions: async () => ({ items: [revision(6, { content_sha256: SHA, published_by: 'user-1' })], next_before: null }) });
+    const outcome = await publishDraft({ api, csrfToken: 'c', wait: async () => undefined }, { setId: 's', draftVersion: 3, generation: 5, contentSha256: SHA, subject: 'user-1', mode: 'immediate' });
+    expect(api.publish).toHaveBeenCalledWith('c', 's', { draftVersion: 3, generation: 5, mode: 'immediate' });
+    expect(outcome).toMatchObject({ kind: 'published', recovered: true });
   });
 });

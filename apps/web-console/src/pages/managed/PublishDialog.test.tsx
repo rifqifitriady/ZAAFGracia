@@ -4,9 +4,11 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, NoAnswer } from '../../api/client';
+import { opsStrings } from '../../i18n/managedOps';
 import { publishStrings } from '../../i18n/managedPublish';
 import { RECHECK_DELAY_MS } from '../../managed/publishFlow';
 import { ManagedSessionContext } from '../../managed/ManagedContext';
+import type { ManagedRole } from '../../managed/types';
 import type { ReviewSnapshot } from '../../managed/useReviewData';
 import { draftRead, fakeManagedApi, policy, publishedRevision, revision, SHA, setSummary } from '../../test/fakeManagedApi';
 import { fakeSessionValue } from '../../test/sessionValue';
@@ -124,6 +126,18 @@ describe('PublishDialog', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
     expect(await screen.findByText('The control plane asks you to wait 7 seconds before you try again.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+  });
+
+  it('says the identity provider could not be reached, not that the control plane was busy, and keeps the wait it asked for', async () => {
+    const api = fakeManagedApi({ publish: async () => Promise.reject(new ApiError(503, 'idp_unavailable', 't', { code: 'idp_unavailable' }, 5)) }, 'publisher');
+    mount(api);
+    await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+    expect(await screen.findByText('Nothing was published. The identity provider could not be reached; try again in a moment.')).toBeInTheDocument();
+    expect(screen.getByText('The console asks you to wait 5 seconds before you try again.')).toBeInTheDocument();
+    expect(screen.queryByText(/control plane was busy/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+    expect(api.publish).toHaveBeenCalledTimes(1);
+    expect(api.listRevisions).not.toHaveBeenCalled();
   });
 
   it('says nothing about waiting when the wait time is zero', async () => {
@@ -271,5 +285,218 @@ describe('PublishDialog', () => {
     expect(screen.getByRole('button', { name: 'Cancel' })).toHaveAttribute('aria-disabled', 'true');
     await userEvent.keyboard('{Escape}');
     expect(props.onClose).not.toHaveBeenCalled();
+  });
+});
+
+function mountAs(role: ManagedRole, api = fakeManagedApi({}, role), session: Parameters<typeof fakeSessionValue>[0] = {}) {
+  const props = { isOpen: true, review: review(), reviewedSha: SHA, reviewedGeneration: 5, changes: { add: 1, remove: 2, replace: 3 }, refreshing: false, onClose: vi.fn(), onPublished: vi.fn(), onReviewAgain: vi.fn() };
+  render(
+    <MemoryRouter>
+      <ManagedSessionContext.Provider value={fakeSessionValue({ api, role, ...session })}>
+        <PublishDialog {...props} />
+      </ManagedSessionContext.Provider>
+    </MemoryRouter>,
+  );
+  return { api, props };
+}
+
+describe('PublishDialog: Skip canary', () => {
+  const s = opsStrings.skip;
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('is a usable box for an admin and unchecked by default; the normal publish is unchanged', async () => {
+    const { api } = mountAs('admin');
+    expect(screen.getByRole('checkbox', { name: s.label })).not.toBeChecked();
+    await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+    await waitFor(() => expect(api.publish).toHaveBeenCalledWith('csrf-1', expect.any(String), { draftVersion: 3, generation: 5 }));
+  });
+
+  it('is shown to a publisher as a disabled box with the reason, and ticking it does nothing', async () => {
+    mountAs('publisher');
+    const box = screen.getByRole('checkbox', { name: s.label });
+    expect(box).toBeDisabled();
+    expect(box).toHaveAccessibleDescription(new RegExp(s.notAdmin));
+    await userEvent.click(box);
+    expect(box).not.toBeChecked();
+  });
+
+  it('keeps publishing without skipping working for a publisher, with no step-up asked even when the sign-in is old', async () => {
+    const startStepUp = vi.fn();
+    const { api, props } = mountAs('publisher', undefined, { stepUpUntil: '2000-01-01T00:00:00Z', startStepUp });
+    expect(screen.queryByRole('button', { name: opsStrings.stepUp.start })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Publish' })).toBeEnabled();
+    await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+    await waitFor(() => expect(props.onPublished).toHaveBeenCalledTimes(1));
+    expect(api.publish).toHaveBeenCalledWith('csrf-1', expect.any(String), { draftVersion: 3, generation: 5 });
+    expect(startStepUp).not.toHaveBeenCalled();
+  });
+
+  it('when ticked: warns, states the effect, replaces Publish by the typed confirmation and keeps it disabled until the name matches', async () => {
+    const { api } = mountAs('admin');
+    await userEvent.click(screen.getByRole('checkbox', { name: s.label }));
+    expect(screen.getByText(s.warning)).toBeVisible();
+    expect(screen.getByText(s.effect(6))).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
+    const confirm = screen.getByRole('button', { name: s.confirm });
+    expect(confirm).toBeDisabled();
+    expect(confirm).toHaveAccessibleDescription(opsStrings.typed.reason);
+    await userEvent.type(screen.getByLabelText(opsStrings.typed.label('payments')), 'payments');
+    expect(confirm).toBeEnabled();
+    await userEvent.click(confirm);
+    await waitFor(() => expect(api.publish).toHaveBeenCalledWith('csrf-1', expect.any(String), { draftVersion: 3, generation: 5, mode: 'immediate' }));
+  });
+
+  it('unticking goes back to the normal publish and forgets what was typed', async () => {
+    mountAs('admin');
+    const box = screen.getByRole('checkbox', { name: s.label });
+    await userEvent.click(box);
+    await userEvent.type(screen.getByLabelText(opsStrings.typed.label('payments')), 'pay');
+    await userEvent.click(box);
+    expect(screen.getByRole('button', { name: 'Publish' })).toBeEnabled();
+    await userEvent.click(box);
+    expect(screen.getByLabelText(opsStrings.typed.label('payments'))).toHaveValue('');
+  });
+
+  it('with a stale step-up shows the panel and keeps the confirm disabled', async () => {
+    const startStepUp = vi.fn();
+    const { api } = mountAs('admin', undefined, { stepUpUntil: '2000-01-01T00:00:00Z', startStepUp });
+    await userEvent.click(screen.getByRole('checkbox', { name: s.label }));
+    await userEvent.type(screen.getByLabelText(opsStrings.typed.label('payments')), 'payments');
+    const confirm = screen.getByRole('button', { name: s.confirm });
+    expect(confirm).toBeDisabled();
+    expect(confirm).toHaveAccessibleDescription(s.needsStepUp);
+    await userEvent.click(screen.getByRole('button', { name: opsStrings.stepUp.start }));
+    expect(startStepUp).toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+  });
+
+  it('when keeping the unsaved edits failed, the panel does not say they are kept, offers to sign in anyway and the dialog does not navigate by itself', async () => {
+    const startStepUp = vi.fn();
+    const assign = vi.fn();
+    const { api } = mountAs('admin', undefined, { stepUpUntil: '2000-01-01T00:00:00Z', stepUpHold: 'too_large', startStepUp, assign });
+    await userEvent.click(screen.getByRole('checkbox', { name: s.label }));
+    await userEvent.type(screen.getByLabelText(opsStrings.typed.label('payments')), 'payments');
+    expect(screen.queryByText(opsStrings.stepUp.draftKept)).toBeNull();
+    expect(screen.getByText(opsStrings.stepUp.holdFailed.too_large)).toBeVisible();
+    expect(screen.getByRole('button', { name: s.confirm })).toBeDisabled();
+    expect(assign).not.toHaveBeenCalled();
+    expect(startStepUp).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: opsStrings.stepUp.startAnyway }));
+    expect(startStepUp).toHaveBeenCalledTimes(1);
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it('shows the same panel when the server says step_up_required', async () => {
+    const api = fakeManagedApi({ publish: async () => { throw new ApiError(403, 'step_up_required', '', { code: 'step_up_required' }, null); } }, 'admin');
+    mountAs('admin', api);
+    await userEvent.click(screen.getByRole('checkbox', { name: s.label }));
+    await userEvent.type(screen.getByLabelText(opsStrings.typed.label('payments')), 'payments');
+    await userEvent.click(screen.getByRole('button', { name: s.confirm }));
+    expect(await screen.findByRole('button', { name: opsStrings.stepUp.start })).toBeVisible();
+    expect(screen.getAllByRole('button', { name: opsStrings.stepUp.start })).toHaveLength(1);
+  });
+
+  it('shows the control planes 403 for a role the page thought was enough', async () => {
+    const api = fakeManagedApi({ publish: async () => { throw new ApiError(403, 'forbidden', '', { code: 'forbidden', required_role: 'admin' }, null); } }, 'admin');
+    mountAs('admin', api);
+    await userEvent.click(screen.getByRole('checkbox', { name: s.label }));
+    await userEvent.type(screen.getByLabelText(opsStrings.typed.label('payments')), 'payments');
+    await userEvent.click(screen.getByRole('button', { name: s.confirm }));
+    expect(await screen.findByText(/It needs the admin role/)).toBeVisible();
+  });
+
+  it('with no answer, reads the revisions like any publish and never sends again', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const ours = revision(6, { content_sha256: SHA, published_by: 'user-1', draft_version: 3 });
+    const api = fakeManagedApi({ publish: async () => { throw new NoAnswer(); }, listRevisions: async () => ({ items: [ours], next_before: null }) }, 'admin');
+    const { props } = mountAs('admin', api);
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    await user.click(screen.getByRole('checkbox', { name: s.label }));
+    await user.type(screen.getByLabelText(opsStrings.typed.label('payments')), 'payments');
+    await user.click(screen.getByRole('button', { name: s.confirm }));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    expect(props.onPublished).toHaveBeenCalledWith(expect.objectContaining({ generation: 6 }), true);
+    expect(api.publish).toHaveBeenCalledTimes(1);
+  });
+
+  describe('after a busy answer while skipping', () => {
+    const busyOnce = () => {
+      let calls = 0;
+      return fakeManagedApi({
+        publish: async () => {
+          calls += 1;
+          if (calls === 1) throw new ApiError(503, 'set_busy', '', { code: 'set_busy' }, 2);
+          return publishedRevision({ generation: 6 });
+        },
+      }, 'admin');
+    };
+    const tickAndSend = async (api: ReturnType<typeof busyOnce>) => {
+      mountAs('admin', api);
+      await userEvent.click(screen.getByRole('checkbox', { name: s.label }));
+      await userEvent.type(screen.getByLabelText(opsStrings.typed.label('payments')), 'payments');
+      await userEvent.click(screen.getByRole('button', { name: s.confirm }));
+      return await screen.findByRole('button', { name: 'Try again' });
+    };
+
+    it('Try again keeps skipping the canary: the second send carries the immediate mode too', async () => {
+      const api = busyOnce();
+      const again = await tickAndSend(api);
+      expect(again).toBeEnabled();
+      await userEvent.click(again);
+      await waitFor(() => expect(api.publish).toHaveBeenCalledTimes(2));
+      expect(api.publish).toHaveBeenNthCalledWith(1, 'csrf-1', expect.any(String), { draftVersion: 3, generation: 5, mode: 'immediate' });
+      expect(api.publish).toHaveBeenNthCalledWith(2, 'csrf-1', expect.any(String), { draftVersion: 3, generation: 5, mode: 'immediate' });
+    });
+
+    it('Try again is off while the typed name no longer matches, and comes back when it matches again', async () => {
+      const api = busyOnce();
+      const again = await tickAndSend(api);
+      const field = screen.getByLabelText(opsStrings.typed.label('payments'));
+      await userEvent.type(field, 'x');
+      expect(again).toBeDisabled();
+      await userEvent.click(again);
+      expect(api.publish).toHaveBeenCalledTimes(1);
+      await userEvent.type(field, '{Backspace}');
+      expect(again).toBeEnabled();
+    });
+  });
+
+  it('locks the Skip canary box while the request is out and after the answer', async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const api = fakeManagedApi({ publish: async () => { await gate; throw new ApiError(503, 'set_busy', '', { code: 'set_busy' }, null); } }, 'admin');
+    mountAs('admin', api);
+    const box = screen.getByRole('checkbox', { name: s.label });
+    await userEvent.click(box);
+    expect(box).toBeEnabled();
+    await userEvent.type(screen.getByLabelText(opsStrings.typed.label('payments')), 'payments');
+    await userEvent.click(screen.getByRole('button', { name: s.confirm }));
+    expect(await screen.findByText('Publishing…')).toBeInTheDocument();
+    expect(box).toBeDisabled();
+    release();
+    await screen.findByRole('button', { name: 'Try again' });
+    expect(box).toBeDisabled();
+    expect(box).toBeChecked();
+  });
+
+  it('starts over each time the dialog opens', async () => {
+    const props = { isOpen: true, review: review(), reviewedSha: SHA, reviewedGeneration: 5, changes: { add: 0, remove: 0, replace: 0 }, refreshing: false, onClose: vi.fn(), onPublished: vi.fn(), onReviewAgain: vi.fn() };
+    const api = fakeManagedApi({}, 'admin');
+    const tree = (isOpen: boolean) => (
+      <MemoryRouter>
+        <ManagedSessionContext.Provider value={fakeSessionValue({ api, role: 'admin' })}>
+          <PublishDialog {...props} isOpen={isOpen} />
+        </ManagedSessionContext.Provider>
+      </MemoryRouter>
+    );
+    const view = render(tree(true));
+    await userEvent.click(screen.getByRole('checkbox', { name: s.label }));
+    view.rerender(tree(false));
+    view.rerender(tree(true));
+    expect(screen.getByRole('checkbox', { name: s.label })).not.toBeChecked();
   });
 });

@@ -156,11 +156,13 @@ DP mempersiapkan lalu mengaktifkan candidate sebelum ACK. NACK tetap melaporkan 
 
 ## 12. Plugin Python eksternal
 
-`plugin.proto` hanya mendukung BEFORE_UPSTREAM pada M2. Request berisi header allowlist, request ID, route ID, method/path tanpa raw query dan remaining timeout. Tidak ada body atau credential default. Hasil berupa continue/reject dan mutation yang tervalidasi seperti Lua.
+`plugin.proto` mendukung `BEFORE_UPSTREAM` pada M2 (`Execute` dan `Describe`). Request berisi method, path efektif tanpa query, route ID, request ID, header yang dipilih tiap binding (`input_headers`; `authorization`, `proxy-authorization` dan `cookie` tidak pernah dikirim) dan sisa timeout. Tidak ada body atau credential default. Hasil berupa continue atau reject dan mutation (`set`, `append`, `remove`) yang divalidasi seperti Lua, dengan satu tambahan: tiap binding menyatakan `owned_headers`, satu-satunya header yang boleh diubah plugin. Reject hanya diterima bila binding menetapkan `allow_reject: true` (status 4xx, body dan header terbatas).
 
-Default target: UDS lokal, maksimal 64 in-flight, antrean 128, payload 32 KiB, deadline 20 ms, circuit open 10 detik setelah threshold terkonfigurasi. RPC deadline dan cancellation harus menghentikan pekerjaan kooperatif; timeout transport saja tidak menjamin CPU loop berhenti. Operasi CPU-heavy diarahkan ke worker process yang dapat diterminasi. Tidak ada subprocess per request.
+Default per server: UDS lokal, maksimal 64 in-flight, antrean 128 dengan batas tunggu 5 ms, request 32 KiB, jawaban 16 KiB, circuit terbuka 10 detik setelah 5 kegagalan beruntun yang dihitung. Default per binding: deadline 20 ms dan `failure_mode: closed`. Gateway membaca jawaban `Describe` dengan batas tetap 1 MiB, bukan `max_response_bytes`. Server berjalan sebagai unit systemd terpisah (`gateway-plugin.service`, user `gateway-plugin`, tanpa credential CP, DB atau admin); `gatewayd` tidak pernah memulai, menghentikan atau me-restart-nya. Server dan SDK ada di `python/plugin-server`.
 
-Plugin menerima privilege minimum dan tidak memiliki DB/admin credential CP. Fail-closed adalah default; fail-open hanya untuk enrichment yang secara eksplisit ditandai optional. Hasil header tidak dapat mengubah route atau policy keamanan yang sudah dievaluasi.
+Handler plugin berupa fungsi `async` dalam satu event loop; RPC deadline dan cancellation menghentikan pekerjaan kooperatif. Handler yang menahan CPU atau memblokir loop menghentikan ping watchdog systemd (`WatchdogSec=10`), sehingga proses dimatikan dan di-restart; selama itu semua panggilan ke server tersebut gagal (sekitar 10 detik). Pool worker process yang dapat diterminasi per deadline belum ada (C4e). Tidak ada subprocess per request.
+
+Fail-closed adalah default; fail-open hanya untuk enrichment yang ditandai optional (`allow_reject: false` dan `owned_headers` tidak kosong, dipaksakan compiler) dan membuang header milik plugin dari request saat plugin dilewati. Hasil header tidak dapat mengubah route atau policy keamanan yang sudah dievaluasi. Node managed memakai plugin server yang sama: definisi server dan binding ikut snapshot, kode plugin dan konfigurasi server tidak pernah didistribusikan, dan `socket_path` harus berada di dalam `files.allowed_roots` bootstrap (`PATH_NOT_ALLOWED`).
 
 ## 13. Kubernetes-native
 
@@ -221,7 +223,9 @@ FR-27/30 adalah kontrak pengujian pada V2/V3/V7/C1, bukan klaim protokol dari po
 | Local bucket habis | 429; Retry-After hanya bila dapat dihitung dari limiter |
 | Respons upstream invalid / upstream timeout | 502 / 504 sebelum committed, sesuai error classification; bukan penulisan ulang respons 500 yang valid |
 | Tidak ada endpoint eligible, admission/executor penuh | 503, distinct internal reason codes tanpa secret |
-| Error internal atau plugin output invalid | 500; pesan publik generik, detail aman terikat request ID |
+| Error internal atau output plugin tidak valid | 500 (`plugin_failed` untuk plugin); pesan publik generik, detail aman terikat request ID |
+| Plugin Python tidak tersedia, melewati deadline atau penuh, pada binding fail-closed | 503 dengan kode `plugin_unavailable`, `plugin_timeout` atau `plugin_overloaded`; request tidak diteruskan ke upstream. Binding fail-open melewati plugin dan membuang header milik plugin |
+| Snapshot managed menyebut plugin server di luar `files.allowed_roots`, server yang tidak dapat dihubungi, atau plugin yang tidak ada | NACK permanen `PATH_NOT_ALLOWED`, `PLUGIN_UNAVAILABLE` atau `PLUGIN_INVALID`; node tetap melayani snapshot sebelumnya bila ada, dan rollout berhenti di canary |
 
 Metadata internal mencatat error origin client/gateway/upstream/dependency, stage dan retryability yang ditentukan gateway. Request ID yang datang dari luar dibatasi/diteruskan sesuai trust policy; ID tidak memuat credential. Log tidak mencatat raw query/body; diagnostic UI tidak menyimpulkan root cause hanya dari status. gRPC memakai status/trailer semantics; HTTP status 200 tidak berarti gRPC sukses. Browser tidak melakukan retry write diam-diam.
 

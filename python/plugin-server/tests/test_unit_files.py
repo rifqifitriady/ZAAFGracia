@@ -55,6 +55,7 @@ def test_the_plugin_unit_has_the_hardening_of_the_spec() -> None:
         "LimitNOFILE": "4096",
         "RuntimeDirectory": "gateway-plugin",
         "RuntimeDirectoryMode": "0750",
+        "RuntimeDirectoryPreserve": "yes",
         "ConfigurationDirectory": "gateway-plugin",
         "ConfigurationDirectoryMode": "0750",
         "WatchdogSec": "10",
@@ -94,3 +95,16 @@ def test_the_gateway_drop_in_orders_and_joins_the_group_without_requiring_the_pl
     assert sections["Unit"]["Wants"] == ["gateway-plugin.service"]
     assert "Requires" not in sections["Unit"]
     assert sections["Service"]["SupplementaryGroups"] == ["gateway-plugin"]
+
+
+def test_the_managed_drop_in_is_the_standalone_one_for_the_managed_unit() -> None:
+    managed = parse(VM / "gatewayd-managed.service.d" / "python-plugins.conf")
+    standalone = parse(VM / "gatewayd.service.d" / "python-plugins.conf")
+    assert managed == standalone
+    assert "Requires" not in managed["Unit"]
+
+
+def test_the_managed_unit_itself_never_names_the_plugin_unit() -> None:
+    # The coupling lives in the drop-in only, so a node installed without the plugin server is unchanged.
+    text = (VM / "gatewayd-managed.service").read_text()
+    assert "gateway-plugin" not in text

@@ -317,7 +317,7 @@ class OidcClient:
 
     # --- sign-in ---------------------------------------------------------------------------------
 
-    async def authorization_url(self, *, state: str, nonce: str, challenge: str) -> str:
+    async def authorization_url(self, *, state: str, nonce: str, challenge: str, step_up: bool = False) -> str:
         discovery = await self.discovery()
         params: dict[str, str] = {
             **self._settings.extra_authorize_params,
@@ -330,6 +330,10 @@ class OidcClient:
             "code_challenge": challenge,
             "code_challenge_method": "S256",
         }
+        if step_up:
+            # Spec D5. `prompt` and `max_age` are reserved names: the operator's extra parameters cannot set them.
+            params["prompt"] = "login"
+            params["max_age"] = "0"
         separator = "&" if urlsplit(discovery.authorization_endpoint).query else "?"
         return discovery.authorization_endpoint + separator + urlencode(params)
 

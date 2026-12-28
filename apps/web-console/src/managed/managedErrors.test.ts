@@ -151,6 +151,7 @@ describe('write problem copy', () => {
     'gatewayd_failed',
     'deployment_set_exists',
     'step_up_required',
+    'rollout_not_open',
   ];
 
   it.each(WRITE_CODES)('has a sentence for %s that is not the neutral unknown one', (code) => {
