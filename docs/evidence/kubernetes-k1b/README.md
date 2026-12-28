@@ -2,7 +2,7 @@
 
 What was run for slice K1b (the controller skeleton, `python/controller`), and what was not. The results below come from a
 development run on a macOS machine. Nothing here was run against a real Kubernetes API server: every test talks to the
-in-process fake server in `python/controller/tests/fake_kube.py`. The cells for CI are pending until the workflow has run.
+in-process fake server in `python/controller/tests/fake_kube.py`. The CI cells record the GitHub Actions runs of the pull request on Linux.
 
 ## What was run
 
@@ -25,8 +25,9 @@ python3 -m venv .venv   # this run: uv venv --seed --python 3.12 .venv
 | Flaky tests seen | none in three full runs; across further runs of `test_controller.py` alone, `test_a_namespace_cannot_starve_the_others...` timed out waiting for the give-back about once in ten to fifteen runs, and does so on the code before this change too (cause not found) |
 | `ruff check --select F,E9,B` | clean on the sources and tests (`ruff` 0.17.8 through `uvx`; it is not in the lock) |
 | `check` on the shipped example | `config ok`, exit status 0 |
-| `controller` job in CI (tests, `check`) | passed on Linux amd64 in the first CI run of the pull request |
-| `image` job in CI (build, container checks, package check, Trivy scan) | build, container checks and package check passed in the first run; the scan failed on four fixed high findings in the base image (libc and the login tools), which the final stage now upgrades; not yet re-run |
+| `controller` job in CI (tests, `check`) | passed on Linux amd64 in both CI runs of the pull request, the second at commit `710cc8a` |
+| `image` job in CI (build, container checks, package check, Trivy scan) | the first run failed only its scan, on four fixed high findings in the base image (libc and the login tools); with the final stage upgrading the base packages, every step passed at commit `710cc8a`, the scan included |
+| Other workflows at commit `710cc8a` | Rust, Package (amd64 and arm64), control-plane, local, managed and web console and plugin server all passed |
 
 Each new test file was run before its sources existed and failed with an import error, and passed once they were added.
 
@@ -51,10 +52,9 @@ not been repeated on this branch, so no outcome is recorded here. The table is a
 
 ## Not run
 
-- GitHub Actions: the `controller` job has run once on Linux; the `image` job's scan failed in that run and its re-run is pending.
-- Linux, and the Python 3.12 of Ubuntu 24.04. The hash-checked `pip install` of the lock was run, but into a virtual environment
-  made by `uv`, not by `python3 -m venv`.
-- `docker build -f deploy/Dockerfile.controller`, the container checks, the image-content check and the Trivy scan of the `image` job, as run locally. The pip steps of the
+- Linux and the Python 3.12 of Ubuntu 24.04 outside CI. On the development machine the hash-checked `pip install` of the lock was
+  run into a virtual environment made by `uv`, not by `python3 -m venv`; CI runs the suite on Ubuntu 24.04.
+- `docker build -f deploy/Dockerfile.controller`, the container checks, the image-content check and the Trivy scan of the `image` job, outside CI. The pip steps of the
   Dockerfile were run on the macOS machine against the locks, in environments made by `uv`: the runtime environment held the seven
   packages that install on this platform and the controller, `pip` was absent from it, and none of `pip`, `pytest`, `pluggy`,
   `iniconfig`, `pygments`, `colorama` or `setuptools` could be found by `importlib`; `check` ran from it and printed `config ok`.
