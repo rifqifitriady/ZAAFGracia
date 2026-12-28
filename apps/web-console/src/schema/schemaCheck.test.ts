@@ -109,9 +109,10 @@ describe('checkSchema: E1a contract', () => {
 });
 
 describe('checkSchema: E1a messages', () => {
-  it('filters on exactly the four policy kinds, in the order of the schema branches', () => {
-    expect(new Set(POLICY_KINDS)).toEqual(new Set(['local_rate_limit', 'jwt', 'ip_access', 'cors']));
-    expect(POLICY_KINDS).toHaveLength(4);
+  it('filters on every policy kind of the schema, in the order of the schema branches', () => {
+    for (const kind of ['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization']) {
+      expect(POLICY_KINDS).toContain(kind);
+    }
     const branches = schema.$defs.policy.oneOf.map((branch) => branch.properties.kind.const);
     expect([...POLICY_KINDS]).toEqual(branches);
   });
@@ -237,6 +238,26 @@ describe('checkSchema: E1b route filters', () => {
     ]);
   });
 
+  it('explains every spelling of the reserved identity prefix as managed by the gateway', () => {
+    const managed = 'This header is managed by the gateway and cannot be changed here.';
+    const config = withFilters({
+      type: 'request_header_modifier',
+      set: [
+        { name: 'x-zaaf-auth-consumer', value: 'v' },
+        { name: 'x_zaaf_auth_consumer', value: 'v' },
+        { name: 'x-zaaf-auth', value: 'v' },
+        { name: 'x-zaaf-authx', value: 'v' },
+      ],
+      remove: ['x_zaaf-auth_roles'],
+    });
+    expect(checkSchema(config).map((issue) => [issue.pointer, issue.message])).toEqual([
+      ['/spec/routes/0/filters/0/set/0/name', managed],
+      ['/spec/routes/0/filters/0/set/1/name', managed],
+      ['/spec/routes/0/filters/0/set/2/name', managed],
+      ['/spec/routes/0/filters/0/remove/0', managed],
+    ]);
+  });
+
   it('limits the filters and the operations, and asks for something to do', () => {
     const many = Array.from({ length: 17 }, (_, i) => `x-n${i}`);
     const config = withFilters(
@@ -353,5 +374,28 @@ describe('checkSchema: C4a Python plugins', () => {
     const keys = found.map((issue) => `${issue.code} ${issue.pointer}`);
     expect(keys).toContain('schema.min_items /spec/plugins/0/owned_headers');
     expect(keys).toContain('schema.pattern /spec/plugin_servers/0/socket_path');
+  });
+});
+
+describe('checkSchema: authorization policies', () => {
+  function withPolicy(policy: Record<string, unknown>) {
+    const config = loadExampleConfig();
+    config.spec.policies.push(policy as never);
+    return config;
+  }
+
+  it('accepts an authorization policy and reports only its own branch when it is wrong', () => {
+    expect(checkSchema(withPolicy({ id: 'authz', kind: 'authorization', require: { scopes_any: ['orders:read'] } }))).toEqual([]);
+    const found = checkSchema(
+      withPolicy({ id: 'authz', kind: 'authorization', require: { scopes_any: [] }, deny: { colour: 'red' } }),
+    ).map((issue) => issue.pointer);
+    expect(found).toEqual(['/spec/policies/1/require/scopes_any', '/spec/policies/1/deny/colour']);
+  });
+
+  it('does not report an ip_access list as a wrong authorization rule', () => {
+    // `deny` is a list of ranges for ip_access and a rule for authorization: only the ip_access branch speaks.
+    expect(checkSchema(withPolicy({ id: 'office', kind: 'ip_access', deny: ['10.0.0.0/8'] }))).toEqual([]);
+    const found = checkSchema(withPolicy({ id: 'nobody', kind: 'ip_access', deny: [] })).map((issue) => issue.pointer);
+    expect(found).toEqual(['/spec/policies/1']);
   });
 });

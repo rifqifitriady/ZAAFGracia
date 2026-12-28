@@ -172,6 +172,22 @@ describe('filterIssues', () => {
     expect(filterIssues(base())).toEqual([]);
   });
 
+  it('flags every spelling of the reserved identity prefix on requests only', () => {
+    const form = base();
+    form.requestHeaders = [
+      { op: 'set', name: 'x-zaaf-auth-consumer', value: 'x' },
+      { op: 'set', name: 'X_ZAAF_AUTH_ROLES', value: 'x' },
+      { op: 'remove', name: 'x_zaaf_auth', value: '' },
+      { op: 'set', name: 'x-zaaf-authx', value: 'x' },
+    ];
+    form.responseHeaders = [{ op: 'set', name: 'x-zaaf-auth-consumer', value: 'fine here' }];
+    expect(filterIssues(form).map((issue) => `${issue.table}:${issue.row}`)).toEqual([
+      'requestHeaders:0',
+      'requestHeaders:1',
+      'requestHeaders:2',
+    ]);
+  });
+
   it('flags every row past the 16th in a table', () => {
     const form = base();
     form.responseHeaders = Array.from({ length: 18 }, (_, i) => ({ op: 'set' as const, name: `x-h${i}`, value: '1' }));

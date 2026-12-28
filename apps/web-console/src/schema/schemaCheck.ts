@@ -1,4 +1,5 @@
 import type { ErrorObject } from 'ajv';
+import { isReservedIdentityHeader } from './identityPrefix';
 
 /** Same shape as the Rust compiler's errors so U2 can map both onto the same fields. */
 export interface SchemaIssue {
@@ -41,7 +42,7 @@ export function loadSchemaValidator(): Promise<void> {
 // from that schema's root (`#/oneOf/N/...`); `#/$defs/policy/oneOf/N/...` is the form of an inlined
 // schema. Both oneOf lists therefore look alike and `oneOfKind` tells them apart by the instance path.
 const ONE_OF_BRANCH = /^#(?:\/\$defs\/(?:policy|routeFilter|plugin))?\/oneOf\/(\d+)\//;
-export const POLICY_KINDS = ['local_rate_limit', 'jwt', 'ip_access', 'cors'] as const;
+export const POLICY_KINDS = ['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization'] as const;
 export const FILTER_TYPES = [
   'url_rewrite',
   'request_header_modifier',
@@ -132,7 +133,11 @@ function describe(error: ErrorObject, document: unknown): SchemaIssue {
     const value = String(valueAt(document, instancePath));
     const filterType = (valueAt(document, instancePath.split('/').slice(0, 6).join('/')) as { type?: string }).type;
     const query = filterType === 'request_query_modifier';
-    const owned = keyword === 'not' || value.startsWith('x-forwarded-') || value.startsWith('access-control-');
+    const owned =
+      keyword === 'not' ||
+      value.startsWith('x-forwarded-') ||
+      value.startsWith('access-control-') ||
+      isReservedIdentityHeader(value);
     return {
       code: `schema.${keyword}`,
       pointer: instancePath,

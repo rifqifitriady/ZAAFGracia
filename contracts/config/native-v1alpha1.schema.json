@@ -1077,10 +1077,128 @@
               "const": "authorization"
             },
             "require": {
-              "$ref": "#/$defs/authorizationRule"
+              "type": "object",
+              "properties": {
+                "scopes_all": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "scopes_any": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "roles_any": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "tenants_any": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,62}$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "consumers_any": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(api_key|jwt|introspection|client_cert):[a-z0-9][a-z0-9-]{0,62}$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "claims": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimMatch"
+                  },
+                  "minItems": 1,
+                  "maxItems": 8
+                }
+              },
+              "minProperties": 1,
+              "additionalProperties": false
             },
             "deny": {
-              "$ref": "#/$defs/authorizationRule"
+              "type": "object",
+              "properties": {
+                "scopes_all": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "scopes_any": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "roles_any": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "tenants_any": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,62}$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "consumers_any": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(api_key|jwt|introspection|client_cert):[a-z0-9][a-z0-9-]{0,62}$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "uniqueItems": true
+                },
+                "claims": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimMatch"
+                  },
+                  "minItems": 1,
+                  "maxItems": 8
+                }
+              },
+              "minProperties": 1,
+              "additionalProperties": false
             }
           },
           "required": [
@@ -1332,68 +1450,6 @@
         "name",
         "one_of"
       ],
-      "additionalProperties": false
-    },
-    "authorizationRule": {
-      "type": "object",
-      "properties": {
-        "scopes_all": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/claimName"
-          },
-          "minItems": 1,
-          "maxItems": 32,
-          "uniqueItems": true
-        },
-        "scopes_any": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/claimName"
-          },
-          "minItems": 1,
-          "maxItems": 32,
-          "uniqueItems": true
-        },
-        "roles_any": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/claimName"
-          },
-          "minItems": 1,
-          "maxItems": 32,
-          "uniqueItems": true
-        },
-        "tenants_any": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,62}$"
-          },
-          "minItems": 1,
-          "maxItems": 32,
-          "uniqueItems": true
-        },
-        "consumers_any": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "^(api_key|jwt|introspection|client_cert):[a-z0-9][a-z0-9-]{0,62}$"
-          },
-          "minItems": 1,
-          "maxItems": 32,
-          "uniqueItems": true
-        },
-        "claims": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/claimMatch"
-          },
-          "minItems": 1,
-          "maxItems": 8
-        }
-      },
-      "minProperties": 1,
       "additionalProperties": false
     },
     "requestHeaderName": {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { CorsPolicy } from '../../contract/native-config';
+import type { CorsPolicy, Policy } from '../../contract/native-config';
 import { loadExampleConfig } from '../../draft/example';
 import { checkSchema } from '../../schema/schemaCheck';
 import { blankPolicy, fromForm, invalidNumberFields, toForm } from './policyForm';
@@ -117,5 +117,45 @@ describe('policyForm', () => {
     expect(invalidNumberFields(form, 'cors')).toEqual([]);
     expect(fromForm(form, cors)).toEqual({ id: '', kind: 'cors', allow_origins: [], allow_methods: ['GET'] });
     expect(invalidNumberFields({ ...form, max_age_seconds: '1.5' }, 'cors')).toEqual(['max_age_seconds']);
+  });
+});
+
+describe('policyForm: fields the form does not edit', () => {
+  const jwt = {
+    ...blankPolicy('jwt'),
+    id: 'auth',
+    issuer: 'https://idp.example.org',
+    audience: 'orders',
+    identity: { scope_claims: ['scope'], role_claim: ['realm_access', 'roles'], claims: ['dept'], forward: true },
+    allow_any_authenticated: true,
+    forward_credential: false,
+  } as Policy;
+
+  it('leaves an object or a boolean the form has no field for out of the form', () => {
+    const form = toForm(jwt);
+    expect(form).not.toHaveProperty('identity');
+    expect(form).not.toHaveProperty('allow_any_authenticated');
+    expect(form).not.toHaveProperty('forward_credential');
+    expect(form.issuer).toBe('https://idp.example.org');
+  });
+
+  it('saves the identity block, allow_any_authenticated and forward_credential unchanged after an edit', () => {
+    const edited = fromForm({ ...toForm(jwt), audience: 'billing' }, jwt) as unknown as Record<string, unknown>;
+    expect(edited.audience).toBe('billing');
+    expect(edited.identity).toEqual({
+      scope_claims: ['scope'],
+      role_claim: ['realm_access', 'roles'],
+      claims: ['dept'],
+      forward: true,
+    });
+    expect(edited.allow_any_authenticated).toBe(true);
+    // The switch that keeps the token from the upstream must survive an edit of another field.
+    expect(edited.forward_credential).toBe(false);
+    expect(fromForm(toForm(jwt), jwt)).toEqual(jwt);
+  });
+
+  it('keeps editing the booleans it does know', () => {
+    const cors = { id: 'web', kind: 'cors' as const, allow_origins: ['https://a.example'], allow_methods: ["GET" as const], allow_credentials: true };
+    expect(toForm(cors).allow_credentials).toBe('true');
   });
 });

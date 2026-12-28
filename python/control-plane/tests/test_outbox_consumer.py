@@ -4,9 +4,12 @@ capabilities, plan building and the outbox consumer, against real PostgreSQL 17 
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
+import json
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -45,6 +48,28 @@ def test_the_peer_identity_is_the_single_node_uri(test_ca: TestCa) -> None:
             identity.peer_identity(context(uris))
     with pytest.raises(identity.IdentityInvalid):
         identity.peer_identity({})
+
+
+VECTORS = Path(__file__).resolve().parents[3] / "contracts/config/test-vectors/required-capabilities-v1.json"
+
+
+def _vector_document(vector: dict[str, Any], case: dict[str, Any]) -> dict[str, Any]:
+    document = copy.deepcopy(vector["base"])
+    document["spec"]["policies"] = case["policies"]
+    document["spec"]["routes"][0]["policy_ids"] = case["route_policy_ids"]
+    if "listeners" in case:
+        document["spec"]["listeners"] = case["listeners"]
+        document["spec"]["routes"][0]["listener_id"] = case["listeners"][0]["id"]
+    return document
+
+
+def test_required_capabilities_match_the_shared_capability_vector() -> None:
+    vector = json.loads(VECTORS.read_text())
+    assert len(vector["cases"]) >= 6
+    for case in vector["cases"]:
+        derived = capabilities.required_capabilities(_vector_document(vector, case))
+        assert derived == case["required"], case["name"]
+        assert set(derived) <= set(capabilities.NAMES), case["name"]
 
 
 def test_required_capabilities_follow_the_document() -> None:

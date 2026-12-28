@@ -1,0 +1,429 @@
+{
+  "$comment": "Required capabilities for documents that use the E2b1 identity and authorization fields, and for a listener that names its certificate by reference (E2a). The control plane (gateway_control.distributor.capabilities.required_capabilities) must derive exactly `required` for each case, in the order of its NAMES list, and gatewayd must list every name in `required` (its CAPABILITIES, or MANAGED_ONLY_CAPABILITIES for a name only a managed node lists). A case with `listeners` replaces spec.listeners and its route is bound to the first of them. Each case builds a document from `base` with the listed policies bound to route `echo-route`; every document must also pass gateway_config::parse_config and compile. Consumed by python/control-plane/tests/test_outbox_consumer.py and the gatewayd serve tests.",
+  "version": 1,
+  "base": {
+    "apiVersion": "gateway.example.org/v1alpha1",
+    "kind": "GatewayConfig",
+    "metadata": {
+      "name": "standalone-jwt-demo"
+    },
+    "spec": {
+      "listeners": [
+        {
+          "id": "http",
+          "address": "127.0.0.1:8080",
+          "protocol": "HTTP",
+          "http2": false
+        }
+      ],
+      "admin": {
+        "socket_path": "/run/gateway/admin.sock"
+      },
+      "telemetry": {
+        "metrics_address": "127.0.0.1:9090",
+        "log_level": "info"
+      },
+      "limits": {
+        "max_in_flight": 1024,
+        "max_header_bytes": 32768,
+        "max_body_bytes": 16777216
+      },
+      "timeouts": {
+        "connect_ms": 1000,
+        "upstream_header_ms": 5000,
+        "idle_ms": 60000,
+        "total_ms": 30000
+      },
+      "backends": [
+        {
+          "id": "echo",
+          "protocol": "HTTP1",
+          "load_balancing": "round_robin",
+          "endpoints": [
+            {
+              "address": "127.0.0.1:9000",
+              "weight": 1
+            }
+          ],
+          "tls": {
+            "enabled": false
+          }
+        }
+      ],
+      "routes": [
+        {
+          "id": "echo-route",
+          "listener_id": "http",
+          "hostnames": [
+            "api.localhost"
+          ],
+          "matches": [
+            {
+              "path": {
+                "type": "PathPrefix",
+                "value": "/api"
+              },
+              "methods": [
+                "GET",
+                "POST"
+              ]
+            }
+          ],
+          "action": {
+            "type": "forward",
+            "backend_refs": [
+              {
+                "backend_id": "echo",
+                "weight": 1
+              }
+            ]
+          },
+          "policy_ids": [
+            "jwt-orders",
+            "ip-limit"
+          ],
+          "plugin_ids": []
+        }
+      ],
+      "policies": [
+        {
+          "id": "jwt-orders",
+          "kind": "jwt",
+          "algorithm": "RS256",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+          "refresh_seconds": 300,
+          "max_stale_seconds": 900,
+          "clock_skew_seconds": 30
+        },
+        {
+          "id": "ip-limit",
+          "kind": "local_rate_limit",
+          "rate_per_second": 100,
+          "burst": 200,
+          "key": "client_ip"
+        }
+      ],
+      "plugins": []
+    }
+  },
+  "cases": [
+    {
+      "name": "jwt_without_identity",
+      "why": "a plain jwt policy needs only jwt",
+      "policies": [
+        {
+          "id": "jwt-orders",
+          "kind": "jwt",
+          "algorithm": "RS256",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+          "refresh_seconds": 300,
+          "max_stale_seconds": 900,
+          "clock_skew_seconds": 30
+        },
+        {
+          "id": "ip-limit",
+          "kind": "local_rate_limit",
+          "rate_per_second": 100,
+          "burst": 200,
+          "key": "client_ip"
+        }
+      ],
+      "route_policy_ids": [
+        "jwt-orders",
+        "ip-limit"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "jwt",
+        "local_rate_limit"
+      ]
+    },
+    {
+      "name": "jwt_with_identity_block",
+      "why": "an identity block is a field an older node rejects",
+      "policies": [
+        {
+          "id": "jwt-orders",
+          "kind": "jwt",
+          "algorithm": "RS256",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+          "refresh_seconds": 300,
+          "max_stale_seconds": 900,
+          "clock_skew_seconds": 30,
+          "identity": {
+            "scope_claims": [
+              "scope"
+            ]
+          }
+        },
+        {
+          "id": "ip-limit",
+          "kind": "local_rate_limit",
+          "rate_per_second": 100,
+          "burst": 200,
+          "key": "client_ip"
+        }
+      ],
+      "route_policy_ids": [
+        "jwt-orders",
+        "ip-limit"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "jwt",
+        "local_rate_limit",
+        "jwt_identity"
+      ]
+    },
+    {
+      "name": "jwt_with_empty_identity_block",
+      "why": "an empty identity block still enables the defaults, so it is required",
+      "policies": [
+        {
+          "id": "jwt-orders",
+          "kind": "jwt",
+          "algorithm": "RS256",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+          "refresh_seconds": 300,
+          "max_stale_seconds": 900,
+          "clock_skew_seconds": 30,
+          "identity": {}
+        },
+        {
+          "id": "ip-limit",
+          "kind": "local_rate_limit",
+          "rate_per_second": 100,
+          "burst": 200,
+          "key": "client_ip"
+        }
+      ],
+      "route_policy_ids": [
+        "jwt-orders",
+        "ip-limit"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "jwt",
+        "local_rate_limit",
+        "jwt_identity"
+      ]
+    },
+    {
+      "name": "jwt_allow_any_authenticated",
+      "why": "the opt-out flag is a field an older node rejects",
+      "policies": [
+        {
+          "id": "jwt-orders",
+          "kind": "jwt",
+          "algorithm": "RS256",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+          "refresh_seconds": 300,
+          "max_stale_seconds": 900,
+          "clock_skew_seconds": 30,
+          "allow_any_authenticated": true
+        },
+        {
+          "id": "ip-limit",
+          "kind": "local_rate_limit",
+          "rate_per_second": 100,
+          "burst": 200,
+          "key": "client_ip"
+        }
+      ],
+      "route_policy_ids": [
+        "jwt-orders",
+        "ip-limit"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "jwt",
+        "local_rate_limit",
+        "jwt_identity"
+      ]
+    },
+    {
+      "name": "consumer_rate_limit_key",
+      "why": "the consumer key is a value an older node rejects",
+      "policies": [
+        {
+          "id": "jwt-orders",
+          "kind": "jwt",
+          "algorithm": "RS256",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+          "refresh_seconds": 300,
+          "max_stale_seconds": 900,
+          "clock_skew_seconds": 30
+        },
+        {
+          "id": "ip-limit",
+          "kind": "local_rate_limit",
+          "rate_per_second": 100,
+          "burst": 200,
+          "key": "consumer"
+        }
+      ],
+      "route_policy_ids": [
+        "jwt-orders",
+        "ip-limit"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "jwt",
+        "local_rate_limit",
+        "jwt_identity"
+      ]
+    },
+    {
+      "name": "jwt_forward_credential_false",
+      "why": "the credential switch is a field an older node rejects",
+      "policies": [
+        {
+          "id": "jwt-orders",
+          "kind": "jwt",
+          "algorithm": "RS256",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+          "refresh_seconds": 300,
+          "max_stale_seconds": 900,
+          "clock_skew_seconds": 30,
+          "forward_credential": false
+        },
+        {
+          "id": "ip-limit",
+          "kind": "local_rate_limit",
+          "rate_per_second": 100,
+          "burst": 200,
+          "key": "client_ip"
+        }
+      ],
+      "route_policy_ids": [
+        "jwt-orders",
+        "ip-limit"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "jwt",
+        "local_rate_limit",
+        "jwt_identity"
+      ]
+    },
+    {
+      "name": "listener_secret_references",
+      "why": "a listener that names its certificate by reference needs the bundle (E2a)",
+      "policies": [
+        {
+          "id": "jwt-orders",
+          "kind": "jwt",
+          "algorithm": "RS256",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+          "refresh_seconds": 300,
+          "max_stale_seconds": 900,
+          "clock_skew_seconds": 30
+        },
+        {
+          "id": "ip-limit",
+          "kind": "local_rate_limit",
+          "rate_per_second": 100,
+          "burst": 200,
+          "key": "client_ip"
+        }
+      ],
+      "route_policy_ids": [
+        "jwt-orders",
+        "ip-limit"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "https_listeners",
+        "jwt",
+        "local_rate_limit",
+        "secret_bundle"
+      ],
+      "listeners": [
+        {
+          "id": "https",
+          "address": "127.0.0.1:8443",
+          "protocol": "HTTPS",
+          "http2": false,
+          "tls": {
+            "certificate_ref": "edge-cert",
+            "private_key_ref": "edge-key"
+          }
+        }
+      ]
+    },
+    {
+      "name": "authorization_policy",
+      "why": "the authorization kind is unknown to an older node",
+      "policies": [
+        {
+          "id": "jwt-orders",
+          "kind": "jwt",
+          "algorithm": "RS256",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+          "refresh_seconds": 300,
+          "max_stale_seconds": 900,
+          "clock_skew_seconds": 30,
+          "identity": {
+            "scope_claims": [
+              "scope"
+            ]
+          }
+        },
+        {
+          "id": "orders-read",
+          "kind": "authorization",
+          "require": {
+            "scopes_any": [
+              "orders:read"
+            ]
+          }
+        },
+        {
+          "id": "ip-limit",
+          "kind": "local_rate_limit",
+          "rate_per_second": 100,
+          "burst": 200,
+          "key": "client_ip"
+        }
+      ],
+      "route_policy_ids": [
+        "jwt-orders",
+        "orders-read",
+        "ip-limit"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "jwt",
+        "local_rate_limit",
+        "jwt_identity",
+        "authorization"
+      ]
+    }
+  ]
+}

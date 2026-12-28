@@ -57,12 +57,26 @@ export type QueryValue = string;
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
  * via the `definition` "policy".
  */
-export type Policy = LocalRateLimitPolicy | JwtPolicy | IpAccessPolicy | CorsPolicy;
+export type Policy =
+  LocalRateLimitPolicy | JwtPolicy | IpAccessPolicy | CorsPolicy | AuthorizationPolicy;
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "claimName".
+ */
+export type ClaimName = string;
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
  * via the `definition` "headerName".
  */
 export type HeaderName = string;
+export type AuthorizationPolicy = {
+  [k: string]: unknown;
+} & {
+  id: string;
+  kind: 'authorization';
+  require?: AuthorizationRequire;
+  deny?: AuthorizationDeny;
+};
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
  * via the `definition` "plugin".
@@ -263,7 +277,7 @@ export interface LocalRateLimitPolicy {
   kind: 'local_rate_limit';
   rate_per_second: number;
   burst: number;
-  key: 'client_ip' | 'jwt_subject';
+  key: 'client_ip' | 'jwt_subject' | 'consumer';
 }
 export interface JwtPolicy {
   id: string;
@@ -275,6 +289,44 @@ export interface JwtPolicy {
   refresh_seconds: number;
   max_stale_seconds: number;
   clock_skew_seconds: number;
+  identity?: JwtIdentity;
+  allow_any_authenticated?: boolean;
+  forward_credential?: boolean;
+}
+export interface JwtIdentity {
+  /**
+   * @maxItems 4
+   */
+  scope_claims?:
+    | []
+    | [ClaimName]
+    | [ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName, ClaimName];
+  /**
+   * @maxItems 4
+   */
+  role_claim?:
+    | []
+    | [ClaimName]
+    | [ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName, ClaimName];
+  tenant_claim?: ClaimName;
+  /**
+   * @maxItems 8
+   */
+  claims?:
+    | []
+    | [ClaimName]
+    | [ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName, ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName];
+  forward?: boolean;
 }
 export interface IpAccessPolicy {
   id: string;
@@ -308,6 +360,230 @@ export interface CorsPolicy {
   expose_headers?: HeaderName[];
   allow_credentials?: boolean;
   max_age_seconds?: number;
+}
+export interface AuthorizationRequire {
+  /**
+   * @maxItems 32
+   */
+  scopes_all?: ClaimName[];
+  /**
+   * @maxItems 32
+   */
+  scopes_any?: ClaimName[];
+  /**
+   * @maxItems 32
+   */
+  roles_any?: ClaimName[];
+  /**
+   * @maxItems 32
+   */
+  tenants_any?: string[];
+  /**
+   * @maxItems 32
+   */
+  consumers_any?: string[];
+  /**
+   * @maxItems 8
+   */
+  claims?:
+    | []
+    | [ClaimMatch]
+    | [ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch
+      ];
+}
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "claimMatch".
+ */
+export interface ClaimMatch {
+  name: ClaimName;
+  /**
+   * @maxItems 16
+   */
+  one_of:
+    | []
+    | [ClaimName]
+    | [ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName, ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName]
+    | [ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName]
+    | [
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName
+      ]
+    | [
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName
+      ]
+    | [
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName
+      ]
+    | [
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName
+      ]
+    | [
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName
+      ]
+    | [
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName
+      ]
+    | [
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName
+      ]
+    | [
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName,
+        ClaimName
+      ];
+}
+export interface AuthorizationDeny {
+  /**
+   * @maxItems 32
+   */
+  scopes_all?: ClaimName[];
+  /**
+   * @maxItems 32
+   */
+  scopes_any?: ClaimName[];
+  /**
+   * @maxItems 32
+   */
+  roles_any?: ClaimName[];
+  /**
+   * @maxItems 32
+   */
+  tenants_any?: string[];
+  /**
+   * @maxItems 32
+   */
+  consumers_any?: string[];
+  /**
+   * @maxItems 8
+   */
+  claims?:
+    | []
+    | [ClaimMatch]
+    | [ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch
+      ];
 }
 export interface LuaPlugin {
   id: string;

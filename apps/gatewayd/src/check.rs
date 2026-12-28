@@ -42,7 +42,8 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
         None
     };
     let spec = &config.native.spec;
-    let warnings = unresolved_references(&spec.listeners);
+    let mut warnings = unresolved_references(&spec.listeners);
+    warnings.extend(gateway_runtime::authorization_warnings(&config));
     match args.output {
         Output::Json => {
             let mut body = json!({

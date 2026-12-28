@@ -1,7 +1,7 @@
-import { Gauge, Globe, KeyRound, Pencil, Plus, ShieldBan, Trash2, type LucideIcon } from 'lucide-react';
+import { Gauge, Globe, KeyRound, Pencil, Plus, ShieldBan, ShieldCheck, Trash2, type LucideIcon } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router';
-import type { Policy } from '../../contract/native-config';
+import type { AuthorizationPolicy, Policy } from '../../contract/native-config';
 import { useDraft } from '../../draft/DraftProvider';
 import { referencingRoutes } from '../../draft/references';
 import { strings } from '../../i18n/strings';
@@ -23,6 +23,7 @@ const ICONS: Record<PolicyKind, LucideIcon> = {
   jwt: KeyRound,
   ip_access: ShieldBan,
   cors: Globe,
+  authorization: ShieldCheck,
 };
 
 /** At most three origins, then "+N more". */
@@ -30,6 +31,17 @@ function originSummary(origins: string[]): string {
   if (origins.length === 1 && origins[0] === '*') return t.anyOrigin;
   const shown = origins.slice(0, 3).join(', ');
   return origins.length > 3 ? `${shown} ${t.moreOrigins(origins.length - 3)}` : shown;
+}
+
+const KEY_LABELS = {
+  client_ip: t.keyClientIp,
+  jwt_subject: t.keyJwtSubject,
+  consumer: t.keyConsumer,
+} as const;
+
+/** How many conditions a side of an authorization policy sets. */
+function conditionCount(rule: AuthorizationPolicy['require']): number {
+  return rule === undefined ? 0 : Object.keys(rule).length;
 }
 
 function Facts({ policy }: { policy: Policy }) {
@@ -47,7 +59,7 @@ function Facts({ policy }: { policy: Policy }) {
           </div>
           <div>
             <dt>{t.key}</dt>
-            <dd>{policy.key === 'client_ip' ? t.keyClientIp : t.keyJwtSubject}</dd>
+            <dd>{KEY_LABELS[policy.key]}</dd>
           </div>
         </>
       );
@@ -84,6 +96,19 @@ function Facts({ policy }: { policy: Policy }) {
         </>
       );
     }
+    case 'authorization':
+      return (
+        <>
+          <div>
+            <dt>{t.requireConditions}</dt>
+            <dd>{t.conditions(conditionCount(policy.require))}</dd>
+          </div>
+          <div>
+            <dt>{t.denyConditions}</dt>
+            <dd>{t.conditions(conditionCount(policy.deny))}</dd>
+          </div>
+        </>
+      );
     case 'cors':
       return (
         <>
@@ -164,6 +189,7 @@ export function PoliciesPage() {
                 { value: 'jwt', label: t.filterJwt, count: count('jwt') },
                 { value: 'ip_access', label: t.filterIpAccess, count: count('ip_access') },
                 { value: 'cors', label: t.filterCors, count: count('cors') },
+                { value: 'authorization', label: t.filterAuthorization, count: count('authorization') },
               ]}
             />
           </div>
@@ -197,14 +223,16 @@ export function PoliciesPage() {
                         </div>
                       </dl>
                       <div className={r.actions}>
-                        <Link
-                          to={policyEditPath(policy.id)}
-                          className={`${buttonStyles.button} ${buttonStyles.secondary}`}
-                          aria-label={`${t.edit} ${policy.id}`}
-                        >
-                          <Pencil aria-hidden="true" />
-                          {t.edit}
-                        </Link>
+                        {policy.kind !== 'authorization' && (
+                          <Link
+                            to={policyEditPath(policy.id)}
+                            className={`${buttonStyles.button} ${buttonStyles.secondary}`}
+                            aria-label={`${t.edit} ${policy.id}`}
+                          >
+                            <Pencil aria-hidden="true" />
+                            {t.edit}
+                          </Link>
+                        )}
                         <Button variant="danger" aria-label={`${t.delete} ${policy.id}`} onPress={() => onDelete(policy.id)}>
                           <Trash2 aria-hidden="true" />
                           {t.delete}
@@ -212,6 +240,7 @@ export function PoliciesPage() {
                       </div>
                     </div>
                     {policy.kind === 'local_rate_limit' && <p className={r.note}>{t.perNodeNote}</p>}
+                    {policy.kind === 'authorization' && <p className={r.note}>{t.authorizationNote}</p>}
                     {blocked?.id === policy.id && (
                       <p className={r.blocked} role="alert">
                         {t.deleteBlocked(blocked.routes)}

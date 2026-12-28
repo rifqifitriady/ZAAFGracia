@@ -7,10 +7,12 @@
 //! by this build; nothing is unavailable at present, and the refusal seam is
 //! kept for the next capability that a document can ask for before it runs.
 
-use gateway_config::{CompiledConfig, ListenerProtocol, Problem};
+use gateway_config::{CompiledConfig, ListenerProtocol, Policy, Problem};
 
 pub const CAPABILITY_UNAVAILABLE: &str = "CAPABILITY_UNAVAILABLE";
 pub const NOT_ENFORCED: &str = "NOT_ENFORCED";
+/// A route authenticates callers with a JWT policy and binds no authorization policy (E2b1).
+pub const AUTHORIZATION_NOT_BOUND: &str = "AUTHORIZATION_NOT_BOUND";
 /// A plugin server may accept more concurrent calls than the whole gateway.
 pub const PLUGIN_SERVER_CAPACITY: &str = "PLUGIN_SERVER_CAPACITY";
 /// A bound Python plugin can build a request larger than its server accepts.
@@ -92,6 +94,43 @@ pub fn startup_warnings(config: &CompiledConfig) -> Vec<Problem> {
     let mut warnings = admin_warnings(config);
     warnings.extend(telemetry_warnings(config));
     warnings.extend(other_warnings(config));
+    warnings.extend(authorization_warnings(config));
+    warnings
+}
+
+/// A route whose JWT policy authenticates every caller, and that binds no
+/// `authorization` policy, lets every valid token through. That is a
+/// legitimate setup (authentication only), so it only warns, and the JWT
+/// policy can say it is intended with `allow_any_authenticated`. `gatewayd
+/// check` prints these too.
+pub fn authorization_warnings(config: &CompiledConfig) -> Vec<Problem> {
+    let spec = &config.native.spec;
+    let policy = |id: &str| spec.policies.iter().find(|p| p.id() == id);
+    let mut warnings = Vec::new();
+    for (i, route) in spec.routes.iter().enumerate() {
+        let bound: Vec<&Policy> = route
+            .policy_ids
+            .iter()
+            .filter_map(|id| policy(id))
+            .collect();
+        let open_jwt = bound.iter().find_map(|p| match p {
+            Policy::Jwt(jwt) if jwt.allow_any_authenticated != Some(true) => Some(jwt),
+            _ => None,
+        });
+        let has_authorization = bound.iter().any(|p| matches!(p, Policy::Authorization(_)));
+        if let Some(jwt) = open_jwt
+            && !has_authorization
+        {
+            warnings.push(Problem::new(
+                AUTHORIZATION_NOT_BOUND,
+                format!("/spec/routes/{i}/policy_ids"),
+                format!(
+                    "the route lets every valid token of the JWT policy `{}` through: bind an authorization policy, or set allow_any_authenticated on the JWT policy to say this is intended",
+                    jwt.id
+                ),
+            ));
+        }
+    }
     warnings
 }
 

@@ -1176,6 +1176,42 @@ mod tests {
     }
 
     #[test]
+    fn every_name_the_shared_capability_vector_requires_is_listed_and_the_document_compiles() {
+        use gateway_config::{CompileContext, compile_config, parse_config};
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/config/test-vectors/required-capabilities-v1.json"
+        );
+        let vector: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let cases = vector["cases"].as_array().unwrap();
+        assert!(cases.len() >= 6);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let mut document = vector["base"].clone();
+            document["spec"]["policies"] = case["policies"].clone();
+            document["spec"]["routes"][0]["policy_ids"] = case["route_policy_ids"].clone();
+            if let Some(listeners) = case.get("listeners") {
+                document["spec"]["listeners"] = listeners.clone();
+                document["spec"]["routes"][0]["listener_id"] = listeners[0]["id"].clone();
+            }
+            let native = parse_config(&serde_json::to_vec(&document).unwrap())
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            compile_config(native, &CompileContext::standalone())
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            for required in case["required"].as_array().unwrap() {
+                let required = required.as_str().unwrap();
+                // A name only a managed node lists is not in the common list.
+                assert!(
+                    CAPABILITIES.contains(&required)
+                        || MANAGED_ONLY_CAPABILITIES.contains(&required),
+                    "{name}: {required} is not listed"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn readiness_waits_for_every_listener() {
         use std::time::Duration;
         let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

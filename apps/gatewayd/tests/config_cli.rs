@@ -1389,3 +1389,64 @@ fn check_warns_that_references_cannot_be_resolved_offline() {
             .all(|w| w["code"] == "SECRET_REF_UNRESOLVED")
     );
 }
+
+#[test]
+fn check_warns_about_a_jwt_route_without_authorization_and_still_exits_zero() {
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        &example("gateway-jwt.json"),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let body = stdout_json(&out);
+    assert_eq!(body["valid"], true);
+    let warnings = body["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["code"], "AUTHORIZATION_NOT_BOUND");
+    assert_eq!(warnings[0]["pointer"], "/spec/routes/0/policy_ids");
+
+    let text = gatewayd(&["check", "--config", &example("gateway-jwt.json")]);
+    assert_eq!(text.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&text.stderr);
+    assert!(
+        stderr.contains("warning: AUTHORIZATION_NOT_BOUND /spec/routes/0/policy_ids"),
+        "{stderr}"
+    );
+    assert!(!String::from_utf8_lossy(&text.stdout).contains("AUTHORIZATION_NOT_BOUND"));
+}
+
+#[test]
+fn check_without_a_finding_prints_no_warnings_key() {
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        &example("gateway.json"),
+        "--output",
+        "json",
+    ]);
+    assert!(stdout_json(&out).get("warnings").is_none());
+}
+
+#[test]
+fn check_refuses_an_authorization_rule_the_jwt_policy_cannot_feed() {
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway-jwt.json")).unwrap()).unwrap();
+    doc["spec"]["policies"].as_array_mut().unwrap().push(json!({
+        "id": "scopes", "kind": "authorization", "deny": { "scopes_any": ["blocked"] }
+    }));
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["jwt-orders", "scopes"]);
+    let path = temp_file("authorization-dead-rule.json", doc.to_string().as_bytes());
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        path.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let body = stdout_json(&out);
+    assert_eq!(body["errors"][0]["code"], "MISSING_DEPENDENCY");
+    assert_eq!(body["errors"][0]["pointer"], "/spec/routes/0/policy_ids/1");
+}

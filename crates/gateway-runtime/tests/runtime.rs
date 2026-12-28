@@ -430,3 +430,38 @@ fn a_server_too_small_for_the_binding_worst_case_is_warned() {
 fn pointers_of<'a>(problems: &[&'a gateway_config::Problem]) -> Vec<&'a str> {
     problems.iter().map(|p| p.pointer.as_str()).collect()
 }
+
+#[test]
+fn a_jwt_route_without_authorization_warns_unless_it_says_it_is_intended() {
+    use gateway_runtime::{AUTHORIZATION_NOT_BOUND, authorization_warnings};
+    let mut doc = example("gateway-jwt.json");
+    let config = compile(&doc);
+    let warnings = authorization_warnings(&config);
+    assert_eq!(
+        codes_and_pointers(&warnings),
+        [(AUTHORIZATION_NOT_BOUND, "/spec/routes/0/policy_ids")]
+    );
+    assert!(warnings[0].message.contains("jwt-orders"));
+    // `serve` and a managed node print it with the other startup warnings.
+    assert!(
+        startup_warnings(&config)
+            .iter()
+            .any(|w| w.code == AUTHORIZATION_NOT_BOUND)
+    );
+
+    // Saying it is intended silences it.
+    doc["spec"]["policies"][0]["allow_any_authenticated"] = json!(true);
+    assert!(authorization_warnings(&compile(&doc)).is_empty());
+
+    // So does an authorization policy on the route.
+    let mut doc = example("gateway-jwt.json");
+    doc["spec"]["policies"][0]["identity"] = json!({});
+    doc["spec"]["policies"].as_array_mut().unwrap().push(json!({
+        "id": "scopes", "kind": "authorization", "require": { "scopes_any": ["orders:read"] }
+    }));
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["jwt-orders", "scopes", "ip-limit"]);
+    assert!(authorization_warnings(&compile(&doc)).is_empty());
+
+    // A route without a JWT policy has nothing to authorize.
+    assert!(authorization_warnings(&compile(&example("gateway.json"))).is_empty());
+}

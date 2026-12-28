@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { ApiProvider } from '../api/ApiContext';
 import { loadDemoConfig } from '../draft/demo';
 import { ExampleSeedProvider } from '../draft/exampleSeed';
+import { strings } from '../i18n/strings';
 import { appRoutes } from '../routes';
 
 /** The whole app in example mode over the demonstration configuration, at `path`. */
@@ -79,16 +80,21 @@ describe('the pages of example mode over the demonstration configuration', () =>
     expect(screen.queryByRole('heading', { name: 'spare-svc' })).toBeNull();
   });
 
-  it('shows 27 policies grouped by kind, each kind with its own tab', async () => {
+  it('shows 29 policies grouped by kind, each kind with its own tab', async () => {
     const { user } = renderDemo('/policies');
-    expect(await screen.findByRole('radio', { name: /^All 27/ })).toBeChecked();
+    expect(await screen.findByRole('radio', { name: /^All 29/ })).toBeChecked();
     const titles = () => screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent);
-    expect(titles()).toHaveLength(27);
+    expect(titles()).toHaveLength(29);
     for (const [name, count] of [['Rate limit', 9], ['JWT', 7], ['IP access', 7], ['CORS', 4]] as const) {
       await user.click(screen.getByRole('radio', { name: new RegExp(`^${name} ${count}`) }));
       expect(titles()).toHaveLength(count);
     }
     expect(titles()).toEqual(['shop-cors', 'api-cors', 'search-cors', 'auth-cors']);
+    // An authorization policy is listed with its condition counts and cannot be edited here.
+    await user.click(screen.getByRole('radio', { name: /^Authorization 2/ }));
+    expect(titles()).toEqual(['orders-read', 'suspended-deny']);
+    expect(screen.queryByRole('link', { name: /^Edit orders-read/ })).toBeNull();
+    expect(screen.getAllByText(strings.policies.authorizationNote)).toHaveLength(2);
   });
 
   it('lists all 21 listeners, with TLS, client IP and HTTP/2 shown per listener', async () => {
