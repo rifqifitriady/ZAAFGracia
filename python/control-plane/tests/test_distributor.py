@@ -1308,8 +1308,13 @@ def test_a_canary_sends_the_target_to_the_cohort_and_the_baseline_to_the_others(
         return (int(snapshot.revision.epoch), snapshot.revision.generation)
 
     assert (applied(canary, "edge-1"), applied(other, "edge-2")) == ((1, 2), (1, 1))
-    rows_sent = rows(database, "SELECT node_id, last_sent_generation FROM node_status ORDER BY node_id")
-    assert rows_sent == [("edge-1", 2), ("edge-2", 1)], "last_sent_* records each node's own desired revision"
+
+    def rows_sent() -> list[tuple[str, int | None]]:
+        return rows(database, "SELECT node_id, last_sent_generation FROM node_status ORDER BY node_id")
+
+    # `last_sent_*` is written after the snapshot is on the wire, so a node can ACK before the row lands.
+    wait_until(lambda: rows_sent() == [("edge-1", 2), ("edge-2", 1)])
+    assert rows_sent() == [("edge-1", 2), ("edge-2", 1)], "last_sent_* records each node's own desired revision"
 
     reacted_to(retracts, lambda: transition(database, payments, 2, "halted"))
     assert retracts[-1][1] == "halted", "the consumer holds the halted plan and has offered it to every stream"
