@@ -462,6 +462,36 @@ fn a_jwt_route_without_authorization_warns_unless_it_says_it_is_intended() {
     doc["spec"]["routes"][0]["policy_ids"] = json!(["jwt-orders", "scopes", "ip-limit"]);
     assert!(authorization_warnings(&compile(&doc)).is_empty());
 
+    // A policy that only denies is an authorization policy too: it silences the warning.
+    let mut doc = example("gateway-jwt.json");
+    doc["spec"]["policies"].as_array_mut().unwrap().push(json!({
+        "id": "deny-mallory", "kind": "authorization", "deny": { "consumers_any": ["jwt:mallory"] }
+    }));
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["jwt-orders", "deny-mallory", "ip-limit"]);
+    assert!(authorization_warnings(&compile(&doc)).is_empty());
+
+    // Saying it is not intended (the explicit default) still warns.
+    let mut doc = example("gateway-jwt.json");
+    doc["spec"]["policies"][0]["allow_any_authenticated"] = json!(false);
+    assert_eq!(
+        codes_and_pointers(&authorization_warnings(&compile(&doc))),
+        [(AUTHORIZATION_NOT_BOUND, "/spec/routes/0/policy_ids")]
+    );
+
+    // Each route is judged on its own, and the pointer names the route.
+    let mut doc = example("gateway-jwt.json");
+    let mut second = doc["spec"]["routes"][0].clone();
+    second["id"] = json!("second-route");
+    second["matches"][0]["path"]["value"] = json!("/other");
+    doc["spec"]["routes"].as_array_mut().unwrap().push(second);
+    assert_eq!(
+        codes_and_pointers(&authorization_warnings(&compile(&doc))),
+        [
+            (AUTHORIZATION_NOT_BOUND, "/spec/routes/0/policy_ids"),
+            (AUTHORIZATION_NOT_BOUND, "/spec/routes/1/policy_ids"),
+        ]
+    );
+
     // A route without a JWT policy has nothing to authorize.
     assert!(authorization_warnings(&compile(&example("gateway.json"))).is_empty());
 }

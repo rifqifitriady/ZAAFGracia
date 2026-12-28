@@ -1157,7 +1157,7 @@ mod tests {
     #[test]
     fn the_capability_list_is_unique_and_lists_the_identity_names() {
         let mut names = CAPABILITIES.to_vec();
-        // No count and no "last name" here: a slice that merges later adds its own names.
+        // The list has no pinned size and no fixed last name: each name has to be there once.
         assert!(names.contains(&"python_plugins"));
         assert!(names.contains(&"jwt_identity"));
         assert!(names.contains(&"authorization"));

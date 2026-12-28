@@ -3,9 +3,10 @@
 //! A gateway must never look like it protects a route with a policy it does
 //! not run, so `serve` refuses configurations that bind unavailable
 //! capabilities, and warns about configured values it does not apply yet.
-//! JWT and rate-limit policies, Lua plugins and Python plugins are enforced
-//! by this build; nothing is unavailable at present, and the refusal seam is
-//! kept for the next capability that a document can ask for before it runs.
+//! JWT and rate-limit policies, JWT identity and authorization policies, Lua
+//! plugins and Python plugins are enforced by this build; nothing is
+//! unavailable at present, and the refusal seam is kept for the next
+//! capability that a document can ask for before it runs.
 
 use gateway_config::{CompiledConfig, ListenerProtocol, Policy, Problem};
 

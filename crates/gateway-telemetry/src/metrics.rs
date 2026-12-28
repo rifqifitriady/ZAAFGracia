@@ -2122,8 +2122,8 @@ mod tests {
         ] {
             assert!(sources.taken(name), "{name}");
         }
-        // The list has no pinned size (a slice that merges later adds families): every name is unique
-        // and the E2b1 counter is reserved against scrape-time sources.
+        // The list has no pinned size: every name is unique and the E2b1 counter is reserved against
+        // scrape-time sources.
         let mut names = BUILT_IN.to_vec();
         names.sort_unstable();
         names.dedup();

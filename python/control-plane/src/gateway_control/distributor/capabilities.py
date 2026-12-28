@@ -65,8 +65,7 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
     if max_stale_seconds:
         required.append("managed_staleness")
     # C4: Python entries and `plugin_servers` are fields an older node rejects at parse time, even an empty
-    # list (as for `filters`), so a list is enough to require the name. Each branch that merges after another
-    # appends its name to NAMES and adds one check; the result is put in NAMES order at the end.
+    # list (as for `filters`), so a list is enough to require the name.
     if any(plugin.get("kind") == "python" for plugin in plugins) or isinstance(spec.get("plugin_servers"), list):
         required.append("python_plugins")
     # A document that references a secret needs the node to take a bundle.
@@ -83,6 +82,5 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
     # E2b1: the `authorization` kind is unknown to an older node, which would NACK the document.
     if "authorization" in kinds:
         required.append("authorization")
-    # The names come back in `NAMES` order whatever the order of the checks above, so a branch that adds a
-    # name adds it to `NAMES` and one check, and the result does not depend on which branch merged first.
+    # The names come back in `NAMES` order, whatever the order of the checks above.
     return [name for name in NAMES if name in required]

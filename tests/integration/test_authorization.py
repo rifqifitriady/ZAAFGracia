@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 
@@ -48,8 +50,15 @@ def test_require_scope_allows_and_forbids(start_gateway, echo, port, jwks, trust
 
     forbidden = call(gw, token(signing_key, scope="orders:write"))
     assert forbidden.status_code == 403
-    assert forbidden.json()["code"] == "forbidden"
-    assert "www-authenticate" not in forbidden.headers
+    # The gateway's error shape, as for every refusal it makes itself.
+    body = forbidden.json()
+    assert set(body) == {"code", "request_id"}
+    assert body["code"] == "forbidden"
+    assert forbidden.headers["content-type"] == "application/json"
+    assert forbidden.headers["cache-control"] == "no-store"
+    assert forbidden.headers["x-request-id"] == body["request_id"]
+    assert "www-authenticate" not in forbidden.headers  # not an authentication failure
+    assert "retry-after" not in forbidden.headers  # not a rate limit
     assert "orders" not in forbidden.text.replace("/orders", "")  # no scope name is echoed
     assert call(gw, token(signing_key)).status_code == 403  # no scope claim at all
 
@@ -102,6 +111,8 @@ def test_a_malformed_identity_claim_is_a_401(start_gateway, echo, port, jwks, tr
     assert {"identity", "invalid", "missing"} <= set(reasons)
     assert all(x["policy"] == "auth_rejected" and x["error"] == "unauthorized" for x in lines if x["status"] == 401)
     assert all("auth_reason" not in x for x in lines if x["status"] != 401)
+    # A claim that could not be read is refused, not written down.
+    assert "Not A Slug" not in json.dumps(lines)
 
 
 def test_consumer_rules_are_qualified_by_the_method(start_gateway, echo, port, jwks, trust, signing_key):  # noqa: F811
@@ -161,7 +172,8 @@ def test_the_access_log_says_who_was_refused(start_gateway, echo, port, jwks, tr
     policies = [limit_policy("per-consumer", "consumer", 1, 1), authz({"require": {"scopes_any": ["orders:read"]}})]
     gw = start(start_gateway, echo, port, jwks, trust, policies, ["jwt", "authz", "per-consumer"])
     ready(gw, signing_key)
-    assert call(gw, token(signing_key, "carol", scope="x")).status_code == 403
+    # Distinctive values: none of them may appear anywhere in the log.
+    assert call(gw, token(signing_key, "carol", scope="canary-scope-value", dept="canary-dept-value")).status_code == 403
     assert call(gw, token(signing_key, "dave", scope="orders:read")).status_code == 200
     assert call(gw, token(signing_key, "dave", scope="orders:read")).status_code == 429
     lines = gw.access_log(until=lambda l: sum(1 for x in l if x.get("consumer_id") in ("jwt:carol", "jwt:dave")) >= 3)
@@ -171,8 +183,9 @@ def test_the_access_log_says_who_was_refused(start_gateway, echo, port, jwks, tr
         "forbidden", "forbidden", "jwt", "jwt")
     limited = by[("jwt:dave", 429)]
     assert (limited["policy"], limited["auth_method"]) == ("rate_limited", "jwt")
-    assert "scope" not in str(forbidden).replace('"scopes', "")  # the log carries no scope or claim value
-    assert "orders:read" not in str(by[("jwt:dave", 200)])
+    # The log carries no scope or claim value, whatever the line.
+    for canary in ("canary-scope-value", "canary-dept-value", "orders:read"):
+        assert canary not in json.dumps(lines), canary
     # An unauthenticated request carries no identity fields.
     assert call(gw, None).status_code == 401
     anonymous = [x for x in gw.access_log(until=lambda l: any(x["status"] == 401 for x in l)) if x["status"] == 401]
@@ -204,15 +217,16 @@ def test_the_forbidden_metric_and_status_class(start_gateway, echo, port, jwks, 
     gw = start(start_gateway, echo, port, jwks, trust, [authz({"require": {"scopes_any": ["a"]}})],
                ["jwt", "authz"])
     ready(gw, signing_key)
-    assert call(gw, token(signing_key, scope="b")).status_code == 403
     series = 'gatewayd_requests_total{route="api",status_class="4xx",error="forbidden"} '
 
     def counted() -> int:
         lines = [x for x in httpx.get(gw.metrics_url, timeout=5).text.splitlines() if x.startswith(series)]
         return int(lines[0].rsplit(" ", 1)[1]) if lines else 0
 
-    # Metrics are recorded after the response is written. The readiness probe is forbidden too: two in all.
-    wait_for(lambda: counted() >= 2)
+    before = counted()
+    assert call(gw, token(signing_key, scope="b")).status_code == 403
+    # Metrics are recorded after the response is written, so the counter is polled.
+    wait_for(lambda: counted() >= before + 1)
 
 
 @pytest.mark.parametrize("rule", [{"require": {"scopes_any": ["a"]}}, {"deny": {"roles_any": ["x"]}}])

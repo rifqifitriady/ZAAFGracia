@@ -175,13 +175,12 @@ def test_a_lua_plugin_never_sees_a_client_identity_header(start_gateway, echo, p
 
     write_bundle(tmp_path / "bundles", "see", SEE_IDENTITY)
     config = with_plugin(make_config(port, [backend("echo", echo().address)]), "bundles", "see")
-    gw = start_gateway(config)
+    start_gateway(config)
     status, payload = raw_get(port, "/api/x", spoof())
     assert status == 200
     seen = dict(payload["headers"])
     assert seen["x-plugin-saw"] == "none"
     assert not [n for n in upstream_names(payload) if reserved(n)]
-    assert gw.url
 
 
 def credential_config(port: int, upstream: str, jwt_url: str, forward_credential: bool | None, http2: bool = False) -> dict:
@@ -300,11 +299,10 @@ def test_a_python_plugin_cannot_set_a_reserved_header(start_gateway, echo, port)
     plugin = FakePlugin()
     try:
         config = python_plugin_config(port, echo().address, plugin.socket, ["x-user"])
-        gw = start_gateway(config)
+        start_gateway(config)
         plugin.command('mutate [{"op": "set", "name": "x-zaaf-auth-consumer", "values": ["jwt:root"]}]')
         status, payload = raw_get(port, "/api/x", [("x-user", "alice")])
         assert status == 500, payload
         assert "x-zaaf-auth-consumer" not in json.dumps(payload)
-        assert gw.url
     finally:
         plugin.stop()

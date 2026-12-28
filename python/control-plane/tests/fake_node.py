@@ -17,7 +17,7 @@ from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.proto.gateway.control.v1 import control_pb2_grpc as rpc
 
 PAYLOAD_FORMAT = "gateway.example.org/v1alpha1+json"
-# What gatewayd 0.2 lists in /v1/status (apps/gatewayd/src/serve.rs CAPABILITIES).
+# The names gatewayd lists in /v1/status (apps/gatewayd/src/serve.rs CAPABILITIES, plus the managed-only one).
 GATEWAYD_CAPABILITIES = (
     "routing", "https_listeners", "upstream_tls", "streams", "jwt", "local_rate_limit",
     "lua_plugins", "reload", "metrics", "log_level", "total_deadline", "upstream_health", "managed",

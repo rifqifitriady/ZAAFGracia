@@ -351,6 +351,10 @@ you do that, restrict the port as described under [Exposing the distributor](#ex
   - `secret_bundle` when a listener that is HTTPS names its certificate or key by secret reference
     (`tls.certificate_ref`, `tls.private_key_ref`). Only a managed `gatewayd` lists it; a standalone
     one refuses such a document with `CAPABILITY_UNAVAILABLE`.
+  - `jwt_identity` when a `jwt` policy sets `identity`, `allow_any_authenticated` or
+    `forward_credential` (even with its default value), or when a `local_rate_limit` policy has the
+    key `consumer`. A node without it would reject those fields or that key as unknown.
+  - `authorization` when a policy has the kind `authorization`.
 
   The names are emitted in the order of `NAMES` in `distributor/capabilities.py`.
 
