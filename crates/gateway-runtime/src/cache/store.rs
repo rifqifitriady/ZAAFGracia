@@ -89,6 +89,12 @@ impl RouteState {
         self.entries.load(Ordering::Relaxed)
     }
 
+    /// The route's share, `None` when it has none.
+    #[cfg(test)]
+    pub(crate) fn max_bytes(&self) -> Option<u64> {
+        Some(self.max_bytes.load(Ordering::Acquire)).filter(|share| *share != 0)
+    }
+
     /// Marks the route as held by no generation any more; its entries are
     /// swept by the janitor.
     pub(crate) fn retire(&self) {

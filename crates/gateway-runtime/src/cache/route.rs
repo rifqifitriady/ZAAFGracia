@@ -2,6 +2,7 @@
 //! (design sections 4.1, 6.4 and 7.9).
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -35,6 +36,9 @@ pub(crate) struct CacheRuntime {
     pub(crate) store: &'static ResponseCacheStore,
     lock: ArcSwap<LockCell>,
     pub(crate) predictor: &'static (dyn CacheablePredictor + Sync),
+    /// Whether the last published generation had a route that uses the store;
+    /// a store that goes from used to unused is flushed once.
+    used: AtomicBool,
 }
 
 static RUNTIME: OnceLock<CacheRuntime> = OnceLock::new();
@@ -63,7 +67,11 @@ pub(crate) fn runtime() -> Option<&'static CacheRuntime> {
 /// runtime keeps its limits: they change when a generation is published
 /// (`CacheRuntime::apply`), never while one is only being prepared.
 pub(crate) fn runtime_for(config: &CompiledCacheStore) -> &'static CacheRuntime {
-    RUNTIME.get_or_init(|| {
+    RUNTIME.get_or_init(|| CacheRuntime::new(config))
+}
+
+impl CacheRuntime {
+    fn new(config: &CompiledCacheStore) -> Self {
         let store: &'static ResponseCacheStore =
             Box::leak(Box::new(ResponseCacheStore::new(limits_of(config))));
         let slots = config.max_entries.min(65_536) as usize;
@@ -72,15 +80,21 @@ pub(crate) fn runtime_for(config: &CompiledCacheStore) -> &'static CacheRuntime 
                 (slots / PREDICTOR_SHARDS).max(1),
                 Some(|reason: &'static str| !NotStored::stable_name(reason)),
             )));
-        CacheRuntime {
+        Self {
             store,
             lock: ArcSwap::new(lock_cell(config.fill_timeout_ms)),
             predictor,
+            used: AtomicBool::new(false),
         }
-    })
-}
+    }
 
-impl CacheRuntime {
+    /// A runtime of its own, so a test does not share the process-wide store
+    /// with the tests that run beside it.
+    #[cfg(test)]
+    pub(crate) fn leaked(config: &CompiledCacheStore) -> &'static CacheRuntime {
+        Box::leak(Box::new(Self::new(config)))
+    }
+
     /// Makes `config` the live setting: limits at once, and a new lock object
     /// when the fill timeout changed (the old one stays reachable only by the
     /// requests that already hold it).
@@ -136,7 +150,14 @@ pub(crate) fn prepare_routes(
     let Some(store_config) = config.cache_store.as_ref() else {
         return config.routes.iter().map(|_| None).collect();
     };
-    let runtime = runtime_for(store_config);
+    prepare_routes_in(runtime_for(store_config), config, previous)
+}
+
+fn prepare_routes_in(
+    runtime: &'static CacheRuntime,
+    config: &CompiledConfig,
+    previous: Option<&[Option<RouteCache>]>,
+) -> Vec<Option<RouteCache>> {
     config
         .routes
         .iter()
@@ -169,22 +190,35 @@ pub(crate) fn prepare_routes(
 }
 
 /// Applies the settings of a generation that is being published: the store's
-/// limits, each route's share, and the flush of a store no route uses.
+/// limits, each route's share, and the flush of a store that no route uses
+/// any more.
 pub(crate) fn publish(config: &CompiledConfig, routes: &[Option<RouteCache>]) {
-    let used = routes.iter().any(Option::is_some);
-    match (config.cache_store.as_ref(), runtime()) {
-        (Some(store_config), Some(runtime)) if used => {
+    publish_in(runtime(), config, routes);
+}
+
+fn publish_in(
+    runtime: Option<&'static CacheRuntime>,
+    config: &CompiledConfig,
+    routes: &[Option<RouteCache>],
+) {
+    let Some(runtime) = runtime else {
+        return;
+    };
+    match config.cache_store.as_ref() {
+        Some(store_config) if routes.iter().any(Option::is_some) => {
             runtime.apply(store_config);
             for cache in routes.iter().flatten() {
                 cache.handle.state.set_max_bytes(cache.policy.max_bytes);
             }
+            runtime.used.store(true, Ordering::Release);
         }
-        (_, Some(runtime)) => {
-            // Removing the store or the last policy empties it; it stays
-            // allocated and dormant.
-            runtime.store.flush_all();
+        _ => {
+            // Removing the store or the last policy empties it, once; it
+            // stays allocated and dormant.
+            if runtime.used.swap(false, Ordering::AcqRel) {
+                runtime.store.flush_all();
+            }
         }
-        _ => {}
     }
 }
 
@@ -632,18 +666,36 @@ mod tests {
         ));
     }
 
+    /// A runtime that only this test uses, built from the store settings of
+    /// `config`.
+    fn private_runtime(config: &CompiledConfig) -> &'static CacheRuntime {
+        CacheRuntime::leaked(config.cache_store.as_ref().unwrap())
+    }
+
+    fn without_policies() -> CompiledConfig {
+        let mut bare = base();
+        bare["spec"]["policies"] = json!([]);
+        bare["spec"]["routes"][0]["policy_ids"] = json!([]);
+        compile(&bare)
+    }
+
     #[test]
     fn the_last_holder_of_a_route_retires_it_and_asks_for_a_sweep() {
         let config = compile(&base());
-        let routes = prepare_routes(&config, None);
+        let runtime = private_runtime(&config);
+        let routes = prepare_routes_in(runtime, &config, None);
         let state = Arc::clone(&routes[0].as_ref().unwrap().handle.state);
         assert!(!state.is_retired());
-        let carried = prepare_routes(&config, Some(&routes));
+        let carried = prepare_routes_in(runtime, &config, Some(&routes));
         drop(routes);
         assert!(!state.is_retired(), "the next generation still holds it");
+        assert!(
+            !runtime.store.sweep_pending(),
+            "nothing has asked for a sweep yet"
+        );
         drop(carried);
         assert!(state.is_retired());
-        assert!(runtime().unwrap().store.sweep_pending());
+        assert!(runtime.store.sweep_pending());
     }
 
     #[test]
@@ -661,19 +713,102 @@ mod tests {
         let mut doc = base();
         doc["spec"]["response_cache_store"] = json!({"max_entries": 777, "fill_timeout_ms": 1234});
         let config = compile(&doc);
-        let routes = prepare_routes(&config, None);
-        publish(&config, &routes);
-        let runtime = runtime().unwrap();
+        let runtime = private_runtime(&config);
+        let routes = prepare_routes_in(runtime, &config, None);
+        publish_in(Some(runtime), &config, &routes);
         assert_eq!(runtime.store.limits().max_entries, 777);
         assert_eq!(runtime.lock().1, Duration::from_millis(1234));
 
-        let mut bare = base();
-        bare["spec"]["policies"] = json!([]);
-        bare["spec"]["routes"][0]["policy_ids"] = json!([]);
-        let bare_config = compile(&bare);
-        let bare_routes = prepare_routes(&bare_config, Some(&routes));
+        let bare_config = without_policies();
+        let bare_routes = prepare_routes_in(runtime, &bare_config, Some(&routes));
         let epoch = runtime.store.store_epoch();
-        publish(&bare_config, &bare_routes);
+        publish_in(Some(runtime), &bare_config, &bare_routes);
         assert_ne!(runtime.store.store_epoch(), epoch, "the store is flushed");
+    }
+
+    #[test]
+    fn a_store_is_flushed_once_when_it_goes_from_used_to_unused() {
+        let config = compile(&base());
+        let runtime = private_runtime(&config);
+        let bare_config = without_policies();
+        let bare = prepare_routes_in(runtime, &bare_config, None);
+
+        // A store nothing has used has nothing to flush.
+        let epoch = runtime.store.store_epoch();
+        publish_in(Some(runtime), &bare_config, &bare);
+        publish_in(Some(runtime), &bare_config, &bare);
+        assert_eq!(runtime.store.store_epoch(), epoch);
+
+        let routes = prepare_routes_in(runtime, &config, None);
+        publish_in(Some(runtime), &config, &routes);
+        assert_eq!(
+            runtime.store.store_epoch(),
+            epoch,
+            "using it flushes nothing"
+        );
+
+        publish_in(Some(runtime), &bare_config, &bare);
+        let flushed = runtime.store.store_epoch();
+        assert_ne!(flushed, epoch, "the last use ending flushes");
+
+        publish_in(Some(runtime), &bare_config, &bare);
+        publish_in(Some(runtime), &bare_config, &bare);
+        assert_eq!(
+            runtime.store.store_epoch(),
+            flushed,
+            "a cache-less publish after a cache-less one does not flush again"
+        );
+
+        publish_in(Some(runtime), &config, &routes);
+        publish_in(Some(runtime), &bare_config, &bare);
+        assert_ne!(
+            runtime.store.store_epoch(),
+            flushed,
+            "using the store again and stopping flushes again"
+        );
+    }
+
+    #[test]
+    fn publishing_without_a_runtime_does_nothing() {
+        let config = compile(&base());
+        let routes = prepare_routes_in(private_runtime(&config), &config, None);
+        publish_in(None, &config, &routes);
+    }
+
+    #[test]
+    fn publishing_applies_the_share_of_a_route_that_is_carried_over() {
+        let with_share = |share: Option<u64>| {
+            let mut doc = base();
+            match share {
+                Some(bytes) => doc["spec"]["policies"][0]["max_bytes"] = json!(bytes),
+                None => {
+                    doc["spec"]["policies"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("max_bytes");
+                }
+            }
+            compile(&doc)
+        };
+        let first_config = with_share(Some(8_000_000));
+        let runtime = private_runtime(&first_config);
+        let first = prepare_routes_in(runtime, &first_config, None);
+        publish_in(Some(runtime), &first_config, &first);
+        let state = Arc::clone(&first[0].as_ref().unwrap().handle.state);
+        assert_eq!(state.max_bytes(), Some(8_000_000));
+
+        let second_config = with_share(Some(5_000_000));
+        let second = prepare_routes_in(runtime, &second_config, Some(&first));
+        assert!(
+            Arc::ptr_eq(&second[0].as_ref().unwrap().handle.state, &state),
+            "the share is outside the fingerprint, so the state is carried over"
+        );
+        publish_in(Some(runtime), &second_config, &second);
+        assert_eq!(state.max_bytes(), Some(5_000_000));
+
+        let third_config = with_share(None);
+        let third = prepare_routes_in(runtime, &third_config, Some(&second));
+        publish_in(Some(runtime), &third_config, &third);
+        assert_eq!(state.max_bytes(), None, "removing the share lifts it");
     }
 }
