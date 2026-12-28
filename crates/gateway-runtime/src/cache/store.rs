@@ -1411,7 +1411,7 @@ mod tests {
         );
     }
 
-    // ---- accounting against the real heap (design criterion A9) ------------
+    // ---- accounting against the real heap ---------------------------------
 
     /// Counts the live heap bytes of the calling thread, so tests running side
     /// by side do not see each other's allocations. The accounting tests fill
