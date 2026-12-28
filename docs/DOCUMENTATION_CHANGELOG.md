@@ -1,5 +1,13 @@
 # Changelog dokumentasi
 
+## E2b1 — identity JWT dan otorisasi
+
+- Policy `jwt` mendapat blok `identity`, `allow_any_authenticated` dan `forward_credential`; policy baru `authorization` (`require` dan `deny`, 403 `forbidden`); kunci rate limit `consumer`; header `x-zaaf-auth*` dari klien selalu dibuang dan `identity.forward` mengisinya dari identity yang sudah diverifikasi. Console menampilkan policy `authorization` hanya-baca dan menjaga blok `identity`, `allow_any_authenticated` dan `forward_credential` tetap utuh saat policy `jwt` diedit.
+- Perubahan perilaku untuk dokumen yang sudah ada: `auth_method`, `consumer_id` dan `jwt_policy` kini tercatat di access log untuk setiap request yang diautentikasi policy `jwt`, dengan atau tanpa blok `identity`, termasuk pada 403 dan pada 429 (sebelumnya 429 tidak membawa field itu); `consumer_id` adalah data pribadi bila subjek berupa orang (retensi log tugas operator); field log baru `auth_reason`; label `reason` pada `gatewayd_auth_rejections_total` mendapat nilai `identity`; id consumer boleh diawali angka; peringatan `AUTHORIZATION_NOT_BOUND` pada setiap start dan pada `gatewayd check`.
+- Catatan rilis `docs/releases/v0.3.0.md` dibuka sebagai draf (bagian E2b1). Catatan v0.2.0 yang sudah final tidak diubah.
+- `examples/standalone/gateway-demo.json` kini menghasilkan 11 peringatan `AUTHORIZATION_NOT_BOUND` pada `gatewayd check` (valid, exit code 0); penjelasannya ada di README contoh standalone.
+- Diselaraskan: OPERATIONS (bagian "Identity and authorization (E2b1)", kolom log, metrik), README, ACCEPTANCE_MATRIX (FR-33), IMPLEMENTATION_PLAN dan README contoh standalone.
+
 ## Rilis v0.2.0 — 28 Desember 2026
 
 - Catatan rilis `docs/releases/v0.2.0.md` ditulis final (judul `# ZAAF Gracia v0.2.0`, tanpa teks draf): isi rilis (M2: C1, C2, C3a, C3b, C4a sampai C4d, U3m-a sampai U3m-c, E2a, ditambah E3, E1a dan E1b), instalasi, upgrade dari v0.1.0, perubahan perilaku, batas yang diketahui dan tabel bukti. Pernyataan jumlah kapabilitas dikoreksi menurut kode (`apps/gatewayd/src/serve.rs`): 19 nama pada node standalone (v0.1.0: 11) dan 20 pada node managed, yang menambah `secret_bundle`.
