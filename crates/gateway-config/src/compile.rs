@@ -19,16 +19,53 @@ use crate::response_cache::{
     self, CompiledCache, CompiledCacheStore, compile_policy, compile_store,
 };
 
+/// Where a configuration document comes from. It decides which rules the
+/// document must satisfy: only the Kubernetes source may send an empty route
+/// and backend table, because a Gateway without routes is a valid state there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ConfigSource {
+    /// A file read by `gatewayd serve --config`.
+    #[default]
+    Standalone,
+    /// A snapshot from the control plane through a managed node.
+    Managed,
+    /// A snapshot from the Kubernetes controller through a managed node.
+    Kubernetes,
+}
+
 /// Inputs that change how a configuration compiles. Standalone file mode is
-/// the only context in V2; managed and Kubernetes contexts come later.
+/// the default; managed and Kubernetes contexts name the source of a snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct CompileContext {
-    _private: (),
+    source: ConfigSource,
 }
 
 impl CompileContext {
     pub fn standalone() -> Self {
         Self::default()
+    }
+
+    pub fn managed() -> Self {
+        Self {
+            source: ConfigSource::Managed,
+        }
+    }
+
+    pub fn kubernetes() -> Self {
+        Self {
+            source: ConfigSource::Kubernetes,
+        }
+    }
+
+    pub fn source(&self) -> ConfigSource {
+        self.source
+    }
+
+    /// Whether `spec.routes` and `spec.backends` may be empty. Only the
+    /// Kubernetes source may send an empty table: a Gateway whose routes are
+    /// not attached yet is served as listeners that answer 404.
+    pub fn allows_empty_tables(&self) -> bool {
+        self.source == ConfigSource::Kubernetes
     }
 }
 

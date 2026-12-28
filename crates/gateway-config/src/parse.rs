@@ -1,3 +1,4 @@
+use crate::compile::CompileContext;
 use crate::duplicate::find_duplicate_key;
 use crate::error::{ConfigError, Problem, codes, escape_token, pointer_from_path, split_nested};
 use crate::model::NativeConfig;
@@ -9,6 +10,15 @@ use crate::structure;
 /// required fields, wrong types and values outside the schema constraints.
 /// Does no I/O and never reads secret material.
 pub fn parse_config(bytes: &[u8]) -> Result<NativeConfig, ConfigError> {
+    parse_config_in(bytes, &CompileContext::standalone())
+}
+
+/// `parse_config` for a document from the given source: the context decides
+/// whether the route and backend tables may be empty.
+pub fn parse_config_in(
+    bytes: &[u8],
+    context: &CompileContext,
+) -> Result<NativeConfig, ConfigError> {
     match find_duplicate_key(bytes) {
         Err(error) => {
             return Err(ConfigError::single(Problem::new(
@@ -34,7 +44,7 @@ pub fn parse_config(bytes: &[u8]) -> Result<NativeConfig, ConfigError> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
     let config: NativeConfig =
         serde_path_to_error::deserialize(&mut de).map_err(|e| ConfigError::single(classify(&e)))?;
-    ConfigError::from_problems(structure::check(&config))?;
+    ConfigError::from_problems(structure::check(&config, context.allows_empty_tables()))?;
     Ok(config)
 }
 

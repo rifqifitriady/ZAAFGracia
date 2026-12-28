@@ -25,8 +25,8 @@ pub use cidr::{Cidr, CidrSet};
 pub use compile::{
     CompileContext, CompiledActiveHealth, CompiledBackend, CompiledBackendRef, CompiledBackendTls,
     CompiledClientIp, CompiledConfig, CompiledEndpoint, CompiledHealth, CompiledIpAccess,
-    CompiledListener, CompiledMatch, CompiledPassiveHealth, CompiledRoute, JwksUrl, PathRule,
-    compile_config, parse_jwks_url,
+    CompiledListener, CompiledMatch, CompiledPassiveHealth, CompiledRoute, ConfigSource, JwksUrl,
+    PathRule, compile_config, parse_jwks_url,
 };
 pub use cors::{
     AllowedOrigins, CompiledCors, Preflight, PreflightDecision, PreflightDenial, normalise_origin,
@@ -39,7 +39,7 @@ pub use filters::{
     Operations,
 };
 pub use model::*;
-pub use parse::parse_config;
+pub use parse::{parse_config, parse_config_in};
 pub use path::has_dot_segment;
 pub use protected::{
     PROTECTED_REQUEST_HEADERS, PROTECTED_RESPONSE_HEADERS, is_protected_request_header,
