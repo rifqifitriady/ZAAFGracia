@@ -2,6 +2,7 @@
 //! capability gate for `serve`, and the Pingora request path.
 
 mod access_log;
+mod cache;
 mod capability;
 mod cert_cell;
 mod client_ip;
@@ -30,6 +31,10 @@ mod tls;
 mod weighted;
 
 pub use access_log::{ACCESS_LOG_THREAD, AccessLog};
+pub use cache::admin::{
+    CacheExplain, CacheStatus, FlushOutcome, RouteStatus, cache_maintenance, cache_status,
+    explain_cache, flush_cache, register_cache_metrics,
+};
 pub use capability::{
     CAPABILITY_UNAVAILABLE, METRICS_EXPOSED, Mode, NOT_ENFORCED, PLUGIN_PAYLOAD_RISK,
     PLUGIN_SERVER_CAPACITY, TLS_KEY_FILE_IN_MANAGED_MODE, admin_warnings, managed_warnings,

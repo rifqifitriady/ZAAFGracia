@@ -23,6 +23,8 @@ export function blankPolicy(kind: PolicyKind): Policy {
       return { id: '', kind: 'ip_access', allow: [], deny: [] };
     case 'cors':
       return { id: '', kind: 'cors', allow_origins: [], allow_methods: ['GET'] };
+    case 'response_cache':
+      return { id: '', kind: 'response_cache' };
   }
 }
 
@@ -32,6 +34,7 @@ export const NUMERIC_FIELDS = {
   jwt: ['refresh_seconds', 'max_stale_seconds', 'clock_skew_seconds'] as const satisfies (keyof JwtPolicy)[],
   ip_access: [] as const satisfies (keyof IpAccessPolicy)[],
   cors: ['max_age_seconds'] as const satisfies (keyof CorsPolicy)[],
+  response_cache: [] as const,
 };
 
 /** Integer fields that may be left empty: empty text means the key is absent. */
@@ -54,6 +57,9 @@ const BOOLEAN_FIELDS = new Set<string>(['allow_credentials']);
 export type PolicyForm = Record<string, string>;
 
 export function toForm(policy: Policy): PolicyForm {
+  // The cache policy has nested and list fields the form cannot show; only the id is edited and
+  // `fromForm` keeps every other field of the original untouched.
+  if (policy.kind === 'response_cache') return { id: policy.id };
   return Object.fromEntries(
     Object.entries(policy).map(([k, v]) => [k, Array.isArray(v) ? v.join(METHOD_FIELDS.has(k) ? ',' : '\n') : String(v)]),
   );

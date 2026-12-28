@@ -264,6 +264,7 @@ pub fn spawn_janitor(
                         telemetry.generations_dropped(&routes, &backends)
                     });
                 }
+                guarded("cache_maintenance", crate::cache::admin::cache_maintenance);
                 guarded("retained_generations", || {
                     telemetry.retained_generations(tracker.retained().len() as u64)
                 });
@@ -281,5 +282,40 @@ pub(crate) fn guarded(hook: &'static str, call: impl FnOnce()) {
             "telemetry_hook_panicked",
             json!({ "hook": hook }),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::cache::admin::fixtures::{SHARED_STORE, config, fill_many};
+    use crate::cache::route::runtime;
+    use crate::events::NoTelemetry;
+
+    #[tokio::test]
+    async fn the_janitor_sweeps_what_a_flush_made_unreachable() {
+        let _shared = SHARED_STORE.lock().await;
+        let snapshot = Snapshot::prepare(
+            config(|doc| doc["spec"]["routes"][0]["id"] = json!("janitor-route")),
+            1,
+        )
+        .unwrap();
+        let store = runtime().expect("the snapshot created the cache").store;
+        let route = Arc::clone(&snapshot.cache(0).unwrap().handle.state);
+        fill_many(store, &route, 3).await;
+        assert_eq!(route.entries(), 3);
+
+        let tracker = Arc::new(GenerationTracker::new(Generation::new(snapshot)));
+        spawn_janitor(tracker, Arc::new(NoTelemetry)).unwrap();
+        store.flush_route(&route);
+
+        let deadline = Instant::now() + 20 * JANITOR_TICK;
+        while route.entries() > 0 {
+            assert!(Instant::now() < deadline, "the janitor did not sweep");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(route.bytes(), 0);
     }
 }

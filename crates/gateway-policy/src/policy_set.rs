@@ -127,7 +127,7 @@ fn build_state(policy: &Policy) -> Option<PolicyState> {
             key: limit.key,
             limiter: RateLimiter::new(limit.rate_per_second, limit.burst),
         },
-        Policy::IpAccess(_) | Policy::Cors(_) => PolicyState::Native,
+        Policy::IpAccess(_) | Policy::Cors(_) | Policy::ResponseCache(_) => PolicyState::Native,
     })
 }
 
@@ -167,7 +167,7 @@ impl PolicySet {
                 let kind = match policy {
                     Policy::Jwt(_) => Some("jwks"),
                     Policy::LocalRateLimit(_) => Some("rate_limit"),
-                    Policy::IpAccess(_) | Policy::Cors(_) => None,
+                    Policy::IpAccess(_) | Policy::Cors(_) | Policy::ResponseCache(_) => None,
                 };
                 if let Some(kind) = kind {
                     resets.push(StateReset {

@@ -78,6 +78,18 @@ pub fn access_line(level: LogLevel, obs: &Observation<'_>) -> Option<Value> {
     if let Some(cors) = obs.cors {
         map.insert("cors".into(), Value::from(cors.as_str()));
     }
+    if let Some(cache) = obs.cache {
+        map.insert("cache".into(), Value::from(cache.result));
+        if let Some(reason) = cache.reason {
+            map.insert("cache_reason".into(), Value::from(reason));
+        }
+        if let Some(age) = cache.age_seconds {
+            map.insert("cache_age_seconds".into(), Value::from(age));
+        }
+        if let Some(wait) = cache.wait {
+            map.insert("cache_wait_ms".into(), Value::from(ms(wait)));
+        }
+    }
     if let Some(id) = obs.plugin_id {
         map.insert("plugin_id".into(), Value::from(id));
     }
@@ -113,7 +125,9 @@ pub fn access_line(level: LogLevel, obs: &Observation<'_>) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observation::{PluginError, PluginOutcome, PythonCall, RewriteObservation};
+    use crate::observation::{
+        CacheObservation, PluginError, PluginOutcome, PythonCall, RewriteObservation,
+    };
 
     fn obs(status: Option<u16>, error: Option<&'static str>) -> Observation<'static> {
         Observation {
@@ -181,6 +195,45 @@ mod tests {
         let line = access_line(LogLevel::Info, &retried).unwrap();
         assert_eq!(line["retried"], true);
         assert_eq!(line["schema"], 1);
+    }
+
+    #[test]
+    fn cache_fields_are_written_only_when_the_route_has_a_cache() {
+        let plain = access_line(LogLevel::Info, &obs(Some(200), None)).unwrap();
+        for field in [
+            "cache",
+            "cache_reason",
+            "cache_age_seconds",
+            "cache_wait_ms",
+        ] {
+            assert!(plain.get(field).is_none(), "{field}");
+        }
+        let hit = Observation {
+            cache: Some(CacheObservation {
+                result: "hit",
+                reason: None,
+                age_seconds: Some(7),
+                wait: Some(std::time::Duration::from_millis(12)),
+            }),
+            ..obs(Some(200), None)
+        };
+        let line = access_line(LogLevel::Info, &hit).unwrap();
+        assert_eq!(line["cache"], "hit");
+        assert_eq!(line["cache_age_seconds"], 7);
+        assert_eq!(line["cache_wait_ms"], 12.0);
+        assert!(line.get("cache_reason").is_none());
+        let bypass = Observation {
+            cache: Some(CacheObservation {
+                result: "bypass",
+                reason: Some("authorization"),
+                age_seconds: None,
+                wait: None,
+            }),
+            ..obs(Some(200), None)
+        };
+        let line = access_line(LogLevel::Info, &bypass).unwrap();
+        assert_eq!(line["cache"], "bypass");
+        assert_eq!(line["cache_reason"], "authorization");
     }
 
     #[test]

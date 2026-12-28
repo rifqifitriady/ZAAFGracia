@@ -64,6 +64,22 @@ pub struct Observation<'a> {
     pub retried: bool,
     /// Set when the matched route has a `url_rewrite` filter (E1b).
     pub rewrite: Option<RewriteObservation<'a>>,
+    /// What the response cache did; `None` on a route that binds no
+    /// `response_cache` policy (E4).
+    pub cache: Option<CacheObservation>,
+}
+
+/// The cache's part of a request. `result` is `hit`, `miss`, `expired`,
+/// `revalidated` or `bypass`; `reason` is a closed name of the design
+/// (sections 7.1, 7.2 and 10.1), never derived from request data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheObservation {
+    pub result: &'static str,
+    pub reason: Option<&'static str>,
+    /// The `Age` of a hit.
+    pub age_seconds: Option<u64>,
+    /// How long the request waited behind another fill.
+    pub wait: Option<Duration>,
 }
 
 /// What a `url_rewrite` did to this request: raw paths without the query,

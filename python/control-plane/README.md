@@ -358,7 +358,10 @@ you do that, restrict the port as described under [Exposing the distributor](#ex
     [Set policy](#set-policy));
   - `python_plugins` when a plugin has `kind: "python"` or the document has a `plugin_servers`
     list (even an empty one). `gatewayd` lists it since C4b; a node that does not (an older one) is
-    shown `incompatible` with such a document.
+    shown `incompatible` with such a document;
+  - `response_cache` when the document has a `response_cache_store` object or a policy of kind
+    `response_cache`. `gatewayd` lists it since E4a; an older node is shown `incompatible` with such a
+    document instead of being sent one it would refuse at parse time.
   - `secret_bundle` when a listener that is HTTPS names its certificate or key by secret reference
     (`tls.certificate_ref`, `tls.private_key_ref`). Only a managed `gatewayd` lists it; a standalone
     one refuses such a document with `CAPABILITY_UNAVAILABLE`.
