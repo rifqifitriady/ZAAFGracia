@@ -31,8 +31,8 @@ const POINTER: &str = "/spec/admin/socket_path";
 pub const MAX_HEAD_BYTES: usize = 8 * 1024;
 /// Largest body `POST /v1/cache/flush` accepts.
 pub const MAX_FLUSH_BODY_BYTES: usize = 256;
-/// Read and write timeout per connection; the whole request head must arrive
-/// within it.
+/// Read and write timeout per connection; the whole request, head and the
+/// body of a flush, must arrive within it.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Connections served at once; more get 503 `busy`.
 pub const MAX_CONNECTIONS: usize = 8;
@@ -251,8 +251,13 @@ struct Request {
 }
 
 enum Head {
-    /// The request, the length of the head and the declared body length.
-    Complete(Request, usize, usize),
+    /// The request, the length of its head and the length of its body as
+    /// declared (the body itself is read afterwards).
+    Complete {
+        request: Request,
+        head_len: usize,
+        body_len: usize,
+    },
     Partial,
     Reject(u16, &'static str),
 }
@@ -263,44 +268,67 @@ fn parse_head(bytes: &[u8]) -> Head {
     match request.parse(bytes) {
         Ok(httparse::Status::Complete(head_len)) => {
             let path = request.path.unwrap_or("");
-            let mut declared = 0usize;
-            for header in request.headers.iter() {
-                if header.name.eq_ignore_ascii_case("transfer-encoding") {
-                    return Head::Reject(400, "body_not_allowed");
-                }
-                if header.name.eq_ignore_ascii_case("content-length") && header.value != b"0" {
-                    // Only the flush endpoint takes a body, and a small one.
-                    if path != "/v1/cache/flush" {
-                        return Head::Reject(400, "body_not_allowed");
-                    }
-                    let parsed = std::str::from_utf8(header.value)
+            if request
+                .headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("transfer-encoding"))
+            {
+                return Head::Reject(400, "body_not_allowed");
+            }
+            // One length: every Content-Length header must be a run of digits
+            // and they must all agree.
+            let mut declared: Option<usize> = None;
+            for header in request
+                .headers
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case("content-length"))
+            {
+                let length = (!header.value.is_empty()
+                    && header.value.iter().all(u8::is_ascii_digit))
+                .then(|| {
+                    std::str::from_utf8(header.value)
+                        .ok()?
+                        .parse::<usize>()
                         .ok()
-                        .and_then(|v| v.trim().parse::<usize>().ok());
-                    match parsed {
-                        Some(n) if n <= MAX_FLUSH_BODY_BYTES => declared = n,
-                        Some(_) => return Head::Reject(413, "body_too_large"),
-                        None => return Head::Reject(400, "bad_request"),
+                })
+                .flatten();
+                match (length, declared) {
+                    (None, _) => return Head::Reject(400, "bad_request"),
+                    (Some(n), Some(previous)) if n != previous => {
+                        return Head::Reject(400, "bad_request");
                     }
+                    (Some(n), _) => declared = Some(n),
                 }
             }
-            Head::Complete(
-                Request {
+            let body_len = declared.unwrap_or(0);
+            if body_len > 0 {
+                // Only the flush endpoint takes a body, and a small one.
+                if path != "/v1/cache/flush" {
+                    return Head::Reject(400, "body_not_allowed");
+                }
+                if body_len > MAX_FLUSH_BODY_BYTES {
+                    return Head::Reject(413, "body_too_large");
+                }
+            }
+            Head::Complete {
+                request: Request {
                     method: request.method.unwrap_or("").to_string(),
                     path: path.to_string(),
                     body: Vec::new(),
                 },
                 head_len,
-                declared,
-            )
+                body_len,
+            }
         }
         Ok(httparse::Status::Partial) => Head::Partial,
         Err(_) => Head::Reject(400, "bad_request"),
     }
 }
 
-/// Reads one request head, which must be complete within `IO_TIMEOUT` of
-/// `started` (a client that trickles bytes does not extend it). `None` when
-/// the client went away or ran out of time.
+/// Reads one request: the head, then the body it declares (only a flush has
+/// one). All of it must arrive within `IO_TIMEOUT` of `started`; a client that
+/// trickles bytes does not extend it. `None` when the client went away, closed
+/// early or ran out of time.
 fn read_head(stream: &mut UnixStream, started: Instant) -> Option<Result<Request, Response>> {
     let mut buffer = vec![0u8; MAX_HEAD_BYTES];
     let mut length = 0;
@@ -323,11 +351,15 @@ fn read_head(stream: &mut UnixStream, started: Instant) -> Option<Result<Request
         }
         length += read;
         match parse_head(&buffer[..length]) {
-            Head::Complete(mut request, head_len, declared) => {
+            Head::Complete {
+                mut request,
+                head_len,
+                body_len,
+            } => {
                 // The body, if any, may have arrived with the head; read the
                 // rest within the same overall time.
                 let mut body = buffer[head_len..length].to_vec();
-                while body.len() < declared {
+                while body.len() < body_len {
                     let remaining = IO_TIMEOUT.checked_sub(started.elapsed())?;
                     stream
                         .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
@@ -339,7 +371,7 @@ fn read_head(stream: &mut UnixStream, started: Instant) -> Option<Result<Request
                     }
                     body.extend_from_slice(&chunk[..read]);
                 }
-                body.truncate(declared);
+                body.truncate(body_len);
                 request.body = body;
                 return Some(Ok(request));
             }
@@ -417,7 +449,8 @@ fn route(request: &Request, state: &AdminState) -> Response {
             }
             "/v1/status" => Response::json(200, status(state)),
             "/v1/cache/flush" => cache_flush(request, state),
-            _ => reload(state),
+            "/v1/reload" => reload(state),
+            _ => problem(404, "not_found", "no such admin endpoint", &[]),
         },
     }
 }
@@ -558,7 +591,11 @@ fn python_plugins_json(servers: &[ServerStatus]) -> Vec<Value> {
 }
 
 /// `POST /v1/cache/flush` with `{}` or `{"route_id": "..."}`. It changes no
-/// configuration, so it is allowed on a managed node.
+/// configuration, so it is allowed on a managed node. Every flush that takes
+/// effect writes one `cache_flushed` event, a flush of nothing included; an
+/// unknown route changes nothing and writes none. Before the first snapshot
+/// (a managed node that has not received one) there is nothing to flush and
+/// the answer is 503 `not_ready`, as for a reload.
 fn cache_flush(request: &Request, state: &AdminState) -> Response {
     let Some(reloader) = state.reloader.get() else {
         return problem(503, "not_ready", "the gateway is still starting", &[]);
@@ -587,33 +624,32 @@ fn cache_flush(request: &Request, state: &AdminState) -> Response {
         }
     };
     let snapshot = reloader.tracker().active_snapshot();
-    match flush_cache(&snapshot, route_id.as_deref()) {
-        FlushOutcome::UnknownRoute => problem(
-            404,
-            "unknown_route",
-            "no route of the active configuration uses the response cache under this id",
-            &[],
-        ),
-        FlushOutcome::NoCache => Response::json(
-            200,
-            json!({ "flushed_entries": 0, "flushed_bytes": 0, "route_id": null }),
-        ),
-        FlushOutcome::Flushed { entries, bytes } => {
-            emit_lifecycle(
-                "cache_flushed",
-                json!({
-                    "scope": if route_id.is_some() { "route" } else { "store" },
-                    "route_id": route_id,
-                    "entries": entries,
-                    "bytes": bytes,
-                }),
+    let (entries, bytes) = match flush_cache(&snapshot, route_id.as_deref()) {
+        FlushOutcome::UnknownRoute => {
+            return problem(
+                404,
+                "unknown_route",
+                "no route of the active configuration uses the response cache under this id",
+                &[],
             );
-            Response::json(
-                200,
-                json!({ "flushed_entries": entries, "flushed_bytes": bytes, "route_id": route_id }),
-            )
         }
-    }
+        // Nothing caches: a flush that removed nothing, still on record.
+        FlushOutcome::NoCache => (0, 0),
+        FlushOutcome::Flushed { entries, bytes } => (entries, bytes),
+    };
+    emit_lifecycle(
+        "cache_flushed",
+        json!({
+            "scope": if route_id.is_some() { "route" } else { "store" },
+            "route_id": route_id,
+            "entries": entries,
+            "bytes": bytes,
+        }),
+    );
+    Response::json(
+        200,
+        json!({ "flushed_entries": entries, "flushed_bytes": bytes, "route_id": route_id }),
+    )
 }
 
 fn reload(state: &AdminState) -> Response {
@@ -811,7 +847,7 @@ mod tests {
     fn parses_heads_and_rejects_bodies_oversize_heads_and_garbage() {
         let parse = |bytes: &[u8]| parse_head(bytes);
         assert!(
-            matches!(parse(b"GET /health/live HTTP/1.1\r\n\r\n"), Head::Complete(r, _, 0) if r.method == "GET" && r.path == "/health/live")
+            matches!(parse(b"GET /health/live HTTP/1.1\r\n\r\n"), Head::Complete { request: r, body_len: 0, .. } if r.method == "GET" && r.path == "/health/live")
         );
         assert!(matches!(parse(b"GET /health/li"), Head::Partial));
         assert!(matches!(
@@ -820,11 +856,11 @@ mod tests {
         ));
         assert!(matches!(
             parse(b"POST /v1/reload HTTP/1.1\r\nContent-Length: 0\r\n\r\n"),
-            Head::Complete(..)
+            Head::Complete { .. }
         ));
         assert!(matches!(
             parse(b"POST /v1/cache/flush HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}"),
-            Head::Complete(_, _, 2)
+            Head::Complete { body_len: 2, .. }
         ));
         assert!(matches!(
             parse(b"POST /v1/cache/flush HTTP/1.1\r\ncontent-length: 257\r\n\r\n"),
@@ -837,6 +873,65 @@ mod tests {
         assert!(matches!(
             parse(b"\x00\x01 nonsense\r\n\r\n"),
             Head::Reject(400, "bad_request")
+        ));
+    }
+
+    #[test]
+    fn content_length_is_one_agreed_run_of_digits() {
+        let flush = |lengths: &[&str]| {
+            let mut raw = b"POST /v1/cache/flush HTTP/1.1\r\n".to_vec();
+            for value in lengths {
+                raw.extend_from_slice(format!("content-length: {value}\r\n").as_bytes());
+            }
+            raw.extend_from_slice(b"\r\n");
+            parse_head(&raw)
+        };
+        // The same value twice is one value.
+        assert!(matches!(
+            flush(&["2", "2"]),
+            Head::Complete { body_len: 2, .. }
+        ));
+        assert!(matches!(flush(&["00"]), Head::Complete { body_len: 0, .. }));
+        assert!(matches!(
+            flush(&["0", "0"]),
+            Head::Complete { body_len: 0, .. }
+        ));
+        for lengths in [
+            &["2", "5"][..],
+            &["2", "0"][..],
+            &["0", "2"][..],
+            &["+2"][..],
+            &["-1"][..],
+            &["99999999999999999999"][..],
+            &["abc"][..],
+            &[""][..],
+            &["2 2"][..],
+            &["0x2"][..],
+            &["2,2"][..],
+        ] {
+            assert!(
+                matches!(flush(lengths), Head::Reject(400, "bad_request")),
+                "{lengths:?}"
+            );
+        }
+        // Over the limit stays 413 whatever else is wrong with other paths.
+        assert!(matches!(
+            flush(&["257"]),
+            Head::Reject(413, "body_too_large")
+        ));
+        // A zero length is no body on any path; a real one is refused off the flush path.
+        let reload = |value: &str| {
+            parse_head(
+                format!("POST /v1/reload HTTP/1.1\r\ncontent-length: {value}\r\n\r\n").as_bytes(),
+            )
+        };
+        assert!(matches!(reload("00"), Head::Complete { body_len: 0, .. }));
+        assert!(matches!(reload("2"), Head::Reject(400, "body_not_allowed")));
+        assert!(matches!(
+            parse_head(
+                b"POST /v1/reload HTTP/1.1\r\ncontent-length: 0\r\ntransfer-encoding: chunked\r\n\r\n"
+            ),
+            Head::Reject(400, "body_not_allowed")
         ));
     }
 
@@ -1148,6 +1243,46 @@ mod tests {
             (reply.status, reply.body["route_id"].as_str()),
             (200, Some("echo-route"))
         );
+    }
+
+    /// Sends a flush head that declares 25 bytes and only 5 of them; returns
+    /// what the server answered before it closed, and how long that took.
+    fn flush_with_a_short_body(close_early: bool) -> (Vec<u8>, Duration) {
+        let rig = rig_with(CACHING);
+        let mut stream = UnixStream::connect(&rig.socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let started = Instant::now();
+        stream
+            .write_all(
+                b"POST /v1/cache/flush HTTP/1.1\r\nhost: admin\r\ncontent-length: 25\r\n\r\n{\"rou",
+            )
+            .unwrap();
+        if close_early {
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        let took = started.elapsed();
+        // Nothing was flushed and the gateway still answers.
+        assert_eq!(get(&rig.socket, "/v1/status").body["generation"], 1);
+        (reply, took)
+    }
+
+    #[test]
+    fn a_flush_body_shorter_than_declared_ends_the_connection_without_a_reply() {
+        let (reply, took) = flush_with_a_short_body(true);
+        assert!(reply.is_empty(), "{}", String::from_utf8_lossy(&reply));
+        assert!(took < IO_TIMEOUT, "{took:?}");
+    }
+
+    #[test]
+    fn a_flush_body_that_stalls_is_cut_off_at_the_deadline() {
+        let (reply, took) = flush_with_a_short_body(false);
+        assert!(reply.is_empty(), "{}", String::from_utf8_lossy(&reply));
+        assert!(took >= IO_TIMEOUT - Duration::from_millis(500), "{took:?}");
+        assert!(took < IO_TIMEOUT + Duration::from_secs(3), "{took:?}");
     }
 
     #[test]
@@ -1495,6 +1630,13 @@ mod tests {
         let wrong = get(&rig.socket, "/v1/reload");
         assert_eq!(wrong.status, 405);
         assert_eq!(wrong.header("allow"), Some("POST"));
+        // An unknown path is unknown for any method, and never a reload.
+        let unknown = post(&rig.socket, "/v1/nope");
+        assert_eq!(
+            (unknown.status, unknown.body["code"].as_str()),
+            (404, Some("not_found"))
+        );
+        assert_eq!(get(&rig.socket, "/v1/status").body["generation"], 1);
     }
 
     #[test]
