@@ -75,6 +75,11 @@ pub fn access_line(level: LogLevel, obs: &Observation<'_>) -> Option<Value> {
     if let Some(reason) = obs.client_ip_fallback {
         map.insert("client_ip_fallback".into(), Value::from(reason));
     }
+    // Why a JWT was refused with 401: `missing`, `invalid` (it failed validation) or `identity` (it is
+    // genuine, its identity claims cannot be read safely). Only for that outcome.
+    if let Some(crate::observation::PolicyOutcome::AuthRejected { reason }) = obs.policy {
+        map.insert("auth_reason".into(), Value::from(reason));
+    }
     if let Some(cors) = obs.cors {
         map.insert("cors".into(), Value::from(cors.as_str()));
     }
@@ -204,6 +209,35 @@ mod tests {
         assert_eq!(line["client_ip_fallback"], "too_many_hops");
         assert_eq!(line["cors"], "preflight_denied");
         assert_eq!(line["policy"], "ip_denied");
+    }
+
+    #[test]
+    fn a_refused_token_says_why_and_no_other_line_has_the_field() {
+        use crate::observation::PolicyOutcome;
+        for reason in ["missing", "invalid", "identity"] {
+            let refused = Observation {
+                policy: Some(PolicyOutcome::AuthRejected { reason }),
+                ..obs(Some(401), Some("unauthorized"))
+            };
+            let line = access_line(LogLevel::Info, &refused).unwrap();
+            assert_eq!(line["policy"], "auth_rejected");
+            assert_eq!(line["auth_reason"], reason);
+        }
+        for policy in [
+            None,
+            Some(PolicyOutcome::Allowed),
+            Some(PolicyOutcome::RateLimited),
+        ] {
+            let line = access_line(
+                LogLevel::Info,
+                &Observation {
+                    policy,
+                    ..obs(Some(200), None)
+                },
+            )
+            .unwrap();
+            assert!(line.get("auth_reason").is_none());
+        }
     }
 
     #[test]

@@ -226,6 +226,9 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
                     0,
                     30,
                 );
+                if let Some(identity) = &j.identity {
+                    check_jwt_identity(&mut c, &format!("{p}/identity"), identity);
+                }
             }
             Policy::IpAccess(a) => {
                 if a.allow.is_empty() && a.deny.is_empty() {
@@ -444,6 +447,22 @@ fn check_plugin_server(c: &mut Checker, p: &str, server: &PluginServer) {
     c.opt_range(&format!("{p}/peer_uid"), server.peer_uid, 0, 4_294_967_294);
 }
 
+/// `jwt.identity` (E2b1): claim names are visible ASCII without spaces, and
+/// every list is short, so a token cannot make the identity large.
+fn check_jwt_identity(c: &mut Checker, p: &str, identity: &JwtIdentity) {
+    if let Some(names) = &identity.scope_claims {
+        c.claim_names(&format!("{p}/scope_claims"), names, 0, 4, true);
+    }
+    if let Some(path) = &identity.role_claim {
+        // A path may name the same claim at two levels, so it is not unique.
+        c.claim_names(&format!("{p}/role_claim"), path, 1, 4, false);
+    }
+    if let Some(name) = &identity.tenant_claim {
+        c.claim_name(&format!("{p}/tenant_claim"), name);
+    }
+    c.claim_names(&format!("{p}/claims"), &identity.claims, 0, 8, true);
+}
+
 /// `kind: cors` (E1a). Origin grammar and the `*` rules live in `compile.rs`.
 fn check_cors(c: &mut Checker, p: &str, cors: &CorsPolicy) {
     let origins = format!("{p}/allow_origins");
@@ -601,6 +620,11 @@ pub(crate) fn header_name_ok(name: &str) -> bool {
         })
 }
 
+/// `$defs/claimName`: `^[!-~]{1,128}$`.
+pub(crate) fn claim_name_ok(name: &str) -> bool {
+    (1..=128).contains(&name.len()) && name.bytes().all(|b| (b'!'..=b'~').contains(&b))
+}
+
 /// `^/[!-"$-~]{0,255}$` without the length: `/`, then visible ASCII other
 /// than `#`.
 fn probe_path_ok(path: &str) -> bool {
@@ -726,6 +750,35 @@ impl Checker {
             }
         }
         self.unique(pointer, names);
+    }
+
+    /// `$defs/claimName`: `^[!-~]{1,128}$`, visible ASCII without spaces.
+    fn claim_name(&mut self, pointer: &str, name: &str) {
+        if !claim_name_ok(name) {
+            self.problem(
+                pointer,
+                "must be 1 to 128 visible ASCII characters without spaces",
+            );
+        }
+    }
+
+    /// `min` to `max` claim names; `unique` for a list, not for a path.
+    fn claim_names(
+        &mut self,
+        pointer: &str,
+        names: &[String],
+        min: usize,
+        max: usize,
+        unique: bool,
+    ) {
+        self.min_items(pointer, names.len(), min);
+        self.max_items(pointer, names.len(), max);
+        for (j, name) in names.iter().enumerate() {
+            self.claim_name(&format!("{pointer}/{j}"), name);
+        }
+        if unique {
+            self.unique(pointer, names);
+        }
     }
 
     fn header_name(&mut self, pointer: &str, name: &str) {

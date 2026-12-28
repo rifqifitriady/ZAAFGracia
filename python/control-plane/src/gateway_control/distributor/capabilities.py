@@ -19,7 +19,11 @@ NAMES = (
     *ALWAYS, "https_listeners", "upstream_tls", "jwt", "local_rate_limit", "lua_plugins", "upstream_health",
     "client_ip", "ip_access", "cors", "route_filters", "managed_staleness", "python_plugins",
     "secret_bundle",  # Listed by a managed gatewayd only; required when the document references a secret.
+    "jwt_identity",
 )
+
+# The `jwt` policy fields a node without E2b1 rejects at parse time (it denies unknown fields).
+JWT_IDENTITY_FIELDS = ("identity", "allow_any_authenticated", "forward_credential")
 
 
 def _objects(value: Any) -> list[dict[str, Any]]:
@@ -62,10 +66,18 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
         required.append("managed_staleness")
     # C4: Python entries and `plugin_servers` are fields an older node rejects at parse time, even an empty
     # list (as for `filters`), so a list is enough to require the name. Each branch that merges after another
-    # re-appends its name at the end of NAMES, so this stays last before secret_bundle.
+    # appends its name to NAMES and adds one check; the result is put in NAMES order at the end.
     if any(plugin.get("kind") == "python" for plugin in plugins) or isinstance(spec.get("plugin_servers"), list):
         required.append("python_plugins")
-    # A document that references a secret needs the node to take a bundle. Stays last, as `python_plugins` did.
+    # A document that references a secret needs the node to take a bundle.
     if referenced_secret_ids(document):
         required.append("secret_bundle")
-    return required
+    # E2b1: the identity fields of a `jwt` policy are unknown to an older node, which would NACK the document.
+    if any(
+        policy.get("kind") == "jwt" and any(field in policy for field in JWT_IDENTITY_FIELDS)
+        for policy in _objects(spec.get("policies"))
+    ):
+        required.append("jwt_identity")
+    # The names come back in `NAMES` order whatever the order of the checks above, so a branch that adds a
+    # name adds it to `NAMES` and one check, and the result does not depend on which branch merged first.
+    return [name for name in NAMES if name in required]

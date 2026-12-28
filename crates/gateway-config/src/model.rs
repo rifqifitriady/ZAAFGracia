@@ -653,12 +653,59 @@ pub struct JwtPolicy {
     pub refresh_seconds: u64,
     pub max_stale_seconds: u64,
     pub clock_skew_seconds: u64,
+    /// What the validated token tells the gateway about the caller (E2b1).
+    /// Absent: nothing but the subject is read from the claims, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<JwtIdentity>,
+    /// Says that a route may bind this policy without an `authorization`
+    /// policy: any valid token passes (E2b1). Absent or false: `serve` and
+    /// `check` warn about such a route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_any_authenticated: Option<bool>,
+    /// Whether the `Authorization` header (the token) reaches the upstream
+    /// (E2b1, spec 7.5). Absent or true: it does, as before. False: the
+    /// gateway removes it after the identity is taken, before the plugins'
+    /// header changes are applied and before the upstream sees the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_credential: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum JwtAlgorithm {
     RS256,
 }
+
+/// `jwt.identity` (E2b1): where scopes, roles, the tenant and a few claims
+/// come from. Defaults are resolved by the runtime (`DEFAULT_SCOPE_CLAIMS`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JwtIdentity {
+    /// Claims that hold scopes: a space-delimited string or an array of
+    /// strings. Absent: `scope` and `scp`. Empty: no scopes are read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_claims: Option<Vec<String>>,
+    /// Path to an array of role strings, one claim name per level (at most
+    /// four), for example `["realm_access", "roles"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_claim: Option<Vec<String>>,
+    /// The claim that holds the tenant slug. Absent: every caller is in the
+    /// tenant `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_claim: Option<String>,
+    /// Top-level string claims kept for `authorization` rules; nothing else
+    /// of the token is kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<String>,
+    /// Whether the gateway sets identity headers for the upstream. Absent:
+    /// false. Kept as read, so an explicit `false` is written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<bool>,
+}
+
+/// The claims `jwt.identity.scope_claims` reads when it is not set.
+pub const DEFAULT_SCOPE_CLAIMS: [&str; 2] = ["scope", "scp"];
+/// The tenant of a caller whose token carries none.
+pub const DEFAULT_TENANT: &str = "default";
 
 /// `kind: ip_access` (E1a). `structure.rs` requires a non-empty `allow`,
 /// `deny` or both.

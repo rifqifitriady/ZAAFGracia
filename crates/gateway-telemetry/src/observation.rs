@@ -84,8 +84,9 @@ pub struct RewriteObservation<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyOutcome {
     Allowed,
-    /// JWT rejected; `reason` is a fixed code such as `missing`, `invalid`,
-    /// `expired`, `unknown_kid`.
+    /// JWT rejected; `reason` is a fixed code: `missing`, `invalid` (the
+    /// token failed validation) or `identity` (the token is genuine, its
+    /// identity claims cannot be read safely; E2b1).
     AuthRejected {
         reason: &'static str,
     },

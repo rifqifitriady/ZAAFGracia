@@ -849,6 +849,56 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 30
+            },
+            "identity": {
+              "type": "object",
+              "properties": {
+                "scope_claims": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "maxItems": 4,
+                  "uniqueItems": true,
+                  "default": [
+                    "scope",
+                    "scp"
+                  ]
+                },
+                "role_claim": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 4
+                },
+                "tenant_claim": {
+                  "$ref": "#/$defs/claimName"
+                },
+                "claims": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "maxItems": 8,
+                  "uniqueItems": true,
+                  "default": []
+                },
+                "forward": {
+                  "type": "boolean",
+                  "default": false
+                }
+              },
+              "additionalProperties": false
+            },
+            "allow_any_authenticated": {
+              "type": "boolean",
+              "default": false
+            },
+            "forward_credential": {
+              "type": "boolean",
+              "default": true
             }
           },
           "required": [
@@ -1221,6 +1271,10 @@
     "headerName": {
       "type": "string",
       "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]{1,128}$"
+    },
+    "claimName": {
+      "type": "string",
+      "pattern": "^[!-~]{1,128}$"
     },
     "requestHeaderName": {
       "type": "string",

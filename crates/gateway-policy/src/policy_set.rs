@@ -10,9 +10,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gateway_config::{JwksUrl, Policy, RateLimitKey, parse_jwks_url};
 
-use crate::decision::{Identity, Rejection};
+use crate::decision::Rejection;
+use crate::identity::{Identity, IdentityRules};
 use crate::jwks::JwksCache;
-use crate::jwt::{JwtError, JwtRules, bearer_token, validate};
+use crate::jwt::{JwtError, JwtRules, bearer_token, validate_verified};
 use crate::rate_limit::{Admission, RateLimiter};
 
 /// One configured JWT policy's JWKS source, for the refresher.
@@ -34,10 +35,13 @@ struct Prepared {
     state: Arc<PolicyState>,
 }
 
+// The `Jwt` variant carries the identity rules and is much larger than the others.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 enum PolicyState {
     Jwt {
         rules: JwtRules,
+        identity: IdentityRules,
         source: JwksSource,
     },
     RateLimit {
@@ -116,6 +120,10 @@ fn build_state(policy: &Policy) -> Option<PolicyState> {
                 audience: jwt.audience.clone(),
                 clock_skew: Duration::from_secs(jwt.clock_skew_seconds),
             },
+            identity: jwt
+                .identity
+                .as_ref()
+                .map_or_else(IdentityRules::disabled, IdentityRules::from_config),
             source: JwksSource {
                 policy_id: jwt.id.clone(),
                 url: parse_jwks_url(&jwt.jwks_url)?,
@@ -219,8 +227,13 @@ impl PolicySet {
         let mut identity = None;
         for id in policy_ids {
             let prepared = self.by_id.get(id).ok_or(Rejection::InvalidToken)?;
-            if let PolicyState::Jwt { rules, source } = prepared.state.as_ref() {
-                identity = Some(check_jwt(id, rules, source, request, now)?);
+            if let PolicyState::Jwt {
+                rules,
+                identity: identity_rules,
+                source,
+            } = prepared.state.as_ref()
+            {
+                identity = Some(check_jwt(id, rules, identity_rules, source, request, now)?);
             }
         }
         for id in policy_ids {
@@ -253,6 +266,7 @@ impl PolicySet {
 fn check_jwt(
     policy_id: &str,
     rules: &JwtRules,
+    identity_rules: &IdentityRules,
     source: &JwksSource,
     request: RequestFacts<'_>,
     now: Now,
@@ -262,11 +276,13 @@ fn check_jwt(
         .cache
         .keys(now.monotonic)
         .ok_or(Rejection::KeysUnavailable)?;
-    match validate(token, rules, &keys, now.wall) {
-        Ok(claims) => Ok(Identity {
-            policy_id: policy_id.to_string(),
-            subject: claims.subject,
-        }),
+    match validate_verified(token, rules, &keys, now.wall) {
+        // An identity that cannot be read safely refuses the token: see
+        // `IdentityInvalid`. Its own rejection, so the log can tell it from
+        // a token that failed validation.
+        Ok(verified) => identity_rules
+            .extract(policy_id, verified.subject, &verified.claims)
+            .map_err(|_| Rejection::InvalidIdentity),
         Err(JwtError::UnknownKeyId) => {
             // The issuer may have rotated keys: fetch early, but never wait.
             source.cache.request_early_refresh(now.monotonic);

@@ -32,7 +32,7 @@ const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced (and a managed node sends in
 /// `Hello`).
-pub(crate) const CAPABILITIES: [&str; 19] = [
+pub(crate) const CAPABILITIES: [&str; 20] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -52,6 +52,7 @@ pub(crate) const CAPABILITIES: [&str; 19] = [
     "route_filters",
     "managed_staleness",
     "python_plugins",
+    "jwt_identity",
 ];
 
 /// Listed by a managed node only: the standalone `/v1/status` never claims
@@ -1153,13 +1154,15 @@ mod tests {
     }
 
     #[test]
-    fn the_capability_list_is_unique_and_ends_with_python_plugins() {
+    fn the_capability_list_is_unique_and_lists_the_identity_names() {
         let mut names = CAPABILITIES.to_vec();
-        assert_eq!(names.len(), 19);
-        assert_eq!(names.last(), Some(&"python_plugins"));
+        // No count and no "last name" here: a slice that merges later adds its own names.
+        assert!(names.contains(&"python_plugins"));
+        assert!(names.contains(&"jwt_identity"));
+        let listed = names.len();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 19, "a capability is listed twice");
+        assert_eq!(names.len(), listed, "a capability is listed twice");
     }
 
     #[test]

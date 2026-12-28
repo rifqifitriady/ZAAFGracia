@@ -51,6 +51,14 @@ pub struct Claims {
     pub subject: String,
 }
 
+/// A token that passed every check of `validate`, with the whole claim set
+/// the signature covers, for the identity extraction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Verified {
+    pub subject: String,
+    pub claims: Map<String, Value>,
+}
+
 /// Returns the token of an `Authorization: Bearer <token>` header. `values`
 /// are every `Authorization` header value; anything other than exactly one
 /// well-formed Bearer credential is refused.
@@ -72,6 +80,17 @@ pub fn validate(
     keys: &KeySet,
     now: SystemTime,
 ) -> Result<Claims, JwtError> {
+    validate_verified(token, rules, keys, now).map(|v| Claims { subject: v.subject })
+}
+
+/// `validate`, keeping the claims. Every claim here was read after the
+/// signature check.
+pub fn validate_verified(
+    token: &str,
+    rules: &JwtRules,
+    keys: &KeySet,
+    now: SystemTime,
+) -> Result<Verified, JwtError> {
     if token.len() > MAX_TOKEN_BYTES {
         return Err(JwtError::Malformed);
     }
@@ -154,10 +173,9 @@ pub fn validate(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.len() <= MAX_SUBJECT_BYTES)
         .filter(|s| !s.chars().any(char::is_control))
-        .ok_or(JwtError::MissingSubject)?;
-    Ok(Claims {
-        subject: subject.to_string(),
-    })
+        .ok_or(JwtError::MissingSubject)?
+        .to_string();
+    Ok(Verified { subject, claims })
 }
 
 /// A base64url JSON object. A member name that appears twice resolves to

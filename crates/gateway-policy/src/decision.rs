@@ -7,6 +7,12 @@ pub enum Rejection {
     MissingToken,
     /// A Bearer token that failed validation.
     InvalidToken,
+    /// A token that passed validation (signature, issuer, audience, times)
+    /// but whose identity claims cannot be read safely: a claim of the wrong
+    /// shape, a value over the bounds, a tenant that is not a slug. The client
+    /// sees the same 401 as for `InvalidToken`; the access log and the metric
+    /// say `identity`, so an operator can tell a bad claim from a forged token.
+    InvalidIdentity,
     /// The JWKS has never been fetched, or is older than `max_stale_seconds`.
     KeysUnavailable,
     /// The route's rate-limit bucket for this key is empty.
@@ -16,7 +22,7 @@ pub enum Rejection {
 impl Rejection {
     pub fn status(self) -> u16 {
         match self {
-            Rejection::MissingToken | Rejection::InvalidToken => 401,
+            Rejection::MissingToken | Rejection::InvalidToken | Rejection::InvalidIdentity => 401,
             Rejection::KeysUnavailable => 503,
             Rejection::RateLimited { .. } => 429,
         }
@@ -25,7 +31,9 @@ impl Rejection {
     /// Stable error code for the response body and the access log.
     pub fn code(self) -> &'static str {
         match self {
-            Rejection::MissingToken | Rejection::InvalidToken => "unauthorized",
+            Rejection::MissingToken | Rejection::InvalidToken | Rejection::InvalidIdentity => {
+                "unauthorized"
+            }
             Rejection::KeysUnavailable => "jwks_unavailable",
             Rejection::RateLimited { .. } => "rate_limited",
         }
@@ -36,7 +44,7 @@ impl Rejection {
     pub fn headers(self) -> Vec<(&'static str, String)> {
         match self {
             Rejection::MissingToken => vec![("www-authenticate", "Bearer".into())],
-            Rejection::InvalidToken => {
+            Rejection::InvalidToken | Rejection::InvalidIdentity => {
                 vec![("www-authenticate", "Bearer error=\"invalid_token\"".into())]
             }
             Rejection::KeysUnavailable => vec![],
@@ -45,12 +53,4 @@ impl Rejection {
             }
         }
     }
-}
-
-/// The validated caller of a request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Identity {
-    /// The JWT policy that validated the token.
-    pub policy_id: String,
-    pub subject: String,
 }

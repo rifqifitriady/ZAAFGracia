@@ -22,6 +22,9 @@ fn jwt_policy() -> Policy {
         refresh_seconds: 300,
         max_stale_seconds: 900,
         clock_skew_seconds: 30,
+        identity: None,
+        allow_any_authenticated: None,
+        forward_credential: None,
     })
 }
 
@@ -214,6 +217,9 @@ fn subject_limits_are_per_issuer() {
             refresh_seconds: 300,
             max_stale_seconds: 900,
             clock_skew_seconds: 30,
+            identity: None,
+            allow_any_authenticated: None,
+            forward_credential: None,
         })
     };
     let (key_a, key_b) = (common::rsa_key(2048), common::rsa_key(2048));

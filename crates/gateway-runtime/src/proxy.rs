@@ -714,6 +714,7 @@ fn policy_outcome(rejection: &Rejection) -> PolicyOutcome {
     match rejection {
         Rejection::MissingToken => PolicyOutcome::AuthRejected { reason: "missing" },
         Rejection::InvalidToken => PolicyOutcome::AuthRejected { reason: "invalid" },
+        Rejection::InvalidIdentity => PolicyOutcome::AuthRejected { reason: "identity" },
         Rejection::KeysUnavailable => PolicyOutcome::Unavailable,
         Rejection::RateLimited { .. } => PolicyOutcome::RateLimited,
     }
@@ -2045,6 +2046,21 @@ mod tests {
         )
         .unwrap();
         upstream
+    }
+
+    #[test]
+    fn a_token_refused_for_its_identity_is_logged_apart_from_a_forged_one() {
+        use super::policy_outcome;
+        use gateway_policy::Rejection;
+        use gateway_telemetry::PolicyOutcome;
+        assert_eq!(
+            policy_outcome(&Rejection::InvalidIdentity),
+            PolicyOutcome::AuthRejected { reason: "identity" }
+        );
+        assert_eq!(
+            policy_outcome(&Rejection::InvalidToken),
+            PolicyOutcome::AuthRejected { reason: "invalid" }
+        );
     }
 
     #[test]

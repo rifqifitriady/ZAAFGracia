@@ -54,7 +54,7 @@ def test_required_capabilities_follow_the_document() -> None:
             "listeners": [{"protocol": "HTTPS", "client_ip": {"trusted_proxies": ["10.0.0.0/8"]},
                            "tls": {"certificate_ref": "edge-cert", "private_key_ref": "edge-key"}}],
             "backends": [{"tls": {"enabled": True}}, {"health": {"passive": {"consecutive_failures": 5}}}],
-            "policies": [{"kind": "jwt"}, {"kind": "local_rate_limit"}, {"kind": "ip_access"}, {"kind": "cors"}],
+            "policies": [{"kind": "jwt", "identity": {}}, {"kind": "local_rate_limit"}, {"kind": "ip_access"}, {"kind": "cors"}],
             "routes": [{"id": "r", "filters": []}],
             "plugins": [{"id": "p"}, {"id": "q", "kind": "python"}],
             "plugin_servers": [{"id": "s"}],
@@ -101,6 +101,25 @@ def test_route_filters_require_their_capability() -> None:
         assert capabilities.required_capabilities({"spec": {"routes": routes}}) == ["routing", "managed"], routes
 
 
+def test_jwt_identity_fields_require_their_capability() -> None:
+    """E2b1: the `identity` block, `allow_any_authenticated` and `forward_credential` are unknown to a node
+    without E2b1, which would NACK the document at parse time; a plain `jwt` policy keeps requiring `jwt` only."""
+    base = ["routing", "managed", "jwt"]
+    plain = {"spec": {"policies": [{"kind": "jwt"}]}}
+    assert capabilities.required_capabilities(plain) == base
+    fields = (
+        {"identity": {}}, {"identity": {"scope_claims": []}}, {"allow_any_authenticated": False},
+        {"forward_credential": True}, {"forward_credential": False},
+    )
+    for field in fields:
+        document = {"spec": {"policies": [{"kind": "jwt", **field}]}}
+        assert capabilities.required_capabilities(document) == [*base, "jwt_identity"], field
+    # The field on another kind is not an identity field of a jwt policy.
+    other = {"spec": {"policies": [{"kind": "cors", "identity": {}}]}}
+    assert capabilities.required_capabilities(other) == ["routing", "managed", "cors"]
+    assert capabilities.NAMES.index("secret_bundle") < capabilities.NAMES.index("jwt_identity")
+
+
 def test_plugin_kinds_require_their_own_capability() -> None:
     """C4a: a Python entry or a plugin server needs `python_plugins` and not `lua_plugins`; a node
     without the name is shown incompatible, never sent a document it would NACK at parse time."""
@@ -129,7 +148,9 @@ def test_plugin_kinds_require_their_own_capability() -> None:
         assert capabilities.required_capabilities(document) == [*base, "lua_plugins"], kind
     # A staleness limit sorts before `python_plugins`: emission order equals `NAMES` order.
     assert capabilities.required_capabilities(python, max_stale_seconds=60) == [*base, "managed_staleness", "python_plugins"]
-    assert capabilities.NAMES[-4:] == ("route_filters", "managed_staleness", "python_plugins", "secret_bundle")
+    # The relative order is what matters; another branch may add names around these.
+    ordered = ("route_filters", "managed_staleness", "python_plugins", "secret_bundle")
+    assert [name for name in capabilities.NAMES if name in ordered] == list(ordered)
 
 
 def test_plugin_shapes_that_are_not_plugins_require_nothing() -> None:
