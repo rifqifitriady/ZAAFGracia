@@ -25,10 +25,12 @@ from conftest import RunningDistributor, execute, insert_set, publish_document, 
 from fake_node import FakeNode, apply_result, heartbeat, hello
 from pki import TestCa
 
-from gateway_control.distributor import outbox_consumer, plan_cache, sessions
+from gateway_control.distributor import outbox_consumer, plan_cache
 from gateway_control.problems import Problem
-from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.store.drafts import canonical_bytes
+
+from gateway_distributor import sessions
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 
 Start = Callable[..., RunningDistributor]
 Connect = Callable[..., FakeNode]

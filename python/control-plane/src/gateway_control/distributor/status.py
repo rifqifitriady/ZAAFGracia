@@ -2,20 +2,33 @@
 `last_seen_at` statement for every open stream every 30 s. C3 (§9): accept writes only while the
 node is still registered to the stream's set (review L1) and resets the compatibility (review N-6).
 
-`SEEN_FLUSH_SECONDS` is read at use time, so tests can shorten it."""
+`SEEN_FLUSH_SECONDS` is read at use time, so tests can shorten it.
+
+`StatusWriter` is the control plane's `StatusSink` (`gateway_distributor.interfaces`)."""
 
 from __future__ import annotations
 
 import psycopg
 
-from gateway_control.distributor.sessions import Session, errors_of, revision_of
 from gateway_control.distributor.plan_cache import SetSnapshot
 from gateway_control.problems import storable_text
-from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.store import node_status as status_store
 from gateway_control.store.pool import Database
 
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.sessions import Session, revision_of
+
 SEEN_FLUSH_SECONDS = 30.0
+MAX_ERRORS = 200
+
+
+def errors_of(result: pb.ApplyResult) -> list[dict[str, str]]:
+    """The NACK errors as stored in `node_status.last_errors`: at most `MAX_ERRORS`, each field cut
+    to the spec's length, characters PostgreSQL cannot store (NUL, other controls) replaced."""
+    return [
+        {"code": storable_text(e.code[:64]), "pointer": storable_text(e.pointer[:512]), "message": storable_text(e.message[:512])}
+        for e in list(result.errors)[:MAX_ERRORS]
+    ]
 
 
 class StatusWriter:

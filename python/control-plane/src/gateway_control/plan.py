@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
+from gateway_distributor.codes import TEMPORARY_NACK_CODES
+
 STATES = ("canary", "blocked", "halted", "promoted", "superseded")
 OPEN_STATES = frozenset({"canary", "blocked", "halted"})
 # The states the distributor evaluates; `halted` waits for a person (§4.3).
@@ -29,7 +31,7 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     "superseded": frozenset(),
 }
 # C2 owner decision D3: the distributor resends a snapshot NACKed only with these codes.
-TEMPORARY_CODES = frozenset({"RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"})
+TEMPORARY_CODES = TEMPORARY_NACK_CODES  # one definition, owned by the distributor core
 RESTART_REQUIRED = "RESTART_REQUIRED"
 CAPABILITY_MISSING = "CAPABILITY_MISSING"
 MANUAL_HALT = "MANUAL_HALT"

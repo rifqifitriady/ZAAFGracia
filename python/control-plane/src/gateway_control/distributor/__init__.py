@@ -5,4 +5,6 @@ certificate's `zaaf://node/<id>` SAN and scoped by `node_identities`; it receive
 of its deployment set, one unacknowledged snapshot at a time, and answers with ACK or NACK.
 """
 
-PAYLOAD_FORMAT = "gateway.example.org/v1alpha1+json"
+from gateway_distributor import PAYLOAD_FORMAT
+
+__all__ = ["PAYLOAD_FORMAT"]
