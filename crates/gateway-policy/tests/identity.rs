@@ -318,6 +318,75 @@ fn a_change_of_the_identity_fields_alone_keeps_the_keys_and_applies_the_new_rule
     assert_eq!(resets.len(), 1);
 }
 
+#[test]
+fn forward_credential_alone_keeps_the_keys_and_reaches_the_identity() {
+    let key = common::rsa_key(2048);
+    let t0 = Instant::now();
+    let now = Now {
+        monotonic: t0,
+        wall: UNIX_EPOCH + Duration::from_secs(NOW),
+    };
+    let first = PolicySet::new(&[jwt(None)]);
+    for source in first.jwks_sources() {
+        let keys = KeySet::parse(&common::jwks(&[common::jwk(&key, "k1")])).unwrap();
+        source.cache.store(keys, t0);
+    }
+    let auth = bearer(&key, json!({}));
+    let ask = |set: &PolicySet| {
+        set.evaluate(
+            &["jwt".to_string()],
+            RequestFacts {
+                authorization: &[auth.as_str()],
+                client_ip: None,
+            },
+            now,
+        )
+    };
+    assert!(ask(&first).unwrap().unwrap().forward_credential);
+    let (second, resets) = PolicySet::carry_over(&[jwt_with(None, Some(false))], Some(&first));
+    assert!(resets.is_empty(), "{resets:?}");
+    assert!(std::sync::Arc::ptr_eq(
+        &first.jwks_sources()[0].cache,
+        &second.jwks_sources()[0].cache
+    ));
+    assert!(!ask(&second).unwrap().unwrap().forward_credential);
+    // And back: the explicit default is the same as no setting.
+    let (third, resets) = PolicySet::carry_over(&[jwt_with(None, Some(true))], Some(&second));
+    assert!(resets.is_empty(), "{resets:?}");
+    assert!(ask(&third).unwrap().unwrap().forward_credential);
+}
+
+#[test]
+fn each_setting_that_decides_the_keys_resets_them_exactly_once() {
+    let first = PolicySet::new(&[jwt(None)]);
+    let Policy::Jwt(base) = jwt(None) else {
+        unreachable!()
+    };
+    type Edit = fn(&mut JwtPolicy);
+    let edits: [(&str, Edit); 5] = [
+        ("issuer", |p| p.issuer = "https://other.example.test".into()),
+        ("jwks_url", |p| {
+            p.jwks_url = "https://issuer.example.test/other".into();
+        }),
+        ("refresh_seconds", |p| p.refresh_seconds = 301),
+        ("max_stale_seconds", |p| p.max_stale_seconds = 901),
+        ("clock_skew_seconds", |p| p.clock_skew_seconds = 31),
+    ];
+    for (name, edit) in edits {
+        let mut changed = base.clone();
+        edit(&mut changed);
+        let (second, resets) = PolicySet::carry_over(&[Policy::Jwt(changed)], Some(&first));
+        assert_eq!(resets.len(), 1, "{name}: {resets:?}");
+        assert!(
+            !std::sync::Arc::ptr_eq(
+                &first.jwks_sources()[0].cache,
+                &second.jwks_sources()[0].cache
+            ),
+            "{name}"
+        );
+    }
+}
+
 mod authorization {
     use super::*;
     use gateway_config::{AuthorizationPolicy, LocalRateLimit, RateLimitKey};
@@ -527,6 +596,97 @@ mod authorization {
         assert_eq!(decide(&set, &ids, &other_odd, t0).rejection, None);
         assert_eq!(
             decide(&set, &ids, &bearer_for(&key, "alice"), t0).rejection,
+            None
+        );
+    }
+
+    #[test]
+    fn a_deny_of_one_authorization_policy_refuses_what_another_allows_in_either_order() {
+        let key = common::rsa_key(2048);
+        let t0 = Instant::now();
+        let mut deny = authorization(json!({"deny": {"roles_any": ["suspended"]}}));
+        if let Policy::Authorization(a) = &mut deny {
+            a.id = "authz-deny".into();
+        }
+        let set = set(
+            &[
+                jwt(Some(json!({"role_claim": ["roles"]}))),
+                authorization(json!({"require": {"scopes_any": ["orders:read"]}})),
+                deny,
+            ],
+            &key,
+            t0,
+        );
+        let suspended = bearer(
+            &key,
+            json!({"scope": "orders:read", "roles": ["suspended"]}),
+        );
+        let fine = bearer(&key, json!({"scope": "orders:read", "roles": ["viewer"]}));
+        for ids in [
+            ["jwt", "authz", "authz-deny"],
+            ["jwt", "authz-deny", "authz"],
+        ] {
+            assert_eq!(
+                decide(&set, &ids, &suspended, t0).rejection,
+                Some(Rejection::Forbidden),
+                "{ids:?}"
+            );
+            assert_eq!(decide(&set, &ids, &fine, t0).rejection, None, "{ids:?}");
+        }
+    }
+
+    #[test]
+    fn an_edited_authorization_policy_is_rebuilt_without_a_reset_and_the_new_rule_applies() {
+        let key = common::rsa_key(2048);
+        let t0 = Instant::now();
+        let first = set(
+            &[
+                jwt(Some(json!({}))),
+                authorization(json!({"require": {"scopes_any": ["a"]}})),
+            ],
+            &key,
+            t0,
+        );
+        let auth = bearer(&key, json!({"scope": "b"}));
+        assert_eq!(
+            decide(&first, &["jwt", "authz"], &auth, t0).rejection,
+            Some(Rejection::Forbidden)
+        );
+        let (second, resets) = PolicySet::carry_over(
+            &[
+                jwt(Some(json!({}))),
+                authorization(json!({"require": {"scopes_any": ["b"]}})),
+            ],
+            Some(&first),
+        );
+        assert!(resets.is_empty(), "{resets:?}");
+        assert_eq!(
+            decide(&second, &["jwt", "authz"], &auth, t0).rejection,
+            None
+        );
+    }
+
+    #[test]
+    fn one_subject_under_two_jwt_policies_has_two_buckets_under_the_consumer_key() {
+        let key = common::rsa_key(2048);
+        let t0 = Instant::now();
+        let Policy::Jwt(mut other) = jwt(None) else {
+            unreachable!()
+        };
+        other.id = "jwt-b".into();
+        let set = set(&[jwt(None), Policy::Jwt(other), consumer_limit()], &key, t0);
+        let alice = bearer_for(&key, "alice");
+        assert_eq!(
+            decide(&set, &["jwt", "per-consumer"], &alice, t0).rejection,
+            None
+        );
+        assert!(matches!(
+            decide(&set, &["jwt", "per-consumer"], &alice, t0).rejection,
+            Some(Rejection::RateLimited { .. })
+        ));
+        // The same subject, authenticated by the other policy, is not limited by that bucket.
+        assert_eq!(
+            decide(&set, &["jwt-b", "per-consumer"], &alice, t0).rejection,
             None
         );
     }

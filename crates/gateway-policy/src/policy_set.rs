@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use gateway_config::{JwksUrl, Policy, RateLimitKey, parse_jwks_url};
+use gateway_config::{JwksUrl, JwtPolicy, Policy, RateLimitKey, parse_jwks_url};
 
 use crate::authorization::Authorization;
 use crate::decision::Rejection;
@@ -44,9 +44,8 @@ struct Prepared {
 enum PolicyState {
     Jwt {
         rules: JwtRules,
+        /// Carries the policy's `forward_credential` as well.
         identity: IdentityRules,
-        /// `forward_credential` of the policy (default true).
-        forward_credential: bool,
         source: JwksSource,
     },
     RateLimit {
@@ -134,28 +133,40 @@ pub struct StateReset {
     pub policy_id: String,
 }
 
+/// The state of a `jwt` policy: the rules that decide which tokens are valid,
+/// what is read from a valid token (and whether the credential is forwarded),
+/// and the key source. One place builds it, for a new policy and for one whose
+/// identity fields alone changed.
+fn jwt_state(jwt: &JwtPolicy, rules: JwtRules, source: JwksSource) -> PolicyState {
+    PolicyState::Jwt {
+        rules,
+        identity: jwt
+            .identity
+            .as_ref()
+            .map_or_else(IdentityRules::disabled, IdentityRules::from_config)
+            .with_forward_credential(jwt.forward_credential.unwrap_or(true)),
+        source,
+    }
+}
+
 /// Fresh runtime state for one policy; `None` when its `jwks_url` does not
 /// parse (`compile_config` rejects those, so this is defensive).
 fn build_state(policy: &Policy) -> Option<PolicyState> {
     Some(match policy {
-        Policy::Jwt(jwt) => PolicyState::Jwt {
-            rules: JwtRules {
+        Policy::Jwt(jwt) => jwt_state(
+            jwt,
+            JwtRules {
                 issuer: jwt.issuer.clone(),
                 audience: jwt.audience.clone(),
                 clock_skew: Duration::from_secs(jwt.clock_skew_seconds),
             },
-            identity: jwt
-                .identity
-                .as_ref()
-                .map_or_else(IdentityRules::disabled, IdentityRules::from_config),
-            forward_credential: jwt.forward_credential.unwrap_or(true),
-            source: JwksSource {
+            JwksSource {
                 policy_id: jwt.id.clone(),
                 url: parse_jwks_url(&jwt.jwks_url)?,
                 refresh: Duration::from_secs(jwt.refresh_seconds),
                 cache: Arc::new(JwksCache::new(jwt.refresh_seconds, jwt.max_stale_seconds)),
             },
-        },
+        ),
         Policy::LocalRateLimit(limit) => PolicyState::RateLimit {
             key: limit.key,
             limiter: RateLimiter::new(limit.rate_per_second, limit.burst),
@@ -206,15 +217,7 @@ impl PolicySet {
                     && let (Policy::Jwt(jwt), PolicyState::Jwt { rules, source, .. }) =
                         (policy, prev.state.as_ref())
                 {
-                    let state = PolicyState::Jwt {
-                        rules: rules.clone(),
-                        identity: jwt
-                            .identity
-                            .as_ref()
-                            .map_or_else(IdentityRules::disabled, IdentityRules::from_config),
-                        forward_credential: jwt.forward_credential.unwrap_or(true),
-                        source: source.clone(),
-                    };
+                    let state = jwt_state(jwt, rules.clone(), source.clone());
                     by_id.insert(
                         id,
                         Prepared {
@@ -305,15 +308,11 @@ impl PolicySet {
             if let PolicyState::Jwt {
                 rules,
                 identity: identity_rules,
-                forward_credential,
                 source,
             } = prepared.state.as_ref()
             {
                 match check_jwt(id, rules, identity_rules, source, request, now) {
-                    Ok(mut found) => {
-                        found.forward_credential = *forward_credential;
-                        identity = Some(found);
-                    }
+                    Ok(found) => identity = Some(found),
                     Err(rejection) => return Evaluation::refused(None, rejection),
                 }
             }

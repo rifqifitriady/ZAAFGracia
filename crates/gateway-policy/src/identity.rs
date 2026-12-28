@@ -124,6 +124,7 @@ pub struct IdentityRules {
     tenant_claim: Option<String>,
     claims: Vec<String>,
     forward: bool,
+    forward_credential: bool,
     default_tenant: Arc<str>,
     empty: Arc<[String]>,
     no_claims: Arc<[(String, String)]>,
@@ -161,10 +162,19 @@ impl IdentityRules {
             tenant_claim,
             claims,
             forward,
+            forward_credential: true,
             default_tenant: Arc::from(DEFAULT_TENANT),
             empty: Arc::from(Vec::new()),
             no_claims: Arc::from(Vec::new()),
         }
+    }
+
+    /// Whether the identities this extracts say the caller's own credential
+    /// goes on to the upstream. The default is `true`, the behaviour before
+    /// the setting existed.
+    pub fn with_forward_credential(mut self, forward_credential: bool) -> Self {
+        self.forward_credential = forward_credential;
+        self
     }
 
     /// The identity of a token whose signature and claims were validated:
@@ -190,8 +200,7 @@ impl IdentityRules {
             claims: retained,
             credential_id: None,
             forward: self.forward,
-            // The policy sets the real value after the extraction; the default is today's behaviour.
-            forward_credential: true,
+            forward_credential: self.forward_credential,
         })
     }
 

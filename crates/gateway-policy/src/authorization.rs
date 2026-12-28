@@ -1,6 +1,8 @@
 //! The authorization decision: whether a validated identity may use the
-//! route. It reads the identity and nothing else, allocates nothing, and
-//! fails closed: a rule that cannot be evaluated refuses.
+//! route. It reads the identity and nothing else and fails closed: a
+//! `require` side that sets no condition, or only conditions that nothing can
+//! satisfy (an empty list), refuses everyone, and a `deny` side like that
+//! matches nobody.
 
 use gateway_config::{AuthorizationPolicy, AuthorizationRule};
 
@@ -47,31 +49,59 @@ impl Rule {
         }
     }
 
-    /// `require`: every condition the rule sets holds.
+    /// One answer per field the rule sets: whether the identity satisfies
+    /// that field. Every field has the same test on both sides, except
+    /// `claims`: under `require` every entry has to match, under `deny` one
+    /// entry is enough. An empty list, an empty `claims` list and an entry
+    /// with an empty `one_of` are never satisfied, so a rule built without
+    /// validation still fails closed (`require` refuses, `deny` matches
+    /// nobody).
+    ///
+    /// `self` is taken apart without `..`: a field added to `Rule` cannot be
+    /// left out of the evaluation without the compiler saying so.
+    fn checks(&self, identity: &Identity, side: Side) -> impl Iterator<Item = bool> + use<> {
+        let Rule {
+            scopes_all,
+            scopes_any,
+            roles_any,
+            tenants_any,
+            consumers_any,
+            claims,
+        } = self;
+        [
+            scopes_all
+                .as_ref()
+                .map(|want| !want.is_empty() && want.iter().all(|s| has(&identity.scopes, s))),
+            scopes_any
+                .as_ref()
+                .map(|any| any.iter().any(|s| has(&identity.scopes, s))),
+            roles_any
+                .as_ref()
+                .map(|any| any.iter().any(|r| has(&identity.roles, r))),
+            tenants_any
+                .as_ref()
+                .map(|any| contains(any, &identity.tenant)),
+            consumers_any.as_ref().map(|any| consumer_in(any, identity)),
+            claims.as_ref().map(|claims| match side {
+                Side::Require => !claims.is_empty() && claims.iter().all(|c| claim_in(c, identity)),
+                Side::Deny => claims.iter().any(|c| claim_in(c, identity)),
+            }),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// `require`: the rule sets at least one condition and every condition it
+    /// sets holds.
     fn all_hold(&self, identity: &Identity) -> bool {
-        self.scopes_all
-            .as_ref()
-            .is_none_or(|want| want.iter().all(|s| has(&identity.scopes, s)))
-            && self
-                .scopes_any
-                .as_ref()
-                .is_none_or(|any| any.iter().any(|s| has(&identity.scopes, s)))
-            && self
-                .roles_any
-                .as_ref()
-                .is_none_or(|any| any.iter().any(|r| has(&identity.roles, r)))
-            && self
-                .tenants_any
-                .as_ref()
-                .is_none_or(|any| contains(any, &identity.tenant))
-            && self
-                .consumers_any
-                .as_ref()
-                .is_none_or(|any| consumer_in(any, identity))
-            && self
-                .claims
-                .as_ref()
-                .is_none_or(|claims| claims.iter().all(|c| claim_in(c, identity)))
+        let mut any = false;
+        for holds in self.checks(identity, Side::Require) {
+            if !holds {
+                return false;
+            }
+            any = true;
+        }
+        any
     }
 
     /// `deny`: at least one condition the rule sets holds. Each condition is
@@ -79,30 +109,15 @@ impl Rule {
     /// the identity has every listed scope: it denies the caller that holds
     /// all of them together, not the caller that holds one.
     fn any_holds(&self, identity: &Identity) -> bool {
-        self.scopes_all
-            .as_ref()
-            .is_some_and(|want| want.iter().all(|s| has(&identity.scopes, s)))
-            || self
-                .scopes_any
-                .as_ref()
-                .is_some_and(|any| any.iter().any(|s| has(&identity.scopes, s)))
-            || self
-                .roles_any
-                .as_ref()
-                .is_some_and(|any| any.iter().any(|r| has(&identity.roles, r)))
-            || self
-                .tenants_any
-                .as_ref()
-                .is_some_and(|any| contains(any, &identity.tenant))
-            || self
-                .consumers_any
-                .as_ref()
-                .is_some_and(|any| consumer_in(any, identity))
-            || self
-                .claims
-                .as_ref()
-                .is_some_and(|claims| claims.iter().any(|c| claim_in(c, identity)))
+        self.checks(identity, Side::Deny).any(|holds| holds)
     }
+}
+
+/// Which side of the policy a rule is on.
+#[derive(Clone, Copy)]
+enum Side {
+    Require,
+    Deny,
 }
 
 /// `values` is sorted (identity sets are sorted when built).
@@ -324,5 +339,138 @@ mod tests {
         let tenants = policy(json!({"require": {"tenants_any": ["default"]}}));
         assert!(tenants.allows(&identity("erin", json!({}))));
         assert!(!tenants.allows(&alice()));
+    }
+
+    fn rule_of(value: Value) -> AuthorizationRule {
+        serde_json::from_value(value).expect("rule")
+    }
+
+    fn with_sides(require: Option<Value>, deny: Option<Value>) -> Authorization {
+        Authorization {
+            require: require.map(|v| Rule::from_config(&rule_of(v))),
+            deny: deny.map(|v| Rule::from_config(&rule_of(v))),
+        }
+    }
+
+    #[test]
+    fn a_rule_that_sets_nothing_refuses_under_require_and_matches_nobody_under_deny() {
+        let nothing = Rule::default();
+        assert!(!nothing.all_hold(&alice()));
+        assert!(!nothing.any_holds(&alice()));
+        let require = Authorization {
+            require: Some(Rule::default()),
+            deny: None,
+        };
+        assert!(!require.allows(&alice()));
+        let deny = Authorization {
+            require: None,
+            deny: Some(Rule::default()),
+        };
+        assert!(deny.allows(&alice()));
+        assert!(deny.allows(&identity("bob", json!({}))));
+    }
+
+    #[test]
+    fn an_empty_list_is_never_satisfied_on_either_side() {
+        // `deny.scopes_all: []` used to hold for everyone and so refused every caller.
+        for field in [
+            "scopes_all",
+            "scopes_any",
+            "roles_any",
+            "tenants_any",
+            "consumers_any",
+            "claims",
+        ] {
+            let rule = json!({ field: [] });
+            assert!(
+                !with_sides(Some(rule.clone()), None).allows(&alice()),
+                "require.{field}: []"
+            );
+            assert!(
+                with_sides(None, Some(rule)).allows(&alice()),
+                "deny.{field}: []"
+            );
+        }
+        // A claims entry without a value to match is not satisfied either.
+        let empty_one_of = json!({"claims": [{"name": "dept", "one_of": []}]});
+        assert!(!with_sides(Some(empty_one_of.clone()), None).allows(&alice()));
+        assert!(with_sides(None, Some(empty_one_of)).allows(&alice()));
+    }
+
+    #[test]
+    fn an_empty_list_next_to_a_satisfied_field_still_refuses_under_require() {
+        let rule = json!({"scopes_any": ["orders:read"], "roles_any": []});
+        assert!(!with_sides(Some(rule), None).allows(&alice()));
+    }
+
+    /// Every field the schema allows in a rule, each with an identity that
+    /// satisfies it and one that does not.
+    fn field_table() -> Vec<(&'static str, Value, Identity, Identity)> {
+        let other = identity(
+            "zed",
+            json!({"scope": "x", "roles": ["x"], "tid": "other", "dept": "hr"}),
+        );
+        vec![
+            (
+                "scopes_all",
+                json!(["orders:read", "orders:write"]),
+                alice(),
+                other.clone(),
+            ),
+            ("scopes_any", json!(["orders:read"]), alice(), other.clone()),
+            ("roles_any", json!(["ops"]), alice(), other.clone()),
+            ("tenants_any", json!(["acme"]), alice(), other.clone()),
+            (
+                "consumers_any",
+                json!(["jwt:alice"]),
+                alice(),
+                other.clone(),
+            ),
+            (
+                "claims",
+                json!([{"name": "dept", "one_of": ["billing"]}]),
+                alice(),
+                other,
+            ),
+        ]
+    }
+
+    #[test]
+    fn both_sides_honour_every_field() {
+        for (field, value, matching, other) in field_table() {
+            let rule = json!({ field: value });
+            let require = with_sides(Some(rule.clone()), None);
+            assert!(require.allows(&matching), "require.{field} allows a match");
+            assert!(!require.allows(&other), "require.{field} refuses a miss");
+            let deny = with_sides(None, Some(rule));
+            assert!(!deny.allows(&matching), "deny.{field} refuses a match");
+            assert!(deny.allows(&other), "deny.{field} allows a miss");
+        }
+    }
+
+    #[test]
+    fn the_field_table_names_every_field_of_the_schema() {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../contracts/config/native-v1alpha1.schema.json"
+        ))
+        .unwrap();
+        let branch = schema["$defs"]["policy"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["properties"]["kind"]["const"] == "authorization")
+            .expect("authorization branch");
+        for side in ["require", "deny"] {
+            let mut in_schema: Vec<&str> = branch["properties"][side]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            in_schema.sort_unstable();
+            let mut in_table: Vec<&str> = field_table().iter().map(|(f, ..)| *f).collect();
+            in_table.sort_unstable();
+            assert_eq!(in_table, in_schema, "{side}");
+        }
     }
 }
