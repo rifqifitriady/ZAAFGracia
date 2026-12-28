@@ -53,6 +53,9 @@ pub struct Spec {
     /// External plugin servers (C4). Never written when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugin_servers: Vec<PluginServer>,
+    /// Sizing of the process-wide response cache (E4). Absent: no cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_cache_store: Option<ResponseCacheStore>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -567,6 +570,8 @@ pub enum Policy {
     IpAccess(IpAccessPolicy),
     #[serde(rename = "cors")]
     Cors(CorsPolicy),
+    #[serde(rename = "response_cache")]
+    ResponseCache(ResponseCachePolicy),
 }
 
 /// Reads `kind` first, then deserializes the matching struct on its own so the
@@ -577,7 +582,13 @@ impl<'de> Deserialize<'de> for Policy {
         use serde::de::Error;
         use serde_json::Value;
 
-        const KINDS: &[&str] = &["local_rate_limit", "jwt", "ip_access", "cors"];
+        const KINDS: &[&str] = &[
+            "local_rate_limit",
+            "jwt",
+            "ip_access",
+            "cors",
+            "response_cache",
+        ];
 
         let Value::Object(mut object) = Value::deserialize(deserializer)? else {
             return Err(D::Error::custom("invalid value, expected a policy object"));
@@ -598,6 +609,7 @@ impl<'de> Deserialize<'de> for Policy {
             "jwt" => from_value(value).map(Policy::Jwt),
             "ip_access" => from_value(value).map(Policy::IpAccess),
             "cors" => from_value(value).map(Policy::Cors),
+            "response_cache" => from_value(value).map(Policy::ResponseCache),
             other => Err(nested(
                 "/kind",
                 &D::Error::unknown_variant(other, KINDS).to_string(),
@@ -622,6 +634,7 @@ impl Policy {
             Policy::Jwt(p) => &p.id,
             Policy::IpAccess(p) => &p.id,
             Policy::Cors(p) => &p.id,
+            Policy::ResponseCache(p) => &p.id,
         }
     }
 }
@@ -693,6 +706,80 @@ pub struct CorsPolicy {
     /// Absent: no `Access-Control-Max-Age` header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_age_seconds: Option<u64>,
+}
+
+/// `spec.response_cache_store` (E4): the sizing of the one process-wide
+/// store. Absent fields take the defaults of `compile_config`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseCacheStore {
+    /// Default 67108864.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_bytes: Option<u64>,
+    /// Default 10000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_entries: Option<u64>,
+    /// Default `min(16 MiB, max_total_bytes)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fill_bytes: Option<u64>,
+    /// Default 2000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_timeout_ms: Option<u64>,
+}
+
+/// `kind: response_cache` (E4a): the opt-in cache of one route.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseCachePolicy {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<CacheTtl>,
+    /// Default 1048576.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_body_bytes: Option<u64>,
+    /// Default 16384.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_head_bytes: Option<u64>,
+    /// Optional byte share of this route in the store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vary: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_request_headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypass_request_headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypass_query_params: Vec<String>,
+    /// Default 0. Part of the route fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// Default `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<CachePartition>,
+}
+
+/// `response_cache.ttl`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheTtl {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_seconds: Option<u64>,
+    /// Default 300.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds: Option<u64>,
+    /// Default 0: 404 and 410 are not stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_max_seconds: Option<u64>,
+}
+
+/// Who may share an entry. E4a runs `none` only; the others are E4b.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CachePartition {
+    None,
+    Principal,
+    Tenant,
 }
 
 /// One `spec.plugins[]` entry: a Lua bundle (the original form, `kind` absent

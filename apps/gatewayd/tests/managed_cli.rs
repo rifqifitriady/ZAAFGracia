@@ -361,12 +361,18 @@ fn before_the_first_snapshot_the_node_waits_sends_ready_and_stops_on_sigterm() {
     assert_eq!(status["managed"]["state"], "waiting_for_snapshot");
     assert_eq!(status["managed"]["node_id"], "edge-1");
     assert_eq!(status["managed"]["identity"]["serial"], "7");
-    assert_eq!(status["capabilities"].as_array().unwrap().len(), 20);
+    assert_eq!(status["capabilities"].as_array().unwrap().len(), 21);
     assert!(
         status["capabilities"]
             .as_array()
             .unwrap()
             .contains(&json!("secret_bundle"))
+    );
+    assert!(
+        status["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("response_cache"))
     );
     assert!(
         status["capabilities"]

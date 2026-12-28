@@ -447,11 +447,14 @@ describe('Revision viewer', () => {
     const { router } = renderManaged('/sets/payments/configuration/revisions/4', mock);
     await screen.findByText('Routes: 1');
     // The first read of generation 5 and of the set is the draft boundary's.
-    expect(mock.getRevision.mock.calls.map((c) => [c[1], flag(c)])).toEqual([
-      [5, false],
-      [4, false],
-      [5, false],
-    ]);
+    // The last read can land after the routes render, so wait for it.
+    await waitFor(() =>
+      expect(mock.getRevision.mock.calls.map((c) => [c[1], flag(c)])).toEqual([
+        [5, false],
+        [4, false],
+        [5, false],
+      ]),
+    );
     expect(mock.getSet.mock.calls.map(flag)).toEqual([false, false]);
     expect(mock.listNodes.mock.calls.map(flag)).toEqual([false]);
     // The user picks another revision: a read of their own, with no poll mark, whatever the previous key was.

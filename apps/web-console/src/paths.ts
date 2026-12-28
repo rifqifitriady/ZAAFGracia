@@ -15,7 +15,8 @@ export const routeEditPath = (id: string) => `/routes/${segment(id)}/edit`;
 export const upstreamEditPath = (id: string) => `/upstreams/${segment(id)}/edit`;
 export const policyEditPath = (id: string) => `/policies/${segment(id)}/edit`;
 export const listenerEditPath = (id: string) => `/reverse-proxy/entrypoints/${segment(id)}/edit`;
-export const newPolicyPath = (kind: 'local_rate_limit' | 'jwt' | 'ip_access' | 'cors') => `/policies/new/${kind}`;
+export const newPolicyPath = (kind: 'local_rate_limit' | 'jwt' | 'ip_access' | 'cors' | 'response_cache') =>
+  `/policies/new/${kind}`;
 
 /**
  * `new` is part of the console's own create URLs (`/routes/new`, `/policies/new/:kind`), and the

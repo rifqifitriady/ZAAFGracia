@@ -42,10 +42,10 @@ class RuntimeView:
         """`applied` reads the applied state (default: applied.json; the app passes `Applier.applied_state`, which
         includes a state the applier could not save yet). `busy` is true while an operation runs or an
         interrupted one waits for its reconcile: the live file is then ahead of the applied state by design, so
-        drift is not reported (Task 5 review I2, U3a final review I2). `settle` retries a deferred reconcile
+        drift is not reported. `settle` retries a deferred reconcile
         before each snapshot (the app passes `Applier.retry_reconcile`; True when it ran, contract §8).
         `on_status(sha, reason)` hears each fresh answer: the `config_sha256` gatewayd reported (None when it
-        did not report one), or the reason it could not be asked (the app's running-config holder, U3c I4)."""
+        did not report one), or the reason it could not be asked (the app's running-config holder)."""
         self._admin = admin
         self._live = live
         self._state_dir = state_dir

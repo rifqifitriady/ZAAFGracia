@@ -32,7 +32,7 @@ const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced (and a managed node sends in
 /// `Hello`).
-pub(crate) const CAPABILITIES: [&str; 19] = [
+pub(crate) const CAPABILITIES: [&str; 20] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -52,6 +52,7 @@ pub(crate) const CAPABILITIES: [&str; 19] = [
     "route_filters",
     "managed_staleness",
     "python_plugins",
+    "response_cache",
 ];
 
 /// Listed by a managed node only: the standalone `/v1/status` never claims
@@ -626,6 +627,7 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
     );
     register_lua_queue_depth(&metrics, &store);
     register_python_server_metrics(&metrics, &store);
+    gateway_runtime::register_cache_metrics(&metrics, &store);
     let hooks = ServerHooks {
         telemetry,
         metrics: Some(metrics),
@@ -1153,13 +1155,13 @@ mod tests {
     }
 
     #[test]
-    fn the_capability_list_is_unique_and_ends_with_python_plugins() {
+    fn the_capability_list_is_unique_and_ends_with_response_cache() {
         let mut names = CAPABILITIES.to_vec();
-        assert_eq!(names.len(), 19);
-        assert_eq!(names.last(), Some(&"python_plugins"));
+        assert_eq!(names.len(), 20);
+        assert_eq!(names.last(), Some(&"response_cache"));
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 19, "a capability is listed twice");
+        assert_eq!(names.len(), 20, "a capability is listed twice");
     }
 
     #[test]

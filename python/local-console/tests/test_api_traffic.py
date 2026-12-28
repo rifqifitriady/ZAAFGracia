@@ -140,7 +140,7 @@ def test_the_collector_is_stopped_when_the_app_shuts_down(tmp_path, gatewayd_bin
     assert stopped == [True]
 
 
-# --- apply mode: the address of the configuration gatewayd runs (U3c final review I4) ---------------------
+# --- apply mode: the address of the configuration gatewayd runs ---------------------
 
 
 class ApplyTraffic:

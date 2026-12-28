@@ -1338,6 +1338,80 @@ fn a_fail_open_entry_whose_plugin_the_server_lacks_is_unverified_not_refused() {
     assert!(!body.to_string().contains("something-else"), "{body}");
 }
 
+fn explain_cache(headers: &[&str], path: &str, output: &str) -> Output {
+    let config = example("gateway-cache.json");
+    let mut args = vec![
+        "explain",
+        "--config",
+        &config,
+        "--host",
+        "api.localhost",
+        "--method",
+        "GET",
+        "--path",
+        path,
+        "--output",
+        output,
+    ];
+    for header in headers {
+        args.extend(["--header", header]);
+    }
+    gatewayd(&args)
+}
+
+#[test]
+fn explain_says_a_plain_request_would_be_looked_up_in_the_cache() {
+    let out = explain_cache(&[], "/api/items", "text");
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("cache: the request would be looked up (policy `catalog-cache`)"),
+        "{text}"
+    );
+
+    let body = stdout_json(&explain_cache(&[], "/api/items", "json"));
+    assert_eq!(body["cache"]["policy_id"], "catalog-cache");
+    assert_eq!(body["cache"]["lookup"], true);
+    assert_eq!(body["cache"]["bypass_reason"], Value::Null);
+    assert_eq!(body["cache"]["default_ttl_seconds"], 60);
+    assert_eq!(body["cache"]["max_ttl_seconds"], 300);
+    assert_eq!(body["cache"]["vary"], json!(["accept-language"]));
+}
+
+#[test]
+fn explain_names_the_reason_a_request_would_skip_the_cache() {
+    let out = explain_cache(&["Authorization: x"], "/api/items", "text");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("cache: the request would not use the cache, authorization"),
+        "{text}"
+    );
+
+    let body = stdout_json(&explain_cache(&["Authorization: x"], "/api/items", "json"));
+    assert_eq!(body["cache"]["lookup"], false);
+    assert_eq!(body["cache"]["bypass_reason"], "authorization");
+
+    let body = stdout_json(&explain_cache(&["Range: bytes=0-9"], "/api/items", "json"));
+    assert_eq!(body["cache"]["lookup"], false);
+    assert_eq!(body["cache"]["bypass_reason"], "range");
+}
+
+#[test]
+fn explain_shows_no_cache_block_for_a_route_without_a_cache_policy() {
+    let out = gatewayd(&[
+        "explain",
+        "--config",
+        &example("gateway.json"),
+        "--host",
+        "api.localhost",
+        "--method",
+        "GET",
+        "--path",
+        "/api/orders",
+    ]);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("cache:"));
+}
+
 #[test]
 fn check_warns_that_references_cannot_be_resolved_offline() {
     let doc = json!({

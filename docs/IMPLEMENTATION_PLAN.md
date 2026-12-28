@@ -374,9 +374,12 @@ Bukti (E3, Desember 2026): spec `docs/design/specs/2026-12-14-upstream-health-e3
 
 **Target:** M2-extension. **Depends:** E1+V4/V6/V7. **Files target:** bounded cache runtime, config/capability, metrics dan cache isolation tests.
 
-- [ ] Tetapkan supported GET/HEAD/conditional/Vary subset, max object/body/total bytes/entries/TTL, eviction/invalidation dan config fingerprint; unsupported semantics bypass secara eksplisit.
-- [ ] Security policy tetap dievaluasi pada cache hit; default bypass Authorization/Cookie/Set-Cookie/private/no-store serta error, SSE/WebSocket/gRPC/Range yang belum didukung.
-- [ ] Uji cross-user/tenant leak, stale/invalidation, conditional/304, stampede, cancellation/oversize dan cache poisoning. Tidak ada Redis/shared store wajib.
+- [x] Tetapkan supported GET/HEAD/conditional/Vary subset, max object/body/total bytes/entries/TTL, eviction/invalidation dan config fingerprint; unsupported semantics bypass secara eksplisit.
+- [x] Security policy tetap dievaluasi pada cache hit; default bypass Authorization/Cookie/Set-Cookie/private/no-store serta error, SSE/WebSocket/gRPC/Range yang belum didukung.
+- [x] 3a. Uji untuk cache publik (E4a): kebocoran antarpemanggil (request ber-identitas dan header di luar daftar tertutup dilewati), stale/invalidasi, conditional/304, stampede, cancellation/oversize dan cache poisoning. Tidak ada Redis/shared store wajib.
+- [ ] 3b. Uji kebocoran principal/tenant dan partisinya (E4b, menunggu E2).
+
+Bukti (E4a, Desember 2026): spec `docs/design/specs/2026-12-24-response-cache-e4-design.md`, plan `docs/design/plans/2026-12-25-response-cache-e4a.md`. Kotak 1 dan 2 terpenuhi untuk cache publik, dan kotak 3a terpenuhi; kotak 3b (partisi principal/tenant dan ujinya) menunggu E2 (E4b). Kotak 1, 2 dan 3a dicentang setelah run CI Linux lulus; kotak 3b tetap terbuka sampai E4b. Keputusan pemilik 28 Desember 2026: jawaban dengan `Content-Encoding` yang tidak diterima request tidak disimpan (`encoding_not_accepted`); 304 dinilai setelah response header modifier route; entri basi dihapus bila origin menjawab 200 yang tidak dapat disimpan karena sifat jawabannya. Unit test `crates/gateway-runtime/src/cache/{key,eligibility,admission,store,route,hooks,admin}.rs`, `crates/gateway-config/tests/response_cache.rs`, kontrak Pingora `crates/gateway-runtime/tests/cache_contract.rs`, E2E `tests/integration/test_response_cache.py` (62 kasus) dan `tests/integration/test_distribution.py` (managed), dijalankan di macOS dan di CI Linux amd64 dan arm64 (semua workflow lulus pada commit `e7d61f7`). Soak `tests/performance/cache_soak.py` 40 dan 70 detik tanpa kegagalan (build debug). Di CI Linux test overhead entri dan soak cache job Package (dengan pemeriksaan rss/fd) lulus. Belum dijalankan: benchmark `tests/performance/cache_hit_miss.py` (pengukuran performa ditunda, tidak ada angka performa) dan soak 24 jam.
 
 ### E5 — OpenAPI draft import dan request schema validation
 

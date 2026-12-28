@@ -57,7 +57,7 @@ RESULTS_KEPT = 64
 # A deferred reconcile is retried by `/runtime` and `/context` polls at most this often (contract §8).
 RECONCILE_RETRY_SECONDS = 2.0
 # A reload whose console stopped still runs to its end in gatewayd (it never watches the client); after this
-# long since the `started` record it has either finished (and stamped `last_reload`) or never ran (Task 4 M3).
+# long since the `started` record it has either finished (and stamped `last_reload`) or never ran.
 RELOAD_BOUND_MS = int(RELOAD_TIMEOUT * 1000)
 AUDIT_PROBLEMS_KEPT = PROBLEMS_KEPT
 # admin.rs: 409 `reload_in_progress` (another reload, or a timed-out prepare still running) and
@@ -163,7 +163,7 @@ class Applier:
     ) -> None:
         """`on_applied(data)` is called with the bytes that became the applied revision (an `active` or
         `restart_pending` outcome, a reconcile that found the write live, an adopt), inside the operation, so the
-        diff base moves even when the HTTP caller went away (U3a final review I2, m2)."""
+        diff base moves even when the HTTP caller went away."""
         # First: a second console on the same state dir must fail before it touches anything. The app takes
         # the lock itself (`acquire_state_lock`) before it creates History, which removes stale temp files.
         self._lock_fd = lock_fd if lock_fd is not None else acquire_state_lock(state_dir)
@@ -185,11 +185,11 @@ class Applier:
         self._claimed: set[str] = set()  # accepted by the API, not yet finished or refused (see `claim`)
         self._started_at = 0.0  # time.monotonic() when the running operation took the lock (duration_ms)
         self._reconciled = False
-        # What applied.json should hold when saving it failed after a write (Task 4 review I1). It is the applied
+        # What applied.json should hold when saving it failed after a write. It is the applied
         # state for this process, and every later operation tries to save it first.
         self._pending_applied: Applied | None = None
-        self._tasks: set[asyncio.Task[Any]] = set()  # critical sections that outlive a cancelled caller (I2)
-        self._unsettled: str | None = None  # a dangling operation reconcile could not settle yet (M3)
+        self._tasks: set[asyncio.Task[Any]] = set()  # critical sections that outlive a cancelled caller
+        self._unsettled: str | None = None  # a dangling operation reconcile could not settle yet
         self._unsettled_record: dict[str, Any] | None = None  # its `started` record (no log scan per retry)
         self._last_retry = -RECONCILE_RETRY_SECONDS  # time.monotonic() of the last poll-driven retry
         self._on_applied = on_applied
@@ -297,7 +297,7 @@ class Applier:
             await asyncio.wait(set(self._tasks), timeout=timeout)
 
     async def _exclusive[T](self, operation_id: str, body: Callable[[], Awaitable[T]]) -> T:
-        """Runs `body` under the lock as its own task (Task 4 review I2). A cancelled caller only stops waiting:
+        """Runs `body` under the lock as its own task. A cancelled caller only stops waiting:
         the task finishes the pipeline, stores the outcome and releases the lock, so the audit pair always closes
         and `GET /apply/{id}` answers 409, then the stored outcome."""
         if self._lock.locked():
@@ -337,7 +337,7 @@ class Applier:
 
     def _replay(self, operation_id: str, kind: str) -> dict[str, Any] | None:
         """The stored outcome of `operation_id`, if it was an operation of this kind; another kind is a conflict
-        (Task 4 review M4: an adopt must never replay an apply, with empty bytes as the new base)."""
+        (an adopt must never replay an apply, with empty bytes as the new base)."""
         stored = self._results.get(operation_id)
         if stored is not None and stored.get("kind") != kind:
             raise ApplyRefused(409, "operation_conflict", "This operation id was used for another kind of operation.")
@@ -432,7 +432,7 @@ class Applier:
             now = self._now_ms()
             # History first: once the live file holds the new bytes, both revisions are already stored.
             # Prune never deletes the revision applied.json names, nor the previous one: an `inconsistent`
-            # result tells the operator to restore it (Task 4 review I3).
+            # result tells the operator to restore it.
             run.previous_history = self._history.save(run.old, now)
             if run.applied is None:
                 run.applied = Applied(0, run.old_sha, run.previous_history, run.generation_before, now, "ok")
@@ -535,7 +535,7 @@ class Applier:
     async def _reload(self, run: _Run) -> dict[str, Any]:
         response: AdminResponse | None = None
         for attempt in range(RELOAD_RETRIES + 1):
-            sent_at_ms = self._now_ms()  # gatewayd stamps `last_reload.at_ms` after it ran the request (M1)
+            sent_at_ms = self._now_ms()  # gatewayd stamps `last_reload.at_ms` after it ran the request
             try:
                 response = await self._admin.reload()
             except AdminError as error:
@@ -570,7 +570,7 @@ class Applier:
 
     async def _revert_unless_published(self, run: _Run, code: str, problems: list[dict[str, str]]) -> dict[str, Any]:
         """This reload published nothing, but another one (a SIGHUP holding the reload lock) may have loaded the
-        new file meanwhile (Task 4 review M2). Look once: the new sha running means never revert under it."""
+        new file meanwhile. Look once: the new sha running means never revert under it."""
         status = await self._status_or_none()
         if status is not None and run.new_sha != run.old_sha and status.get("config_sha256") == run.new_sha:
             generation = status.get("generation") if _is_int(status.get("generation")) else None
@@ -581,7 +581,7 @@ class Applier:
     def _ran_and_failed_since(status: dict[str, Any], sent_at_ms: int) -> bool:
         """`last_reload` shows a reload that finished (not `ok`) at or after the request was sent. admin.rs sets
         it in `finish`, before answering, for every outcome but `busy`; so the request is "not applied", not
-        "not applied yet" (Task 4 review M1)."""
+        "not applied yet"."""
         last = status.get("last_reload")
         if not isinstance(last, dict):
             return False
@@ -676,7 +676,7 @@ class Applier:
 
     def _close_refused(self, run: _Run, refused: ApplyRefused) -> None:
         """Closes the audit pair of an operation refused after `started` (nothing written): state `refused`,
-        the real HTTP status. `find_outcome` skips it, so a retry runs again (Task 5 review I1, Task 4 M5)."""
+        the real HTTP status. `find_outcome` skips it, so a retry runs again."""
         try:
             self._audit.append({
                 **self._record(run, "finished"), "state": REFUSED, "code": refused.code, "generation_after": None,
@@ -703,7 +703,7 @@ class Applier:
         problems = problems or []
         restore = run.previous_history if state == "inconsistent" else None
         applied = run.applied
-        # applied.json is written before the outcome is reported; a failure keeps it in memory (I1).
+        # applied.json is written before the outcome is reported; a failure keeps it in memory.
         if applied is not None and state in ("active", "restart_pending"):
             self._save_applied(Applied(
                 applied.seq + 1, run.new_sha, run.new_history, generation_after if state == "active" else None,

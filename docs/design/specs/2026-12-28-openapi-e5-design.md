@@ -665,9 +665,7 @@ Config shape (D8), rejection status codes (D10), `explain --body-file` and the d
 
 ## 18. ADR (also added to `docs/adr/DECISIONS.md`)
 
-The ADR number is **provisional until merge**: ADR-022 is taken by the response cache and the Kubernetes work is also in line for a number, so this one is written as ADR-024 and is renumbered at merge to the next free one.
-
-**ADR-024 — OpenAPI and JSON Schema subset for draft import and request validation (accepted)**
+**ADR-023 — OpenAPI and JSON Schema subset for draft import and request validation (accepted)**
 
 **Status:** accepted on 2026-12-28. Nothing is implemented yet.
 

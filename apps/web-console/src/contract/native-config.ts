@@ -57,7 +57,452 @@ export type QueryValue = string;
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
  * via the `definition` "policy".
  */
-export type Policy = LocalRateLimitPolicy | JwtPolicy | IpAccessPolicy | CorsPolicy;
+export type Policy =
+  | LocalRateLimitPolicy
+  | JwtPolicy
+  | IpAccessPolicy
+  | CorsPolicy
+  | {
+      id: string;
+      kind: 'response_cache';
+      ttl?: {
+        default_seconds?: number;
+        max_seconds?: number;
+        negative_max_seconds?: number;
+      };
+      max_body_bytes?: number;
+      max_head_bytes?: number;
+      max_bytes?: number;
+      /**
+       * @maxItems 8
+       */
+      vary?:
+        | []
+        | [HeaderName]
+        | [HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName, HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName, HeaderName, HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName, HeaderName, HeaderName, HeaderName, HeaderName]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ];
+      /**
+       * @maxItems 16
+       */
+      ignore_request_headers?:
+        | []
+        | [HeaderName]
+        | [HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName, HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName, HeaderName, HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName, HeaderName, HeaderName, HeaderName, HeaderName]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ];
+      /**
+       * @maxItems 16
+       */
+      bypass_request_headers?:
+        | []
+        | [HeaderName]
+        | [HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName, HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName, HeaderName, HeaderName, HeaderName]
+        | [HeaderName, HeaderName, HeaderName, HeaderName, HeaderName, HeaderName, HeaderName]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ]
+        | [
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName,
+            HeaderName
+          ];
+      /**
+       * @maxItems 16
+       */
+      bypass_query_params?:
+        | []
+        | [QueryName]
+        | [QueryName, QueryName]
+        | [QueryName, QueryName, QueryName]
+        | [QueryName, QueryName, QueryName, QueryName]
+        | [QueryName, QueryName, QueryName, QueryName, QueryName]
+        | [QueryName, QueryName, QueryName, QueryName, QueryName, QueryName]
+        | [QueryName, QueryName, QueryName, QueryName, QueryName, QueryName, QueryName]
+        | [QueryName, QueryName, QueryName, QueryName, QueryName, QueryName, QueryName, QueryName]
+        | [
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName
+          ]
+        | [
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName
+          ]
+        | [
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName
+          ]
+        | [
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName
+          ]
+        | [
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName
+          ]
+        | [
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName
+          ]
+        | [
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName
+          ]
+        | [
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName,
+            QueryName
+          ];
+      revision?: number;
+      partition?: 'none' | 'principal' | 'tenant';
+    };
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
  * via the `definition` "headerName".
@@ -107,6 +552,15 @@ export interface GatewayConfig {
       queue_timeout_ms: number;
     };
     plugin_servers?: PluginServer[];
+    response_cache_store?: {
+      max_total_bytes?: number;
+      max_entries?: number;
+      /**
+       * Total bytes of fills in flight. When omitted, gatewayd uses the smaller of 16777216 (16 MiB) and max_total_bytes, so the default shown here applies only to a store whose max_total_bytes is at least that large.
+       */
+      max_fill_bytes?: number;
+      fill_timeout_ms?: number;
+    };
   };
 }
 export interface ListenerTls {
