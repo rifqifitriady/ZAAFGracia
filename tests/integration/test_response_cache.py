@@ -14,6 +14,7 @@ import socket
 import subprocess
 import threading
 import time
+import uuid
 
 import h2.config
 import h2.connection
@@ -28,7 +29,7 @@ from test_ip_access import reload_to
 from test_policy import jwks, jwt_policy, signing_key, trust, wait_for  # noqa: F401  (fixtures)
 
 HOST = {"host": "api.localhost"}
-CANARY = "canary-9f3a7c1e-do-not-log"  # an obviously fake secret, never a credential
+CANARY = f"canary-{uuid.uuid4().hex}"  # an obviously fake secret built per run, never a credential
 
 
 @pytest.fixture
@@ -126,9 +127,9 @@ def test_vary_keeps_one_entry_per_value_and_the_default_policy_ignores_nothing_e
 
 def test_an_expired_entry_is_revalidated_and_a_304_refreshes_it(start_gateway, up, port):
     gw = start_gateway(cache_config(port, up.address))
-    up.rule("/api/r", headers=[("Cache-Control", "max-age=1")], etag='"v1"')
+    up.rule("/api/r", headers=[("Cache-Control", "max-age=3")], etag='"v1"')
     assert get(gw, "/api/r").text == "/api/r#1"
-    time.sleep(1.3)
+    time.sleep(3.4)
     again = get(gw, "/api/r")
     assert again.status_code == 200 and again.text == "/api/r#1"  # the stored body, after a 304
     assert up.count("/api/r") == 2
@@ -151,6 +152,9 @@ def test_an_expired_entry_is_revalidated_and_a_304_refreshes_it(start_gateway, u
         ({"range": "bytes=0-1"}, "range"),
         ({"cache-control": "no-store"}, "request_no_store"),
         ({"x-http-method-override": "DELETE"}, "method_override"),
+        ({"proxy-authorization": f"Basic {CANARY}"}, "authorization"),
+        ({"x-original-url": "/admin"}, "unknown_header"),
+        ({"x-rewrite-url": "/admin"}, "unknown_header"),
     ],
 )
 def test_requests_that_carry_identity_or_unkeyed_inputs_bypass_the_cache(start_gateway, up, port, headers, reason):
@@ -163,9 +167,22 @@ def test_requests_that_carry_identity_or_unkeyed_inputs_bypass_the_cache(start_g
     assert logged(gw, path, 2)[-1]["cache_reason"] == reason
     # What the bypassed request carried is never stored: the next public caller still gets the public entry.
     assert get(gw, path).text == "/api/leak#1"
+    # The other order, on a cold key: the request that carries the input comes first and must leave nothing
+    # behind, so the public caller after it gets an answer of its own and only then a stored one.
+    cold = "/api/leak-cold"
+    entries = status_cache(gw)["entries"]
+    first = get(gw, cold, headers)
+    assert first.text == "/api/leak-cold#1" and "age" not in first.headers
+    assert status_cache(gw)["entries"] == entries  # nothing was stored for the credentialed answer
+    public = get(gw, cold)
+    assert public.text == "/api/leak-cold#2" and "age" not in public.headers  # never the credentialed answer
+    assert get(gw, cold).text == "/api/leak-cold#2" and up.count(cold) == 2  # the public answer is the stored one
+    assert logged(gw, cold, 3)[0]["cache_reason"] == reason
 
 
 def test_inputs_the_gateway_removes_cannot_poison_an_entry(start_gateway, up, port):
+    """The gateway removes these inputs for every route; the test shows that on a cached route the upstream
+    never sees them and so they cannot shape the stored answer. It is not a test of the cache's own rules."""
     gw = start_gateway(cache_config(port, up.address))
     path = "/api/poison"
     spoofed = {"x-forwarded-host": "evil.example", "x-forwarded-proto": "https", "x-real-ip": "203.0.113.9",
@@ -260,6 +277,8 @@ def test_concurrent_misses_share_one_upstream_request(start_gateway, up, port):
         t.join()
     assert len(results) == 20 and set(results) == {"/api/slow#1"}
     assert up.count("/api/slow") == 1
+    lines = [e["cache"] for e in logged(gw, "/api/slow", 20)]
+    assert lines.count("miss") == 1 and set(lines) == {"miss", "hit"}  # one filled, the others were served by it
     assert metric(gw, "gatewayd_cache_fill_bytes") == 0
 
 
@@ -280,15 +299,23 @@ def test_a_chunked_body_over_the_limit_is_not_stored_and_releases_everything(sta
 
 def test_a_client_that_leaves_during_a_fill_leaves_no_entry_and_no_held_bytes(start_gateway, up, port):
     gw = start_gateway(cache_config(port, up.address))
-    up.rule("/api/cancel", headers=[("Cache-Control", "max-age=60")], delay=0.6)
+    delay = 1.0
+    up.rule("/api/cancel", headers=[("Cache-Control", "max-age=60")], delay=delay)
     with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
         sock.sendall(b"GET /api/cancel HTTP/1.1\r\nhost: api.localhost\r\n\r\n")
-        time.sleep(0.2)
-    time.sleep(1.2)
+        # The client leaves only once the upstream holds the request, so a fill really was under way.
+        assert wait_until(lambda: up.count("/api/cancel") == 1), "the upstream never received the request"
+        reached = time.monotonic()
+    assert wait_until(lambda: metric(gw, "gatewayd_cache_fills_in_flight") == 0)
+    # Wait until the upstream's answer would have been complete, so a fill finished for a client that is gone
+    # would have been stored by now.
+    time.sleep(max(0.0, reached + delay + 1.0 - time.monotonic()))
     assert metric(gw, "gatewayd_cache_fill_bytes") == 0
     assert metric(gw, "gatewayd_cache_fills_in_flight") == 0
+    assert status_cache(gw)["entries"] == 0
     again = get(gw, "/api/cancel")
-    assert again.status_code == 200
+    assert again.status_code == 200 and "age" not in again.headers  # a plain miss, not an entry
+    assert again.text == "/api/cancel#2" and up.count("/api/cancel") == 2
 
 
 def test_entries_never_exceed_the_store_limits(start_gateway, up, port):
@@ -317,7 +344,7 @@ def test_flush_of_one_route_and_of_the_store(start_gateway, up, port):
     assert get(gw, "/api/a").text == "/api/a#2"  # refilled
     assert "age" in get(gw, "/other/a").headers  # the other route kept its entry
     code, body = flush(gw)
-    assert code == 200 and body["flushed_entries"] >= 2
+    assert code == 200 and body["flushed_entries"] == 2
     assert get(gw, "/other/a").text.endswith("#2")
     assert any(e.get("event") == "cache_flushed" for e in gw.lines())
 
@@ -358,11 +385,12 @@ def test_a_reload_that_changes_the_route_makes_old_entries_unreachable_and_an_un
 
 def test_a_fill_that_started_before_a_flush_is_not_stored(start_gateway, up, port):
     gw = start_gateway(cache_config(port, up.address))
-    up.rule("/api/race", headers=[("Cache-Control", "max-age=60")], delay=0.8)
+    up.rule("/api/race", headers=[("Cache-Control", "max-age=60")], delay=1.5)
     holder: list[str] = []
     t = threading.Thread(target=lambda: holder.append(get(gw, "/api/race").text))
     t.start()
-    time.sleep(0.3)
+    # The flush comes once the upstream has the request and before it answers.
+    assert wait_until(lambda: up.count("/api/race") == 1), "the upstream never received the request"
     assert flush(gw)[0] == 200
     t.join()
     assert holder == ["/api/race#1"]
@@ -475,11 +503,21 @@ def test_a_hit_is_still_refused_by_ip_access(start_gateway, up, port):
 def test_a_hit_still_spends_the_rate_limit(start_gateway, up, port):
     limit = {"id": "limit", "kind": "local_rate_limit", "rate_per_second": 1, "burst": 2, "key": "client_ip"}
     gw = start_gateway(with_policy(cache_config(port, up.address), limit))
-    first, second, third = (get(gw, "/api/rl") for _ in range(3))
+    # The bucket refills one token a second, so the three requests must land within a short window; on a
+    # runner that stalls in between, the bucket is left to fill again and the three are repeated.
+    for attempt in range(4):
+        path = f"/api/rl{attempt}"
+        started = time.monotonic()
+        first, second, third = (get(gw, path) for _ in range(3))
+        if time.monotonic() - started < 0.8:
+            break
+        time.sleep(2.5)
+    else:
+        pytest.fail("three requests never landed within 0.8 seconds")
     assert (first.status_code, second.status_code) == (200, 200)
     assert "age" not in first.headers and "age" in second.headers  # a miss, then a hit
     assert third.status_code == 429  # the entry is fresh, and the limit still decides
-    assert up.count("/api/rl") == 1
+    assert up.count(path) == 1
 
 
 def test_a_hit_still_needs_a_valid_token(start_gateway, up, port, jwks, trust, signing_key):
@@ -490,12 +528,15 @@ def test_a_hit_still_needs_a_valid_token(start_gateway, up, port, jwks, trust, s
     refused = get(gw, "/api/jwt")
     assert refused.status_code == 401 and refused.json()["code"] == "unauthorized"
     assert up.count("/api/jwt") == 1
+    assert status_cache(gw)["entries"] == 1  # the entry is there, and still does not answer
     token = f"Bearer {signing_key.token('alice')}"
     # With a token the request is served, but it carries `Authorization`, so it bypasses the cache.
     ok = wait_for(lambda: (r := get(gw, "/api/jwt", {"authorization": token})).status_code == 200 and r)
     assert "age" not in ok.headers and ok.text == "/api/jwt#2"
     assert get(gw, "/api/jwt").status_code == 401  # and the stored entry never answers without one
-    assert logged(gw, "/api/jwt", 4)[-2]["cache_reason"] == "authorization"
+    assert wait_until(
+        lambda: any(e.get("cache_reason") == "authorization" for e in gw.access_log() if e["path"] == "/api/jwt")
+    ), "the request that carried a token was not logged as a bypass"
 
 
 def test_a_hit_carries_the_cors_headers_of_this_request_and_the_upstream_never_sees_origin(start_gateway, up, port):
@@ -632,13 +673,13 @@ def test_a_404_is_stored_only_with_negative_caching(start_gateway, up, port):
     get(gw, "/api/missing")
     get(gw, "/api/missing")
     assert up.count("/api/missing") == 2
-    reload_to(gw, cache_config(port, up.address, {"ttl": {"negative_max_seconds": 2}}), 2)
+    reload_to(gw, cache_config(port, up.address, {"ttl": {"negative_max_seconds": 3}}), 2)
     first = get(gw, "/api/missing")
     second = get(gw, "/api/missing")
     assert (first.status_code, second.status_code) == (404, 404) and "age" in second.headers
     assert up.count("/api/missing") == 3
-    # The upstream asked for 60 seconds; the negative cap of 2 seconds is what counts.
-    time.sleep(2.4)
+    # The upstream asked for 60 seconds; the negative cap of 3 seconds is what counts.
+    time.sleep(3.4)
     get(gw, "/api/missing")
     assert up.count("/api/missing") == 4
 
@@ -654,9 +695,9 @@ def test_a_404_is_stored_only_with_negative_caching(start_gateway, up, port):
 )
 def test_a_304_that_cannot_refresh_removes_the_entry_and_does_not_loop(start_gateway, up, port, name, value):
     gw = start_gateway(cache_config(port, up.address))
-    up.rule("/api/r304", headers=[("Cache-Control", "max-age=1")], etag='"v1"', not_modified_headers=[(name, value)])
+    up.rule("/api/r304", headers=[("Cache-Control", "max-age=3")], etag='"v1"', not_modified_headers=[(name, value)])
     assert get(gw, "/api/r304").text == "/api/r304#1"
-    time.sleep(1.3)
+    time.sleep(3.4)
     revalidating = get(gw, "/api/r304")  # the 304 is answered from the stored body, once
     assert revalidating.text == "/api/r304#1" and up.count("/api/r304") == 2
     assert "if-none-match" in up.headers_of(1)
@@ -739,6 +780,7 @@ def test_no_secret_reaches_the_log_the_metrics_or_the_status_for_any_reason(star
         up.rule(f"/api/canary/{name}", headers=headers)
         get(gw, f"/api/canary/{name}")
         get(gw, f"/api/canary/{name}")
+        logged(gw, f"/api/canary/{name}", 2)  # both lines are written before the log is read below
     for name, (path, reason) in seen.items():
         entry = logged(gw, path, 1)[-1]
         assert (entry["cache"], entry["cache_reason"]) == ("bypass", reason), name
@@ -748,10 +790,8 @@ def test_no_secret_reaches_the_log_the_metrics_or_the_status_for_any_reason(star
     assert code == 200
     everything = gw.log_path.read_text() + gw.metrics() + json.dumps(status) + json.dumps(flushed[1])
     assert c not in everything
-    assert {"set_cookie", "private", "no_store", "vary_star", "cors_reflected"} <= {
-        reason for reason in ("set_cookie", "private", "no_store", "vary_star", "cors_reflected")
-        if metric(gw, f'gatewayd_cache_not_stored_total{{reason="{reason}"}}') >= 1
-    }
+    for reason in ("set_cookie", "private", "no_store", "vary_star", "cors_reflected"):
+        assert metric(gw, f'gatewayd_cache_not_stored_total{{reason="{reason}"}}') >= 1, reason
 
 
 # ---- the coding of a stored answer, a 304 through the modifier, and a stale entry --------------------
@@ -791,6 +831,11 @@ def test_an_answer_the_request_cannot_decode_is_not_stored_and_an_entry_is_never
     assert len(refused) >= 4 and {e["cache"] for e in refused} == {"miss"}
     # The gzip class still has its entry.
     assert "age" in get(gw, "/api/gz", {"accept-encoding": "gzip"}).headers
+    # A class that also forbids identity is a key of its own, not the entry above.
+    before = up.count("/api/gz")
+    no_identity = {"accept-encoding": "gzip, identity;q=0"}
+    assert "age" not in get(gw, "/api/gz", no_identity).headers and up.count("/api/gz") == before + 1
+    assert "age" in get(gw, "/api/gz", no_identity).headers and up.count("/api/gz") == before + 1
     # A class that forbids identity cannot take an answer without a coding either.
     up.rule("/api/plain", headers=[("Cache-Control", "max-age=60")])
     for _ in range(2):
@@ -803,7 +848,7 @@ def test_a_304_is_judged_after_the_response_header_modifier_and_the_modifier_run
     config = cache_config(port, up.address)
     config["spec"]["routes"][0]["filters"] = [{
         "type": "response_header_modifier",
-        "set": [{"name": "cache-control", "value": "public, max-age=2"}],
+        "set": [{"name": "cache-control", "value": "public, max-age=3"}],
         "add": [{"name": "x-edge", "value": "once"}],
     }]
     gw = start_gateway(config)
@@ -812,12 +857,12 @@ def test_a_304_is_judged_after_the_response_header_modifier_and_the_modifier_run
     first = get(gw, "/api/mod")
     assert first.text == "/api/mod#1" and first.headers.get_list("x-edge") == ["once"]
     assert "age" in get(gw, "/api/mod").headers and up.count("/api/mod") == 1  # stored: the modifier decided
-    time.sleep(2.4)
+    time.sleep(3.4)
     revalidated = get(gw, "/api/mod")
     assert revalidated.status_code == 200 and revalidated.text == "/api/mod#1"  # the stored body, after a 304
     assert up.count("/api/mod") == 2 and up.headers_of()["if-none-match"] == ['"v1"']
     assert revalidated.headers.get_list("x-edge") == ["once"]  # applied once, not once for the 200 and once for the 304
-    assert revalidated.headers.get_list("cache-control") == ["public, max-age=2"]
+    assert revalidated.headers.get_list("cache-control") == ["public, max-age=3"]
     # The 304 refreshed the entry: it is fresh again and answers without the upstream.
     hit = get(gw, "/api/mod")
     assert hit.text == "/api/mod#1" and "age" in hit.headers and up.count("/api/mod") == 2
@@ -828,12 +873,12 @@ def test_a_304_is_judged_after_the_response_header_modifier_and_the_modifier_run
 
 def test_a_stale_entry_goes_when_the_origin_answers_no_store_and_stays_through_a_server_error(start_gateway, up, port):
     gw = start_gateway(cache_config(port, up.address))
-    stored = {"headers": [("Cache-Control", "max-age=1")], "etag": '"v1"'}
+    stored = {"headers": [("Cache-Control", "max-age=3")], "etag": '"v1"'}
     # No-store: the origin no longer stands behind the stored answer, so it is removed.
     up.rule("/api/gone", **stored)
     assert get(gw, "/api/gone").text == "/api/gone#1"
-    assert status_cache(gw)["entries"] == 1
-    time.sleep(1.4)
+    assert wait_until(lambda: status_cache(gw)["entries"] == 1)
+    time.sleep(3.4)
     up.rule("/api/gone", headers=[("Cache-Control", "no-store")], body=b"now private")
     answer = get(gw, "/api/gone")
     assert answer.status_code == 200 and answer.text == "now private"
@@ -847,7 +892,7 @@ def test_a_stale_entry_goes_when_the_origin_answers_no_store_and_stays_through_a
     up.rule("/api/kept", **stored)
     assert get(gw, "/api/kept").text == "/api/kept#1"
     entries = status_cache(gw)["entries"]
-    time.sleep(1.4)
+    time.sleep(3.4)
     up.rule("/api/kept", status=503, headers=[("Cache-Control", "max-age=60")], body=b"unavailable")
     failed = get(gw, "/api/kept")
     assert failed.status_code == 503 and failed.text == "unavailable"

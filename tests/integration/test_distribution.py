@@ -434,10 +434,12 @@ def test_a_node_applies_the_response_cache_hot_and_flushes_it_while_managed(
     cp: ControlPlane, start_node: Callable[..., ManagedNode], echo: Any
 ) -> None:
     """The store, a `response_cache` policy and a resize are applied by the running node without a
-    restart, removing them empties the store, and the flush endpoint works on a managed node because it
-    changes no configuration (a reload still does, and stays refused)."""
+    restart (same process, same control-plane stream), the enabled store serves a hit, the flush
+    endpoint empties it on a managed node because it changes no configuration (a reload still does,
+    and stays refused), and a document without the store removes it again."""
     set_id = enrolled(cp, "edge-1")
     node = start_node()
+    pid = node.proc.pid
     a = echo("echo-a")
     port = free_port()
 
@@ -445,12 +447,16 @@ def test_a_node_applies_the_response_cache_hot_and_flushes_it_while_managed(
         config = document(
             port, node.socket, [backend("echo-a", a.address)], response_cache_store={"max_entries": max_entries}
         )
-        config["spec"]["policies"] = [{"id": "cache", "kind": "response_cache"}]
+        # The echo upstream says nothing about freshness, so the policy supplies it.
+        config["spec"]["policies"] = [{"id": "cache", "kind": "response_cache", "ttl": {"default_seconds": 60}}]
         config["spec"]["routes"][0]["policy_ids"] = ["cache"]
         return config
 
     def flushes() -> list[str]:
-        return [line for line in node.log_path.read_text().splitlines() if '"cache_flushed"' in line]
+        return node.events("cache_flushed")
+
+    def streams() -> int:
+        return len([e for e in cp.distributor_events("stream_opened") if e.get("node_id") == "edge-1"])
 
     # Before the first snapshot there is nothing to flush; the refusal writes no event.
     code, body = node.request("POST", "/v1/cache/flush")
@@ -463,15 +469,24 @@ def test_a_node_applies_the_response_cache_hot_and_flushes_it_while_managed(
     cp.publish(set_id, cached(100))
     wait_for(lambda: converged(cp, set_id, "edge-1", 2), 15, "the ACK that enables the cache")
     assert node.status()["cache"]["max_entries"] == 100
+    # The store that was just enabled serves: a miss, then a hit.
+    asked = [httpx.get(f"http://127.0.0.1:{port}/api/x", headers={"host": "api.localhost"}, timeout=5) for _ in range(2)]
+    assert [r.status_code for r in asked] == [200, 200]
+    assert "age" not in asked[0].headers and "age" in asked[1].headers
+    assert node.status()["cache"]["entries"] == 1
     cp.publish(set_id, cached(50))
     wait_for(lambda: converged(cp, set_id, "edge-1", 3), 15, "the ACK that resizes the store")
     assert node.status()["cache"]["max_entries"] == 50
     code, body = node.request("POST", "/v1/cache/flush")
-    assert code == 200 and body["flushed_entries"] == 0
-    assert len(flushes()) == 1
+    assert code == 200 and body["flushed_entries"] == 1
+    # The entry is unreachable at once; the janitor removes it a moment later.
+    wait_for(lambda: node.status()["cache"]["entries"] == 0, 15, "the sweep after the flush")
+    assert [(e["scope"], e["entries"]) for e in flushes()] == [("store", 1)]
     assert node.request("POST", "/v1/reload")[0] == 409
     # The first document without the store is a rollback target: it applies hot and leaves the cache dormant.
     cp.publish(set_id, plain)
     wait_for(lambda: converged(cp, set_id, "edge-1", 4), 15, "the ACK of the rollback")
     assert node.status()["cache"] is None
-    assert node.proc.poll() is None
+    # Never restarted: the same process, and the one control-plane stream it opened at the start.
+    assert node.proc.poll() is None and node.proc.pid == pid
+    assert streams() == 1

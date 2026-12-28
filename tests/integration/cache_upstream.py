@@ -81,7 +81,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 if self.command != "HEAD":
                     self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             pass  # the gateway gave up on this fill
 
     do_GET = do_HEAD = do_POST = do_PUT = _serve
