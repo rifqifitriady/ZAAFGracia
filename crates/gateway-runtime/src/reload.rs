@@ -329,7 +329,7 @@ impl Reloader {
         self.apply_snapshot(trigger, bytes, &SecretBundle::empty())
     }
 
-    /// `apply_bytes` with the snapshot's secret bundle (E2a): listeners that
+    /// `apply_bytes` with the snapshot's secret bundle: listeners that
     /// name their certificate by reference are checked against it before the
     /// generation is prepared and swap their certificate once it is published.
     pub fn apply_snapshot(

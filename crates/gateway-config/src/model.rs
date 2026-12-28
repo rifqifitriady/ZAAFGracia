@@ -107,10 +107,10 @@ pub struct ListenerTls {
     pub certificate_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_key_file: Option<String>,
-    /// Id of a secret holding the certificate chain (managed mode, E2a).
+    /// Id of a secret holding the certificate chain (managed mode only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate_ref: Option<String>,
-    /// Id of a secret holding the private key (managed mode, E2a).
+    /// Id of a secret holding the private key (managed mode only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_key_ref: Option<String>,
 }

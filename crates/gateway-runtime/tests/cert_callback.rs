@@ -1,6 +1,6 @@
-//! Spike S1 (spec O1 and O14): a Pingora `TlsAccept::certificate_callback`
-//! that reads its certificate from an `ArcSwap` cell serves the new
-//! certificate to the next handshake, on an acceptor that has none.
+//! A Pingora `TlsAccept::certificate_callback` that reads its certificate
+//! from an `ArcSwap` cell serves the new certificate to the next handshake,
+//! on an acceptor that has none.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -131,7 +131,7 @@ async fn the_next_handshake_serves_the_swapped_certificate() {
         handshake(&acceptor, &accept).await.as_deref(),
         Some("second.test")
     );
-    // O14: the callback ran once per full handshake, with no certificate on the acceptor.
+    // The callback ran once per full handshake, with no certificate on the acceptor.
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
