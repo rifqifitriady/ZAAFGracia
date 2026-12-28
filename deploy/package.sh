@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds one release tarball from a compiled gatewayd binary.
 # Usage: deploy/package.sh VERSION ARCH BINARY OUT_DIR
-#   VERSION  e.g. 0.1.0 (must match the workspace version)
+#   VERSION  e.g. 0.2.0 (must match the workspace version)
 #   ARCH     amd64 | arm64
 #   BINARY   path to the release gatewayd for ARCH
 #   OUT_DIR  where zaaf-gracia-VERSION-linux-ARCH.tar.gz is written
