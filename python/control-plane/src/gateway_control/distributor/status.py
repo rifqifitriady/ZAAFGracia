@@ -11,7 +11,7 @@ import psycopg
 from gateway_control.distributor.sessions import Session, errors_of, revision_of
 from gateway_control.distributor.plan_cache import SetSnapshot
 from gateway_control.problems import storable_text
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.store import node_status as status_store
 from gateway_control.store.pool import Database
 

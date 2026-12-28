@@ -29,7 +29,7 @@ from pki import TestCa
 from psycopg import sql
 
 from gateway_control.app import create_app
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.settings import OidcSettings, Settings, load_settings
 from gateway_control.store.migrate import load_migrations, migrate
 from gateway_control.validate import GatewaydRunner

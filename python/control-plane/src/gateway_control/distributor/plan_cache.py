@@ -20,7 +20,7 @@ from uuid import UUID
 from gateway_control import plan
 from gateway_control.distributor import PAYLOAD_FORMAT
 from gateway_control.distributor.capabilities import required_capabilities
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.store.pool import Connection
 from gateway_control.store.secrets import SealedPin, pin_digest
 

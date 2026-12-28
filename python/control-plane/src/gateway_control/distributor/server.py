@@ -34,8 +34,8 @@ from gateway_control.distributor.sessions import Close, Session, SessionRegistry
 from gateway_control.distributor.status import StatusWriter
 from gateway_control.logs import log
 from gateway_control.problems import Problem
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
-from gateway_control.proto.gateway.control.v1 import control_pb2_grpc as rpc
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.proto.gateway.control.v1 import control_pb2_grpc as rpc
 from gateway_control.secret_keys import FileKeyWrap
 from gateway_control.settings import Settings, load_keks
 from gateway_control.store import node_identities as identities_store

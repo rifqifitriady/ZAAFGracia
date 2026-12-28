@@ -15,13 +15,17 @@ coalesce into the newest); see [Distributor (C2)](#distributor-c2). Every publis
 
 ## Install
 
-Python 3.12 or newer. Every dependency is pinned with hashes in `requirements.lock`.
+Python 3.12 or newer. Every third-party dependency is pinned with hashes in `requirements.lock`. The
+control plane imports the distributor core, the sibling package `python/distributor-core`
+(`gateway_distributor`), which the Kubernetes controller shares; install it after the lock file, also
+without dependencies (its pins are the same as this package's, and a test keeps them equal).
 
 ```sh
 cd python/control-plane
 python3 -m venv .venv
 .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements.lock
 .venv/bin/python -m pip install --no-deps --no-build-isolation -e .
+.venv/bin/python -m pip install --no-deps --no-build-isolation -e ../distributor-core
 ```
 
 ## Configuration
@@ -676,8 +680,10 @@ The test session starts a throwaway cluster with `initdb` and `pg_ctl` on a priv
 set `GATEWAY_CONTROL_TEST_DSN` (a superuser DSN; CI does this). `ZAAF_GATEWAYD` overrides the path
 of `target/release/gatewayd`.
 
-Generated gRPC code lives in `src/gateway_control/proto/` and is checked in; after a change to
-`contracts/proto`, run `scripts/gen_proto.sh` (CI fails when it drifts). The managed-mode
+Generated gRPC code lives in `python/distributor-core/src/gateway_distributor/proto/`, the only
+copy in the repository, and is checked in; after a change to `contracts/proto`, run
+`../distributor-core/scripts/gen_proto.sh .venv/bin/python` (CI fails when it drifts). The core's own
+tests run with `cd ../distributor-core && ../control-plane/.venv/bin/python -m pytest -q`. The managed-mode
 end-to-end tests run a real `gatewayd --managed`, `gateway-control serve` and `distributor`:
 
 ```sh

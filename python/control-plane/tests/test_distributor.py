@@ -27,7 +27,7 @@ from pki import TestCa
 
 from gateway_control.distributor import outbox_consumer, plan_cache, sessions
 from gateway_control.problems import Problem
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.store.drafts import canonical_bytes
 
 Start = Callable[..., RunningDistributor]

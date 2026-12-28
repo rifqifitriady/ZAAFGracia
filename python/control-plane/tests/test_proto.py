@@ -1,12 +1,13 @@
-"""The checked-in Python code generated from contracts/proto (C2 spec §5.5): it imports from inside
-the package and round-trips the messages the distributor sends."""
+"""The checked-in Python code generated from contracts/proto (C2 spec §5.5; since K1a it lives in the
+distributor core, `gateway_distributor.proto`): it imports from inside the package and round-trips the
+messages the distributor sends."""
 
 from __future__ import annotations
 
 import hashlib
 
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
-from gateway_control.proto.gateway.control.v1 import control_pb2_grpc as rpc
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.proto.gateway.control.v1 import control_pb2_grpc as rpc
 
 
 def test_the_generated_code_round_trips_a_snapshot() -> None:
@@ -27,8 +28,11 @@ def test_the_generated_code_round_trips_a_snapshot() -> None:
 
 
 # The SHA-256 of the serialized descriptor, which excludes comments (C3 §8, C2 review A14). A field,
-# number, name or type change fails here until this constant is updated on purpose.
-DESCRIPTOR_SHA256 = "a4891b617d1935138cbef6fad2a5239e750e5a9749ee11d3e6c2e2490912a5e8"
+# number, name or type change fails here until this constant is updated on purpose. The file name is
+# part of the serialized descriptor, so K1a's move of the generated code from `gateway_control.proto`
+# to `gateway_distributor.proto` changed this value and nothing on the wire: the core's
+# `tests/test_proto.py` proves the schema equal to the former value (`a4891b61...`).
+DESCRIPTOR_SHA256 = "03f290f19e957874b6875831655ed742b96fd6bfa53c4a8e8eeeeaee29f7d4c9"
 
 
 def test_the_descriptor_is_pinned() -> None:

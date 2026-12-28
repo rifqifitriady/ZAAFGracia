@@ -30,7 +30,7 @@ from gateway_control.distributor import PAYLOAD_FORMAT
 from gateway_control.distributor.identity import PeerIdentity
 from gateway_control.distributor.plan_cache import SetPlan, SetSnapshot
 from gateway_control.problems import storable_text
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 
 HELLO_TIMEOUT_SECONDS = 10.0
 HEARTBEAT_SECONDS = 10.0

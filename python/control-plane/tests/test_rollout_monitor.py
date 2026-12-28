@@ -24,7 +24,7 @@ from gateway_control.distributor.plan_cache import SetPlan, SetSnapshot, load_pl
 from gateway_control.distributor.rollout_monitor import RolloutMonitor
 from gateway_control.distributor.sessions import Session, SessionRegistry
 from gateway_control.problems import Problem
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.store import rollouts as rollouts_store
 from gateway_control.store.drafts import canonical_bytes
 from gateway_control.store.pool import Database
