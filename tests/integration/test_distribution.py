@@ -428,3 +428,50 @@ def test_a_not_ready_nack_is_resent_and_a_permanent_one_is_not(cp: ControlPlane,
     fake.no_snapshot(2.5)
     assert len(sent(cp, second.revision.snapshot_id)) == 1
     assert len([e for e in cp.distributor_events("stream_opened") if e.get("node_id") == "edge-2"]) == 1
+
+
+def test_a_node_applies_the_response_cache_hot_and_flushes_it_while_managed(
+    cp: ControlPlane, start_node: Callable[..., ManagedNode], echo: Any
+) -> None:
+    """The store, a `response_cache` policy and a resize are applied by the running node without a
+    restart, removing them empties the store, and the flush endpoint works on a managed node because it
+    changes no configuration (a reload still does, and stays refused)."""
+    set_id = enrolled(cp, "edge-1")
+    node = start_node()
+    a = echo("echo-a")
+    port = free_port()
+
+    def cached(max_entries: int) -> dict[str, Any]:
+        config = document(
+            port, node.socket, [backend("echo-a", a.address)], response_cache_store={"max_entries": max_entries}
+        )
+        config["spec"]["policies"] = [{"id": "cache", "kind": "response_cache"}]
+        config["spec"]["routes"][0]["policy_ids"] = ["cache"]
+        return config
+
+    def flushes() -> list[str]:
+        return [line for line in node.log_path.read_text().splitlines() if '"cache_flushed"' in line]
+
+    # Before the first snapshot there is nothing to flush; the refusal writes no event.
+    code, body = node.request("POST", "/v1/cache/flush")
+    assert (code, body.get("code")) == (503, "not_ready")
+    assert flushes() == []
+    plain = document(port, node.socket, [backend("echo-a", a.address)])
+    cp.publish(set_id, plain)
+    wait_for(lambda: converged(cp, set_id, "edge-1", 1), 15, "the first ACK")
+    assert node.status()["cache"] is None
+    cp.publish(set_id, cached(100))
+    wait_for(lambda: converged(cp, set_id, "edge-1", 2), 15, "the ACK that enables the cache")
+    assert node.status()["cache"]["max_entries"] == 100
+    cp.publish(set_id, cached(50))
+    wait_for(lambda: converged(cp, set_id, "edge-1", 3), 15, "the ACK that resizes the store")
+    assert node.status()["cache"]["max_entries"] == 50
+    code, body = node.request("POST", "/v1/cache/flush")
+    assert code == 200 and body["flushed_entries"] == 0
+    assert len(flushes()) == 1
+    assert node.request("POST", "/v1/reload")[0] == 409
+    # The first document without the store is a rollback target: it applies hot and leaves the cache dormant.
+    cp.publish(set_id, plain)
+    wait_for(lambda: converged(cp, set_id, "edge-1", 4), 15, "the ACK of the rollback")
+    assert node.status()["cache"] is None
+    assert node.proc.poll() is None
