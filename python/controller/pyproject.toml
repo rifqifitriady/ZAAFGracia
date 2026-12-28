@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gateway-controller"
+version = "0.1.0"
+description = "ZAAF Gracia Kubernetes controller: watches, leader election and a work queue for Kubernetes-native deployment sets"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "GPL-3.0-only"
+dependencies = [
+  "httpx2==2.16.2",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest==9.2.0",
+]
+
+[project.scripts]
+gateway-controller = "gateway_controller.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error"]

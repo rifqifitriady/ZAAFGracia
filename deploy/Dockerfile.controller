@@ -1,0 +1,55 @@
+# ZAAF Gracia Kubernetes controller image. The build context is the repository root.
+#   docker build -f deploy/Dockerfile.controller -t zaaf-gracia-controller:0.1.0 .
+# K1b ships the controller skeleton: watches, leader election, work queue, health and metrics. The
+# `gatewayd` binary that the reconcile loop uses to validate documents is added in K1c.
+# Run read-only, with the config mounted:
+#   docker run --read-only -v ./controller.json:/etc/gateway-controller/controller.json:ro \
+#     zaaf-gracia-controller:0.1.0 check --config /etc/gateway-controller/controller.json
+# - The service account token and CA come from the pod; outside a cluster set `kube.api_server`.
+# - SIGTERM stops leader work, releases the Lease and exits within a few seconds; the manifests set
+#   terminationGracePeriodSeconds: 30.
+# - Supply chain: the base image is pinned by digest; the runtime environment is installed from
+#   `requirements-runtime.lock` (hash-checked, no test packages, no pip, no setuptools); the distro's
+#   `python3` is not pinned and the final stage upgrades the packages of the base, so every release
+#   build takes Ubuntu's current security fixes, and the CI job scans the built image and fails on a
+#   fixed high or critical finding.
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS build
+
+# hadolint ignore=DL3008
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 python3-venv \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY python/controller/pyproject.toml python/controller/README.md python/controller/requirements-build.lock python/controller/requirements-runtime.lock ./
+COPY python/controller/src ./src
+# /opt/build (pip and setuptools) builds the wheel and stays in this stage. /opt/controller is made
+# without pip and receives the runtime lock and the wheel, installed by the build environment's pip.
+RUN python3 -m venv /opt/build \
+ && /opt/build/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements-build.lock \
+ && /opt/build/bin/python -m pip wheel --disable-pip-version-check --no-deps --no-build-isolation --wheel-dir /wheels . \
+ && python3 -m venv --without-pip /opt/controller \
+ && /opt/build/bin/python -m pip --python /opt/controller/bin/python install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements-runtime.lock \
+ && /opt/build/bin/python -m pip --python /opt/controller/bin/python install --disable-pip-version-check --no-deps --no-index /wheels/*.whl
+
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+
+# The digest pins the base, and a pinned base ages: `upgrade` takes the fixes Ubuntu has published for
+# the packages the base already holds (libc, login, passwd) since that digest was made, so a fixed
+# finding in the base cannot reach the image. The upgrade comes first so that the added packages are
+# the current ones too.
+# hadolint ignore=DL3008
+RUN apt-get update \
+ && apt-get -y upgrade --no-install-recommends \
+ && apt-get install -y --no-install-recommends ca-certificates python3 \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system --gid 10001 controller \
+ && useradd --system --uid 10001 --gid controller --no-create-home \
+      --home-dir /nonexistent --shell /usr/sbin/nologin controller
+
+COPY --from=build /opt/controller /opt/controller
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+EXPOSE 8472
+USER 10001:10001
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/opt/controller/bin/gateway-controller"]
+CMD ["run", "--config", "/etc/gateway-controller/controller.json"]

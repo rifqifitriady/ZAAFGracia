@@ -1,5 +1,25 @@
 # Changelog dokumentasi
 
+## Rilis v0.2.0 — 28 Desember 2026
+
+- Catatan rilis `docs/releases/v0.2.0.md` ditulis final (judul `# ZAAF Gracia v0.2.0`, tanpa teks draf): isi rilis (M2: C1, C2, C3a, C3b, C4a sampai C4d, U3m-a sampai U3m-c, E2a, ditambah E3, E1a dan E1b), instalasi, upgrade dari v0.1.0, perubahan perilaku, batas yang diketahui dan tabel bukti. Pernyataan jumlah kapabilitas dikoreksi menurut kode (`apps/gatewayd/src/serve.rs`): 19 nama pada node standalone (v0.1.0: 11) dan 20 pada node managed, yang menambah `secret_bundle`.
+- Batas yang dicatat apa adanya: audit aksesibilitas manual (NFR-11) untuk console belum dikerjakan seorang pun, sign-in diuji hanya terhadap penyedia identitas tiruan, profil latensi plugin Python (p95 dan p99) dan semua anggaran performa lain tidak diukur, serta uji pengguna (NFR-01), soak 24 jam (NFR-10) dan baseline 1.000 req/s (NFR-02/03) tetap tidak diukur.
+- Versi workspace di `Cargo.toml` dan `Cargo.lock` menjadi 0.2.0; contoh versi di `deploy/package.sh` dan `deploy/Dockerfile.gatewayd` disesuaikan.
+- IMPLEMENTATION_PLAN: kotak C1 dan C2 dicentang, masing-masing dengan penunjuk bukti (test dan PR). Di C1, fungsi `validate_draft` dan `publish_draft` dan validator stdin/stdout berbentuk endpoint Admin API dan file sementara menurut spec C1 §13, dan test source ownership berjalan di C2. Kotak milestone lain tidak diubah.
+- Diselaraskan: README (lencana, subjudul, Quick start, baris status C1, Roadmap, Limits), OPERATIONS (batas yang diketahui), runbook rilis.
+
+## Image gateway: upgrade paket base — 28 Desember 2026
+
+- `deploy/Dockerfile.gatewayd`: tahap akhir kini menjalankan `apt-get upgrade` dari pocket keamanan Ubuntu sebelum memasang `ca-certificates` dan `libssl3t64`, dengan alasan dan gaya komentar yang sama seperti `deploy/Dockerfile.controller` (base image tetap terpin dengan digest, daftar apt tetap dihapus). Sebabnya: pemindaian image controller menemukan temuan HIGH yang sudah punya perbaikan di base yang sama (libc6/libc-bin, login/passwd), dan image gateway memakai digest dan paket yang sama.
+- Hanya `Dockerfile.gatewayd` dan `Dockerfile.controller` yang ada di `deploy/`; tidak ada Dockerfile lain. Tidak ada tes yang menegaskan daftar paket atau ukuran image: `deploy/tests/container-smoke.sh` (langkah "Container test" di `package.yml`) memeriksa uid, kesehatan, reload dan shutdown. Belum ada workflow yang memindai image gateway.
+- Status bukti: Docker tidak dijalankan secara lokal; bukti satu-satunya adalah langkah "Container test" di CI untuk amd64 dan arm64.
+
+## K1b — 28 Desember 2026
+
+- Kerangka controller Kubernetes (K1b): `python/controller` (`gateway_controller`: settings, klien REST Kubernetes tipis, informer dengan list/watch/410/relist dan batas store, antrean kunci dengan deduplication dan retry ber-backoff, leader election dengan Lease yang dilepas saat shutdown, health, metrik) dan kontrak `contracts/config/controller-v1alpha1.schema.json` (hanya kunci yang dipakai K1b; `classes` dan `pods` menyusul di K1c). Belum ada reconcile, ledger, class claim, stream node maupun status: itu K1c; manifest dan suite `kind` adalah K1d.
+- `deploy/Dockerfile.controller` (image runtime tanpa pip dan alat uji, base image terpin dengan digest), `examples/kubernetes/controller-config.json` dan `.github/workflows/controller.yml` (test dengan fake API server, build image dan pemindaian image).
+- Status bukti: 173 test dijalankan di macOS dengan Python 3.12 terhadap fake API server. Job `controller` di `controller.yml` lulus di CI Linux; pemindaian image pada run pertama gagal pada temuan base image, dan setelah tahap akhir Dockerfile meng-upgrade paket base, job `image` lulus seluruhnya (termasuk pemindaian) pada commit `710cc8a`. Perilaku terhadap API server Kubernetes nyata belum dijalankan; lihat `docs/evidence/kubernetes-k1b/README.md`.
+
 ## E2a — 28 Desember 2026
 
 - Secret write-only per deployment set: endpoint admin `/deployment-sets/{id}/secrets` (buat, tambah versi, retire, revoke, hapus, daftar metadata), nilai dienkripsi dengan envelope (data key per versi dibungkus key-encryption key dari file `secrets.keks`) dan tidak pernah dikembalikan, ditulis ke log atau audit. Perintah baru `gateway-control rewrap-secrets [--dry-run]` untuk rotasi key. Migrasi `0004_secrets.sql` (tanpa down-migration).
@@ -17,7 +37,7 @@
 - Kapabilitas baru `response_cache` (daftar `CAPABILITIES` kini 20 nama; control plane meminta nama itu untuk dokumen yang memuat store atau policy). `partition` selain `none` ditolak dengan `CAPABILITY_UNAVAILABLE` sampai E2.
 - Fitur `cache` Pingora diaktifkan; dependensi baru `httpdate` pada `gateway-runtime`.
 - Diselaraskan: OPERATIONS (bagian Response cache, tabel metrik dan access log, batas admin socket, batasan), README, ACCEPTANCE_MATRIX (FR-37 sebagian), IMPLEMENTATION_PLAN (E4), ADR-022, spec E4 (7.1, 7.2, 7.4, 7.6, 10.1, 10.3 dan baris V7 mengikuti yang dibangun), contoh `gateway-cache.json` dan `gateway-demo.json` (29 policy).
-- Status bukti: unit, kontrak Pingora, E2E lokal, test managed dengan PostgreSQL lokal dan soak 40 dan 70 detik dijalankan di macOS (build debug). Belum dijalankan: CI Linux (termasuk rss/fd soak dan pengukuran ulang overhead entri), benchmark (`oha` belum terpasang, jadi tidak ada angka performa) dan soak 24 jam.
+- Status bukti: unit, kontrak Pingora, E2E lokal, test managed dengan PostgreSQL lokal dan soak 40 dan 70 detik dijalankan di macOS (build debug). Di CI Linux amd64 dan arm64 semua workflow lulus pada commit `e7d61f7`, termasuk test overhead entri dan soak cache pada job Package dengan pemeriksaan rss/fd. Belum dijalankan: benchmark (pengukuran performa ditunda, jadi tidak ada angka performa) dan soak 24 jam.
 
 ## U3-managed, bagian c — 26 Desember 2026
 

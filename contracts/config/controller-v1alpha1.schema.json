@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gateway.example.org/schemas/controller-v1alpha1.schema.json",
+  "title": "ZAAF Gracia Kubernetes controller configuration (K1b keys)",
+  "description": "The file read by `gateway-controller run --config FILE`. A key is published here in the slice that first uses it; K1c adds `classes`, `pods` (or the `sets` that imply them), `defaults`, `distributor`, `source_lease_seconds`, `ledger` and the Secret keys, and until then they are unknown keys.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["cluster_id", "namespace", "watch_namespaces"],
+  "properties": {
+    "cluster_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"},
+    "controller_name": {"type": "string", "default": "gateway.example.org/controller", "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/[A-Za-z0-9._/-]{1,253}$"},
+    "namespace": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"},
+    "watch_namespaces": {
+      "type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"},
+      "description": "At most limits.max_gateways entries: every namespace needs one slot of the shared Gateway cap."
+    },
+    "leader": {
+      "type": "object", "additionalProperties": false,
+      "description": "The controller also refuses a config unless retry_period_seconds x 1.2 < renew_deadline_seconds and renew_deadline_seconds + retry_period_seconds x 1.2 < lease_duration_seconds, so leader work stops before the Lease can be taken.",
+      "properties": {
+        "lease_name": {"type": "string", "default": "zaaf-gracia-controller"},
+        "lease_duration_seconds": {"type": "integer", "minimum": 5, "maximum": 300, "default": 15},
+        "renew_deadline_seconds": {"type": "integer", "minimum": 3, "maximum": 299, "default": 10},
+        "retry_period_seconds": {"type": "integer", "minimum": 1, "maximum": 60, "default": 2}
+      }
+    },
+    "health": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"address": {"type": "string", "default": "127.0.0.1:8472"}}
+    },
+    "kube": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "api_server": {"type": "string", "description": "Default: https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT. Plain http is accepted for a loopback address only."},
+        "token_file": {"type": "string", "default": "/var/run/secrets/kubernetes.io/serviceaccount/token"},
+        "ca_file": {"type": ["string", "null"], "default": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"}
+      }
+    },
+    "limits": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "max_gateways": {"type": "integer", "minimum": 1, "maximum": 5000, "default": 500},
+        "max_classes": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100}
+      }
+    },
+    "queue": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "workers": {"type": "integer", "minimum": 1, "maximum": 8, "default": 2},
+        "resync_seconds": {"type": "integer", "minimum": 60, "maximum": 86400, "default": 600}
+      }
+    }
+  }
+}

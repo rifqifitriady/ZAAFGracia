@@ -1,0 +1,86 @@
+name: controller
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "python/controller/**"
+      - "contracts/config/controller-v1alpha1.schema.json"
+      - "examples/kubernetes/controller-config.json"
+      - "deploy/Dockerfile.controller"
+      - ".github/workflows/controller.yml"
+  pull_request:
+    paths:
+      - "python/controller/**"
+      - "contracts/config/controller-v1alpha1.schema.json"
+      - "examples/kubernetes/controller-config.json"
+      - "deploy/Dockerfile.controller"
+      - ".github/workflows/controller.yml"
+  schedule:
+    - cron: "17 4 * * 1"  # weekly: a new finding in the pinned base or in a locked package shows without a change
+  workflow_dispatch:
+
+concurrency:
+  group: controller-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  controller:
+    name: Controller (Linux amd64, fake API server)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install python3-venv
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y python3-venv
+      - name: Install the controller (hash-checked)
+        working-directory: python/controller
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements.lock
+          .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+      - name: Tests (unit and fake API server)
+        working-directory: python/controller
+        run: .venv/bin/python -m pytest -q
+      - name: The shipped example config passes `check`
+        working-directory: python/controller
+        run: .venv/bin/gateway-controller check --config ../../examples/kubernetes/controller-config.json
+
+  image:
+    name: Controller image (Linux amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: docker build -f deploy/Dockerfile.controller -t zaaf-gracia-controller:ci .
+      - name: The image checks the example config with a read-only root filesystem and runs as uid 10001
+        run: |
+          docker run --rm --read-only \
+            -v "$PWD/examples/kubernetes/controller-config.json:/etc/gateway-controller/controller.json:ro" \
+            zaaf-gracia-controller:ci check --config /etc/gateway-controller/controller.json
+          test "$(docker run --rm --entrypoint id zaaf-gracia-controller:ci -u)" = "10001"
+      - name: The image holds the runtime packages only (no pip, no test tools, no build tools)
+        run: |
+          docker run --rm --entrypoint /opt/controller/bin/python zaaf-gracia-controller:ci -c \
+            "import importlib.util as u, sys; found = [m for m in ('pip', 'pytest', '_pytest', 'pluggy', 'iniconfig', 'pygments', 'colorama', 'setuptools', 'pkg_resources') if u.find_spec(m)]; print(found); sys.exit(1 if found else 0)"
+      - name: Scan the image for known vulnerabilities (fails on a fixed high or critical finding)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: zaaf-gracia-controller:ci
+          version: v0.70.0
+          scan-type: image
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          ignore-unfixed: "true"
+          exit-code: "1"
+          hide-progress: true

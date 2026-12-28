@@ -3,7 +3,7 @@
 # nothing is compiled here. Run read-only:
 #   docker run --read-only --tmpfs /run/gateway:mode=0750,uid=10001,gid=10001 \
 #     -v ./gateway.json:/etc/gateway/gateway.json:ro -p 8080:8080 \
-#     --stop-timeout 75 zaaf-gracia:0.1.0
+#     --stop-timeout 75 zaaf-gracia:0.2.0
 # - Config: the listener must bind 0.0.0.0:8080 (the shipped examples use
 #   127.0.0.1, which `-p` cannot reach; see deploy/tests/container-gateway.json),
 #   and the mounted file must be readable by uid 10001. Without the tmpfs the
@@ -25,10 +25,14 @@
 #   stderr (`docker logs`).
 FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
-# The base image is pinned by digest; libssl3t64 is left unpinned on purpose so
-# each release build picks up Ubuntu's security fixes for OpenSSL.
+# The digest pins the base, and a pinned base ages: `upgrade` takes the fixes Ubuntu has published for
+# the packages the base already holds (libc, login, passwd) since that digest was made, so a fixed
+# finding in the base cannot reach the image. The upgrade comes first so that the added packages are
+# the current ones too. libssl3t64 is left unpinned on purpose, so each release build also picks up
+# Ubuntu's security fixes for OpenSSL.
 # hadolint ignore=DL3008
 RUN apt-get update \
+ && apt-get -y upgrade --no-install-recommends \
  && apt-get install -y --no-install-recommends ca-certificates libssl3t64 \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 gateway \
