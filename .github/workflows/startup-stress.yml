@@ -1,0 +1,101 @@
+name: startup-stress
+
+# Starts and stops the release gatewayd thousands of times with the configurations of the end-to-end
+# suite, and counts the processes that die from a signal. It exists to measure how often gatewayd
+# crashes at start-up (a SIGSEGV seen on Linux amd64, about once in a few thousand starts) and to
+# catch a crash with a core dump and a native backtrace. Opt-in: run it by hand from the Actions tab.
+on:
+  workflow_dispatch:
+    inputs:
+      cycles:
+        description: "Starts per architecture"
+        default: "12000"
+      parallel:
+        description: "Processes at a time"
+        default: "6"
+      max_minutes:
+        description: "Stop starting new processes after this many minutes"
+        default: "14"
+
+  # TEMPORARY: lets this pull request run the job once, before the workflow is on main.
+  pull_request:
+    paths:
+      - ".github/workflows/startup-stress.yml"
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  OPENSSL_NO_VENDOR: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stress:
+    name: Start-up stress ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake libssl-dev pkg-config python3-venv gdb libc6-dbg
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+      - name: Build release binary
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+        run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
+      - name: Install the test dependencies
+        run: |
+          python3 -m venv .venv-e2e
+          .venv-e2e/bin/pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r tests/integration/requirements.lock
+      - name: Keep core dumps of crashed processes
+        run: scripts/ci-cores.sh enable "$RUNNER_TEMP/cores"
+      - name: Prove the capture on a gatewayd that is aborted
+        run: |
+          ulimit -c unlimited
+          cd tests/integration
+          ../../.venv-e2e/bin/python startup_stress.py --canary
+          cd ../..
+          scripts/ci-cores.sh report "$RUNNER_TEMP/cores" "$PWD/target/release/gatewayd" | tee "$RUNNER_TEMP/canary.txt"
+          # The backtrace must name gatewayd's own functions with a source line, or the capture is useless.
+          grep -q "gatewayd::" "$RUNNER_TEMP/canary.txt"
+          grep -qE "apps/gatewayd/src/[a-z_]+\.rs:[0-9]+" "$RUNNER_TEMP/canary.txt"
+          rm -rf "$RUNNER_TEMP/cores"
+          mkdir -p "$RUNNER_TEMP/cores"
+      - name: Start and stop gatewayd many times
+        env:
+          CYCLES: ${{ inputs.cycles || '12000' }}
+          PARALLEL: ${{ inputs.parallel || '6' }}
+          MAX_MINUTES: ${{ inputs.max_minutes || '14' }}
+        run: |
+          ulimit -c unlimited
+          cd tests/integration
+          ../../.venv-e2e/bin/python startup_stress.py \
+            --cycles "$CYCLES" --parallel "$PARALLEL" --max-minutes "$MAX_MINUTES" \
+            --summary "$RUNNER_TEMP/stress-summary.json"
+      - name: Backtraces of crashed processes
+        if: failure()
+        run: scripts/ci-cores.sh report "$RUNNER_TEMP/cores" "$PWD/target/release/gatewayd"
+      - name: Upload the cores, binaries, backtraces and summary
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-evidence-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/cores
+            ${{ runner.temp }}/stress-summary.json
+          if-no-files-found: ignore
+          retention-days: 14
