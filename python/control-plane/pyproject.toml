@@ -31,7 +31,10 @@ codegen = [
 ]
 
 [project.scripts]
-gateway-control = "gateway_control.cli:main"
+gateway-control = "gateway_control_entry:main"
+
+[tool.setuptools]
+py-modules = ["gateway_control_entry"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

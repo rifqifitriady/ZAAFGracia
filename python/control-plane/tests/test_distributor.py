@@ -667,6 +667,41 @@ def test_a_second_distributor_cannot_share_the_port(start_distributor: Start, ma
         running.call(second.stop())
 
 
+@pytest.mark.parametrize("how", ["listen_fails", "cancelled"])
+def test_a_start_that_fails_or_is_cancelled_part_way_stops_everything_it_started(
+    start_distributor: Start, make_settings: Callable[..., Any], distributor_section: dict[str, Any], monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """Whatever `start` did before the failure (the pool, the background tasks, the core) is stopped again."""
+    from gateway_control.distributor.server import Distributor, ListenUnavailable
+
+    running = start_distributor()  # only for its event loop and database
+    second = Distributor(make_settings(distributor=distributor_section))
+
+    async def listens_never() -> None:
+        if how == "listen_fails":
+            raise ListenUnavailable("distributor.listen.address")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(second.core, "start", listens_never)
+
+    async def attempt() -> None:
+        task = asyncio.ensure_future(second.start())
+        if how == "cancelled":
+            while not second._tasks:  # the background tasks exist: start is waiting in the core's start
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            task.cancel()
+        with pytest.raises(ListenUnavailable if how == "listen_fails" else asyncio.CancelledError):
+            await task
+
+    running.call(attempt())
+
+    async def state() -> tuple[bool, bool, bool]:
+        return second.stopping, all(task.done() for task in second._tasks), second.db._pool.closed
+
+    assert running.call(state()) == (True, True, True)
+
+
 # --- addresses -----------------------------------------------------------------------------------
 
 
@@ -1120,7 +1155,7 @@ def test_the_stream_cap_counts_live_handlers_not_only_the_registry(
 def test_the_server_gets_keepalive_handshake_connection_and_rpc_limits(
     start_distributor: Start, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from gateway_control.distributor import server
+    from gateway_distributor import server
 
     seen: list[dict[str, Any]] = []
     real = grpc.aio.server
@@ -1151,7 +1186,7 @@ def test_the_server_gets_keepalive_handshake_connection_and_rpc_limits(
 def test_a_connection_that_never_starts_tls_is_closed_at_the_handshake_timeout(
     start_distributor: Start, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from gateway_control.distributor import server
+    from gateway_distributor import server
 
     monkeypatch.setattr(server, "HANDSHAKE_TIMEOUT_MS", 300)
     running = start_distributor()
@@ -1172,7 +1207,7 @@ def test_keepalive_cuts_a_paused_node_and_spares_a_live_one(
     """Keepalive cuts a peer that stopped answering at the transport, also where the stream's own
     timers do not (here: idle and heartbeat pushed out of the way). A live node answers the PINGs,
     and neither side calls them too many."""
-    from gateway_control.distributor import server
+    from gateway_distributor import server
 
     monkeypatch.setattr(server, "KEEPALIVE_TIME_MS", 200)
     monkeypatch.setattr(server, "KEEPALIVE_TIMEOUT_MS", 500)
@@ -1195,7 +1230,7 @@ def test_keepalive_cuts_a_paused_node_and_spares_a_live_one(
 def test_the_rpc_cap_and_the_connection_age_apply(
     start_distributor: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from gateway_control.distributor import server
+    from gateway_distributor import server
 
     monkeypatch.setattr(sessions, "MAX_STREAMS", 1)
     monkeypatch.setattr(server, "RPC_HEADROOM", 0)

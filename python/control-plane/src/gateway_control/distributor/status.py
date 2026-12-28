@@ -4,9 +4,13 @@ node is still registered to the stream's set (review L1) and resets the compatib
 
 `SEEN_FLUSH_SECONDS` is read at use time, so tests can shorten it.
 
-`StatusWriter` is the control plane's `StatusSink` (`gateway_distributor.interfaces`)."""
+`StatusWriter` is the control plane's `StatusSink` (`gateway_distributor.interfaces`). `after` is called
+with the session after an accepted stream, after an ApplyResult is written and after a stream is
+closed: the rollout monitor's wake-up (`Distributor.poke_if_cohort`), which the core knows nothing of."""
 
 from __future__ import annotations
+
+from collections.abc import Callable
 
 import psycopg
 
@@ -31,9 +35,14 @@ def errors_of(result: pb.ApplyResult) -> list[dict[str, str]]:
     ]
 
 
+def _nothing(session: Session) -> None:
+    return None
+
+
 class StatusWriter:
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, after: Callable[[Session], None] = _nothing) -> None:
         self.db = db
+        self.after = after
 
     async def accepted(self, session: Session) -> bool:
         """False when the node is no longer registered to the stream's set: deleted, or moved to
@@ -58,6 +67,7 @@ class StatusWriter:
         if connected_at is None:
             return False
         session.connected_at = connected_at
+        self.after(session)
         return True
 
     async def sent(self, session: Session, snapshot: SetSnapshot) -> None:
@@ -85,12 +95,16 @@ class StatusWriter:
                 errors=[] if ack else errors_of(result),
                 active=active,
             )
+        self.after(session)
 
     async def closed(self, session: Session) -> None:
         if session.connected_at is None:
             return  # never accepted: there is no row of this stream
-        async with self.db.connection() as conn, conn.transaction():
-            await status_store.closed(conn, session.node_id, session.connected_at)
+        try:
+            async with self.db.connection() as conn, conn.transaction():
+                await status_store.closed(conn, session.node_id, session.connected_at)
+        finally:
+            self.after(session)
 
     async def flush_seen(self, sessions: list[Session]) -> None:
         seen = [s for s in sessions if s.seen]

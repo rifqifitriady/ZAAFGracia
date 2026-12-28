@@ -28,6 +28,11 @@ python3 -m venv .venv
 .venv/bin/python -m pip install --no-deps --no-build-isolation -e ../distributor-core
 ```
 
+A checkout that is updated with `git pull` alone, without that last command, cannot import the core:
+importing `gateway_control` raises a `ModuleNotFoundError` whose message names the command, and the
+`gateway-control` command prints that message as one line and exits 1. An environment installed before
+K1a runs the `-e .` line once more, so that its `gateway-control` command is the new one.
+
 ## Configuration
 
 One JSON file, read once at startup. Unknown keys are rejected; any error exits with status 2.

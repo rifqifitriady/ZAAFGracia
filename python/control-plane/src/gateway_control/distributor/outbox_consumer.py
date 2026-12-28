@@ -92,6 +92,10 @@ class OutboxConsumer:
             loaded = await self.secrets.attach(conn, loaded)
         return loaded
 
+    async def current(self, set_id: UUID) -> SetPlan | None:
+        """`SnapshotSource.current` (`gateway_distributor.interfaces`): the set's plan for a new stream."""
+        return await self.plan_for(set_id)
+
     async def plan_for(self, set_id: UUID) -> SetPlan | None:
         """The set's plan for a new stream, as the database holds it now (spec §7.3), so a restore
         is seen at once. It first reads only the plan key and returns the cached plan when that
