@@ -794,7 +794,8 @@
             "key": {
               "enum": [
                 "client_ip",
-                "jwt_subject"
+                "jwt_subject",
+                "consumer"
               ]
             }
           },
@@ -1397,7 +1398,7 @@
     },
     "requestHeaderName": {
       "type": "string",
-      "pattern": "^(?!x-forwarded-)[a-z0-9!#$%&'*+.^_`|~-]{1,128}$",
+      "pattern": "^(?!x-forwarded-)(?!x[-_]zaaf[-_]auth(?:[-_]|$))[a-z0-9!#$%&'*+.^_`|~-]{1,128}$",
       "not": {
         "enum": [
           "host",

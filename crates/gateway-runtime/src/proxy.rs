@@ -28,6 +28,7 @@ use crate::cors::{self, CorsState};
 use crate::deadline::{DEADLINE_EXCEEDED, Deadline};
 use crate::events::{self, Telemetry};
 use crate::health::{self, Cause, HealthTicket, NO_HEALTHY_UPSTREAM, PassiveOutcome};
+use crate::identity_headers;
 use crate::lifecycle::Lifecycle;
 use crate::limits::{InFlight, InFlightPermit, request_head_bytes};
 use crate::plugin_step::{self, Stop};
@@ -100,6 +101,8 @@ pub struct RequestCtx {
     header_mutations: Vec<gateway_lua::HeaderMutation>,
     /// Set by the policy step when the route's JWT policy accepted the token.
     identity: Option<Identity>,
+    /// Identity headers dropped for size when they were set (E2b1).
+    identity_headers_dropped: u8,
     /// What the route's native policies decided; `None` when it binds none.
     policy_outcome: Option<PolicyOutcome>,
     /// What the route's plugins did; `None` when it binds none.
@@ -162,6 +165,7 @@ impl RequestCtx {
             rewrite: None,
             header_mutations: Vec::new(),
             identity: None,
+            identity_headers_dropped: 0,
             policy_outcome: None,
             plugin_outcome: None,
             plugin_id: None,
@@ -215,6 +219,12 @@ impl ProxyHttp for GatewayProxy {
         let client = resolved.client;
         let fallback = resolved.fallback.is_some();
         ctx.client = Some(resolved);
+
+        // 1b. The reserved `x-zaaf-auth` request headers are removed in every
+        // spelling, on every route and listener, before anything reads the
+        // headers: the policies, the plugins and the upstream see only what
+        // the gateway itself sets from a validated identity (E2b1).
+        identity_headers::strip_reserved(session.req_header_mut());
 
         // 1a. A managed node past its staleness limit (C3 spec §10.6, E1 spec
         // §7 row 1a) refuses every new request before admission, `ip_access`
@@ -492,6 +502,21 @@ impl ProxyHttp for GatewayProxy {
             None => peer_ip(session).map(|ip| ip.to_string()),
         };
         sanitize_forwarding_headers(upstream_request, forwarded_for.as_deref())?;
+        // Again, next to the forwarding headers: nothing a filter, a plugin
+        // or any other code added since step 1b survives (E2b1).
+        identity_headers::strip_reserved(upstream_request);
+        // A JWT policy with `forward_credential: false` keeps the token from
+        // the upstream: removed here, after the identity was taken in
+        // `request_filter` and before the filters and the plugins' header
+        // changes are applied. Plugin input never carried it (it hides
+        // credential headers), so no plugin sees it either way.
+        if ctx
+            .identity
+            .as_ref()
+            .is_some_and(|identity| !identity.forward_credential)
+        {
+            identity_headers::remove_credential(upstream_request);
+        }
         shape_upstream_request(
             &ctx.snapshot,
             ctx.route_index,
@@ -499,7 +524,14 @@ impl ProxyHttp for GatewayProxy {
             &ctx.header_mutations,
             &ctx.request_id,
             upstream_request,
-        )
+        )?;
+        // The identity headers come last, only from the validated identity
+        // of a policy that asked for them.
+        if let Some(identity) = ctx.identity.as_ref().filter(|i| i.forward) {
+            ctx.identity_headers_dropped =
+                identity_headers::set_identity_headers(upstream_request, identity)?;
+        }
+        Ok(())
     }
 
     async fn upstream_response_filter(
@@ -684,6 +716,7 @@ impl ProxyHttp for GatewayProxy {
             jwt_policy: ctx.identity.as_ref().map(|i| i.policy_id.as_str()),
             auth_method: ctx.identity.as_ref().map(|i| i.method.as_str()),
             consumer_id: ctx.identity.as_ref().and_then(|i| i.consumer.as_deref()),
+            identity_headers_dropped: ctx.identity_headers_dropped,
             policy: ctx.policy_outcome,
             plugin: ctx.plugin_outcome,
             plugin_id: ctx.plugin_id.as_deref(),

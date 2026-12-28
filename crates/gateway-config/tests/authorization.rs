@@ -363,3 +363,123 @@ fn an_unknown_kind_still_lists_authorization_among_the_kinds() {
     let err = parse_config(&common::bytes(&document)).unwrap_err();
     assert!(err.problems[0].message.contains("authorization"), "{err:?}");
 }
+
+fn limit(id: &str, key: &str) -> Value {
+    json!({ "id": id, "kind": "local_rate_limit", "rate_per_second": 5, "burst": 5, "key": key })
+}
+
+#[test]
+fn a_consumer_rate_limit_needs_a_jwt_policy_on_the_route() {
+    let policies = json!([
+        jwt("jwt", "https://issuer.example.test", None),
+        limit("per-consumer", "consumer")
+    ]);
+    assert_eq!(
+        problems(&doc(policies.clone(), &["jwt", "per-consumer"])),
+        []
+    );
+    assert_eq!(
+        problems(&doc(policies, &["per-consumer"])),
+        [(
+            codes::MISSING_DEPENDENCY,
+            "/spec/routes/0/policy_ids/0".to_string()
+        )]
+    );
+    // The other keys keep their meaning.
+    let by_ip = json!([limit("by-ip", "client_ip")]);
+    assert_eq!(problems(&doc(by_ip, &["by-ip"])), []);
+}
+
+#[test]
+fn identity_forward_parses_and_is_written_back_as_it_was_read() {
+    let on = doc(
+        json!([jwt(
+            "jwt",
+            "https://issuer.example.test",
+            Some(json!({"forward": true}))
+        )]),
+        &["jwt"],
+    );
+    let config = parse_config(&common::bytes(&on)).unwrap();
+    let round = serde_json::to_value(&config.spec.policies[0]).unwrap();
+    assert_eq!(round["identity"], json!({"forward": true}));
+    let off = doc(
+        json!([jwt(
+            "jwt",
+            "https://issuer.example.test",
+            Some(json!({"forward": false}))
+        )]),
+        &["jwt"],
+    );
+    let config = parse_config(&common::bytes(&off)).unwrap();
+    let round = serde_json::to_value(&config.spec.policies[0]).unwrap();
+    // An explicit false is kept, like every other optional field (spec 11.1): a load and a save
+    // do not change the document.
+    assert_eq!(round["identity"], json!({"forward": false}));
+    let wrong = doc(
+        json!([jwt(
+            "jwt",
+            "https://issuer.example.test",
+            Some(json!({"forward": "yes"}))
+        )]),
+        &["jwt"],
+    );
+    assert!(parse_config(&common::bytes(&wrong)).is_err());
+}
+
+#[test]
+fn a_request_header_modifier_cannot_touch_any_spelling_of_the_identity_prefix() {
+    for name in [
+        "x-zaaf-auth",
+        "x-zaaf-auth-consumer",
+        "x_zaaf_auth_consumer",
+        "x-zaaf_auth-roles",
+        "x_zaaf-auth",
+    ] {
+        for change in [
+            json!({"type": "request_header_modifier", "set": [{"name": name, "value": "v"}]}),
+            json!({"type": "request_header_modifier", "add": [{"name": name, "value": "v"}]}),
+            json!({"type": "request_header_modifier", "remove": [name]}),
+        ] {
+            let mut document = common::minimal();
+            document["spec"]["routes"][0]["filters"] = json!([change.clone()]);
+            let found = problems(&document);
+            assert!(
+                found
+                    .iter()
+                    .any(|(code, _)| *code == codes::SCHEMA_VIOLATION),
+                "{change}: {found:?}"
+            );
+        }
+    }
+    // A neighbour that is not in the prefix is still allowed.
+    let mut document = common::minimal();
+    document["spec"]["routes"][0]["filters"] = json!([{"type": "request_header_modifier", "set": [{"name": "x-zaaf-authx", "value": "v"}]}]);
+    assert_eq!(problems(&document), []);
+}
+
+#[test]
+fn a_python_plugin_cannot_own_an_identity_header_in_any_spelling() {
+    for name in [
+        "x-zaaf-auth-consumer",
+        "x_zaaf_auth_consumer",
+        "x-zaaf-auth",
+    ] {
+        let mut document = common::minimal();
+        document["spec"]["plugins"] = json!([{
+            "id": "tier", "kind": "python", "server": "enrich", "plugin": "tier",
+            "config": {}, "owned_headers": ["x-tier", name]
+        }]);
+        document["spec"]["plugin_servers"] =
+            json!([{ "id": "enrich", "socket_path": "/run/gateway-plugin/enrich.sock" }]);
+        document["spec"]["routes"][0]["plugin_ids"] = json!(["tier"]);
+        assert_eq!(
+            problems(&document),
+            [(
+                codes::INVALID_VALUE,
+                "/spec/plugins/0/owned_headers/1".to_string()
+            )],
+            "{name}"
+        );
+    }
+}

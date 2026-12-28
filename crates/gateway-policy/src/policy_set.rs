@@ -45,6 +45,8 @@ enum PolicyState {
     Jwt {
         rules: JwtRules,
         identity: IdentityRules,
+        /// `forward_credential` of the policy (default true).
+        forward_credential: bool,
         source: JwksSource,
     },
     RateLimit {
@@ -146,6 +148,7 @@ fn build_state(policy: &Policy) -> Option<PolicyState> {
                 .identity
                 .as_ref()
                 .map_or_else(IdentityRules::disabled, IdentityRules::from_config),
+            forward_credential: jwt.forward_credential.unwrap_or(true),
             source: JwksSource {
                 policy_id: jwt.id.clone(),
                 url: parse_jwks_url(&jwt.jwks_url)?,
@@ -209,6 +212,7 @@ impl PolicySet {
                             .identity
                             .as_ref()
                             .map_or_else(IdentityRules::disabled, IdentityRules::from_config),
+                        forward_credential: jwt.forward_credential.unwrap_or(true),
                         source: source.clone(),
                     };
                     by_id.insert(
@@ -301,11 +305,15 @@ impl PolicySet {
             if let PolicyState::Jwt {
                 rules,
                 identity: identity_rules,
+                forward_credential,
                 source,
             } = prepared.state.as_ref()
             {
                 match check_jwt(id, rules, identity_rules, source, request, now) {
-                    Ok(found) => identity = Some(found),
+                    Ok(mut found) => {
+                        found.forward_credential = *forward_credential;
+                        identity = Some(found);
+                    }
                     Err(rejection) => return Evaluation::refused(None, rejection),
                 }
             }
@@ -338,6 +346,14 @@ impl PolicySet {
                     // a bucket. Policy ids cannot contain NUL.
                     RateLimitKey::JwtSubject => match identity.as_ref() {
                         Some(i) => format!("{}\u{0}{}", i.policy_id, i.subject),
+                        None => return Evaluation::refused(None, Rejection::InvalidToken),
+                    },
+                    // The qualified consumer, scoped by the authenticating
+                    // policy as the subject is. A subject that is not a slug
+                    // has no consumer and is keyed by its method and subject,
+                    // so such a caller still gets a bucket of its own.
+                    RateLimitKey::Consumer => match identity.as_ref() {
+                        Some(i) => format!("{}\u{0}{}", i.policy_id, i.rate_limit_principal()),
                         None => return Evaluation::refused(None, Rejection::InvalidToken),
                     },
                 };

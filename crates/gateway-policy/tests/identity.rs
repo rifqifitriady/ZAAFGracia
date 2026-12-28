@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 const NOW: u64 = 1_800_000_000;
 
 fn jwt(identity: Option<Value>) -> Policy {
+    jwt_with(identity, None)
+}
+
+fn jwt_with(identity: Option<Value>, forward_credential: Option<bool>) -> Policy {
     Policy::Jwt(JwtPolicy {
         id: "jwt".into(),
         algorithm: JwtAlgorithm::RS256,
@@ -26,7 +30,7 @@ fn jwt(identity: Option<Value>) -> Policy {
         clock_skew_seconds: 30,
         identity: identity.map(|v| serde_json::from_value::<JwtIdentity>(v).expect("identity")),
         allow_any_authenticated: None,
-        forward_credential: None,
+        forward_credential,
     })
 }
 
@@ -46,8 +50,17 @@ fn evaluate(
     key: &PKey<Private>,
     auth: &str,
 ) -> Result<Option<Identity>, Rejection> {
+    evaluate_with(identity, None, key, auth)
+}
+
+fn evaluate_with(
+    identity: Option<Value>,
+    forward_credential: Option<bool>,
+    key: &PKey<Private>,
+    auth: &str,
+) -> Result<Option<Identity>, Rejection> {
     let t0 = Instant::now();
-    let set = PolicySet::new(&[jwt(identity)]);
+    let set = PolicySet::new(&[jwt_with(identity, forward_credential)]);
     for source in set.jwks_sources() {
         let keys = KeySet::parse(&common::jwks(&[common::jwk(key, "k1")])).unwrap();
         source.cache.store(keys, t0);
@@ -93,6 +106,48 @@ fn a_policy_with_an_identity_block_yields_scopes_roles_tenant_and_claims() {
         &*identity.claims,
         [("dept".to_string(), "billing".to_string())]
     );
+}
+
+#[test]
+fn the_identity_says_whether_the_policy_lets_the_credential_through() {
+    let key = common::rsa_key(2048);
+    let auth = bearer(&key, json!({}));
+    // Absent and true are today's behaviour; false is the opt-out. The answer does not depend on
+    // whether the policy has an identity block.
+    for (identity, forward_credential, expected) in [
+        (None, None, true),
+        (None, Some(true), true),
+        (None, Some(false), false),
+        (Some(json!({})), None, true),
+        (Some(json!({})), Some(false), false),
+    ] {
+        let found = evaluate_with(identity.clone(), forward_credential, &key, &auth)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            found.forward_credential, expected,
+            "{identity:?} {forward_credential:?}"
+        );
+    }
+}
+
+#[test]
+fn a_lower_case_uuid_subject_gets_a_consumer_and_an_upper_case_one_does_not() {
+    let key = common::rsa_key(2048);
+    let uuid = "123e4567-e89b-12d3-a456-426614174000";
+    let found = evaluate(None, &key, &bearer(&key, json!({ "sub": uuid })))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        found.consumer.as_deref(),
+        Some(format!("jwt:{uuid}").as_str())
+    );
+    let upper = uuid.to_uppercase();
+    let found = evaluate(None, &key, &bearer(&key, json!({ "sub": upper })))
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.consumer, None);
+    assert_eq!(found.rate_limit_principal(), format!("jwt:{upper}"));
 }
 
 #[test]
@@ -253,6 +308,8 @@ fn a_change_of_the_identity_fields_alone_keeps_the_keys_and_applies_the_new_rule
     // The cache still holds the keys, and the new rules read the scope.
     let identity = ask(&second).expect("keys survived").expect("identity");
     assert_eq!(&*identity.scopes, ["orders:read"]);
+    // `forward_credential: false` of the new policy reaches the identity too.
+    assert!(!identity.forward_credential);
 
     // A change of what decides the keys still resets them.
     let mut moved = base;
@@ -416,5 +473,61 @@ mod authorization {
         let result = decide(&set, &["jwt", "authz"], &forged, t0);
         assert_eq!(result.rejection, Some(Rejection::InvalidToken));
         assert!(result.identity.is_none());
+    }
+
+    fn consumer_limit() -> Policy {
+        Policy::LocalRateLimit(LocalRateLimit {
+            id: "per-consumer".into(),
+            rate_per_second: 1,
+            burst: 1,
+            key: RateLimitKey::Consumer,
+        })
+    }
+
+    fn bearer_for(key: &PKey<Private>, sub: &str) -> String {
+        let header = json!({ "alg": "RS256", "kid": "k1" });
+        let claims = json!({
+            "iss": "https://issuer.example.test", "aud": "orders", "sub": sub, "exp": NOW + 300
+        });
+        format!("Bearer {}", common::sign(&header, &claims, key))
+    }
+
+    #[test]
+    fn the_consumer_key_gives_each_consumer_its_own_bucket() {
+        let key = common::rsa_key(2048);
+        let t0 = Instant::now();
+        let set = set(&[jwt(None), consumer_limit()], &key, t0);
+        let ids = ["jwt", "per-consumer"];
+        let alice = bearer_for(&key, "alice");
+        let bob = bearer_for(&key, "bob");
+        assert_eq!(decide(&set, &ids, &alice, t0).rejection, None);
+        let again = decide(&set, &ids, &alice, t0);
+        assert!(matches!(
+            again.rejection,
+            Some(Rejection::RateLimited { .. })
+        ));
+        // Another consumer is not affected by alice's empty bucket.
+        assert_eq!(decide(&set, &ids, &bob, t0).rejection, None);
+    }
+
+    #[test]
+    fn a_subject_that_is_not_a_slug_still_has_a_bucket_of_its_own() {
+        let key = common::rsa_key(2048);
+        let t0 = Instant::now();
+        let set = set(&[jwt(None), consumer_limit()], &key, t0);
+        let ids = ["jwt", "per-consumer"];
+        let odd = bearer_for(&key, "Alice@Example.test");
+        let other_odd = bearer_for(&key, "Bob@Example.test");
+        assert_eq!(decide(&set, &ids, &odd, t0).rejection, None);
+        assert!(matches!(
+            decide(&set, &ids, &odd, t0).rejection,
+            Some(Rejection::RateLimited { .. })
+        ));
+        // Neither shares a bucket with the others, nor with a slug subject.
+        assert_eq!(decide(&set, &ids, &other_odd, t0).rejection, None);
+        assert_eq!(
+            decide(&set, &ids, &bearer_for(&key, "alice"), t0).rejection,
+            None
+        );
     }
 }

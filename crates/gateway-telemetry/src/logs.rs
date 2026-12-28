@@ -88,6 +88,12 @@ pub fn access_line(level: LogLevel, obs: &Observation<'_>) -> Option<Value> {
     if let Some(consumer) = obs.consumer_id {
         map.insert("consumer_id".into(), Value::from(consumer));
     }
+    if obs.identity_headers_dropped > 0 {
+        map.insert(
+            "identity_headers_dropped".into(),
+            Value::from(obs.identity_headers_dropped),
+        );
+    }
     if let Some(cors) = obs.cors {
         map.insert("cors".into(), Value::from(cors.as_str()));
     }
@@ -270,6 +276,28 @@ mod tests {
             .unwrap();
             assert!(line.get("auth_reason").is_none());
         }
+    }
+
+    #[test]
+    fn identity_fields_are_written_only_for_an_authenticated_request() {
+        let plain = access_line(LogLevel::Info, &obs(Some(200), None)).unwrap();
+        for key in ["auth_method", "consumer_id", "identity_headers_dropped"] {
+            assert!(plain.get(key).is_none(), "{key}");
+        }
+        let refused = Observation {
+            jwt_policy: Some("jwt"),
+            auth_method: Some("jwt"),
+            consumer_id: Some("jwt:alice"),
+            identity_headers_dropped: 1,
+            policy: Some(crate::observation::PolicyOutcome::Forbidden),
+            ..obs(Some(403), Some("forbidden"))
+        };
+        let line = access_line(LogLevel::Info, &refused).unwrap();
+        assert_eq!(line["auth_method"], "jwt");
+        assert_eq!(line["consumer_id"], "jwt:alice");
+        assert_eq!(line["identity_headers_dropped"], 1);
+        assert_eq!(line["policy"], "forbidden");
+        assert_eq!(line["error"], "forbidden");
     }
 
     #[test]

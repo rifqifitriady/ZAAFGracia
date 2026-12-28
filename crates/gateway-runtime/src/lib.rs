@@ -10,6 +10,7 @@ mod deadline;
 mod events;
 mod generation;
 mod health;
+mod identity_headers;
 mod jwks_refresh;
 mod lifecycle;
 mod limits;

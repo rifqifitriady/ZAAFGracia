@@ -73,8 +73,10 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
     if referenced_secret_ids(document):
         required.append("secret_bundle")
     # E2b1: the identity fields of a `jwt` policy are unknown to an older node, which would NACK the document.
+    # The rate-limit key `consumer` is a value an older node does not know either.
     if any(
-        policy.get("kind") == "jwt" and any(field in policy for field in JWT_IDENTITY_FIELDS)
+        (policy.get("kind") == "jwt" and any(field in policy for field in JWT_IDENTITY_FIELDS))
+        or (policy.get("kind") == "local_rate_limit" and policy.get("key") == "consumer")
         for policy in _objects(spec.get("policies"))
     ):
         required.append("jwt_identity")

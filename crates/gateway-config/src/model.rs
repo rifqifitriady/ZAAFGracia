@@ -698,6 +698,8 @@ pub struct LocalRateLimit {
 pub enum RateLimitKey {
     ClientIp,
     JwtSubject,
+    /// The method-qualified consumer of the validated identity (E2b1).
+    Consumer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

@@ -42,7 +42,7 @@ pub use parse::parse_config;
 pub use path::has_dot_segment;
 pub use protected::{
     PROTECTED_REQUEST_HEADERS, PROTECTED_RESPONSE_HEADERS, is_protected_request_header,
-    is_protected_response_header,
+    is_protected_response_header, is_reserved_identity_header,
 };
 pub use python_plugin::{
     CREDENTIAL_HEADERS, CompiledPluginServer, CompiledPythonPlugin,

@@ -57,6 +57,8 @@ pub struct Observation<'a> {
     /// the subjects are people: see the access-log notes in
     /// `docs/OPERATIONS.md`.
     pub consumer_id: Option<&'a str>,
+    /// Identity header values dropped for size before forwarding (E2b1).
+    pub identity_headers_dropped: u8,
     pub policy: Option<PolicyOutcome>,
     pub plugin: Option<PluginOutcome>,
     /// The Python plugin binding that decided a failed, rejected, bypassed

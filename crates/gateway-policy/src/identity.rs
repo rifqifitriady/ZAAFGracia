@@ -74,8 +74,13 @@ pub struct Identity {
     pub claims: Arc<[(String, String)]>,
     /// The credential's own id (an API key's lookup id); none for a JWT.
     pub credential_id: Option<Arc<str>>,
-    /// The policy asked for the identity headers (`identity.forward`).
+    /// The policy asked for the identity to be sent upstream as
+    /// `x-zaaf-auth-*` headers (`identity.forward`).
     pub forward: bool,
+    /// The policy lets the caller's own credential (the `Authorization`
+    /// header of a JWT) reach the upstream. True unless the policy says
+    /// `forward_credential: false`; the proxy removes the header otherwise.
+    pub forward_credential: bool,
 }
 
 /// Scopes, roles and claims are the caller's data: the printed form of an
@@ -162,7 +167,8 @@ impl IdentityRules {
         }
     }
 
-    /// The identity of a token whose signature and claims were validated.
+    /// The identity of a token whose signature and claims were validated:
+    /// `claims` must be the claim set of a `Verified` token.
     pub fn extract(
         &self,
         policy_id: &str,
@@ -184,6 +190,8 @@ impl IdentityRules {
             claims: retained,
             credential_id: None,
             forward: self.forward,
+            // The policy sets the real value after the extraction; the default is today's behaviour.
+            forward_credential: true,
         })
     }
 

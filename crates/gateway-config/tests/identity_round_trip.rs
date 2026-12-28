@@ -55,11 +55,12 @@ fn the_new_jwt_fields_are_written_back_as_they_were_read() {
         json!({ "identity": {} }),
         json!({ "identity": { "scope_claims": [], "role_claim": ["realm_access", "roles"],
                               "tenant_claim": "tid", "claims": ["dept", "tier"] } }),
-        json!({ "identity": { "forward": true } }),
         json!({ "identity": { "forward": false, "claims": ["dept"] } }),
         json!({ "allow_any_authenticated": false }),
         json!({ "forward_credential": true }),
         json!({ "forward_credential": false }),
+        json!({ "identity": { "forward": true } }),
+        json!({ "identity": { "forward": false, "tenant_claim": "tid" } }),
         json!({ "identity": {}, "allow_any_authenticated": true, "forward_credential": false }),
     ] {
         let (document, written) = written_back(jwt(extra.clone()));
@@ -92,5 +93,14 @@ fn an_authorization_policy_is_written_back_as_it_was_read() {
             authorization.clone()
         ]));
         assert_eq!(written, document, "{authorization}");
+    }
+}
+
+#[test]
+fn the_consumer_rate_limit_key_is_written_back_as_it_was_read() {
+    for key in ["client_ip", "jwt_subject", "consumer"] {
+        let limit = json!({ "id": "limit", "kind": "local_rate_limit", "rate_per_second": 5, "burst": 5, "key": key });
+        let (document, written) = written_back_with(json!([jwt(json!({})), limit]));
+        assert_eq!(written, document, "{key}");
     }
 }

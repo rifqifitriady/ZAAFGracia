@@ -117,6 +117,12 @@ def test_jwt_identity_fields_require_their_capability() -> None:
     for field in fields:
         document = {"spec": {"policies": [{"kind": "jwt", **field}]}}
         assert capabilities.required_capabilities(document) == [*base, "jwt_identity"], field
+    # The rate-limit key `consumer` is unknown to an older node too.
+    limit = {"spec": {"policies": [{"kind": "jwt"}, {"kind": "local_rate_limit", "key": "consumer"}]}}
+    assert capabilities.required_capabilities(limit) == [*base, "local_rate_limit", "jwt_identity"]
+    for key in ("client_ip", "jwt_subject"):
+        old = {"spec": {"policies": [{"kind": "jwt"}, {"kind": "local_rate_limit", "key": key}]}}
+        assert capabilities.required_capabilities(old) == [*base, "local_rate_limit"], key
     # The field on another kind is not an identity field of a jwt policy.
     other = {"spec": {"policies": [{"kind": "cors", "identity": {}}]}}
     assert capabilities.required_capabilities(other) == ["routing", "managed", "cors"]
