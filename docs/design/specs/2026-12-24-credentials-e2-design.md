@@ -97,7 +97,7 @@ Parsing is strict before any lookup: exact length 73, the prefix, the alphabet, 
 
 ### 4.3 Consumer and tenant scope
 
-A **consumer** is the stable principal of a key set: `{id, tenant, description, scopes[], roles[]}`. `id` is a slug (`^[a-z][a-z0-9-]{0,62}$`, so it is never personal data by construction). Credentials belong to one consumer; rotating a credential never creates a consumer (FR-43). `tenant` is a slug that defaults to the fixed value `default` for every method until E7 introduces tenants and environments (a deployment set name can start with a digit and is not a valid slug); the field exists now so that policies and logs do not change meaning later. Scope boundaries, in order of strength:
+A **consumer** is the stable principal of a key set: `{id, tenant, description, scopes[], roles[]}`. `id` is a consumer id (`^[a-z0-9][a-z0-9-]{0,62}$`, one grammar for every method; a JWT subject that matches it becomes a consumer, so a consumer id can be personal data when subjects are people, and log retention is the operator's job). Credentials belong to one consumer; rotating a credential never creates a consumer (FR-43). `tenant` is a slug that defaults to the fixed value `default` for every method until E7 introduces tenants and environments (a deployment set name can start with a digit and is not a valid slug); the field exists now so that policies and logs do not change meaning later. Scope boundaries, in order of strength:
 
 1. **Deployment set.** Verifier sets and `verifier_key`s are per deployment set and key set. A node only ever receives its own set's material; the distributor reads the set from `node_identities`, never from the message (C2 §7.2). A credential of set A is unknown to a node of set B because the id is absent, not because of a check.
 2. **Key set.** A policy names exactly one key set. A key of key set `partners` is unknown to a route that binds `internal`.
@@ -253,7 +253,7 @@ The cryptographic path of `crates/gateway-policy/src/jwt.rs` does not change. Ne
 | `identity.claims` | array ≤ 8 of claim names | `[]` | Top-level string claims retained in the identity for `authorization.require.claims`; nothing else from the token is kept. |
 | `identity.forward` | bool | false | §7.5. |
 
-Bounds enforced at validation time: scopes and roles each ≤ 64 values of ≤ 128 bytes of visible ASCII; a token that exceeds them is refused 401 (fail closed: truncation could drop a value that a `deny` rule needs). The token's `sub` remains the identity subject and becomes the consumer `jwt:<sub>` **only** if `sub` matches the slug pattern (§7.4 on namespaces); otherwise the consumer is absent and consumer-based conditions evaluate false. A token without the tenant claim gets tenant `default`. No claim is trusted before the signature is verified (the code already reads claims after the signature check).
+Bounds enforced at validation time: scopes and roles each ≤ 64 values of ≤ 128 bytes of visible ASCII; a token that exceeds them is refused 401 (fail closed: truncation could drop a value that a `deny` rule needs). The token's `sub` remains the identity subject and becomes the consumer `jwt:<sub>` **only** if `sub` matches the consumer id pattern `^[a-z0-9][a-z0-9-]{0,62}$` (§7.4 on namespaces); otherwise the consumer is absent and consumer-based conditions evaluate false. A token without the tenant claim gets tenant `default`. No claim is trusted before the signature is verified (the code already reads claims after the signature check).
 
 ### 6.3 Opaque tokens: introspection
 
@@ -313,13 +313,13 @@ A route may bind: at most one `api_key`, one bearer-type (`jwt` or `introspectio
 | Method | Scopes | Roles | Tenant | Consumer |
 |---|---|---|---|---|
 | API key | Consumer record | Consumer record | Consumer record | `api_key:<consumer id>` |
-| JWT | `identity.scope_claims` | `identity.role_claim` | `identity.tenant_claim` or `default` | `jwt:<sub>` if `sub` is a slug |
-| Introspection | Response fields per `identity` | Same | Same | `introspection:<sub>` if a slug |
+| JWT | `identity.scope_claims` | `identity.role_claim` | `identity.tenant_claim` or `default` | `jwt:<sub>` if `sub` is a consumer id |
+| Introspection | Response fields per `identity` | Same | Same | `introspection:<sub>` if a consumer id |
 | Client certificate | Mapping row's consumer | Same | Same | `client_cert:<consumer>` |
 
 ### 7.4 The `authorization` policy
 
-New kind, bound to a route like any policy. A route that binds an `authorization` policy must also bind an authenticator (`MISSING_DEPENDENCY`, the pattern of `jwt_subject`). Evaluation after authentication, before rate limits. `consumers_any` entries must carry the method prefix of §7.1 (`api_key:acme`); an entry without a known prefix is `INVALID_VALUE`, so a rule written for one method cannot match another.
+New kind, bound to a route like any policy. A route that binds an `authorization` policy must also bind an authenticator (`MISSING_DEPENDENCY`, the pattern of `jwt_subject`). Evaluation after authentication, before rate limits. `consumers_any` entries must carry the method prefix of §7.1 (`api_key:acme`); an entry without a known prefix is `INVALID_VALUE`, the part after the prefix must be a consumer id, and an entry whose method no policy of the route produces is `MISSING_DEPENDENCY`, so a rule written for one method cannot match another.
 
 ```json
 { "id": "orders-read", "kind": "authorization",
@@ -618,7 +618,7 @@ Existing codes are reused where they fit; new ones are few.
 
 | Surface | Addition |
 |---|---|
-| Access log (schema stays 1, optional fields) | `auth_method` (`api_key`, `jwt`, `introspection`, `client_cert`), `auth_policy` (policy id; `jwt_policy` stays), `consumer_id` (a validated slug), `credential_id` (lookup id or certificate fingerprint prefix, 8 hex characters), `auth_reason` on failures (closed: `missing`, `malformed`, `unknown`, `expired`, `revoked`, `resurrected`, `inactive`, `unmapped`, `ambiguous`, `stale_set`, `unavailable`). `policy` gains `forbidden`. Never a key, token, certificate body, scope list or claim value. |
+| Access log (schema stays 1, optional fields) | `auth_method` (`api_key`, `jwt`, `introspection`, `client_cert`), `auth_policy` (policy id; `jwt_policy` stays), `consumer_id` (a valid consumer id; personal data when subjects are people), `credential_id` (lookup id or certificate fingerprint prefix, 8 hex characters), `auth_reason` on failures (closed: `missing`, `malformed`, `unknown`, `expired`, `revoked`, `resurrected`, `inactive`, `unmapped`, `ambiguous`, `stale_set`, `unavailable`). `policy` gains `forbidden`. Never a key, token, certificate body, scope list or claim value. |
 | Metrics (labels: policy ids and closed enums only; no consumer, tenant or credential label, TD §11; each family counts toward the 1024-series cap) | `gatewayd_auth_total{policy,method,outcome}`, `gatewayd_credential_set_entries{key_set}`, `gatewayd_credential_set_generation{key_set}`, `gatewayd_credential_set_age_seconds{key_set}`, `gatewayd_credential_set_apply_total{key_set,result}`, `gatewayd_credential_stale_accepts_total{key_set}`, `gatewayd_credential_delta_total{key_set,result}`, `gatewayd_introspection_requests_total{policy,outcome}`, `gatewayd_introspection_duration_seconds{policy}`, `gatewayd_introspection_cache_entries{policy}`, `gatewayd_secret_bundle_apply_total{result}`. Client certificates are not exported one by one (cardinality); the existing `gatewayd_listener_certificate_not_after_seconds` is kept. |
 | `/v1/status` | `capabilities` (new names; standalone lists only the names it enforces, §11.2), `credentials`: per key set `{state (`pending`, `fresh`, `stale`), generation, entries, age_seconds}`, `secrets`: `{count, versions: [{id, version}]}` (ids and versions only). |
 | Events (through the access-log queue) | `credential_set_applied`, `credential_set_rejected{code}`, `credential_resurrected{count}` (count, not ids), `credential_set_stale`, `credential_result_unexpected`, `credential_apply_timeout` (distributor side), `secret_bundle_applied`, `introspection_unavailable` (rate-limited to one per 10 s). |
@@ -683,7 +683,7 @@ Per the project rule every behaviour has a unit test, an integration test with a
 - Header strip: normalisation function over names (`x_zaaf_auth_consumer`, `X_Zaaf_Auth_Consumer`, `x-zaaf-auth`, `x-zaaf-auth-`, `x-zaaf-authx` which is not the prefix and stays, duplicates), `is_protected_request_header` with the same cases, Lua and Python plugin input hiding.
 - Authorization: the whole rule table of §7.4 including deny precedence, intersection of two policies, absent claims, oversize lists.
 - Introspection: response parsing (every §6.3 check), cache TTL arithmetic, singleflight, negative cache, eviction, `max_in_flight` with a fake clock and a fake transport.
-- JWT: `rfc9068` profile, `required_claims`, scope extraction (string and array forms), caps, `sub` slug rule; all existing `jwt.rs` tests unchanged.
+- JWT: `rfc9068` profile, `required_claims`, scope extraction (string and array forms), caps, `sub` consumer-id rule; all existing `jwt.rs` tests unchanged.
 - Config: parse, structure, compile, effective defaults, every code of §11.2, round-trip of every existing example, schema/serde parity (the Ajv test in `schemaCheck.test.ts`).
 - Secrets: every NACK code of §9.3 including `SECRETS_DIGEST_MISMATCH` and the duplicate-delivery rule with a different bundle under an equal payload, zeroizing, `Debug` redaction of every type that can hold a value (`{:?}` canary), the `mem::take` move.
 - Test-only verifier key: compiled only under a test feature; a release-binary test asserts the symbol and the loader are absent.
@@ -737,7 +737,7 @@ Acceptance rows to update when evidence exists: FR-31, FR-32, FR-33, FR-35 (E2 p
 
 ## 17. Compatibility, capabilities and modes
 
-- **Existing documents** parse and behave identically: all new fields are optional, defaults preserve behaviour (`token_profile: generic`, `forward_credential: true` for bearer policies, no `client_auth`, `jwt` routes may stay authentication-only). Two narrow behavioural additions are stated in the release notes and in `docs/OPERATIONS.md`: the unconditional stripping of `x-zaaf-auth*` request headers in all case and underscore spellings (§7.5), and validation now refusing a `request_header_modifier` or plugin configuration that names such a header.
+- **Existing documents** parse and behave identically: all new fields are optional, defaults preserve behaviour (`token_profile: generic`, `forward_credential: true` for bearer policies, no `client_auth`, `jwt` routes may stay authentication-only). Two narrow behavioural additions are stated in the release notes and in `docs/OPERATIONS.md`: the unconditional stripping of `x-zaaf-auth*` request headers in all case and underscore spellings (§7.5), and validation now refusing a `request_header_modifier` or plugin configuration that names such a header. A third is that every JWT route logs `auth_method`, `consumer_id` and `jwt_policy`, also on 403 and 429.
 - **Standalone** `serve`: `jwt` additions, `authorization` (over JWT identity), `client_auth` with `ca_file` and inline `mappings`, and `local_rate_limit` `consumer` are available (they need no control plane). `api_key`, `introspection` (its client credentials are secret references), any `*_ref`, and `credential_sets` are refused with `CAPABILITY_UNAVAILABLE` (§11.2). Introspection with a literal client secret is not offered: the secret would sit in the config file.
 - **Managed** (C2/C3): everything, gated by node capabilities and `required_capabilities` (§11.3). A fleet with old nodes keeps working for documents that do not use E2; a document that does shows old nodes `incompatible`.
 - **Kubernetes-native** (K1 and later): K1 supports HTTPS by reading Kubernetes TLS Secrets itself and supplying them through the provider seam of §9.7, which needs slice E2a; there are no API-key credential sets (no credential store; D3). `jwt`, `authorization` over JWT, and `client_auth` with mounted CA files work through whichever source translates them; E2 defines no Gateway API extension.
