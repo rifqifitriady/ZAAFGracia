@@ -1,7 +1,8 @@
 # ZAAF Gracia distributor (managed node stream): an example unit, not installed by deploy/vm/install.sh.
-# Adjust the paths to where the control plane is installed; docs/runbooks/managed.md describes the
-# layout this unit assumes. The process decrypts the secrets of a revision to send them, so core dumps
-# are off. It may run as the same user as the control plane so that both read the key files.
+# Adjust the paths to where the control plane is installed; section 14a of docs/runbooks/managed.md
+# describes the layout this unit assumes (a dedicated user, a virtual environment, a configuration
+# directory). The process decrypts the secrets of a revision to send them, so core dumps are off. It may
+# run as the same user as the control plane so that both read the key files.
 [Unit]
 Description=ZAAF Gracia distributor
 After=network-online.target postgresql.service

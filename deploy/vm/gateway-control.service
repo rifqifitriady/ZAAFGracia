@@ -1,7 +1,8 @@
 # ZAAF Gracia control plane (admin API): an example unit, not installed by deploy/vm/install.sh.
-# Adjust the paths to where the control plane is installed; docs/runbooks/managed.md describes the
-# layout this unit assumes. The process holds the key-encryption key and the plaintext of a secret
-# for the length of one request, so core dumps are off.
+# Adjust the paths to where the control plane is installed; section 14a of docs/runbooks/managed.md
+# describes the layout this unit assumes (a dedicated user, a virtual environment, a configuration
+# directory). The process holds the key-encryption key and the plaintext of a secret for the length of
+# one request, so core dumps are off.
 [Unit]
 Description=ZAAF Gracia control plane
 After=network-online.target postgresql.service
