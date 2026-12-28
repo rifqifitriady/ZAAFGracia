@@ -12766,7 +12766,7 @@ What changes, in the language each file already uses:
 - `README.md` (English): a feature row, a status row and a link; both cells say "Implemented (E4a)" together with what is still pending (the Linux CI run, the managed test, the owner's confirmation of the scope), not a bare "Implemented"; `examples/standalone/README.md` (Indonesian): the demo counts (29 policies) and a paragraph on `gateway-cache.json`.
 - `docs/ACCEPTANCE_MATRIX.md` (Indonesian): FR-37 gets the E4a evidence and stays partial until E4b; **no performance number is written** because none was measured.
 - `docs/IMPLEMENTATION_PLAN.md` (Indonesian): an evidence line under E4. Boxes 1 and 2 of E4 are met for the public cache; box 3 splits into 3a (public cache tests, met) and 3b (partitions and tenant tests, E4b): tick the boxes when the owner confirms D21.
-- `docs/DOCUMENTATION_CHANGELOG.md` and `docs/adr/DECISIONS.md` (Indonesian): the changelog entry and ADR-021 (status: working choice, confirmed by the owner at release).
+- `docs/DOCUMENTATION_CHANGELOG.md` and `docs/adr/DECISIONS.md` (Indonesian): the changelog entry and ADR-022 (status: working choice, confirmed by the owner at release).
 - `docs/PROJECT_STRUCTURE.md` (Indonesian): the runtime row lists `cache/{admin,admission,eligibility,hooks,key,route,store}.rs`. `python/control-plane/README.md`: the list of capabilities a document can require gains `response_cache`.
 
 The text is part of the diffs below. Check each claim against the code before committing: the status list, the allow-list and the metric names in `docs/OPERATIONS.md` must equal the ones in `eligibility.rs`, `admission.rs` and `admin.rs`.
@@ -12969,7 +12969,7 @@ git apply --whitespace=nowarn <<'PATCH'
 +- Cache respons lokal opt-in untuk jawaban publik `GET` dan `HEAD`: objek `response_cache_store` dan policy `response_cache`, batas byte dan entri yang ketat untuk satu proses, daftar header request yang diizinkan (selain itu cache dilewati), tanpa cache untuk request yang membawa identitas, satu permintaan upstream untuk banyak miss bersamaan, revalidasi, flush rute atau seluruh store lewat `POST /v1/cache/flush`, objek `cache` pada `/v1/status`, metrik `gatewayd_cache_*`, field access log `cache*` dan blok `cache` pada `gatewayd explain`.
 +- Kapabilitas baru `response_cache` (daftar `CAPABILITIES` kini 20 nama; control plane meminta nama itu untuk dokumen yang memuat store atau policy). `partition` selain `none` ditolak dengan `CAPABILITY_UNAVAILABLE` sampai E2.
 +- Fitur `cache` Pingora diaktifkan; dependensi baru `httpdate` pada `gateway-runtime`.
-+- Diselaraskan: OPERATIONS (bagian Response cache, tabel metrik dan access log, batasan), README, ACCEPTANCE_MATRIX (FR-37 sebagian), IMPLEMENTATION_PLAN (E4), ADR-021, contoh `gateway-cache.json` dan `gateway-demo.json` (29 policy).
++- Diselaraskan: OPERATIONS (bagian Response cache, tabel metrik dan access log, batasan), README, ACCEPTANCE_MATRIX (FR-37 sebagian), IMPLEMENTATION_PLAN (E4), ADR-022, contoh `gateway-cache.json` dan `gateway-demo.json` (29 policy).
 +- Status bukti: unit, kontrak Pingora, E2E lokal dan soak 70 detik dijalankan di macOS. Belum dijalankan: CI Linux, pengujian managed dengan PostgreSQL, ukuran performa dan soak 24 jam.
  
  ## U3-managed, bagian b — 24 Desember 2026
@@ -12989,7 +12989,7 @@ git apply --whitespace=nowarn <<'PATCH'
  **Consequences:** satu plugin yang menahan CPU menghentikan semua panggilan ke server itu sampai watchdog memulai ulang (sekitar 10 detik); isolasi antarplugin hanya lewat user, unit dan batas sumber daya, bukan sandbox; perubahan plugin memerlukan `systemctl restart gateway-plugin`; node managed belum dapat memakai plugin server. Dokumen desain teknis (§12, §17) dan baris tabel E1 diperbarui bersama C4d. **Status bukti:** hasil run Linux pertama dicatat di changelog dokumentasi dan pada checkbox IMPLEMENTATION_PLAN. Semua butir di atas yang bergantung pada Linux belum dibuktikan dan tidak boleh dibaca sebagai terverifikasi: perilaku systemd nyata (`Type=notify`, `WatchdogSec`, urutan `InaccessiblePaths`, `RestartPreventExitStatus`), test batas credential `python/plugin-server/tests/test_linux_boundary.py` (`SO_PEERCRED`), `deploy/tests/plugin-smoke.sh` dan filter path CI baru. Yang sudah dijalankan hanya di macOS: unit test server, loader, watchdog (logika), paket dan skenario E2E dengan server nyata. **Revisit:** hasil run Linux pertama (CI atau VM lab), percobaan `MemoryDenyWriteExecute`, ukuran beban nyata untuk C4e, dan C4d.
 +
 +
-+## ADR-021 — cache respons lokal: hanya jawaban publik, daftar header tertutup, satu store per proses
++## ADR-022 — cache respons lokal: hanya jawaban publik, daftar header tertutup, satu store per proses
 +
 +**Context:** spec E4 (`docs/design/specs/2026-12-24-response-cache-e4-design.md`) membutuhkan cache yang tidak pernah membagikan jawaban antar pemanggil dan tetap berfungsi di mode managed tanpa store bersama.
 +

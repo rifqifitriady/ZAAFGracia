@@ -50,6 +50,9 @@ FIELDS = (
     "from",
     "to",
     "open",
+    # E2a secrets (ids and versions only, never a value)
+    "secret_id",
+    "secret_version",
 )
 
 

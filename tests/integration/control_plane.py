@@ -5,8 +5,9 @@
 - `ControlPlane`: `gateway-control migrate`, `serve` (Admin API) and `distributor` as processes.
 - `ManagedNode`: `gatewayd serve --managed` with a node certificate from the test CA.
 
-Imported only by `test_distribution.py` and `test_fencing.py`, which run in the control-plane
-venv (control-plane.yml); rust.yml and package.yml ignore both.
+Imported by the managed-mode files (`test_distribution.py`, `test_fencing.py`, `test_rollout.py`,
+`test_cp_outage.py`, `test_cp_outage_30min.py`, `test_secret_bootstrap.py`, `test_secret_bundle.py`), which run in the
+control-plane venv (control-plane.yml); rust.yml and package.yml ignore them.
 
 When a test fails, `keep_logs_on_failure` copies the logs of every process the harness started for
 it (node stderr, Admin API and distributor stderr) to `$ZAAF_E2E_LOGS/<test>/` (default
@@ -131,6 +132,9 @@ class ControlPlane:
         dsn_file = self.workdir / "dsn"
         dsn_file.write_text(self.dsn)
         dsn_file.chmod(0o600)
+        kek = self.workdir / "kek.key"
+        kek.write_bytes(os.urandom(32))
+        kek.chmod(0o600)
         self.api_port = free_port()
         self.config = self.workdir / "control-plane.json"
         self.settings: dict[str, Any] = {
@@ -148,6 +152,7 @@ class ControlPlane:
                 "tls_key_file": str(server.key_file),
                 "client_ca_file": str(ca.ca_file),
             },
+            "secrets": {"keks": {"kek-e2e": str(kek)}, "active": "kek-e2e"},
         }
         self.config.write_text(json.dumps(self.settings))
         self.port = 0

@@ -11,6 +11,14 @@ fn compile(doc: &Value) -> Result<gateway_config::CompiledConfig, ConfigError> {
     compile_config(native, &CompileContext::standalone())
 }
 
+fn compile_err(doc: &Value) -> ConfigError {
+    let native = match parse_config(&common::bytes(doc)) {
+        Ok(native) => native,
+        Err(error) => return error,
+    };
+    compile_config(native, &CompileContext::standalone()).expect_err("must be refused")
+}
+
 fn codes_and_pointers(err: ConfigError) -> Vec<(&'static str, String)> {
     err.problems
         .into_iter()
@@ -317,8 +325,8 @@ fn https_listener_keeps_its_tls_files() {
         json!({ "certificate_file": "/etc/gw/cert.pem", "private_key_file": "/etc/gw/key.pem" });
     let compiled = compile(&doc).unwrap();
     let tls = compiled.listeners[0].tls.as_ref().unwrap();
-    assert_eq!(tls.certificate_file, "/etc/gw/cert.pem");
-    assert_eq!(tls.private_key_file, "/etc/gw/key.pem");
+    assert_eq!(tls.certificate_file.as_deref(), Some("/etc/gw/cert.pem"));
+    assert_eq!(tls.private_key_file.as_deref(), Some("/etc/gw/key.pem"));
 }
 
 #[test]
@@ -1631,4 +1639,85 @@ fn two_plugins_on_one_route_may_not_own_the_same_header() {
         python_entry("b", &["x-b"]),
     ]))
     .unwrap();
+}
+
+fn https_with(tls: Value) -> Value {
+    let mut doc = common::minimal();
+    doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+    doc["spec"]["listeners"][0]["tls"] = tls;
+    doc
+}
+
+#[test]
+fn a_listener_may_name_its_material_by_reference() {
+    let doc = https_with(json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" }));
+    let compiled = compile(&doc).unwrap();
+    let tls = compiled.listeners[0].tls.as_ref().unwrap();
+    assert_eq!(
+        tls.source(),
+        Some(gateway_config::TlsSource::Refs {
+            certificate: "edge-cert",
+            private_key: "edge-key"
+        })
+    );
+    assert!(tls.certificate_file.is_none() && tls.private_key_file.is_none());
+}
+
+#[test]
+fn files_are_still_a_valid_source() {
+    let doc = https_with(
+        json!({ "certificate_file": "/etc/gw/c.pem", "private_key_file": "/etc/gw/k.pem" }),
+    );
+    let compiled = compile(&doc).unwrap();
+    assert_eq!(
+        compiled.listeners[0].tls.as_ref().unwrap().source(),
+        Some(gateway_config::TlsSource::Files {
+            certificate: "/etc/gw/c.pem",
+            private_key: "/etc/gw/k.pem"
+        })
+    );
+}
+
+#[test]
+fn files_and_references_do_not_mix_and_pairs_are_whole() {
+    let cases = [
+        json!({ "certificate_file": "c.pem", "private_key_ref": "edge-key" }),
+        json!({ "certificate_file": "c.pem", "private_key_file": "k.pem", "certificate_ref": "edge-cert" }),
+        json!({ "certificate_ref": "edge-cert" }),
+        json!({ "private_key_file": "k.pem" }),
+        json!({}),
+    ];
+    for tls in cases {
+        let err = compile_err(&https_with(tls.clone()));
+        assert_eq!(
+            codes_and_pointers(err),
+            vec![(codes::INVALID_VALUE, "/spec/listeners/0/tls".to_string())],
+            "{tls}"
+        );
+    }
+}
+
+#[test]
+fn a_reference_is_an_identifier() {
+    let cases = [
+        (
+            json!({ "certificate_ref": "Edge_Cert", "private_key_ref": "edge-key" }),
+            "/spec/listeners/0/tls/certificate_ref",
+        ),
+        (
+            json!({ "certificate_ref": "edge-cert", "private_key_ref": "Edge_Key" }),
+            "/spec/listeners/0/tls/private_key_ref",
+        ),
+        (
+            json!({ "certificate_ref": "edge-cert", "private_key_ref": "" }),
+            "/spec/listeners/0/tls/private_key_ref",
+        ),
+    ];
+    for (tls, pointer) in cases {
+        assert_eq!(
+            codes_and_pointers(compile_err(&https_with(tls.clone()))),
+            vec![(codes::SCHEMA_VIOLATION, pointer.to_string())],
+            "{tls}"
+        );
+    }
 }

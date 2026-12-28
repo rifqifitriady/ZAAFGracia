@@ -55,6 +55,10 @@ class StatusWriter:
         async with self.db.connection() as conn, conn.transaction():
             await status_store.compatibility(conn, session.node_id, missing)
 
+    async def held(self, session: Session, reason: str | None) -> None:
+        async with self.db.connection() as conn, conn.transaction():
+            await status_store.held(conn, session.node_id, reason)
+
     async def result(self, session: Session, snapshot: SetSnapshot, result: pb.ApplyResult) -> None:
         active = revision_of(result.active_revision if result.HasField("active_revision") else None, session.set_id)
         ack = result.status == pb.APPLY_STATUS_ACK

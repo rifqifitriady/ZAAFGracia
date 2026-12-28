@@ -1,6 +1,6 @@
 import { vi } from 'vitest';
 import type { ManagedApi } from '../managed/ManagedApi';
-import type { AuditItem, DraftRead, FleetNode, ManagedRole, ManagedSession, Me, NodesResponse, PublishedRevision, RevisionSummary, RolloutDetail, RolloutPolicy, RolloutSummary, SetSummary, ValidationRead } from '../managed/types';
+import type { AuditItem, DraftRead, FleetNode, ManagedRole, ManagedSession, Me, NodesResponse, PublishedRevision, RevisionSummary, RollbackResult, RolloutDetail, RolloutPolicy, RolloutSummary, SetSummary, ValidationRead } from '../managed/types';
 
 export const SET_ID = '11111111-1111-4111-8111-111111111111';
 export const OTHER_SET_ID = '22222222-2222-4222-8222-222222222222';
@@ -193,6 +193,12 @@ export function fakeManagedApi(over: Partial<ManagedApi> = {}, role: ManagedRole
     putDraft: async (_csrf, _setId, _document, version) => ({ version: version + 1, content_sha256: SHA, updated_by: 'user-1', updated_at: '2026-12-16T11:10:00Z' }),
     validateDraft: async () => validationRead(),
     publish: async () => publishedRevision(),
+    rollback: async (_csrf, _setId, { generation }) =>
+      ({ ...revision(6, { kind: 'rollback', rollback_of: generation, published_by: 'user-1' }), rollout: { id: '66666666-6666-4666-8666-666666666666', mode: 'immediate', state: 'promoted' }, draft_differs: false }) satisfies RollbackResult,
+    haltRollout: async () => ({ rollout: rolloutDetail({ state: 'halted', version: 5, halted_by: 'user-1', halt_reason: [{ node_id: null, code: 'MANUAL_HALT', pointer: '' }] }), etag: '"5"', serverNow: null }),
+    promoteRollout: async () => ({ rollout: rolloutDetail({ state: 'promoted', version: 5, promoted_by: 'user-1' }), etag: '"5"', serverNow: null }),
+    putPolicy: async (_csrf, _setId, { canarySoakSeconds, maxStaleSeconds, version }) =>
+      policy({ canary_soak_seconds: canarySoakSeconds, max_stale_seconds: maxStaleSeconds, version: version + 1, updated_by: 'user-1' }),
     createSet: async (_csrf, name) => setSummary({ id: OTHER_SET_ID, name, generation: 0, draft_version: 0 }),
     ...over,
   };

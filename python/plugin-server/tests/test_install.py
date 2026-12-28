@@ -40,13 +40,18 @@ def test_the_install_dry_run_passes() -> None:
         "== a failed plugin server restart does not skip the gatewayd restart; both are reported and the exit is non-zero",
         "== an existing gateway-plugin user that is in group gateway is refused (exit 3) before anything moves",
         "== python3 older than 3.12 stops the install before anything moves (exit 3)",
-        "== --managed with --with-python-plugins is refused (exit 2)",
+        "== --managed --with-python-plugins: plugin unit, plugin check and the drop-in of the managed unit; no standalone unit",
+        "== a bootstrap file that lists the plugin socket directory is checked after the installer created it; no hint then",
+        "== managed upgrade with the plugin server: the plugin server is restarted before the managed unit",
+        "== a failed plugin server restart does not skip the managed restart; both are reported and the exit is non-zero",
+        "== --managed --with-python-plugins --no-start: units and drop-in installed, nothing restarted",
+        "== a managed tarball without the managed drop-in stops the install (exit 3)",
     ):
         assert scenario in lines
 
 
 def test_the_scripts_parse_and_are_executable() -> None:
-    for name in ("vm/install.sh", "vm/uninstall.sh", "package.sh", "tests/install-managed-dryrun.sh"):
+    for name in ("vm/install.sh", "vm/uninstall.sh", "package.sh", "tests/install-managed-dryrun.sh", "tests/plugin-managed-smoke.sh"):
         path = DEPLOY / name
         assert run(["bash", "-n", str(path)]).returncode == 0, name
         assert path.stat().st_mode & stat.S_IXUSR, name
@@ -100,19 +105,29 @@ def _uninstall(tmp_path: Path, args: list[str], extra_dropin: bool = False) -> l
     script = (
         script.replace("/opt/zaaf-gracia", f"{tmp_path}/opt")
         .replace("/etc/systemd/system", f"{tmp_path}/units")
+        .replace("/run/gateway-plugin", f"{tmp_path}/run-plugin")
         .replace("/etc/gateway", f"{tmp_path}/etc")
         .replace("/var/lib/gateway", f"{tmp_path}/state")
         .replace("$EUID -ne 0", "0 -ne 0")
     )
-    assert "/etc/gateway" not in script and "/opt/zaaf-gracia" not in script
+    assert "/run/gateway-plugin" not in script and "/etc/gateway" not in script and "/opt/zaaf-gracia" not in script
     (tmp_path / "units" / "gatewayd.service.d").mkdir(parents=True)
-    for unit in ("gatewayd.service", "gateway-plugin.service", "gatewayd.service.d/python-plugins.conf"):
+    (tmp_path / "units" / "gatewayd-managed.service.d").mkdir()
+    for unit in (
+        "gatewayd.service",
+        "gateway-plugin.service",
+        "gatewayd.service.d/python-plugins.conf",
+        "gatewayd-managed.service",
+        "gatewayd-managed.service.d/python-plugins.conf",
+    ):
         (tmp_path / "units" / unit).write_text("x\n")
     (tmp_path / "units" / "gateway-plugin.service.d").mkdir()
     (tmp_path / "units" / "gateway-plugin.service.d" / "network.conf").write_text("x\n")
     if extra_dropin:
         (tmp_path / "units" / "gatewayd.service.d" / "operator.conf").write_text("x\n")
+        (tmp_path / "units" / "gatewayd-managed.service.d" / "operator.conf").write_text("x\n")
     (tmp_path / "opt").mkdir()
+    (tmp_path / "run-plugin").mkdir()
     (tmp_path / "etc-plugin").mkdir()
     (tmp_path / "etc").mkdir()
     runner = tmp_path / "uninstall.sh"
@@ -129,6 +144,10 @@ def test_uninstall_removes_the_units_and_keeps_configuration_and_users(tmp_path:
     assert not (units / "gatewayd.service").exists()
     assert not (units / "gateway-plugin.service").exists()
     assert not (units / "gatewayd.service.d").exists()
+    assert not (units / "gatewayd-managed.service").exists()
+    assert not (units / "gatewayd-managed.service.d").exists()
+    assert "systemctl disable --now gatewayd-managed.service" in calls
+    assert not (tmp_path / "run-plugin").exists()
     assert not (tmp_path / "opt").exists()
     assert (tmp_path / "etc").exists() and (tmp_path / "etc-plugin").exists()
     assert "systemctl disable --now gateway-plugin.service" in calls
@@ -165,6 +184,7 @@ def test_package_stages_the_plugin_server_files(tmp_path: Path) -> None:
         "deploy/vm/gateway-plugin.service",
         "deploy/vm/plugin-server.json",
         "deploy/vm/gatewayd.service.d/python-plugins.conf",
+        "deploy/vm/gatewayd-managed.service.d/python-plugins.conf",
         "python/plugin-server/pyproject.toml",
         "python/plugin-server/README.md",
         "python/plugin-server/requirements.lock",
@@ -186,6 +206,9 @@ def test_uninstall_purge_keeps_a_drop_in_it_did_not_install(tmp_path: Path) -> N
     dropins = tmp_path / "units" / "gatewayd.service.d"
     assert not (dropins / "python-plugins.conf").exists()
     assert (dropins / "operator.conf").exists()
+    managed = tmp_path / "units" / "gatewayd-managed.service.d"
+    assert not (managed / "python-plugins.conf").exists()
+    assert (managed / "operator.conf").exists()
 
 
 def test_package_leaves_no_partial_tarball_when_tar_fails(tmp_path: Path) -> None:

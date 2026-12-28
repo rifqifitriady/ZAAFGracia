@@ -26,17 +26,23 @@ fi
 if systemctl list-unit-files gatewayd.service >/dev/null 2>&1; then
   systemctl disable --now gatewayd.service || true
 fi
+if systemctl list-unit-files gatewayd-managed.service >/dev/null 2>&1; then
+  systemctl disable --now gatewayd-managed.service || true
+fi
 if systemctl list-unit-files gateway-plugin.service >/dev/null 2>&1; then
   systemctl disable --now gateway-plugin.service || true
 fi
-rm -f /etc/systemd/system/gatewayd.service /etc/systemd/system/gateway-plugin.service
-rm -f /etc/systemd/system/gatewayd.service.d/python-plugins.conf
-rmdir /etc/systemd/system/gatewayd.service.d 2>/dev/null || true
+rm -f /etc/systemd/system/gatewayd.service /etc/systemd/system/gatewayd-managed.service /etc/systemd/system/gateway-plugin.service
+rm -f /etc/systemd/system/gatewayd.service.d/python-plugins.conf /etc/systemd/system/gatewayd-managed.service.d/python-plugins.conf
+rmdir /etc/systemd/system/gatewayd.service.d /etc/systemd/system/gatewayd-managed.service.d 2>/dev/null || true
 systemctl daemon-reload
 rm -rf /opt/zaaf-gracia
+# The plugin unit keeps this directory after a stop (RuntimeDirectoryPreserve=yes), so nothing else removes it; left
+# behind, it would be a directory owned by a user that --purge deletes.
+rm -rf /run/gateway-plugin
 
 if [[ $purge -eq 1 ]]; then
-  # The gatewayd.service.d directory is not removed here: the rmdir above took out what the installer put there and
+  # The gatewayd.service.d and gatewayd-managed.service.d directories are not removed here: the rmdir above took out what the installer put there and
   # leaves a drop-in the operator added. The network drop-in of the plugin unit is operator configuration, removed now.
   rm -rf /etc/gateway /var/lib/gateway /etc/gateway-plugin /etc/systemd/system/gateway-plugin.service.d
   systemctl daemon-reload

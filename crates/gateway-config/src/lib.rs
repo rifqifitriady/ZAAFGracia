@@ -16,6 +16,7 @@ mod python_plugin;
 mod request;
 mod response_cache;
 mod route;
+mod secret;
 mod structure;
 
 pub use cidr::{Cidr, CidrSet};
@@ -56,3 +57,8 @@ pub use response_cache::{
     DEFAULT_MAX_TTL_SECONDS, ENTRY_OVERHEAD_BYTES, is_decided_by_cache,
 };
 pub use route::{select_route, select_route_match};
+pub use secret::{
+    DuplicateSecret, MAX_SECRET_BYTES, MAX_SECRET_TOTAL_BYTES, MAX_SECRETS, SECRET_MISSING,
+    SECRET_REUSED, SECRET_UNREFERENCED, Secret, SecretBundle, SecretEntry, check_refs,
+    is_secret_id, wipe,
+};

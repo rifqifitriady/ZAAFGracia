@@ -15,7 +15,7 @@ from uuid import UUID
 
 import psycopg
 import pytest
-from conftest import RunningDistributor, execute, insert_set, publish_document, register_node, rows
+from conftest import RunningDistributor, execute, insert_set, publish_document, register_node, rows, seed_secret
 from fake_node import GATEWAYD_CAPABILITIES, FakeNode, apply_result, hello
 
 from gateway_control.distributor import outbox_consumer, rollout_monitor
@@ -713,3 +713,26 @@ def test_cancelling_the_monitor_task_is_not_swallowed(harness: Harness, monkeypa
         assert task.cancelled()
 
     harness.loop.run_until_complete(scenario())
+
+
+def test_a_soak_does_not_promote_a_revision_whose_secret_was_revoked(
+    harness: Harness, database: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """E2 spec 9.6: the nodes of the cohort run the target, but a pinned version was revoked meanwhile:
+    the rollout stays in canary until a person acts, and the log names the version."""
+    set_id = insert_set(database, "pinned")
+    register_node(database, "edge-a", set_id)
+    register_node(database, "edge-b", set_id)
+    seed_secret(database, set_id, "edge-key", b"fake-key-pem")
+    publish_document(database, set_id, doc(1))
+    publish_document(database, set_id, doc(2), cohort=("edge-a",), pins=(("edge-key", 1),))
+    status(database, "edge-a", active=2, result="ack")
+    harness.at(0, set_id)  # the gate opens
+    execute(database, "UPDATE secret_versions SET revoked_at = now(), revoked_by = 'tester' WHERE set_id = %s", (set_id,))
+    capsys.readouterr()
+    harness.at(400, set_id)  # the soak (300 s) has elapsed
+    assert rollout(database)[0] == "canary"
+    events = logged(capsys, "rollout_promotion_held")
+    assert [(e["secret_id"], e["secret_version"]) for e in events] == [("edge-key", 1)]
+    harness.at(401, set_id)
+    assert logged(capsys, "rollout_promotion_held") == [], "logged once per rollout, not once per tick"

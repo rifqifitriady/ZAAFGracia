@@ -23,10 +23,12 @@ use tokio_openssl::SslStream;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// ALPN wire format for exactly `h2`.
 const ALPN_H2: &[u8] = b"\x02h2";
+/// The stream carries private keys (E2 spec 9.3, D-D): nothing below TLS 1.3.
+pub const MINIMUM_TLS: SslVersion = SslVersion::TLS1_3;
 
 /// Builds the client TLS context for one connection attempt: the node's chain
 /// and key (checked against each other), `trust` as the only trust store,
-/// peer verification, TLS 1.2 or newer, ALPN `h2`. Host-name verification
+/// peer verification, TLS 1.3 or newer, ALPN `h2`. Host-name verification
 /// against the server name is turned on per connection by `configure()`.
 /// Errors name the step that failed; they never hold PEM or key bytes.
 pub fn ssl_connector(
@@ -43,7 +45,7 @@ pub fn ssl_connector(
     let mut builder = SslConnector::builder(SslMethod::tls_client())
         .map_err(step("cannot create the TLS context"))?;
     builder
-        .set_min_proto_version(Some(SslVersion::TLS1_2))
+        .set_min_proto_version(Some(MINIMUM_TLS))
         .map_err(step("cannot set the minimum TLS version"))?;
     let mut store = X509StoreBuilder::new().map_err(step("cannot create the trust store"))?;
     for cert in trust {
@@ -289,6 +291,36 @@ mod tests {
         port
     }
 
+    /// Like `serve` with ALPN `h2`, but speaking at most `max`.
+    async fn serve_at_most(
+        max: SslVersion,
+        (cert, key): (X509, PKey<openssl::pkey::Private>),
+    ) -> u16 {
+        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+        builder.set_certificate(&cert).unwrap();
+        builder.set_private_key(&key).unwrap();
+        builder.set_max_proto_version(Some(max)).unwrap();
+        builder.set_alpn_select_callback(|_, offered| {
+            select_next_proto(ALPN_H2, offered).ok_or(AlpnError::NOACK)
+        });
+        let acceptor = Arc::new(builder.build());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = Arc::clone(&acceptor);
+                tokio::spawn(async move {
+                    let ssl = Ssl::new(acceptor.context()).unwrap();
+                    let mut stream = SslStream::new(ssl, tcp).unwrap();
+                    if Pin::new(&mut stream).accept().await.is_ok() {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
     async fn connect(
         node: &Node,
         trust: &[X509],
@@ -340,6 +372,29 @@ mod tests {
                 Some(&b"h2"[..])
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_node_refuses_a_stream_below_tls_13() {
+        let ca = testpki::ca_named("trusted CA");
+        let trust = [ca.cert.clone()];
+        let port = serve_at_most(SslVersion::TLS1_2, server(&ca, valid())).await;
+        let error = connect(&node(&ca), &trust, "cp.test", &https(port))
+            .await
+            .expect_err("a TLS 1.2 server must be refused");
+        let handshake = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<HandshakeError>())
+            .unwrap_or_else(|| panic!("not a handshake error: {error}"));
+        assert!(
+            handshake.verify_result().is_none(),
+            "the refusal is about the protocol, not the certificate: {error}"
+        );
+        let port = serve_at_most(SslVersion::TLS1_3, server(&ca, valid())).await;
+        let stream = connect(&node(&ca), &trust, "cp.test", &https(port))
+            .await
+            .unwrap();
+        assert_eq!(stream.inner().ssl().version_str(), "TLSv1.3");
     }
 
     #[tokio::test]

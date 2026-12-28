@@ -347,6 +347,35 @@ fn serve_reports_missing_listener_certificate_with_exit_3() {
 }
 
 #[test]
+fn a_standalone_serve_refuses_secret_references_and_binds_nothing() {
+    let mut doc = https_doc(Path::new("unused.pem"), Path::new("unused.pem"));
+    doc["spec"]["listeners"][0]["tls"] =
+        json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" });
+    let address = doc["spec"]["listeners"][0]["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = temp_config("tls-refs.json", &doc);
+    let out = gatewayd_with_timeout(&[
+        "serve",
+        "--config",
+        path.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let errors = stdout_json(&out)["errors"].clone();
+    assert_eq!(errors.as_array().unwrap().len(), 1);
+    assert_eq!(errors[0]["code"], "CAPABILITY_UNAVAILABLE");
+    assert_eq!(
+        errors[0]["pointer"],
+        "/spec/listeners/0/tls/certificate_ref"
+    );
+    // The refusal comes before any bind: the listener address is still free.
+    assert!(std::net::TcpListener::bind(&address).is_ok());
+}
+
+#[test]
 fn serve_reports_unusable_listener_certificate_with_exit_1() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("serve_cli");
     std::fs::create_dir_all(&dir).unwrap();

@@ -7,13 +7,14 @@ import { describeProblem, type ProblemView } from './managedErrors';
  *
  * - `refused`: a 4xx. The console server or the control plane answered before it wrote anything (a conflict, a
  *   missing precondition, a role, a rule). Nothing was published.
- * - `not_published`: 503 `set_busy` or `validator_busy`. The control plane raises both before it writes.
+ * - `not_published`: 503 `set_busy`, `validator_busy` or `idp_unavailable`. All three are raised before anything is written.
  * - `unknown`: no answer, a timeout, an answer that is not JSON, or a 5xx that does not say it came before the
  *   write. The revision may or may not exist. The page reads the revisions to find out; it never retries.
  */
 export type PublishFailureKind = 'refused' | 'not_published' | 'unknown';
 
-const BEFORE_THE_WRITE = ['set_busy', 'validator_busy'];
+// `idp_unavailable` is raised by the console server before it forwards a write (it never retries one).
+const BEFORE_THE_WRITE = ['set_busy', 'validator_busy', 'idp_unavailable'];
 
 export function classifyPublishFailure(error: unknown): { kind: PublishFailureKind; problem: ProblemView } {
   const problem = describeProblem(error);

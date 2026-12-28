@@ -4,6 +4,7 @@
 mod access_log;
 mod cache;
 mod capability;
+mod cert_cell;
 mod client_ip;
 mod cors;
 mod deadline;
@@ -35,9 +36,12 @@ pub use cache::admin::{
     explain_cache, flush_cache, register_cache_metrics,
 };
 pub use capability::{
-    CAPABILITY_UNAVAILABLE, METRICS_EXPOSED, NOT_ENFORCED, PLUGIN_PAYLOAD_RISK,
-    PLUGIN_SERVER_CAPACITY, admin_warnings, startup_warnings, telemetry_warnings,
-    unavailable_capabilities,
+    CAPABILITY_UNAVAILABLE, METRICS_EXPOSED, Mode, NOT_ENFORCED, PLUGIN_PAYLOAD_RISK,
+    PLUGIN_SERVER_CAPACITY, TLS_KEY_FILE_IN_MANAGED_MODE, admin_warnings, managed_warnings,
+    startup_warnings, telemetry_warnings, unavailable_capabilities, unavailable_capabilities_in,
+};
+pub use cert_cell::{
+    CellAccept, CertCell, LeafMaterial, ListenerCerts, RegisteredCells, Staged, listener_certs,
 };
 pub use deadline::{DEADLINE_EXCEEDED, Deadline};
 pub use events::{
@@ -62,7 +66,8 @@ pub use proxy::{GatewayProxy, RequestCtx, classify};
 pub use python_set::{PythonReset, PythonSet, PythonStep};
 pub use reload::{
     ActiveInfo, BytesLoader, JWKS_PREFETCH, Loaded, Loader, PREPARE_TIMEOUT, PrepareFn,
-    ReloadOutcome, ReloadReport, Reloader, ReloaderParts, RestartCheck, Trigger,
+    ReloadOutcome, ReloadReport, Reloader, ReloaderParts, RestartCheck, SecretsFingerprint,
+    Trigger, secrets_fingerprint,
 };
 pub use restart::{RESTART_REQUIRED, restart_required, restart_required_managed};
 pub use serve_gate::{CONFIG_STALE, ServeGate, serve_gate};
@@ -76,5 +81,6 @@ pub use snapshot::{
 pub use telemetry::GatewayTelemetry;
 pub use tls::{
     CaBundle, TLS_INVALID, TLS_UNAVAILABLE, listener_certificate_not_after, listener_tls,
+    listener_tls_with,
 };
 pub use weighted::WeightedCursor;

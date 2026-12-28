@@ -53,6 +53,10 @@ DETAIL_KEYS = frozenset(
         "canary",
         "canary_soak_seconds",
         "max_stale_seconds",
+        # E2a
+        "secret_id",
+        "secret_version",
+        "secret_kind",
     }
 )
 MAX_ERROR_CODES = 20

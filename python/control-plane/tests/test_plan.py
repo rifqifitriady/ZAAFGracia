@@ -92,10 +92,13 @@ def test_the_desired_generation_of_each_node(rollout: RolloutView | None, node_i
         (["RESTART_REQUIRED", "TLS_UNAVAILABLE"], "permanent"),
         (["GENERATION_STALE"], "permanent"),
         (["INTERNAL"], "permanent"),
-        # A node that refuses plugin servers in managed mode (C4) will not accept a retry: it is not temporary.
-        (["PLUGIN_MANAGED_UNSUPPORTED"], "permanent"),
-        (["PLUGIN_MANAGED_UNSUPPORTED", "RELOAD_BUSY"], "permanent"),
-        (["PLUGIN_MANAGED_UNSUPPORTED", "RESTART_REQUIRED"], "permanent"),
+        # A plugin socket outside the roots, a missing plugin server and a missing plugin (C4d) will not
+        # change with a retry: none is temporary, so a rollout halts instead of waiting.
+        (["PATH_NOT_ALLOWED"], "permanent"),
+        (["PLUGIN_UNAVAILABLE"], "permanent"),
+        (["PLUGIN_INVALID"], "permanent"),
+        (["PLUGIN_UNAVAILABLE", "RELOAD_BUSY"], "permanent"),
+        (["PLUGIN_INVALID", "RESTART_REQUIRED"], "permanent"),
         ([], "permanent"),
     ],
 )
@@ -103,8 +106,9 @@ def test_nack_classification(codes: list[str], expected: str) -> None:
     assert plan.classify(codes) == expected
 
 
-def test_the_managed_plugin_refusal_is_not_a_temporary_code() -> None:
-    assert "PLUGIN_MANAGED_UNSUPPORTED" not in plan.TEMPORARY_CODES
+def test_the_plugin_confinement_and_handshake_codes_are_not_temporary_codes() -> None:
+    for code in ("PATH_NOT_ALLOWED", "PLUGIN_UNAVAILABLE", "PLUGIN_INVALID"):
+        assert code not in plan.TEMPORARY_CODES
 
 
 def test_missing_capabilities() -> None:

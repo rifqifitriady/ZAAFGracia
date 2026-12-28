@@ -8,7 +8,7 @@ coalesce into the newest); see [Distributor (C2)](#distributor-c2). Every publis
 (C3): the set's canary nodes get it first and the others follow after a soak; see
 [Rollouts](#rollouts-c3), [Rollback](#rollback) and [Set policy](#set-policy).
 
-- Browser console: `zaaf-console-managed` ([python/managed-console](../managed-console/README.md)) signs users in through the identity provider and forwards read calls to this API with the user's Bearer token; this service stays Bearer-only.
+- Browser console: `zaaf-console-managed` ([python/managed-console](../managed-console/README.md)) signs users in through the identity provider and forwards an allow-list of read and write calls (set creation, drafts, validate, publish, rollback, rollout halt and promote, the rollout policy) to this API with the user's Bearer token; this service stays Bearer-only.
 - Storage: PostgreSQL 17. Validation: the real `gatewayd check`, run as a bounded subprocess.
 - Admin authentication: Bearer tokens from any standard OIDC identity provider (RS256 or ES256).
   The control plane verifies tokens; it is not an OAuth server and sets no cookies.
@@ -63,6 +63,8 @@ One JSON file, read once at startup. Unknown keys are rejected; any error exits 
 | `oidc.ca_file` | Optional PEM bundle for IdP fetches instead of the system trust store. |
 | `role_mapping.global` | Claim value → role, for every deployment set. |
 | `role_mapping.sets` | Deployment set **name** → (claim value → role). |
+| `secrets.keks` | Optional. Key-encryption key files by key id (1 to 8 entries; an id is lowercase letters, digits and hyphens, at most 63 characters). See [Secrets (E2a)](#secrets-e2a). |
+| `secrets.active` | Required with `secrets`: the id in `secrets.keks` that wraps new data keys. |
 
 IdP fetches are HTTPS only, certificate-verified, never redirected, 5 s each, at most 64 KiB
 (discovery) and 256 KiB (JWKS). Keys are refreshed after 300 s and stay usable for 900 s after the
@@ -152,6 +154,7 @@ All under `/api/v1`, Bearer token required. Errors are `application/problem+json
 | `POST /deployment-sets/{id}/rollouts/{rollout_id}/halt` | publisher (`If-Match: "<rollout version>"`) |
 | `GET /deployment-sets/{id}/policy` | viewer |
 | `PUT /deployment-sets/{id}/policy` `{canary_soak_seconds, max_stale_seconds}` | admin (`If-Match: "<policy version>"`) |
+| `GET`, `POST /deployment-sets/{id}/secrets`, `DELETE /deployment-sets/{id}/secrets/{secret_id}`, `POST .../secrets/{secret_id}/versions`, `POST .../versions/{n}/retire`, `POST .../versions/{n}/revoke` | admin of the set (see [Secrets (E2a)](#secrets-e2a)) |
 | `GET /audit` | viewer on at least one set (or global); a caller sees the rows of the sets they can see, a global role sees all |
 | `GET`, `PUT`, `DELETE /role-assignments` | admin of the scope (global rows need a global admin) |
 
@@ -283,7 +286,7 @@ notification is only a wake-up. No outbox row is ever deleted.
 ## Distributor (C2)
 
 `gateway-control distributor --config FILE` runs beside `serve`, with the same config file and
-database (schema version 3: run `gateway-control migrate` first). Run exactly one distributor per
+database (the schema is at version 4: run `gateway-control migrate` first). Run exactly one distributor per
 installation. Exit codes:
 
 | Code | Meaning |
@@ -348,6 +351,9 @@ you do that, restrict the port as described under [Exposing the distributor](#ex
   - `response_cache` when the document has a `response_cache_store` object or a policy of kind
     `response_cache`. `gatewayd` lists it since E4a; an older node is shown `incompatible` with such a
     document instead of being sent one it would refuse at parse time.
+  - `secret_bundle` when a listener that is HTTPS names its certificate or key by secret reference
+    (`tls.certificate_ref`, `tls.private_key_ref`). Only a managed `gatewayd` lists it; a standalone
+    one refuses such a document with `CAPABILITY_UNAVAILABLE`.
 
   The names are emitted in the order of `NAMES` in `distributor/capabilities.py`.
 
@@ -497,6 +503,88 @@ The draft is untouched unless `reset_draft: true` with the `draft_version` you r
 then, refused otherwise), which replaces the draft with that content (412 `version_conflict` when the
 draft moved). The 201 response adds `rollout{id, mode, state}` and `draft_differs`.
 
+## Secrets (E2a)
+
+Secrets are write-only values (a certificate, a private key, a CA bundle) stored per deployment set,
+encrypted in PostgreSQL, pinned by each revision that references them and sent to managed nodes in the
+snapshot (see [Distributor (C2)](#distributor-c2) and the [runbook](../../docs/runbooks/managed.md#14a-secrets-and-key-rotation)).
+A value is never returned, logged, put in an error, in an audit row or in the nodes view.
+
+**Configuration.** The optional `secrets` object lists key-encryption key files by id and names the one
+that wraps new data keys. Older ids stay listed while stored versions still use them (see key rotation
+below). Without it every secret endpoint answers 503 `secrets_not_configured`, and the distributor holds a
+revision that needs the bundle (`held_reason: "secret_provider_missing"`).
+
+```json
+{
+  "secrets": {
+    "keks": {"kek-2027-01": "/etc/gateway-control/keks/kek-2027-01"},
+    "active": "kek-2027-01"
+  }
+}
+```
+
+A key file is 32 random bytes in a regular file (not a symbolic link, not a pipe), mode 0600 or 0400, owned
+by the user the process runs as; any other file is refused at start with exit 2 and an error that names the
+key id, never the path. The directory around the file is not checked.
+
+**Endpoints** (all need `admin` on the set; 403 for a lower role):
+
+| Endpoint | Success | Notes |
+|---|---|---|
+| `GET /deployment-sets/{id}/secrets` | 200 | `{"secrets": [...]}`: per secret `id`, `kind`, `created_by`, `created_at`, `versions_total` and the newest 20 versions |
+| `POST /deployment-sets/{id}/secrets` `{id, kind, value, media_type?}` | 201 | `id` matches `^[a-z][a-z0-9-]{0,62}$`; `kind` is `tls_private_key`, `tls_certificate`, `ca_bundle` or `client_secret`; creates version 1 |
+| `POST .../secrets/{secret_id}/versions` `{value, media_type?}` | 201 | adds the next version; the answer lists all versions |
+| `POST .../secrets/{secret_id}/versions/{n}/retire` | 200 | new publishes stop pinning it; revisions that already pin it still send it; final |
+| `POST .../secrets/{secret_id}/versions/{n}/revoke` | 200 | the distributor stops sending any revision that pins it; final |
+| `DELETE .../secrets/{secret_id}` | 204 | only a secret no revision has pinned |
+
+A version listing shows `version`, `media_type`, `sha256_prefix` (the first 8 hex digits of the value's SHA-256;
+`null` for kind `client_secret`), `created_by`, `created_at`, `retired_at` and `revoked_at`. `value` is a JSON string
+(PEM text), at most 1 MiB (1,048,576 bytes) as UTF-8. The form of the value is checked: a certificate holds
+certificate blocks and nothing else, a private key is one unencrypted private-key block, a CA bundle holds
+certificate blocks and nothing else (no key block, no text between or around them), and a client secret has at
+least 16 bytes. A version in a path is ASCII digits without a leading zero.
+
+**Problems.**
+
+| Status | Code | When |
+|---|---|---|
+| 404 | `secret_not_found` | no such secret or version in this set (another set's secret is never reachable) |
+| 409 | `secret_exists` | create with an id the set already has |
+| 409 | `secret_in_use` | delete of a secret that a revision has pinned |
+| 409 | `secret_limit` | the set holds 256 secrets, or the secret holds 100 versions (retired and revoked count) |
+| 409 | `secret_revoked` | a forced promote of a rollout whose target revision pins a revoked version; `errors[]` has `SECRET_REVOKED` at `/secrets/<id>` |
+| 422 | `secret_invalid` | the value does not have the form its kind needs |
+| 422 | `secret_too_large` | the value is over 1,048,576 bytes |
+| 422 | `secret_unavailable` | publish or rollback: a referenced secret has no usable version; `errors[]` has one entry per reference, `SECRET_REVOKED` or `SECRET_MISSING`, at the reference's pointer (a rollback names `/secrets/<id>`) |
+| 422 | `secret_kind_mismatch` | publish: a reference names a secret of another kind (`certificate_ref` needs a `tls_certificate`, `private_key_ref` a `tls_private_key`); `errors[]` has `SECRET_KIND_MISMATCH` at the reference's pointer |
+| 422 | `secrets_too_large` | publish: the referenced secrets exceed what one snapshot carries (64 secrets, 3 MiB in total) |
+| 503 | `secrets_not_configured` | no `secrets` section |
+| 503 | `secret_busy` | publish: a change to a referenced secret was still running; `Retry-After: 1` |
+
+**Publishing.** A publish whose draft names a secret in a listener's `tls.certificate_ref` or
+`tls.private_key_ref` pins, per secret, the highest version that is neither retired nor revoked, and the
+distributor requires the `secret_bundle` capability of the node for that revision. A change of pinned
+versions with the same document is a new revision. A rollback pins the versions of the revision it
+republishes and is refused when one is revoked.
+
+**Audit.** The actions are `secret.create`, `secret.version`, `secret.retire`, `secret.revoke`, `secret.delete`
+and, written by a publish or rollback once per pinned version, `secret.pin`. `secret.list` is written only for
+a refused (403) list, following the rule that refused requests are audited. Details hold secret ids, versions
+and kinds, never a value.
+
+**The nodes view** has a `held_reason` per node: `null`, or why the distributor sends the node nothing new
+because of secrets: `secret_revoked`, `secret_provider_missing`, `secret_unavailable` or `tls_version` (the
+stream is not TLS 1.3). The node keeps what it runs. Revisions without secrets are still sent.
+
+**Key rotation.** `gateway-control rewrap-secrets --config FILE [--dry-run]` wraps the data key of every stored
+version again under `secrets.active`, one statement per version, without reading a value. Exit 0: nothing
+failed; 1: some version names a key that is not configured (the command prints the key ids); 2: no `secrets`
+section or an unusable key file; 3: the database is unavailable. After it changed rows it prints a reminder to
+restart `gateway-control serve` and `gateway-control distributor` once the old key is out of the config. The
+procedure is in the runbook.
+
 ## Set policy
 
 `GET /api/v1/deployment-sets/{id}/policy` (viewer) returns `{set_id, canary_soak_seconds,
@@ -537,6 +625,18 @@ that one for a set published before C3. An API instance still running the C2 cod
 writes a revision without a rollout row: its outbox row is never delivered and the distributor
 re-fans it on every pass. Do not run old and new API instances side by side.
 
+## Upgrading from C3 (migration 0004)
+
+Apply migration 0004 (`gateway-control migrate`) and then restart **every** API instance (`serve`) and the
+distributor; they refuse to start on a schema that is not at the latest migration, but a process that is
+already running keeps running. **Take a backup before `migrate`:** there is no down-migration, and a C3 binary
+refuses a database at schema 0004 (`migration_unknown`), so going back to C3 means restoring the backup. The
+migration adds the tables for secrets, their versions and the versions each revision pins, and the
+`held_reason` column of the node status; revisions published before it pin nothing. Secrets are used only
+after the `secrets` section is added to the configuration (see Secrets above): without it the secret endpoints
+answer 503. Upgrade the control plane, and any TLS terminator in front of the distributor, before the nodes: a
+node of this release connects with TLS 1.3 as its minimum.
+
 ## The nodes view
 
 `GET /api/v1/deployment-sets/{id}/nodes?after=&limit=` (viewer) returns:
@@ -552,7 +652,9 @@ re-fans it on every pass. Do not run old and new API instances side by side.
   `compatibility` and `missing_capabilities`, `certificate{serial, not_after}`, `active`, `canary`,
   `cohort`, its own `desired` (or `null`), `converged` (`active` equals that `desired`),
   `stale_after` (for a disconnected node whose active revision has a limit: when it should stop
-  serving, an estimate; else `null`) and `last_result{status, epoch, generation, at, errors[]}`.
+  serving, an estimate; else `null`), `held_reason` (`null`, or `secret_revoked`,
+  `secret_provider_missing`, `secret_unavailable` or `tls_version`; see [Secrets (E2a)](#secrets-e2a))
+  and `last_result{status, epoch, generation, at, errors[]}`.
 
 During a canary a node on the baseline is converged; `converged == registered` only after promotion.
 A `RESTART_REQUIRED` error means the node must be restarted to apply a listener change.
@@ -563,7 +665,7 @@ the default role (readiness and promotion are, in `test_rollout.py`).
 
 ## Development and tests
 
-Tests need PostgreSQL 17 and a release `gatewayd`; none are skipped.
+Tests need PostgreSQL 17 and a release `gatewayd`. One test is skipped where it cannot run: the check that a Linux process clears its dumpable flag skips on other systems (macOS).
 
 ```sh
 cargo build --release --locked -p gatewayd            # from the repository root
@@ -585,7 +687,8 @@ end-to-end tests run a real `gatewayd --managed`, `gateway-control serve` and `d
 .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r ../../tests/integration/requirements.lock
 cd ../.. && GATEWAYD_BIN=$PWD/target/release/gatewayd \
   python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py \
-    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py
+    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py \
+    tests/integration/test_secret_bundle.py tests/integration/test_python_plugin_managed.py
 ```
 
 `tests/integration/test_cp_outage_30min.py` runs a 30-minute outage on a schedule (`nightly.yml`); run it

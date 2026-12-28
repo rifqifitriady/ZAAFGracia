@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import httpx2
 import psycopg
@@ -318,13 +319,39 @@ def add_rollout(conn: psycopg.Connection[Any], set_id: str, generation: int, *, 
     return str(row[0])
 
 
+KEK_TEST = bytes(range(32))  # the key the `kek_file` fixture writes
+
+
+def seed_secret(
+    dsn: str, set_id: str, secret_id: str, value: bytes, *, kind: str = "tls_private_key", version: int = 1, kek: bytes = KEK_TEST
+) -> bytes:
+    """A stored secret version sealed the way the secret endpoints seal it, under `kek` (the test
+    key by default). Returns the value's SHA-256."""
+    from gateway_control.secret_keys import FileKeyWrap, value_aad
+
+    sealed = FileKeyWrap({"kek-test": kek}, "kek-test").seal(value, aad=value_aad(UUID(set_id), secret_id, version, kind))
+    digest = hashlib.sha256(value).digest()
+    with psycopg.connect(dsn, autocommit=True) as conn, conn.transaction():
+        conn.execute(
+            "INSERT INTO secrets (set_id, secret_id, kind, created_by) VALUES (%s, %s, %s, 'test') ON CONFLICT DO NOTHING",
+            (set_id, secret_id, kind),
+        )
+        conn.execute(
+            """INSERT INTO secret_versions (set_id, secret_id, version, media_type, sha256, ciphertext, nonce, wrapped_key,
+                                            wrap_nonce, kek_id, created_by)
+               VALUES (%s, %s, %s, 'application/x-pem-file', %s, %s, %s, %s, %s, %s, 'test')""",
+            (set_id, secret_id, version, digest, sealed.ciphertext, sealed.nonce, sealed.wrapped_key, sealed.wrap_nonce, sealed.kek_id),
+        )
+    return digest
+
+
 def publish_document(
     dsn: str, set_id: str, document: dict[str, Any], *, max_stale_seconds: int | None = None, cohort: tuple[str, ...] = (),
-    soak_seconds: int = 300,
+    soak_seconds: int = 300, pins: tuple[tuple[str, int], ...] = (),
 ) -> int:
     """What publish commits for `document` (revision, its rollout, outbox row, NOTIFY), without the
-    API and without `gatewayd check`, so distributor tests can publish anything. Returns the
-    generation."""
+    API and without `gatewayd check`, so distributor tests can publish anything. `pins` are
+    `(secret id, version)` of stored versions the revision pins. Returns the generation."""
     from gateway_control.store.drafts import canonical_bytes
 
     data = canonical_bytes(document)
@@ -338,6 +365,13 @@ def publish_document(
                VALUES (%s, %s, %s, %s, 'test', 0, %s)""",
             (set_id, generation, hashlib.sha256(data).digest(), data, max_stale_seconds),
         )
+        for secret_id, version in pins:
+            conn.execute(
+                """INSERT INTO revision_secrets (set_id, generation, secret_id, version, sha256)
+                   SELECT set_id, %s, secret_id, version, sha256 FROM secret_versions
+                   WHERE set_id = %s AND secret_id = %s AND version = %s""",
+                (generation, set_id, secret_id, version),
+            )
         add_rollout(conn, set_id, generation, cohort=cohort, soak_seconds=soak_seconds)
         conn.execute("INSERT INTO outbox (set_id, generation) VALUES (%s, %s)", (set_id, generation))
         conn.execute("SELECT pg_notify('gateway_control_outbox', %s)", (set_id,))
@@ -360,12 +394,14 @@ def restore_losing(dsn: str, set_id: str, from_generation: int) -> None:
         ("rollouts", "rollouts_no_delete"),
         ("rollouts", "rollouts_guard"),
         ("revisions", "revisions_append_only"),
+        ("revision_secrets", "revision_secrets_append_only"),
     )
     with psycopg.connect(dsn, autocommit=True) as conn, conn.transaction():
         for table, trigger in switched:
             conn.execute(sql.SQL("ALTER TABLE {} DISABLE TRIGGER {}").format(sql.Identifier(table), sql.Identifier(trigger)))
         conn.execute("DELETE FROM outbox WHERE set_id = %s AND generation >= %s", (set_id, from_generation))
         conn.execute("DELETE FROM rollouts WHERE set_id = %s AND target_generation >= %s", (set_id, from_generation))
+        conn.execute("DELETE FROM revision_secrets WHERE set_id = %s AND generation >= %s", (set_id, from_generation))
         conn.execute("DELETE FROM revisions WHERE set_id = %s AND generation >= %s", (set_id, from_generation))
         conn.execute(
             """UPDATE rollouts SET state = 'canary', version = version + 1, ended_at = NULL, gate_since = NULL
@@ -452,6 +488,20 @@ def distributor_section(test_ca: TestCa) -> dict[str, Any]:
         "tls_key_file": str(server.key_file),
         "client_ca_file": str(test_ca.ca_file),
     }
+
+
+@pytest.fixture
+def kek_file(tmp_path: Path) -> Path:
+    path = tmp_path / "kek-test.key"
+    path.write_bytes(bytes(range(32)))
+    path.chmod(0o600)
+    return path
+
+
+@pytest.fixture
+def secrets_section(kek_file: Path) -> dict[str, Any]:
+    """A `secrets` config section with one key file (use as `make_settings(secrets=secrets_section)`)."""
+    return {"keks": {"kek-test": str(kek_file)}, "active": "kek-test"}
 
 
 @pytest.fixture

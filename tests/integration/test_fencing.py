@@ -21,7 +21,7 @@ import pytest
 
 from conftest import backend
 from control_plane import ControlPlane, ManagedNode, document, keep_logs_on_failure, wait_for
-from fake_control_plane import PAYLOAD_FORMAT, SET_ID, FakeControlPlane, pb, snapshot
+from fake_control_plane import PAYLOAD_FORMAT, SET_ID, FakeControlPlane, material, pb, snapshot
 from pgcluster import PgServer, postgres_17
 from pki import TestCa
 from upstreams import EchoServer, free_port
@@ -121,8 +121,8 @@ def test_envelope_failures_are_nacked(served: tuple[ManagedNode, bytes, int], fa
     assert nack_code(fake, snapshot(big, epoch=2, generation=6)) == "PAYLOAD_TOO_LARGE"
     assert nack_code(fake, snapshot(data, epoch=2, generation=6, required=("routing", "unknown_cap"))) == "CAPABILITY_MISSING"
     canary = "zcanary-secret-" + hashlib.sha256(b"c2").hexdigest()[:12]
-    secret = pb.SecretMaterial(secret_id="s", version="1", media_type="text/plain", value=canary.encode())
-    assert nack_code(fake, snapshot(data, epoch=2, generation=6, secrets=(secret,))) == "SECRETS_UNSUPPORTED"
+    secret = material("s", canary.encode(), media_type="application/octet-stream")
+    assert nack_code(fake, snapshot(data, epoch=2, generation=6, secrets=(secret,))) == "SECRET_UNREFERENCED"
     assert canary not in node.log_path.read_text()
     assert canary not in json.dumps(node.status())
     assert node.status()["managed"]["active"]["generation"] == 5

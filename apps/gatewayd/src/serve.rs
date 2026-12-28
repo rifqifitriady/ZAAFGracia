@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gateway_config::{CompiledConfig, CompiledListener, Problem, codes};
+use gateway_config::{CompiledConfig, CompiledListener, Problem, SecretBundle, codes};
 use gateway_distribution::client;
 use gateway_runtime::python_plugin::client::ServerStatus;
 use gateway_runtime::{
@@ -13,8 +13,8 @@ use gateway_runtime::{
     GenerationTracker, HealthProbes, JwksRefreshers, Level, Loaded, PLUGIN_UNAVAILABLE,
     PREPARE_TIMEOUT, PluginSet, PythonSet, Reloader, ReloaderParts, ServerHooks, Snapshot,
     SnapshotStore, TLS_UNAVAILABLE, build_server, emit_lifecycle, install_pingora_log,
-    install_sink, listener_tls, prepare_generation, run_args, set_level, spawn_janitor,
-    startup_warnings, unavailable_capabilities,
+    install_sink, prepare_generation, run_args, set_level, spawn_janitor, startup_warnings,
+    unavailable_capabilities,
 };
 use gateway_telemetry::{Metrics, MetricsServer};
 use pingora::listeners::tls::TlsSettings;
@@ -54,6 +54,10 @@ pub(crate) const CAPABILITIES: [&str; 20] = [
     "python_plugins",
     "response_cache",
 ];
+
+/// Listed by a managed node only: the standalone `/v1/status` never claims
+/// them.
+pub(crate) const MANAGED_ONLY_CAPABILITIES: [&str; 1] = ["secret_bundle"];
 
 /// Access log queue length; entries beyond it are dropped and counted.
 pub(crate) const ACCESS_LOG_CAPACITY: usize = 4096;
@@ -367,6 +371,10 @@ pub(crate) struct FirstGeneration {
     probes: Vec<TcpListener>,
     addresses: Vec<SocketAddr>,
     listeners: Vec<Value>,
+    /// The listeners' certificate cells: forgotten again if this generation
+    /// is dropped before it starts serving (a prepare that answered too
+    /// late, a stop that raced the hand-over).
+    registered: gateway_runtime::RegisteredCells<'static>,
 }
 
 impl FirstGeneration {
@@ -380,15 +388,30 @@ impl FirstGeneration {
 }
 
 /// The startup steps before any socket is handed to Pingora, in order:
-/// `listener_tls`, `PluginSet::prepare` (plugin roots resolve against
+/// `check_refs`, `listener_tls_with`, `PluginSet::prepare` (plugin roots resolve against
 /// `config_dir`), `PythonSet::prepare`, the panic hook, `probe_listeners`, `Snapshot::prepare`.
 /// Standalone `serve` and the first managed snapshot share it.
 pub(crate) fn prepare_first(
     config: CompiledConfig,
     config_dir: &Path,
+    secrets: &SecretBundle,
 ) -> Result<FirstGeneration, Problem> {
-    // Certificates and keys are checked before any socket is bound.
-    let tls = listener_tls(&config.listeners)?;
+    // References are checked against the bundle, and certificates and keys
+    // are checked, before any socket is bound.
+    if let Some(problem) = gateway_config::check_refs(&config, secrets)
+        .into_iter()
+        .next()
+    {
+        return Err(problem);
+    }
+    let tls = gateway_runtime::listener_tls_with(
+        &config.listeners,
+        secrets,
+        gateway_runtime::listener_certs(),
+    )?;
+    // The listeners' certificate cells are registered now; a later failure
+    // of this prepare takes them (and their keys) out again.
+    let registered = gateway_runtime::listener_certs().registered_for(&config.listeners);
     // Plugin bundles are read and compiled, and the Lua executor started,
     // before any socket is bound.
     let plugins = PluginSet::prepare(&config, config_dir)?.map(Arc::new);
@@ -418,6 +441,7 @@ pub(crate) fn prepare_first(
         probes,
         addresses,
         listeners,
+        registered,
     })
 }
 
@@ -458,7 +482,10 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
         probes,
         addresses,
         listeners,
+        registered,
     } = first;
+    // From here the generation is served; its cells stay for the process.
+    registered.keep();
     // The process-wide JWKS refresher (one `jwks-refresh` thread) starts
     // after telemetry, so its lines go through the event queue. Every JWKS
     // cache of the first generation is registered with it; JWT routes answer
@@ -552,15 +579,20 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
         "Configuration generation serving new requests.",
         move || generation.load().generation() as f64,
     );
-    // Listener TLS changes need a restart, so the first generation's files
-    // stay the active ones: read once here (C3 spec §10.6).
-    let not_after =
+    // Files are read once (listener files cannot change without a restart);
+    // a listener that names its certificate by reference is read from its
+    // certificate cell at scrape time, so a rotation is followed.
+    let file_not_after =
         gateway_runtime::listener_certificate_not_after(&store.load().config().listeners);
     metrics.register_labelled_gauge(
         "listener_certificate_not_after_seconds",
         "Expiry of each HTTPS listener's certificate, in Unix seconds.",
         "listener",
-        move || not_after.clone(),
+        move || {
+            let mut all = file_not_after.clone();
+            all.extend(gateway_runtime::listener_certs().not_after());
+            all
+        },
     );
     // Read from the store at scrape time, so a reload that publishes a new
     // snapshot is followed without re-registering.
@@ -698,7 +730,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("/"))
         .to_path_buf();
-    let first = match prepare_first(config, &config_dir) {
+    let first = match prepare_first(config, &config_dir, &SecretBundle::empty()) {
         Ok(first) => first,
         Err(problem) => return fail(args.output, problem),
     };
@@ -849,11 +881,12 @@ mod tests {
     use gateway_distribution::client;
 
     use super::{
-        CAPABILITIES, FATAL, PLUGIN_UNAVAILABLE, Problem, SeriesKind, connect_target, exit_code,
-        install_panic_hook, overlaps, prepare_first, python_rows, python_server_series,
-        register_lua_queue_depth, register_python_server_metrics, safe_source_path,
-        wait_for_listeners,
+        CAPABILITIES, FATAL, MANAGED_ONLY_CAPABILITIES, PLUGIN_UNAVAILABLE, Problem, SeriesKind,
+        connect_target, exit_code, install_panic_hook, overlaps, prepare_first, python_rows,
+        python_server_series, register_lua_queue_depth, register_python_server_metrics,
+        safe_source_path, wait_for_listeners,
     };
+    use gateway_config::SecretBundle;
 
     fn addr(s: &str) -> std::net::SocketAddr {
         s.parse().unwrap()
@@ -1132,6 +1165,14 @@ mod tests {
     }
 
     #[test]
+    fn managed_only_capabilities_are_not_in_the_common_list() {
+        for name in MANAGED_ONLY_CAPABILITIES {
+            assert!(!CAPABILITIES.contains(&name), "{name}");
+        }
+        assert_eq!(MANAGED_ONLY_CAPABILITIES, ["secret_bundle"]);
+    }
+
+    #[test]
     fn readiness_waits_for_every_listener() {
         use std::time::Duration;
         let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1206,6 +1247,7 @@ mod tests {
         match prepare_first(
             python_config(serde_json::json!(["add-gateway-header"])),
             dir,
+            &SecretBundle::empty(),
         ) {
             Err(error) => {
                 child_check!(
@@ -1218,15 +1260,22 @@ mod tests {
             Ok(_) => child_fail!("the start was not refused"),
         }
         // A fail-open entry only warns, and the snapshot carries the set.
-        let Ok(first) = prepare_first(python_config(serde_json::json!(["tier-enrich"])), dir)
-        else {
+        let Ok(first) = prepare_first(
+            python_config(serde_json::json!(["tier-enrich"])),
+            dir,
+            &SecretBundle::empty(),
+        ) else {
             child_fail!("a fail-open entry refused the start");
         };
         child_check!(first.snapshot.python().is_some(), "no set on the snapshot");
         // The first generation holds its listener probe until it is dropped.
         drop(first);
         // No Python entry bound: no set.
-        let Ok(none) = prepare_first(python_config(serde_json::json!([])), dir) else {
+        let Ok(none) = prepare_first(
+            python_config(serde_json::json!([])),
+            dir,
+            &SecretBundle::empty(),
+        ) else {
             child_fail!("a config without Python entries refused the start");
         };
         child_check!(none.snapshot.python().is_none(), "a set without entries");

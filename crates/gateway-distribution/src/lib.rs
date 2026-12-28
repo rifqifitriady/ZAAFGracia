@@ -12,6 +12,7 @@ pub mod envelope;
 pub mod fence;
 pub mod identity;
 pub mod paths;
+mod redact;
 pub mod staleness;
 pub mod status;
 

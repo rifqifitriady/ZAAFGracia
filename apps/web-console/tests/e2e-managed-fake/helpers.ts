@@ -29,18 +29,47 @@ export const stack = {
   reset: () => post('/reset'),
   /** Replaces these keys of the fake control plane's data. */
   state: (keys: Record<string, unknown>) => post('/state', keys),
-  idp: (settings: { login_as?: string | null; deny?: string | null; available?: boolean; fail_refresh?: boolean }) => post('/idp', settings),
+  idp: (settings: { login_as?: string | null; deny?: string | null; available?: boolean; fail_refresh?: boolean; auth_time_offset?: number }) => post('/idp', settings),
   controlPlane: (up: boolean) => post('/cp', { up }),
-  /** Puts the fake control plane in a named state: `editing` (real documents, a draft equal to generation 5), or one step of the fleet / another person's save or publish. */
-  scenario: (name: 'editing' | 'advance' | 'other_saves' | 'other_publishes', set = 'payments') => post('/scenario', { name, set }),
+  /**
+   * Puts the fake control plane in a named state: `editing` (real documents, a draft equal to generation 5), one step of the fleet,
+   * another person's save, publish, halt, force promote or policy edit, an open canary rollout, or the canary node refusing it (`nack`).
+   */
+  scenario: (
+    name: 'editing' | 'advance' | 'other_saves' | 'other_publishes' | 'open_rollout' | 'nack' | 'other_halts' | 'other_promotes' | 'other_policy',
+    set = 'payments',
+  ) => post('/scenario', { name, set }),
   /** One-shot faults of writes (see the fake stack's docstring). */
   faults: (list: Record<string, unknown>[]) => post('/state', { write_faults: list }),
   /** The writes the fake control plane has received, oldest first (documents are reduced to their hash). */
   calls: async (): Promise<
-    { method: string; path: string; subject: string; if_match: string | null; draft_version: number | null; sha: string | null; status: number | null }[]
+    {
+      method: string;
+      path: string;
+      subject: string;
+      if_match: string | null;
+      draft_version: number | null;
+      generation: number | null;
+      reset_draft: boolean | null;
+      mode: string | null;
+      sha: string | null;
+      status: number | null;
+    }[]
   > => {
     const response = await fetch(`${CONTROL}/calls`);
     if (!response.ok) throw new Error(`stack control /calls answered ${response.status}`);
+    return (await response.json()) as never;
+  },
+  /** The id, version and state of the newest rollout of a set (stack control `GET /rollout`). */
+  rollout: async (set = 'payments'): Promise<{ id: string; version: number; state: string }> => {
+    const response = await fetch(`${CONTROL}/rollout?set=${set}`);
+    if (!response.ok) throw new Error(`stack control /rollout answered ${response.status}`);
+    return (await response.json()) as never;
+  },
+  /** The `prompt` and `max_age` of each sign-in request the identity provider received, oldest first. */
+  idpQueries: async (): Promise<{ prompt?: string; max_age?: string }[]> => {
+    const response = await fetch(`${CONTROL}/idp/queries`);
+    if (!response.ok) throw new Error(`stack control /idp/queries answered ${response.status}`);
     return (await response.json()) as never;
   },
 };

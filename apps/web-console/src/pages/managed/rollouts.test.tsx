@@ -516,6 +516,44 @@ describe('Rollout detail: polling', () => {
     expect(announced()).toBe('Rollout of generation 5: Superseded');
   });
 
+  it.each([
+    ['Halt rollout', 'publisher', 'canary'],
+    ['Force promote', 'admin', 'halted'],
+  ] as const)('keeps an open %s dialog, and what was typed in it, when someone else publishes a new generation, and turns Confirm off', async (button, role, state) => {
+    let generation = 5;
+    let release: () => void = () => undefined;
+    const api = fakeManagedApi(
+      {
+        getSet: async () => setSummary({ generation }),
+        getRollout: async () => {
+          if (generation === 6) await new Promise<void>((resolve) => (release = resolve));
+          return { rollout: rolloutDetail(generation === 5 ? { state, version: 4 } : { state: 'superseded', version: 5 }), etag: null, serverNow: Date.now() };
+        },
+      },
+      role,
+    );
+    renderManaged(PATH, api);
+    await tick(0);
+    fireEvent.click(screen.getByRole('button', { name: button }));
+    const dialog = screen.getByRole('alertdialog');
+    if (button === 'Force promote') fireEvent.change(within(dialog).getByLabelText('Type the deployment set name, payments, to confirm'), { target: { value: 'payments' } });
+    // The set summary is read every 10 s; the read of the rollout that follows is still out.
+    generation = 6;
+    await tick(FLEET_POLL_MS);
+    await tick(0);
+    expect(api.getRollout.mock.calls.length).toBeGreaterThan(1);
+    expect(screen.getByRole('alertdialog')).toBe(dialog);
+    if (button === 'Force promote') expect(within(dialog).getByLabelText('Type the deployment set name, payments, to confirm')).toHaveValue('payments');
+    // The answer comes: the rollout is another one now, the dialog stays and says so, and Confirm is off.
+    release();
+    await tick(0);
+    expect(screen.getByRole('alertdialog')).toBe(dialog);
+    expect(within(dialog).getByText('The rollout changed since you opened this. Read it again and look before you act.')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: button === 'Halt rollout' ? 'Halt rollout' : 'Force promote' })).toBeDisabled();
+    expect(api.haltRollout).not.toHaveBeenCalled();
+    expect(api.promoteRollout).not.toHaveBeenCalled();
+  });
+
   it('announces a change of state once, and says nothing at the start or when a poll brings the same state', async () => {
     let state: RolloutDetail['state'] = 'canary';
     const api = fakeManagedApi({ getRollout: async () => ({ rollout: rolloutDetail({ state, counts: { on_target: 1, on_baseline: 1, other: 0, none: 0 } }), etag: null, serverNow: Date.now() }) });
@@ -787,5 +825,50 @@ describe('Rollout detail: announcements per rollout', () => {
     await tick(0);
     expect(screen.getByRole('heading', { name: 'Rollout of generation 6' })).toBeInTheDocument();
     expect(announced()).toBe('');
+  });
+});
+
+describe('Rollout detail: actions', () => {
+  it('shows Halt and Force promote on an open rollout, disabled with the reason for a viewer', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'canary' }) }, 'viewer'));
+    const group = await screen.findByRole('group', { name: 'Rollout actions' });
+    expect(within(group).getByRole('button', { name: 'Halt rollout' })).toHaveAttribute('aria-disabled', 'true');
+    expect(within(group).getByRole('button', { name: 'Force promote' })).toHaveAttribute('aria-disabled', 'true');
+  });
+
+  it('has no actions on a rollout that has ended', async () => {
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'superseded' }) }, 'admin'));
+    await screen.findByRole('heading', { name: 'Rollout of generation 5' });
+    expect(screen.queryByRole('group', { name: 'Rollout actions' })).toBeNull();
+  });
+
+  it('halts against the version it read, then reads the rollout again and shows what it finds', async () => {
+    let state: RolloutDetail['state'] = 'canary';
+    const api = fakeManagedApi(
+      {
+        getRollout: async () => ({ rollout: rolloutDetail({ state, version: state === 'canary' ? 4 : 5, halted_by: state === 'halted' ? 'user-1' : null }), etag: null, serverNow: null }),
+        haltRollout: async () => {
+          state = 'halted';
+          return { rollout: rolloutDetail({ state: 'halted', version: 5, halted_by: 'user-1' }), etag: '"5"', serverNow: null };
+        },
+      },
+      'publisher',
+    );
+    const { user } = renderManaged(PATH, api);
+    await user.click(await screen.findByRole('button', { name: 'Halt rollout' }));
+    await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Halt rollout' }));
+    await waitFor(() => expect(screen.getByText(/Halted by/)).toBeInTheDocument());
+    expect(api.haltRollout).toHaveBeenCalledWith('csrf-1', SET_ID, ID, 4);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('links to the activity list for a promotion that a person made, and not for one the distributor made', async () => {
+    const human = renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'promoted', promoted_by: 'ada-admin' }) }, 'viewer'));
+    expect(await screen.findByRole('link', { name: 'See the audit row' })).toHaveAttribute('href', '/sets/payments/activity');
+    human.unmount();
+    cleanup();
+    renderManaged(PATH, fakeManagedApi({ getRollout: read({ state: 'promoted', promoted_by: 'system:distributor' }) }, 'viewer'));
+    await screen.findByRole('heading', { name: 'Rollout of generation 5' });
+    expect(screen.queryByRole('link', { name: 'See the audit row' })).toBeNull();
   });
 });

@@ -19,12 +19,13 @@ if os.environ.get("ZAAF_MANAGED_REAL") == "1":
     from fake_idp import CLIENT_ID, FakeIdp, SigningKey
     from fastapi.testclient import TestClient
     from pki import TestCa
-    from real_stack import SET_NAME, PgServer, RealStack, postgres_17, real_stack, variant
+    from real_stack import SCRATCH_SETS, SET_NAME, PgServer, RealStack, postgres_17, real_stack, variant
 
     from zaaf_console_managed.app import create_app
     from zaaf_console_managed.settings import parse_settings
 
 ORIGIN = "https://console.example.com"
+LAST_SET = SCRATCH_SETS[-1] if os.environ.get("ZAAF_MANAGED_REAL") == "1" else ""  # kept back by `fresh_set` for the set-creation test
 
 
 @pytest.fixture(scope="module")
@@ -44,7 +45,7 @@ def stack(pg: PgServer, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Re
         idp.stop()
 
 
-def console_for(stack: RealStack, static_dir: Path, sub: str) -> TestClient:
+def console_for(stack: RealStack, static_dir: Path, sub: str, **claims: Any) -> TestClient:
     settings = parse_settings({
         "public_origin": ORIGIN, "control_plane": {"url": stack.url}, "static_dir": str(static_dir),
         "oidc": {"issuer": stack.idp.issuer, "client_id": CLIENT_ID, "ca_file": str(stack.idp.ca_file)},
@@ -52,7 +53,7 @@ def console_for(stack: RealStack, static_dir: Path, sub: str) -> TestClient:
     client = TestClient(create_app(settings), base_url=ORIGIN)
     client.__enter__()
     login = client.get("/auth/login", follow_redirects=False)
-    callback = stack.idp.authorize(login.headers["location"], sub=sub)
+    callback = stack.idp.authorize(login.headers["location"], sub=sub, **claims)
     assert client.get("/auth/callback", params=callback, follow_redirects=False).headers["location"] == "/"
     return client
 
@@ -61,8 +62,8 @@ def console_for(stack: RealStack, static_dir: Path, sub: str) -> TestClient:
 def as_user(stack: RealStack, static_dir: Path) -> Iterator[Any]:
     clients: list[TestClient] = []
 
-    def make(sub: str) -> TestClient:
-        clients.append(console_for(stack, static_dir, sub))
+    def make(sub: str, **claims: Any) -> TestClient:
+        clients.append(console_for(stack, static_dir, sub, **claims))
         return clients[-1]
 
     yield make
@@ -196,12 +197,12 @@ def test_the_conflicts_of_publish_are_the_codes_the_console_maps(stack: RealStac
 def test_set_creation_is_for_the_global_admin_and_a_name_is_taken_once(stack: RealStack, as_user: Any) -> None:
     root, adm, pub = as_user("root"), as_user("adm"), as_user("pub")
     for client in (adm, pub):  # an admin of one set is not a global admin
-        refused = send(client, "POST", "/sets", body={"name": "scratch-8"})
+        refused = send(client, "POST", "/sets", body={"name": LAST_SET})
         assert refused.status_code == 403 and refused.json()["code"] == "forbidden" and refused.json()["required_role"] == "admin"
-    made = send(root, "POST", "/sets", body={"name": "scratch-8"})
-    assert made.status_code == 201 and made.json()["name"] == "scratch-8" and made.json()["generation"] == 0 and made.json()["draft_version"] == 0
+    made = send(root, "POST", "/sets", body={"name": LAST_SET})
+    assert made.status_code == 201 and made.json()["name"] == LAST_SET and made.json()["generation"] == 0 and made.json()["draft_version"] == 0
     assert "location" not in made.headers
-    assert send(root, "POST", "/sets", body={"name": "scratch-8"}).json()["code"] == "deployment_set_exists"
+    assert send(root, "POST", "/sets", body={"name": LAST_SET}).json()["code"] == "deployment_set_exists"
     assert send(root, "POST", "/sets", body={"name": "Not Valid"}).status_code == 422
     newest = root.get("/api/managed/audit?action=deployment_set.create").json()["items"][0]
     assert (newest["action"], newest["actor"]) == ("deployment_set.create", "root")
@@ -246,18 +247,6 @@ def test_the_role_matrix_of_the_five_new_calls_is_the_control_planes_and_is_show
                 assert response.json()["code"] == "forbidden" and response.json()["required_role"] == needed[key], (sub, key, response.json())
             assert client.get("/api/auth/session").status_code == 200, (sub, key)
     assert results == expected
-
-
-def test_publish_with_a_rollout_option_is_refused_by_the_console_and_leaves_no_audit_row(stack: RealStack, as_user: Any) -> None:
-    name, set_id = stack.fresh_set()
-    ed, adm = as_user("ed"), as_user("adm")
-    send(ed, "PUT", f"/sets/{set_id}/draft", body={"document": variant(4)}, if_match='"0"')
-    send(ed, "POST", f"/sets/{set_id}/draft/validate")
-    before = adm.get(f"/api/managed/audit?set_id={set_id}&limit=200").json()["items"]
-    refused = send(adm, "POST", f"/sets/{set_id}/publish", body={"draft_version": 1, "rollout": {"mode": "immediate"}}, if_match='"0"')
-    assert refused.status_code == 403 and refused.json()["code"] == "step_up_required"
-    assert adm.get(f"/api/managed/audit?set_id={set_id}&limit=200").json()["items"] == before  # it never reached the control plane
-    assert adm.get(f"/api/managed/sets/{set_id}").json()["generation"] == 0
 
 
 def test_a_viewer_cannot_read_the_draft_and_the_session_stays(stack: RealStack, as_user: Any) -> None:

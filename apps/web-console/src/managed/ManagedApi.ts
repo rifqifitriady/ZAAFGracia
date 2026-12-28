@@ -12,7 +12,9 @@ import type {
   PublishedRevision,
   Revision,
   RevisionSummary,
+  RollbackResult,
   RolloutDetail,
+  RolloutMode,
   RolloutPolicy,
   RolloutSummary,
   SetSummary,
@@ -83,11 +85,23 @@ export interface ManagedApi {
   /** Validates the saved draft with the control plane's `gatewayd`. With `version`, a 412 says the draft moved. */
   validateDraft(csrfToken: string, setId: string, version?: number): Promise<ValidationRead>;
   /**
-   * Publishes the saved draft as the next generation, canary only. `generation` is the generation the caller saw
-   * (`If-Match`); `draftVersion` is the draft it reviewed. Never retried by anything: a failure without an answer
-   * has an unknown outcome (see `classifyPublishFailure`).
+   * Publishes the saved draft as the next generation. `generation` is the generation the caller saw (`If-Match`);
+   * `draftVersion` is the draft it reviewed. `mode: 'immediate'` is "Skip canary": the server needs an admin and a step-up for it.
+   * Never retried by anything: a failure without an answer has an unknown outcome (see `classifyPublishFailure`).
    */
-  publish(csrfToken: string, setId: string, request: { draftVersion: number; generation: number }): Promise<PublishedRevision>;
+  publish(csrfToken: string, setId: string, request: { draftVersion: number; generation: number; mode?: RolloutMode }): Promise<PublishedRevision>;
+  /**
+   * Publishes the content of an earlier revision as a new generation, to every node at once (admin, step-up). `generation` is
+   * the revision to go back to, `currentGeneration` the one the caller saw (`If-Match`). A `draftVersion` also replaces the draft
+   * (`reset_draft`); `null` leaves it alone. Never retried: see `opsFlow`.
+   */
+  rollback(csrfToken: string, setId: string, request: { generation: number; currentGeneration: number; draftVersion: number | null }): Promise<RollbackResult>;
+  /** Halts an open rollout (publisher). `version` is the rollout version the caller saw (`If-Match`). */
+  haltRollout(csrfToken: string, setId: string, rolloutId: string, version: number): Promise<RolloutRead>;
+  /** Force-promotes a rollout (admin, step-up). */
+  promoteRollout(csrfToken: string, setId: string, rolloutId: string, version: number): Promise<RolloutRead>;
+  /** Writes the rollout policy (admin, step-up). `version` is the policy version the caller saw (`If-Match`). */
+  putPolicy(csrfToken: string, setId: string, request: { canarySoakSeconds: number; maxStaleSeconds: number | null; version: number }): Promise<RolloutPolicy>;
   /** Creates a deployment set (global admin). A 409 `deployment_set_exists` means the name is taken. */
   createSet(csrfToken: string, name: string): Promise<SetSummary>;
 }
@@ -192,6 +206,22 @@ export function createManagedHttpApi(fetchImpl: Fetch = (...args) => fetch(...ar
       )
     ).data;
 
+  const rolloutRead = (data: unknown, response: Response): RolloutRead => {
+    const rollout = shaped<RolloutDetail>(data, (d) => typeof d.id === 'string' && typeof d.state === 'string' && typeof d.version === 'number');
+    const date = Date.parse(response.headers.get('date') ?? '');
+    return { rollout, etag: response.headers.get('etag'), serverNow: Number.isNaN(date) ? null : date };
+  };
+  const rolloutAction = async (action: 'halt' | 'promote', csrfToken: string, id: string, rolloutId: string, version: number) => {
+    const { data, response } = await call(
+      'POST',
+      `${set(id)}/rollouts/${seg(rolloutId)}/${action}`,
+      { 'X-CSRF-Token': csrfToken, 'Content-Type': 'application/json', 'If-Match': quoted(version) },
+      undefined,
+      { body: '{}', timeoutMs: WRITE_TIMEOUT_MS },
+    );
+    return rolloutRead(data, response);
+  };
+
   return {
     getSession: (options) => get<ManagedSession>('/api/auth/session', options),
     logout: async (csrfToken) => {
@@ -225,10 +255,22 @@ export function createManagedHttpApi(fetchImpl: Fetch = (...args) => fetch(...ar
         await write('POST', `${set(id)}/draft/validate`, csrfToken, {}, version === undefined ? {} : { 'If-Match': quoted(version) }),
         (d) => typeof d.valid === 'boolean' && typeof d.draft_version === 'number' && typeof d.content_sha256 === 'string' && Array.isArray(d.errors),
       ),
-    publish: async (csrfToken, id, { draftVersion, generation }) =>
+    publish: async (csrfToken, id, { draftVersion, generation, mode }) =>
       shaped<PublishedRevision>(
-        await write('POST', `${set(id)}/publish`, csrfToken, { draft_version: draftVersion }, { 'If-Match': quoted(generation) }),
+        await write('POST', `${set(id)}/publish`, csrfToken, { draft_version: draftVersion, ...(mode === 'immediate' ? { rollout: { mode } } : {}) }, { 'If-Match': quoted(generation) }),
         (d) => typeof d.generation === 'number' && typeof d.content_sha256 === 'string',
+      ),
+    rollback: async (csrfToken, id, { generation, currentGeneration, draftVersion }) =>
+      shaped<RollbackResult>(
+        await write('POST', `${set(id)}/rollback`, csrfToken, { generation, reset_draft: draftVersion !== null, draft_version: draftVersion }, { 'If-Match': quoted(currentGeneration) }),
+        (d) => typeof d.generation === 'number' && typeof d.content_sha256 === 'string' && isRecord(d.rollout) && typeof d.draft_differs === 'boolean',
+      ),
+    haltRollout: (csrfToken, id, rolloutId, version) => rolloutAction('halt', csrfToken, id, rolloutId, version),
+    promoteRollout: (csrfToken, id, rolloutId, version) => rolloutAction('promote', csrfToken, id, rolloutId, version),
+    putPolicy: async (csrfToken, id, { canarySoakSeconds, maxStaleSeconds, version }) =>
+      shaped<RolloutPolicy>(
+        await write('PUT', `${set(id)}/policy`, csrfToken, { canary_soak_seconds: canarySoakSeconds, max_stale_seconds: maxStaleSeconds }, { 'If-Match': quoted(version) }),
+        (d) => typeof d.version === 'number' && typeof d.canary_soak_seconds === 'number',
       ),
     createSet: async (csrfToken, name) =>
       shaped<SetSummary>(

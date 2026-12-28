@@ -14,6 +14,8 @@ import type { ReadOptions } from './ManagedApi';
 import { describeProblem, isRetryable, isSessionEnded } from './managedErrors';
 import { rootNavigation, setNavigation } from './managedNav';
 import { LOGIN_PATH, safeLoginUrl, safeLogoutUrl } from './safeUrl';
+import { StepUpNotice } from './StepUpNotice';
+import { stepUpHref } from './stepUp';
 import type { ManagedRole, ManagedSession, Me, SetSummary } from './types';
 import styles from './Managed.module.css';
 import { AccessStaleBanner, FailedPage, SessionEndedPanel, SetNotFoundPage, SignInPage } from './SignInPages';
@@ -60,6 +62,9 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
   const [endedOnce] = useState(createCell);
   const [holder] = useState<MutableRefObject<(() => HoldResult) | null>>(() => ({ current: null }));
   const [heldResult, setHeldResult] = useState<HoldResult>('none');
+  // What the last press of "Sign in again" found out about keeping the unsaved edits; 'none' until it was pressed with edits to lose.
+  const [stepUpHold, setStepUpHold] = useState<HoldResult>('none');
+  const clearStepUpHold = useCallback(() => setStepUpHold('none'), []);
   /** The session is over: keep what the editors hold that the control plane does not, then replace the page. */
   const endSession = useCallback(() => {
     // Parallel 401s (an autosave and a refresh) end the session once: the second call must not hold again.
@@ -257,6 +262,20 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
     accessError,
     assign: env.assign,
     logout,
+    stepUpUntil: mode.session.step_up_until,
+    stepUpHold,
+    clearStepUpHold,
+    startStepUp: () => {
+      // The same hold as an ended session: unsaved edits survive the redirect in this tab (spec section 6 item 4).
+      const held = holder.current?.() ?? 'none';
+      // Edits that could not be kept are not lost without being told: the first press only says so (the panel reads `stepUpHold`),
+      // and the press after it goes on anyway.
+      if ((held === 'too_large' || held === 'unavailable') && stepUpHold === 'none') {
+        setStepUpHold(held);
+        return;
+      }
+      env.assign(stepUpHref(window.location));
+    },
     canAtLeast: makeCanAtLeast(role),
   };
   const entries = selected ? setNavigation(role) : rootNavigation;
@@ -273,6 +292,7 @@ export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string
               banners={
                 <>
                   <LocalBanners />
+                  <StepUpNotice />
                   {accessError !== null && <AccessStaleBanner error={accessError} onRefresh={() => void refreshAccess()} />}
                   {signOutFailed && (
                     <p role="alert" className={styles.problem}>

@@ -38,6 +38,10 @@ defs.backend.properties.health.properties.passive.title = 'PassiveHealth';
 // intersection with an index signature, so it is left out of the types only.
 delete defs.backend.properties.health.anyOf;
 defs.listener.properties.tls.title = 'ListenerTls';
+// "the file pair or the reference pair, never mixed" is a oneOf of required clauses: enforced by
+// Ajv (schemaCheck.ts) and Rust, left out of the generated type so ListenerTls stays a plain
+// interface (every field optional), like the health and ip_access ones above.
+delete defs.listener.properties.tls.oneOf;
 defs.listener.properties.client_ip.title = 'ClientIp';
 defs.route.properties.matches.items.title = 'RouteMatch';
 defs.route.properties.matches.items.properties.path.title = 'PathMatch';

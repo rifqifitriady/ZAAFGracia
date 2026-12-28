@@ -1,0 +1,40 @@
+# ZAAF Gracia control plane (admin API): an example unit, not installed by deploy/vm/install.sh.
+# Adjust the paths to where the control plane is installed; section 14a of docs/runbooks/managed.md
+# describes the layout this unit assumes (a dedicated user, a virtual environment, a configuration
+# directory). The process holds the key-encryption key and the plaintext of a secret for the length of
+# one request, so core dumps are off.
+[Unit]
+Description=ZAAF Gracia control plane
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gateway-control
+Group=gateway-control
+ExecStart=/opt/zaaf-gracia/control-plane/.venv/bin/gateway-control serve --config /etc/gateway-control/config.json
+Restart=on-failure
+RestartSec=2
+# Exit 2 (invalid configuration or key file) is not restarted: a restart cannot fix it. Exit 3 (database
+# unreachable, schema behind) is, because the database may come back.
+RestartPreventExitStatus=2
+LimitNOFILE=65536
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# The configuration, the key files and the certificates are read, never written.
+ReadOnlyPaths=/etc/gateway-control
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

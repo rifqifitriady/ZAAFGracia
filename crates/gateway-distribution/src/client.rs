@@ -150,12 +150,16 @@ impl Startup {
 pub const TEMPORARY: [&str; 3] = ["RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"];
 /// NACK codes of an envelope that never reached fencing: such a snapshot
 /// does not count as arrived (C3 spec §10.4 step 2).
-const ENVELOPE_CODES: [&str; 6] = [
+const ENVELOPE_CODES: [&str; 10] = [
     envelope::ENVELOPE_INVALID,
     envelope::PAYLOAD_FORMAT_UNSUPPORTED,
     envelope::PAYLOAD_TOO_LARGE,
     envelope::PAYLOAD_DIGEST_MISMATCH,
     envelope::SECRETS_UNSUPPORTED,
+    envelope::SECRET_INVALID,
+    envelope::SECRET_TOO_LARGE,
+    envelope::SECRET_DIGEST_MISMATCH,
+    envelope::SECRETS_DIGEST_MISMATCH,
     envelope::RUNTIME_TOO_OLD,
 ];
 
@@ -295,7 +299,15 @@ impl Fencing {
                     events(
                         EventLevel::Error,
                         "generation_conflict",
-                        json!({ "snapshot_id": attempted, "active_sha256": active, "incoming_sha256": verified.revision.sha_hex() }),
+                        json!({
+                            "snapshot_id": attempted,
+                            "active_sha256": active,
+                            "incoming_sha256": verified.revision.sha_hex(),
+                            // The payloads can be equal while the bundles are not.
+                            "bundle_differs": self
+                                .floor()
+                                .is_some_and(|f| f.secrets_sha256 != verified.revision.secrets_sha256),
+                        }),
                     );
                 }
                 Step::Reply(result(
@@ -641,6 +653,8 @@ struct Attempt {
     revision: RevisionKey,
     max_stale_seconds: u64,
     origin: Origin,
+    /// Ids and versions of the bundle (no values).
+    secret_pins: Vec<(String, String)>,
 }
 
 impl Attempt {
@@ -650,6 +664,11 @@ impl Attempt {
             revision: verified.revision.clone(),
             max_stale_seconds: verified.max_stale_seconds,
             origin,
+            secret_pins: verified
+                .secrets
+                .iter()
+                .map(|e| (e.id.clone(), e.version.clone()))
+                .collect(),
         }
     }
 }
@@ -1250,8 +1269,11 @@ impl Client {
             ApplyOutcome::Applied => {
                 self.fallback = Fallback::None;
                 self.config.staleness.set_limit(attempt.max_stale_seconds);
-                self.status
-                    .set_active(&attempt.deployment_set_id, &attempt.revision);
+                self.status.set_active_with_secrets(
+                    &attempt.deployment_set_id,
+                    &attempt.revision,
+                    attempt.secret_pins.clone(),
+                );
             }
             ApplyOutcome::Rejected(errors) => {
                 let codes: Vec<&str> = errors.iter().map(|e| e.code.as_str()).collect();
@@ -1451,7 +1473,7 @@ fn error_kind(error: &tonic::transport::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::envelope::tests::{SET, snapshot};
+    use crate::envelope::tests::{SET, material, snapshot, with_secrets};
 
     type Seen = Arc<std::sync::Mutex<Vec<(EventLevel, String, Value)>>>;
 
@@ -1504,6 +1526,40 @@ mod tests {
     }
 
     #[test]
+    fn an_attempt_keeps_the_ids_and_versions_of_the_bundle_and_no_values() {
+        let (events, _) = events();
+        let fencing = fencing();
+        let mut v = verified(fencing.on_snapshot(snapshot(1, 3, b"{}"), &events));
+        v.secrets = Arc::new(
+            gateway_config::SecretBundle::from_entries(vec![
+                gateway_config::SecretEntry {
+                    id: "edge-key".into(),
+                    version: "2".into(),
+                    media_type: "application/x-pem-file".into(),
+                    sha256: [0; 32],
+                    value: gateway_config::Secret::new(b"fake".to_vec()),
+                },
+                gateway_config::SecretEntry {
+                    id: "edge-cert".into(),
+                    version: "5".into(),
+                    media_type: "application/x-pem-file".into(),
+                    sha256: [1; 32],
+                    value: gateway_config::Secret::new(b"fake".to_vec()),
+                },
+            ])
+            .unwrap(),
+        );
+        let attempt = Attempt::of(&v, Origin::ControlPlane);
+        assert_eq!(
+            attempt.secret_pins,
+            [
+                ("edge-cert".to_string(), "5".to_string()),
+                ("edge-key".to_string(), "2".to_string())
+            ]
+        );
+    }
+
+    #[test]
     fn duplicates_are_acked_without_an_apply_and_conflicts_raise_an_event() {
         let (events, seen) = events();
         let mut fencing = fencing();
@@ -1530,6 +1586,36 @@ mod tests {
     }
 
     #[test]
+    fn a_conflict_caused_by_another_bundle_says_so_without_printing_a_value() {
+        let (events, seen) = events();
+        let mut fencing = fencing();
+        let first = with_secrets(
+            snapshot(1, 3, b"{}"),
+            vec![material("alpha", "1", b"canary-a")],
+        );
+        let v = verified(fencing.on_snapshot(first, &events));
+        fencing.on_outcome(&v.revision, &ApplyOutcome::Applied);
+        let other = with_secrets(
+            snapshot(1, 3, b"{}"),
+            vec![material("alpha", "2", b"canary-b")],
+        );
+        let conflict = reply(fencing.on_snapshot(other, &events));
+        assert_eq!(conflict.errors[0].code, GENERATION_CONFLICT);
+        // Another payload under the same bundle is a conflict too, with the flag off.
+        let same_bundle = with_secrets(
+            snapshot(1, 3, b"{ }"),
+            vec![material("alpha", "1", b"canary-a")],
+        );
+        reply(fencing.on_snapshot(same_bundle, &events));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].2["bundle_differs"], true);
+        assert_eq!(seen[0].2["active_sha256"], seen[0].2["incoming_sha256"]);
+        assert_eq!(seen[1].2["bundle_differs"], false);
+        assert!(!format!("{seen:?}").contains("canary"));
+    }
+
+    #[test]
     fn envelope_and_capability_failures_are_nacked_with_the_attempted_id() {
         let (events, _) = events();
         let fencing = fencing();
@@ -1548,6 +1634,25 @@ mod tests {
             ),
             (envelope::CAPABILITY_MISSING, "/required_capabilities/2")
         );
+    }
+
+    #[test]
+    fn the_secret_envelope_codes_never_count_as_reaching_fencing() {
+        for code in [
+            envelope::SECRETS_UNSUPPORTED,
+            envelope::SECRET_INVALID,
+            envelope::SECRET_TOO_LARGE,
+            envelope::SECRET_DIGEST_MISMATCH,
+            envelope::SECRETS_DIGEST_MISMATCH,
+        ] {
+            assert!(
+                ENVELOPE_CODES.contains(&code),
+                "{code} must be an envelope code"
+            );
+        }
+        // A fence refusal and an apply refusal are not envelope codes.
+        assert!(!ENVELOPE_CODES.contains(&"GENERATION_CONFLICT"));
+        assert!(!ENVELOPE_CODES.contains(&"SECRET_MISSING"));
     }
 
     #[test]

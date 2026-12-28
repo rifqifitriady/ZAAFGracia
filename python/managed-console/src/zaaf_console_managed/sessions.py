@@ -24,6 +24,9 @@ MAX_PENDING_LOGINS = 1000
 # At the session cap, the longest-idle session is evicted only when it has been idle this long.
 EVICTABLE_IDLE_SECONDS = 300
 RETURN_PATH_MAX = 512
+# A step-up is never "from the future" by more than this: the wall clock may be nudged back a little, but a
+# jump back must not keep an old step-up fresh (it fails closed).
+STEP_UP_BACKWARD_SKEW_SECONDS = 5
 SECRET_BYTES = 32  # 256 bits for session ids, CSRF tokens, `state`, `nonce` and the login binder
 VERIFIER_BYTES = 48  # 64 characters, inside RFC 7636's 43 to 128
 
@@ -41,7 +44,7 @@ class Session:
     csrf_token: str = field(repr=False)
     created_at: float
     last_seen: float
-    # Sign-in time. Dangerous actions (U3m-c) need a sign-in or step-up within the last 10 minutes.
+    # Sign-in time. See `stepped_up_at` for the clock that dangerous actions check.
     authenticated_at: float
     access_token: str = field(repr=False)
     refresh_token: str | None = field(repr=False)
@@ -49,6 +52,14 @@ class Session:
     access_expires_at: float = 0.0
     refresh_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     in_flight: int = 0
+    # The last sign-in or step-up. Dangerous actions need it to be within `step_up.window_seconds` (spec D5).
+    # 0.0 means "never": a session built without it is stale for every window.
+    stepped_up_at: float = 0.0
+
+    def step_up_fresh(self, now: float, window: int) -> bool:
+        """True while the last sign-in or step-up is at most `window` seconds old. An age below
+        `-STEP_UP_BACKWARD_SKEW_SECONDS` (the clock jumped back) is not fresh."""
+        return -STEP_UP_BACKWARD_SKEW_SECONDS <= now - self.stepped_up_at <= window
 
     def apply(self, tokens: Tokens) -> None:
         """Takes the tokens of a refresh. The ID token is not touched: the only one kept is the one
@@ -70,8 +81,9 @@ class SessionStore:
             or now - session.last_seen >= self._settings.idle_seconds
         )
 
-    def create(self, identity: Identity, tokens: Tokens) -> Session:
-        """A new session with a new id (never a previous one: no fixation)."""
+    def create(self, identity: Identity, tokens: Tokens, *, stepped_up: bool) -> Session:
+        """A new session with a new id (never a previous one: no fixation). `stepped_up` says whether the sign-in
+        counts as a step-up; when it does not, the first dangerous action asks for one."""
         now = self._clock()
         for stale in [sid for sid, s in self._sessions.items() if self._expired(s, now)]:
             del self._sessions[stale]
@@ -83,6 +95,7 @@ class SessionStore:
         session = Session(
             id=secrets.token_urlsafe(SECRET_BYTES), subject=identity.subject, display=identity.display,
             csrf_token=secrets.token_urlsafe(SECRET_BYTES), created_at=now, last_seen=now, authenticated_at=now,
+            stepped_up_at=now if stepped_up else 0.0,
             access_token=tokens.access_token, refresh_token=tokens.refresh_token, id_token=tokens.id_token,
             access_expires_at=tokens.access_expires_at,
         )
@@ -167,6 +180,9 @@ class LoginState:
     binder: str = field(repr=False)  # the value of the login cookie that ties this state to one browser
     return_path: str
     created_at: float
+    # Set only for a step-up: the id of the session it renews. The Strict session cookie is not sent on the redirect
+    # back from the IdP, so the callback finds the session through this field. A credential: never in repr().
+    step_up_session: str | None = field(default=None, repr=False)
 
 
 class LoginStore:
@@ -176,7 +192,7 @@ class LoginStore:
         self._clock = clock
         self._pending: dict[str, LoginState] = {}
 
-    def create(self, return_path: str | None) -> LoginState:
+    def create(self, return_path: str | None, step_up_session: str | None = None) -> LoginState:
         now = self._clock()
         for stale in [k for k, v in self._pending.items() if now - v.created_at >= LOGIN_TTL_SECONDS]:
             del self._pending[stale]
@@ -185,7 +201,7 @@ class LoginStore:
         login = LoginState(
             state=secrets.token_urlsafe(SECRET_BYTES), nonce=secrets.token_urlsafe(SECRET_BYTES),
             verifier=secrets.token_urlsafe(VERIFIER_BYTES), binder=secrets.token_urlsafe(SECRET_BYTES),
-            return_path=safe_return_path(return_path), created_at=now,
+            return_path=safe_return_path(return_path), created_at=now, step_up_session=step_up_session,
         )
         self._pending[login.state] = login
         return login

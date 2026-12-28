@@ -185,3 +185,12 @@ def test_end_session_url(idp: FakeIdp) -> None:
     assert query == {"post_logout_redirect_uri": "https://console.example.com/", "client_id": CLIENT_ID, "id_token_hint": "the.id.token"}
     idp.end_session = False
     assert run(make(idp).end_session_url("x")) is None
+
+
+def test_a_step_up_authorization_url_asks_for_a_fresh_login(idp: FakeIdp) -> None:
+    client = make(idp)
+    plain = {k: v[0] for k, v in parse_qs(urlsplit(run(client.authorization_url(state="st", nonce="nn", challenge="ch"))).query).items()}
+    stepped = {k: v[0] for k, v in parse_qs(urlsplit(run(client.authorization_url(state="st", nonce="nn", challenge="ch", step_up=True))).query).items()}
+    assert "prompt" not in plain and "max_age" not in plain
+    assert stepped["prompt"] == "login" and stepped["max_age"] == "0"
+    assert {k: v for k, v in stepped.items() if k not in ("prompt", "max_age")} == plain

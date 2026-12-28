@@ -74,6 +74,8 @@ struct Inner {
     last_write_at_ms: Option<i64>,
     last_write_error: Option<String>,
     last_load: Option<LastLoad>,
+    /// `(id, version)` of every secret the active revision was applied with.
+    secret_pins: Vec<(String, String)>,
 }
 
 pub struct ManagedStatus {
@@ -244,7 +246,23 @@ impl ManagedStatus {
     /// A revision from the control plane is active (applied, or a
     /// duplicate ACK confirming the cached one): `state` is `active`.
     pub fn set_active(&self, deployment_set_id: &str, revision: &RevisionKey) {
-        self.activate(deployment_set_id, revision, Source::ControlPlane);
+        self.activate(
+            deployment_set_id,
+            revision,
+            Source::ControlPlane,
+            Vec::new(),
+        );
+    }
+
+    /// `set_active` and the secret pins of its bundle in one step, so a
+    /// reader never sees the new revision with the old (or no) secrets.
+    pub fn set_active_with_secrets(
+        &self,
+        deployment_set_id: &str,
+        revision: &RevisionKey,
+        pins: Vec<(String, String)>,
+    ) {
+        self.activate(deployment_set_id, revision, Source::ControlPlane, pins);
     }
 
     /// The control plane ACKed the serving revision as a duplicate:
@@ -255,15 +273,28 @@ impl ManagedStatus {
 
     /// The cached revision is active, unconfirmed: `active_from_cache`.
     pub fn set_active_from_cache(&self, deployment_set_id: &str, revision: &RevisionKey) {
-        self.activate(deployment_set_id, revision, Source::Cache);
+        self.activate(deployment_set_id, revision, Source::Cache, Vec::new());
     }
 
-    fn activate(&self, deployment_set_id: &str, revision: &RevisionKey, source: Source) {
+    fn activate(
+        &self,
+        deployment_set_id: &str,
+        revision: &RevisionKey,
+        source: Source,
+        pins: Vec<(String, String)>,
+    ) {
         let mut inner = self.lock();
         inner.deployment_set_id = Some(deployment_set_id.to_string());
         inner.active = Some(revision.clone());
         inner.from_cache = source == Source::Cache;
         inner.source.get_or_insert(source);
+        inner.secret_pins = pins;
+    }
+
+    /// The ids and versions of the bundle the active revision was applied with
+    /// (never values or digests).
+    pub fn set_secret_pins(&self, pins: Vec<(String, String)>) {
+        self.lock().secret_pins = pins;
     }
 
     /// `(epoch, generation)` of the active revision, `(0, 0)` before one.
@@ -329,6 +360,7 @@ impl ManagedStatus {
                 "next_attempt_at_ms": inner.next_attempt_at_ms,
             },
             "active": active,
+            "secrets": inner.secret_pins.iter().map(|(id, version)| json!({ "id": id, "version": version })).collect::<Vec<_>>(),
             "last_apply": last_apply,
             "identity": {
                 "serial": inner.serial,
@@ -342,6 +374,48 @@ impl ManagedStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key_of(epoch: u64, generation: u64) -> RevisionKey {
+        RevisionKey {
+            source_id: "control-plane:s".into(),
+            epoch,
+            generation,
+            snapshot_id: format!("s/{epoch}/{generation}"),
+            payload_sha256: [0xab; 32],
+            secrets_sha256: None,
+        }
+    }
+
+    #[test]
+    fn the_status_lists_secret_ids_and_versions_and_nothing_else() {
+        let status = ManagedStatus::new("n", "e");
+        let key = key_of(1, 1);
+        status.set_active("s", &key);
+        status.set_secret_pins(vec![("edge-cert".into(), "3".into())]);
+        let body = status.to_json();
+        assert_eq!(
+            body["secrets"],
+            json!([{ "id": "edge-cert", "version": "3" }])
+        );
+        status.set_active("s", &key);
+        assert_eq!(
+            status.to_json()["secrets"],
+            json!([]),
+            "a new activation clears the pins until they are set"
+        );
+    }
+
+    #[test]
+    fn a_revision_and_its_secret_pins_become_active_together() {
+        let status = ManagedStatus::new("n", "e");
+        status.set_active_with_secrets("s", &key_of(1, 2), vec![("edge-cert".into(), "4".into())]);
+        let body = status.to_json();
+        assert_eq!(body["active"]["generation"], 2);
+        assert_eq!(
+            body["secrets"],
+            json!([{ "id": "edge-cert", "version": "4" }])
+        );
+    }
 
     #[test]
     fn the_status_starts_waiting_and_follows_the_client() {
@@ -363,6 +437,7 @@ mod tests {
             generation: 7,
             snapshot_id: "s/2/7".into(),
             payload_sha256: [0xab; 32],
+            secrets_sha256: None,
         };
         status.set_active("s", &key);
         status.record_apply(6, "s/2/7", true, &[]);
@@ -410,6 +485,7 @@ mod tests {
             generation: 7,
             snapshot_id: "s/2/7".into(),
             payload_sha256: [0xab; 32],
+            secrets_sha256: None,
         };
         status.cache_loaded(&CacheLoad {
             at_ms: 1_000_000,

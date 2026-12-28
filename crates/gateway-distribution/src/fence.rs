@@ -44,7 +44,13 @@ pub fn decide(floor: Option<&RevisionKey>, serving: bool, incoming: &RevisionKey
         std::cmp::Ordering::Less => Fence::Reject(GENERATION_STALE), // 5
         std::cmp::Ordering::Equal if incoming.payload_sha256 == floor.payload_sha256 => {
             if serving {
-                Fence::Duplicate // 6a
+                // The bundle is part of the revision: same bytes with another
+                // bundle is a conflict, not a duplicate.
+                if incoming.secrets_sha256 == floor.secrets_sha256 {
+                    Fence::Duplicate // 6a
+                } else {
+                    Fence::Reject(GENERATION_CONFLICT) // 6a, other bundle
+                }
             } else {
                 Fence::Accept // 6b
             }
@@ -65,6 +71,7 @@ mod tests {
             generation,
             snapshot_id: format!("s/{epoch}/{generation}"),
             payload_sha256: [sha; 32],
+            secrets_sha256: None,
         }
     }
 
@@ -179,5 +186,33 @@ mod tests {
         for (i, (serving, incoming, expected)) in cases.into_iter().enumerate() {
             assert_eq!(decide(Some(&a), serving, &incoming), expected, "case {i}");
         }
+    }
+
+    #[test]
+    fn a_serving_duplicate_needs_the_same_bundle() {
+        let floor = RevisionKey {
+            secrets_sha256: Some([1; 32]),
+            ..key("control-plane:a", 2, 10, 1)
+        };
+        let same = floor.clone();
+        let other = RevisionKey {
+            secrets_sha256: Some([2; 32]),
+            ..floor.clone()
+        };
+        let none = RevisionKey {
+            secrets_sha256: None,
+            ..floor.clone()
+        };
+        assert_eq!(decide(Some(&floor), true, &same), Fence::Duplicate);
+        assert_eq!(
+            decide(Some(&floor), true, &other),
+            Fence::Reject(GENERATION_CONFLICT)
+        );
+        assert_eq!(
+            decide(Some(&floor), true, &none),
+            Fence::Reject(GENERATION_CONFLICT)
+        );
+        // Not serving (a restart on the cache, which holds no bundle): accepted, the bundle is applied.
+        assert_eq!(decide(Some(&none), false, &other), Fence::Accept);
     }
 }

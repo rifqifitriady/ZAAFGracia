@@ -2,7 +2,7 @@ import type { ManagedApi } from './ManagedApi';
 import type { ProblemView } from './managedErrors';
 import { publishStrings } from '../i18n/managedPublish';
 import { classifyPublishFailure } from './publishFailure';
-import type { PublishedRevision, RevisionSummary } from './types';
+import type { PublishedRevision, RevisionSummary, RolloutMode } from './types';
 
 export const RECHECK_DELAY_MS = 3000;
 
@@ -15,6 +15,8 @@ export interface PublishTarget {
   contentSha256: string;
   /** Who is signed in: only a revision by this subject can be ours. */
   subject: string;
+  /** "Skip canary": publish to every node at once (administrator, step-up). Left out, the control plane's default (canary) applies. */
+  mode?: RolloutMode;
 }
 
 export type PublishOutcome =
@@ -71,7 +73,11 @@ export async function publishDraft(
   target: PublishTarget,
 ): Promise<PublishOutcome> {
   try {
-    const revision = await api.publish(csrfToken, target.setId, { draftVersion: target.draftVersion, generation: target.generation });
+    const revision = await api.publish(csrfToken, target.setId, {
+      draftVersion: target.draftVersion,
+      generation: target.generation,
+      ...(target.mode ? { mode: target.mode } : {}),
+    });
     return { kind: 'published', revision, recovered: false };
   } catch (error) {
     const { kind, problem } = classifyPublishFailure(error);

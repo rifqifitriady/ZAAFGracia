@@ -1,7 +1,8 @@
 import { screen, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import userEvent from '@testing-library/user-event';
-import { mountConsole, type ManagedModules } from './bootstrap';
+import { type ManagedModules } from './bootstrap';
+import { mountTracked, unmountMounted, warmManagedChunk, WARM_LIMIT_MS } from './test/bootRoots';
 import { loadExampleConfig } from './draft/example';
 import { draftRead, meWith, revision, SET_ID, session, setSummary } from './test/fakeManagedApi';
 import { OTHER_SET_ID } from './test/fakeManagedApi';
@@ -23,21 +24,24 @@ const signedIn = (async (url: string) => {
 }) as unknown as typeof fetch;
 
 const container = () => document.body.appendChild(document.createElement('div'));
-const mount = async (deps: Parameters<typeof mountConsole>[1]) => void (await mountConsole(container(), deps));
+const mount = async (deps: Parameters<typeof mountTracked>[1]) => void (await mountTracked(container(), deps));
 
 // The start-up renders by itself, like in a browser, not inside a test's act().
 const actFlag = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
 let before: boolean | undefined;
+beforeAll(warmManagedChunk, WARM_LIMIT_MS);
 beforeEach(() => {
   before = actFlag.IS_REACT_ACT_ENVIRONMENT;
   actFlag.IS_REACT_ACT_ENVIRONMENT = false;
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await unmountMounted();
   actFlag.IS_REACT_ACT_ENVIRONMENT = before;
   document.body.innerHTML = '';
   window.history.pushState({}, '', '/');
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe('mountConsole: the managed router', () => {

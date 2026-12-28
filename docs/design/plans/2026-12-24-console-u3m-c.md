@@ -1,8 +1,8 @@
 # Console U3-managed, part c (U3m-c): rollout operations and step-up — Implementation Plan
 
-**How to use this plan:** execute the tasks in order, one at a time, and have each task reviewed before the next one starts. A task is done when its tests pass, its commit is made and the reviewer has no open finding. Each task can be rejected on its own.
+**About this plan:** these are the design notes of U3m-c as they were written, kept as the record of the order of the work and of the decisions. Each task was written test first. The part is built: the code, the tests and the evidence folder (`docs/evidence/console-u3-managed/`) say what ran and what did not, and "What was and was not verified" at the end of this document says the same in short. The manual accessibility pass, a try against a real identity provider and a clean CI run have not been done.
 
-**Depends on U3m-b.** This plan is written against the branch `feat/console-u3m-b` as of its final fix wave (the symbols below were read at commit `5464f4d`; a later review against `07825e5` listed no mismatch; the fix wave softens the reconcile copy, returns focus after the dialogs, narrows the masking of key names, rejects a null own rollout and guards the publish dialog against re-entry, and the plan relies on none of that beyond the symbols listed). If a symbol differs on the merged branch, the task that uses it is adjusted, not the merged code. That branch must be merged into `main` before Task 1 starts; nothing here compiles without it. The U3m-b symbols this plan uses, by file:
+**Builds on U3m-b.** The plan was written against the U3m-b branch as of its final fix wave (the symbols below were read at commit `5464f4d`), and U3m-b is merged into `main`. Where a symbol differed on the merged branch, the task that uses it was adjusted, not the merged code. The U3m-b symbols this part uses, by file:
 
 - Console server (`python/managed-console/src/zaaf_console_managed`): `forward.py` (`Route`, `ALLOW_LIST`, `publish_body_guard`, `ControlPlane.handle`, `ControlPlane._call`, `ControlPlane._read_body`, `WRITE_TIMEOUT_SECONDS`, `BIGINT_MAX`, `Problem`), `app.py` (`create_app`, `Services`, `signed_in`, `callback`, `sign_in_failed`, `get_session`, `SIGNIN_ERRORS`, the constant `STEP_UP_WINDOW_SECONDS`), `sessions.py` (`Session`, `SessionStore.create`, `LoginStore.create`, `LoginState`, `safe_return_path`), `oidc.py` (`OidcClient.authorization_url`, `OidcClient.exchange_code`, `Identity.auth_time`, `IdpUnavailable`, `IdpRejected`, `IdTokenInvalid`), `settings.py` (`Settings`, `SessionSettings`, `_object`, `_integer`, the `_session` parser pattern), `ratelimit.py` (`ClientRateLimit`, `LOGIN_BURST`).
 - Console server tests: `tests/test_forward.py` (`build_stack`, `Stack`, `WRITE_ROUTES`, `HEADERS`), `tests/test_app.py` (`Console`, `build`, `settings_for`), `tests/fake_idp.py` (`FakeIdp.authorize(url, sub=, auth_time=)`, `id_overrides`, `available`), `tests/fake_control_plane.py` (`FakeControlPlane.on`, `on_call`), `tests/real_stack.py` (`RealStack`, `real_stack`, `SCRATCH_SETS`, `USERS`, `variant`), `tests/pki.py` (`TestCa.issue`), `tests/test_real_control_plane.py` (`console_for`, `as_user`, `send`).
@@ -21,7 +21,7 @@
 The values below are copied from `docs/design/specs/2026-12-16-console-u3-managed-design.md` (the spec governs; the section is in brackets). Every task's requirements implicitly include this section.
 
 **Step-up and exposing the canary bypasses [D5, D12, D13]**
-- D5: Step-up at the IdP (`prompt=login`, `max_age=0`, the returned `auth_time` must be at most 60 s old and `sub` must equal the session's) for: forced promotion, publish with `rollout.mode = immediate`, rollback, and a policy update. The console server refuses these with 403 `step_up_required` unless the session was authenticated or stepped up within 10 minutes (sign-in counts, as in local U3). Configurable (`step_up.enabled`, `window_seconds`); turning it off is documented as a lowered posture.
+- D5: Step-up at the IdP (`prompt=login`, `max_age=0`, the returned `auth_time` must be at most 60 s old and `sub` must equal the session's) for: forced promotion, publish with `rollout.mode = immediate`, rollback, and a policy update. The console server refuses these with 403 `step_up_required` unless the session was authenticated or stepped up within 10 minutes (a sign-in counts only when the identity provider reports an `auth_time` at most 60 s old, at most 30 s ahead of the console clock, and not earlier than 30 s before the sign-in request started, decision 26). Configurable (`step_up.enabled`, `window_seconds`); turning it off is documented as a lowered posture.
 - D12: Both controls exist in the UI, for admin only: "Skip canary" on publish (the server requires admin) and "Force promote". Both sit behind a typed confirmation of the set name, the D5 step-up, and a visible warning that the canary is a safety net against mistakes, not a security boundary (C3 §13). Non-admins see them disabled with the reason.
 - D13: Rollback is an action on a revision in the Revisions tab (admin only: the control plane requires the admin role of the set, owner decision 2026-12-16). The dialog states "publishes a new generation N+1 with the content of generation g and sends it to every node at once; nothing is undone or reused". The optional `reset_draft` is an unchecked box. Separately, "Use as draft" (editor) copies a revision's document into the draft with the normal `PUT` and `If-Match`. The 422 `revision_invalid` errors, `validator_busy` and `no_changes` are shown as what they are.
 - Configuration table [§5.1]: `step_up.enabled` (true), `step_up.window_seconds` (600).
@@ -48,7 +48,7 @@ The values below are copied from `docs/design/specs/2026-12-16-console-u3-manage
 - 422 `request_invalid`, `revision_invalid`: pointers mapped to fields or listed. 502 `gatewayd_failed`, `gatewayd_output_too_large`, 504 `gatewayd_timeout`, 503 `validator_busy`, `set_busy`, `database_timeout`, `database_unavailable`: a retryable message; `Retry-After` shown; "Nothing was published" only when the code proves it.
 
 **Rollout, rollback and policy UI [§11]**
-- Header: state badge with a one-sentence explanation by state. `halted`: "Held. Nothing was reverted: nodes that accepted G keep it, nodes that refused keep what they ran. Publish a fix, roll back, or (admin) force-promote."
+- Header: state badge with a one-sentence explanation by state. `halted`: "Held. Nothing was reverted: nodes that accepted G keep it, nodes that refused keep what they ran. Publish a fix, or (admin) roll back or force-promote."
 - `halt_reason`: node, code, pointer; `MANUAL_HALT` is shown as "Halted by a publisher".
 - Actions (each an `If-Match` on the rollout `version`, so a stale view gets 412 and a refresh, never an accidental action):
   - **Halt** (publisher; open `canary` or `blocked` rollouts): confirm dialog. 409 `rollout_not_open` re-reads and shows the state it is in.
@@ -73,18 +73,18 @@ The values below are copied from `docs/design/specs/2026-12-16-console-u3-manage
 - Halt is publisher. Forced promote and immediate publish are admin. Rollback needs admin. 409 `no_changes` only when content and limit both equal. A cohort that is lost halts the rollout (`COHORT_LOST`).
 
 **Evidence and process [§18, D22]**
-- Real screenshots and run logs go to `docs/evidence/console-u3-managed/`, never into `docs/ui/concepts/`. CI runs on GitHub. No CI result exists for the branch of this work until it is pushed; after that, the result of each job (`server`, `fake-e2e`, `real-stack`) is recorded in the pull request, as it ran.
-- Commits: conventional message, plain English, no trailers. A local commit is the unit of done; nothing is pushed by this plan.
+- Real screenshots and run logs go to `docs/evidence/console-u3-managed/`, never into `docs/ui/concepts/`. CI runs on GitHub; the result of the first run is recorded in the evidence README.
+- Commits: conventional message, plain English.
 
 ## Pre-coding verification
 
-These are answered in the pull request before Task 3. This plan was written against the control-plane source on `main`; the answers below are what that source says, to be re-checked at merge.
+These were settled before the control-plane tasks were written. The answers below are what the control-plane source on `main` said at the time, and are to be checked again when that source changes.
 
 1. **Rollout operation contract** (`python/control-plane/src/gateway_control/rollouts.py`): `POST …/rollouts/{rid}/halt` (publisher) and `…/promote` (admin) take `If-Match: "<rollout.version>"`, read no request body, answer the rollout detail with an `ETag`, and refuse with 404 `rollout_not_found`, 412 `version_conflict`, 409 `rollout_not_open` (extra field `state`) and 503 `set_busy`. Halt is allowed in `canary` and `blocked`; promote in `canary`, `blocked` and `halted`.
 2. **Rollback contract** (`publish.py`): body `{generation: int ≥ 1, reset_draft: bool, draft_version: int | null}` with the rule `reset_draft == (draft_version is not None)` (else 422 `request_invalid` with pointer `/draft_version`), `If-Match` is the current generation, answers 201 with the revision plus `rollout{id, mode, state}` and `draft_differs`; errors 404 `revision_not_found`, 422 `revision_invalid`, 409 `not_validated` and `no_changes`, 412 `generation_conflict` and `version_conflict`, 503 `set_busy` and `validator_busy`, 502 `gatewayd_failed`, 504 `gatewayd_timeout`.
 3. **Policy contract** (`set_policy.py`): `PUT` admin, `If-Match` is the policy version, body `{canary_soak_seconds: 0..86400, max_stale_seconds: null | 1800..31536000}` with both keys required and no others, 412 `version_conflict` with the current `ETag`.
 4. **An empty cohort promotes at once** (`plan.py`, `create`): a publish with no registered canary node is `immediate` and `promoted`. Every real-stack scenario that needs an open rollout therefore registers a canary node identity first (global admin, `POST /node-identities`); the node does not have to connect.
-5. **`auth_time` at the IdP.** The fake issuer stamps `auth_time`. The real IdP of the C1 example must be asked whether it returns `auth_time` for `prompt=login` and honours `max_age=0` (spec R4). This plan cannot answer it (see "What this plan could not verify").
+5. **`auth_time` at the IdP.** The fake issuer stamps `auth_time`. The real IdP of the C1 example must be asked whether it returns `auth_time` for `prompt=login` and honours `max_age=0` (spec R4). The plan cannot answer it; it has not been tried (see "What was and was not verified").
 
 ## Plan decisions where the spec is silent or this plan differs from it
 
@@ -1695,7 +1695,7 @@ def test_a_real_canary_node_gets_the_revision_a_publisher_published_through_the_
 - [ ] **Step 2: Run the tests and see them fail**
 
 `ZAAF_MANAGED_REAL=1 python -m pytest tests/test_real_operations.py -W error -q`.
-Expected before Tasks 1 to 4 are merged: import errors. With them merged, the first run is the proof: the only expected failures are in assertions about the control plane's exact answers (a field name or code that differs from what this plan read). The test is corrected to the real answer and the difference is noted in the pull request; the console is not changed to fit a test.
+Before Tasks 1 to 4 are in, these fail with import errors. With them in, the first run is the proof: the only failures to expect are in assertions about the control plane's exact answers (a field name or code that differs from what was read for the plan). Such a test is corrected to the real answer; the console is not changed to fit a test.
 
 - [ ] **Step 3: Implement**
 
@@ -1998,14 +1998,20 @@ export const opsStrings = {
     start: 'Sign in again',
     starting: 'Going to your identity provider…',
     draftKept: 'Unsaved edits stay in this browser tab while you sign in again.',
+    // Said instead of `draftKept` when keeping the edits did not work. They are lost if the person goes on.
+    holdFailed: {
+      too_large: 'Your unsaved edits are too large to keep in this browser tab, so they are lost when you sign in again. Save them to the draft first if you can, or sign in anyway.',
+      unavailable: 'This browser does not let the console keep your unsaved edits, so they are lost when you sign in again. Save them to the draft first if you can, or sign in anyway.',
+    },
+    startAnyway: 'Sign in anyway',
     noticeLabel: 'Identity check',
     results: {
       ok: 'The sign-in again step finished. You can repeat the action now.',
-      step_up_failed: 'The identity check did not match this session, so nothing changed. Try again and sign in as the same person.',
+      step_up_failed: 'The identity check did not complete, so nothing changed. Try again and sign in as yourself when the identity provider asks. If it keeps failing, ask an administrator to check the identity provider settings.',
       idp_unavailable: 'The identity provider could not be reached, so nothing changed. Try again in a moment.',
-      login_cancelled: 'The sign-in was cancelled. Nothing changed.',
+      login_cancelled: 'The sign-in did not complete at the identity provider: it was cancelled or ended with an error. Nothing changed.',
       access_denied: 'The identity provider refused the sign-in. Nothing changed.',
-    } as Record<string, string>,
+    },
     dismiss: 'Dismiss',
   },
   typed: {
@@ -2027,7 +2033,7 @@ export const opsStrings = {
   halt: {
     button: 'Halt rollout',
     title: (generation: string) => `Halt the rollout of generation ${generation}?`,
-    body: 'Nodes that already accepted it keep it. Nodes that have not received it will not. Nothing is reverted. A publisher can publish a fix or roll back; an administrator can promote it anyway.',
+    body: 'Nodes that already accepted it keep it. Nodes that have not received it will not. Nothing is reverted. A publisher can publish a fix; an administrator can roll back or promote it anyway.',
     confirm: 'Halt rollout',
     sending: 'Halting the rollout…',
     notOpen: (state: string) => `The rollout is not open any more: it is ${state}. Nothing was halted by this.`,
@@ -2159,7 +2165,7 @@ Spec: D5, D12, §6 item 4, §15 (the typed-confirmation field has a visible labe
 
 **Interfaces:**
 - Consumes: `ManagedSession.step_up_until`, `ManagedSessionValue`, the draft `holder`, `opsStrings`, `isRecord`.
-- Produces: `STEP_UP_PATH`, `StepUpResult`, `stepUpHref(location)`, `readStepUpResult(search)`, `withoutStepUpResult(search)`, `stepUpFresh(until, now)`; `ManagedSessionValue.stepUpUntil` and `.startStepUp()`; `<StepUpPanel />` (the "sign in again" block that a dialog shows); `<StepUpNotice />` (the banner after the return); `<TypedConfirm name value onChange id />` and `typedMatches(name, value)`.
+- Produces: `STEP_UP_PATH`, `StepUpResult`, `stepUpHref(location)`, `readStepUpResult(search)`, `withoutStepUpResult(search)`, `stepUpFresh(until, now)`; `ManagedSessionValue.stepUpUntil`, `.startStepUp()` and `.stepUpHold` (a `HoldResult`: what keeping the unsaved edits came to at the last press); `<StepUpPanel />` (the "sign in again" block that a dialog shows); `<StepUpNotice />` (the banner after the return); `<TypedConfirm name value onChange id />` and `typedMatches(name, value)`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -2383,18 +2389,24 @@ import { useRequiredManaged } from './ManagedContext';
 
 const t = opsStrings.stepUp;
 
-/** What a dialog shows when the action needs a recent sign-in: one button, and the sentence that edits are kept. */
+/**
+ * What a dialog shows when the action needs a recent sign-in: one button, and what is true about the unsaved edits. Every dialog
+ * renders this panel and none calls `startStepUp` itself, so the sentence about the edits is said in one place. When the edits
+ * could not be kept, the first press said so and did not go; the button then reads "Sign in anyway".
+ */
 export function StepUpPanel() {
   const session = useRequiredManaged();
+  const hold = session.stepUpHold;
+  const lost = hold === 'too_large' || hold === 'unavailable' ? hold : null;
   return (
     <div role="group" aria-label={t.title} className={styles.notice}>
       <p>
         <strong>{t.title}</strong>
       </p>
       <p>{t.body}</p>
-      <p className={styles.muted}>{t.draftKept}</p>
+      {lost === null ? <p className={styles.muted}>{t.draftKept}</p> : <p role="alert">{t.holdFailed[lost]}</p>}
       <Button variant="primary" onPress={session.startStepUp}>
-        {t.start}
+        {lost === null ? t.start : t.startAnyway}
       </Button>
     </div>
   );
@@ -2429,7 +2441,8 @@ export function StepUpNotice() {
   }, [found, location.pathname, location.search, location.hash, navigate]);
   if (result === null) return null;
   return (
-    <div role="status" className={result === 'ok' ? styles.notice : styles.problem}>
+    // A step-up that did not work is announced at once; the one that did is a polite note.
+    <div role={result === 'ok' ? 'status' : 'alert'} aria-label={t.noticeLabel} className={result === 'ok' ? styles.notice : styles.problem}>
       <p>{t.results[result]}</p>
       <Button variant="quiet" onPress={() => setResult(null)}>
         {t.dismiss}
@@ -2444,6 +2457,7 @@ export function StepUpNotice() {
 ```tsx
 import { useId } from 'react';
 import { opsStrings } from '../i18n/managedOps';
+import forms from '../ui/forms.module.css';
 import styles from './Managed.module.css';
 
 const t = opsStrings.typed;
@@ -2463,6 +2477,7 @@ export function TypedConfirm({ name, value, onChange, reasonId }: { name: string
       <label htmlFor={field}>{t.label(name)}</label>
       <input
         id={field}
+        className={forms.input}
         type="text"
         value={value}
         autoComplete="off"
@@ -2492,15 +2507,27 @@ export function TypedConfirm({ name, value, onChange, reasonId }: { name: string
 
 ```ts
     stepUpUntil: mode.session.step_up_until,
+    stepUpHold,
     startStepUp: () => {
-      holder.current?.(); // the same hold as an ended session: unsaved edits survive the redirect (spec §6 item 4)
+      // The same hold as an ended session: unsaved edits survive the redirect in this tab (spec §6 item 4).
+      const held = holder.current?.() ?? 'none';
+      // Edits that could not be kept are not lost without being told: the first press only says so (the panel reads `stepUpHold`),
+      // and the press after it goes on anyway.
+      if ((held === 'too_large' || held === 'unavailable') && stepUpHold === 'none') {
+        setStepUpHold(held);
+        return;
+      }
       env.assign(stepUpHref(window.location));
     },
 ```
 
+with `const [stepUpHold, setStepUpHold] = useState<HoldResult>('none');` next to `heldResult`, and `stepUpHold: HoldResult` added to `ManagedSessionValue` in `ManagedContext.tsx` (`startStepUp` stays `() => void`).
+
 and in `banners` after the `AccessStaleBanner` line: `<StepUpNotice />`.
 
-`sessionValue.ts`, add to the default object: `stepUpUntil: '2999-01-01T00:00:00Z', startStepUp: () => undefined,`.
+`sessionValue.ts`, add to the default object: `stepUpUntil: '2999-01-01T00:00:00Z', startStepUp: () => undefined, stepUpHold: 'none',`.
+
+Tests that go with the amendments above (they are in the code, `StepUp.test.tsx`, `stepUp.test.ts` and `ManagedRoot.stepUp.test.tsx`): the panel with `stepUpHold` `too_large` and `unavailable` does not show `draftKept`, shows the matching `holdFailed` sentence and offers only "Sign in anyway"; against the real root, a hold that fails does not call `assign` on the first press and does on the second, and a hold that works calls it on the first; the five `results` sentences are non-empty, different and keyed exactly like `STEP_UP_RESULTS` (the catalogue types them `Record<StepUpResult, string>`, so a missing one does not compile); a dismissed notice moves focus to `#main`; a failed result is announced with `role="alert"` and `ok` with `role="status"`; the held draft written before the redirect is offered again after the return.
 
 - [ ] **Step 4: Run the tests and see them pass**
 
@@ -3041,6 +3068,7 @@ Spec: §11 (Actions: Halt, Force promote), D12, §7, §15.
 **Interfaces:**
 - Consumes: Tasks 6 to 8 (`opsStrings`, `haltRollout`, `promoteRollout`, `stepUpFresh`, `StepUpPanel`, `TypedConfirm`, `typedMatches`), `DisabledWithReason`, `ProblemCardBody`, `UntrustedText`, `targetText`.
 - Produces: `OperationDialog`, `CancelButton`, `OutcomeProblem` (shared with Task 10); `RolloutOperation({kind, rollout, onChanged})`; `RolloutActions({rollout, onChanged})`.
+- Step-up rule (Force promote): the dialog renders `<StepUpPanel />` and nothing else for the sign-in again step. It never calls `session.startStepUp` itself, never calls `session.assign` with the step-up address, and carries no copy of the sentence about the unsaved edits: `StepUpPanel` says it, and says the opposite (and offers "Sign in anyway") when `session.stepUpHold` is `too_large` or `unavailable`. The first press that cannot keep the edits does not navigate (proved once, against the real root, in Task 7's `ManagedRoot.stepUp.test.tsx`).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -3284,6 +3312,21 @@ describe('Force promote', () => {
     await userEvent.click(screen.getByRole('button', { name: t.stepUp.start }));
     expect(startStepUp).toHaveBeenCalledTimes(1);
     expect(api.promoteRollout).not.toHaveBeenCalled();
+  });
+
+  it('when keeping the unsaved edits failed, the panel does not say they are kept, offers to sign in anyway and the dialog does not navigate by itself', async () => {
+    const startStepUp = vi.fn();
+    const assign = vi.fn();
+    const { api } = mount('admin', refused, undefined, { stepUpUntil: '2000-01-01T00:00:00Z', stepUpHold: 'too_large', startStepUp, assign });
+    await userEvent.click(screen.getByRole('button', { name: t.promote.button }));
+    expect(screen.queryByText(t.stepUp.draftKept)).toBeNull();
+    expect(screen.getByText(t.stepUp.holdFailed.too_large)).toBeVisible();
+    expect(screen.queryByRole('button', { name: t.stepUp.start })).toBeNull();
+    expect(assign).not.toHaveBeenCalled();
+    expect(startStepUp).not.toHaveBeenCalled();
+    expect(api.promoteRollout).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: t.stepUp.startAnyway }));
+    expect(startStepUp).toHaveBeenCalledTimes(1);
   });
 
   it('when the server says step_up_required although the page thought it was fresh, the same panel appears and nothing else changes', async () => {
@@ -3698,6 +3741,7 @@ Spec: D13, §9, §11 (Rollback dialog), §7.
 
 **Interfaces:**
 - Consumes: Tasks 6 to 9 (`rollBack`, `OperationDialog`, `OutcomeProblem`, `StepUpPanel`, `stepUpFresh`), `pointerDiff`, `useRolloutProgress`, `rolloutPath`, `revisionsTabPath`.
+- Step-up rule (Rollback): the dialog renders `<StepUpPanel />` and nothing else for the sign-in again step. It never calls `session.startStepUp` itself, never calls `session.assign` with the step-up address, and carries no copy of the sentence about the unsaved edits: `StepUpPanel` says it, and says the opposite (and offers "Sign in anyway") when `session.stepUpHold` is `too_large` or `unavailable`. The first press that cannot keep the edits does not navigate (proved once, against the real root, in Task 7's `ManagedRoot.stepUp.test.tsx`).
 - Produces: `RollbackAction({ generation, onRolledBack })` (the trigger and the dialog); `RollbackResultCard`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -3831,6 +3875,22 @@ describe('the Rollback dialog', () => {
     expect(within(dialog).getByRole('button', { name: t.confirm })).toBeDisabled();
     await userEvent.click(within(dialog).getByRole('button', { name: opsStrings.stepUp.start }));
     expect(startStepUp).toHaveBeenCalled();
+    expect(api.rollback).not.toHaveBeenCalled();
+  });
+
+  it('when keeping the unsaved edits failed, the panel does not say they are kept, offers to sign in anyway and the dialog does not navigate by itself', async () => {
+    const startStepUp = vi.fn();
+    const assign = vi.fn();
+    const { api } = mount(apiFor(), { stepUpUntil: '2000-01-01T00:00:00Z', stepUpHold: 'unavailable', startStepUp, assign });
+    const dialog = await openIt();
+    await within(dialog).findByText(t.publishes('7', '3'));
+    expect(within(dialog).queryByText(opsStrings.stepUp.draftKept)).toBeNull();
+    expect(within(dialog).getByText(opsStrings.stepUp.holdFailed.unavailable)).toBeVisible();
+    expect(assign).not.toHaveBeenCalled();
+    expect(startStepUp).not.toHaveBeenCalled();
+    expect(within(dialog).getByRole('button', { name: t.confirm })).toBeDisabled();
+    await userEvent.click(within(dialog).getByRole('button', { name: opsStrings.stepUp.startAnyway }));
+    expect(startStepUp).toHaveBeenCalledTimes(1);
     expect(api.rollback).not.toHaveBeenCalled();
   });
 
@@ -4280,6 +4340,7 @@ Spec: §11 (Policy tab), D5, §9.
 
 **Interfaces:**
 - Consumes: `savePolicy`, `StepUpPanel`, `stepUpFresh`, `humanDuration`, `usePolled`'s `read.refresh`.
+- Step-up rule (the policy save): the dialog renders `<StepUpPanel />` and nothing else for the sign-in again step. It never calls `session.startStepUp` itself, never calls `session.assign` with the step-up address, and carries no copy of the sentence about the unsaved edits: `StepUpPanel` says it, and says the opposite (and offers "Sign in anyway") when `session.stepUpHold` is `too_large` or `unavailable`. The first press that cannot keep the edits does not navigate (proved once, against the real root, in Task 7's `ManagedRoot.stepUp.test.tsx`).
 - Produces: `parseSoak(text)`, `parseLimit(text)`, `SOAK_MAX`, `LIMIT_MIN`, `LIMIT_MAX`; `PolicyEditor({ policy, onChanged })`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -4444,6 +4505,23 @@ describe('saving', () => {
     await userEvent.click(await screen.findByRole('button', { name: opsStrings.stepUp.start }));
     expect(startStepUp).toHaveBeenCalled();
     expect(stale.api.putPolicy).not.toHaveBeenCalled();
+  });
+
+  it('when keeping the unsaved edits failed, the panel does not say they are kept, offers to sign in anyway and the page does not navigate by itself', async () => {
+    const startStepUp = vi.fn();
+    const assign = vi.fn();
+    const stale = mount('admin', undefined, undefined, { stepUpUntil: '2000-01-01T00:00:00Z', stepUpHold: 'too_large', startStepUp, assign });
+    await edit();
+    await userEvent.clear(soakField());
+    await userEvent.type(soakField(), '5');
+    await userEvent.click(screen.getByRole('button', { name: t.save }));
+    expect(await screen.findByText(opsStrings.stepUp.holdFailed.too_large)).toBeVisible();
+    expect(screen.queryByText(opsStrings.stepUp.draftKept)).toBeNull();
+    expect(assign).not.toHaveBeenCalled();
+    expect(startStepUp).not.toHaveBeenCalled();
+    expect(stale.api.putPolicy).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: opsStrings.stepUp.startAnyway }));
+    expect(startStepUp).toHaveBeenCalledTimes(1);
   });
 
   it('shows the control planes refusal for a bound the page did not catch, with the field it names', async () => {
@@ -4756,6 +4834,7 @@ Spec: D12, §7, §11 (Publish dialog), §9.
 **Interfaces:**
 - Consumes: Tasks 6 and 7, `PublishTarget`, `publishDraft`.
 - Produces: `PublishTarget.mode?: 'canary' | 'immediate'`; `SkipCanaryOption`.
+- Step-up rule (Skip canary): the dialog renders `<StepUpPanel />` and nothing else for the sign-in again step. It never calls `session.startStepUp` itself, never calls `session.assign` with the step-up address, and carries no copy of the sentence about the unsaved edits: `StepUpPanel` says it, and says the opposite (and offers "Sign in anyway") when `session.stepUpHold` is `too_large` or `unavailable`. The first press that cannot keep the edits does not navigate (proved once, against the real root, in Task 7's `ManagedRoot.stepUp.test.tsx`).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -4831,6 +4910,22 @@ describe('PublishDialog: Skip canary', () => {
     await userEvent.click(screen.getByRole('button', { name: opsStrings.stepUp.start }));
     expect(startStepUp).toHaveBeenCalled();
     expect(api.publish).not.toHaveBeenCalled();
+  });
+
+  it('when keeping the unsaved edits failed, the panel does not say they are kept, offers to sign in anyway and the dialog does not navigate by itself', async () => {
+    const startStepUp = vi.fn();
+    const assign = vi.fn();
+    const { api } = mountAs('admin', undefined, { stepUpUntil: '2000-01-01T00:00:00Z', stepUpHold: 'too_large', startStepUp, assign });
+    await userEvent.click(screen.getByRole('checkbox', { name: s.label }));
+    await userEvent.type(screen.getByLabelText(opsStrings.typed.label('payments')), 'payments');
+    expect(screen.queryByText(opsStrings.stepUp.draftKept)).toBeNull();
+    expect(screen.getByText(opsStrings.stepUp.holdFailed.too_large)).toBeVisible();
+    expect(screen.getByRole('button', { name: s.confirm })).toBeDisabled();
+    expect(assign).not.toHaveBeenCalled();
+    expect(startStepUp).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: opsStrings.stepUp.startAnyway }));
+    expect(startStepUp).toHaveBeenCalledTimes(1);
   });
 
   it('shows the same panel when the server says step_up_required', async () => {
@@ -5940,8 +6035,8 @@ test.describe('step-up', () => {
   test('an identity check that does not match changes nothing and says so', async ({ page }) => {
     const id = await openRolloutAs(page, 'adm', ['nack']);
     const cases: { setting: Parameters<typeof stack.idp>[0]; text: string }[] = [
-      { setting: { auth_time_offset: -300 }, text: 'The identity check did not match this session, so nothing changed.' },
-      { setting: { auth_time_offset: 0, login_as: 'vera' }, text: 'The identity check did not match this session, so nothing changed.' },
+      { setting: { auth_time_offset: -300 }, text: 'The identity check did not complete, so nothing changed. Try again and sign in as yourself when the identity provider asks. If it keeps failing, ask an administrator to check the identity provider settings.' },
+      { setting: { auth_time_offset: 0, login_as: 'vera' }, text: 'The identity check did not complete, so nothing changed. Try again and sign in as yourself when the identity provider asks. If it keeps failing, ask an administrator to check the identity provider settings.' },
       { setting: { login_as: 'adm', deny: 'access_denied' }, text: 'The identity provider refused the sign-in. Nothing changed.' },
     ];
     for (const { setting, text } of cases) {
@@ -5970,11 +6065,11 @@ test.describe('step-up', () => {
 });
 ```
 
-(Strings the page shows that this plan does not define, such as the exact heading after a publish and the sign-in failure sentence, are assumptions from the U3m-b tests; the first run against the stack settles them. "What this plan could not verify" lists the two.)
+(Strings the page shows that this plan does not define, such as the exact heading after a publish and the sign-in failure sentence, are assumptions from the U3m-b tests; the first run against the stack settles them.)
 
 - [ ] **Step 2: Run the specs and see them fail**
 
-`ZAAF_E2E_MANAGED_FAKE=1 pnpm exec playwright test --config playwright.managed-fake.config.ts operations.spec.ts` from `apps/web-console` (the config builds the console and starts the fake stack). Expected before Tasks 9 to 13 are in: every test fails on the first missing control or scenario. With them in, all pass at the four widths; the 61 s test runs once.
+`ZAAF_E2E_MANAGED_FAKE=1 pnpm exec playwright test --config playwright.managed-fake.config.ts operations.spec.ts` from `apps/web-console` (the config builds the console and starts the fake stack). Before Tasks 9 to 13 are in, every test fails on the first missing control or scenario. With them in, all pass at the four widths; the 61 s test runs once.
 
 - [ ] **Step 3: Fix what the browser finds**
 
@@ -6244,7 +6339,7 @@ test('a publisher and an editor cannot roll back: the button is disabled, and th
     headers: { origin: new URL(page.url()).origin, 'x-zaaf-console': '1', 'x-csrf-token': session.csrf_token, 'content-type': 'application/json', 'if-match': '"2"' },
     data: { generation: 1, reset_draft: false, draft_version: null },
   });
-  // The console's step-up check comes first (a fresh sign-in counts as a step-up), then the control plane says the role is not enough.
+  // The console's step-up check comes first (a sign-in that really authenticated the person counts as a step-up), then the control plane says the role is not enough.
   expect(response.status()).toBe(403);
   expect(((await response.json()) as { code: string; required_role?: string }).required_role).toBe('admin');
 });
@@ -6308,7 +6403,7 @@ Documentation is checked by reading it against the code and the tests, not by a 
 
 ```
 | `step_up.enabled` (true) | Whether the server asks for a recent sign-in before a forced promotion, a publish with `rollout.mode` `immediate`, a rollback or a policy update (D5). `false` turns the check off and says so in the log at start-up: it lowers the protection against a left-open or borrowed browser session, nothing else. |
-| `step_up.window_seconds` (600; 60 to 3600) | How recent the last sign-in or step-up must be. A sign-in counts. |
+| `step_up.window_seconds` (600; 60 to 3600) | How recent the last sign-in or step-up must be. A sign-in counts only when the identity provider reports an `auth_time` at most 60 s old; one that reuses a single sign-on session does not, and the first dangerous action asks for a step-up. |
 ```
 
 2. In "What the server does and refuses": replace the sentence "`GET /api/auth/session` also reports `step_up_until`; nothing uses it until step-up exists (U3m-c)." with "`GET /api/auth/session` reports `step_up_until`: the time until which the session counts as recently signed in (the end of the session when `step_up.enabled` is `false`), which the SPA uses to decide whether to ask before it shows a destructive button as ready."
@@ -6445,7 +6540,7 @@ Spec: §18 (CI), §21 U3m-c row, §24.
 
 **Interfaces:**
 - Consumes: the files of Tasks 4, 5, 13, 14, 15.
-- Produces: a workflow that runs everything this plan added. CI runs on GitHub, but no CI result exists for the branch until it is pushed. The commands below are run by hand first; after the push, the actual result of each job (`server`, `fake-e2e`, `real-stack`) is recorded in the pull request.
+- Produces: a workflow that runs everything this plan added. CI runs on GitHub; the result of the first run is recorded in the evidence README. The commands below are run by hand first.
 
 - [ ] **Step 1: Edit the workflow**
 
@@ -6466,7 +6561,7 @@ Spec: §18 (CI), §21 U3m-c row, §24.
 
 6. No path filter changes: `python/managed-console/**` and `apps/web-console/**` already trigger the workflow.
 
-Validate the YAML by loading it (`python3 -c "import yaml,sys; yaml.safe_load(open('.github/workflows/managed-console.yml'))"`) and, if `actionlint` is installed, run it. Do not report a CI result before a run exists.
+Validate the YAML by loading it (`python3 -c "import yaml,sys; yaml.safe_load(open('.github/workflows/managed-console.yml'))"`) and, if `actionlint` is installed, run it. No CI result is recorded before a run exists.
 
 - [ ] **Step 2: Run everything by hand and record what ran**
 
@@ -6481,7 +6576,7 @@ ZAAF_E2E_MANAGED_FAKE=1 pnpm test:e2e:managed-fake                              
 ZAAF_E2E_MANAGED=1 PG_BIN=... ZAAF_GATEWAYD=... pnpm test:e2e:managed                               # the real stack, one real node
 ```
 
-`pnpm check:chunks` matters here: the new components go into the managed chunk, and the main chunk budget (790 kB) must still hold. If the managed chunk grew a lot, say so in the report.
+`pnpm check:chunks` matters here: the new components go into the managed chunk, and the main chunk budget (790 kB) must still hold. If the managed chunk grew a lot, the evidence README says so.
 
 - [ ] **Step 3: Check the result against the spec**
 
@@ -6499,7 +6594,7 @@ Each of these is checked against the spec, the code and the tests, naming the te
 | §24 | Done criteria: nothing claims a node runs a revision without the fleet reading; no write retried; the evidence and documents match | all |
 | R2, R4 | Both said plainly in the README | Task 16 |
 
-If anything on this list fails, add a task to the plan instead of closing it.
+A line of this list that does not hold is a gap in the work, not a reason to loosen the line.
 
 - [ ] **Step 4: Commit**
 
@@ -6507,20 +6602,16 @@ If anything on this list fails, add a task to the plan instead of closing it.
 
 ---
 
-## What this plan could not verify
+## What was and was not verified
 
-This is a plan: nothing in it was compiled, type-checked, linted or run, and no test was executed. All code blocks are unexecuted. The tests are written to fail first for the reason given in each task, but a typing slip or a wrong helper name is likely somewhere in about forty files of new code, and the first run will find them. What was read and what was not:
+The part is built and every task was written test first. What ran, and what did not, in short (the evidence README has the numbers and the dates):
 
-- **Read for this plan (so the contracts are known):** the spec; the control plane's routes for halt, promote, rollback and policy with their status codes, headers and audit rows; `plan.create` (an empty cohort makes an immediate, promoted rollout); the distributor monitor's actor and `automatic` flag; the console server's `forward.py`, `app.py`, `sessions.py`, `oidc.py`, `settings.py`; the U3m-b plan and branch at commit `5464f4d` (the SPA modules and tests this plan extends); the existing fake stack, its tests and both browser configurations; the CI workflow.
-- **The identity provider.** Whether the real provider returns `auth_time` for `prompt=login`, honours `max_age=0` and signs the same `sub` after a re-login is not known (R4). Only the fake issuer is tested. The first real use needs a try against the provider the owner runs.
-- **The manual accessibility pass (NFR-11)** is a person's work and is not done. Task 16 writes the protocol and an empty record. Screen-reader announcements (one announcement after a halt, none every 5 seconds) are designed and unit-tested, not heard.
-- **CI.** No run of the changed workflow exists until the branch is pushed. The timeouts (45 and 75 minutes) are estimates until then, and `real_fleet.py` needs `grpcio`, which is assumed to be in the control plane's lock file (check with `grep -i grpcio python/control-plane/requirements.lock` before Task 4 starts).
-- **Shapes of the real control plane's answers and console routes that the real-stack tests assume:** `item["active"]["generation"]`, `last_result.status` and `halt_reason` of the nodes and rollout answers, `/api/managed/audit` with `set_id`, `action` and `result` filters, `/api/managed/sets/{id}/revisions`, and `/api/managed/sets/{id}/rollouts/{id}`. They follow the control plane source that was read, and the first run settles them.
-- **Names in existing files that were assumed.** `LOGIN_BURST` semantics in the rate-limit test of Task 2, the `ManagedRoot` test fixtures used by the step-up notice test, `fakeManagedApi` helpers (`rolloutDetail`, `policy`, `draftRead`, `revision`, `publishedRevision`) and `fakeSessionValue` options used by Tasks 9 to 12, the exact text of the existing rollout explanations and of the heading after a publish (Task 14 assumes `Published`), `humanDuration` output (`1 min 30 s`), and the console's API paths for audit and revisions in the real-stack spec (Task 15). Each is a one-line fix when the first run says so; none changes the design.
-- **The real node.** `RealNode` and `node_document` (Task 4) must produce a document that the example `gatewayd` configuration accepts and applies; this is modelled on the control plane's own integration harness, not run. One document has one listener port, so a second real node in the same set is not possible; the plan uses one.
-- **Timing.** The 61-second wait of the stale step-up test, the 90-second wait for a real node to apply and the 3-second reconciliation gap are chosen, not measured. The workflow time limits (45 and 75 minutes) are estimates.
-- **Layout at 390 px** of the new dialogs (typed confirmation, the draft box with its help text, the policy form) is checked only by the overflow measure and axe; whether it looks right is a person's look (Task 16, Step 6).
-- **`LOGIN_BURST` and the step-up rate limit.** The step-up route shares the sign-in limit. Whether that is the right limit for a person who retries after a failed step-up is a judgement, not a measurement.
+- **Ran:** the console server's unit tests with `-W error`; the three real-stack pytest files against PostgreSQL, the real control plane and a real `gatewayd` (with the debug build of 2026-12-17); the scripted fake control plane's tests; type checking, lint and the production build with the bundle budget. The fake-stack browser suite had a complete run on 2026-12-26 for the code of commit `62cc5b2` (344 tests, 302 passed, 42 skipped).
+- **Ran, but not clean, on a loaded machine:** a later full Vitest run (every failure a 30 s timeout, the failing set different between runs, and one file, `gatewaysNav.test.tsx`, failing alone), a later fake-stack browser run (`managed-write.spec.ts:42` and `operations.spec.ts:357` failed again when rerun alone) and a real-stack browser run (`operations.spec.ts:64` and `publish.spec.ts:179` failed, 7 serial tests did not run). None of these failed on the first CI run, which passed every job on Linux (counts in the evidence README); the load of the machine is the likely cause, not something shown in the code.
+- **Not done:** the manual accessibility pass (NFR-11; the protocol and an empty record are in the evidence README), a try against a real identity provider (R4: whether it returns `auth_time` for `prompt=login`, honours `max_age=0` and signs the same `sub` after a re-login). The workflow time limits are set from the first CI run (fake-stack job 11.5 minutes, real-stack job 2.4 minutes). Screen-reader announcements are designed and unit-tested, not heard, and the layout of the new dialogs at 390 px is checked only by the overflow measure, axe and one look at the screenshots.
+- **Assumed from the control-plane source that was read, and settled by the real-stack tests where they ran:** the shapes of the node and rollout answers (`active.generation`, `last_result.status`, `halt_reason`), the audit route filters, and the revisions and rollouts routes.
+- **Not possible by design:** more than one real `gatewayd` node per document (a document has one listener port); the plan uses one real node and scripted nodes for the rest.
+- **Chosen, not measured:** the 61-second wait of the stale step-up test, the 90-second wait for a real node to apply and the 3-second gap between the two reads after a lost answer. Whether the step-up route should share the sign-in rate limit for a person who retries after a failed step-up is a judgement, not a measurement.
 
 ## Spec conflicts and decisions for the owner
 
@@ -6548,6 +6639,7 @@ Each item says what the plan did and what it recommends. The owner decides; the 
 20. **The stale-step-up browser test waits 61 seconds, at 1440 px only, against a second fake console (Task 13, 14).** The configuration allows no window under 60 seconds and the console's clock cannot be moved from a browser test, so the test waits in real time; the second console (port 8098, window 60 s) keeps that short window away from every other test, which uses the ordinary console with the default 600 s. Recommendation: keep it; the clock cases are covered in milliseconds by the unit tests of Tasks 1 to 3. The alternative, a test-only endpoint that moves the console's clock, would put test code into the server.
 21. **Dialogs send against the version they were opened on (Tasks 9, 14).** Halt and Force promote capture the rollout's version and state when the dialog opens and send that version as `If-Match`. If the page's poll reads something newer while the dialog is open, the dialog stays, says the rollout changed and turns Confirm off until the person reads again. Without this, a poll between opening and confirming would send a newer version the person never looked at. Recommendation: keep it.
 22. **Whether the step-up also requires `auth_time` to be later than the moment the step-up started (Task 2).** The plan checks only the age (at most 60 s, at most 30 s in the future). An identity provider that ignores `prompt=login` and returns an old `auth_time` is caught by the 60 s limit; one that returns a recent but earlier `auth_time` is not. Requiring `auth_time >= started_at - 30 s` closes that, at the cost of failing step-ups for a provider whose clock is slow (R4). Recommendation: do not add it now; add it if the real provider turns out to ignore `prompt=login`.
-23. **What is recorded as the CI result (Task 17).** CI runs on GitHub. The plan records no result until the branch is pushed, then the real result of `server`, `fake-e2e` and `real-stack` in the pull request, and treats the workflow timeouts (45 and 75 minutes) as estimates until a run exists. Recommendation: keep it, and set the timeouts to about twice the first measured run.
+23. **What is recorded as the CI result (Task 17).** CI runs on GitHub. The real result of `server`, `fake-e2e` and `real-stack` is recorded in the evidence README, and the workflow timeouts were set to about twice the first measured run (25 and 15 minutes).
 24. **Where the focus goes when the control that opened a dialog is gone (Tasks 9, 11).** After a halt or a promotion the trigger becomes a different, disabled control, and after a policy save the form is gone. The plan moves the focus to the group of actions (rollout) or to the sentence that says what happened (policy), and tests it. Whether react-aria restores focus by itself for a controlled dialog is not verified. Recommendation: keep the explicit fallback; it costs a `tabIndex={-1}` and one effect.
 25. **The words for an unknown outcome of halt, promote, rollback and policy (Task 8).** After two reads 3 seconds apart the copy says "No halt was seen" (and likewise for the others), not "nothing was halted", and tells the person to read again before trying again, because a request still in flight at the control plane could land later. A retry cannot double-apply (the `If-Match` fails), but the stronger wording would claim more than two reads show. Rollback reads the newest three revisions, so a rollback that landed before another person's publish is still found. Recommendation: keep it.
+26. **A sign-in counts as a step-up only when the person really authenticated (Tasks 1, 2, 3).** The spec said a sign-in always counts. An identity provider that reuses its own single sign-on session then gave an unattended browser a fresh step-up without a password. Now the login callback stamps the step-up clock only when the ID token's `auth_time` is at most 60 s old, at most 30 s ahead and not earlier than 30 s before the sign-in request started (the age rule is the step-up callback's; the last condition, `auth_time >= pending.created_at - 30`, is for sign-in only because a person authenticates after the request began); with no usable `auth_time` (missing, not an integer, a boolean, old or in the future) the person is signed in and the clock stays at zero, so `step_up_until` lies in the past and the first dangerous action asks for a step-up. Decided by the owner on 2026-12-24 with the recommendation. The spec's D5 says so.

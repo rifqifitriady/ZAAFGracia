@@ -395,6 +395,8 @@ impl Cache {
                     .ok_or("format")?,
                 snapshot_id: rtext("snapshot_id")?.to_string(),
                 payload_sha256: sha_from_hex(rtext("payload_sha256")?).ok_or("format")?,
+                // The cache holds no secret and no digest of one.
+                secrets_sha256: None,
             },
             required_capabilities,
             max_stale_seconds: number("max_stale_seconds")?,
@@ -425,6 +427,7 @@ impl Cache {
             runtime_config_json: stored.payload.clone(),
             required_capabilities: stored.required_capabilities.clone(),
             secrets: Vec::new(),
+            secrets_sha256: Vec::new(),
             max_stale_seconds: stored.max_stale_seconds,
             minimum_runtime_version: stored.minimum_runtime_version.clone(),
         };

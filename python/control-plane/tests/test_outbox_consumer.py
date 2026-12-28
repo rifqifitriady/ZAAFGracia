@@ -15,6 +15,7 @@ import pytest
 from conftest import add_rollout, execute, insert_set, publish_document, register_node, restore_losing, rows
 from pki import TestCa
 
+from gateway_control import secret_refs
 from gateway_control.distributor import capabilities, identity, outbox_consumer, plan_cache
 from gateway_control.distributor.outbox_consumer import OutboxConsumer
 from gateway_control.distributor.plan_cache import SetPlan, SetSnapshot
@@ -50,7 +51,8 @@ def test_required_capabilities_follow_the_document() -> None:
     assert capabilities.required_capabilities(DOCUMENT) == ["routing", "managed"]
     full = {
         "spec": {
-            "listeners": [{"protocol": "HTTPS", "client_ip": {"trusted_proxies": ["10.0.0.0/8"]}}],
+            "listeners": [{"protocol": "HTTPS", "client_ip": {"trusted_proxies": ["10.0.0.0/8"]},
+                           "tls": {"certificate_ref": "edge-cert", "private_key_ref": "edge-key"}}],
             "backends": [{"tls": {"enabled": True}}, {"health": {"passive": {"consecutive_failures": 5}}}],
             "policies": [{"kind": "jwt"}, {"kind": "local_rate_limit"}, {"kind": "ip_access"}, {"kind": "cors"}],
             "routes": [{"id": "r", "filters": []}],
@@ -128,7 +130,9 @@ def test_plugin_kinds_require_their_own_capability() -> None:
         assert capabilities.required_capabilities(document) == [*base, "lua_plugins"], kind
     # A staleness limit sorts before `python_plugins`: emission order equals `NAMES` order.
     assert capabilities.required_capabilities(python, max_stale_seconds=60) == [*base, "managed_staleness", "python_plugins"]
-    assert capabilities.NAMES[-4:] == ("route_filters", "managed_staleness", "python_plugins", "response_cache")
+    order = ("route_filters", "managed_staleness", "python_plugins", "response_cache", "secret_bundle")
+    positions = [capabilities.NAMES.index(name) for name in order]
+    assert positions == sorted(positions), "NAMES keeps the order in which required_capabilities appends"
 
 
 def test_the_response_cache_requires_its_own_capability() -> None:
@@ -945,3 +949,29 @@ def test_a_revision_removed_between_the_two_reads_of_a_plan_is_recoverable(
     assert '"event":"revision_missing"' in err and "outbox_pass_failed" not in err
     cached = consumer.consumer.cache[UUID(set_id)]
     assert cached.target.generation == 1
+
+
+def test_a_listener_reference_requires_the_secret_bundle() -> None:
+    document = {"spec": {"listeners": [{"id": "https", "protocol": "HTTPS",
+                                        "tls": {"certificate_ref": "edge-cert", "private_key_ref": "edge-key"}}]}}
+    assert capabilities.required_capabilities(document) == ["routing", "managed", "https_listeners", "secret_bundle"]
+    files = {"spec": {"listeners": [{"id": "https", "protocol": "HTTPS",
+                                     "tls": {"certificate_file": "/c", "private_key_file": "/k"}}]}}
+    assert "secret_bundle" not in capabilities.required_capabilities(files)
+    assert secret_refs.referenced_secret_ids(document) == ["edge-cert", "edge-key"]
+    assert secret_refs.referenced_secret_ids({"spec": {"listeners": "nope"}}) == []
+    assert secret_refs.referenced_secret_ids(None) == []
+    odd = {"spec": {"listeners": [{"protocol": "HTTPS", "tls": {"certificate_ref": 5, "private_key_ref": None}},
+                                  "nope", None, {"protocol": "HTTPS", "tls": "nope"}]}}
+    assert secret_refs.references(odd) == []
+    assert "secret_bundle" not in capabilities.required_capabilities(odd)
+
+
+def test_references_on_a_plaintext_listener_are_not_references() -> None:
+    """The node compiles `tls` for HTTPS listeners only, so a reference written on an HTTP listener names
+    nothing there. Counting it here would pin a secret the node then refuses as SECRET_UNREFERENCED."""
+    plain = {"spec": {"listeners": [{"id": "http", "protocol": "HTTP",
+                                     "tls": {"certificate_ref": "edge-cert", "private_key_ref": "edge-key"}}]}}
+    assert secret_refs.references(plain) == []
+    assert secret_refs.referenced_secret_ids(plain) == []
+    assert "secret_bundle" not in capabilities.required_capabilities(plain)

@@ -17,14 +17,30 @@ pub const PLUGIN_SERVER_CAPACITY: &str = "PLUGIN_SERVER_CAPACITY";
 /// A bound Python plugin can build a request larger than its server accepts.
 pub const PLUGIN_PAYLOAD_RISK: &str = "PLUGIN_PAYLOAD_RISK";
 
-/// Settings the document asks for that this build cannot enforce, so that
-/// serving would silently skip them. Python plugins are called by the runtime
-/// (`python_set.rs`), and a plugin server that cannot be reached or does not
-/// match fails the prepare with `PLUGIN_UNAVAILABLE` or `PLUGIN_INVALID`
-/// instead. What remains is a response cache partitioned by identity, which
-/// waits for E2. The seam is shared by `serve`, reload and the managed first
-/// snapshot, like `admin_warnings`.
+/// Which kind of process asks whether a configuration can be enforced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// `gatewayd serve --config`: no control plane, so no secret bundle.
+    Standalone,
+    /// `gatewayd serve --managed`.
+    Managed,
+}
+
+/// `unavailable_capabilities_in` for a standalone process.
 pub fn unavailable_capabilities(config: &CompiledConfig) -> Vec<Problem> {
+    unavailable_capabilities_in(config, Mode::Standalone)
+}
+
+/// Settings the document asks for that this process cannot enforce, so that
+/// serving would silently skip them. Python plugins have been called by the
+/// runtime since C4b (`python_set.rs`), and a plugin server that cannot be
+/// reached or does not match fails the prepare with `PLUGIN_UNAVAILABLE` or
+/// `PLUGIN_INVALID` instead. What remains is a listener that names its
+/// certificate by secret reference, which needs a managed node because a
+/// standalone process has no bundle to resolve it from, and a response cache
+/// partitioned by identity, which waits for E2. The seam is shared by
+/// `serve`, reload and the managed first snapshot, like `admin_warnings`.
+pub fn unavailable_capabilities_in(config: &CompiledConfig, mode: Mode) -> Vec<Problem> {
     let mut problems = Vec::new();
     for (i, policy) in config.native.spec.policies.iter().enumerate() {
         let gateway_config::Policy::ResponseCache(cache) = policy else {
@@ -38,7 +54,44 @@ pub fn unavailable_capabilities(config: &CompiledConfig) -> Vec<Problem> {
             ));
         }
     }
+    if mode == Mode::Standalone {
+        for (i, listener) in config.listeners.iter().enumerate() {
+            let by_reference = listener.tls.as_ref().is_some_and(|tls| {
+                matches!(tls.source(), Some(gateway_config::TlsSource::Refs { .. }))
+            });
+            if by_reference {
+                problems.push(Problem::new(
+                    CAPABILITY_UNAVAILABLE,
+                    format!("/spec/listeners/{i}/tls/certificate_ref"),
+                    "secret references need a managed node; use certificate_file and private_key_file",
+                ));
+            }
+        }
+    }
     problems
+}
+
+/// Warning code: a managed node's listener reads its private key from a file.
+pub const TLS_KEY_FILE_IN_MANAGED_MODE: &str = "TLS_KEY_FILE_IN_MANAGED_MODE";
+
+/// Notes for a managed node. A listener that reads its private key from a
+/// file keeps working, but the key then lives on the node's disk and the
+/// control plane cannot rotate it (E2 spec 9.1).
+pub fn managed_warnings(config: &CompiledConfig) -> Vec<Problem> {
+    let mut warnings = Vec::new();
+    for (i, listener) in config.listeners.iter().enumerate() {
+        let by_file = listener.tls.as_ref().is_some_and(|tls| {
+            matches!(tls.source(), Some(gateway_config::TlsSource::Files { .. }))
+        });
+        if by_file {
+            warnings.push(Problem::new(
+                TLS_KEY_FILE_IN_MANAGED_MODE,
+                format!("/spec/listeners/{i}/tls/private_key_file"),
+                "the private key is read from a file on the node; a private_key_ref keeps it out of the node's disk and lets the control plane rotate it",
+            ));
+        }
+    }
+    warnings
 }
 
 pub(crate) fn is_bound(config: &CompiledConfig, plugin_id: &str) -> bool {

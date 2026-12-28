@@ -564,8 +564,10 @@ export interface GatewayConfig {
   };
 }
 export interface ListenerTls {
-  certificate_file: string;
-  private_key_file: string;
+  certificate_file?: string;
+  private_key_file?: string;
+  certificate_ref?: string;
+  private_key_ref?: string;
 }
 export interface ClientIp {
   /**

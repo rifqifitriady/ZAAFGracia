@@ -40,6 +40,8 @@ test.describe('publishing from the console', () => {
   });
 
   test('edit a route, validate and publish with a canary node, and watch the fleet follow', async ({ page }, testInfo) => {
+    // The wait for the fleet below can take 45 s: the default 60 s for the whole test is not enough for it and the steps before it.
+    test.slow();
     // The standalone validator is a chunk of its own: loading it and running it under the policy (no eval) is part of what this proves.
     const chunks: { url: string; status: number }[] = [];
     page.on('response', (response) => {
@@ -83,7 +85,8 @@ test.describe('publishing from the console', () => {
     await expect(page.getByText('(reported by the nodes)')).toHaveCount(0);
     await checkPage(page, 'publish-result', testInfo);
     for (let step = 0; step < 3; step += 1) await stack.scenario('advance');
-    await expect(page.getByText('Active on 2 of 2 nodes (reported by the nodes).')).toBeVisible({ timeout: 25_000 });
+    // The fleet is read every 10 s with a 10 s deadline; one read that overruns on a slow machine backs the next off to 20 s, so two clean reads can take 30 s.
+    await expect(page.getByText('Active on 2 of 2 nodes (reported by the nodes).')).toBeVisible({ timeout: 45_000 });
 
     // One publish call, with the generation the page reviewed (5) and the draft version it saved (4).
     const publishes = await writes('/publish');

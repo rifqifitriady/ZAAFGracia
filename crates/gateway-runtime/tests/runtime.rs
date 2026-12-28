@@ -105,6 +105,46 @@ fn tls_block_on_an_http_listener_is_reported_not_enforced() {
 }
 
 #[test]
+fn a_standalone_gateway_refuses_references_and_a_managed_one_accepts_them() {
+    let mut doc = example("gateway-minimal.json");
+    doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+    doc["spec"]["listeners"][0]["tls"] =
+        json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" });
+    let config = compile(&doc);
+    let refused =
+        gateway_runtime::unavailable_capabilities_in(&config, gateway_runtime::Mode::Standalone);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].code, gateway_runtime::CAPABILITY_UNAVAILABLE);
+    assert_eq!(refused[0].pointer, "/spec/listeners/0/tls/certificate_ref");
+    assert!(
+        gateway_runtime::unavailable_capabilities_in(&config, gateway_runtime::Mode::Managed)
+            .is_empty()
+    );
+    assert_eq!(gateway_runtime::unavailable_capabilities(&config).len(), 1);
+}
+
+#[test]
+fn a_private_key_file_is_noted_for_a_managed_node_and_a_reference_is_not() {
+    let mut doc = example("gateway-minimal.json");
+    doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+    doc["spec"]["listeners"][0]["tls"] =
+        json!({ "certificate_file": "/etc/gw/cert.pem", "private_key_file": "/etc/gw/key.pem" });
+    let warnings = gateway_runtime::managed_warnings(&compile(&doc));
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(
+        warnings[0].code,
+        gateway_runtime::TLS_KEY_FILE_IN_MANAGED_MODE
+    );
+    assert_eq!(
+        warnings[0].pointer,
+        "/spec/listeners/0/tls/private_key_file"
+    );
+    doc["spec"]["listeners"][0]["tls"] =
+        json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" });
+    assert!(gateway_runtime::managed_warnings(&compile(&doc)).is_empty());
+}
+
+#[test]
 fn http2_backends_are_servable() {
     let mut doc = example("gateway-minimal.json");
     doc["spec"]["backends"][0]["protocol"] = json!("HTTP2");

@@ -51,14 +51,16 @@ describe('Policy tab', () => {
     expect(screen.queryByText(/Never changed/)).toBeNull();
   });
 
-  it('disables Edit with the role it needs, and for an admin says it is not available yet', async () => {
+  it('disables Edit with the role it needs, and for an admin offers it enabled', async () => {
     const view = renderManaged('/sets/payments/configuration/policy', fakeManagedApi({ ...exampleDraftReads }, 'publisher'));
     const edit = await screen.findByRole('button', { name: 'Edit policy' });
     expect(edit).toHaveAttribute('aria-disabled', 'true');
     expect(edit).toHaveAccessibleDescription('Requires admin role. Your role on this set: publisher.');
     view.unmount();
     renderManaged('/sets/payments/configuration/policy', fakeManagedApi({ ...exampleDraftReads }, 'admin'));
-    expect(await screen.findByRole('button', { name: 'Edit policy' })).toHaveAccessibleDescription('Editing the policy from the console is not available yet.');
+    const adminEdit = await screen.findByRole('button', { name: 'Edit policy' });
+    expect(adminEdit).not.toHaveAttribute('aria-disabled');
+    expect(adminEdit).toBeEnabled();
   });
 
   it('shows the control plane refusal with its request id', async () => {
