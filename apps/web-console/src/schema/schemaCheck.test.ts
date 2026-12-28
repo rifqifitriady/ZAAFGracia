@@ -116,7 +116,7 @@ describe('checkSchema: E1a messages', () => {
     expect([...POLICY_KINDS]).toEqual(branches);
   });
 
-  it('reports only the branch of each of the four policy kinds', () => {
+  it('reports only the branch of the policy kind that each policy has', () => {
     const config = loadExampleConfig();
     config.spec.policies.push(
       { id: 'office', kind: 'ip_access', allow: ['10.0.0.0/8'], colour: 'red' } as never,

@@ -98,7 +98,7 @@ function PolicyEditor() {
   const original = useMemo(
     () =>
       isNew
-        ? // A cache policy has no create form: it is added through the JSON view.
+        ? // A cache policy has no create form: it is added in the configuration file.
           isPolicyKind(kind) && kind !== 'response_cache'
           ? blankPolicy(kind)
           : undefined

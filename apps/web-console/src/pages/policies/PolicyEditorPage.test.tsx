@@ -1,5 +1,13 @@
 import { act, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import userEvent from '@testing-library/user-event';
+import { render } from '@testing-library/react';
+import { createMemoryRouter, RouterProvider } from 'react-router';
+import { ApiProvider } from '../../api/ApiContext';
+import type { GatewayConfig, Policy } from '../../contract/native-config';
+import { loadExampleConfig } from '../../draft/example';
+import { ExampleSeedProvider } from '../../draft/exampleSeed';
+import { appRoutes } from '../../routes';
 import { renderApp } from '../../test/renderApp';
 
 /** The form's own live region (the header badges also use role=status). */
@@ -113,5 +121,69 @@ describe('CORS editor', () => {
     expect(router.state.location.pathname).toBe('/policies/new/cors');
     expect(maxAge).toHaveFocus();
     expect(formStatus()).toHaveTextContent('Not saved: Preflight cache (seconds) must be a whole number');
+  });
+});
+
+describe('response cache policy editor', () => {
+  const cache: Policy = {
+    id: 'catalog-cache',
+    kind: 'response_cache',
+    ttl: { default_seconds: 60, max_seconds: 120 },
+    max_body_bytes: 2048,
+    revision: 3,
+    vary: ['accept-language'],
+  };
+
+  /** The whole app in example mode over the bundled example plus one cache policy, at `path`. */
+  function renderWithCache(path: string) {
+    const config: GatewayConfig = loadExampleConfig();
+    config.spec.policies.push(structuredClone(cache));
+    const router = createMemoryRouter(appRoutes, { initialEntries: [path] });
+    const user = userEvent.setup();
+    return {
+      user,
+      router,
+      ...render(
+        <ApiProvider api={null}>
+          <ExampleSeedProvider seed={async () => config}>
+            <RouterProvider router={router} />
+          </ExampleSeedProvider>
+        </ApiProvider>,
+      ),
+    };
+  }
+
+  it('has no create form: the new-policy route goes back to the list', async () => {
+    const { router } = renderApp('/policies/new/response_cache');
+    await screen.findByRole('heading', { level: 1, name: 'Policies' });
+    expect(router.state.location.pathname).toBe('/policies');
+    expect(screen.queryByLabelText('Policy ID')).toBeNull();
+  });
+
+  it('still opens a create form for the other kinds', async () => {
+    const { router } = renderApp('/policies/new/cors');
+    expect(await screen.findByLabelText('Policy ID')).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/policies/new/cors');
+  });
+
+  it('shows the note that only the id can be changed here', async () => {
+    renderWithCache('/policies/catalog-cache/edit');
+    expect(await screen.findByLabelText('Policy ID')).toHaveValue('catalog-cache');
+    expect(
+      screen.getByText(
+        'A response cache policy is edited in the configuration file. This page keeps every other field of the policy as it is and changes only the id.',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps every other field when the id is changed and saved', async () => {
+    const { user, router } = renderWithCache('/policies/catalog-cache/edit');
+    const id = await screen.findByLabelText('Policy ID');
+    await user.clear(id);
+    await user.type(id, 'catalog-cache-v2');
+    await user.click(screen.getByRole('button', { name: 'Save to draft' }));
+    expect(await screen.findByRole('heading', { name: 'catalog-cache-v2' })).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/policies');
+    expect(facts('catalog-cache-v2')).toMatchObject({ 'Longest lifetime': '120 s', 'Largest body': '2048 bytes', Revision: '3' });
   });
 });

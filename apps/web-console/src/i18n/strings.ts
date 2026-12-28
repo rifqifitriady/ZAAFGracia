@@ -337,9 +337,9 @@ export const strings = {
     cacheBody: 'Largest body',
     cacheRevision: 'Revision',
     seconds: (count: number) => `${count} s`,
-    bytes: (count: number) => `${count} bytes`,
+    bytes: (count: number) => `${count} byte${count === 1 ? '' : 's'}`,
     cacheNote:
-      'A response cache policy is edited in the JSON view. This page keeps every other field of the policy as it is and changes only the id.',
+      'A response cache policy is edited in the configuration file. This page keeps every other field of the policy as it is and changes only the id.',
     rate: 'Rate (requests/second)',
     burst: 'Burst (tokens)',
     key: 'Limit key',
