@@ -31,6 +31,9 @@ enum Seconds {
 
 #[derive(Default)]
 struct Directives {
+    /// A `Cache-Control` line that is not text, or a quote that never closes:
+    /// what the directives say cannot be known, so nothing is stored.
+    unreadable: bool,
     no_store: bool,
     private: bool,
     no_cache: bool,
@@ -38,6 +41,8 @@ struct Directives {
     s_maxage: Option<Seconds>,
 }
 
+/// The header lines that are text. A line that is not is left out here, so a
+/// caller that cares what it says must ask `has_non_text` and fail closed.
 fn lines<'a>(head: &'a ResponseHeader, name: &str) -> Vec<&'a str> {
     head.headers
         .get_all(name)
@@ -46,8 +51,33 @@ fn lines<'a>(head: &'a ResponseHeader, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Splits a `Cache-Control` value at commas outside quotes.
-fn directives_of(value: &str) -> Vec<(String, Option<String>)> {
+/// True when some line of the header holds a byte that is not visible ASCII.
+fn has_non_text(head: &ResponseHeader, name: &str) -> bool {
+    head.headers
+        .get_all(name)
+        .iter()
+        .any(|v| v.to_str().is_err())
+}
+
+/// A plain run of ASCII digits: no sign, no spaces, no empty value.
+fn digits(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// One `Cache-Control` directive. `spaced` is set when it has whitespace next
+/// to the `=`, which is not a valid delta-seconds form.
+struct Directive {
+    name: String,
+    value: Option<String>,
+    spaced: bool,
+}
+
+/// Splits a `Cache-Control` value at commas outside quotes. The flag is false
+/// when a quote is never closed.
+fn directives_of(value: &str) -> (Vec<Directive>, bool) {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
@@ -56,11 +86,17 @@ fn directives_of(value: &str) -> Vec<(String, Option<String>)> {
         let text = current.trim();
         if !text.is_empty() {
             match text.split_once('=') {
-                Some((name, value)) => out.push((
-                    name.trim().to_ascii_lowercase(),
-                    Some(value.trim().to_string()),
-                )),
-                None => out.push((text.to_ascii_lowercase(), None)),
+                Some((name, value)) => out.push(Directive {
+                    name: name.trim().to_ascii_lowercase(),
+                    value: Some(value.trim().to_string()),
+                    spaced: name.ends_with(char::is_whitespace)
+                        || value.starts_with(char::is_whitespace),
+                }),
+                None => out.push(Directive {
+                    name: text.to_ascii_lowercase(),
+                    value: None,
+                    spaced: false,
+                }),
             }
         }
         current.clear();
@@ -82,7 +118,7 @@ fn directives_of(value: &str) -> Vec<(String, Option<String>)> {
         }
     }
     push(&mut current);
-    out
+    (out, !quoted)
 }
 
 fn delta_seconds(value: Option<&str>) -> Seconds {
@@ -103,17 +139,35 @@ fn merge(slot: &mut Option<Seconds>, next: Seconds) {
 }
 
 fn parse_cache_control(head: &ResponseHeader) -> Directives {
-    let mut out = Directives::default();
+    let mut out = Directives {
+        unreadable: has_non_text(head, "cache-control"),
+        ..Directives::default()
+    };
     for line in lines(head, "cache-control") {
-        for (name, value) in directives_of(line) {
+        let (directives, closed) = directives_of(line);
+        out.unreadable |= !closed;
+        for Directive {
+            name,
+            value,
+            spaced,
+        } in directives
+        {
+            // `max-age = 30` is not a delta-seconds value, so it reads as invalid.
+            let seconds = |value: Option<String>| {
+                if spaced {
+                    Seconds::Invalid
+                } else {
+                    delta_seconds(value.as_deref())
+                }
+            };
             match name.as_str() {
                 "no-store" => out.no_store = true,
                 // `private="field"` counts as private: the field-qualified
                 // form is rare and a public copy of the rest is not worth the risk.
                 "private" => out.private = true,
                 "no-cache" => out.no_cache = true,
-                "max-age" => merge(&mut out.max_age, delta_seconds(value.as_deref())),
-                "s-maxage" => merge(&mut out.s_maxage, delta_seconds(value.as_deref())),
+                "max-age" => merge(&mut out.max_age, seconds(value)),
+                "s-maxage" => merge(&mut out.s_maxage, seconds(value)),
                 _ => {}
             }
         }
@@ -122,6 +176,9 @@ fn parse_cache_control(head: &ResponseHeader) -> Directives {
 }
 
 fn single_date(head: &ResponseHeader, name: &str) -> Result<Option<SystemTime>, ()> {
+    if has_non_text(head, name) {
+        return Err(());
+    }
     let values = lines(head, name);
     match values.as_slice() {
         [] => Ok(None),
@@ -187,6 +244,9 @@ fn lifetime(
 }
 
 fn vary_allowed(policy: &CompiledCache, head: &ResponseHeader) -> Result<(), NotStored> {
+    if has_non_text(head, "vary") {
+        return Err(NotStored::VaryUnsupported);
+    }
     for line in lines(head, "vary") {
         for name in line.split(',') {
             let name = name.trim().to_ascii_lowercase();
@@ -217,9 +277,10 @@ fn cors_reflected(policy: &CompiledCache, head: &ResponseHeader) -> bool {
     {
         return true;
     }
-    lines(head, "access-control-allow-origin")
-        .iter()
-        .any(|v| v.trim() != "*")
+    has_non_text(head, "access-control-allow-origin")
+        || lines(head, "access-control-allow-origin")
+            .iter()
+            .any(|v| v.trim() != "*")
 }
 
 fn is_chunked(head: &ResponseHeader) -> bool {
@@ -233,12 +294,12 @@ fn is_chunked(head: &ResponseHeader) -> bool {
 /// `Ok(None)` when there is no `Content-Length`.
 fn content_length(head: &ResponseHeader) -> Result<Option<u64>, NotStored> {
     let mut found: Option<u64> = None;
+    if has_non_text(head, "content-length") {
+        return Err(NotStored::AmbiguousFraming);
+    }
     for line in lines(head, "content-length") {
         for part in line.split(',') {
-            let n = part
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| NotStored::AmbiguousFraming)?;
+            let n = digits(part.trim()).ok_or(NotStored::AmbiguousFraming)?;
             if found.is_some_and(|f| f != n) {
                 return Err(NotStored::AmbiguousFraming);
             }
@@ -251,21 +312,13 @@ fn content_length(head: &ResponseHeader) -> Result<Option<u64>, NotStored> {
 fn upstream_age(head: &ResponseHeader) -> Result<Duration, NotStored> {
     let mut age: Option<u64> = None;
     for line in lines(head, "age") {
-        let n = line
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| NotStored::UpstreamAge)?;
+        let n = digits(line.trim()).ok_or(NotStored::UpstreamAge)?;
         if age.is_some_and(|a| a != n) {
             return Err(NotStored::UpstreamAge);
         }
         age = Some(n);
     }
-    if head
-        .headers
-        .get_all("age")
-        .iter()
-        .any(|v| v.to_str().is_err())
-    {
+    if has_non_text(head, "age") {
         return Err(NotStored::UpstreamAge);
     }
     Ok(Duration::from_secs(age.unwrap_or(0)))
@@ -282,13 +335,32 @@ pub(crate) fn head_wire_len(head: &ResponseHeader) -> usize {
     total + 2
 }
 
-/// The head that is stored: no hop-by-hop or per-request header, no `Age`
+/// The head that is stored: no hop-by-hop (including the headers the
+/// response's `Connection` names) or per-request header, no `Age`
 /// (the entry's reference epoch carries it) and, on a route that binds
 /// `cors`, no `access-control-*` (the gateway adds them to every answer).
 pub(crate) fn stored_head(head: &ResponseHeader, route_binds_cors: bool) -> ResponseHeader {
     let mut copy = head.clone();
+    // Whatever the response's own `Connection` names is hop-by-hop too. A line
+    // that is not text is read as bytes: a token is a name and never UTF-8 noise.
+    let named: Vec<String> = head
+        .headers
+        .get_all("connection")
+        .iter()
+        .flat_map(|v| {
+            String::from_utf8_lossy(v.as_bytes())
+                .split(',')
+                .map(|t| t.trim().to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    for name in &named {
+        copy.remove_header(name.as_str());
+    }
     for name in [
         "x-request-id",
+        "proxy-authenticate",
         "connection",
         "keep-alive",
         "proxy-connection",
@@ -322,7 +394,9 @@ pub(crate) fn refuses_refresh(raw: &ResponseHeader, stored: &ResponseHeader) -> 
         return true;
     }
     let cc = parse_cache_control(raw);
-    if cc.no_store
+    if cc.unreadable
+        || has_non_text(raw, "vary")
+        || cc.no_store
         || cc.private
         || cc.no_cache
         || cc.max_age == Some(Seconds::Valid(0))
@@ -456,6 +530,9 @@ pub(crate) fn admit_with(
     if cc.private {
         return Err(NotStored::Private);
     }
+    if cc.unreadable {
+        return Err(NotStored::ZeroTtl);
+    }
     let date = single_date(head, "date").ok().flatten();
     let mut lifetime = lifetime(policy, head, &cc, date)?;
     lifetime = lifetime.min(policy.max_ttl_seconds);
@@ -468,6 +545,9 @@ pub(crate) fn admit_with(
     vary_allowed(policy, head)?;
     if cors_reflected(policy, head) {
         return Err(NotStored::CorsReflected);
+    }
+    if has_non_text(head, "content-type") {
+        return Err(NotStored::StreamingResponse);
     }
     let content_type = lines(head, "content-type")
         .first()
@@ -484,6 +564,9 @@ pub(crate) fn admit_with(
         return Err(NotStored::ContentRange);
     }
     let age = if mode == Mode::Fresh {
+        if has_non_text(head, "content-length") || has_non_text(head, "transfer-encoding") {
+            return Err(NotStored::AmbiguousFraming);
+        }
         let http1 = head.version <= pingora::http::Version::HTTP_11;
         let has_length = head.headers.contains_key("content-length");
         if http1 && status != 204 && !has_length && !is_chunked(head) {
@@ -1220,5 +1303,295 @@ mod tests {
             ],
         );
         assert!(encoded.is_ok());
+    }
+
+    /// A head whose header values are raw bytes, with no header added for you.
+    fn raw_head(headers: &[(&str, &[u8])]) -> ResponseHeader {
+        let mut head = ResponseHeader::build(200, None).unwrap();
+        for (name, value) in headers {
+            head.append_header(name.to_string(), *value).unwrap();
+        }
+        head
+    }
+
+    fn admit_at_epoch(
+        policy: &CompiledCache,
+        head: &ResponseHeader,
+    ) -> Result<Admitted, NotStored> {
+        admit(
+            policy,
+            head,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000),
+        )
+    }
+
+    #[test]
+    fn a_header_line_that_is_not_text_fails_closed() {
+        let mut p = policy();
+        p.default_ttl_seconds = Some(60);
+        let with_length = |name: &'static str, value: &'static [u8]| {
+            raw_head(&[("content-length", b"10"), (name, value)])
+        };
+        // The same value as plain text is fine where it is not a refusal by itself.
+        assert!(admit_at_epoch(&p, &with_length("cache-control", b"max-age=60, x=e")).is_ok());
+        let cases: Vec<(&str, ResponseHeader, NotStored)> = vec![
+            (
+                "cache-control with private",
+                with_length("cache-control", b"private, community=\"\xc3\x9cn\""),
+                NotStored::ZeroTtl,
+            ),
+            (
+                "cache-control with no-store",
+                with_length("cache-control", b"no-store, ext=\xe9"),
+                NotStored::ZeroTtl,
+            ),
+            (
+                "cache-control with a max-age",
+                with_length("cache-control", b"max-age=60, \xe9"),
+                NotStored::ZeroTtl,
+            ),
+            (
+                "vary",
+                with_length("vary", b"cookie, x-t\xe9nant"),
+                NotStored::VaryUnsupported,
+            ),
+            (
+                "access-control-allow-origin",
+                with_length("access-control-allow-origin", b"https://\xe9.example"),
+                NotStored::CorsReflected,
+            ),
+            (
+                "content-length",
+                raw_head(&[("content-length", b"5\xa0")]),
+                NotStored::AmbiguousFraming,
+            ),
+            (
+                "transfer-encoding",
+                raw_head(&[("transfer-encoding", b"chunked\xff")]),
+                NotStored::AmbiguousFraming,
+            ),
+            (
+                "content-type",
+                with_length("content-type", b"text/event-stream; x=\xe9"),
+                NotStored::StreamingResponse,
+            ),
+        ];
+        for (name, head, expected) in cases {
+            assert_eq!(admit_at_epoch(&p, &head), Err(expected), "{name}");
+        }
+        // A second line that is not text is as bad as the first.
+        let mut second = raw_head(&[("content-length", b"10"), ("cache-control", b"max-age=60")]);
+        second
+            .append_header("cache-control", &b"private, x=\xe9"[..])
+            .unwrap();
+        assert_eq!(admit_at_epoch(&p, &second), Err(NotStored::ZeroTtl));
+        // An Expires that cannot be read is not a missing Expires.
+        let mut none = policy();
+        none.default_ttl_seconds = Some(60);
+        let expires = raw_head(&[("content-length", b"10"), ("expires", b"\xe9")]);
+        assert_eq!(admit_at_epoch(&none, &expires), Err(NotStored::ZeroTtl));
+    }
+
+    #[test]
+    fn a_304_with_a_header_line_that_is_not_text_does_not_refresh() {
+        let mut p = policy();
+        p.default_ttl_seconds = Some(60);
+        let stored = head(
+            200,
+            &[("cache-control", "max-age=60"), ("vary", "accept-encoding")],
+        );
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert!(refresh(&p, &stored, &raw_head(&[]), now).is_some());
+        for (name, value) in [
+            ("cache-control", &b"no-store, x=\xe9"[..]),
+            ("cache-control", b"private, x=\xe9"),
+            ("vary", b"accept-encoding, x-t\xe9nant"),
+        ] {
+            let raw = raw_head(&[(name, value)]);
+            assert!(refuses_refresh(&raw, &stored), "{name}");
+            assert!(refresh(&p, &stored, &raw, now).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_unterminated_quote_does_not_hide_a_later_directive() {
+        let mut p = policy();
+        p.default_ttl_seconds = Some(60);
+        for value in [
+            "max-age=60, x=\"abc, private",
+            "max-age=60, x=\"abc, no-store",
+            "max-age=60, x=\"abc",
+            "x=\"abc\\\" private, max-age=60",
+        ] {
+            let h = head(200, &[("content-length", "10"), ("cache-control", value)]);
+            assert_eq!(admit_at_epoch(&p, &h), Err(NotStored::ZeroTtl), "{value}");
+            let raw = head(304, &[("cache-control", value)]);
+            let stored = head(200, &[("cache-control", "max-age=60")]);
+            assert!(refuses_refresh(&raw, &stored), "{value}");
+        }
+        // A quote that closes, with an escaped quote and a comma inside, is fine.
+        let fine = head(
+            200,
+            &[
+                ("content-length", "10"),
+                ("cache-control", "max-age=60, x=\"a\\\"b, c\""),
+            ],
+        );
+        assert!(admit_at_epoch(&p, &fine).is_ok());
+    }
+
+    #[test]
+    fn delta_seconds_are_digits_with_nothing_beside_the_equals_sign() {
+        let mut p = policy();
+        p.default_ttl_seconds = Some(60);
+        for value in [
+            "max-age = 30",
+            "max-age= 30",
+            "max-age =30",
+            "s-maxage = 30",
+            "s-maxage= 30",
+            "max-age=+30",
+            "max-age=30s",
+        ] {
+            assert_eq!(
+                ok(&p, &[("cache-control", value)]),
+                Err(NotStored::ZeroTtl),
+                "{value}"
+            );
+        }
+        // Spaces around the directive, not around the `=`, are list whitespace.
+        for value in ["max-age=30 ", " max-age=30", "public , max-age=30 , x"] {
+            assert_eq!(
+                ok(&p, &[("cache-control", value)]).map(|a| a.fresh_for.as_secs()),
+                Ok(30),
+                "{value}"
+            );
+        }
+        // `Age` and `Content-Length` take digits only, not a sign.
+        assert_eq!(
+            ok(&p, &[("cache-control", "max-age=60"), ("age", "+5")]),
+            Err(NotStored::UpstreamAge)
+        );
+        assert_eq!(
+            ok(&p, &[("cache-control", "max-age=60"), ("age", "-0")]),
+            Err(NotStored::UpstreamAge)
+        );
+        assert_eq!(
+            ok(&p, &[("cache-control", "max-age=60"), ("age", "5")]).map(|a| a.initial_age),
+            Ok(Duration::from_secs(5))
+        );
+        let signed = head(
+            200,
+            &[("content-length", "+5"), ("cache-control", "max-age=60")],
+        );
+        assert_eq!(
+            admit_at_epoch(&p, &signed),
+            Err(NotStored::AmbiguousFraming)
+        );
+    }
+
+    #[test]
+    fn the_stored_head_drops_every_hop_by_hop_header() {
+        let h = head(
+            200,
+            &[
+                ("content-type", "text/plain"),
+                ("te", "trailers"),
+                ("upgrade", "h2c"),
+                ("proxy-connection", "keep-alive"),
+                ("trailer", "x-t"),
+                ("proxy-authenticate", "Basic realm=\"x\""),
+                ("connection", "x-per-hop, Keep-Alive"),
+                ("connection", "x-other"),
+                ("x-per-hop", "1"),
+                ("x-other", "2"),
+                ("x-end-to-end", "3"),
+            ],
+        );
+        let kept = stored_head(&h, false);
+        for gone in [
+            "te",
+            "upgrade",
+            "proxy-connection",
+            "trailer",
+            "proxy-authenticate",
+            "connection",
+            "x-per-hop",
+            "x-other",
+        ] {
+            assert!(!kept.headers.contains_key(gone), "{gone}");
+        }
+        for stays in ["content-type", "x-end-to-end"] {
+            assert!(kept.headers.contains_key(stays), "{stays}");
+        }
+        // A Connection value that is not text still drops what it names.
+        let mut raw = head(200, &[("x-per-hop", "1")]);
+        raw.append_header("connection", &b"x-per-hop, \xe9"[..])
+            .unwrap();
+        assert!(!stored_head(&raw, false).headers.contains_key("x-per-hop"));
+    }
+
+    #[test]
+    fn a_cors_route_drops_every_access_control_header_from_the_stored_head() {
+        let h = head(
+            200,
+            &[
+                ("access-control-allow-origin", "*"),
+                ("access-control-allow-credentials", "true"),
+                ("access-control-expose-headers", "x-a"),
+                ("access-control-max-age", "5"),
+                ("x-access-control-note", "kept"),
+            ],
+        );
+        let kept = stored_head(&h, true);
+        for gone in [
+            "access-control-allow-origin",
+            "access-control-allow-credentials",
+            "access-control-expose-headers",
+            "access-control-max-age",
+        ] {
+            assert!(!kept.headers.contains_key(gone), "{gone}");
+        }
+        assert!(kept.headers.contains_key("x-access-control-note"));
+        assert!(
+            stored_head(&h, false)
+                .headers
+                .contains_key("access-control-expose-headers")
+        );
+    }
+
+    #[test]
+    fn chunked_counts_only_as_the_last_transfer_coding() {
+        let mut p = policy();
+        p.default_ttl_seconds = Some(60);
+        let run = |value: &str| admit_at_epoch(&p, &head(200, &[("transfer-encoding", value)]));
+        assert!(run("chunked").is_ok());
+        assert!(run("gzip, chunked").is_ok());
+        assert!(run("gzip,Chunked").is_ok());
+        assert_eq!(run("chunked, gzip"), Err(NotStored::Unframed));
+        assert_eq!(run("gzip"), Err(NotStored::Unframed));
+    }
+
+    #[test]
+    fn a_max_age_wins_over_an_expires_that_is_present() {
+        let p = policy();
+        let date = httpdate::fmt_http_date(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000));
+        let expires =
+            httpdate::fmt_http_date(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_090));
+        let fresh = |cc: &str| {
+            ok(
+                &p,
+                &[
+                    ("date", date.as_str()),
+                    ("expires", expires.as_str()),
+                    ("cache-control", cc),
+                ],
+            )
+            .map(|a| a.fresh_for.as_secs())
+        };
+        assert_eq!(fresh("max-age=30"), Ok(30));
+        assert_eq!(fresh("max-age=200"), Ok(200));
+        assert_eq!(fresh("s-maxage=20, max-age=30"), Ok(20));
+        assert_eq!(fresh("public"), Ok(90), "Expires counts without a max-age");
     }
 }
