@@ -1,5 +1,10 @@
 # Changelog dokumentasi
 
+## Rancangan E5 — 28 Desember 2026
+
+- Spec baru `docs/design/specs/2026-12-28-openapi-e5-design.md` (import draft OpenAPI dan validasi skema request), diterima pemilik: OpenAPI 3.0.x dan 3.1.x dalam JSON, subset JSON Schema (kata kunci inti, `allOf`/`anyOf`/`oneOf`, `pattern` dengan batas keras; `format` dilaporkan tanpa ditegakkan), validator terbatas milik proyek, body tervalidasi maksimal 64 KiB (batas buffer Pingora 0.9.1), WebSocket dan gRPC ditolak secara default pada rute tervalidasi, import lewat `gatewayd import openapi` yang hanya menambah. Irisan E5a, E5b1, E5b2, E5c dan E5d; E5e (YAML, import managed) hanya atas permintaan.
+- ADR-023 (accepted, belum diimplementasikan). IMPLEMENTATION_PLAN E5 menunjuk spec dan ADR; belum ada kotak yang dicentang.
+
 ## E4a — 28 Desember 2026
 
 - Cache respons lokal opt-in untuk jawaban publik `GET` dan `HEAD`: objek `response_cache_store` dan policy `response_cache`, batas byte dan entri yang ketat untuk satu proses (overhead tetap 352 byte per entri), daftar header request yang diizinkan (selain itu cache dilewati), tanpa cache untuk request yang membawa identitas, satu permintaan upstream untuk banyak miss bersamaan, revalidasi, flush rute atau seluruh store lewat `POST /v1/cache/flush` (lazy: entri tak terjangkau seketika, hitungan turun setelah sweep sekitar satu detik), objek `cache` pada `/v1/status`, metrik `gatewayd_cache_*`, field access log `cache*` dan blok `cache` pada `gatewayd explain`.
