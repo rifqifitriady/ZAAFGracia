@@ -32,6 +32,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import env_hammer
 from conftest import REPO, backend, make_config
 from pki import TestCa
 from plugin_servers import FakePlugin
@@ -178,7 +179,16 @@ def describe(returncode: int | None) -> str:
     return f"exit code {returncode}"
 
 
-def one_cycle(index: int, name: str, gatewayd: Path, shared: Shared, ports: Ports, work: Path, stop_with: signal.Signals = signal.SIGINT) -> dict:
+def one_cycle(
+    index: int,
+    name: str,
+    gatewayd: Path,
+    shared: Shared,
+    ports: Ports,
+    work: Path,
+    stop_with: signal.Signals = signal.SIGINT,
+    preload: Path | None = None,
+) -> dict:
     """Starts gatewayd once, waits for ready, stops it with `stop_with`. Returns how it went."""
     directory = Path(tempfile.mkdtemp(prefix="cycle-", dir=work))
     port = ports.take()
@@ -191,7 +201,8 @@ def one_cycle(index: int, name: str, gatewayd: Path, shared: Shared, ports: Port
     result = {"cycle": index, "config": name, "port": port, "phase": "start", "outcome": "ok", "pid": None}
     started = time.monotonic()
     with open(log_path, "wb") as log, open(out_path, "wb") as out:
-        proc = subprocess.Popen([str(gatewayd), "serve", "--config", str(config_path)], stdout=out, stderr=log)
+        env = {**os.environ, "LD_PRELOAD": str(preload)} if preload else None
+        proc = subprocess.Popen([str(gatewayd), "serve", "--config", str(config_path)], stdout=out, stderr=log, env=env)
         result["pid"] = proc.pid
         try:
             deadline = started + READY_TIMEOUT
@@ -275,6 +286,11 @@ def main() -> int:
         default=3,
         help="a process that crashes after it was ready is the known shutdown crash: keep the core of this many and delete the others, so that they do not crowd out the core of a crash before ready",
     )
+    parser.add_argument(
+        "--hammer",
+        action="store_true",
+        help="load getenv_hammer.c into every gatewayd: a thread that reads the environment in a loop (Linux), which makes a late setenv crash the process",
+    )
     parser.add_argument("--summary", help="write the JSON summary here")
     parser.add_argument("--canary", action="store_true", help="start one gatewayd, kill it with SIGABRT, and expect that to be reported")
     args = parser.parse_args()
@@ -292,6 +308,7 @@ def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="stress-", dir="/tmp"))
     shared = Shared(work)
     ports = Ports()
+    preload = env_hammer.build(work) if args.hammer else None
     if args.canary:
         # Proves that a crash is seen as one (and, with core dumps on, leaves a core).
         try:
@@ -312,7 +329,7 @@ def main() -> int:
         names = plan[label]
         name = names[(index // len(labels)) % len(names)]
         try:
-            result = one_cycle(index, name, binaries[label], shared, ports, work)
+            result = one_cycle(index, name, binaries[label], shared, ports, work, preload=preload)
         except Exception as error:  # the harness itself failed; keep going and say so
             result = {"cycle": index, "config": name, "outcome": "harness error", "end": repr(error)}
         result["binary"] = label

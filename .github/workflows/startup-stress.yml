@@ -116,6 +116,22 @@ jobs:
           ../../.venv-e2e/bin/python startup_stress.py "${binaries[@]}" \
             --cycles "$CYCLES" --parallel "$PARALLEL" --max-minutes "$MAX_MINUTES" \
             --summary "$RUNNER_TEMP/stress-summary.json"
+      - name: Start and stop gatewayd while another thread reads the environment
+        if: always()
+        env:
+          PARALLEL: ${{ inputs.parallel || '6' }}
+        run: |
+          ulimit -c unlimited
+          cd tests/integration
+          binaries=(--gatewayd "this-branch=$PWD/../../target/release/gatewayd")
+          n=0
+          for ref in ${COMPARE_REFS//,/ }; do
+            n=$((n + 1))
+            label=$(echo "$ref" | tr -c 'A-Za-z0-9\n' '-')
+            binaries+=(--gatewayd "$label=$PWD/../../compare-$n/target/release/gatewayd")
+          done
+          ../../.venv-e2e/bin/python startup_stress.py "${binaries[@]}" --hammer --configs minimal,http2 \
+            --cycles 1200 --parallel "$PARALLEL" --max-minutes 6
       - name: Backtraces of crashed processes
         if: failure()
         run: scripts/ci-cores.sh report "$RUNNER_TEMP/cores" "$PWD/target/release/gatewayd"
