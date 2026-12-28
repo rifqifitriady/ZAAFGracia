@@ -1,6 +1,6 @@
 # ZAAF Gracia — E5: OpenAPI draft import and request schema validation (M2-extension)
 
-Date: 2026-12-28 (revised). Status: **proposed, a draft for the owner to decide on.** Every recommendation below is a proposal until the owner approves it (§17 lists the questions). Nothing here is implemented. Statements about code refer to `main` at 6084442; statements about Pingora refer to the 0.9.1 sources (`pingora-core`, `pingora-proxy`). Statements about other libraries come from their public documentation and are listed in §16 as still to be verified before coding.
+Date: 2026-12-28 (revised). Status: **accepted by the owner on 2026-12-28; nothing is implemented yet.** The decisions are listed in §3 and §17. The ADR number is provisional until merge (§18). Statements about code refer to `main` at 6084442; statements about Pingora refer to the 0.9.1 sources (`pingora-core`, `pingora-proxy`). Statements about other libraries come from their public documentation and are listed in §16 as still to be verified before coding.
 Builds on: V1 (strict config, `gatewayd check`/`explain`), V2/V7 (runtime limits, access log, metrics), U2 (local console draft/validate/diff flow), E1 (request order, capability names, error shape), C2/C3 (managed capability gate). Sources: `docs/IMPLEMENTATION_PLAN.md` §8 E5, `docs/PRD.md` FR-39, FR-53, NFR-12, `docs/CAPABILITY_GAP_ANALYSIS.md` row S1/S2, `docs/TECHNICAL_DESIGN.md` (E5 paragraph), `docs/ACCEPTANCE_MATRIX.md` rows FR-39, FR-53, NFR-12, `docs/adr/DECISIONS.md`, `docs/OPERATIONS.md` (body limits, stream timeouts), `crates/gateway-config/src/{model,structure,compile,error,route,duplicate}.rs`, `crates/gateway-runtime/src/{proxy,limits,capability,snapshot}.rs`, `apps/gatewayd/src/{cli,check,explain,config_file,exit,serve}.rs`, `python/local-console/src/zaaf_console/{gatewayd,drafts,diff,api_console}.py`, `python/control-plane/src/gateway_control/validate.py`, `apps/web-console/src/schema/generated/`, the E1, E2 and E4 specs.
 Scope: five slices (§14). **E5a** the pinned subset and a pure schema library. **E5b1** configuration fields, checks and a refusal seam. **E5b2** request validation in the data plane. **E5c** the local importer (`gatewayd import openapi`). **E5d** the local console flow. **E5e** (optional) YAML input and a managed one-click import. OpenAPI export and client SDKs (FR-53, plan box E11) are out (§15).
 
@@ -23,7 +23,7 @@ Non-goals (statements about this spec, not promises for later):
 - No import of security schemes, servers (as backends) or webhooks. The operator chooses the backend.
 - No OpenAPI **export**, SDK generation or generator pipeline. That is E11 (FR-53). This spec only keeps its own subset documented so that E11 can reuse the wording.
 - No automatic deployment, auto-apply or write to the live configuration.
-- No bodies above 64 KiB in v1 (§8.1). Larger bodies need a change to the proxy engine and are an explicit owner decision (D12).
+- No bodies above 64 KiB in v1 (§8.1). Larger bodies need a change to the proxy engine and are a separate decision outside this milestone (D12).
 
 ## 2. What exists today
 
@@ -46,7 +46,7 @@ Non-goals (statements about this spec, not promises for later):
 | Dependencies: `serde_json`, `serde_path_to_error`; `regex` 1 only in `gateway-distribution`. No YAML parser, no JSON Schema library, no OpenAPI crate in `Cargo.lock`. | `Cargo.toml`, `crates/*/Cargo.toml` |
 | The response cache (E4) runs after `request_filter` and bypasses any request that has a body (`request_body`). It refuses plugins on cached routes. | E4 spec §4.2, §5, §7.1 |
 
-## 3. Decisions fixed by the plan, and decisions proposed here
+## 3. Decisions fixed by the plan, and decisions taken here
 
 Fixed by `docs/IMPLEMENTATION_PLAN.md` E5 and the PRD. They are not up for choice in this spec.
 
@@ -61,9 +61,9 @@ Fixed by `docs/IMPLEMENTATION_PLAN.md` E5 and the PRD. They are not up for choic
 | Each extension has resource limits, outage and freshness behaviour, isolation and its own performance profile before it is active. No benchmark number is inherited. | NFR-12 |
 | A new field arrives with schema, IR, capability, validator, serializer and tests. A document must never look protected by something the build does not run. | project rule, `capability.rs` |
 
-Proposed here. The ones with real alternatives have options in §4; each of those has a question in §17.
+Decided here. The ones with real alternatives have the options considered in §4.
 
-| Topic | Recommendation |
+| Topic | Decision |
 |---|---|
 | OpenAPI versions | 3.0.x and 3.1.x accepted; 2.0 and 3.2 rejected by name. Both accepted versions are normalised into one internal subset, "ZAAF request schema subset v1". |
 | Input format | JSON only in E5a to E5d. YAML is a separate optional slice (E5e). |
@@ -78,7 +78,7 @@ Proposed here. The ones with real alternatives have options in §4; each of thos
 | Errors | 422 for a schema violation, 400 for malformed input. First violation only. Pointers never contain client-chosen text. |
 | Validated route with no authentication and no rate limit | Warning at `check` (D13). |
 
-## 4. Open choices, options and recommendations
+## 4. Options considered and decisions
 
 ### D1. OpenAPI versions
 
@@ -88,7 +88,7 @@ Proposed here. The ones with real alternatives have options in §4; each of thos
 | B. **3.0.x and 3.1.x** | Both are rewritten into one internal subset (§5.2). The runtime sees one dialect. |
 | C. 3.1.x only | Clean, but rejects most files in use today. |
 
-**Recommendation: B.** Swagger 2.0 and OpenAPI 3.2 are rejected by name with `OPENAPI_VERSION_UNSUPPORTED`. The 3.2 text and its schema changes are read before it is considered (item L4). The ADR lists the accepted patch ranges.
+**Decision: B.** Swagger 2.0 and OpenAPI 3.2 are rejected by name with `OPENAPI_VERSION_UNSUPPORTED`. The 3.2 text and its schema changes are read before it is considered (item L4). The ADR lists the accepted patch ranges.
 
 ### D2. Input format: JSON, YAML
 
@@ -99,7 +99,7 @@ Most published specs are YAML, so JSON-only means users convert first.
 | A. **JSON only** (E5a to E5d), YAML later in E5e | No new parser. Duplicate keys are found with the code the project already has. The native config is JSON-only and the technical design says no silent YAML parser. |
 | B. YAML through a maintained library, with checks | Convenient. YAML has anchors and aliases (expansion attacks), merge keys, tags, implicit types and duplicate keys; each needs a rule and a test. The common Rust YAML crate for serde is archived, so the library is itself a decision. |
 
-**Recommendation: A, then B in E5e** with these rules: anchors, aliases, merge keys, custom tags and multi-document files are rejected; duplicate keys are rejected; scalars keep their JSON meaning; the same byte and depth caps apply before parsing.
+**Decision: A, then B in E5e** with these rules: anchors, aliases, merge keys, custom tags and multi-document files are rejected; duplicate keys are rejected; scalars keep their JSON meaning; the same byte and depth caps apply before parsing.
 
 ### D3. Keyword subset, `format` and annotations
 
@@ -109,7 +109,7 @@ Most published specs are YAML, so JSON-only means users convert first.
 | B. **Core plus `allOf`, `anyOf`, `oneOf`, `pattern`** (table in §5.2) | Covers most request bodies. Combinators multiply work, bounded by the step budget. |
 | C. B plus `uniqueItems`, `multipleOf`, enforced `format`, `not`, `if`/`then`/`else`, `patternProperties`, `dependentRequired` | Wider coverage. `uniqueItems` and `multipleOf` have cost and number-precision traps; the others need their own semantics and caps. |
 
-**Recommendation: B.** `format` is an annotation: it is not enforced and each distinct value is listed as `FORMAT_NOT_ENFORCED`. Enforcing a closed set, or rejecting every schema that uses `format`, were considered and are not recommended (the first needs exact definitions and vectors, the second rejects nearly everything). `discriminator`, `readOnly` and `writeOnly` are treated as annotations and reported (`ANNOTATION_NOT_ENFORCED`), because flagging them as unsupported would disable validation for most polymorphic requests. The alternative, "unsupported", is safer on paper and costs coverage.
+**Decision: B.** `format` is an annotation: it is not enforced and each distinct value is listed as `FORMAT_NOT_ENFORCED`. Enforcing a closed set, or rejecting every schema that uses `format`, were considered and were not chosen (the first needs exact definitions and vectors, the second rejects nearly everything). `discriminator`, `readOnly` and `writeOnly` are treated as annotations and reported (`ANNOTATION_NOT_ENFORCED`), because flagging them as unsupported would disable validation for most polymorphic requests. The alternative, "unsupported", is safer on paper and costs coverage.
 
 ### D4. `pattern`
 
@@ -117,9 +117,9 @@ Most published specs are YAML, so JSON-only means users convert first.
 |---|---|
 | A. Not in v1 | No regex risk. String schemas lose validation. |
 | B. **Linear-time engine (`regex` crate) with limits** | No catastrophic backtracking. Syntax differs from ECMA 262: no look-around or back-references (rejected at compile), and `\d`, `\w`, `\s`, `\b` are Unicode-aware, so the gateway can accept slightly more than ECMA would. The report warns about those classes. The backend stays the authority. |
-| C. Backtracking ECMA engine with a limit | Hostile patterns can still burn CPU, which the plan's "hostile regex" test box is meant to exclude. Not recommended. |
+| C. Backtracking ECMA engine with a limit | Hostile patterns can still burn CPU, which the plan's "hostile regex" test box is meant to exclude. Not chosen. |
 
-**Recommendation: B.** It is the last task of E5a and can be cut without touching the rest.
+**Decision: B.** It is the last task of E5a and can be cut without touching the rest.
 
 ### D5. Library or own validator
 
@@ -127,9 +127,9 @@ Most published specs are YAML, so JSON-only means users convert first.
 |---|---|
 | A. A JSON Schema library at runtime (the maintained `jsonschema` crate: HTTP and file resolving off, `offline`, `regex` engine) | Full coverage and a large test base. Its documentation shows no depth or time budget, so the time cap would be a watchdog we cannot interrupt. Larger dependency tree. Error text must be filtered. |
 | B. **Own bounded validator for the subset** (crate `gateway-schema`) | Deterministic cost: step and depth counters sit in the loop. Errors are a closed keyword set. Risk is our own bugs, reduced by a conformance corpus and a differential test against the library, **as a dev-dependency only**. |
-| C. Library in the importer, own validator at runtime | Two copies of the subset can drift. Not recommended. |
+| C. Library in the importer, own validator at runtime | Two copies of the subset can drift. Not chosen. |
 
-**Recommendation: B.**
+**Decision: B.**
 
 ### D6. Where import runs
 
@@ -140,7 +140,7 @@ Most published specs are YAML, so JSON-only means users convert first.
 | C. Importer in Python in the console | Quick, but a second copy of the subset. |
 | D. Importer endpoint in the control plane | One-click managed import, but hostile-file parsing in the long-running service that holds the fleet. |
 
-**Recommendation: A.** Managed users run the CLI and paste the result into the managed editor, which validates it like any draft. A one-click managed import is the optional part of E5e; it calls the same binary as a bounded child process from a separate worker.
+**Decision: A.** Managed users run the CLI and paste the result into the managed editor, which validates it like any draft. A one-click managed import is the optional part of E5e; it calls the same binary as a bounded child process from a separate worker.
 
 ### D7. Path templates (`/orders/{id}`)
 
@@ -152,7 +152,7 @@ A prefix route is wider than the operation. A `PathPrefix` value loses its trail
 | B. Import broad prefix routes by default with a warning | More complete first result. Surprising exposure. |
 | C. Add a template match type to routing | Complete. Own milestone: selection, precedence, explain, rewrite, console. |
 
-**Recommendation: A.** In both A and B a prefix with no literal segment, or shorter than 2 literal characters, is refused with `OPENAPI_PATH_TEMPLATE_TOO_BROAD`. Templated operations never get `request_validation`. C is recorded as a future item.
+**Decision: A.** In both A and B a prefix with no literal segment, or shorter than 2 literal characters, is refused with `OPENAPI_PATH_TEMPLATE_TOO_BROAD`. Templated operations never get `request_validation`. C is recorded as a future item.
 
 ### D8. Configuration shape (author decision)
 
@@ -164,7 +164,7 @@ The plan fixes "per route, compiled at prepare". The shape is a design choice.
 | B. A policy kind `request_schema` in `policy_ids` | Fits the policy list, but policies run before the body exists and "one policy per kind" does not fit. |
 | C. Inline schema in the route | Repeats big schemas, noisy diffs. |
 
-**Recommendation: A.**
+**Decision: A.**
 
 ### D9. Streaming behaviour
 
@@ -173,7 +173,7 @@ The plan fixes "per route, compiled at prepare". The shape is a design choice.
 | A. **Per route `on_stream: reject` (default) or `bypass` (explicit)** | Fail closed by default. The operator who needs a validated route that also serves an upgrade chooses knowingly. |
 | B. Default `bypass` | Never breaks a stream; a validated route silently skips some requests. |
 
-(Always bypassing without a setting is out: the plan requires an explicit choice.) **Recommendation: A.** Table in §8.4.
+(Always bypassing without a setting is out: the plan requires an explicit choice.) **Decision: A.** Table in §8.4.
 
 ### D10. Rejection status and detail (author decision)
 
@@ -183,7 +183,7 @@ The plan fixes "per route, compiled at prepare". The shape is a design choice.
 | B. 400 for everything | One code. Less diagnosis. |
 | C. 422 with a list of violations | Friendlier, more output per hostile body. Can be added later without breaking clients. |
 
-**Recommendation: A.** A valid body that hits the gateway's own step or time budget is not a client schema fault and is not worth a retry, so it is neither a 5xx nor a 413. It gets 422 with the distinct code `request_validation_budget`, and its own counter.
+**Decision: A.** A valid body that hits the gateway's own step or time budget is not a client schema fault and is not worth a retry, so it is neither a 5xx nor a 413. It gets 422 with the distinct code `request_validation_budget`, and its own counter.
 
 ### D11. Import merge mode
 
@@ -193,7 +193,7 @@ The plan fixes "per route, compiled at prepare". The shape is a design choice.
 | B. Replace routes that carry the same provenance | Needs a route-level provenance mark the route model does not have. A follow-up. |
 | C. Always replace | Dangerous. Rejected. |
 
-**Recommendation: A.**
+**Decision: A.**
 
 ### D12. Body cap (the proxy engine's replay buffer)
 
@@ -205,7 +205,7 @@ The plan fixes "per route, compiled at prepare". The shape is a design choice.
 | B. Patch or fork Pingora to raise the buffer limit | Larger bodies. Ongoing maintenance of a patched dependency; the buffer is a constant in two places (HTTP/1 and HTTP/2). Could be offered upstream as a configurable limit. |
 | C. Validate while streaming (head and early chunks already sent) | Breaks "nothing reaches the upstream before validation passes". Rejected. |
 
-**Recommendation: A.** B is a separate decision outside E5.
+**Decision: A.** B is a separate decision outside E5.
 
 ### D13. Validated routes with no authentication and no rate limit
 
@@ -215,9 +215,9 @@ A route without JWT or rate limit has nothing in front of body buffering.
 |---|---|
 | A. **Allow, with a `check` warning `VALIDATION_UNPROTECTED`** | Does not block public APIs. The per-route concurrency share (§6) limits the damage. |
 | B. Refuse (`check` error) | Safest. Blocks legitimate public endpoints. |
-| C. Allow silently | Not recommended. |
+| C. Allow silently | Not chosen. |
 
-**Recommendation: A.**
+**Decision: A.**
 
 ## 5. The pinned subset (content of the ADR)
 
@@ -415,7 +415,7 @@ Options for the mechanism:
 | 3. Hold chunks in `request_body_filter` | Rejected (fact 2). |
 | 4. Patch or fork Pingora to make the buffer limit larger | Larger bodies; ongoing maintenance of a patched engine (D12, option B). |
 
-**Decision (recommended):** route 1. The cap of every validated body is therefore 65,536 bytes (D12). A guard after the read checks `retry_buffer_truncated()` and answers 500 `internal_error` rather than ever forwarding without the body (a Pingora upgrade that changed the constant or behaviour fails loudly). A unit test reads a 65,537-byte body through the same mechanism and asserts the buffer is truncated.
+**Decision:** route 1. The cap of every validated body is therefore 65,536 bytes (D12). A guard after the read checks `retry_buffer_truncated()` and answers 500 `internal_error` rather than ever forwarding without the body (a Pingora upgrade that changed the constant or behaviour fails loudly). A unit test reads a 65,537-byte body through the same mechanism and asserts the buffer is truncated.
 
 Cost per held body: the gateway's own contiguous copy (needed to parse), Pingora's fixed buffer, and the clone that `get_retry_buffer()` makes when replaying. The gateway's copy is freed before the upstream is contacted, so at most **two** copies exist at once. `buffer_bytes` is charged **twice** the reserved length.
 
@@ -601,12 +601,12 @@ E5e   (optional) YAML input; managed one-click import                   after E5
 
 | Slice | Content | Gate |
 |---|---|---|
-| **E5a** | Owner accepts the ADR (§18). New crate `gateway-schema`: subset checker with caps, bounded validator, safe pointer, optional `pattern` (last task). Corpus and differential test. No config field and no runtime wiring. | Corpus, hostile-input tests, caps tests. |
+| **E5a** | The ADR (§18) is accepted. New crate `gateway-schema`: subset checker with caps, bounded validator, safe pointer, optional `pattern` (last task). Corpus and differential test. No config field and no runtime wiring. | Corpus, hostile-input tests, caps tests. |
 | **E5b1** | `spec.schemas`, `request_validation`, `limits.validation` in the JSON Schema file, model, structure, compile (calling `gateway-schema`, so `check` compiles regexes), TypeScript contract and generated validator. `check` warnings (`SCHEMA_UNREFERENCED`, `VALIDATION_UNPROTECTED`) through an extended warning channel. Prepare-time compile. Capability name `request_validation`, control-plane derivation, `fake_node` list. `unavailable_capabilities` refuses the fields (`CAPABILITY_UNAVAILABLE`) until E5b2. Testable without a socket. | Unit and config tests, contract parity, old-node refusal test. |
 | **E5b2** | **First step: the mechanism tests of §13 (P1 to P3).** Then the data-plane path (§8), the new response path, per-route share and global reservation, `Expect` handling, metrics, access log, `explain --body-file`, removal of the refusal, README and OPERATIONS. Plan box 3. | Streaming, memory, malformed, order, cache-composition and upstream-sees-nothing tests. |
 | **E5c** | `gatewayd import openapi`: reader, caps, rewrites, mapping, merge, report, `--document-out`, exit codes. Golden files. Plan box 2 (CLI part). Needs only the E5b1 config types. | Recursive and external ref tests, caps tests, golden files, no-network test. |
 | **E5d** | Local console endpoint and review UI. Audit entry. Diff reuse. Plan box 2 (console part). | Console API and browser tests; accessibility pass for the new panel (the manual NFR-11 check is separate). |
-| **E5e** | Only if the owner asks: YAML input (D2 rules) and the managed one-click import. | Its own short design note. |
+| **E5e** | Only on request: YAML input (D2 rules) and the managed one-click import. | Its own short design note. |
 
 U2 and V1 (done) are the plan's prerequisites. V2/V7 (done) cover enforcement. The importer is in the data-plane binary for packaging reasons only (D6); no code path from `serve` reaches it.
 
@@ -641,35 +641,35 @@ To verify before coding:
 | L4 | OpenAPI 3.0, 3.1 and 3.2 specification text: the exact patch ranges, `nullable`, exclusive bounds, `$ref` siblings and `jsonSchemaDialect` rules, and what 3.2 changes. | §5.1, D1. |
 | L5 | The existing duplicate-key scanner on a 2 MiB file and on request bodies (it is written for config). | Reuse. |
 
-## 17. Decisions for the owner
+## 17. Decisions taken
 
-The owner questions are written one by one, each standalone, with options and the recommendation first. They are:
+The owner accepted the decision of each option set in §4 and the points below on 2026-12-28.
 
-| Q | Question | Recommendation | Section |
-|---|---|---|---|
-| Q1 | Body cap above 64 KiB | Accept 64 KiB in v1 | D12, §8.1 |
-| Q2 | Templated operations | Skipped by default, opt-in broad routes | D7 |
-| Q3 | Validated route with no authentication or rate limit | Warn | D13 |
-| Q4 | JSON or YAML first | JSON first, YAML optional later | D2 |
-| Q5 | OpenAPI versions (and 3.2) | 3.0.x and 3.1.x; 2.0 and 3.2 rejected | D1 |
-| Q6 | Keyword subset width and `format` | Core plus combinators and `pattern`; `format` not enforced | D3 |
-| Q7 | `discriminator`, `readOnly`, `writeOnly` | Annotations, reported | D3 |
-| Q8 | `pattern` in v1 | Yes, linear engine | D4 |
-| Q9 | A third-party validation library at runtime | No; own validator | D5 |
-| Q10 | Where import runs | `gatewayd` subcommand and local console | D6 |
-| Q11 | Merge mode | Add-only | D11 |
-| Q12 | Stream default | Reject | D9 |
-| Q13 | Optional E5e and the E5b1/E5b2 split | Split accepted; E5e only on request | §14 |
+| Topic | Decision | Section |
+|---|---|---|
+| Body cap on a validated route | 64 KiB in v1 | D12, §8.1 |
+| Templated operations | Skipped by default; `--include-templated` adds broad prefix routes without validation | D7 |
+| Validated route with no authentication or rate limit | Allowed, with the `VALIDATION_UNPROTECTED` warning | D13 |
+| Input format | JSON first; YAML only in the optional E5e | D2 |
+| OpenAPI versions | 3.0.x and 3.1.x; 2.0 and 3.2 rejected by name | D1 |
+| Keyword subset and `format` | Core plus `allOf`, `anyOf`, `oneOf` and `pattern`; `format` reported, not enforced | D3 |
+| `discriminator`, `readOnly`, `writeOnly` | Annotations, reported | D3 |
+| `pattern` | Included, linear-time engine with the stated limits | D4 |
+| Validation library | Own bounded validator; a third-party library only in tests | D5 |
+| Where import runs | `gatewayd import openapi`, run by the local console; not in the control plane | D6 |
+| Re-import | Add-only | D11 |
+| Streams on a validated route | `reject` by default; `bypass` explicit per route | D9 |
+| Slices | E5a, E5b1, E5b2, E5c, E5d as in §14; E5e only on request | §14 |
 
-Config shape (D8), rejection status codes (D10), `explain --body-file` and the default numbers are author decisions stated in this spec, with their alternatives in §4, not owner questions.
+Config shape (D8), rejection status codes (D10), `explain --body-file` and the default numbers are stated in this spec with their alternatives in §4.
 
-## 18. Proposed ADR (also added to `docs/adr/DECISIONS.md` as a draft)
+## 18. ADR (also added to `docs/adr/DECISIONS.md`)
 
 The ADR number is **provisional until merge**: ADR-022 is taken by the response cache and the Kubernetes work is also in line for a number, so this one is written as ADR-024 and is renumbered at merge to the next free one.
 
-**ADR-024 — OpenAPI and JSON Schema subset for draft import and request validation (proposed)**
+**ADR-024 — OpenAPI and JSON Schema subset for draft import and request validation (accepted)**
 
-**Status:** proposed. Not accepted. Nothing is implemented. The owner accepts, changes or rejects each item.
+**Status:** accepted on 2026-12-28. Nothing is implemented yet.
 
 **Context:** E5 (FR-39) needs an importer that turns an OpenAPI file into a configuration draft, and an opt-in check of request bodies in the data plane. Both read input the project does not control. The plan requires the supported subset to be pinned by an ADR before any code, with unsupported input rejected or flagged.
 

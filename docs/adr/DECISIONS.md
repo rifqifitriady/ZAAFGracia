@@ -190,13 +190,13 @@ Baseline 10 Desember 2026; diperbarui 14 Desember 2026. F0/F1/V1 telah diuji lok
 
 **Consequences:** satu set node harus memasang plugin server dan plugin yang sama sebelum publish, atau canary berhenti; root `/run/gateway-plugin` ada hingga reboot walau unit plugin berhenti; operator menambah root pada bootstrap dan me-restart node; node tanpa plugin server tidak terpengaruh. **Status bukti:** tes Rust dan Python ada di suite yang dijalankan pada mesin pengembang dan di CI. `plugin-managed-smoke.sh` dan `plugin-smoke.sh` (langkah pada workflow Package, amd64 dan arm64), test batas credential Linux (workflow plugin-server) dan profil per arsitektur belum pernah dijalankan di Linux. Run CI pertama dari kedua workflow itu adalah run Linux pertama dan sekaligus bukti pertama; hasilnya, lulus maupun gagal, dicatat di `docs/evidence/python-plugin-c4d/` (folder yang belum ada). Run di VM lab tetap diperlukan untuk profil latensi dan skenario yang lebih panjang.
 
-## ADR-024 — subset OpenAPI dan JSON Schema untuk draft import dan validasi request (proposed)
+## ADR-024 — subset OpenAPI dan JSON Schema untuk draft import dan validasi request (accepted)
 
-**Status:** proposed (draf untuk keputusan pemilik; belum diterima, belum diimplementasikan). Nomor ADR ini **sementara** sampai merge: ADR-022 dipakai oleh cache respons dan pekerjaan Kubernetes juga mengantre nomor, jadi nomor ini diberi ulang ke nomor bebas berikutnya saat merge. Rancangan lengkap: `docs/design/specs/2026-12-28-openapi-e5-design.md`. Rekomendasi di bawah menjadi keputusan hanya setelah pemilik menyetujuinya; setiap butir dapat diubah.
+**Status:** accepted oleh pemilik pada 28 Desember 2026; belum diimplementasikan. Nomor ADR ini **sementara** sampai merge: ADR-022 dipakai oleh cache respons dan pekerjaan Kubernetes juga mengantre nomor, jadi nomor ini diberi ulang ke nomor bebas berikutnya saat merge. Rancangan lengkap: `docs/design/specs/2026-12-28-openapi-e5-design.md`.
 
 **Context:** E5 (FR-39) membutuhkan importer yang mengubah file OpenAPI menjadi draft konfigurasi, dan pemeriksaan body request yang opt-in di data plane. Keduanya membaca input yang tidak dikendalikan proyek. [IMPLEMENTATION_PLAN](../IMPLEMENTATION_PLAN.md) E5 mensyaratkan subset dipin lewat ADR sebelum implementasi, dengan input yang tidak didukung ditolak atau ditandai, tidak diinterpretasi diam-diam. Validasi domain tetap di backend.
 
-**Decision (rekomendasi):**
+**Decision:**
 
 1. Input: OpenAPI 3.0.x dan 3.1.x sebagai satu dokumen JSON UTF-8 paling besar 2 MiB, tanpa key ganda. Swagger 2.0 dan OpenAPI 3.2 ditolak dengan nama. Tanpa YAML pada E5a–E5d (YAML hanya sebagai slice opsional E5e dengan aturan anchor/alias/merge key/tag ditolak).
 2. Importer berjalan lokal sebagai `gatewayd import openapi` (dipakai local console sebagai proses anak, seperti `check`/`explain`). Tidak pernah mengikuti referensi di luar file, tidak memakai jaringan, dengan batas byte, depth, jumlah ref, node hasil ekspansi, waktu dan ukuran report. Hasilnya hanya draft yang digabung add-only ke draft saat ini, dengan provenance, report dan pemeriksaan compiler Rust. Tidak ada deploy otomatis. Contoh, default dan deskripsi tidak disalin. Path template (`/orders/{id}`) tidak diimpor kecuali diminta, karena rute prefix lebih lebar daripada operasinya; model routing tidak berubah.
