@@ -5,7 +5,7 @@ A managed node runs `gatewayd serve --managed BOOTSTRAP` and takes its routes an
 ## 1. Scope and prerequisites
 
 - **Control plane.** The Admin API (`gateway-control serve`) and the distributor (`gateway-control distributor`) of the same release, on PostgreSQL 17, with the schema at the latest migration (`gateway-control migrate --config FILE --check` exits 0).
-- **Two CAs.** One CA issues node certificates (the distributor's `client_ca_file`), another issues the distributor's server certificate (each node's `identity.ca_file`). A node certificate must never be usable as a server certificate for the distributor, and the reverse; separate CAs guarantee that while the code does not check extended key usage (review I3, deferred to E9).
+- **Two CAs.** One CA issues node certificates (the distributor's `client_ca_file`), another issues the distributor's server certificate (each node's `identity.ca_file`). A node certificate must never be usable as a server certificate for the distributor, and the reverse; separate CAs guarantee that while the code does not check extended key usage (deferred to E9).
 - **Node certificates of at most 30 days**, with exactly one URI SAN `zaaf://node/<node-id>` (`^[a-z0-9][a-z0-9-]{0,62}$`). There is no revocation list: deleting a registration closes the node's stream, and a stolen certificate works until it expires.
 - **Roles.** Registering a node needs a global admin; marking canaries, the set policy, rollback, forced promotion and `immediate` publishes need an admin of the set (rollback skips the canary, as `immediate` does); publish and halt need a publisher; draft edits need an editor; reads need a viewer, except the node-identity reads, which need an admin of the node's set.
 - The examples below use:
@@ -144,7 +144,7 @@ curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/publish" -H "If-Match: 
   curl -sS "${auth[@]}" -X POST "$API/deployment-sets/$SET/rollouts/$ROLLOUT/promote" -H "If-Match: \"$version\""
   ```
 
-  A halt whose node shows the target as its active revision with an `INTERNAL` NACK is a panic after the new configuration was published (review A21): check the node's journal for `managed_apply_panic`, then force-promote or roll back.
+  A halt whose node shows the target as its active revision with an `INTERNAL` NACK is a panic after the new configuration was published: check the node's journal for `managed_apply_panic`, then force-promote or roll back.
 - **`blocked`**: a cohort node NACKed `RESTART_REQUIRED` (a listener change). Restart the cohort nodes one at a time **with the control plane up**: each binds the new listeners and ACKs, and the rollout returns to `canary`. After promotion the other nodes NACK `RESTART_REQUIRED` in turn; restart them one at a time.
 
 ## 6. Roll back

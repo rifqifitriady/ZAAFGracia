@@ -97,7 +97,7 @@ def _if_match(request: Request) -> int:
 
 async def _replay_or_claim(svc: Any, operation_id: str, kind: str) -> dict[str, Any] | None:
     """§1: a stored outcome is answered as is (200), by the route that ran it (another kind of operation with
-    that id is 409 `operation_conflict`, Task 4 review M4). §2: the same operation still in flight is 409.
+    that id is 409 `operation_conflict`). §2: the same operation still in flight is 409.
 
     Otherwise the operation is claimed (in flight from here, before re-auth, `gatewayd check` and the reload),
     and the caller must release it in `finally`. A request refused later is released and not stored."""
@@ -108,7 +108,7 @@ async def _replay_or_claim(svc: Any, operation_id: str, kind: str) -> dict[str, 
         if not applier.claim(operation_id):
             raise Problem(409, "apply_in_progress", "This operation is still running.", errors=[])
         # The same operation may have finished while the lookup above ran in the threadpool: answer its outcome
-        # before any If-Match check, so a replay never answers 412 (U3a final review I3, contract §8).
+        # before any If-Match check, so a replay never answers 412 (contract §8).
         stored = applier.result(operation_id)
         if stored is None:
             return None
@@ -222,7 +222,7 @@ async def apply_result(request: Request, operation_id: str) -> dict[str, Any]:
     if (stored := applier.result(operation_id)) is not None:
         return stored
     if not applier.busy():
-        await applier.reconcile()  # settles a deferred interrupted operation once the evidence is there (M3)
+        await applier.reconcile()  # settles a deferred interrupted operation once the evidence is there
     if applier.in_flight(operation_id):
         raise Problem(409, "apply_in_progress", "This operation is still running.", errors=[])
     stored = await run_in_threadpool(applier.stored_outcome, operation_id)

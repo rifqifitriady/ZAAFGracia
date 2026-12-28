@@ -388,7 +388,7 @@ class TrafficCollector:
             target = self._retarget()
         except TrafficUnavailable:
             # No address to read is not an attempt. `summary` says why from the address itself, so this
-            # reason is not stored: it would outlive the address coming back (U3c I4).
+            # reason is not stored: it would outlive the address coming back.
             return
         try:
             await self._scrape_unguarded(target)

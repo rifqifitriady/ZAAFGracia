@@ -141,7 +141,7 @@ class _TempMetadata:
 
 
 def test_temp_metadata_is_set_before_the_one_fsync(tmp_path: Path, monkeypatch) -> None:
-    """Review N4: mode and group are copied first, then one fsync covers data and metadata, then the dir."""
+    """Mode and group are copied first, then one fsync covers data and metadata, then the dir."""
     f = live(tmp_path)
     old = f.read()
     recorder = _TempMetadata(monkeypatch)
@@ -152,7 +152,7 @@ def test_temp_metadata_is_set_before_the_one_fsync(tmp_path: Path, monkeypatch) 
 
 
 def test_a_failed_fchown_leaves_the_old_file_and_no_temp(tmp_path: Path, monkeypatch) -> None:
-    """Review N4: the temp file is removed when copying the group fails."""
+    """The temp file is removed when copying the group fails."""
     f = live(tmp_path)
     old = f.read()
     recorder = _TempMetadata(monkeypatch, fail_fchown=True)
@@ -189,7 +189,7 @@ def test_applied_state_round_trips_and_fails_closed(tmp_path: Path) -> None:
     assert error.value.code == "applied_state_invalid"
 
 
-# --- review fixes (I1-I4 and minors) ---------------------------------------------------------
+# --- hardening of the file writes ---------------------------------------------------------
 
 
 def test_clock_stepping_backwards_never_prunes_the_new_revision(tmp_path: Path) -> None:
@@ -205,7 +205,7 @@ def test_clock_stepping_backwards_never_prunes_the_new_revision(tmp_path: Path) 
 
 
 def test_prune_never_deletes_the_given_id_even_when_it_sorts_last(tmp_path: Path) -> None:
-    """U3 fixes 1-2 review N3: the revision must be one `list()` accepts, or the guard is never exercised."""
+    """The revision must be one `list()` accepts, or the guard is never exercised."""
     history = History(tmp_path / "state")
     for i in range(25):
         history.save(f'{{"n":{i}}}\n'.encode(), now_ms=1_000_000 + i)
@@ -223,7 +223,7 @@ def _fill(history: History, count: int) -> list[str]:
 
 
 def test_prune_never_deletes_the_revision_applied_json_names(tmp_path: Path) -> None:
-    """Task 4 review I3: `applied.json.history_id` must always exist."""
+    """`applied.json.history_id` must always exist."""
     state = tmp_path / "state"
     history = History(state)
     ids = _fill(history, 20)
@@ -236,7 +236,7 @@ def test_prune_never_deletes_the_revision_applied_json_names(tmp_path: Path) -> 
 
 
 def test_save_never_prunes_the_revisions_it_is_asked_to_protect(tmp_path: Path) -> None:
-    """Task 4 review I3: the revision an `inconsistent` result names (the previous one) survives the save."""
+    """The revision an `inconsistent` result names (the previous one) survives the save."""
     history = History(tmp_path / "state")
     ids = _fill(history, 20)
     history.save(b'{"new":true}\n', now_ms=3_000_000, protect={ids[0], None})
@@ -297,7 +297,7 @@ def test_stale_history_temp_files_are_removed_at_start(tmp_path: Path) -> None:
 
 
 def test_a_fresh_temp_file_is_left_to_the_save_that_owns_it(tmp_path: Path) -> None:
-    """Review N5: a second History on the same dir must not delete a temp file mid-save."""
+    """A second History on the same dir must not delete a temp file mid-save."""
     history = History(tmp_path / "state")
     fresh = history._dir / ".0000000001000-aaaaaaaaaaaa.feedface.tmp"
     fresh.write_bytes(b"{")
@@ -306,7 +306,7 @@ def test_a_fresh_temp_file_is_left_to_the_save_that_owns_it(tmp_path: Path) -> N
 
 
 def test_a_fifo_in_the_history_dir_never_blocks(tmp_path: Path) -> None:
-    """Review N2: History.load opens with O_NONBLOCK and requires a regular file."""
+    """History.load opens with O_NONBLOCK and requires a regular file."""
     import threading
 
     history = History(tmp_path / "state")

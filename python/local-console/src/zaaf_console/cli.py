@@ -151,7 +151,7 @@ def serve(argv: list[str]) -> int:
     except OSError as error:
         _error(f"cannot use state directory {args.state_dir}: {error.strerror}")
         return EXIT_IO
-    except ValueError:  # a backstop: a damaged state file must never end in a traceback (U3a final review I1)
+    except ValueError:  # a backstop: a damaged state file must never end in a traceback
         _error(f"a file in the state directory could not be read: check the files in {args.state_dir}")
         return EXIT_IO
     mode = f", apply via {args.admin_socket}" if args.admin_socket else ""

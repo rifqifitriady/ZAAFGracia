@@ -13,7 +13,7 @@ Readers (`records`, `verify`, `query`, `find_outcome`) copy the kept files under
 `append` and parse outside it, so a concurrent append or rotation (FastAPI runs sync routes in a thread
 pool) never shows them a half-written line or a file twice.
 
-A damaged line never takes the console down (U3a final review I1). `append` writes the whole line or
+A damaged line never takes the console down. `append` writes the whole line or
 cuts the file back to its old size and raises. A partial last line left by a crash is dropped when the log
 is opened (or kept, when only its newline was lost). The readers skip any line that is not a record and
 log it once; `verify()` is the integrity check and fails on it, `damaged_lines()` counts them.
