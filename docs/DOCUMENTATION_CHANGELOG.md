@@ -1,5 +1,9 @@
 # Changelog dokumentasi
 
+## CI: pemindaian image gateway mingguan — 28 Desember 2026
+
+- Workflow `Package` kini juga berjalan setiap Senin pukul 04:37 UTC (sama seperti pemindaian image controller), sehingga temuan baru pada base image atau paket yang terkunci muncul tanpa perubahan kode. Runbook rilis diselaraskan.
+
 ## E2b1 — identity JWT dan otorisasi — 28 Desember 2026
 
 - Policy `jwt` mendapat blok `identity`, `allow_any_authenticated` dan `forward_credential`; policy baru `authorization` (`require` dan `deny`, 403 `forbidden`); kunci rate limit `consumer`; header `x-zaaf-auth*` dari klien selalu dibuang dan `identity.forward` mengisinya dari identity yang sudah diverifikasi. Console menampilkan policy `authorization` hanya-baca dan menjaga blok `identity`, `allow_any_authenticated` dan `forward_credential` tetap utuh saat policy `jwt` diedit.
@@ -10,6 +14,7 @@
 - `examples/standalone/gateway-demo.json` kini menghasilkan 11 peringatan `AUTHORIZATION_NOT_BOUND` pada `gatewayd check` (valid, exit code 0); penjelasannya ada di README contoh standalone.
 - Digabung dengan cache respons (E4a): daftar `CAPABILITIES` berisi 22 nama (23 pada node managed, dengan `secret_bundle`); control plane meminta `response_cache`, `jwt_identity` dan `authorization` hanya bila dokumen memakainya. Request dengan identity JWT selalu membawa `Authorization`, sehingga selalu melewati cache dan tidak disimpan di dalamnya. `examples/standalone/gateway-demo.json` memuat 31 policy (dua `authorization`, dua `response_cache`). Vektor kapabilitas bersama mendapat tiga kasus `response_cache`. Catatan rilis v0.3.0 digabung menjadi satu berkas draf.
 - Diselaraskan: OPERATIONS (bagian "Identity and authorization (E2b1)", kolom log, metrik), README, ACCEPTANCE_MATRIX (FR-33), IMPLEMENTATION_PLAN dan README contoh standalone.
+
 
 ## Rancangan E5 — 28 Desember 2026
 
