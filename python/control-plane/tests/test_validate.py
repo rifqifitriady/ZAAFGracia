@@ -359,7 +359,7 @@ def test_at_most_four_checks_run_and_the_fifth_is_busy(
     assert max(int(p.read_text()) for p in probe.glob("max-*")) <= 4
 
 
-# --- review I1: gatewayd output that PostgreSQL cannot store ------------------------------------
+# --- gatewayd output that PostgreSQL cannot store ------------------------------------
 
 
 def test_gatewayd_output_with_a_nul_is_stored_with_the_character_replaced(
@@ -408,7 +408,7 @@ def test_a_version_with_control_characters_is_refused(tmp_path: Path, printed: s
     assert error.value.kind == "failed"
 
 
-# --- review M1: slots, outdated drafts, one transaction -----------------------------------------
+# --- slots, outdated drafts, one transaction -----------------------------------------
 
 BY_INPUT = """
 config = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--config="))
@@ -518,7 +518,7 @@ def test_the_validation_row_and_its_audit_row_commit_together(
     ]
 
 
-# --- review M2: one If-Match reader ---------------------------------------------------------------
+# --- one If-Match reader ---------------------------------------------------------------
 
 
 def test_repeated_if_match_headers_on_validate_are_a_list(setup: tuple[TestClient, str, dict[str, str]]) -> None:

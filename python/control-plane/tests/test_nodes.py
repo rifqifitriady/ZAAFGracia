@@ -63,7 +63,7 @@ def test_a_global_admin_registers_and_a_set_admin_reads_updates_and_deletes_a_no
 def test_a_set_admin_cannot_register_a_node_even_in_its_own_set(
     client: TestClient, database: str, payments: str, admin: dict[str, str], token_for: Headers
 ) -> None:
-    """Owner decision OD1 (security review M3): node ids are one global namespace, so a set admin who
+    """Owner decision OD1: node ids are one global namespace, so a set admin who
     could register any id could claim another team's node and receive its traffic."""
     pam = token_for("pam", "pay-admins")
     orders = create_set(client, admin, "orders")
@@ -156,7 +156,7 @@ BIGINT_MAX = 2**63 - 1
 
 
 def test_a_node_reported_epoch_cannot_exhaust_the_set_epoch(database: str, payments: str) -> None:
-    """Security review M1, at the database level: a compromised node reports epoch 2^63-2 in Hello.
+    """At the database level: a compromised node reports epoch 2^63-2 in Hello.
     Before the bound, the first fence set the epoch to 2^63-1 and every later one failed with
     `bigint out of range`; the only-increase trigger then blocked any repair."""
     from uuid import UUID

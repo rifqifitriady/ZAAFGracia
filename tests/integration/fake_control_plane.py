@@ -16,8 +16,8 @@ import threading
 from collections.abc import Iterable
 
 import grpc
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
-from gateway_control.proto.gateway.control.v1 import control_pb2_grpc as rpc
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.proto.gateway.control.v1 import control_pb2_grpc as rpc
 
 from pki import Issued, TestCa
 

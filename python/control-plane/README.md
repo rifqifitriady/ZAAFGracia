@@ -15,14 +15,23 @@ coalesce into the newest); see [Distributor (C2)](#distributor-c2). Every publis
 
 ## Install
 
-Python 3.12 or newer. Every dependency is pinned with hashes in `requirements.lock`.
+Python 3.12 or newer. Every third-party dependency is pinned with hashes in `requirements.lock`. The
+control plane imports the distributor core, the sibling package `python/distributor-core`
+(`gateway_distributor`), which the Kubernetes controller will share; install it after the lock file, also
+without dependencies (its pins are the same as this package's, and a test keeps them equal).
 
 ```sh
 cd python/control-plane
 python3 -m venv .venv
 .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements.lock
 .venv/bin/python -m pip install --no-deps --no-build-isolation -e .
+.venv/bin/python -m pip install --no-deps --no-build-isolation -e ../distributor-core
 ```
+
+A checkout that is updated with `git pull` alone, without that last command, cannot import the core:
+importing `gateway_control` raises a `ModuleNotFoundError` whose message names the command, and the
+`gateway-control` command prints that message as one line and exits 4. An environment installed before
+K1a runs the `-e .` line once more, so that its `gateway-control` command is the new one.
 
 ## Configuration
 
@@ -105,6 +114,7 @@ the database is unreachable within 10 s. Exit codes, the same for both commands:
 | 1 | `migrate --check` found pending migrations; nothing was changed. |
 | 2 | Invalid arguments, or a config file that cannot be read, is not JSON, has an unknown key or a bad value, or whose `database.dsn_file` is not a connection string libpq can parse. The message names the key, never the value. |
 | 3 | The database is unreachable within 10 s (`database_unavailable`), any other database error such as a failed statement or a missing privilege (`database_error`, with the error class and SQLSTATE but never the server's message), a migration file changed after it was applied (`migration_checksum_mismatch`), the database has a migration this release does not ship (`migration_unknown`), or `serve` found the schema not current (`schema_outdated`). |
+| 4 | The distributor core package is not installed: the command prints one line that names the install command and does nothing else. |
 
 `serve` also reads `gatewayd --version` and opens the database pool at startup; if either fails,
 the process stops during startup instead of serving. Logs are JSON lines on stderr; the access log is
@@ -294,6 +304,7 @@ installation. Exit codes:
 | 0 | Stopped by SIGTERM or SIGINT. |
 | 2 | An invalid config file, no `distributor` section, or a distributor file that is unusable (unreadable, a key file whose mode is not 0600 or 0400, a certificate and key that do not match, a CA file that is not PEM). |
 | 3 | The database is unreachable within 10 s or fails during startup, the schema is behind, or the listen or health address cannot be bound. |
+| 4 | The distributor core package is not installed: the command prints one line that names the install command and does nothing else. |
 
 The example listens on every interface (`0.0.0.0:8471`), which nodes on other hosts need. Before
 you do that, restrict the port as described under [Exposing the distributor](#exposing-the-distributor).
@@ -679,8 +690,10 @@ The test session starts a throwaway cluster with `initdb` and `pg_ctl` on a priv
 set `GATEWAY_CONTROL_TEST_DSN` (a superuser DSN; CI does this). `ZAAF_GATEWAYD` overrides the path
 of `target/release/gatewayd`.
 
-Generated gRPC code lives in `src/gateway_control/proto/` and is checked in; after a change to
-`contracts/proto`, run `scripts/gen_proto.sh` (CI fails when it drifts). The managed-mode
+Generated gRPC code lives in `python/distributor-core/src/gateway_distributor/proto/`, the only
+copy in the repository, and is checked in; after a change to `contracts/proto`, run
+`../distributor-core/scripts/gen_proto.sh .venv/bin/python` (CI fails when it drifts). The core's own
+tests run with `cd ../distributor-core && ../control-plane/.venv/bin/python -m pytest -q`. The managed-mode
 end-to-end tests run a real `gatewayd --managed`, `gateway-control serve` and `distributor`:
 
 ```sh

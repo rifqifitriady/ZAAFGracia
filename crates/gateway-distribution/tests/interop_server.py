@@ -6,7 +6,7 @@ DIRECTORY, starts `ConfigurationService.Connect` on 127.0.0.1:0 and prints one J
 port. Messages are raw protobuf bytes, so no generated code is needed: every received message is
 reported on stdout as hex and answered with ControlMessage{heartbeat{sequence: n}}.
 
-`keepalive` adds the distributor's keepalive options (`gateway_control/distributor/server.py`) with
+`keepalive` adds the distributor's keepalive options (`gateway_distributor/server.py`) with
 a 200 ms PING interval and a 1 s timeout, so a node that does not answer PINGs is cut within about
 a second, and a server that took the node's PINGs as abuse would send GOAWAY `too_many_pings`.
 """

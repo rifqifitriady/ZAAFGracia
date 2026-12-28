@@ -229,7 +229,7 @@ def create_named(client: TestClient, admin: dict[str, str], name: str) -> str:
     return client.post("/api/v1/deployment-sets", json={"name": name}, headers=admin).json()["id"]
 
 
-# --- control characters in free text (review I1) -------------------------------------------------
+# --- control characters in free text -------------------------------------------------------
 
 BAD_TEXT = ["a\x00b", "a\x1fb", "a\x7fb", "a\nb", "\x00"]
 
@@ -277,7 +277,7 @@ def test_a_denied_attempt_is_audited_even_when_its_details_cannot_be_stored(
     assert [(r[0], r[3], r[4]) for r in audit_rows(database, "role_assignment.delete")] == [("eve", "denied", {"problem_code": "forbidden"})]
 
 
-# --- review M1 and M2 ----------------------------------------------------------------------------
+# --- audit of a failed set creation, concurrent first grants ------------------------------------
 
 
 def test_a_failure_after_the_insert_still_audits_set_creation(
@@ -315,7 +315,7 @@ def test_concurrent_first_grants_record_one_new_grant(make_app: Callable[..., An
     assert len(details) == 12 and sum("previous_role" not in d for d in details) == 1
 
 
-# --- review M3: authorization edges ---------------------------------------------------------------
+# --- authorization edges ---------------------------------------------------------------------------
 
 
 def test_a_role_on_one_set_gives_nothing_on_another(client: TestClient, token_for: Callable[..., dict[str, str]]) -> None:

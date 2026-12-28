@@ -8,9 +8,9 @@ stream already sent or holds is dropped, so a repeated fan-out never resends a s
 exception is owner decision D3: a snapshot NACKed only for temporary reasons is sent again on the
 same stream with a doubling backoff, driven by the same loop (no task, no sleep in the handler).
 
-C3 (§9): a stream is offered its own node's desired snapshot from the set's plan (`SetPlan.desired`),
+A stream is offered its own node's desired snapshot from the set's view (`SetView.desired`, C3 §9),
 not the set's newest revision; a node with none (outside the cohort of a first canary) is offered
-nothing.
+nothing. The core knows nothing of rollouts: the view decides.
 
 The constants are module attributes read at use time, so tests can shorten them.
 """
@@ -25,12 +25,11 @@ from uuid import UUID
 
 import grpc
 
-from gateway_control import plan
-from gateway_control.distributor import PAYLOAD_FORMAT
-from gateway_control.distributor.identity import PeerIdentity
-from gateway_control.distributor.plan_cache import SetPlan, SetSnapshot
-from gateway_control.problems import storable_text
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor import PAYLOAD_FORMAT
+from gateway_distributor.codes import TEMPORARY_NACK_CODES
+from gateway_distributor.identity import PeerIdentity
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.snapshot import SetSnapshot, SetView
 
 HELLO_TIMEOUT_SECONDS = 10.0
 HEARTBEAT_SECONDS = 10.0
@@ -45,7 +44,6 @@ WRITE_TIMEOUT_SECONDS = 30.0
 CLOSE_TIMEOUT_SECONDS = 1.0
 # Counted against live stream handlers, including superseded ones that have not ended yet.
 MAX_STREAMS = 1000
-MAX_ERRORS = 200
 # Owner decision D3: a snapshot NACKed only for temporary reasons is sent again on the same stream
 # after 1 s, then 2 s, 4 s ... at most 60 s; an ACK, a newer revision and a new stream restart at 1 s.
 # The codes are gatewayd's managed apply outcomes `Busy`, `Timeout` and `NotReady`
@@ -53,8 +51,6 @@ MAX_ERRORS = 200
 # `INTERNAL` and `SHUTTING_DOWN` included.
 RETRY_FIRST_SECONDS = 1.0
 RETRY_MAX_SECONDS = 60.0
-# The same set decides "do not halt" in `plan.classify`, so there is one definition.
-TEMPORARY_NACK_CODES = plan.TEMPORARY_CODES
 
 
 class Close(Exception):
@@ -78,7 +74,7 @@ def revision_of(revision: pb.Revision | None, set_id: UUID) -> tuple[int | None,
     """(epoch, generation, sha) of a node-reported revision; Nones when unset, malformed, or not a
     revision of `set_id` (its `snapshot_id` must start with `<set_id>/`). A node moved to another set
     still reports the old set's revision until it restarts; that revision must neither raise this
-    set's fence (`reported_epoch`) nor show as its active one (review MF1)."""
+    set's fence (`reported_epoch`) nor show as its active one."""
     if revision is None or not revision.snapshot_id.startswith(f"{set_id}/"):
         return (None, None, None)
     epoch = parse_epoch(revision.epoch)
@@ -100,15 +96,6 @@ def missing_for(snapshot: SetSnapshot, hello: pb.Hello) -> list[str]:
 def is_temporary(result: pb.ApplyResult) -> bool:
     """A NACK whose every error code is temporary (and that has at least one): worth sending again."""
     return result.status != pb.APPLY_STATUS_ACK and bool(result.errors) and all(e.code in TEMPORARY_NACK_CODES for e in result.errors)
-
-
-def errors_of(result: pb.ApplyResult) -> list[dict[str, str]]:
-    """The NACK errors as stored in `node_status.last_errors`: at most `MAX_ERRORS`, each field cut
-    to the spec's length, characters PostgreSQL cannot store (NUL, other controls) replaced."""
-    return [
-        {"code": storable_text(e.code[:64]), "pointer": storable_text(e.pointer[:512]), "message": storable_text(e.message[:512])}
-        for e in list(result.errors)[:MAX_ERRORS]
-    ]
 
 
 @dataclass(eq=False)
@@ -148,7 +135,7 @@ class Session:
 
     def retract(self, current: SetSnapshot | None) -> None:
         """A pass replaced or dropped the set's cached plan; `current` is this node's desired snapshot
-        now. A pending retry of any other revision is cancelled (review N1): after a restore, the lost
+        now. A pending retry of any other revision is cancelled: after a restore, the lost
         revision is never sent again. A newer `current` reaches the stream as an offer."""
         if self.retry is not None and (current is None or self.retry.key != current.key):
             self.reset_retry()
@@ -179,7 +166,7 @@ class Session:
     def supersede(self) -> None:
         """A newer stream of the node was accepted. The handler task is cancelled directly, not only
         sent a close event: a handler stuck in a write to a peer that stopped reading never reads its
-        events (owner decision OD2, security review M4). It still ends the RPC `ABORTED superseded`.
+        events (owner decision OD2). It still ends the RPC `ABORTED superseded`.
         A handler that is already ending is left to finish."""
         if self.closing is None:
             self.closing = Close(grpc.StatusCode.ABORTED, "superseded")
@@ -205,15 +192,15 @@ class SessionRegistry:
         if self.by_node.get(session.node_id) is session:
             del self.by_node[session.node_id]
 
-    def offer(self, plan: SetPlan) -> None:
+    def offer(self, view: SetView) -> None:
         """Each stream of the set gets its node's desired snapshot; a node with none gets nothing."""
         for session in list(self.by_node.values()):
-            if session.set_id == plan.set_id:
-                desired = plan.desired(session.node_id)
+            if session.set_id == view.set_id:
+                desired = view.desired(session.node_id)
                 if desired is not None:
                     session.offer(desired)
 
-    def retract(self, set_id: UUID, current: SetPlan | None) -> None:
+    def retract(self, set_id: UUID, current: SetView | None) -> None:
         for session in list(self.by_node.values()):
             if session.set_id == set_id:
                 session.retract(current.desired(session.node_id) if current is not None else None)

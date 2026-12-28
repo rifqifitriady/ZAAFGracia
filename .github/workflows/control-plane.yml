@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "python/control-plane/**"
+      - "python/distributor-core/**"
       - "apps/gatewayd/**"
       - "crates/**"
       - "tools/proto-gen/**"
@@ -22,6 +23,7 @@ on:
   pull_request:
     paths:
       - "python/control-plane/**"
+      - "python/distributor-core/**"
       - "apps/gatewayd/**"
       - "crates/**"
       - "tools/proto-gen/**"
@@ -102,18 +104,23 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements.lock
           .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+          # The distributor core is a sibling package: its third-party pins are the ones just installed from the lock.
+          .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e ../distributor-core
       - name: Generated Python proto code is current
-        working-directory: python/control-plane
+        working-directory: python/distributor-core
         run: |
-          scripts/gen_proto.sh .venv/bin/python
-          git diff --exit-code -- src/gateway_control/proto
+          scripts/gen_proto.sh ../control-plane/.venv/bin/python
+          git diff --exit-code -- src/gateway_distributor/proto
           # `git diff` ignores untracked files: a regeneration that adds a file must fail too.
-          drift="$(git status --porcelain --untracked-files=all -- src/gateway_control/proto)"
+          drift="$(git status --porcelain --untracked-files=all -- src/gateway_distributor/proto)"
           if [ -n "$drift" ]; then
             echo "$drift"
-            echo "::error::src/gateway_control/proto differs from a fresh regeneration"
+            echo "::error::src/gateway_distributor/proto differs from a fresh regeneration"
             exit 1
           fi
+      - name: Distributor core tests (no database, no gatewayd)
+        working-directory: python/distributor-core
+        run: ../control-plane/.venv/bin/python -m pytest -q
       - name: Tests (PostgreSQL 17, real gatewayd)
         working-directory: python/control-plane
         env:

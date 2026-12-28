@@ -79,6 +79,7 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements.lock
           .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+          .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e ../distributor-core
           .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r ../../tests/integration/requirements.lock
       - name: 30-minute control-plane outage
         env:

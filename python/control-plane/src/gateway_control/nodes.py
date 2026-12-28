@@ -121,7 +121,7 @@ async def create_identity(request: Request, caller: Caller = Depends(current_cal
     services = get_services(request)
     body = await read_json(request, CreateIdentityBody)
     deployment_set = await load_set(request, body.set_id)
-    # Global admins only (owner decision OD1, security review M3): node ids are one namespace across
+    # Global admins only (owner decision OD1): node ids are one namespace across
     # sets, so binding one to a set decides which set's config that node runs, another team's node
     # included. Set admins keep GET, PUT and DELETE inside their own set.
     role = caller.global_role()
