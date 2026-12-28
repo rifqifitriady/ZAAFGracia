@@ -153,7 +153,7 @@ pub(crate) fn prepare_routes(
     prepare_routes_in(runtime_for(store_config), config, previous)
 }
 
-fn prepare_routes_in(
+pub(crate) fn prepare_routes_in(
     runtime: &'static CacheRuntime,
     config: &CompiledConfig,
     previous: Option<&[Option<RouteCache>]>,

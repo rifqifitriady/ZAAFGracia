@@ -517,19 +517,29 @@ impl ProxyHttp for GatewayProxy {
         let Some(index) = ctx.route_index else {
             return Ok(());
         };
-        let snapshot = Arc::clone(&ctx.snapshot);
-        let Some(cache) = snapshot.cache(index) else {
+        // The snapshot and the cache state are different fields of the
+        // context, so no clone of the snapshot is needed.
+        let Some(cache) = ctx.snapshot.cache(index) else {
+            return Ok(());
+        };
+        let Some(runtime) = crate::cache::route::runtime() else {
             return Ok(());
         };
         let target = ctx.rewrite.as_ref().map(|r| r.effective.target());
-        let host = ctx.rewrite.as_ref().and_then(|r| r.effective.host.clone());
+        let host = ctx
+            .rewrite
+            .as_ref()
+            .and_then(|r| r.effective.host.as_deref());
         cache_hooks::enable(
+            runtime,
             session,
-            &snapshot.config().routes[index],
+            &ctx.snapshot.config().routes[index],
             cache,
             ctx.stream,
-            target.as_deref(),
-            host.as_deref(),
+            cache_hooks::Effective {
+                target: target.as_deref(),
+                host,
+            },
             &mut ctx.cache,
         );
         Ok(())
@@ -540,10 +550,12 @@ impl ProxyHttp for GatewayProxy {
         _session: &Session,
         ctx: &mut RequestCtx,
     ) -> Result<pingora::cache::CacheKey> {
-        let snapshot = Arc::clone(&ctx.snapshot);
-        match ctx.route_index.and_then(|i| snapshot.cache(i)) {
-            Some(cache) => cache_hooks::cache_key(cache, &mut ctx.cache),
-            None => Error::e_explain(ErrorType::InternalError, "cache key without a cached route"),
+        let cache = ctx.route_index.and_then(|i| ctx.snapshot.cache(i));
+        match (cache, crate::cache::route::runtime()) {
+            (Some(cache), Some(runtime)) => {
+                cache_hooks::cache_key(runtime.store, cache, &mut ctx.cache)
+            }
+            _ => Error::e_explain(ErrorType::InternalError, "cache key without a cached route"),
         }
     }
 
@@ -568,8 +580,7 @@ impl ProxyHttp for GatewayProxy {
         resp: &ResponseHeader,
         ctx: &mut RequestCtx,
     ) -> Result<pingora::cache::RespCacheable> {
-        let snapshot = Arc::clone(&ctx.snapshot);
-        match ctx.route_index.and_then(|i| snapshot.cache(i)) {
+        match ctx.route_index.and_then(|i| ctx.snapshot.cache(i)) {
             Some(cache) => cache_hooks::response_filter(
                 session,
                 resp,
@@ -577,8 +588,9 @@ impl ProxyHttp for GatewayProxy {
                 &mut ctx.cache,
                 SystemTime::now(),
             ),
+            // Pingora feeds this to `disable`, which refuses `NeverEnabled`.
             None => Ok(pingora::cache::RespCacheable::Uncacheable(
-                pingora::cache::NoCacheReason::NeverEnabled,
+                pingora::cache::NoCacheReason::StorageError,
             )),
         }
     }
@@ -634,12 +646,13 @@ impl ProxyHttp for GatewayProxy {
 
     async fn response_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         response: &mut ResponseHeader,
         ctx: &mut RequestCtx,
     ) -> Result<()> {
         // Last moment a deadline can still become a 504 for the client.
         ctx.deadline.check()?;
+        cache_hooks::note_response(session, response, &mut ctx.cache);
         if let Some(state) = &ctx.cors {
             state.apply(response)?;
         }

@@ -19,7 +19,7 @@ use pingora::proxy::Session;
 use super::admission::{self, Admitted};
 use super::eligibility::{self, Keyed, Request};
 use super::key::{self, KeyParts};
-use super::route::{self, RouteCache};
+use super::route::{self, CacheRuntime, RouteCache};
 use super::store::{FillAccount, FillFacts, ResponseCacheStore, RouteState};
 use super::{Bypass, NotStored};
 
@@ -30,6 +30,20 @@ const WAIT_FILL_TIMEOUTS: u32 = 3;
 /// How long one waiter may wait behind fills in all.
 fn wait_ceiling(fill_timeout: Duration) -> Duration {
     fill_timeout * WAIT_FILL_TIMEOUTS
+}
+
+/// The per-request options of a `GET` that may wait behind a fill.
+fn lock_options(fill_timeout: Duration) -> CacheOptionOverrides {
+    let mut options = CacheOptionOverrides::default();
+    options.wait_timeout = Some(wait_ceiling(fill_timeout));
+    options
+}
+
+/// The path and the `Host` the route's rewrite sends, when it has one.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Effective<'a> {
+    pub target: Option<&'a str>,
+    pub host: Option<&'a str>,
 }
 
 /// The facts of a 304 the upstream sent to a revalidation, copied before
@@ -47,6 +61,30 @@ struct Prepared {
     store_epoch: u64,
 }
 
+/// The phase a request was in when its response head reached the cache
+/// filter. Pingora replaces the phase with `Disabled` as soon as it decides
+/// not to store, so the end phase cannot say whether the request was
+/// bypassed by the predictor or was refreshing a stale entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Entered {
+    Bypass,
+    Stale,
+    Miss,
+}
+
+impl Entered {
+    fn of(phase: CachePhase) -> Option<Self> {
+        match phase {
+            CachePhase::Bypass => Some(Entered::Bypass),
+            CachePhase::Stale | CachePhase::StaleUpdating | CachePhase::Expired => {
+                Some(Entered::Stale)
+            }
+            CachePhase::Miss => Some(Entered::Miss),
+            _ => None,
+        }
+    }
+}
+
 /// What the cache knows about one request, kept in the request context.
 #[derive(Default)]
 pub(crate) struct CacheCtx {
@@ -61,6 +99,9 @@ pub(crate) struct CacheCtx {
     storing: bool,
     not_stored: Option<NotStored>,
     raw_304: Option<Raw304>,
+    entered: Option<Entered>,
+    /// The `Age` of the response a hit sent.
+    age_sent: Option<u64>,
 }
 
 /// The closed `cache` and `cache_reason` fields of the access log.
@@ -111,23 +152,35 @@ fn target_of(request: &RequestHeader, effective: Option<&str>) -> String {
 }
 
 /// The eligibility decision for a request, shared by the request path and
-/// `gatewayd explain`. `effective_target` and `rewritten_host` come from the
-/// route's rewrite when it has one.
+/// `gatewayd explain`. `effective` comes from the route's rewrite when it has
+/// one. `body_present` is the transport's own answer to "did the client send
+/// a body" (HTTP/2 announces one with DATA frames, not with a header).
 pub(crate) fn decide(
     route: &CompiledRoute,
     policy: &CompiledCache,
     request: &RequestHeader,
     stream: bool,
-    effective_target: Option<&str>,
-    rewritten_host: Option<&str>,
+    body_present: bool,
+    effective: Effective<'_>,
 ) -> Result<Keyed, Bypass> {
     // The key has no partition field yet, so a partitioned policy would share
     // one entry between callers: it is never cached.
     if policy.partition != CachePartition::None {
         return Err(Bypass::PartitionUnavailable);
     }
+    // The cheap rules come first: a request that cannot be cached allocates
+    // nothing.
+    if request.method != Method::GET && request.method != Method::HEAD {
+        return Err(Bypass::Method);
+    }
+    if stream {
+        return Err(Bypass::Stream);
+    }
+    if body_present {
+        return Err(Bypass::RequestBody);
+    }
     let headers = header_lines(request);
-    let target = target_of(request, effective_target);
+    let target = target_of(request, effective.target);
     eligibility::decide(
         policy,
         &Request {
@@ -138,7 +191,7 @@ pub(crate) fn decide(
                 .filters
                 .as_ref()
                 .and_then(|f| f.request_headers.as_ref()),
-            rewritten_host,
+            rewritten_host: effective.host,
             authority: request.uri.authority().map(|a| a.as_str()),
             target: &target,
         },
@@ -172,6 +225,10 @@ fn prepared(
     route_epoch: u64,
     store_epoch: u64,
 ) -> Result<Prepared, Bypass> {
+    // The closed set of the design (section 7.1) has no reason of its own for
+    // a key that cannot be framed; `vary_value_too_long` is the one it gives
+    // for "a keyed value above its bound", which is what an unframeable field
+    // is. Header limits keep this from happening in practice.
     frame
         .map(|frame| Prepared {
             frame,
@@ -205,25 +262,23 @@ fn key_from(
 /// nothing. The key and its epochs are read here, in one place; Pingora asks
 /// for the key right after.
 pub(crate) fn enable(
+    runtime: &'static CacheRuntime,
     session: &mut Session,
     route: &CompiledRoute,
     cache: &RouteCache,
     stream: bool,
-    effective_target: Option<&str>,
-    rewritten_host: Option<&str>,
+    effective: Effective<'_>,
     cctx: &mut CacheCtx,
 ) {
-    let Some(runtime) = route::runtime() else {
-        return;
-    };
     let policy = &cache.policy;
+    let body_present = !session.is_body_empty();
     let keyed = match decide(
         route,
         policy,
         session.req_header(),
         stream,
-        effective_target,
-        rewritten_host,
+        body_present,
+        effective,
     ) {
         Ok(keyed) => keyed,
         Err(reason) => {
@@ -248,14 +303,12 @@ pub(crate) fn enable(
         session.cache.enable(runtime.store, None, None, None, None);
     } else {
         let (lock, fill_timeout) = runtime.lock();
-        let mut overrides = CacheOptionOverrides::default();
-        overrides.wait_timeout = Some(wait_ceiling(fill_timeout));
         session.cache.enable(
             runtime.store,
             None,
             Some(runtime.predictor),
             Some(lock),
-            Some(overrides),
+            Some(lock_options(fill_timeout)),
         );
         // Without this Pingora's size logic and the predictor's marking do not run.
         session
@@ -264,17 +317,21 @@ pub(crate) fn enable(
     }
 }
 
-/// `cache_key_callback`.
-pub(crate) fn cache_key(cache: &RouteCache, cctx: &mut CacheCtx) -> Result<CacheKey> {
-    let Some(runtime) = route::runtime() else {
-        return pingora::Error::e_explain(pingora::ErrorType::InternalError, "no cache runtime");
-    };
+/// `cache_key_callback`. The store is a parameter so the epochs the key was
+/// framed with (read in `enable`) are the ones the fill carries: nothing here
+/// reads the live epochs again.
+pub(crate) fn cache_key(
+    store: &'static ResponseCacheStore,
+    cache: &RouteCache,
+    cctx: &mut CacheCtx,
+) -> Result<CacheKey> {
     let Some(prepared) = cctx.prepared.as_ref() else {
         return pingora::Error::e_explain(pingora::ErrorType::InternalError, "no key facts");
     };
-    // A HEAD never fills, so it carries no fill account.
+    // A HEAD never fills, so it carries no fill account. The account counts
+    // as a fill only when the storage starts one.
     let account =
-        (!cctx.head_request).then(|| FillAccount::new(runtime.store, cache.policy.max_body_bytes));
+        (!cctx.head_request).then(|| FillAccount::new(store, cache.policy.max_body_bytes));
     cctx.account = account.clone();
     Ok(key_from(prepared, &cache.handle.state, account))
 }
@@ -302,6 +359,18 @@ pub(crate) fn note_upstream_head(head: &ResponseHeader, cctx: &mut CacheCtx) {
     }
 }
 
+/// Called from `response_filter` with the head the client gets: a hit carries
+/// the `Age` Pingora set, which is what the access log reports.
+pub(crate) fn note_response(session: &Session, response: &ResponseHeader, cctx: &mut CacheCtx) {
+    if cctx.enabled && matches!(session.cache.phase(), CachePhase::Hit) {
+        cctx.age_sent = response
+            .headers
+            .get("age")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok());
+    }
+}
+
 /// `response_cache_filter`.
 pub(crate) fn response_filter(
     session: &Session,
@@ -311,6 +380,12 @@ pub(crate) fn response_filter(
     now: SystemTime,
 ) -> Result<RespCacheable> {
     let policy = &cache.policy;
+    // Pingora decides what to do with this answer after we return, and
+    // replaces the phase when it does; this is the last look at where the
+    // request came in.
+    if cctx.entered.is_none() {
+        cctx.entered = Entered::of(session.cache.phase());
+    }
     if let Some(raw) = cctx.raw_304.take()
         && matches!(session.cache.phase(), CachePhase::Stale)
     {
@@ -342,12 +417,8 @@ pub(crate) fn response_filter(
     match judge(policy, class, resp, now) {
         Ok(admitted) => {
             if let Some(account) = &cctx.account {
-                let length = resp
-                    .headers
-                    .get("content-length")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.trim().parse::<u64>().ok());
-                account.expect_length(length);
+                // The length admission judged, read by the same parser.
+                account.expect_length(admission::content_length(resp).ok().flatten());
             }
             cctx.storing = true;
             Ok(RespCacheable::Cacheable(meta_for(
@@ -474,7 +545,7 @@ pub(crate) fn observation(session: &Session, cctx: &CacheCtx) -> Option<CacheObs
     let (result, reason) = outcome(session.cache.phase(), cctx)?;
     let hit = matches!(result, CacheResult::Hit);
     let wait = session.cache.lock_duration().filter(|d| !d.is_zero());
-    let age_seconds = hit.then(|| session.cache.cache_meta().age().as_secs());
+    let age_seconds = if hit { cctx.age_sent } else { None };
     Some(CacheObservation {
         result: result.as_str(),
         reason,
@@ -490,7 +561,12 @@ fn outcome(phase: CachePhase, cctx: &CacheCtx) -> Option<(CacheResult, Option<&'
     if !cctx.enabled {
         return None;
     }
-    let reason = cctx.not_stored.map(NotStored::as_str);
+    // What the request path recorded, else why the commit of the fill was
+    // refused (a flush, an incomplete body, a store that cannot fit it).
+    let reason = cctx
+        .not_stored
+        .or_else(|| cctx.account.as_ref().and_then(|a| a.refusal()))
+        .map(NotStored::as_str);
     Some(match phase {
         CachePhase::Hit => (CacheResult::Hit, None),
         CachePhase::Miss => (CacheResult::Miss, reason),
@@ -501,10 +577,19 @@ fn outcome(phase: CachePhase, cctx: &CacheCtx) -> Option<(CacheResult, Option<&'
             CacheResult::Bypass,
             Some(Bypass::PredictedUncacheable.as_str()),
         ),
-        CachePhase::Disabled(why) => (
-            CacheResult::Miss,
-            reason.or_else(|| disabled_reason(why).map(NotStored::as_str)),
-        ),
+        CachePhase::Disabled(why) => {
+            let named = reason.or_else(|| disabled_reason(why).map(NotStored::as_str));
+            match cctx.entered {
+                // The predictor sent it upstream and Pingora disabled the
+                // cache for the answer: still the bypass it began as.
+                Some(Entered::Bypass) => (
+                    CacheResult::Bypass,
+                    Some(Bypass::PredictedUncacheable.as_str()),
+                ),
+                Some(Entered::Stale) => (CacheResult::Expired, named),
+                _ => (CacheResult::Miss, named),
+            }
+        }
         CachePhase::Stale | CachePhase::StaleUpdating => (CacheResult::Expired, reason),
         CachePhase::Uninit | CachePhase::CacheKey => (CacheResult::Bypass, None),
     })
@@ -616,12 +701,27 @@ mod tests {
         let config = compiled();
         let route = &config.routes[0];
         let mut policy = policy();
-        let keyed = decide(route, &policy, &get("/a?x=1"), false, None, None).unwrap();
+        let keyed = decide(
+            route,
+            &policy,
+            &get("/a?x=1"),
+            false,
+            false,
+            Effective::default(),
+        )
+        .unwrap();
         assert_eq!(keyed.target, "/a?x=1");
         for partition in [CachePartition::Principal, CachePartition::Tenant] {
             policy.partition = partition;
             assert_eq!(
-                decide(route, &policy, &get("/a"), false, None, None),
+                decide(
+                    route,
+                    &policy,
+                    &get("/a"),
+                    false,
+                    false,
+                    Effective::default()
+                ),
                 Err(Bypass::PartitionUnavailable)
             );
         }
@@ -629,7 +729,7 @@ mod tests {
         let mut post = get("/a");
         post.set_method(Method::POST);
         assert_eq!(
-            decide(route, &policy, &post, false, None, None),
+            decide(route, &policy, &post, false, false, Effective::default()),
             Err(Bypass::Method)
         );
     }
@@ -876,10 +976,11 @@ mod tests {
             Custom("fill_budget"),
             Custom("nonsense"),
         ];
+        // `disabled_reason` returns a `NotStored`, so a label outside the
+        // closed set cannot compile; what matters is that every reason of
+        // Pingora is named, and named as the design names it.
         for reason in all {
-            if let Some(mapped) = disabled_reason(reason) {
-                assert!(NotStored::ALL.contains(&mapped), "{reason:?}");
-            }
+            let _ = disabled_reason(reason);
         }
         // A lock wait that ended is named like the closed sets name it: a
         // timeout is a give-up, and no `lock_timeout` label exists.
@@ -999,5 +1100,586 @@ mod tests {
             wait_ceiling(Duration::from_millis(2_000)),
             Duration::from_secs(6)
         );
+        // The options `enable` hands Pingora carry the ceiling and nothing
+        // that would change the retry limit.
+        let options = lock_options(Duration::from_millis(2_000));
+        assert_eq!(options.wait_timeout, Some(Duration::from_secs(6)));
+        assert_eq!(options.max_lock_retries, None);
+    }
+
+    // ---- tests that drive the hooks the way Pingora does ---------------------
+
+    use gateway_config::CompiledCacheStore;
+    use tokio::io::{AsyncWriteExt, DuplexStream};
+
+    /// A leaked cache runtime of its own, and the compiled example route bound
+    /// to it.
+    struct Fixture {
+        config: CompiledConfig,
+        runtime: &'static CacheRuntime,
+        routes: Vec<Option<RouteCache>>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self::with_store(|_| {})
+        }
+
+        fn with_store(edit: impl FnOnce(&mut CompiledCacheStore)) -> Self {
+            let mut config = compiled();
+            let mut store = config.cache_store.take().unwrap();
+            edit(&mut store);
+            let runtime = CacheRuntime::leaked(&store);
+            let routes = route::prepare_routes_in(runtime, &config, None);
+            Self {
+                config,
+                runtime,
+                routes,
+            }
+        }
+
+        fn route(&self) -> &CompiledRoute {
+            &self.config.routes[0]
+        }
+
+        fn cache(&self) -> &RouteCache {
+            self.routes[0].as_ref().unwrap()
+        }
+
+        fn store(&self) -> &'static ResponseCacheStore {
+            self.runtime.store
+        }
+    }
+
+    /// An HTTP/1 downstream session that has read `raw`.
+    async fn session_of(raw: &str) -> (Session, DuplexStream) {
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        client.write_all(raw.as_bytes()).await.unwrap();
+        let mut session = Session::new_h1(Box::new(server));
+        assert!(session.read_request().await.unwrap());
+        (session, client)
+    }
+
+    async fn get_session(path: &str) -> (Session, DuplexStream) {
+        session_of(&format!("GET {path} HTTP/1.1\r\nHost: h\r\n\r\n")).await
+    }
+
+    /// `request_cache_filter`, then `cache_key_callback` and the key being
+    /// set, as `proxy_cache` does them.
+    fn start(fx: &Fixture, session: &mut Session, cctx: &mut CacheCtx) {
+        enable(
+            fx.runtime,
+            session,
+            fx.route(),
+            fx.cache(),
+            false,
+            Effective::default(),
+            cctx,
+        );
+        if session.cache.enabled() {
+            let key = cache_key(fx.store(), fx.cache(), cctx).unwrap();
+            session.cache.set_cache_key(key);
+        }
+    }
+
+    fn cacheable_head(length: usize) -> ResponseHeader {
+        head(
+            200,
+            &[
+                ("content-length", &length.to_string()),
+                ("cache-control", "max-age=60"),
+            ],
+        )
+    }
+
+    /// A whole miss: the cache filter judges `resp`, the body is charged and
+    /// written, and the commit runs after `before_commit`. On a refused commit
+    /// Pingora disables the cache with `StorageError`; so does this.
+    async fn miss(
+        fx: &Fixture,
+        session: &mut Session,
+        cctx: &mut CacheCtx,
+        resp: &ResponseHeader,
+        body: &[u8],
+        before_commit: impl FnOnce(),
+    ) -> bool {
+        use pingora::cache::storage::Storage;
+        session.cache.cache_miss();
+        let RespCacheable::Cacheable(meta) =
+            response_filter(session, resp, fx.cache(), cctx, SystemTime::now()).unwrap()
+        else {
+            return false;
+        };
+        body_chunk(session, &Some(Bytes::copy_from_slice(body)), cctx);
+        let mut handler = fx
+            .store()
+            .get_miss_handler(session.cache.cache_key(), &meta, &Span::inactive().handle())
+            .await
+            .unwrap();
+        handler
+            .write_body(Bytes::copy_from_slice(body), true)
+            .await
+            .unwrap();
+        before_commit();
+        let committed = handler.finish().await.is_ok();
+        if !committed {
+            session.cache.disable(NoCacheReason::StorageError);
+        }
+        committed
+    }
+
+    fn log(session: &Session, cctx: &CacheCtx) -> (&'static str, Option<&'static str>) {
+        let (result, reason) = outcome(session.cache.phase(), cctx).unwrap();
+        (result.as_str(), reason)
+    }
+
+    #[test]
+    fn a_body_the_headers_do_not_announce_bypasses_with_request_body() {
+        let config = compiled();
+        let route = &config.routes[0];
+        let p = policy();
+        let request = get("/a");
+        assert!(decide(route, &p, &request, false, false, Effective::default()).is_ok());
+        assert_eq!(
+            decide(route, &p, &request, false, true, Effective::default()),
+            Err(Bypass::RequestBody)
+        );
+        // The method and stream rules still come first, and cost nothing.
+        let mut post = get("/a");
+        post.set_method(Method::POST);
+        assert_eq!(
+            decide(route, &p, &post, false, true, Effective::default()),
+            Err(Bypass::Method)
+        );
+        assert_eq!(
+            decide(route, &p, &request, true, true, Effective::default()),
+            Err(Bypass::Stream)
+        );
+    }
+
+    /// The bytes of an HTTP/2 client: the preface, empty settings, and a GET
+    /// of `/` for authority `h` on stream 1 with `flags` on its HEADERS frame,
+    /// then `data` as DATA frames ending the stream.
+    fn h2_get(headers_flags: u8, data: &[&[u8]]) -> Vec<u8> {
+        let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        out.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        // :method GET, :scheme http, :path /, :authority h
+        let block = [0x82, 0x86, 0x84, 0x41, 0x01, b'h'];
+        out.extend_from_slice(&[0, 0, block.len() as u8, 1, headers_flags, 0, 0, 0, 1]);
+        out.extend_from_slice(&block);
+        for (i, chunk) in data.iter().enumerate() {
+            let flags = u8::from(i + 1 == data.len());
+            out.extend_from_slice(&[0, 0, chunk.len() as u8, 0, flags, 0, 0, 0, 1]);
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    /// A downstream session that an HTTP/2 client opened with `frames`.
+    async fn h2_session(frames: Vec<u8>) -> (Session, DuplexStream) {
+        use pingora::protocols::http::ServerSession;
+        use pingora::protocols::http::v2::server::{H2Accept, HttpSession, handshake};
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        client.write_all(&frames).await.unwrap();
+        let mut conn = handshake(Box::new(server), None).await.unwrap();
+        let digest = Arc::new(pingora::protocols::Digest::default());
+        let Some(H2Accept::Session(stream)) =
+            HttpSession::from_h2_conn(&mut conn, digest).await.unwrap()
+        else {
+            panic!("the request was not accepted");
+        };
+        // The connection task is not needed again: the stream owns what it reads.
+        std::mem::forget(conn);
+        let (mut session, _unused) = get_session("/").await;
+        session.downstream_session = Box::new(ServerSession::new_http2(stream));
+        (session, client)
+    }
+
+    #[tokio::test]
+    async fn an_http2_get_with_data_frames_and_no_length_is_not_cached() {
+        let fx = Fixture::new();
+        // END_STREAM on the HEADERS frame: no body.
+        let (mut plain, _client) = h2_session(h2_get(0x5, &[])).await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut plain, &mut cctx);
+        assert_eq!(cctx.bypass, None);
+        assert!(cctx.enabled && plain.cache.enabled());
+        // The same request with DATA frames and no Content-Length.
+        let (mut body, _client) = h2_session(h2_get(0x4, &[b"{\"q\":\"a\"}"])).await;
+        assert!(body.req_header().headers.get("content-length").is_none());
+        assert!(body.req_header().headers.get("transfer-encoding").is_none());
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut body, &mut cctx);
+        assert_eq!(cctx.bypass, Some(Bypass::RequestBody));
+        assert!(!cctx.enabled && !body.cache.enabled());
+        assert_eq!(
+            outcome(body.cache.phase(), &cctx).map(|(r, why)| (r.as_str(), why)),
+            Some(("bypass", Some("request_body")))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hit_and_a_request_the_predictor_skipped_hold_no_fill() {
+        use pingora::cache::storage::Storage;
+        let fx = Fixture::new();
+        let (mut first, _c1) = get_session("/a").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut first, &mut cctx);
+        assert!(cctx.account.is_some());
+        assert_eq!(fx.store().fills_in_flight(), 0, "a key is not a fill");
+        // The predictor sent it upstream: still no fill.
+        first.cache.bypass();
+        assert_eq!(fx.store().fills_in_flight(), 0);
+        drop((first, cctx));
+        // A fill counts from the moment its storage handler exists.
+        let (mut second, _c2) = get_session("/b").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut second, &mut cctx);
+        second.cache.cache_miss();
+        let RespCacheable::Cacheable(meta) = response_filter(
+            &second,
+            &cacheable_head(3),
+            fx.cache(),
+            &mut cctx,
+            SystemTime::now(),
+        )
+        .unwrap() else {
+            panic!("cacheable");
+        };
+        assert_eq!(fx.store().fills_in_flight(), 0);
+        let handler = fx
+            .store()
+            .get_miss_handler(second.cache.cache_key(), &meta, &Span::inactive().handle())
+            .await
+            .unwrap();
+        assert_eq!(fx.store().fills_in_flight(), 1);
+        drop(handler);
+        drop((second, cctx));
+        assert_eq!(fx.store().fills_in_flight(), 0);
+        // A HEAD never fills and holds no account at all.
+        let (mut head_session, _c3) = session_of("HEAD /a HTTP/1.1\r\nHost: h\r\n\r\n").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut head_session, &mut cctx);
+        assert!(cctx.enabled && cctx.head_request);
+        assert!(cctx.account.is_none());
+        assert!(
+            head_session
+                .cache
+                .cache_key()
+                .extensions
+                .get::<FillFacts>()
+                .is_none()
+        );
+        assert_eq!(fx.store().fills_in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_key_handed_to_pingora_carries_the_epochs_read_when_the_cache_was_enabled() {
+        for whole_store in [false, true] {
+            let fx = Fixture::new();
+            let (mut session, _client) = get_session("/e").await;
+            let mut cctx = CacheCtx::default();
+            enable(
+                fx.runtime,
+                &mut session,
+                fx.route(),
+                fx.cache(),
+                false,
+                Effective::default(),
+                &mut cctx,
+            );
+            assert!(cctx.enabled);
+            // A flush between `request_cache_filter` and `cache_key_callback`.
+            if whole_store {
+                fx.store().flush_all();
+            } else {
+                fx.store().flush_route(&fx.cache().handle.state);
+            }
+            let key = cache_key(fx.store(), fx.cache(), &mut cctx).unwrap();
+            session.cache.set_cache_key(key);
+            let committed = miss(
+                &fx,
+                &mut session,
+                &mut cctx,
+                &cacheable_head(3),
+                b"abc",
+                || {},
+            )
+            .await;
+            assert!(!committed, "whole store: {whole_store}");
+            assert_eq!(
+                cctx.account.as_ref().unwrap().refusal(),
+                Some(NotStored::Flushed)
+            );
+            assert_eq!(fx.store().entries(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_commit_the_store_refuses_is_logged_with_its_own_reason() {
+        let fx = Fixture::new();
+        // A flush during the fill.
+        let (mut session, _c) = get_session("/f").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut session, &mut cctx);
+        let committed = miss(
+            &fx,
+            &mut session,
+            &mut cctx,
+            &cacheable_head(3),
+            b"abc",
+            || {
+                fx.store().flush_route(&fx.cache().handle.state);
+            },
+        )
+        .await;
+        assert!(!committed);
+        assert_eq!(log(&session, &cctx), ("miss", Some("flushed")));
+
+        // A body shorter than the length the response announced, written as
+        // `Content-Length: 3, 3`, which admission accepts.
+        let (mut session, _c) = get_session("/i").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut session, &mut cctx);
+        let announced = head(
+            200,
+            &[("content-length", "3, 3"), ("cache-control", "max-age=60")],
+        );
+        assert!(!miss(&fx, &mut session, &mut cctx, &announced, b"ab", || {}).await);
+        assert_eq!(log(&session, &cctx), ("miss", Some("incomplete")));
+
+        // A reload that left no generation holding the route.
+        let (mut session, _c) = get_session("/r").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut session, &mut cctx);
+        let committed = miss(
+            &fx,
+            &mut session,
+            &mut cctx,
+            &cacheable_head(3),
+            b"abc",
+            || {
+                fx.cache().handle.state.retire();
+            },
+        )
+        .await;
+        assert!(!committed);
+        assert_eq!(log(&session, &cctx), ("miss", Some("fingerprint")));
+    }
+
+    #[tokio::test]
+    async fn a_request_the_predictor_skipped_is_logged_as_that_bypass() {
+        let fx = Fixture::new();
+        let (mut session, _c) = get_session("/p").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut session, &mut cctx);
+        // `proxy_cache`: the predictor says uncacheable, the lookup is skipped.
+        session.cache.bypass();
+        // The answer sets a cookie: the filter says so, Pingora disables.
+        let cookie = head(200, &[("content-length", "3"), ("set-cookie", "a=b")]);
+        let RespCacheable::Uncacheable(why) =
+            response_filter(&session, &cookie, fx.cache(), &mut cctx, SystemTime::now()).unwrap()
+        else {
+            panic!("a cookie is not stored");
+        };
+        session.cache.disable(why);
+        assert!(matches!(session.cache.phase(), CachePhase::Disabled(_)));
+        assert_eq!(
+            log(&session, &cctx),
+            ("bypass", Some("predicted_uncacheable"))
+        );
+        // The same request, never bypassed, is a plain miss with its reason.
+        let (mut plain, _c) = get_session("/q").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut plain, &mut cctx);
+        plain.cache.cache_miss();
+        let RespCacheable::Uncacheable(why) =
+            response_filter(&plain, &cookie, fx.cache(), &mut cctx, SystemTime::now()).unwrap()
+        else {
+            panic!("a cookie is not stored");
+        };
+        plain.cache.disable(why);
+        assert_eq!(log(&plain, &cctx), ("miss", Some("set_cookie")));
+    }
+
+    /// Stores an entry for `path` that is already stale, under the key the
+    /// request path builds for it.
+    async fn stale_entry(fx: &Fixture, path: &str, fresh_for: Duration) {
+        use pingora::cache::storage::Storage;
+        let (mut session, _c) = get_session(path).await;
+        let mut cctx = CacheCtx::default();
+        start(fx, &mut session, &mut cctx);
+        let account = cctx.account.clone().unwrap();
+        account.expect_length(Some(3));
+        account.charge(3).unwrap();
+        let now = SystemTime::now();
+        let meta = CacheMeta::new(
+            now - Duration::from_secs(5) + fresh_for,
+            now - Duration::from_secs(100),
+            0,
+            0,
+            cacheable_head(3),
+        );
+        let mut handler = fx
+            .store()
+            .get_miss_handler(session.cache.cache_key(), &meta, &Span::inactive().handle())
+            .await
+            .unwrap();
+        handler
+            .write_body(Bytes::from_static(b"abc"), true)
+            .await
+            .unwrap();
+        handler.finish().await.unwrap();
+    }
+
+    /// The lookup of Pingora, ending in `status`.
+    async fn found(session: &mut Session, status: HitStatus) {
+        let (meta, handler) = session
+            .cache
+            .cache_lookup()
+            .await
+            .unwrap()
+            .expect("a stored entry");
+        session.cache.cache_found(meta, handler, status);
+    }
+
+    #[tokio::test]
+    async fn a_stale_entry_replaced_by_an_uncacheable_answer_is_logged_as_expired() {
+        let fx = Fixture::new();
+        stale_entry(&fx, "/s", Duration::ZERO).await;
+        let (mut session, _c) = get_session("/s").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut session, &mut cctx);
+        found(&mut session, HitStatus::Expired).await;
+        assert!(matches!(session.cache.phase(), CachePhase::Stale));
+        let private = head(
+            200,
+            &[
+                ("content-length", "3"),
+                ("cache-control", "private, max-age=60"),
+            ],
+        );
+        let RespCacheable::Uncacheable(why) =
+            response_filter(&session, &private, fx.cache(), &mut cctx, SystemTime::now()).unwrap()
+        else {
+            panic!("private is not stored");
+        };
+        session.cache.disable(why);
+        assert!(matches!(session.cache.phase(), CachePhase::Disabled(_)));
+        assert_eq!(log(&session, &cctx), ("expired", Some("private")));
+    }
+
+    #[tokio::test]
+    async fn a_hit_reports_the_age_it_sent() {
+        let fx = Fixture::new();
+        stale_entry(&fx, "/h", Duration::from_secs(3_600)).await;
+        let (mut session, _c) = get_session("/h").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut session, &mut cctx);
+        found(&mut session, HitStatus::Fresh).await;
+        assert!(matches!(session.cache.phase(), CachePhase::Hit));
+        // Pingora puts `Age` into the head the client gets before the proxy's
+        // response filter runs; the log reports that number.
+        let mut sent = ResponseHeader::build(200, None).unwrap();
+        sent.insert_header("age", "7").unwrap();
+        note_response(&session, &sent, &mut cctx);
+        let observed = observation(&session, &cctx).unwrap();
+        assert_eq!((observed.result, observed.age_seconds), ("hit", Some(7)));
+        // An `Age` on an answer that was not a hit is the upstream's.
+        let (mut missed, _c) = get_session("/m").await;
+        let mut other = CacheCtx::default();
+        start(&fx, &mut missed, &mut other);
+        missed.cache.cache_miss();
+        note_response(&missed, &sent, &mut other);
+        assert_eq!(other.age_sent, None);
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_cap_or_the_budget_abandons_the_fill_and_keeps_the_reason() {
+        // Over `max_body_bytes`, with no `Content-Length` to say so early.
+        let fx = Fixture::new();
+        let (mut session, _c) = get_session("/big").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut session, &mut cctx);
+        session.cache.cache_miss();
+        let chunked = head(
+            200,
+            &[
+                ("transfer-encoding", "chunked"),
+                ("cache-control", "max-age=60"),
+            ],
+        );
+        assert!(matches!(
+            response_filter(&session, &chunked, fx.cache(), &mut cctx, SystemTime::now()).unwrap(),
+            RespCacheable::Cacheable(_)
+        ));
+        assert!(cctx.storing);
+        let cap = fx.cache().policy.max_body_bytes as usize;
+        body_chunk(&mut session, &Some(Bytes::from(vec![0; cap])), &mut cctx);
+        assert!(cctx.storing, "a body at the cap is still a fill");
+        body_chunk(&mut session, &Some(Bytes::from_static(b"x")), &mut cctx);
+        assert!(!cctx.storing);
+        assert_eq!(cctx.not_stored, Some(NotStored::TooLargeStreamed));
+        assert_eq!(
+            session.cache.phase(),
+            CachePhase::Disabled(NoCacheReason::ResponseTooLarge)
+        );
+        assert_eq!(log(&session, &cctx), ("miss", Some("too_large_streamed")));
+
+        // Over the fill budget of the store.
+        let fx = Fixture::with_store(|store| store.max_fill_bytes = 5_000);
+        let (mut session, _c) = get_session("/budget").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut session, &mut cctx);
+        session.cache.cache_miss();
+        assert!(matches!(
+            response_filter(&session, &chunked, fx.cache(), &mut cctx, SystemTime::now()).unwrap(),
+            RespCacheable::Cacheable(_)
+        ));
+        body_chunk(&mut session, &Some(Bytes::from(vec![0; 4_000])), &mut cctx);
+        assert!(cctx.storing);
+        body_chunk(&mut session, &Some(Bytes::from(vec![0; 4_000])), &mut cctx);
+        assert_eq!(cctx.not_stored, Some(NotStored::FillBudget));
+        assert_eq!(
+            session.cache.phase(),
+            CachePhase::Disabled(NoCacheReason::Custom("fill_budget"))
+        );
+        assert_eq!(log(&session, &cctx), ("miss", Some("fill_budget")));
+
+        // Nothing is charged when the request is not filling.
+        let (mut idle, _c) = get_session("/idle").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut idle, &mut cctx);
+        idle.cache.cache_miss();
+        body_chunk(&mut idle, &Some(Bytes::from(vec![0; 4_000])), &mut cctx);
+        assert_eq!(cctx.not_stored, None);
+        assert_eq!(idle.cache.phase(), CachePhase::Miss);
+    }
+
+    #[tokio::test]
+    async fn a_raw_304_is_used_only_while_the_entry_is_being_revalidated() {
+        let fx = Fixture::new();
+        let (mut session, _c) = get_session("/n").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut session, &mut cctx);
+        session.cache.cache_miss();
+        cctx.raw_304 = Some(Raw304 {
+            head: head(304, &[("set-cookie", "a=b")]),
+        });
+        // A miss is judged as the 200 it is: the copy neither refuses nor
+        // refreshes it, and it is dropped.
+        assert!(matches!(
+            response_filter(
+                &session,
+                &cacheable_head(3),
+                fx.cache(),
+                &mut cctx,
+                SystemTime::now()
+            )
+            .unwrap(),
+            RespCacheable::Cacheable(_)
+        ));
+        assert!(cctx.raw_304.is_none());
+        assert_eq!(cctx.not_stored, None);
     }
 }

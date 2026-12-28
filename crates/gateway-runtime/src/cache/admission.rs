@@ -291,8 +291,9 @@ fn is_chunked(head: &ResponseHeader) -> bool {
     })
 }
 
-/// `Ok(None)` when there is no `Content-Length`.
-fn content_length(head: &ResponseHeader) -> Result<Option<u64>, NotStored> {
+/// `Ok(None)` when there is no `Content-Length`. Admission and the fill
+/// account read the length with this one parser.
+pub(crate) fn content_length(head: &ResponseHeader) -> Result<Option<u64>, NotStored> {
     let mut found: Option<u64> = None;
     if has_non_text(head, "content-length") {
         return Err(NotStored::AmbiguousFraming);
