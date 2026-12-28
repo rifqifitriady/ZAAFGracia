@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gateway_config::{JwksUrl, Policy, RateLimitKey, parse_jwks_url};
 
+use crate::authorization::Authorization;
 use crate::decision::Rejection;
 use crate::identity::{Identity, IdentityRules};
 use crate::jwks::JwksCache;
@@ -39,8 +40,6 @@ struct Prepared {
     state: Arc<PolicyState>,
 }
 
-// The `Jwt` variant carries the identity rules and is much larger than the others.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 enum PolicyState {
     Jwt {
@@ -52,6 +51,9 @@ enum PolicyState {
         key: RateLimitKey,
         limiter: RateLimiter,
     },
+    /// An `authorization` policy (E2b1): stateless, evaluated after the
+    /// route's JWT policy and before its rate limits.
+    Authorization(Authorization),
     /// `ip_access` and `cors` (E1a): stateless and evaluated by the
     /// runtime's own steps, so `evaluate` skips them. Present so a bound
     /// policy id is known (an unknown id fails closed).
@@ -155,6 +157,7 @@ fn build_state(policy: &Policy) -> Option<PolicyState> {
             key: limit.key,
             limiter: RateLimiter::new(limit.rate_per_second, limit.burst),
         },
+        Policy::Authorization(a) => PolicyState::Authorization(Authorization::from_config(a)),
         Policy::IpAccess(_) | Policy::Cors(_) => PolicyState::Native,
     })
 }
@@ -222,7 +225,7 @@ impl PolicySet {
                 let kind = match policy {
                     Policy::Jwt(_) => Some("jwks"),
                     Policy::LocalRateLimit(_) => Some("rate_limit"),
-                    Policy::IpAccess(_) | Policy::Cors(_) => None,
+                    Policy::IpAccess(_) | Policy::Cors(_) | Policy::Authorization(_) => None,
                 };
                 if let Some(kind) = kind {
                     resets.push(StateReset {
@@ -251,7 +254,9 @@ impl PolicySet {
             .values()
             .filter_map(|prepared| match prepared.state.as_ref() {
                 PolicyState::Jwt { source, .. } => Some(source.clone()),
-                PolicyState::RateLimit { .. } | PolicyState::Native => None,
+                PolicyState::RateLimit { .. }
+                | PolicyState::Authorization(_)
+                | PolicyState::Native => None,
             })
             .collect()
     }
@@ -272,16 +277,51 @@ impl PolicySet {
         request: RequestFacts<'_>,
         now: Now,
     ) -> Result<Option<Identity>, Rejection> {
+        let Evaluation {
+            identity,
+            rejection,
+        } = self.decide(policy_ids, request, now);
+        match rejection {
+            Some(rejection) => Err(rejection),
+            None => Ok(identity),
+        }
+    }
+
+    /// `evaluate`, keeping the identity of a request that was authenticated
+    /// and then refused (by authorization or a rate limit), so the access log
+    /// can say who was refused. Order: authentication, authorization, rate
+    /// limits. A refusal by an authorization policy spends no rate-limit
+    /// token.
+    pub fn decide(&self, policy_ids: &[String], request: RequestFacts<'_>, now: Now) -> Evaluation {
         let mut identity = None;
         for id in policy_ids {
-            let prepared = self.by_id.get(id).ok_or(Rejection::InvalidToken)?;
+            let Some(prepared) = self.by_id.get(id) else {
+                return Evaluation::refused(None, Rejection::InvalidToken);
+            };
             if let PolicyState::Jwt {
                 rules,
                 identity: identity_rules,
                 source,
             } = prepared.state.as_ref()
             {
-                identity = Some(check_jwt(id, rules, identity_rules, source, request, now)?);
+                match check_jwt(id, rules, identity_rules, source, request, now) {
+                    Ok(found) => identity = Some(found),
+                    Err(rejection) => return Evaluation::refused(None, rejection),
+                }
+            }
+        }
+        for id in policy_ids {
+            if let Some(PolicyState::Authorization(authorization)) =
+                self.by_id.get(id).map(|p| p.state.as_ref())
+            {
+                // compile_config guarantees a JWT policy on the route; a
+                // route without an identity is refused all the same.
+                let allowed = identity
+                    .as_ref()
+                    .is_some_and(|identity| authorization.allows(identity));
+                if !allowed {
+                    return Evaluation::refused(identity, Rejection::Forbidden);
+                }
             }
         }
         for id in policy_ids {
@@ -296,18 +336,41 @@ impl PolicySet {
                     // The subject is scoped by the policy that validated it,
                     // so equal `sub` values of different issuers never share
                     // a bucket. Policy ids cannot contain NUL.
-                    RateLimitKey::JwtSubject => identity
-                        .as_ref()
-                        .map(|i| format!("{}\u{0}{}", i.policy_id, i.subject))
-                        .ok_or(Rejection::InvalidToken)?,
+                    RateLimitKey::JwtSubject => match identity.as_ref() {
+                        Some(i) => format!("{}\u{0}{}", i.policy_id, i.subject),
+                        None => return Evaluation::refused(None, Rejection::InvalidToken),
+                    },
                 };
                 if let Admission::Limited { retry_after_secs } = limiter.check(&key, now.monotonic)
                 {
-                    return Err(Rejection::RateLimited { retry_after_secs });
+                    return Evaluation::refused(
+                        identity,
+                        Rejection::RateLimited { retry_after_secs },
+                    );
                 }
             }
         }
-        Ok(identity)
+        Evaluation {
+            identity,
+            rejection: None,
+        }
+    }
+}
+
+/// What `PolicySet::decide` found: the identity when authentication
+/// succeeded, and the refusal when a later step refused the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evaluation {
+    pub identity: Option<Identity>,
+    pub rejection: Option<Rejection>,
+}
+
+impl Evaluation {
+    fn refused(identity: Option<Identity>, rejection: Rejection) -> Self {
+        Self {
+            identity,
+            rejection: Some(rejection),
+        }
     }
 }
 

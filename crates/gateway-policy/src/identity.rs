@@ -10,6 +10,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use gateway_config::{DEFAULT_SCOPE_CLAIMS, DEFAULT_TENANT, JwtIdentity};
+pub use gateway_config::{is_consumer_id, is_slug};
 use serde_json::{Map, Value};
 
 /// Most scope values, role values and retained claims one identity holds.
@@ -102,31 +103,6 @@ impl Identity {
             None => format!("{}:{}", self.method.as_str(), self.subject),
         }
     }
-}
-
-/// `^[a-z][a-z0-9-]{0,62}$`
-pub fn is_slug(value: &str) -> bool {
-    let b = value.as_bytes();
-    !b.is_empty()
-        && b.len() <= 63
-        && b[0].is_ascii_lowercase()
-        && b[1..]
-            .iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
-}
-
-/// `^[a-z0-9][a-z0-9-]{0,62}$`: the grammar of the id inside a qualified
-/// consumer (`jwt:<id>`). It is the slug grammar with one widening: the first
-/// character may be a digit, so that a lower-case UUID subject has a
-/// consumer. Tenants stay slugs.
-pub fn is_consumer_id(value: &str) -> bool {
-    let b = value.as_bytes();
-    !b.is_empty()
-        && b.len() <= 63
-        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
-        && b[1..]
-            .iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 /// A token whose identity claims cannot be read safely: wrong type, an

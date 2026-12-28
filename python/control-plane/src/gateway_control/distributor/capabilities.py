@@ -19,7 +19,7 @@ NAMES = (
     *ALWAYS, "https_listeners", "upstream_tls", "jwt", "local_rate_limit", "lua_plugins", "upstream_health",
     "client_ip", "ip_access", "cors", "route_filters", "managed_staleness", "python_plugins",
     "secret_bundle",  # Listed by a managed gatewayd only; required when the document references a secret.
-    "jwt_identity",
+    "jwt_identity", "authorization",
 )
 
 # The `jwt` policy fields a node without E2b1 rejects at parse time (it denies unknown fields).
@@ -78,6 +78,9 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
         for policy in _objects(spec.get("policies"))
     ):
         required.append("jwt_identity")
+    # E2b1: the `authorization` kind is unknown to an older node, which would NACK the document.
+    if "authorization" in kinds:
+        required.append("authorization")
     # The names come back in `NAMES` order whatever the order of the checks above, so a branch that adds a
     # name adds it to `NAMES` and one check, and the result does not depend on which branch merged first.
     return [name for name in NAMES if name in required]

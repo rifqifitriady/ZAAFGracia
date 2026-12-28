@@ -46,6 +46,17 @@ pub struct Observation<'a> {
     pub deadline_exceeded: bool,
     /// Id of the JWT policy that authenticated the request (V4).
     pub jwt_policy: Option<&'a str>,
+    /// How the caller was authenticated (`jwt`), when the request was
+    /// authenticated, also when a later policy refused it (E2b1).
+    pub auth_method: Option<&'static str>,
+    /// The method-qualified consumer (`jwt:alice`), when the subject is a
+    /// consumer id (lower-case letters, digits and `-`, at most 63
+    /// characters). Written for every request a `jwt` policy authenticated,
+    /// with or without an `identity` block. It
+    /// is derived from the token's `sub` claim, which is personal data when
+    /// the subjects are people: see the access-log notes in
+    /// `docs/OPERATIONS.md`.
+    pub consumer_id: Option<&'a str>,
     pub policy: Option<PolicyOutcome>,
     pub plugin: Option<PluginOutcome>,
     /// The Python plugin binding that decided a failed, rejected, bypassed
@@ -93,6 +104,9 @@ pub enum PolicyOutcome {
     RateLimited,
     /// An `ip_access` policy refused the client (403 `ip_denied`).
     IpDenied,
+    /// An `authorization` policy refused an authenticated caller (403
+    /// `forbidden`).
+    Forbidden,
     /// The policy could not decide (for example JWKS unavailable).
     Unavailable,
 }
@@ -104,6 +118,7 @@ impl PolicyOutcome {
             PolicyOutcome::AuthRejected { .. } => "auth_rejected",
             PolicyOutcome::RateLimited => "rate_limited",
             PolicyOutcome::IpDenied => "ip_denied",
+            PolicyOutcome::Forbidden => "forbidden",
             PolicyOutcome::Unavailable => "unavailable",
         }
     }

@@ -66,3 +66,31 @@ fn the_new_jwt_fields_are_written_back_as_they_were_read() {
         assert_eq!(written, document, "{extra}");
     }
 }
+
+/// Writes back a document with two policies; `parse_config` does not run the compile step, so the
+/// authorization policy needs no route.
+fn written_back_with(policies: Value) -> (Value, Value) {
+    let mut document = common::minimal();
+    document["spec"]["policies"] = policies;
+    let config = parse_config(&common::bytes(&document)).unwrap();
+    (document, serde_json::to_value(&config).unwrap())
+}
+
+#[test]
+fn an_authorization_policy_is_written_back_as_it_was_read() {
+    for authorization in [
+        json!({ "id": "authz", "kind": "authorization", "require": { "scopes_any": ["orders:read"] } }),
+        json!({ "id": "authz", "kind": "authorization", "deny": { "roles_any": ["suspended"] } }),
+        json!({ "id": "authz", "kind": "authorization",
+                "require": { "scopes_all": ["a", "b"], "scopes_any": ["c"], "roles_any": ["d"],
+                             "tenants_any": ["acme"], "consumers_any": ["jwt:alice", "jwt:123e4567-e89b-12d3-a456-426614174000"],
+                             "claims": [{ "name": "dept", "one_of": ["billing", "ops"] }] },
+                "deny": { "consumers_any": ["jwt:mallory"], "scopes_any": ["blocked"] } }),
+    ] {
+        let (document, written) = written_back_with(json!([
+            jwt(json!({ "identity": {} })),
+            authorization.clone()
+        ]));
+        assert_eq!(written, document, "{authorization}");
+    }
+}

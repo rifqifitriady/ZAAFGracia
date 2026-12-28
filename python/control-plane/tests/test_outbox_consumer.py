@@ -54,7 +54,10 @@ def test_required_capabilities_follow_the_document() -> None:
             "listeners": [{"protocol": "HTTPS", "client_ip": {"trusted_proxies": ["10.0.0.0/8"]},
                            "tls": {"certificate_ref": "edge-cert", "private_key_ref": "edge-key"}}],
             "backends": [{"tls": {"enabled": True}}, {"health": {"passive": {"consecutive_failures": 5}}}],
-            "policies": [{"kind": "jwt", "identity": {}}, {"kind": "local_rate_limit"}, {"kind": "ip_access"}, {"kind": "cors"}],
+            "policies": [
+                {"kind": "jwt", "identity": {}}, {"kind": "local_rate_limit"}, {"kind": "ip_access"}, {"kind": "cors"},
+                {"kind": "authorization"},
+            ],
             "routes": [{"id": "r", "filters": []}],
             "plugins": [{"id": "p"}, {"id": "q", "kind": "python"}],
             "plugin_servers": [{"id": "s"}],
@@ -117,7 +120,17 @@ def test_jwt_identity_fields_require_their_capability() -> None:
     # The field on another kind is not an identity field of a jwt policy.
     other = {"spec": {"policies": [{"kind": "cors", "identity": {}}]}}
     assert capabilities.required_capabilities(other) == ["routing", "managed", "cors"]
-    assert capabilities.NAMES.index("secret_bundle") < capabilities.NAMES.index("jwt_identity")
+    assert capabilities.NAMES.index("jwt_identity") < capabilities.NAMES.index("authorization")
+
+
+def test_the_authorization_kind_requires_its_capability() -> None:
+    """E2b1: a node without the `authorization` kind rejects the document at parse time."""
+    document = {"spec": {"policies": [{"kind": "jwt"}, {"kind": "authorization"}]}}
+    assert capabilities.required_capabilities(document) == ["routing", "managed", "jwt", "authorization"]
+    both = {"spec": {"policies": [{"kind": "jwt", "identity": {}}, {"kind": "authorization"}]}}
+    assert capabilities.required_capabilities(both) == ["routing", "managed", "jwt", "jwt_identity", "authorization"]
+    other = {"spec": {"policies": [{"kind": "cors", "authorization": {}}]}}
+    assert capabilities.required_capabilities(other) == ["routing", "managed", "cors"]
 
 
 def test_plugin_kinds_require_their_own_capability() -> None:

@@ -23,7 +23,7 @@ GATEWAYD_CAPABILITIES = (
     "lua_plugins", "reload", "metrics", "log_level", "total_deadline", "upstream_health", "managed",
     "client_ip", "ip_access", "cors", "route_filters", "managed_staleness", "python_plugins",
     "secret_bundle",
-    "jwt_identity",
+    "jwt_identity", "authorization",
 )
 
 

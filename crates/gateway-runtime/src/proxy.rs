@@ -342,14 +342,15 @@ impl ProxyHttp for GatewayProxy {
 
         // 9. JWT, then rate limits; the `client_ip` key is the resolved client.
         ctx.policy_outcome = (!route.policy_ids.is_empty()).then_some(PolicyOutcome::Allowed);
-        match policy_step::enforce(&snapshot, route, session.req_header(), client) {
-            Ok(identity) => ctx.identity = identity,
-            Err(rejection) => {
-                ctx.policy_outcome = Some(policy_outcome(&rejection));
-                let headers = rejection.headers();
-                return respond_with(session, ctx, rejection.status(), rejection.code(), &headers)
-                    .await;
-            }
+        let evaluation = policy_step::enforce(&snapshot, route, session.req_header(), client);
+        // The identity is kept for a request refused after authentication,
+        // so the access log says who was refused.
+        ctx.identity = evaluation.identity;
+        if let Some(rejection) = evaluation.rejection {
+            ctx.policy_outcome = Some(policy_outcome(&rejection));
+            let headers = rejection.headers();
+            return respond_with(session, ctx, rejection.status(), rejection.code(), &headers)
+                .await;
         }
 
         // Plugins run last, after routing and policies (V5 spec §2, C4 §10).
@@ -681,6 +682,8 @@ impl ProxyHttp for GatewayProxy {
             stream: ctx.stream,
             deadline_exceeded: error == Some(DEADLINE_EXCEEDED),
             jwt_policy: ctx.identity.as_ref().map(|i| i.policy_id.as_str()),
+            auth_method: ctx.identity.as_ref().map(|i| i.method.as_str()),
+            consumer_id: ctx.identity.as_ref().and_then(|i| i.consumer.as_deref()),
             policy: ctx.policy_outcome,
             plugin: ctx.plugin_outcome,
             plugin_id: ctx.plugin_id.as_deref(),
@@ -716,6 +719,7 @@ fn policy_outcome(rejection: &Rejection) -> PolicyOutcome {
         Rejection::InvalidToken => PolicyOutcome::AuthRejected { reason: "invalid" },
         Rejection::InvalidIdentity => PolicyOutcome::AuthRejected { reason: "identity" },
         Rejection::KeysUnavailable => PolicyOutcome::Unavailable,
+        Rejection::Forbidden => PolicyOutcome::Forbidden,
         Rejection::RateLimited { .. } => PolicyOutcome::RateLimited,
     }
 }
@@ -2046,6 +2050,18 @@ mod tests {
         )
         .unwrap();
         upstream
+    }
+
+    #[test]
+    fn a_refusal_by_authorization_is_logged_as_forbidden_not_as_an_auth_failure() {
+        use super::policy_outcome;
+        use gateway_policy::Rejection;
+        use gateway_telemetry::PolicyOutcome;
+        assert_eq!(
+            policy_outcome(&Rejection::Forbidden),
+            PolicyOutcome::Forbidden
+        );
+        assert_eq!(PolicyOutcome::Forbidden.as_str(), "forbidden");
     }
 
     #[test]

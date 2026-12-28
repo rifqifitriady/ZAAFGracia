@@ -377,6 +377,12 @@ fn before_the_first_snapshot_the_node_waits_sends_ready_and_stops_on_sigterm() {
         status["capabilities"]
             .as_array()
             .unwrap()
+            .contains(&json!("authorization"))
+    );
+    assert!(
+        status["capabilities"]
+            .as_array()
+            .unwrap()
             .contains(&json!("managed_staleness"))
     );
     assert!(

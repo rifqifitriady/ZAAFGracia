@@ -32,7 +32,7 @@ const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced (and a managed node sends in
 /// `Hello`).
-pub(crate) const CAPABILITIES: [&str; 20] = [
+pub(crate) const CAPABILITIES: [&str; 21] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -53,6 +53,7 @@ pub(crate) const CAPABILITIES: [&str; 20] = [
     "managed_staleness",
     "python_plugins",
     "jwt_identity",
+    "authorization",
 ];
 
 /// Listed by a managed node only: the standalone `/v1/status` never claims
@@ -1159,6 +1160,7 @@ mod tests {
         // No count and no "last name" here: a slice that merges later adds its own names.
         assert!(names.contains(&"python_plugins"));
         assert!(names.contains(&"jwt_identity"));
+        assert!(names.contains(&"authorization"));
         let listed = names.len();
         names.sort_unstable();
         names.dedup();

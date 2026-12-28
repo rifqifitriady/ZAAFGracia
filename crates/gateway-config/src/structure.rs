@@ -238,6 +238,7 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
                 c.cidr_list(&format!("{p}/deny"), &a.deny, 0);
             }
             Policy::Cors(cors) => check_cors(&mut c, &p, cors),
+            Policy::Authorization(a) => check_authorization(&mut c, &p, a),
         }
     }
 
@@ -461,6 +462,50 @@ fn check_jwt_identity(c: &mut Checker, p: &str, identity: &JwtIdentity) {
         c.claim_name(&format!("{p}/tenant_claim"), name);
     }
     c.claim_names(&format!("{p}/claims"), &identity.claims, 0, 8, true);
+}
+
+/// `kind: authorization` (E2b1). A policy that sets nothing would allow
+/// everything under a name that suggests a control, so an empty policy and
+/// an empty side are refused. Values are visible ASCII, as the identity
+/// holds them; `consumers_any` entries are checked against the consumer
+/// grammar in `compile.rs`.
+fn check_authorization(c: &mut Checker, p: &str, a: &AuthorizationPolicy) {
+    if a.require.is_none() && a.deny.is_none() {
+        c.problem(p, "must set require, deny or both");
+    }
+    for (side, rule) in [("require", &a.require), ("deny", &a.deny)] {
+        let Some(rule) = rule else { continue };
+        let rp = format!("{p}/{side}");
+        if rule.scopes_all.is_none()
+            && rule.scopes_any.is_none()
+            && rule.roles_any.is_none()
+            && rule.tenants_any.is_none()
+            && rule.consumers_any.is_none()
+            && rule.claims.is_none()
+        {
+            c.problem(&rp, "must set at least one condition");
+        }
+        for (field, list) in [
+            ("scopes_all", &rule.scopes_all),
+            ("scopes_any", &rule.scopes_any),
+            ("roles_any", &rule.roles_any),
+            ("tenants_any", &rule.tenants_any),
+            ("consumers_any", &rule.consumers_any),
+        ] {
+            if let Some(values) = list {
+                c.values(&format!("{rp}/{field}"), values, 1, 32);
+            }
+        }
+        if let Some(claims) = &rule.claims {
+            let cp = format!("{rp}/claims");
+            c.min_items(&cp, claims.len(), 1);
+            c.max_items(&cp, claims.len(), 8);
+            for (k, claim) in claims.iter().enumerate() {
+                c.claim_name(&format!("{cp}/{k}/name"), &claim.name);
+                c.values(&format!("{cp}/{k}/one_of"), &claim.one_of, 1, 16);
+            }
+        }
+    }
 }
 
 /// `kind: cors` (E1a). Origin grammar and the `*` rules live in `compile.rs`.
@@ -760,6 +805,12 @@ impl Checker {
                 "must be 1 to 128 visible ASCII characters without spaces",
             );
         }
+    }
+
+    /// `min` to `max` unique values of 1 to 128 visible ASCII characters
+    /// (`$defs/claimName` is the same grammar).
+    fn values(&mut self, pointer: &str, values: &[String], min: usize, max: usize) {
+        self.claim_names(pointer, values, min, max, true);
     }
 
     /// `min` to `max` claim names; `unique` for a list, not for a path.

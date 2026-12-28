@@ -4,21 +4,24 @@
 use std::net::IpAddr;
 
 use gateway_config::CompiledRoute;
-use gateway_policy::{Identity, Now, Rejection, RequestFacts};
+use gateway_policy::{Evaluation, Now, RequestFacts};
 use pingora::http::RequestHeader;
 
 use crate::snapshot::Snapshot;
 
-/// Evaluates `route`'s policies. `Ok` carries the validated identity, if the
-/// route has a JWT policy.
+/// Evaluates `route`'s policies: the identity when the caller was
+/// authenticated (also when a later policy refused it) and the refusal.
 pub(crate) fn enforce(
     snapshot: &Snapshot,
     route: &CompiledRoute,
     request: &RequestHeader,
     client_ip: Option<IpAddr>,
-) -> Result<Option<Identity>, Rejection> {
+) -> Evaluation {
     if route.policy_ids.is_empty() {
-        return Ok(None);
+        return Evaluation {
+            identity: None,
+            rejection: None,
+        };
     }
     // A value that is not visible ASCII cannot be a Bearer token: it stays in
     // the list as "" so it still counts as an Authorization header.
@@ -28,7 +31,7 @@ pub(crate) fn enforce(
         .iter()
         .map(|v| v.to_str().unwrap_or(""))
         .collect();
-    snapshot.policies().evaluate(
+    snapshot.policies().decide(
         &route.policy_ids,
         RequestFacts {
             authorization: &authorization,

@@ -260,3 +260,161 @@ fn a_change_of_the_identity_fields_alone_keeps_the_keys_and_applies_the_new_rule
     let (_, resets) = PolicySet::carry_over(&[Policy::Jwt(moved)], Some(&second));
     assert_eq!(resets.len(), 1);
 }
+
+mod authorization {
+    use super::*;
+    use gateway_config::{AuthorizationPolicy, LocalRateLimit, RateLimitKey};
+    use gateway_policy::Evaluation;
+
+    fn authorization(rule: Value) -> Policy {
+        let mut doc = rule;
+        doc["id"] = json!("authz");
+        Policy::Authorization(serde_json::from_value::<AuthorizationPolicy>(doc).expect("policy"))
+    }
+
+    fn limit() -> Policy {
+        Policy::LocalRateLimit(LocalRateLimit {
+            id: "limit".into(),
+            rate_per_second: 1,
+            burst: 1,
+            key: RateLimitKey::ClientIp,
+        })
+    }
+
+    fn decide(set: &PolicySet, ids: &[&str], auth: &str, t0: Instant) -> Evaluation {
+        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        set.decide(
+            &ids,
+            RequestFacts {
+                authorization: &[auth],
+                client_ip: Some("10.0.0.7".parse().unwrap()),
+            },
+            Now {
+                monotonic: t0,
+                wall: UNIX_EPOCH + Duration::from_secs(NOW),
+            },
+        )
+    }
+
+    fn set(policies: &[Policy], key: &PKey<Private>, t0: Instant) -> PolicySet {
+        let set = PolicySet::new(policies);
+        for source in set.jwks_sources() {
+            let keys = KeySet::parse(&common::jwks(&[common::jwk(key, "k1")])).unwrap();
+            source.cache.store(keys, t0);
+        }
+        set
+    }
+
+    #[test]
+    fn a_refusal_by_authorization_is_forbidden_and_keeps_who_was_refused() {
+        let key = common::rsa_key(2048);
+        let t0 = Instant::now();
+        let set = set(
+            &[
+                jwt(Some(json!({}))),
+                authorization(json!({"require": {"scopes_any": ["orders:admin"]}})),
+            ],
+            &key,
+            t0,
+        );
+        let auth = bearer(&key, json!({"scope": "orders:read"}));
+        let result = decide(&set, &["jwt", "authz"], &auth, t0);
+        assert_eq!(result.rejection, Some(Rejection::Forbidden));
+        assert_eq!(result.identity.expect("who").subject, "alice");
+        assert_eq!(Rejection::Forbidden.status(), 403);
+        assert_eq!(Rejection::Forbidden.code(), "forbidden");
+        let allowed = bearer(&key, json!({"scope": "orders:admin"}));
+        let ok = decide(&set, &["jwt", "authz"], &allowed, t0);
+        assert_eq!((ok.rejection, ok.identity.is_some()), (None, true));
+    }
+
+    #[test]
+    fn authorization_runs_before_rate_limits_whatever_the_listing_order() {
+        let key = common::rsa_key(2048);
+        let t0 = Instant::now();
+        let set = set(
+            &[
+                jwt(Some(json!({}))),
+                limit(),
+                authorization(json!({"require": {"scopes_any": ["orders:admin"]}})),
+            ],
+            &key,
+            t0,
+        );
+        let denied = bearer(&key, json!({"scope": "orders:read"}));
+        let allowed = bearer(&key, json!({"scope": "orders:admin"}));
+        // The limit is listed first and holds one token. Refusals spend none.
+        for _ in 0..3 {
+            let r = decide(&set, &["jwt", "limit", "authz"], &denied, t0);
+            assert_eq!(r.rejection, Some(Rejection::Forbidden));
+        }
+        let ok = decide(&set, &["jwt", "limit", "authz"], &allowed, t0);
+        assert_eq!(ok.rejection, None);
+        let limited = decide(&set, &["jwt", "limit", "authz"], &allowed, t0);
+        assert!(matches!(
+            limited.rejection,
+            Some(Rejection::RateLimited { .. })
+        ));
+        // A request refused by the limit still says who it was.
+        assert_eq!(limited.identity.expect("who").subject, "alice");
+    }
+
+    #[test]
+    fn without_an_identity_an_authorization_policy_refuses() {
+        let key = common::rsa_key(2048);
+        let t0 = Instant::now();
+        let set = set(
+            &[authorization(json!({"deny": {"roles_any": ["x"]}}))],
+            &key,
+            t0,
+        );
+        let result = decide(&set, &["authz"], "", t0);
+        assert_eq!(result.rejection, Some(Rejection::Forbidden));
+    }
+
+    #[test]
+    fn several_authorization_policies_are_an_intersection() {
+        let key = common::rsa_key(2048);
+        let t0 = Instant::now();
+        let mut second = authorization(json!({"require": {"scopes_any": ["b"]}}));
+        if let Policy::Authorization(a) = &mut second {
+            a.id = "authz-b".into();
+        }
+        let set = set(
+            &[
+                jwt(Some(json!({}))),
+                authorization(json!({"require": {"scopes_any": ["a"]}})),
+                second,
+            ],
+            &key,
+            t0,
+        );
+        let only_a = bearer(&key, json!({"scope": "a"}));
+        let both = bearer(&key, json!({"scope": "a b"}));
+        let ids = ["jwt", "authz", "authz-b"];
+        assert_eq!(
+            decide(&set, &ids, &only_a, t0).rejection,
+            Some(Rejection::Forbidden)
+        );
+        assert_eq!(decide(&set, &ids, &both, t0).rejection, None);
+    }
+
+    #[test]
+    fn a_token_that_fails_validation_is_401_not_403() {
+        let key = common::rsa_key(2048);
+        let other = common::rsa_key(2048);
+        let t0 = Instant::now();
+        let set = set(
+            &[
+                jwt(Some(json!({}))),
+                authorization(json!({"deny": {"scopes_any": ["x"]}})),
+            ],
+            &key,
+            t0,
+        );
+        let forged = bearer(&other, json!({"scope": "orders:admin"}));
+        let result = decide(&set, &["jwt", "authz"], &forged, t0);
+        assert_eq!(result.rejection, Some(Rejection::InvalidToken));
+        assert!(result.identity.is_none());
+    }
+}

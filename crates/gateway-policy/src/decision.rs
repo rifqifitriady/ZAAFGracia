@@ -15,6 +15,8 @@ pub enum Rejection {
     InvalidIdentity,
     /// The JWKS has never been fetched, or is older than `max_stale_seconds`.
     KeysUnavailable,
+    /// The caller is authenticated but an `authorization` policy refuses it.
+    Forbidden,
     /// The route's rate-limit bucket for this key is empty.
     RateLimited { retry_after_secs: u64 },
 }
@@ -23,6 +25,7 @@ impl Rejection {
     pub fn status(self) -> u16 {
         match self {
             Rejection::MissingToken | Rejection::InvalidToken | Rejection::InvalidIdentity => 401,
+            Rejection::Forbidden => 403,
             Rejection::KeysUnavailable => 503,
             Rejection::RateLimited { .. } => 429,
         }
@@ -34,6 +37,7 @@ impl Rejection {
             Rejection::MissingToken | Rejection::InvalidToken | Rejection::InvalidIdentity => {
                 "unauthorized"
             }
+            Rejection::Forbidden => "forbidden",
             Rejection::KeysUnavailable => "jwks_unavailable",
             Rejection::RateLimited { .. } => "rate_limited",
         }
@@ -47,7 +51,7 @@ impl Rejection {
             Rejection::InvalidToken | Rejection::InvalidIdentity => {
                 vec![("www-authenticate", "Bearer error=\"invalid_token\"".into())]
             }
-            Rejection::KeysUnavailable => vec![],
+            Rejection::KeysUnavailable | Rejection::Forbidden => vec![],
             Rejection::RateLimited { retry_after_secs } => {
                 vec![("retry-after", retry_after_secs.to_string())]
             }

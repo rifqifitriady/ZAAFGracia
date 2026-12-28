@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
+use crate::authorization;
 use crate::cidr::{Cidr, CidrSet};
 use crate::cors::{CompiledCors, compile_cors};
 use crate::error::{ConfigError, Problem, codes};
@@ -388,6 +389,7 @@ pub fn compile_config(
             Policy::Cors(c) => {
                 cors_policies.insert(&c.id, Arc::new(compile_cors(c, &p, &mut problems)));
             }
+            Policy::Authorization(a) => authorization::check_values(i, a, &mut problems),
             Policy::LocalRateLimit(_) | Policy::Jwt(_) => {}
         }
     }
@@ -523,6 +525,7 @@ pub fn compile_config(
     for (i, r) in spec.routes.iter().enumerate() {
         check_policy_binding(r, i, spec, &policy_ids, &mut problems);
     }
+    authorization::check_bindings(spec, &policy_ids, &mut problems);
 
     // `plugin_root` and `lua_executor` serve Lua bundles only; a document
     // whose plugins are all Python needs neither (C4).

@@ -567,6 +567,8 @@ pub enum Policy {
     IpAccess(IpAccessPolicy),
     #[serde(rename = "cors")]
     Cors(CorsPolicy),
+    #[serde(rename = "authorization")]
+    Authorization(AuthorizationPolicy),
 }
 
 /// Reads `kind` first, then deserializes the matching struct on its own so the
@@ -577,7 +579,13 @@ impl<'de> Deserialize<'de> for Policy {
         use serde::de::Error;
         use serde_json::Value;
 
-        const KINDS: &[&str] = &["local_rate_limit", "jwt", "ip_access", "cors"];
+        const KINDS: &[&str] = &[
+            "local_rate_limit",
+            "jwt",
+            "ip_access",
+            "cors",
+            "authorization",
+        ];
 
         let Value::Object(mut object) = Value::deserialize(deserializer)? else {
             return Err(D::Error::custom("invalid value, expected a policy object"));
@@ -598,6 +606,7 @@ impl<'de> Deserialize<'de> for Policy {
             "jwt" => from_value(value).map(Policy::Jwt),
             "ip_access" => from_value(value).map(Policy::IpAccess),
             "cors" => from_value(value).map(Policy::Cors),
+            "authorization" => from_value(value).map(Policy::Authorization),
             other => Err(nested(
                 "/kind",
                 &D::Error::unknown_variant(other, KINDS).to_string(),
@@ -622,8 +631,57 @@ impl Policy {
             Policy::Jwt(p) => &p.id,
             Policy::IpAccess(p) => &p.id,
             Policy::Cors(p) => &p.id,
+            Policy::Authorization(p) => &p.id,
         }
     }
+}
+
+/// `kind: authorization` (E2b1): what a validated caller may do. Reads the
+/// identity only; it never sees the token. A request is allowed when no
+/// `deny` condition holds and every `require` condition does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorizationPolicy {
+    pub id: String,
+    /// Every listed field must match (AND).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require: Option<AuthorizationRule>,
+    /// Any listed field that matches refuses the request (OR); it wins over
+    /// `require`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny: Option<AuthorizationRule>,
+}
+
+/// The conditions of one side of an authorization policy. A field that is
+/// present has at least one value; `structure.rs` refuses an empty list and
+/// a rule with no field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorizationRule {
+    /// The identity holds every one of these scopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes_all: Option<Vec<String>>,
+    /// The identity holds at least one of these scopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes_any: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles_any: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenants_any: Option<Vec<String>>,
+    /// Method-qualified consumers such as `jwt:alice`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumers_any: Option<Vec<String>>,
+    /// Retained claims (`jwt.identity.claims`): the claim has one of the
+    /// values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims: Option<Vec<ClaimMatch>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimMatch {
+    pub name: String,
+    pub one_of: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
