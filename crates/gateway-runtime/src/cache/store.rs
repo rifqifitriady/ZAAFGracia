@@ -423,12 +423,13 @@ impl ResponseCacheStore {
         expected_seq: Option<u64>,
     ) -> Result<(), NotStored> {
         let mut commit = lock(&self.commit);
-        // A route no generation holds any more publishes nothing, and a fill
-        // that started before a flush finds its key changed.
-        if entry.route.is_retired()
-            || entry.route.epoch() != entry.route_epoch
-            || self.store_epoch() != entry.store_epoch
-        {
+        // A route no generation holds any more (a reload changed what it
+        // sends or stores) publishes nothing, and a fill that started before
+        // a flush finds its key changed.
+        if entry.route.is_retired() {
+            return Err(NotStored::Fingerprint);
+        }
+        if entry.route.epoch() != entry.route_epoch || self.store_epoch() != entry.store_epoch {
             return Err(NotStored::Flushed);
         }
         let max_total = self.max_total.load(Ordering::Acquire);
@@ -521,15 +522,34 @@ impl ResponseCacheStore {
         removed.is_some()
     }
 
+    /// What is reachable now, among the entries `counted` selects. An entry
+    /// that an earlier flush already made unreachable and the janitor has not
+    /// swept yet is not counted again. Called inside the commit section, so
+    /// no commit adds an entry meanwhile.
+    fn reachable(&self, counted: impl Fn(&Entry) -> bool) -> Flushed {
+        let mut flushed = Flushed {
+            entries: 0,
+            bytes: 0,
+        };
+        for shard in &self.shards {
+            let map = shard.read().unwrap_or_else(PoisonError::into_inner);
+            for entry in map.values() {
+                if counted(entry) && !self.is_stale(entry) {
+                    flushed.entries += 1;
+                    flushed.bytes += entry.cost;
+                }
+            }
+        }
+        flushed
+    }
+
     /// Makes every entry of `route` unreachable at once (its epoch moves, so
     /// the key changes) and asks the janitor to sweep. Counts are taken at the
-    /// time of the epoch change.
+    /// time of the epoch change and cover only entries still reachable, so a
+    /// second flush before the sweep reports nothing twice.
     pub(crate) fn flush_route(&self, route: &RouteState) -> Flushed {
         let _commit = lock(&self.commit);
-        let flushed = Flushed {
-            entries: route.entries(),
-            bytes: route.bytes(),
-        };
+        let flushed = self.reachable(|e| std::ptr::eq(&*e.route, route));
         route.epoch.store(self.next_epoch(), Ordering::Release);
         self.sweep_requested.store(true, Ordering::Release);
         flushed
@@ -538,10 +558,7 @@ impl ResponseCacheStore {
     /// The same for the whole store.
     pub(crate) fn flush_all(&self) -> Flushed {
         let _commit = lock(&self.commit);
-        let flushed = Flushed {
-            entries: self.entries(),
-            bytes: self.bytes(),
-        };
+        let flushed = self.reachable(|_| true);
         self.epoch.store(self.next_epoch(), Ordering::Release);
         self.sweep_requested.store(true, Ordering::Release);
         flushed
@@ -657,11 +674,14 @@ pub(crate) struct FillAccount {
     /// `u64::MAX` while the response has no `Content-Length`.
     expected: AtomicU64,
     refusal: Mutex<Option<NotStored>>,
+    /// The account counts in `fills_in_flight`: set when the storage starts a
+    /// fill for it, so a request that only looked the key up (a hit, or a
+    /// request the predictor sent upstream) is not counted.
+    registered: AtomicBool,
 }
 
 impl FillAccount {
     pub(crate) fn new(store: &'static ResponseCacheStore, max_body: u64) -> Arc<Self> {
-        store.fills.fetch_add(1, Ordering::AcqRel);
         Arc::new(Self {
             store,
             max_body,
@@ -669,7 +689,15 @@ impl FillAccount {
             cap: AtomicU64::new(0),
             expected: AtomicU64::new(u64::MAX),
             refusal: Mutex::new(None),
+            registered: AtomicBool::new(false),
         })
+    }
+
+    /// Counts this account as a fill in progress, once.
+    fn register(&self) {
+        if !self.registered.swap(true, Ordering::AcqRel) {
+            self.store.fills.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     pub(crate) fn expect_length(&self, length: Option<u64>) {
@@ -720,7 +748,6 @@ impl FillAccount {
     }
 
     /// Why this fill was abandoned or refused, when it was.
-    #[cfg(test)]
     pub(crate) fn refusal(&self) -> Option<NotStored> {
         *lock(&self.refusal)
     }
@@ -729,7 +756,9 @@ impl FillAccount {
 impl Drop for FillAccount {
     fn drop(&mut self) {
         self.store.release_fill(self.cap.load(Ordering::Acquire));
-        self.store.fills.fetch_sub(1, Ordering::AcqRel);
+        if self.registered.load(Ordering::Acquire) {
+            self.store.fills.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -888,6 +917,7 @@ impl Storage for ResponseCacheStore {
             return Error::e_explain(ErrorType::InternalError, "fill without facts");
         };
         let (internal, header) = meta.serialize()?;
+        facts.account.register();
         Ok(Box::new(Miss {
             store: self,
             key: key.combined_bin(),
@@ -1385,6 +1415,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_second_flush_before_the_sweep_counts_only_what_is_still_reachable() {
+        let store = leak(limits(1 << 20, 1000));
+        let route = store.new_route([1; 16], None);
+        let other = store.new_route([2; 16], None);
+        for target in ["/a", "/b", "/c"] {
+            fill(store, &route, target, b"12345").await.unwrap();
+        }
+        fill(store, &other, "/a", b"12345").await.unwrap();
+        let held = route.bytes();
+        let first = store.flush_route(&route);
+        assert_eq!((first.entries, first.bytes), (3, held));
+        // The janitor has not run: the three entries are still held.
+        assert_eq!(store.entries(), 4);
+        let second = store.flush_route(&route);
+        assert_eq!((second.entries, second.bytes), (0, 0));
+        // The whole store counts the other route's entry only.
+        let all = store.flush_all();
+        assert_eq!(all.entries, 1);
+        assert_eq!(store.flush_all().entries, 0);
+        // What is filled after the flush is counted by the next one.
+        fill(store, &route, "/d", b"12345").await.unwrap();
+        let again = store.flush_all();
+        assert_eq!(again.entries, 1);
+        store.sweep_begin();
+        store.sweep_step();
+        assert_eq!(store.audit(), (0, 0));
+    }
+
+    #[tokio::test]
     async fn a_fill_that_started_before_a_flush_is_refused_at_commit() {
         let store = leak(limits(1 << 20, 1000));
         let route = store.new_route([1; 16], None);
@@ -1701,6 +1760,37 @@ mod tests {
     // ---- commits and limits -------------------------------------------------
 
     #[tokio::test]
+    async fn only_a_fill_the_storage_started_counts_as_in_flight() {
+        let store = leak(limits(1 << 20, 100));
+        let route = store.new_route([1; 16], None);
+        // A request that built a key and found an entry, or that the predictor
+        // sent upstream, holds an account and no fill.
+        let account = FillAccount::new(store, 1 << 20);
+        assert_eq!(store.fills_in_flight(), 0);
+        let key = fill_key(store, &route, "/a", &account);
+        assert_eq!(store.fills_in_flight(), 0);
+        // The fill starts when the storage hands out its miss handler.
+        let miss = store
+            .get_miss_handler(&key, &meta(60), &span())
+            .await
+            .unwrap();
+        assert_eq!(store.fills_in_flight(), 1);
+        // A second handler for the same account does not count twice.
+        let again = store
+            .get_miss_handler(&key, &meta(60), &span())
+            .await
+            .unwrap();
+        assert_eq!(store.fills_in_flight(), 1);
+        drop((miss, again));
+        assert_eq!(store.fills_in_flight(), 1, "the account is still held");
+        drop((key, account));
+        assert_eq!(store.fills_in_flight(), 0);
+        // An account that never became a fill leaves the count at zero too.
+        drop(FillAccount::new(store, 1 << 20));
+        assert_eq!(store.fills_in_flight(), 0);
+    }
+
+    #[tokio::test]
     async fn a_commit_for_a_retired_route_is_refused() {
         let store = leak(limits(1 << 20, 100));
         let route = store.new_route([1; 16], None);
@@ -1718,7 +1808,7 @@ mod tests {
             .unwrap();
         route.retire();
         assert!(miss.finish().await.is_err());
-        assert_eq!(account.refusal(), Some(NotStored::Flushed));
+        assert_eq!(account.refusal(), Some(NotStored::Fingerprint));
         assert_eq!(store.counters.commit_refused.load(Ordering::Relaxed), 1);
         assert_eq!(store.entries(), 1, "only the earlier entry is held");
         // The janitor sweeps what the route held before it was retired.

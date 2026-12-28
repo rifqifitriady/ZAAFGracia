@@ -36,8 +36,8 @@ pub struct CacheStatus {
     pub max_total_bytes: u64,
     pub max_entries: u64,
     pub fill_bytes: u64,
-    /// Counts every request that built a key, not only fills in progress,
-    /// until the store tracks fills on their own.
+    /// Fills in progress: a request counts from the moment the storage starts
+    /// its fill, not for a hit or for a request the predictor sent upstream.
     pub fills_in_flight: u64,
     pub routes: Vec<RouteStatus>,
 }
@@ -572,8 +572,10 @@ mod tests {
                 bytes: held_bytes
             }
         );
-        // Unreachable at once; the totals fall when the janitor has run.
-        cache_maintenance();
+        // Unreachable at once; the totals fall when the janitor has run. The
+        // process's own janitor may be part-way through a sweep, so wait for
+        // the totals instead of reading them after one pass.
+        settle(|| (route.entries(), route.bytes()) == (0, 0)).await;
         assert_eq!((route.entries(), route.bytes()), (0, 0));
         assert_eq!(other.entries(), 2);
         assert_eq!(
@@ -589,7 +591,19 @@ mod tests {
             flush_cache(&snapshot, None),
             FlushOutcome::Flushed { entries, .. } if entries >= 2
         ));
-        cache_maintenance();
+        settle(|| other.entries() == 0).await;
         assert_eq!(other.entries(), 0);
+    }
+
+    /// Runs the maintenance pass until `done`, for at most two seconds.
+    async fn settle(done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            cache_maintenance();
+            if done() || std::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 }
