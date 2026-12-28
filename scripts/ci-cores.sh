@@ -64,6 +64,12 @@ report() {
     target=""
     # core.<command>.<pid>.<time>: only gatewayd's own cores are matched with the binary built here.
     case "$name" in core.gatewayd.*) target=$exe ;; esac
+    # The core records the path it was started from; prefer it, so that a run with more than one
+    # gatewayd binary matches each core with its own.
+    started_from=$(file -b "$core" 2>/dev/null | sed -n "s/.*execfn: '\([^']*\)'.*/\1/p")
+    if [ -n "$started_from" ] && [ -f "$started_from" ]; then
+      target=$started_from
+    fi
     {
       echo "================ $name ================"
       gdb -batch -nx \
@@ -82,7 +88,8 @@ report() {
     # The libraries of the crashed binary, copied as they are on this machine, so the core can be
     # read on another one.
     if [ -n "$target" ] && [ -f "$target" ]; then
-      cp -n "$target" "$dir/binaries/" 2>/dev/null
+      # Binaries of the same name from different folders: keep the folder in the copy's name.
+      cp -n "$target" "$dir/binaries/$(echo "$target" | tr '/' '_')" 2>/dev/null
       ldd "$target" 2>/dev/null | awk '$3 ~ /^\// {print $3}' | while read -r lib; do
         cp -nL "$lib" "$dir/binaries/" 2>/dev/null
       done

@@ -16,6 +16,9 @@ on:
       max_minutes:
         description: "Stop starting new processes after this many minutes"
         default: "14"
+      compare_ref:
+        description: "A branch to build as well and run against this one (alternating, so both see the same machine); empty for none"
+        default: ""
 
   # TEMPORARY: lets this pull request run the job once, before the workflow is on main.
   pull_request:
@@ -27,6 +30,8 @@ permissions:
 
 env:
   RUST_TOOLCHAIN: "1.99.1"
+  # TEMPORARY with the pull_request trigger: the pull request run compares against the response cache branch.
+  COMPARE_REF: ${{ inputs.compare_ref || (github.event_name == 'pull_request' && 'feat/cache-e4a') || '' }}
   OPENSSL_NO_VENDOR: "1"
   CARGO_TERM_COLOR: always
 
@@ -47,6 +52,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.COMPARE_REF != ''
+        with:
+          ref: ${{ env.COMPARE_REF }}
+          path: compare
+          persist-credentials: false
       - name: Install native build dependencies
         run: |
           sudo apt-get update
@@ -57,6 +68,11 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
         run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
+      - name: Build the release binary of the branch to compare
+        if: env.COMPARE_REF != ''
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+        run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd --manifest-path compare/Cargo.toml
       - name: Install the test dependencies
         run: |
           python3 -m venv .venv-e2e
@@ -83,7 +99,11 @@ jobs:
         run: |
           ulimit -c unlimited
           cd tests/integration
-          ../../.venv-e2e/bin/python startup_stress.py \
+          binaries=(--gatewayd "main=$PWD/../../target/release/gatewayd")
+          if [ -n "$COMPARE_REF" ]; then
+            binaries+=(--gatewayd "compare=$PWD/../../compare/target/release/gatewayd" --with-cache compare)
+          fi
+          ../../.venv-e2e/bin/python startup_stress.py "${binaries[@]}" \
             --cycles "$CYCLES" --parallel "$PARALLEL" --max-minutes "$MAX_MINUTES" \
             --summary "$RUNNER_TEMP/stress-summary.json"
       - name: Backtraces of crashed processes

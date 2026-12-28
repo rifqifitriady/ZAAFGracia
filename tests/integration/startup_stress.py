@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import glob
 import json
 import os
 import random
@@ -148,6 +149,13 @@ def build(name: str, port: int, shared: Shared) -> dict:
             }
         ]
         return route_plugins(config, ["p"])
+    if name == "cache":
+        # The response cache of the E4a branch: a route bound to a `response_cache` policy.
+        config = make_config(port, [upstream])
+        config["spec"]["policies"] = [{"id": "cache", "kind": "response_cache"}]
+        config["spec"]["routes"][0]["policy_ids"] = ["cache"]
+        config["spec"]["response_cache_store"] = {}
+        return config
     if name == "active-health":
         upstream["health"] = {
             "active": {"interval_ms": 1000, "timeout_ms": 500, "unhealthy_threshold": 1, "healthy_threshold": 1, "path": "/healthz"}
@@ -234,29 +242,60 @@ def one_cycle(index: int, name: str, gatewayd: Path, shared: Shared, ports: Port
     return result
 
 
+def drop_core(pid: int | None) -> None:
+    """Removes the core of process `pid`, when core dumps go to a folder (see scripts/ci-cores.sh)."""
+    try:
+        pattern = Path("/proc/sys/kernel/core_pattern").read_text().strip()
+    except OSError:
+        return
+    if pid is None or not pattern.startswith("/"):
+        return
+    for path in glob.glob(f"{os.path.dirname(pattern)}/core.*.{pid}.*"):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cycles", type=int, default=1000)
     parser.add_argument("--parallel", type=int, default=6)
     parser.add_argument("--max-minutes", type=float, default=15, help="stop starting new cycles after this long")
     parser.add_argument("--configs", default=",".join(CONFIGS), help="comma separated; default all")
-    parser.add_argument("--gatewayd", default=os.environ.get("GATEWAYD_BIN", str(REPO / "target" / "release" / "gatewayd")))
+    parser.add_argument(
+        "--gatewayd",
+        action="append",
+        help="[LABEL=]PATH of a binary; repeat to compare binaries (cycles alternate between them, so they share the machine's conditions)",
+    )
+    parser.add_argument("--with-cache", action="append", default=[], help="LABEL of a binary that also runs the `cache` configuration")
+    parser.add_argument(
+        "--keep-late-cores",
+        type=int,
+        default=3,
+        help="a process that crashes after it was ready is the known shutdown crash: keep the core of this many and delete the others, so that they do not crowd out the core of a crash before ready",
+    )
     parser.add_argument("--summary", help="write the JSON summary here")
     parser.add_argument("--canary", action="store_true", help="start one gatewayd, kill it with SIGABRT, and expect that to be reported")
     args = parser.parse_args()
 
-    gatewayd = Path(args.gatewayd)
-    if not gatewayd.exists():
-        print(f"{gatewayd} not found", file=sys.stderr)
-        return 2
-    names = args.configs.split(",")
+    binaries: dict[str, Path] = {}
+    for spec in args.gatewayd or [os.environ.get("GATEWAYD_BIN", str(REPO / "target" / "release" / "gatewayd"))]:
+        label, _, path = spec.partition("=") if "=" in spec else ("gatewayd", "", spec)
+        binaries[label] = Path(path)
+        if not binaries[label].exists():
+            print(f"{path} not found", file=sys.stderr)
+            return 2
+    labels = list(binaries)
+    base = args.configs.split(",")
+    plan = {label: base + (["cache"] if label in args.with_cache else []) for label in labels}
     work = Path(tempfile.mkdtemp(prefix="stress-", dir="/tmp"))
     shared = Shared(work)
     ports = Ports()
     if args.canary:
         # Proves that a crash is seen as one (and, with core dumps on, leaves a core).
         try:
-            result = one_cycle(0, "minimal", gatewayd, shared, ports, work, stop_with=signal.SIGABRT)
+            result = one_cycle(0, "minimal", binaries[labels[0]], shared, ports, work, stop_with=signal.SIGABRT)
         finally:
             shared.close()
             shutil.rmtree(work, ignore_errors=True)
@@ -269,15 +308,22 @@ def main() -> int:
     def worker(index: int) -> None:
         if time.monotonic() > stop_at:
             return
-        name = names[index % len(names)]
+        label = labels[index % len(labels)]
+        names = plan[label]
+        name = names[(index // len(labels)) % len(names)]
         try:
-            result = one_cycle(index, name, gatewayd, shared, ports, work)
+            result = one_cycle(index, name, binaries[label], shared, ports, work)
         except Exception as error:  # the harness itself failed; keep going and say so
             result = {"cycle": index, "config": name, "outcome": "harness error", "end": repr(error)}
+        result["binary"] = label
         with lock:
+            if result["outcome"] == "crash" and result.get("phase") == "stop":
+                late = sum(1 for r in results if r["outcome"] == "crash" and r.get("phase") == "stop")
+                if late >= args.keep_late_cores:
+                    drop_core(result.get("pid"))
             results.append(result)
             if result["outcome"] not in ("ok", "stopped early"):
-                print(f"cycle {index} [{name}] pid {result.get('pid')}: {result['outcome']} ({result.get('end')})", flush=True)
+                print(f"cycle {index} {label} [{name}] pid {result.get('pid')}: {result['outcome']} ({result.get('end')})", flush=True)
                 if result.get("stderr"):
                     print(result["stderr"], flush=True)
             elif len(results) % 200 == 0:
@@ -292,22 +338,28 @@ def main() -> int:
         shutil.rmtree(work, ignore_errors=True)
 
     elapsed = time.monotonic() - began
-    table: dict[str, collections.Counter] = {n: collections.Counter() for n in names}
-    for r in results:
-        table[r["config"]][r["outcome"]] += 1
-    outcomes = sorted({o for c in table.values() for o in c})
     lines = [f"{len(results)} of {args.cycles} cycles in {elapsed:.0f}s with {args.parallel} at a time", ""]
+    lines.append("| binary | starts | crashed before ready | crashed after ready | not ready or failed |")
+    lines.append("|---|---|---|---|---|")
+    for label in labels:
+        mine = [r for r in results if r["binary"] == label]
+        crashed = [r for r in mine if r["outcome"] == "crash"]
+        lines.append(
+            f"| {label} | {len(mine)} | {sum(1 for r in crashed if r['phase'] == 'start')} | "
+            f"{sum(1 for r in crashed if r['phase'] == 'stop')} | "
+            f"{sum(1 for r in mine if r['outcome'] not in ('ok', 'crash', 'stopped early'))} |"
+        )
+    outcomes = sorted({r["outcome"] for r in results})
+    lines += ["", "By configuration (every binary together):", ""]
     lines.append("| config | " + " | ".join(outcomes) + " |")
     lines.append("|---|" + "---|" * len(outcomes))
-    for n in names:
-        lines.append(f"| {n} | " + " | ".join(str(table[n][o]) for o in outcomes) + " |")
-    crashes = [r for r in results if r["outcome"] == "crash"]
+    for n in sorted({r["config"] for r in results}):
+        count = collections.Counter(r["outcome"] for r in results if r["config"] == n)
+        lines.append(f"| {n} | " + " | ".join(str(count[o]) for o in outcomes) + " |")
     lines.append("")
-    lines.append(
-        f"crashes: {len(crashes)}; not ready or failed: {sum(1 for r in results if r['outcome'] not in ('ok', 'crash', 'stopped early'))}"
-    )
-    for r in crashes:
-        lines.append(f"- cycle {r['cycle']} [{r['config']}] pid {r['pid']}, {r['end']}, in phase {r['phase']}")
+    for r in results:
+        if r["outcome"] == "crash":
+            lines.append(f"- cycle {r['cycle']} {r['binary']} [{r['config']}] pid {r['pid']}, {r['end']}, in phase {r['phase']}")
     text = "\n".join(lines)
     print(text)
     if args.summary:
