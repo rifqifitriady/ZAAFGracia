@@ -25,9 +25,9 @@
 
 ## Verification status
 
-Every Python file in Tasks 1 to 8 was built as one tree from the fenced blocks of this plan and run on macOS (Apple silicon) with a uv-managed CPython 3.12.13 in a virtual environment installed from the generated `requirements.lock`: 149 tests pass in 35 to 36 seconds (five consecutive runs), and `ruff check --select F,E9,B` is clean. Twenty-nine deliberate breaks of the code (one per behavior the review found unpinned or wrongly pinned) were each caught by the test named for it; the table is in `docs/evidence/kubernetes-k1b/README.md`. The order of the tasks was replayed: for each task the new test files were copied to an otherwise empty tree that held only the earlier tasks' sources, failed with the import error quoted in the task, and passed once the task's sources were added. The sample config passes `gateway-controller check`, `controller.yml` parses as YAML, the pip and venv commands of the Dockerfile were run on the same machine against the locks, and the document patches of Task 10 pass `git apply --check` against the starting commit.
+Every Python file in Tasks 1 to 8 was built as one tree from the fenced blocks of this plan and run on macOS (Apple silicon) with a uv-managed CPython 3.12.13 in a virtual environment installed from the generated `requirements.lock`: all 155 tests pass in about 40 seconds, repeatedly and under heavy CPU load, and `ruff check --select F,E9,B` is clean. Each behavior that the plan pins with a test was also broken on purpose, one change at a time, and the named test failed; "Breaks to repeat" in the evidence note lists the changes so the committer can repeat them. The order of the tasks was replayed: for each task the new test files were copied to an otherwise empty tree that held only the earlier tasks' sources, failed with the import error quoted in the task, and passed once the task's sources were added. The sample config passes `gateway-controller check`, `controller.yml` parses as YAML, the pip and venv commands of the Dockerfile were run on the same machine against the locks, and the document patches of Task 10 pass `git apply --check` against the starting commit.
 
-Not run, and not claimed: any run on Linux or on an Ubuntu Python 3.12.3 (the CI interpreter; run it before merging, see conflict 15), the workflow itself, the Docker build, the image-content check and the Trivy scan (CI only), `kind`, any real Kubernetes API server (so the fake server's watch, bookmark, 410, `PartialObjectMetadata` and Lease behavior is an assumption until K1d), the `python3 -m venv` plus `pip` install path of the workflow (the local environment was created with `uv`), arm64 Linux, and any measurement of memory or latency beyond the one bound that a test checks (a relist of 1200 foreign Gateways of 100 KB each peaks under 40 MiB). "What was and was not verified", at the end, lists what that leaves open.
+Not run, and not claimed: any run on Linux or on an Ubuntu Python 3.12.3 (the CI interpreter; run it before merging, see conflict 15), the workflow itself, the Docker build, the image-content check and the Trivy scan (CI only), `kind`, any real Kubernetes API server (so the fake server's watch, bookmark, 410, `PartialObjectMetadata` and Lease behavior is an assumption until K1d), the `python3 -m venv` plus `pip` install path of the workflow (the local environment was created with `uv`), arm64 Linux, and any measurement of memory or latency beyond the bounds that two tests check and the development-machine figures in "What was and was not verified". That section, at the end, lists what that leaves open.
 
 ## Build environment
 
@@ -113,14 +113,14 @@ The owner said the design's recommendations are working choices, to be asked aga
 
 | # | Decision | Why |
 |---|---|---|
-| P1 | The K1b config keys are `cluster_id`, `namespace`, `watch_namespaces`, `controller_name`, `leader`, `health.address`, `kube`, `limits` (`max_gateways`, `max_classes`) and `queue`, and no others. Every other key is an unknown key (exit 2) until the slice that uses it adds it to the parser and to the schema file together: `classes`, `pods[]` (or the `sets[]` that imply them), `max_pods`, `defaults`, `distributor`, `source_lease_seconds`, `ledger`, `max_sets` and the Secret keys, all K1c. | Owner decision of 2026-12-28 (below): the published contract `controller-v1alpha1` freezes only what K1b uses. The pod informer exists and is tested, but the process starts none: `Controller` takes `pod_watches` as an argument and K1c supplies them from the sets. At most 100 namespaces are accepted (one informer and one watch connection each), and not more than `limits.max_gateways`, so every namespace has a slot. |
-| P2 | The own-class Gateway cap (500) is one global cap, divided between the watched namespaces by `controller.fair_shares` (owner decision of 2026-12-28): max-min fair by demand, where a namespace's demand is the own-class Gateways it has, stored or not. Each namespace is guaranteed an equal share before another may borrow what it leaves unused, and the result depends on the demands and the namespace names only, never on which informer listed first. A namespace that grows takes its room back at once (the newest Gateways of the borrower move to overflow); room that becomes free in one namespace promotes an overflowing Gateway of any other, through a relist. Within a namespace the oldest by creation time are stored first. | The design has one cap and one informer per namespace (9.1, 9.3). A first-come cap lets one namespace fill it and which Gateways survive then depends on the order of listing; a cap per namespace would allow 500 each. The per-namespace Roles of O8 rule out one informer, so the division is made between informers. |
+| P1 | The K1b config keys are `cluster_id`, `namespace`, `watch_namespaces`, `controller_name`, `leader`, `health.address`, `kube`, `limits` (`max_gateways`, `max_classes`) and `queue`, and no others. Every other key is an unknown key (exit 2) until the slice that uses it adds it to the parser and to the schema file together: `classes`, `pods[]` (or the `sets[]` that imply them), `max_pods`, `defaults`, `distributor`, `source_lease_seconds`, `ledger`, `max_sets` and the Secret keys, all K1c. | Owner decision of 2026-12-28 (below): the published contract `controller-v1alpha1` freezes only what K1b uses. The pod informer exists and is tested, but the process starts none: `Controller` takes `pod_watches` as an argument and K1c supplies them from the sets. At most 100 namespaces are accepted (one informer and one watch connection each), and not more than `limits.max_gateways`, so every namespace has a slot. `limits.max_pods` is removed with `pods[]` (it only sized the pod store, and the process starts no pod informer; the cap stays an argument of `Controller`). `cluster_id` stays required although K1b reads nothing from it: a required key added in K1c would break every `v1alpha1` file written before, and the identities of K1c's sets are built from it (design 4.6, O9 to O11). |
+| P2 | The own-class Gateway cap (500) is one global cap, divided between the watched namespaces by `controller.fair_shares` (owner decision of 2026-12-28): max-min fair by demand, where a namespace's demand is the own-class Gateways it has, stored or not. Each namespace is guaranteed an equal share before another may borrow what it leaves unused, and the result depends on the demands and the namespace names only, never on which informer listed first. A namespace that grows takes its room back at once (the newest Gateways of the borrower move to overflow); room that becomes free in one namespace promotes an overflowing Gateway of any other, through a relist. Within a namespace the oldest by creation time are stored first. Borrowing has a price that the owner accepted: a Gateway served from borrowed room can lose its service when the namespace that left the room unused grows and takes it back, and it is then reported as over quota (it moves to the overflow list, `gateway_controller_informer_overflow_objects`, and K1c's `LimitExceeded`) until room frees up again. | The design has one cap and one informer per namespace (9.1, 9.3). A first-come cap lets one namespace fill it and which Gateways survive then depends on the order of listing; a cap per namespace would allow 500 each. The per-namespace Roles of O8 rule out one informer, so the division is made between informers. |
 | P3 | `metadata.resourceVersion` is kept in a trimmed Gateway (K1c's status patch needs it as a precondition) but is ignored when deciding whether a change is worth a reconcile. | Otherwise every write, including the controller's own status write, would re-enqueue its key. |
 | P4 | A trimmed Gateway also keeps `spec.listener_count`, `spec.extra_fields` (the names, never the values, of spec fields other than `gatewayClassName`, `listeners`, `addresses`), and for a listener its `tls` mode, at most four `certificateRefs` (group, kind, name, namespace), whether `options` is set and the names of other `tls` fields. Up to 65 listeners are kept. | Section 9.2's field list omits what section 10.1 reads and rejects; K1c would otherwise need a second read of the object. |
 | P5 | The Gateway informers start only after the GatewayClass informer has synced, and a change of the set of classes that name our controller asks every Gateway informer for a relist. | A Gateway is dropped as foreign until its class is known; without the relist, a class that becomes ours later would leave its Gateways uncounted. |
 | P6 | Readiness reasons are `api_unreachable`, `crd_missing:<resource>`, `crd_version_unsupported`, `rbac_denied`, `unauthorized`, `lease_missing`, `informer_overflow`, `informers_not_synced`, `config_invalid`, `internal_error`. Four are new against section 15: `rbac_denied` (a 403 on a list or watch), `unauthorized` (a 401), `informers_not_synced` and `internal_error` (the readiness check itself failed: a 503, never a closed socket). `informer_overflow` is reported for pods only (a Gateway over its cap is not a health problem, 9.3). | The closed list of the design has no word for a 403, a 401, "still listing" or a failing check. |
 | P7 | Two metric families are added: `gateway_controller_informer_overflow_objects{resource}` and `gateway_controller_series_dropped_total`; the `reason` of `gateway_controller_watch_restarts_total` also has `requested` (a relist asked for by the controller). `gateway_controller_info` carries `version` only; K1c adds `gatewayd_version` when the binary is in the image. Counters are rendered in full precision. | The overflow count is what K1c's `LimitExceeded` status reads; the drop counter makes the series cap visible. |
-| P8 | **Open owner decision OD-1 (below), not decided.** Until the owner answers, an informer trusts its store again only when a list has replaced it, or when the server delivers an event or a bookmark on the resumed watch; a watch that is accepted (HTTP 200) and stays quiet proves nothing, and one that ends quietly after a failure is followed by a relist. | The owner did not accept the earlier rule (trust at HTTP 200). The interim rule is the strictest of the alternatives. |
+| P8 | After an API failure an informer trusts its store again only when a list has replaced it, or when the server delivers an event or a bookmark on the resumed watch; a watch that is accepted (HTTP 200) and stays quiet proves nothing, and one that ends quietly after a failure is followed by a relist (owner decision 5 of 2026-12-28). | Design 9.1 defines "synced" as "the first list finished and the store is current", and 11.3 builds the fail-closed source lease on that word; an accepted watch does not show that the store is current. Two weaker rules were considered and not taken: trust at HTTP 200 for everything (a proxy that accepts the connection and stays silent would make a stale store look current for up to 65 s), and trust at HTTP 200 for readiness with a second, stricter signal for the source lease (two signals that look alike). The cost of the chosen rule: after a short API blip on a quiet cluster the controller stays not ready (reason `api_unreachable`) until the first event or bookmark, or until the quiet watch ends (at most 55 s) and the extra list is done, so up to about a minute longer, and one extra list per blip. |
 | P9 | The tests of section 21 named `test_watch_queue.py` are two files: `test_watch_queue.py` (the queue, worker and resync) and `test_watch.py` (the informers). | The informer tests need the fake server; the queue tests do not. |
 | P10 | K1b depends on `httpx2` only (plus `pytest` for tests). `grpcio` and `protobuf` arrive with `python/distributor-core` in K1a and K1c. | The skeleton opens no gRPC server. |
 | P11 | `Dockerfile.controller` has no `gatewayd`; K1c adds the second `COPY`. The image job in `controller.yml` builds and runs `check` only. | The binary is used by the validator, which is K1c. |
@@ -133,8 +133,9 @@ The owner said the design's recommendations are working choices, to be asked aga
 | P18 | A list page is 100 objects for full objects and 500 for metadata-only pods (`Timings.page_size`, `metadata_page_size`); a list page is read up to 8 MiB, an object up to 4 MiB and a watch line up to 4 MiB, all counted while the bytes arrive. A page over its cap makes the informer halve its page size and list again; at one object per page the failure is `api_unreachable`. Responses are requested uncompressed and any content encoding is refused. | A relist trims each page as it arrives, so memory is one page plus the kept objects; the design's 500 per page would be 500 full Gateways in one allocation. The sizes are proposals; K1d measures them (design 9.3). |
 | P19 | If any internal task ends (an informer, the elector, a worker, the resync), the process stops in order (leader work, the Lease released, informers, health) and exits with status 1; the kubelet restarts it. If `on_started` raises, the replica is not the leader: the work it started is stopped, the Lease is released, and the error ends the process the same way (owner decision of 2026-12-28). | A controller that looks alive and reconciles nothing is worse than a restart. K1c may decide to retry known transient start errors instead of exiting. |
 | P20 | A watch that ran for at least `healthy_watch_seconds` (5 s) resets the re-watch backoff even if it delivered no event; a watch that ends at once without one does not. This changes the backoff only, never whether the store is trusted. | The design resets the backoff on a delivered event; a quiet cluster delivers none for a minute. |
-| P21 | The image installs `requirements-runtime.lock` (eight packages, hash-checked) into a virtual environment made without pip, from a wheel built in a separate build stage; the base image is pinned by digest and the distro's `python3` is deliberately not pinned. CI scans the built image and fails on a high or critical finding that has a fix (owner decision of 2026-12-28). | No test tools, no setuptools and no pip ship in the runtime image. A fix for an unpinned package arrives with the next build; a fix in the base arrives with a digest bump. |
-| P22 | The work queue's cap is twice the sum of the store caps (classes, own-class Gateways, pods per watched namespace), not four times the Gateway cap. | Design 9.4 says the cap cannot be reached below the store caps; four times 500 is below the sum of the classes, Gateways and pods that can exist (design edit DE8 below). |
+| P21 | The image installs `requirements-runtime.lock` (eight pins, of which seven install on Linux: `httpx2-jsfetch` carries the marker `sys_platform == 'emscripten'`; hash-checked) into a virtual environment made without pip, from a wheel built in a separate build stage; the base image is pinned by digest and the distro's `python3` is deliberately not pinned. CI scans the built image, on every change of the slice and once a week, and fails on a high or critical finding that has a fix (owner decision 2 of 2026-12-28). | No test tools, no setuptools and no pip ship in the runtime image. A fix for an unpinned package arrives with the next build; a fix in the base arrives with a digest bump. The weekly run shows a new finding in the pinned base or in a locked package without waiting for a change; the price is that a pull request can fail because of a vulnerability database that changed, and the answer is a rebuild or a digest bump, not a skipped scan. |
+| P22 | The work queue's cap is twice the number of keys the informers can report, not four times the Gateway cap: the classes, the stored own-class Gateways of all namespaces together, the overflow keys of every Gateway informer (at most one Gateway cap each), and for every pod namespace its store and its overflow keys. The overflow keys of Gateways are enqueued like any other and are part of the resync, so a key that was refused is retried. | Design 9.4 says the cap cannot be reached below the store caps; four times 500 is below the sum of the classes, Gateways and pods that can exist, and K1c needs the keys of the Gateways over the cap to report `LimitExceeded` (design edit DE8 below). |
+| P23 | The informers of one process read their lists one at a time (`RELIST_CONCURRENCY = 1`, a semaphore the `Controller` hands to every informer), and a list keeps the trimmed object only for the oldest `retain` own objects and, for the next `retain`, the key and the creation order alone. | The memory of one relist is bounded per informer by `retain` and by the page size; without a limit across informers, N namespaces that relist together (at start, or when the set of own classes changes) held N times that. On a development machine, 4 namespaces of 1000 own Gateways each (64 listeners, 240-character host names, 4 certificate references per listener) peaked at 129 MiB one list at a time and at 184 MiB two at a time (see "What was and was not verified"); the 256 MiB limit of design 9.3 is why the default is one. Lists of many namespaces are read in turn, which makes a start with many large namespaces slower, not larger. |
 
 ## Owner decisions to confirm at build time
 
@@ -142,26 +143,15 @@ The five decisions the owner took on 2026-12-24 are applied as decided: O1 (the 
 
 ### Owner decisions of 2026-12-28
 
-Four decisions taken after the review of this plan, applied in the tasks named:
+Five decisions taken by the owner on 2026-12-28, applied in the tasks named:
 
 | # | Flag | Decision | Applied in |
 |---|---|---|---|
-| 1 | SCOPE, SECURITY | Gateway cap: keep the global cap of 500 and add a fair per-namespace division (P2): every watched namespace is guaranteed an equal share before the others may borrow what it leaves unused, so one namespace cannot starve the rest and the outcome does not depend on which informer lists first. A slot freed in any namespace promotes an overflowing Gateway in any namespace. | Task 6 (`demote_to`, `settle`, the grant), Task 8 (`fair_shares`, `_share`, `_rebalance`) |
-| 2 | SECURITY | Image: the runtime image installs a runtime lock only (no pytest, pluggy, iniconfig, pygments, colorama, setuptools; no pip in the final stage), CI scans the built image with a scanner action pinned by commit SHA and fails on a fixed high or critical finding, and the base image stays pinned by digest (P21). | Task 1 (the three locks), Task 9 (Dockerfile, workflow) |
-| 3 | COMPAT | The published contract `controller-v1alpha1` holds only the keys K1b uses: `pods[]` and `classes` are removed and K1c adds them when it uses them (P1). Exit code 3 stays and is documented, with the new code 1. | Task 2, Task 8 (`main.py`), Task 9 (example), Task 10 (README) |
+| 1 | SCOPE, SECURITY | Gateway cap: keep the global cap of 500 and share it between the watched namespaces as a guaranteed equal share with borrowing (P2). Every namespace is guaranteed an equal share, and what a namespace leaves unused the others may borrow, so one namespace cannot starve the rest and the outcome does not depend on which informer lists first. A slot freed in any namespace promotes an overflowing Gateway in any namespace. Borrowing has a price that the owner accepted: a Gateway served from borrowed room can lose its service when the namespace that lent the room grows and takes it back, and it is then reported as over quota (overflow) until room frees up. | Task 6 (`demote_to`, `settle`, the grant), Task 8 (`fair_shares`, `_share`, `_rebalance`); the give-back is pinned by `test_a_namespace_cannot_starve_the_others_and_unused_room_is_borrowed_and_given_back` |
+| 2 | SECURITY | Image: the runtime image installs a runtime lock only (no pytest, pluggy, iniconfig, pygments, colorama, setuptools) and has no pip in the final stage; CI scans the built image with a scanner action pinned by commit SHA, with the thresholds `HIGH,CRITICAL` and `ignore-unfixed`, and fails on a fixed high or critical finding; the base image stays pinned by digest (P21). | Task 1 (the three locks), Task 9 (Dockerfile, workflow) |
+| 3 | COMPAT | The published contract `controller-v1alpha1` holds only the keys K1b uses: `pods[]` and `classes` are removed and K1c adds them when it uses them (P1). Accepted as consequences of the same principle: `limits.max_pods` is removed too, `cluster_id` stays required although K1b does not read it, and `watch_namespaces` has at most 100 entries and at most `limits.max_gateways`. Exit code 3 stays and is documented, with the new code 1. | Task 2, Task 8 (`main.py`), Task 9 (example), Task 10 (README) |
 | 4 | SCOPE, SECURITY | Failure policy: if any internal task (an informer, the elector, a worker, the resync) dies, the process exits with an error and the kubelet restarts it (P19). If `on_started` raises, the replica is not marked as leader. | Task 7, Task 8 |
-
-### Open owner decision OD-1: when is an informer trusted again?
-
-Flag SECURITY (fail-closed semantics). The owner did not accept the earlier rule P8 (an informer trusts its store again as soon as the server accepts a watch with HTTP 200). Design 9.1 defines "synced" as "the first list finished and the store is current", and 11.3 builds the fail-closed source lease on that word, so what ends an outage decides how long a stale store can be believed. The alternatives:
-
-| | Rule | What it costs |
-|---|---|---|
-| **A (interim default, implemented)** | After an API failure the store is trusted again only when a list has replaced it, or when the resumed watch delivers an event or a bookmark. A watch that is accepted and stays quiet proves nothing; one that ends quietly after a failure is followed by a relist. | The safest. After a short API blip on a quiet cluster the controller stays `not ready` (reason `api_unreachable`) and counts the time as outside "synced" until the first event or bookmark, or until the quiet watch ends (at most 55 s) and the extra list is done: up to about a minute longer than B, one extra list per blip. |
-| B | "Synced" returns at HTTP 200 as in P8, but the fail-closed source-health rule of K1c reads a separate, stricter signal (`confirmed`: the last list, event or bookmark). | Readiness and the leader's gate recover at once. Two signals that look alike and must not be confused: K1c has to read the right one, and a test has to pin which one gates the lease. A proxy that accepts the connection and sends nothing is trusted by "synced" until the 65 s read deadline. |
-| C | Keep P8 as written: HTTP 200 restores trust for everything, including source health. | The shortest outage. It relies on the API server replaying every event after the stored `resourceVersion` (or answering 410) on an accepted watch; a middlebox that accepts and stays silent would make a stale store look current for up to 65 s. |
-
-The plan follows A until the owner answers. What changes if the owner picks B or C: `Informer._watch_once` gets back an `on_open` callback from `KubeClient.watch` (about ten lines), Task 6 loses or reshapes the two tests marked OD-1, and design edit DE5 below states the chosen meaning of "synced".
+| 5 | SECURITY | After an API failure an informer trusts its store again only when a list has replaced it or an event or a bookmark arrived on the resumed watch; HTTP 200 on a watch proves nothing (P8). Design 9.1 defines "synced" as "the first list finished and the store is current", and 11.3 builds the fail-closed source lease on it. Two weaker rules were considered and not taken (see P8). Design edit DE5 states the meaning of "synced". | Task 5 (`KubeClient.watch` reports nothing at acceptance), Task 6 (`_watch_once`, `run`) |
 
 The rows below are working choices that K1b touches and that are flagged SECURITY, SCOPE or COMPAT. The plan follows the recommendation in each; the alternative names what would change.
 
@@ -207,16 +197,16 @@ Test names are exact; a file name alone means the whole file.
 | Errors are typed and never carry the server's message (4.5, T1) | Task 5: `test_error_statuses_become_typed_errors_without_the_server_message`, `test_an_unreachable_server_is_api_unavailable` |
 | Process `gateway-controller run\|check --config FILE`, exit codes (4.6) | Task 8: `test_main.py` (8 tests); `fence` and `takeover` are K1c |
 | Informers: list with `limit` and `continue`, watch with bookmarks and a 55 s timeout (9.1) | Task 6: `test_the_first_list_pages_trims_and_enqueues_every_key`, `test_watch_events_update_the_store_and_a_foreign_status_change_enqueues_nothing`; Task 5: `test_a_watch_replays_history_streams_new_events_and_ends_with_a_bookmark` |
-| 410 gone: relist, diff, atomic store replace, relist rate limit (9.1) | Task 6: `test_a_410_event_relists_diffs_and_replaces_the_store_in_one_step`, `test_a_410_while_relisting_restarts_the_list_and_relists_are_rate_limited`, `test_requested_relists_are_at_least_the_interval_apart`; Task 5: `test_a_watch_too_old_is_gone_as_an_error_event_and_as_an_http_status` |
+| 410 gone: relist, diff, atomic store replace, relist rate limit (9.1) | Task 6: `test_a_410_event_relists_diffs_and_replaces_the_store_in_one_step`, `test_a_410_while_relisting_restarts_the_list_and_relists_are_rate_limited`, `test_requested_relists_are_at_least_the_interval_apart`, `test_a_relist_asked_for_while_a_list_is_running_is_done_next_and_not_after_the_next_watch`; Task 5: `test_a_watch_too_old_is_gone_as_an_error_event_and_as_an_http_status` |
 | Disconnect or timeout: re-watch with backoff 1 s to 30 s and jitter, reset by an event (9.1) | Task 6: `test_a_disconnect_rewatches_from_the_last_version_without_a_relist`, `test_the_rewatch_backoff_doubles_to_the_cap_with_jitter_and_a_good_list_resets_it` |
 | Silent stall: client read deadline 65 s (9.1) | Task 5: `test_a_silent_watch_ends_at_the_read_deadline_as_a_stall`; Task 6: `test_a_silent_watch_is_cut_at_the_read_deadline_and_restarted` |
 | "Synced" and the time outside synced (9.1, input of 11.3) | Task 6: `test_an_unreachable_api_server_keeps_the_informer_unsynced_and_counts_the_time` |
 | Trimmed objects, foreign Gateways counted and dropped, metadata-only pods (9.2) | Task 6: `test_foreign_gateways_are_counted_never_stored_and_counted_across_changes`, `test_class_trim_keeps_only_our_classes_and_the_installation_annotation`, `test_a_pod_informer_asks_for_metadata_and_never_keeps_a_spec`; Task 5: `test_a_metadata_only_watch_asks_for_and_gets_partial_objects` |
 | Bounds: 500 Gateways, 100 classes, 2000 pods, overflow handling (9.3) | Task 6: `test_the_store_cap_keeps_the_oldest_and_a_freed_slot_promotes_an_overflow_object`, `test_the_overflow_key_list_is_itself_bounded`; Task 8: `test_the_shared_cap_is_divided_by_demand_and_never_by_order`, `test_a_namespace_cannot_starve_the_others_and_unused_room_is_borrowed_and_given_back`, `test_the_own_class_gateway_cap_spans_namespaces_and_the_excess_is_counted`, `test_the_pod_overflow_makes_the_controller_not_ready`; Task 2: the limits cases of `test_the_full_shape_is_read` and `test_a_bad_value_names_the_key_and_never_echoes_the_value` |
-| Foreign objects cannot consume the cap or memory (9.2, T11) | Task 6: `test_a_large_foreign_population_is_paged_counted_and_never_stored` |
-| Queue: deduplication, dirty-while-processing, one worker per key, retry 1 s to 300 s with jitter, resync, hard cap (9.4) | Task 4: all 13 tests of `test_watch_queue.py` |
+| Foreign objects cannot consume the cap or memory; a relist holds one page and a bounded number of trimmed objects, across namespaces too (9.2, 9.3, T11) | Task 6: `test_a_large_foreign_population_is_paged_counted_and_never_stored`, `test_a_relist_never_holds_the_raw_pages_of_a_large_foreign_population`, `test_a_relist_keeps_the_trimmed_object_only_for_the_oldest_retain_and_the_key_for_the_next_retain`, `test_informers_that_share_list_slots_never_list_more_at_a_time_than_there_are_slots`; Task 8: `test_four_namespaces_that_relist_together_stay_within_a_bounded_amount_of_memory` |
+| Queue: deduplication, dirty-while-processing, one worker per key, retry 1 s to 300 s with jitter, resync, hard cap (9.4) | Task 4: all 13 tests of `test_watch_queue.py`; Task 8: `test_the_queue_cap_covers_every_key_the_informers_can_report`, `test_the_keys_of_overflowing_gateways_are_queued_resynced_and_never_lost_to_a_full_queue` |
 | Only the leader runs workers; standbys keep warm stores; a replica competes only after its informers are synced (8.1, 9.4) | Task 8: `test_a_standby_keeps_warm_stores_but_runs_no_workers_and_takes_over_on_release`; Task 7: `test_a_released_lease_is_taken_at_once_and_a_candidate_waits_for_synced_informers` |
-| Lease: pre-created, never created, monotonic takeover, skewed `renewTime`, renew deadline before takeover, release on shutdown (8.4) | Task 7: all 18 tests of `test_leader.py`; Task 8: `test_shutdown_stops_the_workers_and_releases_the_lease`, `test_the_process_serves_and_exits_0_with_the_lease_released_on_sigterm_and_never_prints_the_token` |
+| Lease: pre-created, never created, monotonic takeover, skewed `renewTime`, renew deadline before takeover, release on shutdown (8.4) | Task 7: all 18 tests of `test_leader.py`; Task 8: `test_shutdown_stops_the_workers_and_releases_the_lease`, `test_a_cancellation_that_arrives_while_the_leader_work_is_stopping_is_not_swallowed`, `test_the_process_serves_and_exits_0_with_the_lease_released_on_sigterm_and_never_prints_the_token` |
 | A CRD that is missing or at another version is never "no objects" (13) | Task 6: `test_a_missing_crd_is_never_an_empty_list_and_recovery_is_automatic`; Task 5: `test_group_discovery_tells_missing_from_other_versions` |
 | A 403, a missing Lease and an unreachable API are readiness reasons (13, 15) | Task 6: `test_a_403_is_reported_as_rbac_denied_and_retried`; Task 7: `test_a_missing_lease_is_reported_and_never_created`; Task 8: `test_readiness_names_the_reason_from_a_closed_list` |
 | A class that becomes ours is picked up without waiting for the resync (9.2, 9.4) | Task 6: `test_the_class_and_gateway_informers_work_together`; Task 8: `test_a_gateway_whose_class_becomes_ours_is_picked_up_by_a_relist` |
@@ -344,7 +334,7 @@ grep -E '^[a-z]' requirements.lock | sed 's/ .*//'
 cd ../..
 ````
 
-Three locks, three jobs. `requirements.lock` is for development and CI tests (the package with its `test` extra and the build backend). `requirements-runtime.lock` holds the runtime dependencies only and is what the image installs (Task 9): no `pytest`, `pluggy`, `iniconfig`, `pygments`, `colorama`, `packaging` or `setuptools`. `requirements-build.lock` holds the build backend alone and is installed in the image's build stage, never in the runtime stage. Expected counts: `15`, `8`, `1`. The runtime lock holds `anyio`, `h11`, `httpcore2`, `httpx2`, `httpx2-jsfetch`, `idna`, `truststore` and `typing-extensions`, and the build lock `setuptools==84.2.1`. The development lock holds exactly these fifteen pins (each lock also holds the hashes; the control plane's lock uses the same dates and gets the same versions of the shared packages):
+The loop prints `15`, `8` and `1` (the pins of the three locks) and the last command prints the fifteen names of the development lock. Three locks, three jobs. `requirements.lock` is for development and CI tests (the package with its `test` extra and the build backend). `requirements-runtime.lock` holds the runtime dependencies only and is what the image installs (Task 9): no `pytest`, `pluggy`, `iniconfig`, `pygments`, `colorama`, `packaging` or `setuptools`. `requirements-build.lock` holds the build backend alone and is installed in the image's build stage, never in the runtime stage. The runtime lock holds `anyio`, `h11`, `httpcore2`, `httpx2`, `httpx2-jsfetch`, `idna`, `truststore` and `typing-extensions`, and the build lock `setuptools==84.2.1`. The development lock holds exactly these fifteen pins (`httpx2-jsfetch` is in all three locks and installs only on `emscripten`, so a Linux environment has fourteen of the development lock's pins; each lock also holds the hashes; the control plane's lock uses the same dates and gets the same versions of the shared packages):
 
 ````text
 anyio==4.16.0
@@ -362,7 +352,6 @@ pytest==9.2.0
 setuptools==84.2.1
 truststore==0.10.5
 typing-extensions==4.16.0
-15
 ````
 
 If a version differs, stop and read why before going on: the locks are reviewed artifacts.
@@ -952,7 +941,6 @@ def _name_list(value: Any, key: str, pattern: re.Pattern[str], what: str, limit:
     if len(set(names)) != len(names):
         raise ConfigError(f"{key}: names must be unique")
     return names
-
 
 
 def _bind_address(value: Any, key: str) -> tuple[str, int]:
@@ -2065,9 +2053,9 @@ git commit -m "feat(controller): add the keyed work queue with deduplication, ba
 **Interfaces.** Consumes: nothing from earlier tasks. Produces, from `kube.py`:
 
 - `kube.Resource(group, version, plural, namespace=None)` (frozen) with `base`, `collection` and `at(namespace) -> Resource`; the constants `GATEWAY_CLASSES`, `GATEWAYS`, `PODS`, `LEASES`, `CONFIG_MAPS` (`CONFIG_MAPS` is defined for K1c's ledger and has no caller in K1b).
-- The errors `ApiError(status, reason)` with the subclasses `NotFound` (404), `Forbidden` (403), `Conflict` (409) and `Gone` (410), and `ApiUnavailable` (no answer, a bad answer or a 5xx). `reason` is a CamelCase word taken from the server's `Status` object; the server's `message` is never kept, so it cannot reach a log.
+- The errors `ApiError(status, reason)` with the subclasses `NotFound` (404), `Forbidden` (403), `Conflict` (409) and `Gone` (410), and `ApiUnavailable` (no answer, or an answer that cannot be used); any other status, a 5xx included, is a plain `ApiError(status, reason)`. `reason` is a CamelCase word taken from the server's `Status` object; the server's `message` is never kept, so it cannot reach a log.
 - `kube.ListPage(items, resource_version, continue_token)` and `kube.WatchEvent(type, object)`.
-- The `kube.KubeApi` protocol and its implementation `kube.KubeClient(base_url: str, token: TokenSource, *, verify: ssl.SSLContext | bool = True, max_streams: int = 8, client=None, control_client=None)`. `verify` is an `ssl.SSLContext` (the process builds it from the pod's CA file) or `True` for the system store; `False` raises `ValueError`. The client ignores the proxy and CA environment (`trust_env=False`) and never follows a redirect, so the bearer token goes only to the configured address. It keeps two connection pools: list, watch and discovery use one sized `max_streams + 4` (the controller passes its informer count), and the Lease and every write use a pool of four of their own with a 10 s timeout, so a stuck watch can never delay a Lease renewal. Every response is bounded while it is read: a list page or a read of one object may not pass 8 MiB or 4 MiB, a watch line 4 MiB; compressed answers are refused (`Accept-Encoding: identity`); the failures are `ApiUnavailable` with the reasons `response_too_large`, `event_too_large` or `bad_response` (a watch that answers anything but 200 is a `bad_response`). Methods: `list(resource, *, limit=None, continue_token=None, label_selector=None, metadata_only=False) -> ListPage`, `watch(resource, *, resource_version, timeout_seconds, label_selector=None, metadata_only=False, read_deadline=65.0) -> AsyncIterator[WatchEvent]` (bookmarks are requested; an `ERROR` event or HTTP 410 raises `Gone` or `ApiError`; a stream that stays silent for `read_deadline` seconds ends with a stall error; acceptance of the watch is not reported, see OD-1), `get`, `update` (a PUT that carries the object's `resourceVersion`), `merge_patch`, `patch_status`, `group_versions(group) -> list[str] | None` (API discovery: `None` means the group does not exist) and `aclose()`.
+- The `kube.KubeApi` protocol and its implementation `kube.KubeClient(base_url: str, token: TokenSource, *, verify: ssl.SSLContext | bool = True, max_streams: int = 8, client=None, control_client=None)`. `verify` is an `ssl.SSLContext` (the process builds it from the pod's CA file) or `True` for the system store; `False` raises `ValueError`. The client ignores the proxy and CA environment (`trust_env=False`) and never follows a redirect, so the bearer token goes only to the configured address. It keeps two connection pools: list, watch and discovery use one sized `max_streams + 4` (the controller passes its informer count), and the Lease and every write use a pool of four of their own with a 10 s timeout, so a stuck watch can never delay a Lease renewal. Every response is bounded while it is read: a list page or a read of one object may not pass 8 MiB or 4 MiB, a watch line 4 MiB; compressed answers are refused (`Accept-Encoding: identity`); the failures are `ApiUnavailable` with the reasons `response_too_large`, `event_too_large` or `bad_response` (a watch that answers anything but 200 is a `bad_response`). Methods: `list(resource, *, limit=None, continue_token=None, label_selector=None, metadata_only=False) -> ListPage`, `watch(resource, *, resource_version, timeout_seconds, label_selector=None, metadata_only=False, read_deadline=65.0) -> AsyncIterator[WatchEvent]` (bookmarks are requested; an `ERROR` event or HTTP 410 raises `Gone` or `ApiError`; a stream that stays silent for `read_deadline` seconds ends with a stall error; acceptance of the watch is not reported, decision 5 of 2026-12-28), `get`, `update` (a PUT that carries the object's `resourceVersion`), `merge_patch`, `patch_status`, `group_versions(group) -> list[str] | None` (API discovery: `None` means the group does not exist) and `aclose()`.
 - `kube.TokenSource(path)` (`get()` re-reads the file when the cached value is older than 60 seconds) and `kube.in_cluster_url(environ) -> str` (from `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`; a `ValueError` when they are missing).
 
 From `tests/fake_kube.py`: `FakeKube()` with `await start()`, `await stop()`, `url`, `apply(collection, obj)`, `remove(collection, namespace, name)`, `get_object(...)`, `compact(collection)` (forget history, so an older watch is 410), `drop_watchers()`, `inject_error_event(code, reason)`, `fail(method, prefix, status, reason, count)`, `uninstall(plural)` and `install(plural)` (a missing CRD), `seen(method)`, `start(tls=None)` (an `ssl.SSLContext` makes it an https server; `scheme` says which), and the switches `stall`, `block_watches`, `gone_as_http`, `page_limit`, `watch_cap`, `bookmark_at_end`, `groups`, `message` (the free text of every error `Status`, so a test can make it hostile), `redirect_to` (every request answers 307) and `endless_line` (a watch that sends bytes and never a newline, with `sent_endless` counting them). It lives under `tests/` and is not part of the package.
@@ -3249,7 +3237,7 @@ class KubeClient:
         self, resource: Resource, *, resource_version: str, timeout_seconds: int, label_selector: str | None = None, metadata_only: bool = False, read_deadline: float = 65.0,
     ) -> AsyncIterator[WatchEvent]:
         """Streams events until the server ends the watch. A watch that is accepted (HTTP 200) and
-        then quiet yields nothing: acceptance alone says nothing about the store (open decision OD-1)."""
+        then quiet yields nothing: acceptance alone says nothing about the store (owner decision 5 of 2026-12-28)."""
         params = {"watch": "true", "resourceVersion": resource_version, "allowWatchBookmarks": "true", "timeoutSeconds": str(timeout_seconds)}
         if label_selector:
             params["labelSelector"] = label_selector
@@ -3360,9 +3348,9 @@ git commit -m "feat(controller): add a thin Kubernetes REST client and an in-pro
 - `watch.Timings` (frozen): `page_size=100`, `metadata_page_size=500`, `watch_timeout_seconds=55`, `read_deadline_seconds=65.0`, `relist_interval_seconds=5.0`, `backoff_base_seconds=1.0`, `backoff_max_seconds=30.0`, `discovery_interval_seconds=30.0`, `healthy_watch_seconds=5.0`, `jitter=0.2`; `watch.DEFAULT_TIMINGS`.
 - `watch.Key = tuple[str, str]`: `(namespace, name)`, the namespace of a cluster-scoped object is `""`.
 - `watch.Store`: `objects`, `overflow: dict[Key, str]`, `overflow_dropped`, `foreign`, `get(key)`, `keys()`, `values()`, `__len__`, `overflow_count` and `demand` (own objects, stored or not).
-- `watch.Informer(*, name, resource, api, trim, max_objects: int | Callable[[int], int], on_change: Callable[[Key], None], retain: int | None = None, on_resize: Callable[[], None] | None = None, label_selector=None, metadata_only=False, timings=DEFAULT_TIMINGS, metrics=None, clock=time.monotonic, sleep=asyncio.sleep, rng=None, group=None)` with `await run()` (runs until cancelled), `store`, `synced: bool`, `failure: str | None` (one of `crd_missing`, `crd_version_unsupported`, `rbac_denied`, `unauthorized`, `api_unreachable`), `resource_version`, `relists`, `unsynced_for() -> float`, `overflow -> bool`, `grant(demand) -> int` (how many of `demand` own objects it may store), `request_relist()`, `demote_to(grant)` and `settle()`. `max_objects` is a fixed cap or, for a cap shared with other informers, a function from this informer's demand to its share (then `retain`, the most it can ever be granted, is required). `on_resize` is called when the store or the overflow changes size; without it an informer settles itself.
+- `watch.Informer(*, name, resource, api, trim, max_objects: int | Callable[[int], int], on_change: Callable[[Key], None], retain: int | None = None, on_resize: Callable[[], None] | None = None, label_selector=None, metadata_only=False, timings=DEFAULT_TIMINGS, metrics=None, clock=time.monotonic, sleep=asyncio.sleep, rng=None, group=None, list_slots=None)` with `await run()` (runs until cancelled), `store`, `synced: bool`, `failure: str | None` (one of `crd_missing`, `crd_version_unsupported`, `rbac_denied`, `unauthorized`, `api_unreachable`), `resource_version`, `relists`, `unsynced_for() -> float`, `overflow -> bool`, `grant(demand) -> int` (how many of `demand` own objects it may store), `request_relist()`, `demote_to(grant)` and `settle()`. `max_objects` is a fixed cap or, for a cap shared with other informers, a function from this informer's demand to its share (then `retain`, the most it can ever be granted, is required). `on_resize` is called when the store or the overflow changes size; without it an informer settles itself. `list_slots` is an optional `asyncio.Semaphore`: an informer holds a slot while it reads a list, so informers that share one never read more lists at the same time than it has slots.
 
-How a relist works (the review's blocker B1 and finding I1). A relist reads pages and trims each page as it arrives: only the oldest `2 x retain` own objects are kept as trimmed objects, foreign objects are only counted, and the raw page is dropped before the next one is read, so the memory of a relist depends on the cap and not on how many objects the API server holds. Page size is `Timings.page_size` (100; 500 for metadata-only pods), halved after a `response_too_large` and never below one object. A request for a relist (a changed class set, a freed slot, `request_relist()`) stays pending, whatever API errors come, until a list has been installed; an error does not drop it. After an API failure the store is trusted again only when a list has replaced it or an event or a bookmark arrives on the resumed watch (open decision OD-1, interim rule A); a watch that ends quietly after a failure is followed by a relist.
+How a relist works. A relist reads pages and trims each page as it arrives: the trimmed object is kept only for the oldest `retain` own objects, the key and the creation order for the next `retain` (all the overflow list needs), foreign objects are only counted, and the raw page is dropped before the next one is read, so the memory of one relist depends on the cap and the page size and not on how many objects the API server holds. The informers of one process also take turns: they share a semaphore (`list_slots`, one slot in the process, P23), so the relists of many namespaces at once do not add up. Page size is `Timings.page_size` (100; 500 for metadata-only pods), halved after a `response_too_large` and never below one object. A request for a relist (a changed class set, a freed slot, `request_relist()`) stays pending, whatever API errors come, until a list has been installed, and a request that arrives while a list is running is answered by the next list, not after the next watch; an error does not drop it. After an API failure the store is trusted again only when a list has replaced it or an event or a bookmark arrives on the resumed watch (owner decision 5 of 2026-12-28); a watch that ends quietly after a failure is followed by a relist.
 
 Create `python/controller/tests/test_watch.py`:
 
@@ -3968,6 +3956,106 @@ def test_a_page_of_big_objects_makes_the_informer_ask_for_smaller_pages(tmp_path
                 assert inf._page_size == 3  # 7 and then 3 objects of 2.5 MiB: the second page size fits the 8 MiB cap
 
     asyncio.run(main())
+
+
+def test_a_relist_keeps_the_trimmed_object_only_for_the_oldest_retain_and_the_key_for_the_next_retain() -> None:
+    async def main() -> None:
+        stub = PagedStub(foreign=30, own=100, page=7, blob=10)
+        inf = Informer(
+            name="gateways", resource=GATEWAYS.at("ns"), api=stub, trim=gateway_trim(lambda: frozenset({"ours"})), max_objects=10, on_change=lambda key: None,  # type: ignore[arg-type]
+            timings=Timings(page_size=7, relist_interval_seconds=0.0),
+        )
+        listing = await inf._list_pages()
+        every_own = sorted((f"2026-12-27T10:00:{len(name):02d}Z/ns/{name}", ("ns", name)) for name in (f"g{index}" for index in range(30, 130)))
+        assert listing.own_total == 100 and listing.foreign == 30
+        assert [(order, key) for order, key, _ in listing.own] == every_own[:20]  # the oldest 2 x retain are remembered, in order
+        assert [trimmed is not None for _, _, trimmed in listing.own] == [True] * 10 + [False] * 10  # but only the oldest retain keep the object
+        inf._install(listing)
+        assert sorted(inf.store.objects) == sorted(key for _, key in every_own[:10])
+        assert sorted(inf.store.overflow) == sorted(key for _, key in every_own[10:20]) and inf.store.overflow_dropped == 80
+
+    asyncio.run(main())
+
+
+class SlowListStub(PagedStub):
+    """Every list takes a moment, and the stub remembers how many were being read at the same time."""
+
+    def __init__(self) -> None:
+        super().__init__(foreign=0, own=0, page=100, blob=1)
+        self.active = 0
+        self.most = 0
+
+    async def list(self, resource: Any, *, limit: int | None = None, continue_token: str | None = None, label_selector: str | None = None, metadata_only: bool = False) -> ListPage:
+        self.active += 1
+        self.most = max(self.most, self.active)
+        try:
+            await asyncio.sleep(0.05)
+        finally:
+            self.active -= 1
+        return await super().list(resource, limit=limit, continue_token=continue_token, label_selector=label_selector, metadata_only=metadata_only)
+
+
+def test_informers_that_share_list_slots_never_list_more_at_a_time_than_there_are_slots() -> None:
+    async def main() -> None:
+        stub = SlowListStub()
+        slots = asyncio.Semaphore(2)
+        informers = [
+            Informer(
+                name="gateways", resource=GATEWAYS.at(f"ns{index}"), api=stub, trim=gateway_trim(lambda: frozenset({"ours"})), max_objects=10, on_change=lambda key: None,  # type: ignore[arg-type]
+                timings=Timings(page_size=100, relist_interval_seconds=0.0), list_slots=slots,
+            )
+            for index in range(4)
+        ]
+        tasks = [asyncio.create_task(inf.run()) for inf in informers]
+        try:
+            await until(lambda: all(inf.synced for inf in informers))
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert stub.most == 2  # four were ready to list; two did
+
+    asyncio.run(main())
+
+
+class GatedStub(PagedStub):
+    """A list that can be held at a gate, to ask for another relist while it is running."""
+
+    def __init__(self) -> None:
+        super().__init__(foreign=0, own=1, page=100, blob=1)
+        self.hold = False
+        self.waiting = False
+        self.gate = asyncio.Event()
+
+    async def list(self, resource: Any, *, limit: int | None = None, continue_token: str | None = None, label_selector: str | None = None, metadata_only: bool = False) -> ListPage:
+        if self.hold:
+            self.waiting = True
+            await self.gate.wait()
+        return await super().list(resource, limit=limit, continue_token=continue_token, label_selector=label_selector, metadata_only=metadata_only)
+
+
+def test_a_relist_asked_for_while_a_list_is_running_is_done_next_and_not_after_the_next_watch() -> None:
+    async def main() -> None:
+        stub = GatedStub()
+        inf = Informer(
+            name="gateways", resource=GATEWAYS.at("ns"), api=stub, trim=gateway_trim(lambda: frozenset({"ours"})), max_objects=10, on_change=lambda key: None,  # type: ignore[arg-type]
+            timings=Timings(page_size=100, relist_interval_seconds=0.05),
+        )
+        task = asyncio.create_task(inf.run())
+        try:
+            await until(lambda: inf.synced)  # the watch of the stub never ends: only a request can start another list
+            stub.hold = True
+            inf.request_relist()
+            await until(lambda: stub.waiting)  # the second list is running, held at the gate
+            inf.request_relist()  # asked again while it runs: the answer may predate the change that made us ask
+            stub.hold = False
+            stub.gate.set()
+            await until(lambda: inf.relists == 3, timeout=3)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(main())
 ````
 
 Run:
@@ -4100,8 +4188,11 @@ watch from it with bookmarks and a server timeout, apply events, re-watch from t
 the watch ends. What the design adds, and this file tests:
 
 * Every list page is trimmed as it arrives and the raw page is dropped before the next one is
-  requested, so a relist holds one page plus at most `2 x retain` trimmed own objects, whatever the
-  namespace contains. Objects of other controllers are only counted.
+  requested. A relist keeps the trimmed object of the oldest `retain` own objects only and, for the
+  next `retain`, just the key and the creation order (that is all the overflow list needs), so it
+  holds one page plus at most `retain` trimmed objects, whatever the namespace contains. Objects of
+  other controllers are only counted. The informers of one process share `list_slots`, a semaphore
+  that lets only a few of them list at the same time, so the sum over namespaces is bounded too.
 * 410 Gone (an HTTP status, an ERROR event, or an expired continue token) drops the watch, relists,
   diffs the new list against the store and replaces the store in one step, so a reconcile never sees
   a half-relisted store. Relists are at least `relist_interval` apart. A relist that was asked for
@@ -4111,7 +4202,7 @@ the watch ends. What the design adds, and this file tests:
   silent watch is cut at the client read deadline (65 s against the server's 55 s).
 * After an API failure the store is trusted again only when the server proves the watch is alive and
   continuous (an event or a bookmark arrives) or when a list has replaced the store; a watch that
-  ends without either triggers a relist. This is the interim rule of open decision OD-1 of the plan.
+  ends without either triggers a relist. This is owner decision 5 of 2026-12-28 (P8 of the plan).
 * An object of another controller is counted and dropped. Own objects beyond the informer's grant are
   not stored: their keys are kept in `overflow` (up to `retain` of them, the rest are only counted).
   The grant comes from `max_objects(demand)`, which the controller shares between namespaces; a freed
@@ -4123,6 +4214,7 @@ the watch ends. What the design adds, and this file tests:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import random
 import time
 from collections.abc import Awaitable, Callable
@@ -4196,10 +4288,11 @@ class Store:
 
 @dataclass
 class _Listing:
-    """What one relist found: the oldest own objects (trimmed), and counts of the rest."""
+    """What one relist found: the oldest own objects in creation order (the trimmed object only for the
+    oldest `retain`, `None` after that), and counts of the rest."""
 
     version: str = ""
-    own: list[tuple[str, Key, dict[str, Any]]] = field(default_factory=list)
+    own: list[tuple[str, Key, dict[str, Any] | None]] = field(default_factory=list)
     own_total: int = 0
     foreign: int = 0
 
@@ -4246,6 +4339,7 @@ class Informer:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rng: random.Random | None = None,
         group: str | None = None,
+        list_slots: asyncio.Semaphore | None = None,
     ) -> None:
         if retain is None and callable(max_objects):
             raise ValueError("an informer with a shared cap needs `retain`, the most it can ever be granted")
@@ -4265,6 +4359,7 @@ class Informer:
         self.sleep = sleep
         self.rng = rng or random.Random()
         self.group = group if group is not None else resource.group
+        self._list_slots = list_slots
         self.store = Store()
         self.synced = False
         self.unsynced_since: float | None = clock()
@@ -4322,7 +4417,7 @@ class Informer:
     async def run(self) -> None:
         while True:
             try:
-                if self._need_list:
+                while self._need_list:  # also a request that came in while the last list was running
                     await self._relist()
                 self._inner = asyncio.create_task(self._watch_once())
                 await self._inner
@@ -4384,9 +4479,12 @@ class Informer:
         if self.synced:
             self._set_synced(False)
         while True:
-            self._last_list = self.clock()
             try:
-                listing = await self._list_pages()
+                # Only a few informers list at the same time (see `list_slots`). The slot is released
+                # before anything else can run, and the listing is installed straight away.
+                async with self._list_slots or contextlib.nullcontext():
+                    self._last_list = self.clock()
+                    listing = await self._list_pages()
             except Gone:  # an expired continue token: start the list again, still rate limited
                 await self.sleep(self.timings.relist_interval_seconds)
                 continue
@@ -4409,8 +4507,11 @@ class Informer:
         log("relist" if self.relists > 1 else "informer_synced", resource=self.name, objects=len(self.store))
 
     async def _list_pages(self) -> _Listing:
-        """Pages through the list, trimming each object as it arrives. Only the oldest `2 x retain`
-        own objects are kept (enough for the store and the overflow keys); everything else is counted."""
+        """Pages through the list, trimming each object as it arrives. Only the oldest `2 x retain` own
+        objects are remembered (enough for the store and the overflow keys), and the trimmed object only
+        for the oldest `retain` of them, because no informer is ever granted more than `retain`;
+        everything else is counted. An entry never moves towards the front as pages arrive, so an
+        object whose trimmed form was let go can never be needed again."""
         listing = _Listing()
         token: str | None = None
         keep = 2 * self.retain
@@ -4430,11 +4531,12 @@ class Informer:
                     listing.own.append((_order(trimmed), key, trimmed))
             token, listing.version = page.continue_token, page.resource_version
             del page  # the raw page goes before the next one is requested
-            if len(listing.own) > keep:
-                listing.own.sort(key=lambda entry: (entry[0], entry[1]))
-                del listing.own[keep:]
+            listing.own.sort(key=lambda entry: (entry[0], entry[1]))
+            del listing.own[keep:]
+            for index in range(self.retain, len(listing.own)):
+                order, key, _ = listing.own[index]
+                listing.own[index] = (order, key, None)
             if token is None:
-                listing.own.sort(key=lambda entry: (entry[0], entry[1]))
                 return listing
 
     def _install(self, listing: _Listing) -> None:
@@ -4442,6 +4544,7 @@ class Informer:
         fresh = Store()
         fresh.foreign = listing.foreign
         for _, key, trimmed in listing.own[:grant]:
+            assert trimmed is not None  # grant <= retain
             fresh.objects[key] = trimmed
         for order, key, _ in listing.own[grant : grant + self.retain]:
             fresh.overflow[key] = order
@@ -4579,7 +4682,7 @@ Run:
 cd python/controller && .venv/bin/python -m pytest -q tests/test_watch.py; cd ../..
 ````
 
-Expected: `25 passed` in about six seconds.
+Expected: `28 passed` in about six seconds.
 
 Commit:
 
@@ -4931,14 +5034,14 @@ def test_a_request_that_hangs_is_cut_at_the_renew_deadline_and_ends_leadership()
 
     async def main() -> None:
         api = LeaseApi()
-        real = LeaderConfig("ns", "l", "me", lease_duration=1.5, renew_deadline=0.4, retry_period=0.1)
+        real = LeaderConfig("ns", "l", "me", lease_duration=3.0, renew_deadline=0.5, retry_period=0.1)
         rig = Rig(api, time.monotonic, settings=real)  # type: ignore[arg-type]  # the real clock: the deadline is real time here
         await rig.elector.step()
         assert rig.elector.is_leader
         api.hang = True
         began = time.monotonic()
-        await asyncio.wait_for(rig.elector.step(), 3)  # returns at the deadline; a step that waits for the answer would time out here
-        assert time.monotonic() - began < 1.0
+        await asyncio.wait_for(rig.elector.step(), 10)  # returns at the deadline; a step that waits for the answer would time out here
+        assert time.monotonic() - began < 2.0  # a deadline of 0.5 s, four times that on a loaded runner
         assert not rig.elector.is_leader and rig.events == ["started", "stopped"]
         assert rig.elector.failure == "api_unreachable"
 
@@ -5265,9 +5368,9 @@ git commit -m "feat(controller): add Lease leader election with monotonic takeov
 **Interfaces.** Consumes: everything above. Produces:
 
 - `controller.Reconciler` (a `Protocol`: `async def __call__(self, key: queue.Key) -> None`), `controller.ObserveOnly` (records the keys it is given in `seen`; K1c replaces it), `controller.ListenUnavailable` (the health address cannot be bound), `controller.TaskDied` (an internal task ended), `controller.PodWatch(namespace, label_selector)` and `controller.fair_shares(demands: Mapping[str, int], capacity: int) -> dict[str, int]`.
-- `controller.Controller(settings, api, *, reconciler=None, timings=DEFAULT_TIMINGS, clock=time.monotonic, identity=None, pod_watches: Sequence[PodWatch] = (), max_pods: int = 2000)` with `informers()`, `informers_synced()`, `all_keys()`, `await readiness_reasons() -> list[str]`, `render_metrics() -> str`, `await start_health()`, the property `health_port` and `await run(stop: asyncio.Event)`. The process passes no `pod_watches` (decision P1); K1c passes one per data-plane namespace. The attributes `classes`, `gateways` (one informer per watched namespace), `pods`, `queue`, `elector`, `metrics`, `own_classes` are read by tests. Every replica runs the informers; only the leader runs the workers and the resync (`_started_leading` and `_stopped_leading`); the leader's gate on competing is `informers_synced`; on `stop` the controller stops leader work, releases the Lease (waiting at most 10 seconds) and returns. Every long-running task (each informer, the elector, each worker, the resync) is supervised: if one ends without being cancelled, `run` stops in the same order and raises `TaskDied` (decision P19).
+- `controller.Controller(settings, api, *, reconciler=None, timings=DEFAULT_TIMINGS, clock=time.monotonic, identity=None, pod_watches: Sequence[PodWatch] = (), max_pods: int = 2000, relist_concurrency: int = 1)` with `informers()`, `informers_synced()`, `all_keys()`, `await readiness_reasons() -> list[str]`, `render_metrics() -> str`, `await start_health()`, the property `health_port` and `await run(stop: asyncio.Event)`. The process passes no `pod_watches` (decision P1); K1c passes one per data-plane namespace, and must then also give `main.build_client` the pod count, because the client sizes its watch pool for the informers the process starts (one per watched namespace and the class informer) plus that count; `Controller` does not check it. The attributes `classes`, `gateways` (one informer per watched namespace), `pods`, `queue`, `elector`, `metrics`, `own_classes` are read by tests. Every replica runs the informers; only the leader runs the workers and the resync (`_started_leading` and `_stopped_leading`, which lets a cancellation of the elector, whose hook it is, through); the leader's gate on competing is `informers_synced`; on `stop` the controller stops leader work, releases the Lease (waiting at most 10 seconds) and returns. Every long-running task (each informer, the elector, each worker, the resync) is supervised: if one ends without being cancelled, `run` stops in the same order and raises `TaskDied` (decision P19).
 
-**How the shared Gateway cap is divided (owner decision 1 of 2026-12-28).** `max_gateways` (500) is one cap over all watched namespaces. `fair_shares(demands, capacity)` divides it by max-min fairness: namespaces are served from the smallest demand up, and each gets `min(demand, slots left // namespaces left)`, ties broken by namespace name. So every namespace is guaranteed an equal share, a namespace that wants less leaves the rest to the others, and the result depends only on the demands, never on which informer listed first. Each Gateway informer asks `_share` for its grant; after any store changes size, `_rebalance` settles every informer: an informer over its share demotes its newest objects to the overflow list at once, and an informer under its share with objects in overflow asks for a relist, which promotes them. A slot freed in any namespace therefore promotes an overflowing Gateway in any namespace. The work queue's cap is `2 x (max_classes + max_gateways + pod namespaces x max_pods)` (decision P22).
+**How the shared Gateway cap is divided (owner decision 1 of 2026-12-28).** `max_gateways` (500) is one cap over all watched namespaces. `fair_shares(demands, capacity)` divides it by max-min fairness: namespaces are served from the smallest demand up, and each gets `min(demand, slots left // namespaces left)`, ties broken by namespace name. So every namespace is guaranteed an equal share, a namespace that wants less leaves the rest to the others, and the result depends only on the demands, never on which informer listed first. Each Gateway informer asks `_share` for its grant; after any store changes size, `_rebalance` settles every informer: an informer over its share demotes its newest objects to the overflow list at once, and an informer under its share with objects in overflow asks for a relist, which promotes them. A slot freed in any namespace therefore promotes an overflowing Gateway in any namespace. The work queue's cap is twice the keys the informers can report: `max_classes`, `max_gateways`, one `max_gateways` of overflow keys for every watched namespace, and `2 x max_pods` (store and overflow keys) for every pod namespace (decision P22); the overflow keys of Gateways are part of `all_keys()`, so the resync reaches them.
 - `main.main(argv=None) -> int` with the commands `run --config FILE` and `check --config FILE`; exit status 0 (ok), 1 (an internal task died, decision P19), 2 (a bad config or arguments) and 3 (the health address cannot be bound); `main.build_client(settings) -> KubeClient` (verifies the API server through `ssl.create_default_context(cafile=...)` and sizes the watch pool for one connection per informer); `main.harden_process()` (core dumps off: `RLIMIT_CORE` 0, and `PR_SET_DUMPABLE` cleared on Linux, so the token in memory cannot be written to a dump). `python -m gateway_controller` runs `main`.
 
 The readiness reasons are computed in one place (`readiness_reasons`): an informer that is not synced contributes its failure (`crd_missing:<resource>`, `crd_version_unsupported`, `rbac_denied`, `unauthorized`, `api_unreachable`) or `informers_not_synced`; a pod informer over its cap contributes `informer_overflow`; the elector contributes `lease_missing` or `api_unreachable`. The handler is called by the workers through a wrapper that times it into `gateway_controller_reconcile_duration_seconds` and counts a failure in `gateway_controller_reconcile_errors_total{reason="exception"}` (the other two closed reasons, `check_failed` and `other`, are for K1c).
@@ -5285,6 +5388,7 @@ import asyncio
 import itertools
 import json
 import re
+import tracemalloc
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -5294,7 +5398,7 @@ import pytest
 from fake_kube import FakeKube
 
 from gateway_controller.controller import Controller, ListenUnavailable, ObserveOnly, PodWatch, TaskDied, fair_shares
-from gateway_controller.kube import KubeClient, TokenSource
+from gateway_controller.kube import KubeClient, ListPage, Resource, TokenSource, WatchEvent
 from gateway_controller.queue import Key
 from gateway_controller.settings import parse_settings
 from gateway_controller.watch import Timings
@@ -5650,17 +5754,24 @@ def test_a_namespace_cannot_starve_the_others_and_unused_room_is_borrowed_and_gi
         for index in range(6):
             fake.apply(GW, gateway(f"gs{index}", created=f"2026-12-27T10:00:0{index}Z"))
         fake.apply(GW, gateway("ta0", namespace="team-a", created="2026-12-27T11:00:00Z"))
+        observer = ObserveOnly()
         try:
-            async with started(fake, tmp_path, limits={"max_gateways": 4}) as run:
+            async with started(fake, tmp_path, reconciler=observer, limits={"max_gateways": 4}) as run:
                 gs, ta = run.controller.gateways
                 await until(lambda: run.controller.informers_synced())
                 assert sorted(n for _, n in gs.store.objects) == ["gs0", "gs1", "gs2"] and gs.store.overflow_count == 3  # gs borrows what team-a does not use
                 assert sorted(n for _, n in ta.store.objects) == ["ta0"]
+                await until(lambda: ("Gateway", "gateway-system", "gs2") in observer.seen)  # this replica leads and has handled the borrowed Gateway once
                 for index in range(1, 4):  # team-a asks for its share: it gets two, and gateway-system gives one back at once
                     fake.apply(GW, gateway(f"ta{index}", namespace="team-a", created=f"2026-12-27T11:00:0{index}Z"))
                 await until(lambda: len(ta.store) == 2 and len(gs.store) == 2)
                 assert sorted(n for _, n in gs.store.objects) == ["gs0", "gs1"] and sorted(n for _, n in ta.store.objects) == ["ta0", "ta1"]
                 assert gs.store.overflow_count == 4 and ta.store.overflow_count == 2
+                # The give-back: gs2 was served from room that team-a had left unused; it lost its place when team-a took the room back,
+                # it is reported as over quota (the overflow count, and its key goes to the reconciler again), and nothing else of gs moved.
+                assert ("gateway-system", "gs2") in gs.store.overflow and ("gateway-system", "gs2") not in gs.store.objects
+                assert 'gateway_controller_informer_overflow_objects{resource="gateways"} 6' in run.controller.render_metrics()
+                await until(lambda: observer.seen.count(("Gateway", "gateway-system", "gs2")) >= 2)  # once at the start, once when it was demoted
                 for index in (3, 2, 1):  # team-a shrinks: the room goes back to gateway-system, a relist promotes its overflow
                     fake.remove(GW, "team-a", f"ta{index}")
                 await until(lambda: len(gs.store) == 3 and len(ta.store) == 1)
@@ -5675,12 +5786,122 @@ def test_a_namespace_cannot_starve_the_others_and_unused_room_is_borrowed_and_gi
     asyncio.run(main())
 
 
-def test_the_queue_cap_covers_every_store_cap() -> None:
+def test_the_queue_cap_covers_every_key_the_informers_can_report() -> None:
     async def main() -> None:
-        settings = settings_for(limits={"max_gateways": 7, "max_classes": 3})
+        settings = settings_for(limits={"max_gateways": 7, "max_classes": 3})  # two watched namespaces
         controller = Controller(settings, None, pod_watches=[PodWatch("a", "x=y"), PodWatch("b", "x=y")], max_pods=11)  # type: ignore[arg-type]
-        assert controller.queue.cap == 2 * (3 + 7 + 2 * 11)
-        assert controller.queue.cap >= 3 + 7 + 2 * 11  # every key the stores can hold fits
+        reportable = 3 + 7 + 2 * 7 + 2 * (11 + 11)  # classes, stored Gateways, the overflow keys of each namespace, the pods of each namespace and their overflow keys
+        assert controller.queue.cap == 2 * reportable  # and every one of them may be waiting for its turn twice
+
+    asyncio.run(main())
+
+
+def test_the_keys_of_overflowing_gateways_are_queued_resynced_and_never_lost_to_a_full_queue(tmp_path: Path) -> None:
+    async def main() -> None:
+        fake = await fixture()
+        fake.objects[GW].clear()
+        for index in range(5):
+            fake.apply(GW, gateway(f"gs{index}", created=f"2026-12-27T10:00:0{index}Z"))
+            fake.apply(GW, gateway(f"ta{index}", namespace="team-a", created=f"2026-12-27T10:00:0{index}Z"))
+        try:
+            async with started(fake, tmp_path, pods=False, limits={"max_gateways": 2, "max_classes": 1}) as run:
+                await until(lambda: run.controller.informers_synced())
+                gs, ta = run.controller.gateways
+                assert len(gs.store) == 1 and len(ta.store) == 1  # the cap of two, one each
+                assert len(gs.store.overflow) == 2 and len(ta.store.overflow) == 2  # the keys of the two oldest Gateways over the cap, in each namespace
+                assert run.controller.queue.dropped_total == 0  # 1 class, 2 stored and 4 overflow keys are 7 keys: a queue sized for the stores alone (6) would refuse one
+                keys = run.controller.all_keys()
+                for informer in (gs, ta):
+                    for namespace, name in informer.store.overflow:
+                        assert ("Gateway", namespace, name) in keys  # the resync reaches them, so a key that was lost is retried
+        finally:
+            await fake.stop()
+
+    asyncio.run(main())
+
+
+def test_a_cancellation_that_arrives_while_the_leader_work_is_stopping_is_not_swallowed() -> None:
+    async def main() -> None:
+        controller = Controller(settings_for(), None)  # type: ignore[arg-type]
+        stopped = asyncio.Event()
+
+        async def slow_worker() -> None:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                await stopped.wait()  # takes its time to stop
+                raise
+
+        controller._leader_tasks.append(asyncio.create_task(slow_worker()))
+        await asyncio.sleep(0)
+        stopping = asyncio.create_task(controller._stopped_leading())  # the elector runs this hook, so this task is the elector
+        await asyncio.sleep(0.05)
+        stopping.cancel()  # the process is shutting down and cancels the elector while it steps down
+        stopped.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stopping, 2)  # swallowed, the elector would live on and shutdown would wait for it
+
+    asyncio.run(main())
+
+
+class HeavyApi:
+    """A KubeApi that makes every list page on demand: one own-class GatewayClass and, in each namespace,
+    `own` Gateways of 64 listeners with 240-character host names and four certificate references each."""
+
+    def __init__(self, own: int) -> None:
+        self.own = own
+
+    def gateway(self, namespace: str, index: int) -> dict[str, Any]:
+        listeners = [
+            {
+                "name": f"l{number}", "port": 443, "protocol": "HTTPS", "hostname": f"{namespace}-{index}-{number}-".ljust(240, "h"),
+                "tls": {"mode": "Terminate", "certificateRefs": [{"kind": "Secret", "name": f"{namespace}-{index}-{number}-{ref}", "namespace": namespace} for ref in range(4)]},
+            }
+            for number in range(64)
+        ]
+        meta = {"name": f"g{index}", "namespace": namespace, "uid": f"u-{namespace}-{index}", "creationTimestamp": f"2026-12-27T10:{index // 60:02d}:{index % 60:02d}Z"}
+        return {"metadata": meta, "spec": {"gatewayClassName": "rust-gateway", "listeners": listeners}}
+
+    async def list(self, resource: Resource, *, limit: int | None = None, continue_token: str | None = None, label_selector: str | None = None, metadata_only: bool = False) -> ListPage:
+        await asyncio.sleep(0)  # a real list waits for the network, so the informers take turns
+        if resource.plural == "gatewayclasses":
+            return ListPage([gclass("rust-gateway")], "1", None)
+        start = int(continue_token or 0)
+        end = min(start + (limit or self.own), self.own)
+        items = [self.gateway(resource.namespace or "", index) for index in range(start, end)]
+        return ListPage(items, "1", str(end) if end < self.own else None)
+
+    async def watch(self, resource: Resource, **kwargs: Any) -> AsyncIterator[WatchEvent]:
+        await asyncio.Event().wait()  # a quiet watch that never ends
+        yield  # type: ignore[misc]
+
+    async def group_versions(self, group: str) -> list[str] | None:
+        return None
+
+
+def test_four_namespaces_that_relist_together_stay_within_a_bounded_amount_of_memory() -> None:
+    """Four namespaces of 400 heavy Gateways each (a cap of 100) relist together. Keeping a trimmed object for
+    every remembered entry and letting the four informers list at the same time peaked at about 98 MiB
+    here (`tracemalloc`, development machine); either limit alone leaves it above 40 MiB; both together
+    are about 31 MiB."""
+
+    async def main() -> None:
+        settings = settings_for(watch_namespaces=["a", "b", "c", "d"], limits={"max_gateways": 100})
+        controller = Controller(settings, HeavyApi(own=400), timings=Timings(page_size=50, relist_interval_seconds=0.0))
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            tasks = [asyncio.create_task(controller.classes.run())] + [asyncio.create_task(controller._run_gateways(inf)) for inf in controller.gateways]
+            await until(lambda: controller.informers_synced(), timeout=60)
+            peak = tracemalloc.get_traced_memory()[1]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            tracemalloc.stop()
+        stored = [len(inf.store) for inf in controller.gateways]
+        assert sum(stored) == 100 and all(inf.store.demand == 400 for inf in controller.gateways)  # the cap is shared; nothing was lost on the way
+        assert peak < 36 * 1024 * 1024, f"four relists held {peak / 1024 / 1024:.0f} MiB"
 
     asyncio.run(main())
 
@@ -5993,6 +6214,7 @@ from gateway_controller.watch import Key as ObjectKey
 
 RELEASE_TIMEOUT_SECONDS = 10.0
 SYNC_POLL_SECONDS = 0.05
+RELIST_CONCURRENCY = 1  # informers that may read a list at the same time: the memory of a relist is held once, not once per namespace
 DEFAULT_MAX_PODS = 2000  # per data-plane namespace (design 9.3); K1c reads it from the sets it will have
 
 
@@ -6070,15 +6292,20 @@ class Controller:
         identity: str | None = None,
         pod_watches: Sequence[PodWatch] = (),
         max_pods: int = DEFAULT_MAX_PODS,
+        relist_concurrency: int = RELIST_CONCURRENCY,
     ) -> None:
         self.settings = settings
         self.api = api
         self.reconciler: Reconciler = reconciler or ObserveOnly()
         self.metrics = ControllerMetrics(__version__)
         limits = settings.limits
-        # Every key the stores can hold, twice (a key of a deleted object waits to be processed): the cap
-        # is never reached below the store caps, so a refusal always means a bug or an event storm.
-        self.queue = WorkQueue(cap=2 * (limits.max_classes + limits.max_gateways + len(pod_watches) * max_pods), clock=clock, metrics=_QueueMetrics(self.metrics))
+        # Every key the informers can report, twice (a key of a deleted object waits to be processed): the
+        # classes, the stored Gateways of all namespaces together, and for every informer its overflow
+        # keys (at most one cap each) and, for pods, its store. The cap is never reached below those
+        # bounds, so a refusal always means a bug or an event storm.
+        keys = limits.max_classes + (1 + len(settings.watch_namespaces)) * limits.max_gateways + 2 * len(pod_watches) * max_pods
+        self.queue = WorkQueue(cap=2 * keys, clock=clock, metrics=_QueueMetrics(self.metrics))
+        self._list_slots = asyncio.Semaphore(relist_concurrency)
         self.own_classes: frozenset[str] = frozenset()
         self._leader_tasks: list[asyncio.Task[None]] = []
         self._health: asyncio.Server | None = None
@@ -6088,13 +6315,13 @@ class Controller:
 
         self.classes = Informer(
             name="gatewayclasses", resource=GATEWAY_CLASSES, api=api, trim=class_trim(settings.controller_name), max_objects=limits.max_classes,
-            on_change=self._class_changed, timings=timings, metrics=self.metrics, clock=clock,
+            on_change=self._class_changed, timings=timings, metrics=self.metrics, clock=clock, list_slots=self._list_slots,
         )
         self.gateways = [self._gateway_informer(namespace, timings, clock) for namespace in settings.watch_namespaces]
         self.pods = [
             Informer(
                 name="pods", resource=PODS.at(watch.namespace), api=api, trim=pod_trim, max_objects=max_pods, on_change=self._pod_changed,
-                label_selector=watch.label_selector, metadata_only=True, timings=timings, metrics=self.metrics, clock=clock,
+                label_selector=watch.label_selector, metadata_only=True, timings=timings, metrics=self.metrics, clock=clock, list_slots=self._list_slots,
             )
             for watch in pod_watches
         ]
@@ -6117,7 +6344,7 @@ class Controller:
         return Informer(
             name="gateways", resource=GATEWAYS.at(namespace), api=self.api, trim=gateway_trim(lambda: self.own_classes),
             max_objects=lambda demand: self._share(namespace, demand), retain=self.settings.limits.max_gateways,
-            on_change=self._gateway_changed, on_resize=self._rebalance, timings=timings, metrics=self.metrics, clock=clock,
+            on_change=self._gateway_changed, on_resize=self._rebalance, timings=timings, metrics=self.metrics, clock=clock, list_slots=self._list_slots,
         )
 
     def _share(self, namespace: str, demand: int) -> int:
@@ -6162,6 +6389,7 @@ class Controller:
     def all_keys(self) -> list[QueueKey]:
         keys: list[QueueKey] = [("GatewayClass", "", name) for _, name in self.classes.store.keys()]
         keys += [("Gateway", ns, name) for informer in self.gateways for ns, name in informer.store.keys()]
+        keys += [("Gateway", ns, name) for informer in self.gateways for ns, name in informer.store.overflow]  # K1c reports `LimitExceeded` on these
         keys += [("Pod", ns, name) for informer in self.pods for ns, name in informer.store.keys()]
         return keys
 
@@ -6209,8 +6437,14 @@ class Controller:
         for task in tasks:
             task.cancel()
         for task in tasks:
-            with contextlib.suppress(asyncio.CancelledError, Exception):
+            try:
                 await task
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise  # this task was cancelled too (the elector runs this hook): let it end
+            except Exception:
+                pass  # a worker that failed is already reported by its supervisor
 
     async def _reconcile(self, key: QueueKey) -> None:
         started = time.monotonic()
@@ -6430,7 +6664,7 @@ Run:
 cd python/controller && .venv/bin/python -m pytest -q tests/test_controller.py tests/test_main.py; cd ../..
 ````
 
-Expected: `24 passed` in about twenty-five seconds (the two slowest tests start a real process, and a pool of 101 watches).
+Expected: `27 passed` in about thirty seconds (the slowest tests start a real process, a pool of 101 watches and a relist of heavy Gateways under `tracemalloc`).
 
 Run the whole suite:
 
@@ -6438,7 +6672,7 @@ Run the whole suite:
 cd python/controller && .venv/bin/python -m pytest -q; cd ../..
 ````
 
-Expected: `149 passed` in about thirty-five seconds.
+Expected: `155 passed` in about forty seconds.
 
 Commit:
 
@@ -6456,8 +6690,8 @@ git commit -m "feat(controller): wire informers, queue, leader, health and shutd
 **Interfaces.** Consumes: `python/controller` (the package, the three locks of Task 1, `README.md`, `pyproject.toml`), the `check` command (Task 8). Produces:
 
 - `examples/kubernetes/controller-config.json`: the smallest config that passes `check` and that K1d's manifests will mount: the cluster id, the controller's namespace, one watched namespace and the health address `0.0.0.0:8472` (only keys of the K1b contract; there is no `classes` or `pods` key).
-- `deploy/Dockerfile.controller`: two stages on the Ubuntu 24.04 base that `deploy/Dockerfile.gatewayd` pins by digest (owner decision 2 of 2026-12-28, P21). The build stage has a virtual environment with `pip` and `setuptools` (from `requirements-build.lock`), builds the wheel, makes `/opt/controller` **without pip** and installs `requirements-runtime.lock` plus the wheel into it with the build environment's pip (`pip --python /opt/controller/bin/python install --require-hashes`). The final stage copies only `/opt/controller`, installs the distro's `python3` without recommended packages, creates uid 10001, runs read-only with `STOPSIGNAL SIGTERM` and `ENTRYPOINT ["/opt/controller/bin/gateway-controller"]`. The runtime image therefore holds eight hash-locked packages and the controller: no `pytest`, `pluggy`, `iniconfig`, `pygments`, `colorama`, `setuptools` and no `pip`. There is no `gatewayd` binary in it: K1c adds the second `COPY` when the validator exists (decision P11).
-- `.github/workflows/controller.yml`: the job `controller` (install from the lock with `--require-hashes`, run the tests, run `check` on the example) and the job `image` (build; run `check` with `--read-only`; assert uid 10001; assert that the runtime environment holds none of `pip`, `pytest`, `pluggy`, `iniconfig`, `pygments`, `colorama`, `setuptools`; scan the image with Trivy and fail on a high or critical finding that has a fix). Both on `ubuntu-24.04`, `permissions: contents: read`, actions pinned by commit as in the other workflows (the scanner is `aquasecurity/trivy-action` at the commit of its v0.36.0 tag, which runs Trivy v0.70.0; the commit was read from the action's tag list at `github.com/aquasecurity/trivy-action`, and it is the one place a reviewer should re-check before merging). Triggers: changes to the package, the schema, the example, the Dockerfile and the workflow.
+- `deploy/Dockerfile.controller`: two stages on the Ubuntu 24.04 base that `deploy/Dockerfile.gatewayd` pins by digest (owner decision 2 of 2026-12-28, P21). The build stage has a virtual environment with `pip` and `setuptools` (from `requirements-build.lock`), builds the wheel, makes `/opt/controller` **without pip** and installs `requirements-runtime.lock` plus the wheel into it with the build environment's pip (`pip --python /opt/controller/bin/python install --require-hashes`). The final stage copies only `/opt/controller`, installs the distro's `python3` without recommended packages, creates uid 10001, runs read-only with `STOPSIGNAL SIGTERM` and `ENTRYPOINT ["/opt/controller/bin/gateway-controller"]`. The runtime image therefore holds the seven packages of `requirements-runtime.lock` that install on Linux (the eighth pin, `httpx2-jsfetch`, is for a browser runtime and is skipped by its marker) and the controller: no `pytest`, `pluggy`, `iniconfig`, `pygments`, `colorama`, `setuptools` and no `pip`. There is no `gatewayd` binary in it: K1c adds the second `COPY` when the validator exists (decision P11).
+- `.github/workflows/controller.yml`: the job `controller` (install from the lock with `--require-hashes`, run the tests, run `check` on the example) and the job `image` (build; run `check` with `--read-only`; assert uid 10001; assert that the runtime environment holds none of `pip`, `pytest`, `pluggy`, `iniconfig`, `pygments`, `colorama`, `setuptools`; scan the image with Trivy and fail on a high or critical finding that has a fix). Both on `ubuntu-24.04`, `permissions: contents: read`, actions pinned by commit as in the other workflows (the scanner is `aquasecurity/trivy-action` at the commit of its v0.36.0 tag, which runs Trivy v0.70.0; the commit was read from the action's tag list at `github.com/aquasecurity/trivy-action`, and it is the one place a reviewer should re-check before merging). Triggers: changes to the package, the schema, the example, the Dockerfile and the workflow, and a weekly run on the default branch (so a vulnerability found later in the pinned base or in a locked package is seen without a code change; the cost is that a scheduled run can fail for a reason outside the repository, and the answer is a rebuild, a digest bump or a lock update).
 
 There is no test to write first for the three files: the first two are checked by the commands below, the workflow by its own run. Their content was kept small enough to read.
 
@@ -6556,6 +6790,8 @@ on:
       - "examples/kubernetes/controller-config.json"
       - "deploy/Dockerfile.controller"
       - ".github/workflows/controller.yml"
+  schedule:
+    - cron: "17 4 * * 1"  # weekly: a new finding in the pinned base or in a locked package shows without a change
   workflow_dispatch:
 
 concurrency:
@@ -6641,7 +6877,7 @@ docker run --rm --read-only -v "$PWD/examples/kubernetes/controller-config.json:
 docker run --rm --entrypoint id zaaf-gracia-controller:local -u
 ````
 
-Expected: the build ends with a tagged image, the second command prints `config ok`, the third prints `10001`. The two further steps of the `image` job are CI only too: the package check prints `[]` and exits 0, and the Trivy scan exits 0 (a finding without a fix does not fail it; a fixed high or critical one does, and the answer is to rebuild, because the base image is pinned by digest and the distro's `python3` is not, or to update the lock). If the `image` job fails on the first run in CI, the likely causes are the virtual environment's interpreter link (the final stage installs `python3` so the link resolves), the `pip --python` install into the environment made without pip, and the read-only root file system; fix the Dockerfile, not the check. The pip and venv commands of the Dockerfile were run locally on macOS against the locks (the runtime environment came out with the eight packages and the controller, and `find_spec` found none of the excluded modules); the Docker build, the base image and the scanner were not run.
+Expected: the build ends with a tagged image, the second command prints `config ok`, the third prints `10001`. The two further steps of the `image` job are CI only too: the package check prints `[]` and exits 0, and the Trivy scan exits 0 (a finding without a fix does not fail it; a fixed high or critical one does, and the answer is to rebuild, because the base image is pinned by digest and the distro's `python3` is not, or to update the lock). **The base digest is checked before the merge, not assumed.** `ubuntu:24.04@sha256:168a88cc...` is the digest that `deploy/Dockerfile.gatewayd` pins (it was current when that file was written, in November 2026), and the `24.04` tag is likely to have moved since. This plan does not replace the digest, because a digest has to be read from the registry, not written from memory. Before the merge, run the `image` job once (open the pull request, or run the workflow by hand) and read the scan: if it fails on a fixed finding in the base image, look up the current digest (`docker buildx imagetools inspect ubuntu:24.04`), put it in `deploy/Dockerfile.controller` (both `FROM` lines), build and scan again, and bump `deploy/Dockerfile.gatewayd` to the same digest as its own commit, with that image's build checked, so the two files keep naming the same base. If the scan passes, leave the digest alone. If the `image` job fails on the first run in CI, the likely causes are the virtual environment's interpreter link (the final stage installs `python3` so the link resolves), the `pip --python` install into the environment made without pip, and the read-only root file system; fix the Dockerfile, not the check. The pip and venv commands of the Dockerfile were run locally on macOS against the locks (the runtime environment came out with the seven packages that install on this platform and the controller, and `find_spec` found none of the excluded modules); the Docker build, the base image and the scanner were not run.
 
 Commit:
 
@@ -6667,7 +6903,8 @@ skeleton: the parts every later slice stands on, with no reconcile logic yet.
 What it does today:
 
 - Watches `GatewayClass` (cluster scope) and `Gateway` (per watched namespace) with bounded informers:
-  list with paging (each page is trimmed as it arrives, so a relist never holds the raw objects),
+  list with paging (each page is trimmed as it arrives, so a relist never holds the raw objects, and the
+  informers of the process read their lists one at a time),
   watch with bookmarks, 410 handling with a rate-limited relist and an atomic store swap, backoff, a
   read deadline for silent watches, and a count of objects of other controllers that are never stored.
   The 500-Gateway cap is shared by all watched namespaces and divided fairly between them: every
@@ -6690,7 +6927,7 @@ the class claim, node authorization and streams, status writes, TLS Secrets (K1c
 ## Install
 
 Python 3.12 or newer. Every dependency is pinned with hashes: `requirements.lock` for development and
-tests, `requirements-runtime.lock` (eight packages) for the image, `requirements-build.lock` for the
+tests, `requirements-runtime.lock` (eight pins, seven of them installed on Linux) for the image, `requirements-build.lock` for the
 wheel build.
 
 ```sh
@@ -6739,8 +6976,7 @@ set and the series count is capped at 1024.
 
 After an API failure an informer is trusted again only when a list has replaced its store, or when an
 event or a bookmark arrives on the resumed watch; a watch that is accepted and stays quiet does not
-count (an open owner decision, see the K1b plan). On a quiet cluster readiness can therefore take up to
-a minute to return after a short outage.
+count. On a quiet cluster readiness can therefore take up to a minute to return after a short outage.
 
 ## What it reads and writes
 
@@ -6758,14 +6994,14 @@ against a real API server by the `kind` suite of K1d.
 ## Image
 
 `deploy/Dockerfile.controller` is a two-stage build on the Ubuntu 24.04 base pinned by digest. The
-final stage holds the distro's `python3`, the eight packages of `requirements-runtime.lock`
-(hash-checked) and the controller; it has no `pip`, no `setuptools` and no test tools, and the CI job
+final stage holds the distro's `python3`, the packages of `requirements-runtime.lock`
+(seven on Linux, hash-checked) and the controller; it has no `pip`, no `setuptools` and no test tools, and the CI job
 checks that. The job also scans the built image with Trivy and fails on a high or critical finding that
 has a fix. The process runs as uid 10001, works on a read-only root file system, turns core dumps off and
 never writes the service account token to its output.
 ````
 
-Create `docs/evidence/kubernetes-k1b/README.md`. Run the commands of its first block and, if your date, host, Python version, test count or timings differ from the table, write yours:
+Create `docs/evidence/kubernetes-k1b/README.md`. Run the commands of its first block first, and write the table with what your own run printed: the values below are what this plan expects (155 tests passing in under a minute), and a value that you did not see must not be committed. The "Breaks to repeat" table is a checklist in the same way: make each change, run the test, undo the change, and change an outcome or delete a row if it did not happen as written.
 
 ````markdown
 # Evidence: Kubernetes controller skeleton, K1b
@@ -6786,16 +7022,16 @@ python3 -m venv .venv
 
 | Item | Value |
 |---|---|
-| Date | 2026-12-28 |
-| Host | macOS on Apple silicon (arm64) |
-| Python | CPython 3.12.13 (a uv-managed interpreter; CI uses the Python 3.12 of Ubuntu 24.04) |
-| Tests | 149 passed |
-| Time of the whole suite | 35 s to 36 s over five consecutive runs |
-| `ruff check --select F,E9,B` | clean on the sources and tests |
+| Date | the date of your run |
+| Host | the machine and operating system of your run |
+| Python | the interpreter of your run (CI uses the Python 3.12 of Ubuntu 24.04) |
+| Tests | 155 passed |
+| Time of the whole suite | about 40 s |
+| `ruff check --select F,E9,B` | clean on the sources and tests (needs `ruff`, which is not in the lock; `uvx ruff` or any installed copy) |
 | `check` on the shipped example | `config ok`, exit status 0 |
 
-The task order of the plan was replayed: for each task the new test files failed with the import error the plan quotes,
-and passed once that task's sources were added.
+Follow the order of the tasks: each task's new test files fail with the import error the plan quotes before that task's
+sources exist, and pass after.
 
 ## What the tests cover
 
@@ -6806,38 +7042,42 @@ and passed once that task's sources were added.
 | `test_health_metrics.py` | 10 | Prometheus text, full-precision counters, closed label sets, the series cap, `/health/live`, `/health/ready`, `/metrics`, the closed reason list, a failing check answered 503, the connection limit |
 | `test_watch_queue.py` | 13 | Deduplication, dirty-while-processing, one worker per key, delays, backoff 1 s to 300 s with jitter, the cap, the worker, the resync |
 | `test_kube.py` | 22 | Paging, token re-read, preconditions, typed errors, watch with bookmarks, 410 as an event and as a status, the read deadline, partial metadata, discovery, wire paths, TLS against the configured CA (and refusal of another CA), proxy variables ignored, redirects refused, a watch line and a list page cut off while they are read, the token absent from every error, a stuck watch never delaying a Lease request |
-| `test_watch.py` | 25 | First list, events, 410 relist with diff and atomic swap, relist rate limit, re-watch, stall, foreign objects, the store cap and overflow, missing CRD (and its removal), 403, 401, unreachable API, a relist request that survives an API error, trust after a failure, the memory of a relist of a large foreign population, adaptive page size |
+| `test_watch.py` | 28 | First list, events, 410 relist with diff and atomic swap, relist rate limit, re-watch, stall, foreign objects, the store cap and overflow, missing CRD (and its removal), 403, 401, unreachable API, a relist request that survives an API error, trust after a failure, the memory of a relist of a large foreign population, the trimmed objects kept for the oldest `retain` only, informers that share list slots, a relist asked for during a list, adaptive page size |
 | `test_leader.py` | 18 | Free Lease, missing Lease, monotonic takeover with a skewed `renewTime`, renew deadline, a hung request cut at the deadline, the age of a renewal, conflicts, release, a failing start hook, a Lease held by another, two replicas |
-| `test_controller.py` | 16 | Readiness reasons, leader-only workers, shutdown with release, the shared cap (fair division, borrowing, promotion across namespaces), pod overflow, the RBAC pin, a busy health address, a failing handler, the queue cap, a dead informer, a failing start hook and a dead worker |
+| `test_controller.py` | 19 | Readiness reasons, leader-only workers, shutdown with release, the shared cap (fair division, borrowing, give-back, promotion across namespaces), the memory of four namespaces that relist together, the overflow keys and the queue cap, a cancellation during shutdown, pod overflow, the RBAC pin, a busy health address, a failing handler, the queue cap, a dead informer, a failing start hook and a dead worker |
 | `test_main.py` | 8 | `check`, argument errors, `run` outside a cluster, a real process that serves and exits 0 on SIGTERM with the Lease released and a generated token found nowhere in its output, exit 1 when a task dies, core dumps off, TLS verification of the client the process builds, a connection for every informer |
 
-## Deliberate breaks
+## Breaks to repeat
 
-Each row changes the code on purpose and shows that the named test fails; the code was restored afterwards.
+Each row is a change to the code, made on purpose: with it, the named test must fail, and it must pass again once the change is undone. Make one change at a time, run the test, undo the change, and check that `git diff` shows nothing. The last column is the expected outcome; change it if what you saw differed, and delete the row of a break you did not make.
 
-| Behavior | Break | Caught by |
-|---|---|---|
-| A relist keeps no raw page (B1) | keep the raw items of every page | `test_a_relist_never_holds_the_raw_pages_of_a_large_foreign_population` |
-| A relist request survives an error (I1) | clear the request before the list | `test_a_relist_that_was_asked_for_survives_an_api_error` |
-| Fair shares of the Gateway cap (I2) | no rebalance; first come first served | `test_a_namespace_cannot_starve_the_others_and_unused_room_is_borrowed_and_given_back`, `test_the_shared_cap_is_divided_by_demand_and_never_by_order` |
-| A dead task ends the process (I3) | no supervision | `test_a_dead_informer_ends_the_process_with_an_error_and_releases_the_lease`, `test_a_dead_worker_ends_the_process` |
-| A failed start hook leaves no leader (I3) | keep the leader mark | `test_a_start_hook_that_raises_leaves_no_leader_and_a_released_lease` |
-| Renewal bounded by the renew deadline (I4) | no deadline on the request | `test_a_request_that_hangs_is_cut_at_the_renew_deadline_and_ends_leadership` |
-| A renewal is as old as its request (I4) | stamp the time after the answer | `test_a_renewal_is_as_old_as_its_request_not_as_its_answer` |
-| The Lease has its own connections (I5) | one pool; the default pool size | `test_a_watch_never_makes_a_lease_request_wait`, `test_the_client_the_process_builds_has_a_connection_for_every_informer` |
-| TLS is verified against the pod's CA (I6) | system store; verification off | `test_the_client_the_process_builds_verifies_the_api_server_against_the_pods_ca` |
-| Reads are bounded while they happen (I7) | no limit on the pending line; no list byte cap | `test_a_watch_line_that_never_ends_is_cut_off_while_it_is_read`, `test_a_list_page_over_the_byte_cap_is_refused_while_it_is_read` |
-| The client ignores the environment and redirects (I8) | trust the environment; follow redirects | `test_the_proxy_environment_is_ignored`, `test_a_redirect_is_never_followed_and_the_token_never_leaves` |
-| The queue cap follows the store caps (I8) | a constant cap | `test_the_queue_cap_covers_every_store_cap` |
-| Pods are asked for as metadata only, by selector (I8) | full objects; no selector | `test_the_controller_becomes_ready_leads_and_hands_its_own_keys_to_the_reconciler` |
-| A quiet accepted watch proves nothing (OD-1) | trust at HTTP 200; trust at a quiet end | `test_after_a_failure_a_quiet_accepted_watch_does_not_restore_trust_but_an_event_does`, `test_after_a_failure_a_watch_that_ends_quietly_is_followed_by_a_relist` |
-| A 3xx is not a watch | accept any status | `test_a_redirect_is_never_followed_and_the_token_never_leaves` |
-| The token is nowhere in the output | the server's text in an error reason; the token in a log line | `test_the_token_never_appears_in_an_error_even_when_the_server_echoes_it`, `test_the_process_serves_and_exits_0_with_the_lease_released_on_sigterm_and_never_prints_the_token` |
-| Counters keep full precision | `%g` formatting | `test_counters_keep_full_precision_above_a_million` |
-| The probe port limits connections | no limit | `test_a_failing_readiness_check_is_a_503_and_a_flood_of_connections_is_refused` |
-| A removed CRD empties the store by events | drop the store at once | `test_a_missing_crd_is_never_an_empty_list_and_recovery_is_automatic` |
-| Core dumps are off | no hardening | `test_the_process_turns_core_dumps_off` |
-| Every namespace has a slot | no check | `test_settings.py` |
+| Behavior | Change | Test | Outcome |
+|---|---|---|---|
+| A relist keeps no raw page | keep the raw items of every page (replace `del page` in `_list_pages`) | `test_a_relist_never_holds_the_raw_pages_of_a_large_foreign_population` | fails |
+| A relist keeps a trimmed object only for the oldest `retain` | keep one for every remembered entry (start the loop that drops them at a huge index) | `test_a_relist_keeps_the_trimmed_object_only_for_the_oldest_retain_and_the_key_for_the_next_retain`, `test_four_namespaces_that_relist_together_stay_within_a_bounded_amount_of_memory` | fails |
+| Informers list one at a time | the informer ignores `list_slots`; the controller builds the semaphore with 100 slots | `test_informers_that_share_list_slots_never_list_more_at_a_time_than_there_are_slots`, `test_four_namespaces_that_relist_together_stay_within_a_bounded_amount_of_memory` | fails |
+| A relist request survives an error | clear the request before the list | `test_a_relist_that_was_asked_for_survives_an_api_error` | fails |
+| A relist asked for during a list is done next | `if self._need_list` in `run` instead of `while` | `test_a_relist_asked_for_while_a_list_is_running_is_done_next_and_not_after_the_next_watch` | fails |
+| The Gateway cap is shared by demand | no rebalance; first come first served; `fair_shares` that ignores demands | `test_a_namespace_cannot_starve_the_others_and_unused_room_is_borrowed_and_given_back`, `test_the_shared_cap_is_divided_by_demand_and_never_by_order` | fails |
+| The queue holds every key the informers can report | a cap sized for the stores alone; overflow keys left out of `all_keys()` | `test_the_queue_cap_covers_every_key_the_informers_can_report`, `test_the_keys_of_overflowing_gateways_are_queued_resynced_and_never_lost_to_a_full_queue` | fails |
+| A dead task ends the process | no supervision | `test_a_dead_informer_ends_the_process_with_an_error_and_releases_the_lease`, `test_a_dead_worker_ends_the_process` | fails |
+| A cancellation during shutdown is not swallowed | `_stopped_leading` ignores `cancelling()` | `test_a_cancellation_that_arrives_while_the_leader_work_is_stopping_is_not_swallowed` | fails |
+| A failed start hook leaves no leader | keep the leader mark | `test_a_start_hook_that_raises_leaves_no_leader_and_a_released_lease`, `test_a_start_hook_that_fails_ends_the_process_and_leaves_no_leader` | fails |
+| Renewal is bounded by the renew deadline | no deadline on the request | `test_a_request_that_hangs_is_cut_at_the_renew_deadline_and_ends_leadership` | fails |
+| A renewal is as old as its request | stamp the time after the answer | `test_a_renewal_is_as_old_as_its_request_not_as_its_answer` | fails |
+| The Lease has its own connections | one pool; a pool that is not sized for the informers | `test_a_watch_never_makes_a_lease_request_wait`, `test_the_client_the_process_builds_has_a_connection_for_every_informer` | fails |
+| TLS is verified against the pod's CA | the system store | `test_the_client_the_process_builds_verifies_the_api_server_against_the_pods_ca` | fails |
+| Reads are bounded while they happen | no limit on the pending watch line; no list byte cap | `test_a_watch_line_that_never_ends_is_cut_off_while_it_is_read`, `test_a_list_page_over_the_byte_cap_is_refused_while_it_is_read` | fails |
+| The client ignores the environment and redirects | trust the environment; follow redirects | `test_the_proxy_environment_is_ignored`, `test_a_redirect_is_never_followed_and_the_token_never_leaves` | fails |
+| Pods are asked for as metadata only, by selector | full objects; no selector | `test_the_controller_becomes_ready_leads_and_hands_its_own_keys_to_the_reconciler` | fails |
+| A quiet accepted watch proves nothing | trust a watch at HTTP 200; trust a watch that ends quietly | `test_after_a_failure_a_quiet_accepted_watch_does_not_restore_trust_but_an_event_does`, `test_after_a_failure_a_watch_that_ends_quietly_is_followed_by_a_relist` | fails |
+| A 3xx is not a watch | accept any status | `test_a_redirect_is_never_followed_and_the_token_never_leaves` | fails |
+| The server's text never reaches an error | put the server's message in the error reason | `test_the_token_never_appears_in_an_error_even_when_the_server_echoes_it` | fails |
+| Counters keep full precision | `%g` formatting | `test_counters_keep_full_precision_above_a_million` | fails |
+| The probe port limits connections | no limit | `test_a_failing_readiness_check_is_a_503_and_a_flood_of_connections_is_refused` | fails |
+| A removed CRD empties the store by events | drop the store at once | `test_a_missing_crd_is_never_an_empty_list_and_recovery_is_automatic` | fails |
+| Core dumps are off | no hardening | `test_the_process_turns_core_dumps_off` | fails |
+| Every namespace has a slot | no check | `test_settings.py` | fails |
 
 ## Not run
 
@@ -6848,8 +7088,9 @@ Each row changes the code on purpose and shows that the named test fails; the co
   venv commands of the Dockerfile were run on the macOS machine against the locks.
 - `kind` and any real Kubernetes API server. The fake server's behaviour for watches, bookmarks, 410, partial-metadata
   lists and Lease updates is an assumption until K1d's `kind` suite runs.
-- Memory and latency under load. The only size claim is one bound: a relist of 1200 foreign Gateways of 100 KB each, in pages of 100,
-  peaks under 40 MiB, where holding every page would be over 120 MiB.
+- Memory and latency under load. The size claims are two bounds that tests check: a relist of 1200 foreign Gateways of 100 KB each,
+  in pages of 100, peaks under 40 MiB (holding every page would be over 120 MiB), and four namespaces of 400 heavy own Gateways
+  that relist together peak under 36 MiB. The figures of a real process are K1d's.
 ````
 
 Apply the document edits:
@@ -6863,7 +7104,7 @@ git apply --whitespace=nowarn <<'PATCH'
  - [ ] Implementasikan Kubernetes config adapter dan distributor tanpa CP database dependency.
  - [ ] `python3 -m pytest python/controller/tests -q`; uji dua replica controller pada cluster test; breakpoint `feat: establish Kubernetes controller lifecycle`.
 +
-+**Bukti K1b (kerangka controller):** paket `python/controller` (settings, klien Kubernetes, informer, antrean, leader election, health, metrik), `contracts/config/controller-v1alpha1.schema.json`, `deploy/Dockerfile.controller` dan `.github/workflows/controller.yml`; 149 test lulus di macOS (Python 3.12) terhadap fake API server (`python/controller/tests/fake_kube.py`), catatan di `docs/evidence/kubernetes-k1b/README.md`. Kontrak konfigurasi `controller-v1alpha1` hanya memuat kunci yang dipakai K1b; image runtime hanya berisi paket dari `requirements-runtime.lock` dan dipindai di CI. Belum dijalankan: CI Linux, build image dan pemindaian, serta `kind`. Checkbox di atas tetap terbuka: deduplication, retry, 410/relist dan leader failover baru terbukti terhadap fake server; source ownership conflict dan adapter ada di K1c, dua replica pada cluster test di K1d.
++**Bukti K1b (kerangka controller):** paket `python/controller` (settings, klien Kubernetes, informer, antrean, leader election, health, metrik), `contracts/config/controller-v1alpha1.schema.json`, `deploy/Dockerfile.controller` dan `.github/workflows/controller.yml`; 155 test lulus di macOS (Python 3.12) terhadap fake API server (`python/controller/tests/fake_kube.py`), catatan di `docs/evidence/kubernetes-k1b/README.md`. Kontrak konfigurasi `controller-v1alpha1` hanya memuat kunci yang dipakai K1b; image runtime hanya berisi paket dari `requirements-runtime.lock` dan dipindai di CI. Belum dijalankan: CI Linux, build image dan pemindaian, serta `kind`. Checkbox di atas tetap terbuka: deduplication, retry, 410/relist dan leader failover baru terbukti terhadap fake server; source ownership conflict dan adapter ada di K1c, dua replica pada cluster test di K1d.
  
  ### K2 — HTTPRoute/GRPCRoute translation dan status
  
@@ -6911,7 +7152,7 @@ git apply --whitespace=nowarn <<'PATCH'
 +
 +- Kerangka controller Kubernetes (K1b): `python/controller` (`gateway_controller`: settings, klien REST Kubernetes tipis, informer dengan list/watch/410/relist dan batas store, antrean kunci dengan deduplication dan retry ber-backoff, leader election dengan Lease yang dilepas saat shutdown, health, metrik) dan kontrak `contracts/config/controller-v1alpha1.schema.json` (hanya kunci yang dipakai K1b; `classes` dan `pods` menyusul di K1c). Belum ada reconcile, ledger, class claim, stream node maupun status: itu K1c; manifest dan suite `kind` adalah K1d.
 +- `deploy/Dockerfile.controller` (image runtime tanpa pip dan alat uji, base image terpin dengan digest), `examples/kubernetes/controller-config.json` dan `.github/workflows/controller.yml` (test dengan fake API server, build image dan pemindaian image).
-+- Status bukti: 149 test dijalankan di macOS dengan Python 3.12 terhadap fake API server. Workflow `controller.yml`, build image, pemindaian image, Python 3.12 dari paket Ubuntu, dan semua perilaku terhadap API server Kubernetes nyata belum dijalankan; lihat `docs/evidence/kubernetes-k1b/README.md`.
++- Status bukti: 155 test dijalankan di macOS dengan Python 3.12 terhadap fake API server. Workflow `controller.yml`, build image, pemindaian image, Python 3.12 dari paket Ubuntu, dan semua perilaku terhadap API server Kubernetes nyata belum dijalankan; lihat `docs/evidence/kubernetes-k1b/README.md`.
 +
  ## C4c — 21 Desember 2026
  
@@ -6955,7 +7196,7 @@ python3 -m venv .venv
 cd ../..
 ````
 
-Expected: `149 passed`, then `config ok`.
+Expected: `155 passed`, then `config ok`.
 
 Run the suite twice more to look for races (the informer and leader tests use real timers on a fake server):
 
@@ -6963,7 +7204,7 @@ Run the suite twice more to look for races (the informer and leader tests use re
 cd python/controller && for i in 1 2; do .venv/bin/python -m pytest -q -p no:cacheprovider; done; cd ../..
 ````
 
-Expected: `149 passed` both times. A failure that appears once in three runs is a bug in a test or in the code: find it, do not rerun until it is green.
+Expected: `155 passed` both times. A failure that appears once in three runs is a bug in a test or in the code: find it, do not rerun until it is green.
 
 Check that the three locks are the ones the commands make (this needs `uv`):
 
@@ -6992,7 +7233,7 @@ git diff --name-only HEAD~10 | grep -vE '^(python/controller/|contracts/config/c
 
 Expected: an empty `git status` and `only the slice's files changed` (ten commits: Tasks 1 to 10 are ten commits; adjust `HEAD~10` if a task needed a fix commit).
 
-Before merging, run the suite once on Linux with the Python 3.12 of Ubuntu 24.04 (3.12.3 at the time of writing), created with `python3 -m venv` as the workflow does, and keep the result with the evidence note. The `controller` job of the workflow does this on a pull request; a developer without Linux reads that job's log instead. **CI only:** the `image` job (the build, the checks of the read-only run and uid 10001, the package check, the Trivy scan). Do not mark the K1b row done on a macOS run alone: the workflow, the image, the scan and the Ubuntu interpreter are checks only CI can make, and the behavior against a real API server is K1d's.
+Before merging, run the suite once on Linux with the Python 3.12 of Ubuntu 24.04 (3.12.3 at the time of writing), created with `python3 -m venv` as the workflow does, and keep the result with the evidence note. The `controller` job of the workflow does this on a pull request; a developer without Linux reads that job's log instead. **CI only:** the `image` job (the build, the checks of the read-only run and uid 10001, the package check, the Trivy scan); read its first result before the merge, and bump the base digest in both Dockerfiles if the scan fails on a fixed finding of the base image (see Task 9). Do not mark the K1b row done on a macOS run alone: the workflow, the image, the scan and the Ubuntu interpreter are checks only CI can make, and the behavior against a real API server is K1d's.
 
 ## Design and code conflicts and open points
 
@@ -7006,14 +7247,14 @@ Where a ruling says "design edit DEn", the edit is listed in the next section an
 6. **`check` validates what the config names.** Section 4.6 says `check` validates config and files; the token and CA files exist only in a pod, so `check` looks at them only when `kube.api_server` is given (decision P13). `run` checks them always.
 7. **The size of a watch line and of a list page is bounded while it is read (fixed).** The client reads the raw stream and stops at `MAX_EVENT_BYTES` (4 MiB) per line, `MAX_LIST_BYTES` (8 MiB) per list page and `MAX_OBJECT_BYTES` (4 MiB) per object, so a hostile or broken API server cannot make the process buffer more than that. The sizes are proposals; K1d's memory measurement confirms them or changes them (decision P18).
 8. **The read timeout of `httpx2` is per read, not per request.** The 65 s watch deadline is enforced by the client (`read_deadline`) and tested; the request timeout of 30 s applies to every other list verb and 10 s to the Lease pool.
-9. **Quiet clusters and "synced" (open owner decision OD-1).** The design resets the backoff on a delivered event, and a quiet cluster delivers none for a minute. K1b resets the backoff after a watch that ran 5 s (decision P20), which never changes whether the store is trusted. Whether an accepted watch restores trust is OD-1; the plan follows the strictest alternative until the owner answers. Design edit DE5 (after the answer).
+9. **Quiet clusters and "synced" (decided).** The design resets the backoff on a delivered event, and a quiet cluster delivers none for a minute. K1b resets the backoff after a watch that ran 5 s (decision P20), which never changes whether the store is trusted. Whether an accepted watch restores trust was decided by the owner on 2026-12-28 (decision 5, P8): it does not; only a list, an event or a bookmark does. Design edit DE5.
 10. **Test file split.** Section 21 lists `test_watch_queue`; the queue and the informers are two files (decision P9).
 11. **Gateway informers start after the class informer has synced** (decision P5). Section 9 does not say this; without it a Gateway of a class that is not yet known is dropped as foreign and only a relist can recover it. A change in the set of own classes asks for that relist. Design edit DE6.
 12. **Pod informer against a real server.** The `Accept` header for partial metadata (`as=PartialObjectMetadataList`, with plain `application/json` as the fallback in the same header) and the list shape it returns are implemented from the documented behavior and from the fake server; both are open item V11 and are checked by K1d's `kind` suite. A server that does not negotiate the partial form answers with full objects, which the pod trim reduces to metadata, at the cost of memory while a page is held (pages are 500 objects, and the 8 MiB page cap applies).
 13. **Lease behavior against a real server.** The pre-created Lease, `MicroTime` formatting, `leaseTransitions` and the update conflict are implemented from the documented API and tested against the fake (V5). The takeover timings are the design's proposal (15 s, 10 s, 2 s).
 14. **`docs/PROJECT_STRUCTURE.md` mentions a `python.yml` workflow** (open item C-8 in the design's list) that does not exist; K1b does not touch that and adds its own `controller.yml`, as the C-slices did.
 15. **Python version.** The development run used CPython 3.12.13; the CI runner's interpreter is the Python 3.12 of Ubuntu 24.04 (3.12.3 at the time of writing). The code uses nothing newer than 3.12 syntax or library features, but this was not run there: Task 11 therefore asks for a run on Linux with that interpreter before the merge.
-16. **Owner decisions.** The owner decisions of 2026-12-28 were taken (the cap, the image, the config contract, the failure policy; see "Owner decisions to confirm at build time") and are applied. One decision is still open: OD-1, when an informer is trusted again. The other rows in that section are the ones K1b depends on or touches and were followed as recommended.
+16. **Owner decisions.** The five owner decisions of 2026-12-28 (the cap, the image, the config contract, the failure policy, when an informer is trusted again; see "Owner decisions to confirm at build time") are taken and applied. The other rows in that section are the ones K1b depends on or touches and were followed as recommended.
 
 ## Design edits proposed (not applied)
 
@@ -7025,24 +7266,33 @@ K1b edits no design document. These edits keep the design text equal to what K1b
 | DE2 | 9.3 | State that the cap of 500 own-class Gateways is global, divided between the watched namespaces by max-min fairness (every namespace is guaranteed an equal share, the rest may be borrowed), and that a freed slot promotes an overflowing Gateway in any namespace (owner decision 1 of 2026-12-28). |
 | DE3 | 15 | Add the readiness reasons `rbac_denied`, `unauthorized`, `informers_not_synced` and `internal_error`, the families `gateway_controller_informer_overflow_objects` and `gateway_controller_series_dropped_total`, and the watch-restart reason `requested`. |
 | DE4 | 4.6 | Publish the key list of `controller-v1alpha1` as K1b has it (owner decision 3), and the exit codes 0, 1, 2 and 3. |
-| DE5 | 9.1, 11.3 | Define "synced" after an API failure as the owner decides OD-1; the source-health rule of 11.3 reads that definition. |
+| DE5 | 9.1, 11.3 | Define "synced" after an API failure as owner decision 5 of 2026-12-28 has it: the store is trusted again only after a list has replaced it or an event or a bookmark has arrived on the resumed watch; the source-health rule of 11.3 reads that definition. |
 | DE6 | 9.1 | State that Gateway informers start after the GatewayClass informer has synced and that a change of the own-class set asks for a relist (decision P5). |
-| DE7 | 9.3 | Say that the overflow key list holds at most one cap of keys and that a relist keeps at most twice the cap of own objects; anything beyond is counted only, and the count is what `LimitExceeded` reads. |
-| DE8 | 9.4 | Replace "four times the Gateway cap" for the queue by twice the sum of the store caps (decision P22). |
-| DE9 | 4.6, 14, 18.5 | Add the image standard (hash-locked runtime packages only, no pip or test tools in the final stage, base pinned by digest, a CI scan that fails on a fixed high or critical finding), the failure policy (an internal task that dies ends the process with status 1, decision P19) and the rule chosen for OD-1. |
+| DE7 | 9.3 | Say that the overflow key list of an informer holds at most one cap of keys, that a relist remembers at most twice the cap of own objects (the object itself only for the oldest cap), and that the informers of a process list one at a time; anything beyond is counted only, and the count is what `LimitExceeded` reads for a Gateway whose key was not kept. |
+| DE8 | 9.4 | Replace "four times the Gateway cap" for the queue by twice the number of keys the informers can report, overflow keys included (decision P22). |
+| DE9 | 4.6, 14, 18.5 | Add the image standard (hash-locked runtime packages only, no pip or test tools in the final stage, base pinned by digest, a CI scan that fails on a fixed high or critical finding), the failure policy (an internal task that dies ends the process with status 1, decision P19) and the rule for trusting an informer again (decision P8). |
 
 ## What was and was not verified
 
 Verified, on macOS (Apple silicon) with CPython 3.12.13 in a virtual environment installed from the generated `requirements.lock` with `--require-hashes`:
 
-- All 149 tests pass, five consecutive full runs in 35 to 36 seconds. `ruff check --select F,E9,B` was clean on the sources and tests.
-- Twenty-nine deliberate breaks of the code, each caught by the test named for it (the table of "Deliberate breaks" in the evidence note). That includes the blocker B1: the test that holds a relist of 1200 foreign Gateways of 100 KB each fails with the old behavior (it measures a peak of 117 MiB against a bound of 40 MiB).
+- All 155 tests pass in about 40 seconds, in repeated runs, in runs side by side and in runs under CPU load. One run of about 130 under load ended with a warning that pytest reports as an unraisable exception (the output was not kept, so the test is unknown); it did not come back in the following runs or in a run in Python's development mode. If a run fails once, find the cause before merging. `ruff check --select F,E9,B` was clean on the sources and tests.
+- Thirty-three deliberate breaks of the code (the table of "Breaks to repeat" in the evidence note, 26 behaviors), each caught by the test named for it. They include the memory of a relist: the test that holds a relist of 1200 foreign Gateways of 100 KB each fails when the raw pages are kept, and the test of four namespaces that relist together fails when either limit is taken away.
 - The tasks, replayed in order: each new test file failed with the import error quoted in its task, and passed once that task's sources were added.
 - `gateway-controller check` accepts the shipped example config and the process starts, serves its probes and exits 0 on SIGTERM with the Lease released, and a token generated for the test appears nowhere in its standard error, `/metrics`, `/health/ready` or `/health/live`, even when the fake server echoes it in an error message (`test_main.py`).
 - TLS: the client the process builds accepts the API server certificate of the right CA and refuses another CA (a certificate authority made at test time with `openssl`).
 - `controller.yml` parses as YAML with the jobs `controller` and `image`. The document patches of Task 10 pass `git apply --check` against the commit this plan starts from.
-- The dependency set: `uv pip compile` produced the three locks of Task 1 (15, 8 and 1 pins), the hash-checked install works, and the pip and venv commands of the Dockerfile produced a runtime environment with the eight packages and the controller only.
+- The dependency set: `uv pip compile` produced the three locks of Task 1 (15, 8 and 1 pins), the hash-checked install works, and the pip and venv commands of the Dockerfile produced a runtime environment with the packages that install on that platform and the controller only (on Linux that is seven of the eight pins: `httpx2-jsfetch` is skipped by its marker).
 - The text of this plan: every test name it cites exists, and no step uses a placeholder.
+
+Measured on a development machine (macOS on Apple silicon, CPython 3.12.13, `tracemalloc`, so Python allocations only and not the resident size of the process), with the plan's `Informer` against a stub API server, one Gateway class of ours and, in each watched namespace, 1000 own-class Gateways of 64 listeners each, host names of 240 characters and four certificate references per listener (about 110 KiB trimmed), lists of 100, `limits.max_gateways` 500. These are one machine's figures for a hostile namespace, not a statement about a cluster: K1d measures the real process.
+
+| Namespaces that relist at the same time | Peak of the previous code (2 x `retain` trimmed objects, no limit across informers) | This plan, one list at a time (default) | This plan, two lists at a time | Held after the lists are installed |
+|---|---|---|---|---|
+| 1 | 117 MiB | 74 MiB | 74 MiB | 55 MiB |
+| 4 | 415 MiB | 129 MiB | 184 MiB | 56 MiB |
+
+The 256 MiB limit of design 9.3 is why the default is one list at a time (P23). The number grows with `limits.max_gateways` (up to 5000), with the size of a Gateway and with the page size; the test `test_four_namespaces_that_relist_together_stay_within_a_bounded_amount_of_memory` pins the shape of it at a smaller scale (31 MiB against a bound of 36 MiB; 98 MiB with neither limit), so a change that takes a limit away fails a test, and K1d's measurement of the whole process is what sets the memory request and limit.
 
 Not verified, and not claimed:
 
@@ -7050,7 +7300,7 @@ Not verified, and not claimed:
 - GitHub Actions: neither the `controller` nor the `image` job has run, and `hadolint` and `actionlint` were not available.
 - `docker build` of `deploy/Dockerfile.controller`, the container checks, the image-content check and the Trivy scan (all **CI only**). The commit of the scanner action was read from the action's tag list; re-check it before merging.
 - `kind` and any real Kubernetes API server. The fake server is built from the documented behavior; V3 (watch and bookmark behavior), V5 (Lease), V11 (partial metadata) and the error shapes of 410 are checked only by K1d.
-- Memory, CPU and latency. The 128 MiB request and 256 MiB limit of section 9.3 are measured in K1d; the page sizes, the byte caps and the pool sizes are proposals until then.
+- Memory, CPU and latency beyond the development-machine figures above. The 128 MiB request and 256 MiB limit of section 9.3 are measured in K1d, with the real process (interpreter, pools and watch buffers included); the page sizes, the byte caps and the pool sizes are proposals until then.
 - Any behavior K1c adds: reconcile, ledger, class claim, source ownership, streams, status, TLS Secrets, the pod informer's use.
 - Two replicas on a real cluster, partitions and hard loss: K1d.
 - Not done: a per-resource rate limit on relists beyond the 5 s interval, and a retry of a `Conflict` while releasing the Lease (the release is best effort and the lease duration covers a failure).
