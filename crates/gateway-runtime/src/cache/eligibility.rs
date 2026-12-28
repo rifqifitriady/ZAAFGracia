@@ -194,19 +194,20 @@ fn scan(policy: &CompiledCache, request: &Request<'_>) -> Scan {
             _ if name.starts_with("x-zaaf-auth") => scan.authorization = true,
             _ => {}
         }
-        // Any other header the modifier removes or sets is not the client's:
+        // The operator's stop list comes before every `continue` below, the
+        // modifier's included: a header the operator lists bypasses whatever
+        // the modifier does to it, and so do the headers the cache handles
+        // itself (`accept-encoding`, `host`, `content-length`, `origin` on a
+        // `cors` route, the headers the gateway removes).
+        if policy.bypass_request_headers.iter().any(|b| b == name) {
+            scan.listed = true;
+        }
+        // A header the modifier removes or sets is not the client's:
         // the upstream gets nothing, or a value that is the same for everyone.
         if let Some(ops) = request.modifier
             && (ops.remove.iter().any(|r| r == name) || ops.set.iter().any(|(s, _)| s == name))
         {
             continue;
-        }
-        // The operator's stop list comes before every `continue` below: a
-        // header the cache handles itself (`accept-encoding`, `host`,
-        // `content-length`, `origin` on a `cors` route, the headers the
-        // gateway removes) still bypasses when it is listed.
-        if policy.bypass_request_headers.iter().any(|b| b == name) {
-            scan.listed = true;
         }
         if REMOVED_BY_GATEWAY.contains(&name) {
             continue;
@@ -834,5 +835,31 @@ mod tests {
         }
         let fine = header_text(b"x=\xff, max-age=0");
         assert!(run(&policy(), &[host, ("cache-control", fine.as_str())]).is_ok());
+    }
+
+    #[test]
+    fn a_listed_header_bypasses_even_when_the_modifier_removes_or_sets_it() {
+        let mut p = policy();
+        p.bypass_request_headers = vec!["x-api-key".into()];
+        let removes = Operations {
+            remove: vec!["x-api-key".into()],
+            set: vec![],
+            add: vec![],
+        };
+        let sets = Operations {
+            remove: vec![],
+            set: vec![("x-api-key".into(), "fixed".into())],
+            add: vec![],
+        };
+        let list = [("host", "h"), ("x-api-key", "k")];
+        for (what, ops) in [("removes", &removes), ("sets", &sets)] {
+            assert_eq!(
+                run_with_modifier(&p, &list, ops).unwrap_err(),
+                Bypass::ListedHeader,
+                "the modifier {what} a listed header"
+            );
+        }
+        // A header that is not listed still follows the modifier.
+        assert!(run_with_modifier(&policy(), &list, &removes).is_ok());
     }
 }
