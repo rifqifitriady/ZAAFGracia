@@ -385,6 +385,8 @@ Bukti (E4a, Desember 2026): spec `docs/design/specs/2026-12-24-response-cache-e4
 
 **Target:** M2-extension. **Depends:** V1+U2, serta V2/V7 bila enforcement diaktifkan. **Files target:** bounded importer/validator, UI diff/warnings dan malformed-spec fixtures.
 
+Rancangan: `docs/design/specs/2026-12-28-openapi-e5-design.md` dan ADR-023 (keduanya diterima 28 Desember 2026, belum diimplementasikan).
+
 - [ ] Pilih dan pin subset/versi OpenAPI+JSON Schema yang akan didukung lewat ADR sebelum implementasi; unsupported input ditolak/ditandai, tidak diinterpretasi diam-diam.
 - [ ] Import lokal tanpa remote ref fetch otomatis, byte/depth/ref count/time cap; output hanya draft dengan provenance, review diff dan check Rust.
 - [ ] Request validation opt-in per route, schema compiled saat prepare, capped body/depth/time, content type dan error pointer aman. Streaming bypass/reject mengikuti capability yang eksplisit.
