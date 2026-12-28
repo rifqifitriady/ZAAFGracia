@@ -1,5 +1,13 @@
 # Changelog dokumentasi
 
+## Rilis v0.2.0 — 28 Desember 2026
+
+- Catatan rilis `docs/releases/v0.2.0.md` ditulis final (judul `# ZAAF Gracia v0.2.0`, tanpa teks draf): isi rilis (M2: C1, C2, C3a, C3b, C4a sampai C4d, U3m-a sampai U3m-c, E2a, ditambah E3, E1a dan E1b), instalasi, upgrade dari v0.1.0, perubahan perilaku, batas yang diketahui dan tabel bukti. Pernyataan jumlah kapabilitas dikoreksi menurut kode (`apps/gatewayd/src/serve.rs`): 19 nama pada node standalone (v0.1.0: 11) dan 20 pada node managed, yang menambah `secret_bundle`.
+- Batas yang dicatat apa adanya: audit aksesibilitas manual (NFR-11) untuk console belum dikerjakan seorang pun, sign-in diuji hanya terhadap penyedia identitas tiruan, profil latensi plugin Python (p95 dan p99) dan semua anggaran performa lain tidak diukur, serta uji pengguna (NFR-01), soak 24 jam (NFR-10) dan baseline 1.000 req/s (NFR-02/03) tetap tidak diukur.
+- Versi workspace di `Cargo.toml` dan `Cargo.lock` menjadi 0.2.0; contoh versi di `deploy/package.sh` dan `deploy/Dockerfile.gatewayd` disesuaikan.
+- IMPLEMENTATION_PLAN: kotak C1 dan C2 dicentang, masing-masing dengan penunjuk bukti (test dan PR). Di C1, fungsi `validate_draft` dan `publish_draft` dan validator stdin/stdout berbentuk endpoint Admin API dan file sementara menurut spec C1 §13, dan test source ownership berjalan di C2. Kotak milestone lain tidak diubah.
+- Diselaraskan: README (lencana, subjudul, Quick start, baris status C1, Roadmap, Limits), OPERATIONS (batas yang diketahui), runbook rilis.
+
 ## E2a — 28 Desember 2026
 
 - Secret write-only per deployment set: endpoint admin `/deployment-sets/{id}/secrets` (buat, tambah versi, retire, revoke, hapus, daftar metadata), nilai dienkripsi dengan envelope (data key per versi dibungkus key-encryption key dari file `secrets.keks`) dan tidak pernah dikembalikan, ditulis ke log atau audit. Perintah baru `gateway-control rewrap-secrets [--dry-run]` untuk rotasi key. Migrasi `0004_secrets.sql` (tanpa down-migration).
