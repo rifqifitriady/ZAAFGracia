@@ -1,4 +1,4 @@
-import { Gauge, Globe, KeyRound, Pencil, Plus, ShieldBan, Trash2, type LucideIcon } from 'lucide-react';
+import { Database, Gauge, Globe, KeyRound, Pencil, Plus, ShieldBan, Trash2, type LucideIcon } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router';
 import type { Policy } from '../../contract/native-config';
@@ -23,6 +23,7 @@ const ICONS: Record<PolicyKind, LucideIcon> = {
   jwt: KeyRound,
   ip_access: ShieldBan,
   cors: Globe,
+  response_cache: Database,
 };
 
 /** At most three origins, then "+N more". */
@@ -101,6 +102,23 @@ function Facts({ policy }: { policy: Policy }) {
           </div>
         </>
       );
+    case 'response_cache':
+      return (
+        <>
+          <div>
+            <dt>{t.cacheTtl}</dt>
+            <dd>{t.seconds(policy.ttl?.max_seconds ?? 300)}</dd>
+          </div>
+          <div>
+            <dt>{t.cacheBody}</dt>
+            <dd>{t.bytes(policy.max_body_bytes ?? 1048576)}</dd>
+          </div>
+          <div>
+            <dt>{t.cacheRevision}</dt>
+            <dd>{policy.revision ?? 0}</dd>
+          </div>
+        </>
+      );
   }
 }
 
@@ -164,6 +182,7 @@ export function PoliciesPage() {
                 { value: 'jwt', label: t.filterJwt, count: count('jwt') },
                 { value: 'ip_access', label: t.filterIpAccess, count: count('ip_access') },
                 { value: 'cors', label: t.filterCors, count: count('cors') },
+                { value: 'response_cache', label: t.filterResponseCache, count: count('response_cache') },
               ]}
             />
           </div>

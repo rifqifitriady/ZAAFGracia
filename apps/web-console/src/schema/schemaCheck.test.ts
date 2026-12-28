@@ -109,9 +109,9 @@ describe('checkSchema: E1a contract', () => {
 });
 
 describe('checkSchema: E1a messages', () => {
-  it('filters on exactly the four policy kinds, in the order of the schema branches', () => {
-    expect(new Set(POLICY_KINDS)).toEqual(new Set(['local_rate_limit', 'jwt', 'ip_access', 'cors']));
-    expect(POLICY_KINDS).toHaveLength(4);
+  it('filters on exactly the five policy kinds, in the order of the schema branches', () => {
+    expect(new Set(POLICY_KINDS)).toEqual(new Set(['local_rate_limit', 'jwt', 'ip_access', 'cors', 'response_cache']));
+    expect(POLICY_KINDS).toHaveLength(5);
     const branches = schema.$defs.policy.oneOf.map((branch) => branch.properties.kind.const);
     expect([...POLICY_KINDS]).toEqual(branches);
   });
