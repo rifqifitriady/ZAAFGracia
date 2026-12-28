@@ -43,6 +43,8 @@ RuntimeDirectoryMode=0750
 StateDirectory=gateway
 StateDirectoryMode=0750
 LimitNOFILE=65536
+# A core dump would hold the memory that carries private keys and credentials (docs/runbooks/managed.md).
+LimitCORE=0
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

@@ -57,9 +57,10 @@ message Snapshot {
   string payload_format = 3;
   bytes runtime_config_json = 4;
   repeated string required_capabilities = 5;
-  // Unused until E2 (control-plane secret bundles). Nodes NACK a non-empty
-  // list with SECRETS_UNSUPPORTED. Listener and upstream TLS material is
-  // operator-mounted files named in the payload.
+  // Secret material for this revision, sent only to nodes that list the
+  // capability secret_bundle and only the secrets the payload references.
+  // Nodes without the capability NACK a non-empty list with
+  // SECRETS_UNSUPPORTED. Never log, cache or format a value.
   repeated SecretMaterial secrets = 6;
   // Staleness limit of this revision, stored with it at publish time and
   // outside payload_sha256. 0 (the default): no limit, a disconnected node
@@ -68,14 +69,21 @@ message Snapshot {
   // 503 config_stale and reports not ready, until a message arrives.
   uint64 max_stale_seconds = 7;
   string minimum_runtime_version = 8;
+  // SHA-256 over the lines "<secret_id> <version> <sha256 hex>\n" of the
+  // bundle, sorted by secret_id. Empty if and only if `secrets` is empty.
+  // Binds the bundle to the snapshot: a node recomputes it from `secrets`.
+  bytes secrets_sha256 = 9;
 }
 
-// Reserved for E2; never sent before it.
+// One secret of a bundle. The value is sensitive: the generated Debug is
+// skipped on purpose and replaced by a redacting one (gateway-distribution).
+// `sha256` is the SHA-256 of `value`; ids and versions are never reused for
+// other content.
 message SecretMaterial {
   string secret_id = 1;
   string version = 2;
   string media_type = 3;
-  // Sensitive. In-memory by default; never log or put in plaintext snapshots.
+  // Sensitive. In memory only on the node; never logged, never on disk.
   bytes value = 4;
   // Runtime payload references this digest/version; verify before activation.
   bytes sha256 = 5;

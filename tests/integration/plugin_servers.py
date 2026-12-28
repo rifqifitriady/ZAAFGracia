@@ -309,6 +309,16 @@ class FakePlugin:
             if event["event"] == kind:
                 return event
 
+    def settled(self):
+        """The events so far, once every event the fake printed before this call has been read.
+
+        `drain()` only empties a queue that a reader thread fills from the fake's standard output, so an event the fake
+        had printed but the reader had not yet queued is missed, which makes "the server was never called" an unreliable
+        assertion. The acknowledgement of a no-op command comes through the same pipe, after those events: when it has
+        arrived, everything printed before it is in the queue."""
+        self.command("sync")
+        return self.drain()
+
     def drain(self):
         out = []
         while True:

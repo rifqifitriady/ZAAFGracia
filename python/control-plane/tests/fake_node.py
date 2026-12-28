@@ -22,6 +22,7 @@ GATEWAYD_CAPABILITIES = (
     "routing", "https_listeners", "upstream_tls", "streams", "jwt", "local_rate_limit",
     "lua_plugins", "reload", "metrics", "log_level", "total_deadline", "upstream_health", "managed",
     "client_ip", "ip_access", "cors", "route_filters", "managed_staleness", "python_plugins",
+    "secret_bundle",
 )
 
 

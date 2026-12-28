@@ -32,7 +32,7 @@ export function summarize(config: GatewayConfig): Record<(typeof SUMMARY_KEYS)[n
   return Object.fromEntries(SUMMARY_KEYS.map((key) => [key, config.spec[key].length])) as Record<(typeof SUMMARY_KEYS)[number], number>;
 }
 
-/** What `revision` changes compared with `current`: the console's resource-level diff (pointer-level diff is U3m-b). */
+/** What `revision` changes compared with `current`: the console's resource-level diff (the pointer-level view of the review and compare pages is `pointerDiff`). */
 export function changesAgainst(current: GatewayConfig, revision: GatewayConfig): DraftChange[] {
   return diffDraft(current, revision);
 }

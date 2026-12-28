@@ -1,8 +1,10 @@
 import { screen, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import userEvent from '@testing-library/user-event';
-import { mountConsole, type ManagedModules } from './bootstrap';
-import { meWith, session, setSummary } from './test/fakeManagedApi';
+import { type ManagedModules } from './bootstrap';
+import { mountTracked, unmountMounted, warmManagedChunk, WARM_LIMIT_MS } from './test/bootRoots';
+import { loadExampleConfig } from './draft/example';
+import { draftRead, meWith, revision, SET_ID, session, setSummary } from './test/fakeManagedApi';
 import { OTHER_SET_ID } from './test/fakeManagedApi';
 
 const problem = (status: number, body: unknown) =>
@@ -14,25 +16,32 @@ const signedIn = (async (url: string) => {
   if (url === '/api/auth/session') return ok(session());
   if (url === '/api/managed/me') return ok(meWith('editor'));
   if (url === '/api/managed/sets') return ok({ items: [setSummary(), setSummary({ id: OTHER_SET_ID, name: 'search' })] });
+  // What the draft boundary of an editor reads on opening a set.
+  if (url === `/api/managed/sets/${SET_ID}`) return ok(setSummary());
+  if (url === `/api/managed/sets/${SET_ID}/draft`) return ok(draftRead({ document: loadExampleConfig() }));
+  if (url === `/api/managed/sets/${SET_ID}/revisions/5`) return ok({ ...revision(5), document: loadExampleConfig() });
   throw new Error(`unexpected ${url}`);
 }) as unknown as typeof fetch;
 
 const container = () => document.body.appendChild(document.createElement('div'));
-const mount = async (deps: Parameters<typeof mountConsole>[1]) => void (await mountConsole(container(), deps));
+const mount = async (deps: Parameters<typeof mountTracked>[1]) => void (await mountTracked(container(), deps));
 
 // The start-up renders by itself, like in a browser, not inside a test's act().
 const actFlag = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
 let before: boolean | undefined;
+beforeAll(warmManagedChunk, WARM_LIMIT_MS);
 beforeEach(() => {
   before = actFlag.IS_REACT_ACT_ENVIRONMENT;
   actFlag.IS_REACT_ACT_ENVIRONMENT = false;
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await unmountMounted();
   actFlag.IS_REACT_ACT_ENVIRONMENT = before;
   document.body.innerHTML = '';
   window.history.pushState({}, '', '/');
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe('mountConsole: the managed router', () => {

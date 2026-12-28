@@ -127,6 +127,8 @@ class Session:
     seen: bool = False  # received a message since the last `last_seen_at` flush
     # (epoch, generation) of the newest snapshot this stream sent, holds or found incompatible.
     newest: tuple[int, int] | None = None
+    # The key of the snapshot `node_status.held_reason` is written for on this stream; None when no hold is recorded.
+    held: tuple[int, int, bytes] | None = None
     # `node_status.connected_at` written on accept; the close write only touches that row version.
     connected_at: datetime | None = None
     # The `missing_capabilities` this stream last wrote; None before its first write.

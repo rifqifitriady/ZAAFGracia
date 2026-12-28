@@ -8,6 +8,27 @@ import type { SchemaIssue } from '../schema/schemaCheck';
 /** Wait after the last edit before the draft is sent to the server. */
 export const AUTOSAVE_DELAY_MS = 800;
 
+/** The four calls the sync needs; the local console's `ConsoleApi` has them, and so does the managed adapter. */
+export type DraftSyncApi = Pick<ConsoleApi, 'getDraft' | 'putDraft' | 'validate' | 'explain'>;
+
+/**
+ * Thrown by an api's `getDraft` when the server holds a draft the editors cannot open (a managed set whose draft is
+ * not shaped like a configuration). It carries the version the server holds, so that a save conflict can still be
+ * resolved: the edits are never stuck behind a draft nobody can read.
+ */
+export class ServerDraftUnreadable extends Error {
+  constructor(
+    readonly version: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'ServerDraftUnreadable';
+  }
+}
+
+/** What the server "holds" when it has no document: never equal to the JSON of a draft, so the draft is unsaved. */
+const NO_DOCUMENT = '';
+
 export type SaveStatus = 'saved' | 'pending' | 'saving' | 'conflict' | 'error';
 
 export type ValidationState =
@@ -38,6 +59,17 @@ export interface LocalSync {
   validate: () => Promise<void>;
   /** Rust compiler errors for the current draft only; empty when the result is stale. */
   rustIssues: SchemaIssue[];
+  /**
+   * Set while a conflict cannot be resolved by reloading, because the server draft cannot be opened: the reason, in
+   * plain words. Overwrite still works; `startFromBase` is the other way out.
+   */
+  unreadableServerDraft: string | null;
+  /**
+   * Only while `unreadableServerDraft` is set: replaces the browser draft with `base` (the current revision, or the
+   * bundled example) and lets the autosave write it over the server draft. The caller asks for confirmation first,
+   * because the browser edits are not kept. Resolves true when it did.
+   */
+  startFromBase: () => boolean;
   /** Saves, then asks gatewayd explain about the saved draft. */
   explain: (request: ExplainRequest) => Promise<ExplainResponse>;
 }
@@ -72,31 +104,43 @@ interface Server {
  * When the session ends mid-save (401 or `password_change_required`) the edits stay unsaved here,
  * not failed: the local console hides this tree while the user signs in again, and the autosave
  * replays them with the same If-Match afterwards (a 412 then shows the conflict banner).
+ *
+ * With initialServerJson = null a draft the server does not hold yet is saved by the normal autosave.
  */
 export function LocalSyncProvider({
   api,
   initialVersion,
+  initialServerJson,
   onUnsavedChange,
   children,
 }: {
-  api: ConsoleApi;
+  api: DraftSyncApi;
   initialVersion: number;
+  /**
+   * What the server holds at `initialVersion`. Omitted: the draft the browser starts with (local mode). A string:
+   * that JSON. `null`: not known to be the browser draft (a managed set that never had a draft, or edits restored
+   * after a sign-in), so the first autosave writes the browser draft with `If-Match` set to `initialVersion`; if the
+   * server has moved on, the usual 412 conflict is shown. Read at mount only: a later change is ignored.
+   */
+  initialServerJson?: string | null;
   /** Told whether the browser holds edits the server does not have yet. */
   onUnsavedChange?: (unsaved: boolean) => void;
   children: ReactNode;
 }) {
-  const { draft, dispatch } = useDraft();
+  const { draft, base, dispatch } = useDraft();
   const draftJson = useMemo(() => JSON.stringify(draft), [draft]);
-  const [server, setServer] = useState<Server>(() => ({ version: initialVersion, json: draftJson }));
+  const startJson = initialServerJson === undefined ? draftJson : (initialServerJson ?? NO_DOCUMENT);
+  const [server, setServer] = useState<Server>(() => ({ version: initialVersion, json: startJson }));
   const [phase, setPhase] = useState<'idle' | 'saving' | 'conflict' | 'error'>('idle');
   const [failure, setFailure] = useState<{ json: string; message: string } | null>(null);
   const [validation, setValidation] = useState<ValidationState>({ state: 'idle' });
   const [resolving, setResolving] = useState(false);
   const [resolveError, setResolveError] = useState<string | null>(null);
+  const [unreadable, setUnreadable] = useState<string | null>(null);
 
   // Mutable mirror for the async save loop; written only in effects and callbacks.
   const sync = useRef({
-    server: { version: initialVersion, json: draftJson },
+    server: { version: initialVersion, json: startJson },
     conflict: false,
     resolving: false,
     inFlight: null as Promise<boolean> | null,
@@ -175,9 +219,26 @@ export function LocalSyncProvider({
       setResolving(true);
       setResolveError(null);
       try {
-        const fresh = await api.getDraft();
+        let fresh: Awaited<ReturnType<DraftSyncApi['getDraft']>>;
+        try {
+          fresh = await api.getDraft();
+        } catch (error) {
+          if (!(error instanceof ServerDraftUnreadable)) throw error;
+          // The server holds something the editors cannot open. Its version is still known, so the edits can be
+          // saved over it; they are never replaced without the user's say-so (`startFromBase`).
+          if (!adopt({ version: error.version, json: NO_DOCUMENT })) return false;
+          if (keep === 'server') {
+            setUnreadable(error.message);
+            return false;
+          }
+          state.conflict = false;
+          setUnreadable(null);
+          setPhase('idle');
+          return (await save()) !== null;
+        }
         if (!adopt({ version: fresh.version, json: JSON.stringify(fresh.draft) })) return false;
         state.conflict = false;
+        setUnreadable(null);
         setPhase('idle');
         if (keep === 'server') {
           dispatch({ type: 'replace', draft: fresh.draft });
@@ -194,6 +255,15 @@ export function LocalSyncProvider({
     },
     [api, adopt, dispatch, save],
   );
+  const startFromBase = useCallback((): boolean => {
+    const state = sync.current;
+    if (!state.conflict || state.resolving || unreadable === null) return false;
+    state.conflict = false;
+    setUnreadable(null);
+    setPhase('idle');
+    dispatch({ type: 'replace', draft: base });
+    return true;
+  }, [unreadable, base, dispatch]);
   const reloadServerDraft = useCallback(() => resolve('server'), [resolve]);
   const overwriteServerDraft = useCallback(() => resolve('mine'), [resolve]);
 
@@ -268,6 +338,8 @@ export function LocalSyncProvider({
       overwriteServerDraft,
       resolving,
       resolveError,
+      unreadableServerDraft: unreadable,
+      startFromBase,
       validation,
       validationIsCurrent,
       validate,
@@ -284,6 +356,8 @@ export function LocalSyncProvider({
       overwriteServerDraft,
       resolving,
       resolveError,
+      unreadable,
+      startFromBase,
       validation,
       validationIsCurrent,
       validate,

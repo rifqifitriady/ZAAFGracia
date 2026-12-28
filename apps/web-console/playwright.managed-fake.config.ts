@@ -6,8 +6,9 @@ import { defineConfig, devices } from '@playwright/test';
  * sets through the stack-control server (scripts/managed-fake-stack.py). Every hard-to-produce state is
  * deterministic: canary soak, halted with NACK codes, stale nodes, control plane down, session expiry.
  *
- * Skipped unless ZAAF_E2E_MANAGED_FAKE=1. Port 8094 (the console server), 8194 (fake control plane) and 8196
- * (stack control). One worker; every test starts from `POST /reset`. The four projects are the four widths of
+ * Skipped unless ZAAF_E2E_MANAGED_FAKE=1. Port 8094 (the console server), 8194 (fake control plane), 8196
+ * (stack control) and 8098 (a second console server with a 60 s step-up window, for the one stale step-up
+ * scenario; the stack starts it on every run, and stops if any console process ends, so the port must be free). One worker; every test starts from `POST /reset`. The four projects are the four widths of
  * the responsive rules (1440, 1024, 768, 390). Screenshots go to test-results/managed-fake; with ZAAF_E2E_EVIDENCE=1
  * each project saves them to docs/evidence/console-u3-managed instead.
  */

@@ -256,11 +256,57 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 512
+            },
+            "certificate_ref": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "private_key_ref": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
             }
           },
-          "required": [
-            "certificate_file",
-            "private_key_file"
+          "oneOf": [
+            {
+              "required": [
+                "certificate_file",
+                "private_key_file"
+              ],
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "certificate_ref"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "private_key_ref"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "required": [
+                "certificate_ref",
+                "private_key_ref"
+              ],
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "certificate_file"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "private_key_file"
+                    ]
+                  }
+                ]
+              }
+            }
           ],
           "additionalProperties": false
         },

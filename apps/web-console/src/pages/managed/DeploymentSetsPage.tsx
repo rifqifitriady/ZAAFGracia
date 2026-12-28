@@ -11,10 +11,12 @@ import { AnnouncementRegion, FleetBadge, ProblemCard, StaleBanner, UpdatedAgo, u
 import { FLEET_POLL_MS, useSetFleet } from '../../managed/useSetFleet';
 import { usePolled } from '../../managed/usePolled';
 import card from '../../ui/Card.module.css';
+import { Button } from '../../ui/Button';
 import { PageHeader } from '../../ui/PageHeader';
 import { setHref } from '../../managed/safeUrl';
 import { cleanShort, cleanText, UntrustedText } from '../../managed/untrusted';
 import { localTime } from './format';
+import { NewSetDialog } from './NewSetDialog';
 import { Time } from './Time';
 import { roleLabel } from './roleLabel';
 
@@ -90,6 +92,7 @@ function FleetCells({
 export function DeploymentSetsPage() {
   const session = useRequiredManaged();
   const [search, setSearch] = useState('');
+  const [creating, setCreating] = useState(false);
   const [limiter] = useState(() => createLimiter(ROW_READS_AT_ONCE));
   const { messages, announce } = useAnnouncements();
   const [rowStates, setRowStates] = useState<ReadonlyMap<string, RowState>>(new Map());
@@ -117,8 +120,12 @@ export function DeploymentSetsPage() {
   const times = [list.updatedAt, ...[...rowStates.values()].map((row) => row.updatedAt ?? row.since)].filter((at): at is number => at !== null);
   const oldest = times.length > 0 ? Math.min(...times) : null;
 
-  const newButton = (
-    <DisabledWithReason variant="primary" reason={session.isGlobalAdmin ? t.newNotYet : managedStrings.roles.requiresGlobalAdmin}>
+  const newButton = session.isGlobalAdmin ? (
+    <Button variant="primary" onPress={() => setCreating(true)}>
+      {t.new}
+    </Button>
+  ) : (
+    <DisabledWithReason variant="primary" reason={managedStrings.roles.requiresGlobalAdmin}>
       {t.new}
     </DisabledWithReason>
   );
@@ -128,6 +135,7 @@ export function DeploymentSetsPage() {
       <PageHeader title={t.title} actions={newButton} />
       <StaleBanner stale={list.stale || [...rowStates.values()].some((row) => row.stale)} />
       <AnnouncementRegion messages={messages} />
+      <NewSetDialog isOpen={creating} onClose={() => setCreating(false)} />
       {sets.length === 0 && list.error !== null && !list.data ? (
         <ProblemCard error={list.error} onRetry={() => void list.refresh()} />
       ) : sets.length === 0 ? (

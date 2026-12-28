@@ -352,3 +352,21 @@ def test_the_distributor_files_must_be_usable_pem(files: dict[str, Path], tmp_pa
     junk.write_text("not a certificate")
     with pytest.raises(ConfigError, match="distributor.client_ca_file: must be a PEM certificate bundle"):
         checked(files, distributor(files, client_ca_file=str(junk)))
+
+
+# --- E2a: the secrets section --------------------------------------------------------------------
+
+
+def test_the_secrets_section_is_optional_and_parsing_never_opens_a_key_file(files: dict[str, Path]) -> None:
+    assert parse_settings(config(files)).secrets is None
+    section = {"keks": {"kek-a": "/nonexistent/kek-a.key", "kek-b": "relative/kek-b.key"}, "active": "kek-b"}
+    settings = parse_settings(config(files, secrets=section))  # only `serve` and `distributor` read the files
+    assert settings.secrets is not None
+    assert settings.secrets.active == "kek-b" and sorted(settings.secrets.keks) == ["kek-a", "kek-b"]
+
+
+def test_at_most_eight_key_files_are_listed(files: dict[str, Path]) -> None:
+    eight = {f"kek-{i}": f"/x/{i}" for i in range(8)}
+    assert parse_settings(config(files, secrets={"keks": eight, "active": "kek-0"})).secrets is not None
+    with pytest.raises(ConfigError, match="1 to 8"):
+        parse_settings(config(files, secrets={"keks": {**eight, "kek-8": "/x/8"}, "active": "kek-0"}))

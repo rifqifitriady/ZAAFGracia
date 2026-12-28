@@ -9,17 +9,22 @@ const flat = (role: Parameters<typeof setNavigation>[0]) =>
   setNavigation(role).flatMap((e) => (isGroup(e) ? e.children : [e]));
 
 describe('setNavigation', () => {
-  it('disables the editor families for a viewer with the role reason, and for an editor with the not-yet reason', () => {
+  it('disables the editor families for a viewer with the role reason and enables them for an editor', () => {
     for (const path of ['/routes', '/upstreams', '/policies', '/reverse-proxy/entrypoints']) {
       expect(flat('viewer').find((i) => i.path === path)?.disabled).toBe('Requires editor role. Your role on this set: viewer.');
-      expect(flat('editor').find((i) => i.path === path)?.disabled).toBe('Editing in the console is not available for managed deployment sets yet.');
+      expect(flat('editor').find((i) => i.path === path)?.disabled).toBeUndefined();
+      expect(flat('admin').find((i) => i.path === path)?.disabled).toBeUndefined();
     }
     expect(editReason(null)).toBe('Requires editor role. Your role on this set: none.');
+    expect(editReason('viewer')).toBe('Requires editor role. Your role on this set: viewer.');
+    expect(editReason('editor')).toBeNull();
   });
 
-  it('disables the traffic map and keeps the rest', () => {
+  it('enables the traffic map for every role and keeps the rest', () => {
+    for (const role of ['viewer', 'editor', 'publisher', 'admin'] as const) {
+      expect(flat(role).find((i) => i.path === '/traffic')?.disabled).toBeUndefined();
+    }
     const items = flat('admin');
-    expect(items.find((i) => i.path === '/traffic')?.disabled).toMatch(/traffic map needs the draft view/);
     for (const path of ['/', '/configuration', '/activity', '/gateways/api-gateway', '/gateways/event-gateway', '/gateways/ai-gateway', '/gateways/networks']) {
       expect(items.find((i) => i.path === path)?.disabled).toBeUndefined();
     }

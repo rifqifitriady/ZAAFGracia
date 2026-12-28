@@ -8,7 +8,7 @@
 //! bound and readiness is 503 `no_snapshot`. The first snapshot runs the
 //! standalone startup steps on the `managed-apply` thread; the main thread
 //! then serves it and the ACK goes out once every listener accepts. Later
-//! snapshots go through `Reloader::apply_bytes`.
+//! snapshots go through `Reloader::apply_snapshot`.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use gateway_config::{CompiledConfig, Problem};
+use gateway_config::{CompiledConfig, Problem, SecretBundle};
 use gateway_distribution::bootstrap::{self, Bootstrap, BootstrapError};
 use gateway_distribution::cache::{self, Cache};
 use gateway_distribution::client::{self, ClientConfig, ClientHandle, Startup};
@@ -30,18 +30,22 @@ use gateway_distribution::{
     Apply, ApplyFailure, ApplyOutcome, EventLevel, Events, ManagedStatus, VerifiedSnapshot,
 };
 use gateway_runtime::{
-    AccessLog, Level, Loaded, METRICS_EXPOSED, PREPARE_TIMEOUT, ReloadOutcome, Reloader, Trigger,
-    emit, emit_lifecycle, serve_gate, set_level, startup_warnings, unavailable_capabilities,
+    AccessLog, Level, Loaded, METRICS_EXPOSED, Mode, PREPARE_TIMEOUT, ReloadOutcome, Reloader,
+    SecretsFingerprint, TLS_KEY_FILE_IN_MANAGED_MODE, Trigger, emit, emit_lifecycle,
+    managed_warnings, secrets_fingerprint, serve_gate, set_level, startup_warnings,
+    unavailable_capabilities_in,
 };
 use gateway_telemetry::{Handler, HttpServer, Metrics, Reply};
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::cli::{Output, ServeArgs};
+use crate::secret_pins::HeldPins;
 use crate::serve::{
-    self, ACCESS_LOG_CAPACITY, CAPABILITIES, FirstGeneration, GenerationRun, SIGNAL_UNAVAILABLE,
+    self, ACCESS_LOG_CAPACITY, CAPABILITIES, FirstGeneration, GenerationRun,
+    MANAGED_ONLY_CAPABILITIES, SIGNAL_UNAVAILABLE,
 };
-use crate::{admin, config_file, exit, output, sighup};
+use crate::{admin, config_file, exit, harden, output, sighup};
 
 /// How long SIGTERM or SIGINT before the first snapshot may take to close
 /// the stream; the process then exits 0 (within 1 s in total).
@@ -138,9 +142,18 @@ fn events() -> Events {
     })
 }
 
+/// The names a managed node enforces: the common list and the managed-only ones.
+fn capability_names() -> Vec<&'static str> {
+    CAPABILITIES
+        .iter()
+        .chain(MANAGED_ONLY_CAPABILITIES.iter())
+        .copied()
+        .collect()
+}
+
 /// The capability list a managed node enforces and sends in `Hello`.
 fn capabilities() -> Vec<String> {
-    CAPABILITIES.iter().map(|c| c.to_string()).collect()
+    capability_names().into_iter().map(str::to_string).collect()
 }
 
 /// The cache, or `None` with `cache.enabled: false`. The directory is
@@ -335,11 +348,6 @@ fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
     );
 }
 
-/// A managed node refuses plugin servers until C4d confines their
-/// `socket_path` to `files.allowed_roots` (C4 spec §12, D9 B). Permanent: the
-/// distributor halts the rollout instead of retrying.
-pub(crate) const PLUGIN_MANAGED_UNSUPPORTED: &str = "PLUGIN_MANAGED_UNSUPPORTED";
-
 /// Compiles snapshot bytes like a configuration file, then confines the
 /// node-local paths it names to `files.allowed_roots` (C3 spec §10.8). The
 /// bootstrap owns the admin socket and metrics address: different snapshot
@@ -347,14 +355,8 @@ pub(crate) const PLUGIN_MANAGED_UNSUPPORTED: &str = "PLUGIN_MANAGED_UNSUPPORTED"
 /// spec §3.5).
 fn load_snapshot(bootstrap: &Bootstrap, bytes: &[u8]) -> Result<Loaded, Vec<Problem>> {
     let (config, sha256) = config_file::compile_bytes(bytes).map_err(|error| error.problems)?;
-    // First, cached or later: every snapshot comes through here.
-    if !config.plugin_servers.is_empty() {
-        return Err(vec![Problem::new(
-            PLUGIN_MANAGED_UNSUPPORTED,
-            "/spec/plugin_servers",
-            "plugin servers are not supported in managed mode yet",
-        )]);
-    }
+    // First, cached or later: every snapshot comes through here, so the plugin
+    // server sockets are confined for all of them (C4 spec §12, D9).
     let refused =
         PathPolicy::for_bootstrap(bootstrap).check_all(&snapshot_paths(bootstrap, &config));
     if !refused.is_empty() {
@@ -373,7 +375,8 @@ fn load_snapshot(bootstrap: &Bootstrap, bytes: &[u8]) -> Result<Loaded, Vec<Prob
 /// The node-local paths a snapshot names, absolute, with their pointers:
 /// `plugin_root` resolves against the bootstrap directory (as the runtime
 /// resolves it in managed mode), TLS files against the working directory
-/// (as `listener_tls` and the upstream CA bundle open them).
+/// (as `listener_tls` and the upstream CA bundle open them), and a plugin
+/// server's `socket_path` is absolute by schema, so it is taken as written.
 fn snapshot_paths(bootstrap: &Bootstrap, config: &CompiledConfig) -> Vec<(String, PathBuf)> {
     let spec = &config.native.spec;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -385,14 +388,18 @@ fn snapshot_paths(bootstrap: &Bootstrap, config: &CompiledConfig) -> Vec<(String
         ));
     }
     for (i, listener) in spec.listeners.iter().enumerate() {
-        if let Some(tls) = &listener.tls {
+        if let Some(gateway_config::TlsSource::Files {
+            certificate,
+            private_key,
+        }) = listener.tls.as_ref().and_then(|tls| tls.source())
+        {
             paths.push((
                 format!("/spec/listeners/{i}/tls/certificate_file"),
-                cwd.join(&tls.certificate_file),
+                cwd.join(certificate),
             ));
             paths.push((
                 format!("/spec/listeners/{i}/tls/private_key_file"),
-                cwd.join(&tls.private_key_file),
+                cwd.join(private_key),
             ));
         }
     }
@@ -400,6 +407,12 @@ fn snapshot_paths(bootstrap: &Bootstrap, config: &CompiledConfig) -> Vec<(String
         if let Some(ca_file) = &backend.tls.ca_file {
             paths.push((format!("/spec/backends/{i}/tls/ca_file"), cwd.join(ca_file)));
         }
+    }
+    for (i, server) in spec.plugin_servers.iter().enumerate() {
+        paths.push((
+            format!("/spec/plugin_servers/{i}/socket_path"),
+            PathBuf::from(&server.socket_path),
+        ));
     }
     paths
 }
@@ -437,7 +450,19 @@ fn single(code: &str, message: &str) -> ApplyOutcome {
 /// The reload outcome as an ACK or NACK (spec §3.4).
 fn outcome(reload: ReloadOutcome) -> ApplyOutcome {
     match reload {
-        ReloadOutcome::Applied { .. } => ApplyOutcome::Applied,
+        ReloadOutcome::Applied { warnings, .. } => {
+            for warning in warnings
+                .iter()
+                .filter(|w| w.code == TLS_KEY_FILE_IN_MANAGED_MODE)
+            {
+                emit(
+                    Level::Warn,
+                    "config_warning",
+                    json!({ "code": warning.code, "pointer": warning.pointer, "message": warning.message }),
+                );
+            }
+            ApplyOutcome::Applied
+        }
         ReloadOutcome::Invalid(problems) | ReloadOutcome::RestartRequired(problems) => {
             rejected(problems)
         }
@@ -460,6 +485,9 @@ struct FirstSnapshot {
     first: FirstGeneration,
     sha256: String,
     level: Level,
+    /// Ids, versions and digests of the first bundle (no values), for the
+    /// reloader's `changed` field.
+    secrets: SecretsFingerprint,
     /// Fired by the readiness thread once every listener accepts.
     acked: mpsc::Sender<()>,
 }
@@ -481,18 +509,47 @@ struct ManagedApply {
     /// runs, another first snapshot answers `RELOAD_BUSY` instead of racing
     /// it for the probe sockets.
     stuck: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Digests of the `(id, version)` pairs this process applied: the control
+    /// plane never changes the content of a pair, so another digest for a
+    /// known pair is a replayed or forged bundle.
+    pins: Mutex<HeldPins>,
 }
 
 impl Apply for ManagedApply {
     fn apply(&self, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
-        match self.reloader.get() {
-            Some(reloader) => outcome(reloader.apply_bytes(Trigger::Managed, &snapshot.payload)),
-            None => self.apply_first(snapshot),
+        if let Some(failure) = self
+            .pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check(&snapshot.secrets)
+        {
+            return ApplyOutcome::Rejected(vec![failure]);
         }
+        let result = match self.reloader.get() {
+            Some(reloader) => outcome(reloader.apply_snapshot(
+                Trigger::Managed,
+                &snapshot.payload,
+                &snapshot.secrets,
+            )),
+            None => self.apply_first(snapshot),
+        };
+        self.settle(result, &snapshot.secrets)
     }
 }
 
 impl ManagedApply {
+    /// Remembers the pins of `bundle` once it was applied; a refused bundle
+    /// never served, so it is not remembered. Returns `result` unchanged.
+    fn settle(&self, result: ApplyOutcome, bundle: &SecretBundle) -> ApplyOutcome {
+        if matches!(result, ApplyOutcome::Applied) {
+            self.pins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(bundle);
+        }
+        result
+    }
+
     fn new(bootstrap: Bootstrap, load: Load, first: mpsc::Sender<FirstSnapshot>) -> Self {
         Self {
             bootstrap,
@@ -501,6 +558,7 @@ impl ManagedApply {
             first: Mutex::new(Some(first)),
             prepare_timeout: PREPARE_TIMEOUT,
             stuck: Mutex::new(None),
+            pins: Mutex::new(HeldPins::default()),
         }
     }
 
@@ -520,6 +578,7 @@ impl ManagedApply {
             first,
             sha256,
             level,
+            secrets: secrets_fingerprint(&snapshot.secrets),
             acked,
         };
         if sender.send(handed).is_err() {
@@ -581,7 +640,7 @@ fn prepare_first(
     snapshot: &VerifiedSnapshot,
 ) -> Result<(FirstGeneration, String, Level), ApplyOutcome> {
     let loaded = load(bootstrap, &snapshot.payload).map_err(rejected)?;
-    let unavailable = unavailable_capabilities(&loaded.config);
+    let unavailable = unavailable_capabilities_in(&loaded.config, Mode::Managed);
     if !unavailable.is_empty() {
         return Err(rejected(unavailable));
     }
@@ -596,9 +655,18 @@ fn prepare_first(
             json!({ "code": warning.code, "pointer": warning.pointer, "message": warning.message }),
         );
     }
+    let managed_notes = managed_warnings(&loaded.config);
     let level = loaded.config.native.spec.telemetry.log_level.into();
-    let first = serve::prepare_first(loaded.config, bootstrap.directory())
+    let first = serve::prepare_first(loaded.config, bootstrap.directory(), &snapshot.secrets)
         .map_err(|problem| rejected(vec![problem]))?;
+    // After the prepare succeeded: a snapshot that is refused warns of nothing.
+    for warning in managed_notes {
+        emit(
+            Level::Warn,
+            "config_warning",
+            json!({ "code": warning.code, "pointer": warning.pointer, "message": warning.message }),
+        );
+    }
     Ok((first, loaded.sha256, level))
 }
 
@@ -670,6 +738,9 @@ fn signal_unavailable(output: Output, message: &str) -> u8 {
 }
 
 pub fn run(args: &ServeArgs, path: &Path) -> u8 {
+    if !harden::process() {
+        warn_line("harden_failed", json!({}));
+    }
     // 1. Signal handlers before anything slow, then bootstrap and identity.
     let sighup = match sighup::install() {
         Ok(slot) => slot,
@@ -749,7 +820,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
     );
     register_metrics(telemetry.metrics(), &status);
     let admin = Arc::new(admin::AdminState::new(
-        CAPABILITIES.to_vec(),
+        capability_names(),
         Some(Arc::clone(&status)),
     ));
     let _admin_server = match admin::serve(admin_socket, Arc::clone(&admin)) {
@@ -863,6 +934,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
         .backends_published(handed.first.backend_ids());
     let acked = handed.acked;
     let reload_bootstrap = bootstrap.clone();
+    let first_secrets = handed.secrets;
     let apply_slot = Arc::clone(&apply);
     let code = serve::serve_generation(
         handed.first,
@@ -875,6 +947,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
                     parts,
                     Box::new(move |bytes: &[u8]| load_snapshot(&reload_bootstrap, bytes)),
                 )
+                .with_first_secrets(first_secrets)
             }),
             telemetry,
             metrics_address,
@@ -903,8 +976,8 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Instant;
 
-    fn bootstrap() -> Bootstrap {
-        let doc = json!({
+    fn bootstrap_document() -> serde_json::Value {
+        json!({
             "apiVersion": "gateway.example.org/v1alpha1",
             "kind": "ManagedBootstrap",
             "control_plane": { "endpoint": "https://127.0.0.1:8471" },
@@ -915,12 +988,28 @@ mod tests {
             },
             "admin": { "socket_path": "/run/gateway/admin.sock" },
             "telemetry": { "metrics_address": "127.0.0.1:9090" }
-        });
+        })
+    }
+
+    fn parse_bootstrap(doc: serde_json::Value) -> Bootstrap {
         parse(
             &serde_json::to_vec(&doc).unwrap(),
             PathBuf::from("/etc/gateway/b.json"),
         )
         .unwrap()
+    }
+
+    /// The default bootstrap: no `files`, so the only root is its directory, `/etc/gateway`.
+    fn bootstrap() -> Bootstrap {
+        parse_bootstrap(bootstrap_document())
+    }
+
+    /// The same bootstrap with `files.allowed_roots` written out. `parse` does not
+    /// look at the disk, so the roots need not exist.
+    fn bootstrap_with_roots(roots: &[&str]) -> Bootstrap {
+        let mut doc = bootstrap_document();
+        doc["files"] = json!({ "allowed_roots": roots });
+        parse_bootstrap(doc)
     }
 
     #[test]
@@ -986,35 +1075,424 @@ mod tests {
         );
     }
 
+    fn https_refs_document() -> Vec<u8> {
+        let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../examples/standalone/gateway-minimal.json"
+        ))
+        .unwrap();
+        doc["spec"]["listeners"][0]["protocol"] = serde_json::json!("HTTPS");
+        doc["spec"]["listeners"][0]["tls"] =
+            serde_json::json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" });
+        doc.to_string().into_bytes()
+    }
+
+    fn entry(id: &str, version: &str, digest: u8) -> gateway_config::SecretEntry {
+        gateway_config::SecretEntry {
+            id: id.into(),
+            version: version.into(),
+            media_type: "application/x-pem-file".into(),
+            sha256: [digest; 32],
+            value: gateway_config::Secret::new(b"fake".to_vec()),
+        }
+    }
+
     #[test]
-    fn a_first_snapshot_with_plugin_servers_is_nacked_permanently_and_keeps_waiting() {
+    fn a_first_snapshot_whose_references_are_not_in_the_bundle_is_nacked_and_keeps_waiting() {
+        let (tx, rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        let ApplyOutcome::Rejected(errors) = apply.apply(&verified(&https_refs_document())) else {
+            panic!("a missing secret must be refused")
+        };
+        let seen: Vec<(&str, &str)> = errors
+            .iter()
+            .map(|e| (e.code.as_str(), e.pointer.as_str()))
+            .collect();
+        assert_eq!(
+            seen[0],
+            ("SECRET_MISSING", "/spec/listeners/0/tls/certificate_ref")
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(
+            apply.first.lock().unwrap().is_some(),
+            "still waiting for a first snapshot"
+        );
+    }
+
+    #[test]
+    fn a_bundle_nothing_references_is_nacked() {
+        let (tx, _rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        let mut snapshot = verified(include_bytes!(
+            "../../../examples/standalone/gateway-minimal.json"
+        ));
+        snapshot.secrets = Arc::new(
+            gateway_config::SecretBundle::from_entries(vec![entry("stray", "1", 0)]).unwrap(),
+        );
+        let ApplyOutcome::Rejected(errors) = apply.apply(&snapshot) else {
+            panic!("must be refused")
+        };
+        assert_eq!(
+            (errors[0].code.as_str(), errors[0].pointer.as_str()),
+            ("SECRET_UNREFERENCED", "/secrets/stray")
+        );
+    }
+
+    #[test]
+    fn the_first_snapshots_bundle_reaches_the_prepare() {
+        // Both references are in the bundle, so the refusal comes from reading
+        // the (not a PEM) values, which shows the bundle was passed on.
+        let (tx, rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        let mut snapshot = verified(&https_refs_document());
+        snapshot.secrets = Arc::new(
+            gateway_config::SecretBundle::from_entries(vec![
+                entry("edge-cert", "1", 1),
+                entry("edge-key", "1", 2),
+            ])
+            .unwrap(),
+        );
+        let ApplyOutcome::Rejected(errors) = apply.apply(&snapshot) else {
+            panic!("a value that is not a certificate must be refused")
+        };
+        assert!(
+            errors
+                .iter()
+                .all(|e| e.code != "SECRET_MISSING" && e.code != "SECRET_UNREFERENCED"),
+            "{errors:?}"
+        );
+        assert!(errors[0].pointer.starts_with("/spec/listeners/0/tls/"));
+        assert!(!format!("{errors:?}").contains("fake"));
+        assert!(rx.try_recv().is_err());
+        let other =
+            gateway_config::SecretBundle::from_entries(vec![entry("edge-cert", "1", 7)]).unwrap();
+        assert!(
+            apply.pins.lock().unwrap().check(&other).is_none(),
+            "a refused bundle is not remembered"
+        );
+    }
+
+    /// A certificate and key for `edge.test`, generated here, valid for a day.
+    fn pem_pair() -> (Vec<u8>, Vec<u8>) {
+        use openssl::asn1::Asn1Time;
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::hash::MessageDigest;
+        use openssl::nid::Nid;
+        use openssl::pkey::PKey;
+        use openssl::x509::{X509, X509NameBuilder};
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "edge.test").unwrap();
+        let name = name.build();
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+        (
+            builder.build().to_pem().unwrap(),
+            key.private_key_to_pem_pkcs8().unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_first_snapshot_that_fails_after_its_certificates_loaded_leaves_no_cell_behind() {
+        // The Lua demo with a plugin root that does not exist next to this
+        // bootstrap: the prepare fails after the listener's certificate was
+        // read, and before any socket is bound.
+        let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../examples/standalone/gateway-lua.json"
+        ))
+        .unwrap();
+        let id = "first-fails-after-tls";
+        doc["spec"]["plugin_root"] = serde_json::json!("plugins");
+        doc["spec"]["listeners"][0]["id"] = serde_json::json!(id);
+        doc["spec"]["listeners"][0]["protocol"] = serde_json::json!("HTTPS");
+        doc["spec"]["listeners"][0]["tls"] =
+            serde_json::json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" });
+        for route in doc["spec"]["routes"].as_array_mut().unwrap() {
+            route["listener_id"] = serde_json::json!(id);
+        }
+        let (cert, key) = pem_pair();
+        let entry = |id: &str, pem: Vec<u8>| gateway_config::SecretEntry {
+            id: id.into(),
+            version: "1".into(),
+            media_type: "application/x-pem-file".into(),
+            sha256: openssl::sha::sha256(&pem),
+            value: gateway_config::Secret::new(pem),
+        };
+        let mut snapshot = verified(doc.to_string().as_bytes());
+        snapshot.secrets = Arc::new(
+            gateway_config::SecretBundle::from_entries(vec![
+                entry("edge-cert", cert),
+                entry("edge-key", key),
+            ])
+            .unwrap(),
+        );
+        let (tx, _rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        let ApplyOutcome::Rejected(errors) = apply.apply(&snapshot) else {
+            panic!("the plugin root does not exist")
+        };
+        assert_eq!(
+            errors.iter().map(|e| e.code.as_str()).collect::<Vec<_>>(),
+            ["PLUGIN_UNAVAILABLE"],
+            "the certificates loaded, so the refusal comes from the plugin root"
+        );
+        assert!(
+            gateway_runtime::listener_certs().current(id).is_none(),
+            "a refused first snapshot must not leave its key in the registry"
+        );
+    }
+
+    fn one_entry(digest: u8) -> SecretBundle {
+        SecretBundle::from_entries(vec![entry("edge-cert", "1", digest)]).unwrap()
+    }
+
+    #[test]
+    fn an_applied_bundle_is_remembered_and_its_pair_cannot_come_back_with_other_content() {
+        let (tx, _rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        // Nothing served yet: the same pair with another digest is not reuse.
+        assert!(apply.pins.lock().unwrap().check(&one_entry(9)).is_none());
+        assert_eq!(
+            apply.settle(ApplyOutcome::Applied, &one_entry(1)),
+            ApplyOutcome::Applied
+        );
+        // The same snapshot again is fine; other content for the pair is not.
+        let mut same = verified(b"{}");
+        same.secrets = Arc::new(one_entry(1));
+        assert!(apply.pins.lock().unwrap().check(&same.secrets).is_none());
+        let mut other = verified(b"{}");
+        other.secrets = Arc::new(one_entry(9));
+        let ApplyOutcome::Rejected(errors) = apply.apply(&other) else {
+            panic!("a reused pair must be refused")
+        };
+        assert_eq!(
+            (errors[0].code.as_str(), errors[0].pointer.as_str()),
+            ("SECRET_REUSED", "/secrets/edge-cert")
+        );
+    }
+
+    #[test]
+    fn a_refused_bundle_leaves_the_pins_as_they_were() {
+        let (tx, _rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        let refused = ApplyOutcome::Rejected(vec![ApplyFailure::new("X", "/y", "z")]);
+        assert_eq!(apply.settle(refused.clone(), &one_entry(1)), refused);
+        assert!(
+            apply.pins.lock().unwrap().check(&one_entry(9)).is_none(),
+            "a bundle that never served is not remembered"
+        );
+    }
+
+    #[test]
+    fn a_reused_secret_version_with_other_content_is_nacked_before_anything_runs() {
+        let (tx, rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        apply.pins.lock().unwrap().record(
+            &gateway_config::SecretBundle::from_entries(vec![entry("edge-cert", "1", 1)]).unwrap(),
+        );
+        let mut snapshot = verified(&https_refs_document());
+        snapshot.secrets = Arc::new(
+            gateway_config::SecretBundle::from_entries(vec![
+                entry("edge-cert", "1", 9),
+                entry("edge-key", "1", 2),
+            ])
+            .unwrap(),
+        );
+        let ApplyOutcome::Rejected(errors) = apply.apply(&snapshot) else {
+            panic!("a reused version must be refused")
+        };
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            (errors[0].code.as_str(), errors[0].pointer.as_str()),
+            ("SECRET_REUSED", "/secrets/edge-cert")
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(apply.first.lock().unwrap().is_some());
+    }
+
+    /// A minimal snapshot that names one plugin server and binds nothing to it
+    /// (an unbound server is only the `NOT_ENFORCED` warning).
+    fn with_plugin_socket(socket: &'static str) -> impl FnOnce(&mut serde_json::Value) {
+        move |doc| {
+            doc["spec"]["plugin_servers"] = json!([{ "id": "enrich", "socket_path": socket }]);
+        }
+    }
+
+    fn seen(problems: &[Problem]) -> Vec<(&str, &str)> {
+        problems
+            .iter()
+            .map(|p| (p.code, p.pointer.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_plugin_socket_inside_an_allowed_root_is_accepted() {
+        let b = bootstrap_with_roots(&["/run/gateway-plugin"]);
+        let loaded = load_snapshot(
+            &b,
+            &minimal(with_plugin_socket("/run/gateway-plugin/enrich.sock")),
+        );
+        assert!(loaded.is_ok(), "{:?}", loaded.err());
+    }
+
+    #[test]
+    fn a_plugin_socket_outside_the_allowed_roots_is_refused_with_its_pointer_and_without_its_path()
+    {
+        // The default root is /etc/gateway; the socket directory is not in it.
+        let Err(problems) = load_snapshot(
+            &bootstrap(),
+            &minimal(with_plugin_socket("/run/gateway-plugin/enrich.sock")),
+        ) else {
+            panic!("a socket outside every root must be refused")
+        };
+        assert_eq!(
+            seen(&problems),
+            [("PATH_NOT_ALLOWED", "/spec/plugin_servers/0/socket_path")]
+        );
+        assert!(
+            problems
+                .iter()
+                .all(|p| !p.message.contains("gateway-plugin")),
+            "a message must not name the path: {problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_dot_dot_path_cannot_climb_out_of_a_plugin_socket_root() {
+        let b = bootstrap_with_roots(&["/run/gateway-plugin"]);
+        let Err(problems) = load_snapshot(
+            &b,
+            &minimal(with_plugin_socket(
+                "/run/gateway-plugin/../gateway/other.sock",
+            )),
+        ) else {
+            panic!("a path that leaves the root after `..` must be refused")
+        };
+        assert_eq!(
+            seen(&problems),
+            [("PATH_NOT_ALLOWED", "/spec/plugin_servers/0/socket_path")]
+        );
+    }
+
+    #[test]
+    fn each_plugin_server_is_checked_with_its_own_index() {
+        let b = bootstrap_with_roots(&["/run/gateway-plugin"]);
+        let bytes = minimal(|doc| {
+            doc["spec"]["plugin_servers"] = json!([
+                { "id": "a", "socket_path": "/run/gateway-plugin/a.sock" },
+                { "id": "b", "socket_path": "/tmp/b.sock" },
+            ]);
+        });
+        let problems = load_snapshot(&b, &bytes).err().unwrap();
+        assert_eq!(
+            seen(&problems),
+            [("PATH_NOT_ALLOWED", "/spec/plugin_servers/1/socket_path")]
+        );
+    }
+
+    #[test]
+    fn the_nodes_own_admin_socket_is_never_a_plugin_socket() {
+        // The bootstrap owns the admin socket. A snapshot that gives its own admin
+        // path a different value is ignored with a warning, so the compiler's
+        // ADDRESS_CONFLICT check (plugin socket against the snapshot's admin path)
+        // does not see a clash with the node's real admin socket. The path policy
+        // does, even though `/run` is an allowed root here.
+        let b = bootstrap_with_roots(&["/run"]);
+        let bytes = minimal(|doc| {
+            doc["spec"]["admin"]["socket_path"] = json!("/run/elsewhere/admin.sock");
+            doc["spec"]["plugin_servers"] =
+                json!([{ "id": "enrich", "socket_path": "/run/gateway/admin.sock" }]);
+        });
+        let problems = load_snapshot(&b, &bytes).err().unwrap();
+        assert_eq!(
+            seen(&problems),
+            [("PATH_NOT_ALLOWED", "/spec/plugin_servers/0/socket_path")]
+        );
+    }
+
+    #[test]
+    fn an_empty_plugin_servers_list_loads_like_no_list() {
+        let bootstrap = bootstrap();
+        let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../examples/standalone/gateway-minimal.json"
+        ))
+        .unwrap();
+        doc["spec"]["plugin_servers"] = serde_json::json!([]);
+        let loaded = load_snapshot(&bootstrap, doc.to_string().as_bytes());
+        assert!(loaded.is_ok(), "{:?}", loaded.err());
+    }
+
+    #[test]
+    fn the_python_example_is_confined_by_the_same_load_every_snapshot_goes_through() {
+        // The first snapshot, the offline cache and every later snapshot are all
+        // compiled by `load_snapshot`, so one test of it covers them. The example
+        // names the socket `/run/gateway-plugin/enrich.sock` and its TLS files
+        // (see `gateway-python.json`); with the default root all of them are outside.
+        let python = include_bytes!("../../../examples/standalone/gateway-python.json");
+        let problems = load_snapshot(&bootstrap(), python).err().unwrap();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.pointer == "/spec/plugin_servers/0/socket_path"
+                    && p.code == "PATH_NOT_ALLOWED"),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn the_confinement_codes_are_permanent_so_the_distributor_does_not_retry_them() {
+        // `TEMPORARY` is the set the node's startup wait and the distributor retry.
+        // A refusal that no retry can change must stay out of it, otherwise a
+        // canary would wait for a plugin server that is not coming.
+        for code in [
+            "PATH_NOT_ALLOWED",
+            gateway_runtime::PLUGIN_UNAVAILABLE,
+            gateway_runtime::PLUGIN_INVALID,
+        ] {
+            assert!(
+                !gateway_distribution::client::TEMPORARY.contains(&code),
+                "{code} must not be a temporary NACK code"
+            );
+        }
+    }
+
+    #[test]
+    fn a_first_snapshot_whose_plugin_socket_is_outside_the_roots_is_nacked_and_keeps_waiting() {
         let (apply, _tx, rx) = first_apply();
         let applier = apply_on_thread(
             &apply,
-            include_bytes!("../../../examples/standalone/gateway-python.json").to_vec(),
+            minimal(with_plugin_socket("/run/gateway-plugin/enrich.sock")),
         );
-        // The refusal is immediate. Were it removed, the apply would try to
-        // connect and then block, so wait with a limit: a regression fails
-        // here instead of hanging the test run.
+        // The refusal is immediate. Wait with a limit all the same: a regression
+        // fails at the assertion below instead of hanging the test run.
         let deadline = Instant::now() + Duration::from_secs(10);
         while !applier.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
             applier.is_finished(),
-            "the apply did not return: plugin servers were not refused"
+            "the apply did not return: the socket path was not confined"
         );
         let ApplyOutcome::Rejected(errors) = applier.join().unwrap() else {
-            panic!("a snapshot with plugin servers must be NACKed")
+            panic!("a socket outside the allowed roots must be NACKed")
         };
-        let seen: Vec<(&str, &str)> = errors
+        let codes: Vec<(&str, &str)> = errors
             .iter()
             .map(|e| (e.code.as_str(), e.pointer.as_str()))
             .collect();
-        // Permanent: it is not one of RELOAD_BUSY, PREPARE_TIMEOUT, NOT_READY.
         assert_eq!(
-            seen,
-            [("PLUGIN_MANAGED_UNSUPPORTED", "/spec/plugin_servers")]
+            codes,
+            [("PATH_NOT_ALLOWED", "/spec/plugin_servers/0/socket_path")]
         );
         assert!(
             rx.try_recv().is_err(),
@@ -1027,40 +1505,64 @@ mod tests {
     }
 
     #[test]
-    fn the_managed_refusal_is_permanent_so_the_distributor_does_not_retry_it() {
-        // `TEMPORARY` is the set the node's startup wait and the distributor
-        // retry; a refusal that no retry can change must stay out of it.
+    fn a_first_snapshot_binding_an_unreachable_plugin_server_is_nacked_and_keeps_waiting() {
+        // The socket lies inside the root, so the confinement lets it through; the
+        // entry is bound and fail-closed, and nothing listens on the socket, so
+        // the handshake that every managed apply runs refuses the snapshot.
+        let root = std::env::temp_dir().join(format!("zaaf-managed-plugin-{}", std::process::id()));
+        let socket = root.join("enrich.sock");
+        let socket = socket.to_str().unwrap().to_string();
+        let b = bootstrap_with_roots(&[root.to_str().unwrap()]);
+        let (tx, rx) = mpsc::channel();
+        let apply = Arc::new(ManagedApply::new(b, load_snapshot, tx));
+        let bytes = minimal(|doc| {
+            doc["spec"]["plugin_servers"] = json!([{ "id": "enrich", "socket_path": socket }]);
+            doc["spec"]["plugins"] = json!([{
+                "id": "p",
+                "kind": "python",
+                "server": "enrich",
+                "plugin": "enrich",
+                "config": {},
+                "input_headers": [],
+                "owned_headers": ["x-tier"],
+                "deadline_ms": 200,
+                "failure_mode": "closed",
+                "allow_reject": false
+            }]);
+            doc["spec"]["routes"][0]["plugin_ids"] = json!(["p"]);
+        });
+        let applier = apply_on_thread(&apply, bytes);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !applier.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(
-            !gateway_distribution::client::TEMPORARY.contains(&PLUGIN_MANAGED_UNSUPPORTED),
-            "PLUGIN_MANAGED_UNSUPPORTED must not be a temporary NACK code"
+            applier.is_finished(),
+            "the apply did not return: the handshake did not refuse the snapshot"
         );
-    }
-
-    #[test]
-    fn an_empty_plugin_servers_list_is_not_a_managed_refusal() {
-        let bootstrap = bootstrap();
-        let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(
-            "../../../examples/standalone/gateway-minimal.json"
-        ))
-        .unwrap();
-        doc["spec"]["plugin_servers"] = serde_json::json!([]);
-        let loaded = load_snapshot(&bootstrap, doc.to_string().as_bytes());
-        assert!(loaded.is_ok(), "{:?}", loaded.err());
-    }
-
-    #[test]
-    fn the_managed_refusal_comes_from_the_load_every_snapshot_goes_through() {
-        // The first snapshot, the offline cache and every later snapshot are
-        // all compiled by `load_snapshot`, so one test of it covers them. The
-        // refusal sits before the path policy, which does not name a plugin
-        // server socket yet (C4d adds it), so its order is not observable.
-        let python = include_bytes!("../../../examples/standalone/gateway-python.json");
-        let problems = load_snapshot(&bootstrap(), python).err().unwrap();
-        let seen: Vec<(&str, &str)> = problems
+        let ApplyOutcome::Rejected(errors) = applier.join().unwrap() else {
+            panic!("an unreachable fail-closed plugin server must be NACKed")
+        };
+        let codes: Vec<(&str, &str)> = errors
             .iter()
-            .map(|p| (p.code, p.pointer.as_str()))
+            .map(|e| (e.code.as_str(), e.pointer.as_str()))
             .collect();
-        assert_eq!(seen, [(PLUGIN_MANAGED_UNSUPPORTED, "/spec/plugin_servers")]);
+        assert_eq!(
+            codes,
+            [("PLUGIN_UNAVAILABLE", "/spec/plugin_servers/0/socket_path")]
+        );
+        assert!(
+            errors.iter().all(|e| !e.message.contains(&socket)),
+            "a message must not name the path: {errors:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing was handed over for a refused snapshot"
+        );
+        assert!(
+            apply.first.lock().unwrap().is_some(),
+            "still waiting for a first snapshot"
+        );
     }
 
     fn verified(payload: &[u8]) -> VerifiedSnapshot {
@@ -1072,11 +1574,13 @@ mod tests {
                 generation: 1,
                 snapshot_id: String::new(),
                 payload_sha256: [0; 32],
+                secrets_sha256: None,
             },
             required_capabilities: vec![],
             payload: payload.to_vec(),
             max_stale_seconds: 0,
             minimum_runtime_version: String::new(),
+            secrets: std::sync::Arc::new(gateway_config::SecretBundle::empty()),
         }
     }
 
@@ -1097,11 +1601,13 @@ mod tests {
                 generation,
                 snapshot_id: format!("{SET}/1/{generation}"),
                 payload_sha256: openssl::sha::sha256(&payload),
+                secrets_sha256: None,
             },
             required_capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
             payload,
             max_stale_seconds,
             minimum_runtime_version: String::new(),
+            secrets: std::sync::Arc::new(gateway_config::SecretBundle::empty()),
         }
     }
 

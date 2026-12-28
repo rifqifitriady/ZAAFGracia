@@ -177,7 +177,7 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | JWT (RS256): `Authorization: Bearer` (exactly one header, visible ASCII only, token at most 8192 bytes) validated against the policy's JWKS (`kid` lookup, `iss`, `aud`, `exp`/`nbf`/`iat` with `clock_skew_seconds`, `sub` required, non-empty, at most 256 bytes, no control characters); 401 `unauthorized` with `WWW-Authenticate`, 503 `jwks_unavailable` until the JWKS is fetched or once it is older than `max_stale_seconds` | Implemented (V4) |
 | Local rate limit: per-node token bucket per `client_ip` or `jwt_subject` (`rate_per_second`, `burst`); 429 `rate_limited` with `Retry-After` | Implemented (V4) |
 | Lua header plugins (SDK `gateway.lua/v1`): bundles under `plugin_root` loaded and compiled at startup (`PLUGIN_UNAVAILABLE` exit 3, `PLUGIN_INVALID` exit 1, before binding); `before_upstream` set/append/remove of non-protected request headers on a bounded executor (`lua_executor`); 503 `plugin_overloaded`, 500 `plugin_failed` | Implemented (V5) |
-| Python plugin servers (C4b): the gateway calls separate Python processes over a Unix socket (gRPC `gateway.plugin.v1`, `BEFORE_UPSTREAM`) with a persistent connection, per-server in-flight and queue limits, a per-call deadline, a circuit breaker, validated header mutations (owned headers only) and an optional bounded reject; fail-closed by default or fail-open per entry. Servers are verified at startup and reload (`PLUGIN_UNAVAILABLE` exit 3, `PLUGIN_INVALID` exit 1), `gatewayd check --probe-plugins` verifies them from the command line, and `/v1/status` and `/metrics` show their state. The plugin server and SDK (C4c) ship in the release and install with `deploy/vm/install.sh --with-python-plugins` (hardened systemd unit, runbook: [Python plugins](docs/runbooks/python-plugins.md)); the managed profile is C4d: a managed snapshot with `plugin_servers` is NACKed `PLUGIN_MANAGED_UNSUPPORTED` until then. See [Python plugins](docs/OPERATIONS.md) | Implemented (C4b client, C4c server and SDK); managed profile (C4d) not yet |
+| Python plugin servers (C4b): the gateway calls separate Python processes over a Unix socket (gRPC `gateway.plugin.v1`, `BEFORE_UPSTREAM`) with a persistent connection, per-server in-flight and queue limits, a per-call deadline, a circuit breaker, validated header mutations (owned headers only) and an optional bounded reject; fail-closed by default or fail-open per entry. Servers are verified at startup and reload (`PLUGIN_UNAVAILABLE` exit 3, `PLUGIN_INVALID` exit 1), `gatewayd check --probe-plugins` verifies them from the command line, and `/v1/status` and `/metrics` show their state. The plugin server and SDK (C4c) ship in the release and install with `deploy/vm/install.sh --with-python-plugins` (hardened systemd unit, runbook: [Python plugins](docs/runbooks/python-plugins.md)); a managed node accepts plugin servers whose sockets lie inside `files.allowed_roots` (`PATH_NOT_ALLOWED` otherwise). See [Python plugins](docs/OPERATIONS.md) | Implemented (C4b client, C4c server and SDK, C4d managed profile); Linux test results and the latency profile not yet recorded |
 | Atomic reload (`POST /v1/reload`, `gatewayd reload`, SIGHUP), admin socket (`/health/live`, `/health/ready`, `/v1/status`), drain of retired generations | Implemented (V6a); unchanged rate-limit buckets, JWKS caches and the Lua executor are carried across reloads (V6b). See [Reload and admin socket](docs/OPERATIONS.md#reload-and-admin-socket) |
 | Metrics: Prometheus text 0.0.4 on `telemetry.metrics_address` (`GET /metrics`, no auth; a non-loopback address logs `METRICS_EXPOSED`; bind failure exits 3 `METRICS_UNAVAILABLE`); requests, durations, internal `pre_upstream` stage, upstream time and responses, in-flight, overload, streams, generation, access-log drops, upstream retries, upstream health (ejections, probes, endpoint gauge), JWT/rate-limit/Lua outcomes, IP access refusals, CORS preflights, client-IP fallbacks, JWKS age, Lua queue depth; at most 1024 labelled series (`_other` beyond). See [Metrics](docs/OPERATIONS.md#metrics) | Implemented (V7) |
 | Access log schema 1 (one JSON line per request on stderr, queue 4096, drops counted) filtered by `telemetry.log_level`. See [Access log](docs/OPERATIONS.md#access-log) | Implemented (V7) |
@@ -191,6 +191,7 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | Client IP, IP access and CORS: listener `client_ip` (`trusted_proxies`, `X-Forwarded-For` or `Forwarded`, `max_hops`; a malformed or too long chain falls back to the peer and is counted); policy `ip_access` (IPv4 and IPv6 CIDR `allow` and `deny`, deny wins, 403 `ip_denied`); policy `cors` (exact origins or `*`, preflights answered 204 or 403 `cors_preflight_denied` by the gateway and never forwarded, CORS headers and `Vary: Origin` on every response of the route, gateway errors included). Access log `client_ip` is the resolved client, `peer_ip` the TCP peer. See [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors) | Implemented (E1a) |
 | Distribution and node enrollment (C2): `gatewayd serve --managed` receives published revisions from the control plane over one mTLS gRPC stream and answers ACK or NACK, with operator-issued node certificates, a node registry, epoch fencing and a nodes view in the Admin API. See [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [python/control-plane/README.md](python/control-plane/README.md#distributor-c2) | [Implemented (C2)](docs/OPERATIONS.md#managed-mode-c2) |
 | Rollout and offline behavior (C3): a publish reaches the canary nodes first and the other nodes after a soak (promoted automatically, halted by a NACK or by hand), rollback republishes old content as a new generation (admin), a set policy sets the soak and an optional staleness limit (503 `config_stale` and readiness `snapshot_stale` once a node has heard nothing for that long), and a node writes its last ACKed snapshot and fencing state to a private cache directory, restarts from it while the control plane is down, confines the paths a document names to `files.allowed_roots`, and serves a plain-HTTP readiness endpoint (`health.address`). See [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md) | [Implemented (C3)](docs/runbooks/managed.md) |
+| Secrets for managed nodes (E2a): write-only secrets per deployment set, stored encrypted in PostgreSQL under a key-encryption key file, pinned by each revision, sent to nodes in the snapshot over TLS 1.3 and kept in node memory only; listener `tls.certificate_ref` and `tls.private_key_ref` take a certificate and key from the bundle, and a new version replaces them without a restart; a revoked version is not sent. See [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md) | Implemented (E2a) |
 
 ## Roadmap
 
@@ -203,7 +204,8 @@ The repository started from the **v0.4 documentation baseline** in `docs/`. The 
 | Edge policies | E1a client IP, IP access and CORS · E1b route filters and version routing | Implemented: see [Client IP, IP access and CORS](docs/OPERATIONS.md#client-ip-ip-access-and-cors) (E1a) and [Route filters and version routing](docs/OPERATIONS.md#route-filters-and-version-routing) (E1b) |
 | Distribution | C2 mTLS snapshot distribution and node enrollment | Implemented (C2): see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) |
 | Rollout and offline | C3 canary rollout, rollback, control-plane outage, offline restart from the disk cache, staleness limit | Implemented (C3): see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md) |
-| Next | E2 control-plane secrets | Planned in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) |
+| Secrets | E2a write-only secrets for managed nodes and listener certificates from references | Implemented (E2a): see [Managed mode](docs/OPERATIONS.md#managed-mode-c2) and [the managed runbook](docs/runbooks/managed.md) |
+| Next | E2b to E2d: identity, API keys, introspection, client certificates | Planned in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) |
 
 ## Build
 
@@ -265,7 +267,7 @@ The main limits of v0.1.0; the full list with the reasons is in [Known limitatio
 - CORS is not authentication: an allowed preflight grants nothing, and the actual request still runs the route's JWT and rate limits. Preflights are not rate-limited.
 - `timeouts.total_ms` is best effort on Pingora 0.9.1, and WebSocket works over HTTP/1.1 `Upgrade` only (no WebSocket over HTTP/2).
 - Certificate rotation, listener changes, `admin.socket_path` and `telemetry.metrics_address` need a restart, and a reload does not follow a swapped symlink (such as a Kubernetes ConfigMap volume).
-- A managed node restarted while the control plane is unreachable serves its disk cache after a 15 s wait, and only when the TLS files the cached document names are mounted (snapshots carry no secrets). A managed node applies a listener change only after a restart, and node certificates have no revocation list (keep them short-lived).
+- A managed node restarted while the control plane is unreachable serves its disk cache after a 15 s wait, and only when the TLS files the cached document names are mounted (the cache holds no secret values, so a listener that uses `certificate_ref` waits for the control plane). A managed node applies a listener change only after a restart, and node certificates have no revocation list (keep them short-lived).
 
 ## Test
 
@@ -283,13 +285,14 @@ scripts/check-tls-backend.sh
 cargo run --locked -p proto-gen && git diff --exit-code -- crates/gateway-distribution/src/proto
 ```
 
-The managed-mode end-to-end files (`test_distribution.py`, `test_fencing.py`, `test_rollout.py`, `test_cp_outage.py`, `test_secret_bootstrap.py`) need the control plane and PostgreSQL 17 (`initdb` from `PG_BIN` or `PATH`, or a server in `GATEWAY_CONTROL_TEST_DSN`). They run in the control-plane venv, as in `control-plane.yml` (details in [python/control-plane/README.md](python/control-plane/README.md#development-and-tests)):
+The managed-mode end-to-end files (`test_distribution.py`, `test_fencing.py`, `test_rollout.py`, `test_cp_outage.py`, `test_secret_bootstrap.py`, `test_secret_bundle.py`, `test_python_plugin_managed.py`) need the control plane and PostgreSQL 17 (`initdb` from `PG_BIN` or `PATH`, or a server in `GATEWAY_CONTROL_TEST_DSN`). They run in the control-plane venv, as in `control-plane.yml` (details in [python/control-plane/README.md](python/control-plane/README.md#development-and-tests)):
 
 ```sh
 python/control-plane/.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r tests/integration/requirements.lock
 PG_BIN="$(brew --prefix postgresql@17)/bin" GATEWAYD_BIN="$PWD/target/release/gatewayd" \
   python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py \
-    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py
+    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py \
+    tests/integration/test_secret_bundle.py tests/integration/test_python_plugin_managed.py
 ```
 
 `tests/integration/test_cp_outage_30min.py` (a 30-minute control-plane outage, also run by the nightly workflow) is not part of that list and is skipped unless `ZAAF_RUN_30MIN=1` is set (the nightly workflow sets it), so a bare `pytest tests/integration` does not spend 35 minutes on it; run it alone with that variable, under `caffeinate -i` on a laptop.
@@ -301,6 +304,14 @@ python3 tests/performance/baseline.py --output baseline.json [--rate 1000] [--du
 ```
 
 It samples `/metrics` every 10 s and writes one JSON file with the raw `oha` output, tool versions, the RSS and open-descriptor trend and the internal `pre_upstream` p99. It is not part of CI. Results are published as measured, pass or fail, and compared against NFR-02/03; nothing is hidden.
+
+`tests/performance/plugin_profile.py` runs the latency profile of Python plugins (C4 spec section 16) in five scenarios: A a route without a plugin, B a no-op plugin with one input header, C a plugin that waits 5 ms, D load at twice the capacity of the plugin server, E the plugin server killed and restarted under load. It starts its own gateway, echo upstream (a separate process, or the one named with `--upstream`) and real plugin server (from the checkout, not through systemd) and needs what `baseline.py` needs:
+
+```sh
+python3 tests/performance/plugin_profile.py --output plugin-profile.json [--rate 1000] [--duration 300] [--warmup 60] [--concurrency 32] [--scenarios ABCDE] [--restart-delay 1.0] [--upstream HOST:PORT]
+```
+
+The plugin stage is judged on the exact `stage_ms.plugin` of the access log, because the buckets of `gatewayd_plugin_call_seconds` are too coarse for a 1.5 ms target (their bounds are reported beside it). Scenario E needs `--duration` of at least 41 s and judges the memory and descriptors of the gateway process; a gateway that does not recover is a `fail`. The verdicts (`pass`, `fail`, `not measured`) are printed and stored with the raw output, and the exit status is 1 when one is `fail`. It is not part of CI. Run it on the lab VM, once per architecture; recorded runs will be kept in `docs/evidence/python-plugin-c4d/` once they exist.
 
 CI runs the same steps on Linux amd64 and arm64. Upstream h2c is verified there and on macOS arm64.
 
@@ -323,7 +334,7 @@ Web console: see [apps/web-console/README.md](apps/web-console/README.md) (`pnpm
 | `crates/gateway-telemetry/` | Metrics registry and `/metrics` endpoint, access-log line and redaction (no Pingora) |
 | `tools/proto-gen/` | Regenerates the checked-in Rust code for `contracts/proto` (not shipped) |
 | `scripts/` | `check-tls-backend.sh` (one TLS backend for `gatewayd`) |
-| `tests/performance/` | NFR-02/03 baseline load script (not in CI) |
+| `tests/performance/` | NFR-02/03 baseline load script and the Python plugin latency profile (neither runs in CI) |
 | `tests/integration/` | End-to-end tests against the release binary |
 | `deploy/` | VM install scripts, systemd unit, container recipe, packaging and install tests |
 | `docs/OPERATIONS.md` | Operator reference for `gatewayd serve`: startup, metrics, access log, deadlines, retries, upstream health, reload, managed mode, known limitations |

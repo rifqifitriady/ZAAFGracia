@@ -24,7 +24,7 @@ import pytest
 import managed_cache
 from conftest import backend, gatewayd_bin
 from control_plane import ManagedNode, document, keep_logs_on_failure, wait_for
-from fake_control_plane import SET_ID, pb
+from fake_control_plane import SET_ID, material, pb
 from managed_cache import Plane, accepts, apply, nodes, plane, served_and_cached
 from pki import Issued, TestCa
 from upstreams import free_port
@@ -418,9 +418,9 @@ def test_the_cache_directory_never_holds_keys_or_secrets(
     tls = ca.issue("listener", ["127.0.0.1"])
     data = https_doc(node, free_port(), echo, tls)
     served_and_cached(node, plane, data)
-    secret = pb.SecretMaterial(secret_id="s", version="1", media_type="text/plain", value=CANARY.encode())
+    secret = material("s", CANARY.encode(), media_type="application/octet-stream")
     refused = apply(plane(), data, 4, secrets=(secret,))
-    assert refused.errors[0].code == "SECRETS_UNSUPPORTED"
+    assert refused.errors[0].code == "SECRET_UNREFERENCED"
     node.stop()
     stored = managed_cache.read(node.cache_dir / managed_cache.SNAPSHOT)
     assert stored["revision"]["generation"] == 3, "the refused snapshot touched the cache"

@@ -12,7 +12,7 @@ from uuid import UUID
 
 import psycopg
 import pytest
-from conftest import create_set, example_document, execute, publish, put_draft, register_node, rows, validate
+from conftest import create_set, example_document, execute, publish, put_draft, register_node, rows, seed_secret, validate
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from psycopg.rows import dict_row
@@ -374,3 +374,20 @@ def test_an_error_row_does_not_claim_a_state_that_rolled_back(
     assert rows(database, "SELECT result, details FROM audit_log WHERE action = 'rollout.halt'") == [
         ("error", {"rollout_id": rollout_id, "problem_code": "internal"}),
     ]
+
+
+def test_a_forced_promotion_of_a_revoked_pin_is_refused(
+    client: TestClient, roles: dict[str, dict[str, str]], database: str, payments: str
+) -> None:
+    seed_secret(database, payments, "edge-key", b"fake-key-pem")
+    execute(
+        database,
+        """INSERT INTO revision_secrets (set_id, generation, secret_id, version, sha256)
+           SELECT set_id, 2, secret_id, version, sha256 FROM secret_versions WHERE set_id = %s""",
+        (payments,),
+    )
+    execute(database, "UPDATE secret_versions SET revoked_at = now(), revoked_by = 'tester' WHERE set_id = %s", (payments,))
+    [(rollout_id, version)] = rows(database, "SELECT id, version FROM rollouts WHERE set_id = %s AND state = 'canary'", (payments,))
+    response = client.post(rollout_url(payments, str(rollout_id), "promote"), headers={**roles["admin"], "If-Match": f'"{version}"'})
+    assert (response.status_code, response.json()["code"]) == (409, "secret_revoked")
+    assert rows(database, "SELECT state FROM rollouts WHERE id = %s", (rollout_id,)) == [("canary",)]

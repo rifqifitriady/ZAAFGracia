@@ -6,9 +6,9 @@ import type { ManagedRole } from './types';
 
 const n = managedStrings.nav;
 
-/** Why an editor entry is disabled: the role comes first; with the role, editing itself is not available yet (U3m-b). */
-export function editReason(role: ManagedRole | null): string {
-  return canAtLeast(role, 'editor') ? n.editNotYet : n.editNeedsEditor(role ?? 'none');
+/** Why an editor entry is disabled: only the role can be the reason now. Null: the role may edit. */
+export function editReason(role: ManagedRole | null): string | null {
+  return canAtLeast(role, 'editor') ? null : n.editNeedsEditor(role ?? 'none');
 }
 
 const EDITOR_PATHS = new Set(['/routes', '/upstreams', '/policies', '/reverse-proxy/entrypoints']);
@@ -22,8 +22,10 @@ const adapt = (entry: NavEntry, role: ManagedRole | null): NavEntry => {
 };
 
 function adaptItem(item: NavItem, role: ManagedRole | null): NavItem {
-  if (item.path === '/traffic') return { ...item, disabled: n.trafficNotYet };
-  if (EDITOR_PATHS.has(item.path)) return { ...item, disabled: editReason(role) };
+  if (EDITOR_PATHS.has(item.path)) {
+    const reason = editReason(role);
+    return reason === null ? item : { ...item, disabled: reason };
+  }
   // Settings has a real page in managed mode ("My access"), so it is no longer planned.
   if (item.path === '/settings') return { label: item.label, path: item.path, icon: item.icon };
   return item;

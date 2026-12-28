@@ -26,11 +26,13 @@ from gateway_control.audit import AuditEntry, audited, write
 from gateway_control.logs import log
 from gateway_control.problems import BIGINT_MAX, Problem, if_match_of, parse_if_match, read_json
 from gateway_control.rbac import SetAccess, forbidden, meets, set_access
+from gateway_control.secret_refs import reference_kind, references
 from gateway_control.services import Services, get_services
 from gateway_control.store import drafts as drafts_store
 from gateway_control.store import outbox as outbox_store
 from gateway_control.store import revisions as revisions_store
 from gateway_control.store import rollouts as rollouts_store
+from gateway_control.store import secrets as secrets_store
 from gateway_control.store import set_policies as policies_store
 from gateway_control.store import sets as sets_store
 from gateway_control.store import validations as validations_store
@@ -125,11 +127,89 @@ class PublishBody(BaseModel):
     rollout: RolloutOption | None = None
 
 
-def unchanged(latest: revisions_store.Revision | None, sha: bytes, policy: policies_store.SetPolicy) -> bool:
-    """True when a new revision would repeat the newest one: the same content AND the same staleness
-    limit. The limit is stored with the revision outside `content_sha256`, so a policy change alone
-    is a change a publish or rollback may apply (C3 §7.2)."""
-    return latest is not None and latest.content_sha256 == sha and latest.max_stale_seconds == policy.max_stale_seconds
+def unchanged(
+    latest: revisions_store.Revision | None,
+    sha: bytes,
+    policy: policies_store.SetPolicy,
+    pins: bytes,
+    latest_pins: bytes,
+) -> bool:
+    """True when a new revision would repeat the newest one: the same content, the same staleness limit
+    AND the same secret pins. The limit and the pins are stored with the revision outside
+    `content_sha256`, so a policy change alone, or a secret-only change, is a change a publish or
+    rollback may apply (C3 §7.2, E2 spec 9.3)."""
+    return (
+        latest is not None
+        and latest.content_sha256 == sha
+        and latest.max_stale_seconds == policy.max_stale_seconds
+        and latest_pins == pins
+    )
+
+
+async def lock_secrets(conn: Connection, set_id: UUID, ids: list[str]) -> None:
+    """`lock_referenced`, with the wait bounded by the transaction's lock timeout: a change to one of the
+    secrets that does not finish in time is a 503 the client may retry, not a server error."""
+    try:
+        await secrets_store.lock_referenced(conn, set_id, ids)
+    except psycopg.errors.LockNotAvailable:
+        raise Problem(503, "secret_busy", "A change to a referenced secret is still running.", headers={"Retry-After": "1"}) from None
+
+
+async def resolve_pins(conn: Connection, set_id: UUID, document: bytes) -> list[secrets_store.Pin]:
+    """The versions a draft pins. 422 `secret_unavailable` (one error per reference, with its pointer) when an
+    id has no version that is neither retired nor revoked: `SECRET_REVOKED` when it has a revoked version,
+    `SECRET_MISSING` when it does not exist or only has retired ones. 422 `secret_kind_mismatch` (one error per
+    reference) when a secret is not of the kind its reference field needs: a certificate chain for
+    `certificate_ref`, a private key for `private_key_ref`. 422 `secrets_too_large` when the pins
+    would not fit one snapshot (the node would refuse it with SECRETS_TOO_LARGE)."""
+    refs = references(json.loads(document))
+    ids = sorted({secret_id for secret_id, _ in refs})
+    await lock_secrets(conn, set_id, ids)  # before the read: a concurrent revoke waits or is seen
+    candidates = await secrets_store.pin_candidates(conn, set_id, ids)
+    missing = [(secret_id, pointer) for secret_id, pointer in refs if secret_id not in candidates]
+    if missing:
+        revoked = await secrets_store.revoked_ids(conn, set_id, sorted({secret_id for secret_id, _ in missing}))
+        raise Problem(
+            422, "secret_unavailable", "A referenced secret has no usable version.",
+            errors=[
+                {
+                    "code": "SECRET_REVOKED" if secret_id in revoked else "SECRET_MISSING",
+                    "pointer": pointer,
+                    "message": (
+                        "every version of the secret that is not retired has been revoked; add a new version"
+                        if secret_id in revoked
+                        else "the secret does not exist or has no version that can be published"
+                    ),
+                }
+                for secret_id, pointer in missing
+            ],
+        )
+    kinds = await secrets_store.kinds_of(conn, set_id, ids)
+    mismatched = [(secret_id, pointer) for secret_id, pointer in refs if kinds[secret_id] != reference_kind(pointer)]
+    if mismatched:
+        raise Problem(
+            422, "secret_kind_mismatch", "A referenced secret is not of the kind its reference needs.",
+            errors=[
+                {
+                    "code": "SECRET_KIND_MISMATCH",
+                    "pointer": pointer,
+                    "message": f"this reference needs a secret of kind {reference_kind(pointer)}, not {kinds[secret_id]}",
+                }
+                for secret_id, pointer in mismatched
+            ],
+        )
+    pins = [secrets_store.Pin(c.secret_id, c.version, c.sha256) for c in (candidates[i] for i in sorted(candidates))]
+    if len(pins) > secrets_store.MAX_BUNDLE_SECRETS or await secrets_store.value_bytes(conn, set_id, pins) > secrets_store.MAX_BUNDLE_BYTES:
+        raise Problem(422, "secrets_too_large", "The secrets this document references are more than one snapshot can carry.")
+    return pins
+
+
+async def write_pins(conn: Connection, entry: AuditEntry, set_id: UUID, generation: int, pins: list[secrets_store.Pin]) -> None:
+    """The pins of a new revision and one `secret.pin` audit row each, in the revision's transaction."""
+    await secrets_store.insert_pins(conn, set_id, generation, pins)
+    for pin in pins:
+        details = {"secret_id": pin.secret_id, "secret_version": pin.version, "generation": generation}
+        await write(conn, replace(entry, action="secret.pin", details=details), "ok")
 
 
 async def before_commit(conn: Connection, set_id: UUID, generation: int) -> None:
@@ -176,12 +256,15 @@ async def publish(request: Request, access: SetAccess = Depends(set_access("publ
                 raise Problem(409, "not_validated", "This exact draft has not passed validation with the running gatewayd.")
             policy = await policies_store.get(conn, set_id)
             latest = await revisions_store.latest(conn, set_id)
-            if unchanged(latest, bytes.fromhex(sha), policy):
+            pins = await resolve_pins(conn, set_id, draft.document)
+            latest_pins = await secrets_store.pins_of(conn, set_id, latest.generation) if latest is not None else []
+            if unchanged(latest, bytes.fromhex(sha), policy, secrets_store.pin_digest(pins), secrets_store.pin_digest(latest_pins)):
                 raise Problem(409, "no_changes", "The draft equals the current revision.")
             revision = await revisions_store.insert(
                 conn, set_id, generation + 1, bytes.fromhex(sha), draft.document, access.caller.subject, draft.version,
                 max_stale_seconds=policy.max_stale_seconds,
             )
+            await write_pins(conn, entry, set_id, revision.generation, pins)
             rollout, superseded = await rollouts_store.create(
                 conn, set_id, revision.generation, requested_mode=requested_mode, actor=access.caller.subject,
                 soak_seconds=policy.canary_soak_seconds,
@@ -280,7 +363,17 @@ async def rollback(request: Request, access: SetAccess = Depends(set_access("adm
                 raise Problem(409, "not_validated", "The revision's content is no longer validated with the running gatewayd.")
             policy = await policies_store.get(conn, set_id)
             latest = await revisions_store.latest(conn, set_id)
-            if unchanged(latest, sha, policy):
+            # The revoked-pin check runs before the "same content and pins" check, so it is not hidden by it.
+            pins = await secrets_store.pins_of(conn, set_id, source.generation)
+            await lock_secrets(conn, set_id, sorted({p.secret_id for p in pins}))
+            revoked = await secrets_store.revoked_among(conn, set_id, pins)
+            if revoked:
+                raise Problem(
+                    422, "secret_unavailable", "A secret version this revision pins has been revoked.",
+                    errors=[{"code": "SECRET_REVOKED", "pointer": f"/secrets/{p.secret_id}", "message": "the pinned version has been revoked"} for p in revoked],
+                )
+            latest_pins = await secrets_store.pins_of(conn, set_id, latest.generation) if latest is not None else []
+            if unchanged(latest, sha, policy, secrets_store.pin_digest(pins), secrets_store.pin_digest(latest_pins)):
                 raise Problem(409, "no_changes", "The revision's content equals the current revision.")
             if body.draft_version is not None:
                 draft = await drafts_store.update(conn, set_id, body.draft_version, source.document, access.caller.subject)
@@ -293,6 +386,7 @@ async def rollback(request: Request, access: SetAccess = Depends(set_access("adm
                 conn, set_id, generation + 1, sha, source.document, access.caller.subject, source.draft_version,
                 max_stale_seconds=policy.max_stale_seconds, rollback_of=source.generation,
             )
+            await write_pins(conn, entry, set_id, revision.generation, pins)
             rollout, superseded = await rollouts_store.create(
                 conn, set_id, revision.generation, requested_mode="immediate", actor=access.caller.subject,
                 soak_seconds=policy.canary_soak_seconds,

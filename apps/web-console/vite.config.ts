@@ -11,7 +11,8 @@ export default defineConfig({
   // Ajv, React Aria and the shared console code make the main chunk. It reached 800.5 kB when U3c met U3b,
   // so the editor, Explain, Configuration, Gateways and Activity pages are split by route (src/routes.tsx).
   // The managed console brought it to about 778 kB (21 kB of headroom). Keep it under this limit by splitting,
-  // not by raising it.
+  // not by raising it. U3m-b replaced Ajv's compiler with a generated validator (scripts/gen-validator.mjs), in a
+  // chunk of its own, and added scripts/check-chunks.mjs, which fails the build above 790 kB.
   build: { chunkSizeWarningLimit: 800 },
   test: {
     environment: 'jsdom',

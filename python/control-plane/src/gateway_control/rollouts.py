@@ -30,6 +30,7 @@ from gateway_control.store import node_status as status_store
 from gateway_control.store import outbox as outbox_store
 from gateway_control.store import revisions as revisions_store
 from gateway_control.store import rollouts as rollouts_store
+from gateway_control.store import secrets as secrets_store
 from gateway_control.store.pool import Connection, utc_iso
 
 PAGE_DEFAULT = 50
@@ -175,6 +176,16 @@ async def _transition(request: Request, access: SetAccess, rollout_id: str, acti
             if rollout.state not in allowed:
                 raise Problem(409, "rollout_not_open", f"A {rollout.state} rollout cannot be changed this way.",
                               state=rollout.state)
+            if action == "rollout.promote":
+                pins = await secrets_store.pins_of(conn, set_id, rollout.target_generation)
+                revoked = await secrets_store.revoked_among(conn, set_id, pins)
+                if revoked:
+                    raise Problem(
+                        409,
+                        "secret_revoked",
+                        "The revision pins a secret version that has been revoked.",
+                        errors=[{"code": "SECRET_REVOKED", "pointer": f"/secrets/{pin.secret_id}", "message": "revoked"} for pin in revoked],
+                    )
             previous = rollout.state
             committed = dict(entry.details)
             if action == "rollout.promote":

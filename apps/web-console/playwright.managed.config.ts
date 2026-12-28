@@ -14,7 +14,9 @@ export default defineConfig({
   workers: 1,
   timeout: 90_000,
   expect: { timeout: 15_000 },
-  retries: process.env.CI ? 1 : 0,
+  // No retries: the scenarios are serial and each leaves the real stack changed (generations, the draft, the sets it created), so a
+  // retry would start from test 1 against that state, fail on its own, and bury the failure that mattered.
+  retries: 0,
   forbidOnly: !!process.env.CI,
   reporter: process.env.CI ? [['list'], ['html', { open: 'never', outputFolder: 'playwright-report/managed' }]] : 'list',
   use: { baseURL: 'http://127.0.0.1:8095', actionTimeout: 15_000, trace: 'retain-on-failure', ignoreHTTPSErrors: true },

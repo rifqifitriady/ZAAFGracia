@@ -27,7 +27,7 @@ function liveReason(traffic: ReturnType<typeof useTraffic>): string | null {
  * on the edges come from `feed`, or in local mode from the running gateway's telemetry (V7 + U3c, the
  * last 5 minutes). Without numbers the page says so instead of drawing invented traffic.
  */
-export default function TrafficMapPage({ feed: given }: { feed?: TrafficFeed }) {
+export default function TrafficMapPage({ feed: given, fromLabel, notice }: { feed?: TrafficFeed; fromLabel?: string; notice?: string }) {
   const { draft } = useDraft();
   const traffic = useTraffic('5m');
   const live = useMemo(() => toTrafficMetrics(traffic), [traffic]);
@@ -43,7 +43,7 @@ export default function TrafficMapPage({ feed: given }: { feed?: TrafficFeed }) 
         title={t.title}
         badges={
           <>
-            <Badge tone="neutral">{t.fromDraft}</Badge>
+            <Badge tone="neutral">{fromLabel ?? t.fromDraft}</Badge>
             {live && !given && <Badge tone="success">{t.liveBadge}</Badge>}
           </>
         }
@@ -53,7 +53,7 @@ export default function TrafficMapPage({ feed: given }: { feed?: TrafficFeed }) 
         <div className={styles.notice} role="note">
           <Activity aria-hidden="true" />
           <div>
-            <p>{t.liveNotice}</p>
+            <p>{notice ?? t.liveNotice}</p>
             {reason && <p>{reason}</p>}
           </div>
         </div>

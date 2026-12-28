@@ -651,6 +651,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "zeroize",
 ]
 
 [[package]]
@@ -736,6 +737,7 @@ dependencies = [
  "gateway-runtime",
  "gateway-telemetry",
  "httparse",
+ "libc",
  "openssl",
  "pingora",
  "serde_json",
@@ -2656,6 +2658,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
 
 [[package]]
 name = "zmij"

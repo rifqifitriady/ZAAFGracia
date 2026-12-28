@@ -103,8 +103,51 @@ pub enum ListenerProtocol {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListenerTls {
-    pub certificate_file: String,
-    pub private_key_file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_file: Option<String>,
+    /// Id of a secret holding the certificate chain (managed mode only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_ref: Option<String>,
+    /// Id of a secret holding the private key (managed mode only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_ref: Option<String>,
+}
+
+/// Where a listener's certificate and key come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsSource<'a> {
+    Files {
+        certificate: &'a str,
+        private_key: &'a str,
+    },
+    Refs {
+        certificate: &'a str,
+        private_key: &'a str,
+    },
+}
+
+impl ListenerTls {
+    /// `None` only for a combination the structure check refuses.
+    pub fn source(&self) -> Option<TlsSource<'_>> {
+        match (
+            self.certificate_file.as_deref(),
+            self.private_key_file.as_deref(),
+            self.certificate_ref.as_deref(),
+            self.private_key_ref.as_deref(),
+        ) {
+            (Some(certificate), Some(private_key), None, None) => Some(TlsSource::Files {
+                certificate,
+                private_key,
+            }),
+            (None, None, Some(certificate), Some(private_key)) => Some(TlsSource::Refs {
+                certificate,
+                private_key,
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

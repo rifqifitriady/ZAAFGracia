@@ -42,6 +42,7 @@ from gateway_control.store import node_status as status_store
 from gateway_control.store import outbox as outbox_store
 from gateway_control.store import revisions as revisions_store
 from gateway_control.store import rollouts as rollouts_store
+from gateway_control.store import secrets as secrets_store
 from gateway_control.store.pool import Connection, Database
 
 ACTOR = "system:distributor"
@@ -86,6 +87,7 @@ class RolloutMonitor:
         self.clock = clock
         self.lock_timeout = lock_timeout
         self._pending: set[UUID] = set()
+        self._held_logged: set[UUID] = set()
         self._event = asyncio.Event()
 
     def poke(self, set_id: UUID) -> None:
@@ -152,6 +154,26 @@ class RolloutMonitor:
                 members = await self._members(conn, set_id, rollout.cohort, key)
                 result = plan.evaluate(rollout.state, rollout.gate_since, rollout.soak_seconds, key, members, self.clock(),
                                        cohort_size=len(rollout.cohort))
+                if result.state == "promoted" and rollout.state != "promoted":
+                    pins = await secrets_store.pins_of(conn, set_id, rollout.target_generation)
+                    revoked = await secrets_store.revoked_among(conn, set_id, pins)
+                    if not revoked:
+                        self._held_logged.discard(rollout.id)
+                    else:
+                        if rollout.id not in self._held_logged:
+                            if len(self._held_logged) >= 1024:
+                                self._held_logged.clear()  # a repeated line at worst; the set never grows without bound
+                            self._held_logged.add(rollout.id)
+                            for pin in revoked[:20]:
+                                log(
+                                    "rollout_promotion_held",
+                                    level="warn",
+                                    set_id=set_id,
+                                    rollout_id=rollout.id,
+                                    secret_id=pin.secret_id,
+                                    secret_version=pin.version,
+                                )
+                        return
                 if result.state != rollout.state:
                     changed = (rollout.state, result.state, await self._transition(conn, rollout, result))
                 elif result.gate_since != rollout.gate_since:

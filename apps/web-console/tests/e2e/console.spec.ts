@@ -614,10 +614,13 @@ test('API Gateway lists the real draft gateway and keeps New disabled with a vis
 test('Networks: the state segment and the filter narrow the table; a wide table scrolls in its own region', async ({ page }) => {
   await page.goto('/gateways/networks');
   const table = page.getByRole('table', { name: 'Available networks' });
-  await expect(table.getByRole('rowheader')).toHaveCount(6);
+  // The sample has 24 networks: 15 ready, 6 initializing, 3 terminating. 'frankfurt' is in two of the ready ones.
+  await expect(table.getByRole('rowheader')).toHaveCount(24);
   await page.getByText('Ready', { exact: false }).locator('visible=true').first().click();
-  await expect(table.getByRole('rowheader')).toHaveCount(3);
+  await expect(table.getByRole('rowheader')).toHaveCount(15);
   await page.getByRole('searchbox', { name: 'Filter networks' }).fill('frankfurt');
+  await expect(table.getByRole('rowheader')).toHaveCount(2);
+  await page.getByRole('searchbox', { name: 'Filter networks' }).fill('edge-frankfurt');
   await expect(table.getByRole('rowheader')).toHaveCount(1);
   await page.getByRole('searchbox', { name: 'Filter networks' }).fill('zzz');
   await expect(page.getByText('No network matches the filter.')).toBeVisible();
@@ -643,7 +646,7 @@ test('Networks: the row menu and the preview dialog have no accessibility violat
   await expectNoAxeViolations(page);
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
-  await expect(page.getByRole('table', { name: 'Available networks' }).getByRole('rowheader')).toHaveCount(6);
+  await expect(page.getByRole('table', { name: 'Available networks' }).getByRole('rowheader')).toHaveCount(24);
 });
 
 test('AI Gateway: the New gateway dialog fits the screen, is accessible, and cannot create anything', async ({ page }) => {

@@ -1,5 +1,4 @@
-import Ajv2020, { type ErrorObject, type ValidateFunction } from 'ajv/dist/2020';
-import schema from '../../../../contracts/config/native-v1alpha1.schema.json';
+import type { ErrorObject } from 'ajv';
 
 /** Same shape as the Rust compiler's errors so U2 can map both onto the same fields. */
 export interface SchemaIssue {
@@ -11,16 +10,30 @@ export interface SchemaIssue {
   source?: 'rust';
 }
 
-// strictRequired is off: the schema's if/then blocks require properties declared on the parent.
-// Ajv builds its validator with `new Function`, which the managed console server's Content-Security-Policy
-// (`script-src 'self'`, no `unsafe-eval`) forbids. The validator is therefore built on first use, not when the
-// module loads, so a page that never validates a draft (every managed page in U3m-a) loads under that policy.
-// U3m-b, which validates drafts in the managed console, must replace this with a precompiled standalone
-// validator (ajv/dist/standalone) before it validates anything there.
-let compiled: ValidateFunction | undefined;
-function validator(): ValidateFunction {
-  compiled ??= new Ajv2020({ allErrors: true, strict: true, strictRequired: false }).compile(schema);
-  return compiled;
+// The validator is generated at build time (scripts/gen-validator.mjs, Ajv's standalone output): Ajv's compiler
+// builds validators with `new Function`, which the managed console server's Content-Security-Policy forbids.
+// schemaCheck.csp.test.ts imports and runs this module under a Function and an eval that throw.
+//
+// The generated code is about 150 kB once minified; in the main chunk it took that chunk past its 790 kB budget
+// (scripts/check-chunks.mjs), so it is a chunk of its own. `checkSchema` stays synchronous, but the chunk has to
+// be loaded first: bootstrap.tsx waits for `loadSchemaValidator()` before it renders anything, and the test
+// setup does the same.
+type Validate = typeof import('./generated/nativeValidator').default;
+let validate: Validate | undefined;
+let loading: Promise<void> | undefined;
+
+/** Loads the generated validator (once; later calls return the same promise). Await it before the first `checkSchema`. */
+export function loadSchemaValidator(): Promise<void> {
+  loading ??= import('./generated/nativeValidator').then(
+    (module) => {
+      validate = module.default;
+    },
+    (error: unknown) => {
+      loading = undefined; // a failed download can be tried again
+      throw error;
+    },
+  );
+  return loading;
 }
 
 // `$defs/policy` refers to `$defs/cidr` and `$defs/headerName` (E1a), and `$defs/routeFilter` to the
@@ -212,7 +225,7 @@ function describe(error: ErrorObject, document: unknown): SchemaIssue {
 
 /** Structure-only check against the shared JSON Schema. Semantic validation belongs to the Rust compiler (U2). */
 export function checkSchema(document: unknown): SchemaIssue[] {
-  const validate = validator();
+  if (!validate) throw new Error('The schema validator is not loaded: await loadSchemaValidator() first.');
   if (validate(document)) return [];
   const seen = new Set<string>();
   const issues: SchemaIssue[] = [];

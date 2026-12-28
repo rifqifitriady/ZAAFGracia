@@ -154,7 +154,8 @@ describe('maskSecrets', () => {
       key: null,
       password: undefined,
     });
-    expect(maskSecrets({ password: 0, token: false, secret: '' })).toEqual({ password: MASKED, token: MASKED, secret: MASKED });
+    // A zero and an empty text are values; a boolean is a flag and cannot be a secret (`allow_credentials` is one).
+    expect(maskSecrets({ password: 0, token: false, secret: '' })).toEqual({ password: MASKED, token: false, secret: MASKED });
   });
 
   it('copies arrays and primitives at the root, and masks inside array entries', () => {

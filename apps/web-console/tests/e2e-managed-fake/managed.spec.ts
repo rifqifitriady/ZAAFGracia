@@ -140,23 +140,17 @@ test.describe('deployment sets and roles', () => {
     await expect(page.getByRole('heading', { name: 'Deployment set not found' })).toBeVisible();
   });
 
-  for (const [user, role, reason] of [
-    ['vera', 'viewer', 'Requires editor role. Your role on this set: viewer.'],
-    ['ed', 'editor', 'Editing in the console is not available for managed deployment sets yet.'],
-    ['pub', 'publisher', 'Editing in the console is not available for managed deployment sets yet.'],
-  ] as const) {
-    test(`a ${role} sees editor entries disabled with the right reason, and Publish disabled`, async ({ page }, testInfo) => {
-      await signIn(page, user, '/sets/payments/');
-      await openNavigation(page);
-      const routes = page.getByRole('link', { name: /API Routes/ });
-      await expect(routes).toHaveAttribute('aria-disabled', 'true');
-      await expect(routes).toHaveAccessibleDescription(reason);
-      const publish = page.getByRole('button', { name: 'Publish' }).first();
-      await expect(publish).toHaveAttribute('aria-disabled', 'true');
-      if (role !== 'publisher') await expect(publish).toHaveAccessibleDescription(`Requires publisher role. Your role on this set: ${role}.`);
-      await checkPage(page, `role-${role}`, testInfo);
-    });
-  }
+  test('a viewer sees editor entries disabled with the right reason, and Publish disabled', async ({ page }, testInfo) => {
+    await signIn(page, 'vera', '/sets/payments/');
+    await openNavigation(page);
+    const routes = page.getByRole('link', { name: /API Routes/ });
+    const publish = page.getByRole('button', { name: 'Publish' }).first();
+    await expect(routes).toHaveAttribute('aria-disabled', 'true');
+    await expect(routes).toHaveAccessibleDescription('Requires editor role. Your role on this set: viewer.');
+    await expect(publish).toHaveAttribute('aria-disabled', 'true');
+    await expect(publish).toHaveAccessibleDescription('Requires publisher role. Your role on this set: viewer.');
+    await checkPage(page, 'role-viewer', testInfo);
+  });
 });
 
 test.describe('fleet state (spec section 10)', () => {
@@ -307,6 +301,8 @@ test.describe('nodes, activity and access', () => {
     await checkPage(page, 'my-access', testInfo);
     await stack.state({ users: { vera: { global: null, sets: { payments: 'publisher', search: 'viewer' } } } });
     await page.getByRole('button', { name: 'Refresh my access' }).click();
+    // A viewer who becomes a publisher gets the draft of an editor: the page is replaced while the draft loads, and the message
+    // of the click is kept by the root, so it is still there when the page is back.
     await expect(page.getByText('Your access was refreshed.')).toBeVisible();
     await expect(page.getByRole('row', { name: /payments/ })).toContainText('Publisher');
     await expect(page.getByText('Your role: Publisher')).toBeVisible();
@@ -382,13 +378,10 @@ test.describe('navigation', () => {
     return entries;
   }
 
-  test('no entry of the sidebar inside a set that can be opened lands on Not found, and the ones that cannot say why', async ({ page }) => {
+  test('no entry of the sidebar inside a set lands on Not found', async ({ page }) => {
+    await stack.scenario('editing');
     await signIn(page, 'adm', '/sets/payments/');
-    await visitEveryEntry(page, ['Overview', 'Configuration', 'Activity', 'Settings', 'API Gateway']);
-    await openNavigation(page);
-    const traffic = page.getByRole('link', { name: /Traffic map/ });
-    await expect(traffic).toHaveAttribute('aria-disabled', 'true');
-    await expect(traffic).not.toHaveAttribute('href', /.+/);
+    await visitEveryEntry(page, ['Overview', 'Configuration', 'Activity', 'Settings', 'API Gateway', 'API Routes', 'Traffic map']);
   });
 
   test('no entry of the sidebar outside a set lands on Not found', async ({ page }) => {

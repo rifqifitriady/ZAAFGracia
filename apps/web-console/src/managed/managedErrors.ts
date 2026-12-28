@@ -1,5 +1,6 @@
 import { ApiError, BackendUnavailable, NoAnswer } from '../api/client';
 import { managedStrings } from '../i18n/managed';
+import { writeProblems } from '../i18n/managedPublish';
 import { cleanText } from './untrusted';
 
 const p = managedStrings.problems;
@@ -47,7 +48,7 @@ export function problemText(code: string, requiredRole: string | null = null): s
     case 'method_not_allowed':
       return p[code];
     default:
-      return p.unknown(cleanText(code));
+      return Object.hasOwn(writeProblems, code) ? writeProblems[code]! : p.unknown(cleanText(code));
   }
 }
 

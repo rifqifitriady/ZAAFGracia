@@ -4432,7 +4432,7 @@ git commit -m "docs: C4a contract, config and static tooling"
 ## What can only be verified later
 
 - The generated `gateway.plugin.v1.rs` compiles and links under the pinned `tonic`/`prost` 0.14 once C4b adds the dependencies to `gateway-runtime` (it was compiled once, outside this plan, by `include!`-ing it into `gateway-distribution`).
-- Linux-only behaviour: the new CI workflow `plugin-server.yml` and the extended drift step of `rust.yml` run for the first time on GitHub (billing currently blocks hosted runners; local commits count as done meanwhile). `actionlint` was not available, the YAML was only parsed.
+- Linux-only behaviour: the new CI workflow `plugin-server.yml` and the extended drift step of `rust.yml` run for the first time on GitHub. `actionlint` was not available, the YAML was only parsed.
 - `SO_PEERCRED`, socket modes and everything that opens a socket: C4b and C4c.
 - Merge with the E1b and C3 branches (see Reconciliation); the managed tests after C3b (C4d).
 

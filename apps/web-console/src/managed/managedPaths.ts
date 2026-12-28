@@ -4,14 +4,10 @@
  */
 const segment = encodeURIComponent;
 
-export const setHomePath = '/';
 export const configurationPath = '/configuration';
 export const revisionsTabPath = '/configuration/revisions';
 export const rolloutsTabPath = '/configuration/rollouts';
-export const policyTabPath = '/configuration/policy';
-export const apiGatewayManagedPath = '/gateways/api-gateway';
-export const activityPath = '/activity';
-export const settingsPath = '/settings';
+export const reviewTabPath = '/configuration/review';
 
 export const revisionPath = (generation: number) => `/configuration/revisions/${segment(String(generation))}`;
 /** A rollout id that would read as a dot segment goes to the rollouts tab, as `setUrl` does for a set. */

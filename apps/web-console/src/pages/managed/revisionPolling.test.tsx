@@ -18,9 +18,11 @@ const unreachable = () => new ApiError(502, 'control_plane_unreachable', 'x', {}
 describe('Revisions: the retry of a failed read is a background read', () => {
   it('retries what decides the Current mark with the poll mark on every call, and marks the revision once it answers', async () => {
     let failing = true;
+    // The first read of the set is the draft boundary's, which must succeed for the page to open at all.
+    let reads = 0;
     const api = fakeManagedApi({
       getSet: async () => {
-        if (failing) throw unreachable();
+        if ((reads += 1) > 1 && failing) throw unreachable();
         return { id: SET_ID, name: 'payments', created_at: '2026-12-01T09:00:00Z', generation: 5, draft_version: 3 };
       },
       listNodes: async () => nodesResponse([], { desired: { set_id: SET_ID, epoch: 1, generation: 5, content_sha256: revision(5).content_sha256 } }),
@@ -32,7 +34,7 @@ describe('Revisions: the retry of a failed read is a background read', () => {
     failing = false;
     // A failed read is retried after twice the interval.
     await tick(FLEET_POLL_MS * 2);
-    expect(api.getSet.mock.calls.map(flag)).toEqual([false, true]);
+    expect(api.getSet.mock.calls.map(flag)).toEqual([false, false, true]);
     expect(api.listNodes.mock.calls.map(flag)).toEqual([false, true]);
     expect(screen.getAllByText('(Current)', { exact: false })).toHaveLength(1);
     // The list itself is read on open and on demand only.
@@ -84,7 +86,8 @@ describe('Revisions: what is current is read again, and the age of the list is s
     failing = true;
     await tick(FLEET_POLL_MS);
     expect(screen.queryByText('(Current)', { exact: false })).toBeNull();
-    expect(api.getSet.mock.calls.slice(1).every(flag)).toBe(true);
+    // The first read of the set is the draft boundary's, the second the page's own; every one after them is a tick.
+    expect(api.getSet.mock.calls.slice(2).every(flag)).toBe(true);
   });
 
   it('says how old the list is', async () => {
@@ -113,9 +116,13 @@ describe('Rollouts list: the age of what it shows', () => {
 describe('Revision viewer: the retry of a failed read is a background read', () => {
   it('marks every call after the first load as a poll, and reads the revision itself no more once it answered', async () => {
     let failing = true;
+    // The first read of a revision is the draft boundary's, which must succeed for the page to open at all.
+    let first = true;
     const api = fakeManagedApi({
       getRevision: async (_id, generation) => {
-        if (failing) throw unreachable();
+        const boundary = first;
+        first = false;
+        if (failing && !boundary) throw unreachable();
         return { ...revision(generation), document: { spec: { routes: [{ id: 'r1' }] } } };
       },
     });
@@ -126,7 +133,9 @@ describe('Revision viewer: the retry of a failed read is a background read', () 
     await tick(60_000);
     expect(screen.getByText('Routes: 1')).toBeInTheDocument();
     // Only the first call of each read is the user's own: everything after it is a background read.
-    for (const mock of [api.getSet, api.listNodes]) expect(mock.mock.calls.slice(1).every(flag)).toBe(true);
+    // The first read of the set is the draft boundary's, the second the page's own.
+    expect(api.getSet.mock.calls.slice(2).every(flag)).toBe(true);
+    expect(api.listNodes.mock.calls.slice(1).every(flag)).toBe(true);
     const ofRevision = (generation: number) => api.getRevision.mock.calls.filter((c) => c[1] === generation);
     expect(flag(ofRevision(4)[0]!)).toBe(false);
     expect(ofRevision(4).slice(1).every(flag)).toBe(true);
@@ -168,13 +177,14 @@ describe('Revision viewer: the retry of a failed read is a background read', () 
   });
 
   it('does not keep asking for a revision that does not exist, and reads again only when the user asks', async () => {
-    const api = fakeManagedApi({ getRevision: async () => Promise.reject(new ApiError(404, 'revision_not_found', 'x', {})) });
+    const api = fakeManagedApi({ getRevision: async (_i, g) => (g === 99 ? Promise.reject(new ApiError(404, 'revision_not_found', 'x', {})) : { ...revision(g), document: { version: 1 } }) });
     renderManaged('/sets/payments/configuration/revisions/99', api);
     await tick(0);
     expect(screen.getByRole('alert')).toHaveTextContent('That revision does not exist.');
     await tick(600_000);
     // Nothing more is asked about it, nor about the set it would be compared with.
     expect(api.getRevision.mock.calls.filter((c) => c[1] === 99)).toHaveLength(1);
-    expect(api.getSet).toHaveBeenCalledTimes(1);
+    // The draft boundary's read of the set, and the page's own.
+    expect(api.getSet).toHaveBeenCalledTimes(2);
   });
 });

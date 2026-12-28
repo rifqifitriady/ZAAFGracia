@@ -34,9 +34,14 @@ RestartPreventExitStatus=78
 WatchdogSec=10
 # /run/gateway-plugin holds the socket (0660, created under umask 0117). gatewayd.service joins the group
 # gateway-plugin through a drop-in; the plugin user is not in group gateway.
+# The directory is kept when the unit stops: a managed node lists it in files.allowed_roots, and
+# `gatewayd check --managed` (run before every start of the node) refuses a root that does not exist.
+# The server removes a stale socket file itself at its next start.
 RuntimeDirectory=gateway-plugin
 RuntimeDirectoryMode=0750
-# /etc/gateway-plugin holds the server configuration, readable by the plugin user only.
+RuntimeDirectoryPreserve=yes
+# /etc/gateway-plugin holds the server configuration: root:gateway-plugin, so the plugin user and the members of its
+# group (gatewayd and gatewayd-managed join it) can read it. Keep secrets out of server.json.
 ConfigurationDirectory=gateway-plugin
 ConfigurationDirectoryMode=0750
 LimitNOFILE=4096

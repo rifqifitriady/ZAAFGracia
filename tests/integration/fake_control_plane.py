@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import queue
 import threading
+from collections.abc import Iterable
 
 import grpc
 from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
@@ -25,6 +26,22 @@ SET_ID = "6f1c1b7e-2f0a-4c55-9d43-0d1f5a3b9e21"
 HEARTBEAT_SECONDS = 10.0
 
 
+def material(secret_id: str, value: bytes, *, version: str = "1", media_type: str = "application/x-pem-file") -> pb.SecretMaterial:
+    """A secret as the distributor sends it: with the SHA-256 of its value."""
+    return pb.SecretMaterial(
+        secret_id=secret_id, version=version, media_type=media_type, value=value, sha256=hashlib.sha256(value).digest()
+    )
+
+
+def bundle_digest(secrets: Iterable[pb.SecretMaterial]) -> bytes:
+    """`Snapshot.secrets_sha256`: SHA-256 over the sorted lines `<id> <version> <sha256 hex>`, empty for no secrets."""
+    ordered = sorted(secrets, key=lambda s: s.secret_id)
+    if not ordered:
+        return b""
+    text = "".join(f"{s.secret_id} {s.version} {bytes(s.sha256).hex()}\n" for s in ordered)
+    return hashlib.sha256(text.encode()).digest()
+
+
 def snapshot(
     document: bytes,
     *,
@@ -35,11 +52,13 @@ def snapshot(
     sha256: bytes | None = None,
     required: tuple[str, ...] = ("routing", "managed"),
     secrets: tuple[pb.SecretMaterial, ...] = (),
+    secrets_sha256: bytes | None = None,
     max_stale_seconds: int = 0,
 ) -> pb.Snapshot:
     """A snapshot of `document` that passes every envelope check unless an
     argument says otherwise. A staleness limit also requires
-    `managed_staleness`, as the C3 distributor sends it."""
+    `managed_staleness`, as the C3 distributor sends it. `secrets` come with the
+    digest of the bundle unless `secrets_sha256` says otherwise."""
     if max_stale_seconds and "managed_staleness" not in required:
         required = (*required, "managed_staleness")
     revision = pb.Revision(
@@ -56,6 +75,7 @@ def snapshot(
         runtime_config_json=document,
         required_capabilities=list(required),
         secrets=list(secrets),
+        secrets_sha256=secrets_sha256 if secrets_sha256 is not None else bundle_digest(secrets),
         max_stale_seconds=max_stale_seconds,
     )
 

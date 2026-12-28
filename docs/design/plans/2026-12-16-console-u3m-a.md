@@ -51,8 +51,8 @@ The values below are copied from `docs/design/specs/2026-12-16-console-u3-manage
 - Local and example mode keep passing their present tests unchanged; the existing files change additively.
 
 **Evidence and process [§18, D22]**
-- Real screenshots and run logs go to `docs/evidence/console-u3-managed/`, never into `docs/ui/concepts/`; the README there lists what produced them. GitHub Actions is blocked by billing at the time of writing, so the CI definitions are added but no CI result is claimed.
-- Commits: conventional message. A local commit is the unit of done; nothing is pushed by this plan.
+- Real screenshots and run logs go to `docs/evidence/console-u3-managed/`, never into `docs/ui/concepts/`; the README there lists what produced them. The CI definitions are added with the suites.
+- Commits: conventional message.
 
 ## Pre-coding verification (spec §24)
 
@@ -14907,7 +14907,7 @@ Expected:
 
 - [ ] **Step 3: Add the workflow**
 
-Three jobs: the server's unit tests (hash-checked install, `-W error`), the fake-stack browser suite, and the real stack (PostgreSQL 17 service, `gatewayd` build, the real-stack pytest, then the browser smoke). Actions are pinned by SHA and credentials are not persisted, like the other workflows. GitHub Actions is blocked by billing at the time of writing: these jobs have not run in CI, and nothing claims a CI result.
+Three jobs: the server's unit tests (hash-checked install, `-W error`), the fake-stack browser suite, and the real stack (PostgreSQL 17 service, `gatewayd` build, the real-stack pytest, then the browser smoke). Actions are pinned by SHA and credentials are not persisted, like the other workflows. 
 
 Create `.github/workflows/managed-console.yml`:
 
@@ -15135,7 +15135,7 @@ index d1743c6..cfb6ace 100644
  
  U1–U4, E1–E13 dan R1–R8 seluruhnya planned. BC-01 edge Basic/Digest kini FR-83/R4 dan BC-05 gRPC-Web subset kini FR-79/R7; general legacy/mediation tetap E6. BC-09–14 menambah discovery APIM/graph/events/AI/plugin ABI pada E6; bukan fitur runtime. F0/F1/V1 lokal tetap 39 Rust tests dan 14 wire probes pada laporan historis; tidak ada klaim feature baru sudah diuji runtime dalam pembaruan dokumentasi ini.
  
-+Bukti U3-managed, bagian a (U3m-a, console server + OIDC + view managed read-only; FR-25, FR-41, FR-58, NFR-08, NFR-11): `python/managed-console/tests` (unit, fake IdP dan fake control plane; real-stack `ZAAF_MANAGED_REAL=1`), `apps/web-console` Vitest, Playwright `test:e2e:managed-fake` (empat lebar, axe WCAG 2.2 AA, tanpa pelanggaran CSP) dan `test:e2e:managed` (stack nyata), screenshot dan perintah di `docs/evidence/console-u3-managed/README.md`. Publish, rollback, kebijakan rollout, buat set dan step-up (U3m-b/c) tetap planned; CI GitHub Actions untuk workflow ini belum berjalan (billing).
++Bukti U3-managed, bagian a (U3m-a, console server + OIDC + view managed read-only; FR-25, FR-41, FR-58, NFR-08, NFR-11): `python/managed-console/tests` (unit, fake IdP dan fake control plane; real-stack `ZAAF_MANAGED_REAL=1`), `apps/web-console` Vitest, Playwright `test:e2e:managed-fake` (empat lebar, axe WCAG 2.2 AA, tanpa pelanggaran CSP) dan `test:e2e:managed` (stack nyata), screenshot dan perintah di `docs/evidence/console-u3-managed/README.md`. Publish, rollback, kebijakan rollout, buat set dan step-up (U3m-b/c) tetap planned.
 +
  ## Pemeriksaan paket desain yang dapat dijalankan sekarang
  
@@ -15430,5 +15430,5 @@ Placeholder scan: every code step above is the full content of the file or a uni
 - The C3a-dependent screens (rollout detail, policy, node extension) were built against the C3 spec text and the C3a code at `9050e65`; the real-stack tests for them wait for the merge (Pre-coding verification 1).
 - A real identity provider (Keycloak): refresh tokens, audience mapping and RP-initiated logout (Pre-coding verification 2).
 - The CSP with the real IdP's redirects and on iOS Safari (decision 8).
-- Any CI run (billing): the workflow was only checked as YAML.
+- Any CI run: the workflow was only checked as YAML.
 - The manual NFR-11 pass.

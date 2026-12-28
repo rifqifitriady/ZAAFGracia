@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api/client';
 import { fakeManagedApi, meWith, session } from '../test/fakeManagedApi';
 import { noticeStatuses } from '../test/notices';
+import { exampleDraftReads } from '../test/exampleDraft';
 import { renderManaged } from '../test/renderManaged';
+import { holdDraft } from './heldDraft';
 import { ACCESS_REFETCH_AFTER_MS, loginHref } from './ManagedRoot';
 
 const unauthenticated = () => new ApiError(401, 'unauthenticated', 'x', { mode: 'managed', login_url: '/auth/login' });
@@ -70,7 +72,7 @@ describe('sign-in', () => {
 describe('signed in', () => {
   it('shows who is signed in, the role on the set and the set switcher', async () => {
     const assign = vi.fn();
-    const { user } = renderManaged('/sets/payments/', fakeManagedApi({}, 'editor'), assign);
+    const { user } = renderManaged('/sets/payments/', fakeManagedApi({ ...exampleDraftReads }, 'editor'), assign);
     expect(await screen.findByRole('heading', { name: 'payments' })).toBeInTheDocument();
     expect(screen.getByText('Your role: Editor')).toBeInTheDocument();
     expect(within(screen.getByRole('banner')).getByText('Vera Viewer')).toBeInTheDocument();
@@ -94,7 +96,7 @@ describe('signed in', () => {
   });
 
   it('always shows Publish disabled with a reason that names the role it needs', async () => {
-    renderManaged('/sets/payments/', fakeManagedApi({}, 'editor'));
+    renderManaged('/sets/payments/', fakeManagedApi({ ...exampleDraftReads }, 'editor'));
     const publish = await screen.findByRole('button', { name: 'Publish' });
     expect(publish).toHaveAttribute('aria-disabled', 'true');
     expect(publish).toHaveAccessibleDescription('Requires publisher role. Your role on this set: editor.');
@@ -108,6 +110,37 @@ describe('signed in', () => {
     await user.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
     await waitFor(() => expect(assign).toHaveBeenCalledWith('https://idp.example/logout?x=1'));
     expect(api.logout).toHaveBeenCalledWith('csrf-1');
+  });
+
+  it('removes the edits kept for the next sign-in when the user signs out', async () => {
+    window.sessionStorage.clear();
+    expect(holdDraft({ setId: 'S1', subject: 'user-1', baseVersion: 1, savedAt: Date.now(), draft: { a: 1 } })).toBe('held');
+    const assign = vi.fn();
+    const { user } = renderManaged('/', fakeManagedApi({ logout: async () => 'https://idp.example/logout?x=1' }), assign);
+    await user.click(await screen.findByRole('button', { name: /Vera Viewer/ }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
+    await waitFor(() => expect(assign).toHaveBeenCalled());
+    expect(window.sessionStorage.length).toBe(0);
+  });
+
+  it('purges edits kept for another person, and expired ones, as soon as the session is ready, and keeps the signed-in persons own', async () => {
+    window.sessionStorage.clear();
+    expect(holdDraft({ setId: 'S1', subject: 'someone-else', baseVersion: 1, savedAt: Date.now(), draft: { a: 1 } })).toBe('held');
+    const first = renderManaged('/', fakeManagedApi());
+    await screen.findByRole('button', { name: /Vera Viewer/ });
+    await waitFor(() => expect(window.sessionStorage.length).toBe(0));
+    first.unmount();
+
+    expect(holdDraft({ setId: 'S1', subject: 'user-1', baseVersion: 1, savedAt: Date.now(), draft: { a: 1 } })).toBe('held');
+    const second = renderManaged('/', fakeManagedApi());
+    await screen.findByRole('button', { name: /Vera Viewer/ });
+    expect(window.sessionStorage.length).toBe(1);
+    second.unmount();
+    window.sessionStorage.clear();
+
+    expect(holdDraft({ setId: 'S1', subject: 'user-1', baseVersion: 1, savedAt: Date.now() - 9 * 60 * 60 * 1000, draft: { a: 1 } })).toBe('held');
+    renderManaged('/', fakeManagedApi());
+    await waitFor(() => expect(window.sessionStorage.length).toBe(0));
   });
 
   it('goes to the sign-in page when sign-out fails because the session is already gone', async () => {

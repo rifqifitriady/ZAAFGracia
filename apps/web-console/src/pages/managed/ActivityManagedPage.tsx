@@ -44,7 +44,7 @@ export function ActivityManagedPage() {
   };
   const key = `audit:${JSON.stringify(query)}`;
   // Every read here is the user's own (opening, a filter, Refresh, Try again, Load more): no poll mark, no subject.
-  const paged = usePaged<AuditRow>(async (before) => readAuditPage(await session.api.listAudit({ ...query, before, limit: PAGE })), key, (row) => row.id);
+  const paged = usePaged<AuditRow>(async (before, read) => readAuditPage(await session.api.listAudit({ ...query, before, limit: PAGE }, read)), key, (row) => row.id);
 
   // A caller with no role anywhere gets 403 forbidden: that is "no access", not an error (spec section 6.3).
   const noAccess = paged.error instanceof ApiError && paged.error.status === 403 && paged.error.code === 'forbidden';

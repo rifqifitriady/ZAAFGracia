@@ -4,12 +4,13 @@ import { useNavigate } from 'react-router';
 import { useDraft } from '../draft/DraftProvider';
 import { strings } from '../i18n/strings';
 import { applyBlockedReason, applyReasonText } from '../local/applyReadiness';
-import { useLocalSync, type LocalSync, type SaveStatus } from '../local/LocalSync';
+import { useLocalSync } from '../local/LocalSync';
 import { useRuntime } from '../local/Runtime';
 import { useLocalSession } from '../local/session';
 import { Badge, type BadgeTone } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
+import { SaveState, ValidationState } from './DraftStatus';
 import { downloadDraft } from './exportDraft';
 import { FindPlaceholder } from './FindPlaceholder';
 import { UserMenu } from './UserMenu';
@@ -17,47 +18,6 @@ import styles from './Header.module.css';
 
 // The combobox brings React Aria's collection code (~130 kB); load it in its own chunk.
 const FindInDraft = lazy(() => import('./FindInDraft').then((module) => ({ default: module.FindInDraft })));
-
-const saveTone: Record<SaveStatus, BadgeTone> = {
-  saved: 'success',
-  pending: 'neutral',
-  saving: 'neutral',
-  error: 'danger',
-  conflict: 'danger',
-};
-
-function SaveState({ local }: { local: LocalSync }) {
-  return (
-    <div className={styles.status} role="status" aria-live="polite" aria-atomic="true">
-      <span className={styles.statusLabel}>{strings.sync.statusLabel}:</span>{' '}
-      <Badge tone={saveTone[local.saveStatus]}>{strings.sync[local.saveStatus]}</Badge>
-    </div>
-  );
-}
-
-function ValidationState({ local }: { local: LocalSync }) {
-  const { validation, validationIsCurrent } = local;
-  let badge = <Badge tone="neutral">{strings.validation.notRun}</Badge>;
-  if (validation.state === 'running') badge = <Badge tone="neutral">{strings.validation.running}</Badge>;
-  if (validation.state === 'failed') badge = <Badge tone="danger">{strings.validation.failed(validation.message)}</Badge>;
-  if (validation.state === 'done' && validationIsCurrent) {
-    const count = validation.result.errors.length;
-    badge = validation.result.valid ? (
-      <Badge tone="success" icon={<CircleCheck aria-hidden="true" />}>
-        {strings.validation.ok}
-      </Badge>
-    ) : (
-      <Badge tone="danger" icon={<TriangleAlert aria-hidden="true" />}>
-        {strings.validation.errors(count)}
-      </Badge>
-    );
-  }
-  return (
-    <div className={styles.status} role="status" aria-live="polite" aria-atomic="true">
-      <span className={styles.statusLabel}>{strings.validation.label}:</span> {badge}
-    </div>
-  );
-}
 
 /** Today's date for the top bar; the console has no other clock. */
 function Today() {

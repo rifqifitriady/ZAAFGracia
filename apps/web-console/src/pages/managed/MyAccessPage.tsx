@@ -15,19 +15,21 @@ const t = managedStrings.access;
 /** Settings › My access: who you are and what you may do, read-only (D15: the console edits no roles). */
 export function MyAccessPage() {
   const session = useRequiredManaged();
-  // The outcome is the one of the click that asked for it: a later failure of a background refresh must not rewrite it.
-  const [state, setState] = useState<'idle' | 'busy' | 'refreshed' | 'failed'>('idle');
+  // The outcome is the one of the click that asked for it: a later failure of a background refresh must not rewrite it. It is
+  // kept by the root (`accessOutcome`), because a promotion replaces this page while the draft of the new role loads.
+  const [busy, setBusy] = useState(false);
   const { me } = session;
   // The answer of `/me` is the server's: a list that is not a list shows as "no role", never as a failure of the page.
   const setRoles = Array.isArray(me.set_roles) ? me.set_roles.filter(isRecord) : [];
   const refresh = async () => {
-    setState('busy');
+    setBusy(true);
     let worked = false;
     try {
       // The user's own read: no poll mark.
       worked = await session.refreshAccess();
     } finally {
-      setState(worked ? 'refreshed' : 'failed');
+      session.reportAccessOutcome(worked ? 'refreshed' : 'failed');
+      setBusy(false);
     }
   };
   return (
@@ -86,10 +88,10 @@ export function MyAccessPage() {
           </div>
         )}
         <div className={styles.row}>
-          <Button variant="secondary" isDisabled={state === 'busy'} onPress={() => void refresh()}>
-            {state === 'busy' ? t.refreshing : t.refresh}
+          <Button variant="secondary" isDisabled={busy} onPress={() => void refresh()}>
+            {busy ? t.refreshing : t.refresh}
           </Button>
-          <span role="status">{state === 'refreshed' ? t.refreshed : state === 'failed' ? t.refreshFailed : ''}</span>
+          <span role="status">{busy ? '' : session.accessOutcome === 'refreshed' ? t.refreshed : session.accessOutcome === 'failed' ? t.refreshFailed : ''}</span>
         </div>
       </section>
     </>

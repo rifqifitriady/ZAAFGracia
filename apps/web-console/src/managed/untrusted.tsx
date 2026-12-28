@@ -65,6 +65,18 @@ const SECRET_KEY = /secret|token|password|passwd|api_?key|key|credential|authori
 /** Marker that replaces a masked value; there is no reveal control (D21). */
 export const MASKED = '••• masked';
 
+/** The two values the native schema allows for the key of a rate limit (`policies[].key`): a choice, not a secret. */
+const RATE_LIMIT_KEYS = new Set(['client_ip', 'jwt_subject']);
+
+/**
+ * A value that cannot be a secret whatever its key is called: a boolean (`allow_credentials` of a CORS policy is
+ * one), and the schema's own choices for the key of a rate limit. Masking these only hides what a reviewer
+ * must read (a policy that starts allowing credentials), so the name heuristic leaves them alone.
+ */
+export function neverSecret(value: unknown, key: string): boolean {
+  return typeof value === 'boolean' || (key === 'key' && typeof value === 'string' && RATE_LIMIT_KEYS.has(value));
+}
+
 /** A credential by its shape: an `Authorization` style `Bearer <token>`, or a JWT (three dot-separated base64url segments). */
 const BEARER = /\bbearer\s+\S/i;
 const JWT_HEADER = /^eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/;
@@ -82,7 +94,7 @@ export function looksLikeCredential(text: string): boolean {
  * `byValue`, also a text that looks like a credential (`Bearer ...`, a JWT) under any key, nested too.
  */
 export function maskSecrets(value: unknown, key = '', byValue = false): unknown {
-  if (key && SECRET_KEY.test(key) && value !== null && value !== undefined) return MASKED;
+  if (key && SECRET_KEY.test(key) && value !== null && value !== undefined && !neverSecret(value, key)) return MASKED;
   if (byValue && typeof value === 'string' && looksLikeCredential(value)) return MASKED;
   if (Array.isArray(value)) return value.map((entry) => maskSecrets(entry, '', byValue));
   if (value && typeof value === 'object') {

@@ -29,7 +29,7 @@ Versi paket dokumentasi 0.4 — 12 Desember 2026. Versi dokumen ini bukan klaim 
 | Area | Status |
 |---|---|
 | F0/F1/V1 lokal | Parser/compiler/matcher, CLI check/explain dan proxy eksperimen diuji lokal; 39 Rust tests/14 wire probes dalam laporan historis |
-| Linux amd64/arm64 | Workflow disiapkan; hasil eksekusi CI belum tersedia |
+| Linux amd64/arm64 | Workflow tersedia; hasilnya ada di halaman Actions |
 | Production serve/native policy/reload/telemetry | Belum diimplementasikan pada task runtime yang direncanakan |
 | Browser console U1–U4 | Konsep dan spesifikasi ada; frontend interaktif/API belum dibuat |
 | Managed CP/controller Kubernetes | Rencana, belum aplikasi yang dapat dijalankan |

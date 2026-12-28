@@ -37,9 +37,9 @@ def config_for(tmp_path: Path, issuer: FakeIssuer, gatewayd_bin: Path) -> Any:
 def test_migrate_then_check(empty_database: str, config_for: Any, capsys: pytest.CaptureFixture[str]) -> None:
     config = config_for(empty_database)
     assert cli.main(["migrate", "--config", config, "--check"]) == 1
-    assert "pending migrations: 0001, 0002, 0003" in capsys.readouterr().out
+    assert "pending migrations: 0001, 0002, 0003, 0004" in capsys.readouterr().out
     assert cli.main(["migrate", "--config", config]) == 0
-    assert "applied migrations: 0001, 0002, 0003" in capsys.readouterr().out
+    assert "applied migrations: 0001, 0002, 0003, 0004" in capsys.readouterr().out
     assert cli.main(["migrate", "--config", config]) == 0
     assert "schema is up to date" in capsys.readouterr().out
     assert cli.main(["migrate", "--config", config, "--check"]) == 0
@@ -54,11 +54,11 @@ def test_serve_refuses_a_schema_that_is_behind_and_never_migrates(
     assert rows(empty_database, "SELECT to_regclass('schema_migrations')") == [(None,)]
 
 
-def test_serve_and_the_distributor_need_schema_version_3(
+def test_serve_and_the_distributor_need_the_latest_schema(
     empty_database: str, config_for: Any, distributor_section: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """C3 spec §6: a database migrated to 0002 (C2) is behind until `migrate` applies 0003."""
+    """C3 spec §6: a database migrated to 0002 (C2) is behind until `migrate` applies the rest (0003, 0004)."""
     monkeypatch.setattr("uvicorn.run", lambda *a, **k: pytest.fail("serve must not start"))
     monkeypatch.setattr("gateway_control.distributor.server.serve", lambda settings: pytest.fail("must not start"))
     with psycopg.connect(empty_database, autocommit=True) as conn:
@@ -67,7 +67,7 @@ def test_serve_and_the_distributor_need_schema_version_3(
     assert cli.main(["distributor", "--config", config_for(empty_database, distributor=distributor_section)]) == 3
     assert capsys.readouterr().err.count("schema_outdated") == 2
     assert cli.main(["migrate", "--config", config_for(empty_database)]) == 0
-    assert "applied migrations: 0003" in capsys.readouterr().out
+    assert "applied migrations: 0003, 0004" in capsys.readouterr().out
 
 
 def test_a_changed_migration_stops_migrate_and_serve(
@@ -128,7 +128,7 @@ def test_a_malformed_dsn_is_a_config_error_not_a_crash(config_for: Any, capsys: 
 
 def test_help_exits_0(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["--help"]) == 0
-    assert "{serve,migrate,distributor}" in capsys.readouterr().out
+    assert "{serve,migrate,distributor,rewrap-secrets}" in capsys.readouterr().out
 
 
 def test_serve_starts_uvicorn_with_the_config(database: str, config_for: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -399,3 +399,54 @@ def test_the_distributor_process_writes_json_lines_only(
         process.stderr.close()
     events = [json.loads(line)["event"] for line in lines if line.strip()]
     assert "stream_refused" in events
+
+
+@pytest.mark.parametrize(
+    ("command", "runner", "clears"),
+    [
+        (["serve"], "run_serve", True),
+        (["distributor"], "run_distributor", True),
+        (["rewrap-secrets"], "run_rewrap", True),
+        (["migrate"], "run_migrate", False),
+    ],
+    ids=["serve", "distributor", "rewrap-secrets", "migrate"],
+)
+def test_the_commands_that_hold_keys_clear_the_dumpable_flag_before_they_run(
+    command: list[str], runner: str, clears: bool, database: str, config_for: Any, distributor_section: dict[str, Any],
+    secrets_section: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(cli.harden, "clear_dumpable", lambda: events.append("clear") or True)
+    monkeypatch.setattr(cli, runner, lambda *args, **kwargs: events.append("run") or 0)
+    config = config_for(database, secrets=secrets_section, distributor=distributor_section)
+    assert cli.main([*command, "--config", config]) == 0
+    assert events == (["clear", "run"] if clears else ["run"])
+    assert "dumpable_not_cleared" not in capsys.readouterr().err
+
+
+def test_a_refusal_to_clear_the_dumpable_flag_is_logged_and_the_command_still_runs(
+    database: str, config_for: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli.harden, "clear_dumpable", lambda: False)
+    monkeypatch.setattr(cli, "run_serve", lambda *args, **kwargs: 0)
+    assert cli.main(["serve", "--config", config_for(database)]) == 0
+    events = [json.loads(line)["event"] for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    assert "dumpable_not_cleared" in events
+
+
+def test_serve_and_the_distributor_exit_2_when_a_key_file_is_unusable(
+    database: str, config_for: Any, distributor_section: dict[str, Any], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """E2a: a key-encryption key that cannot be used stops `serve` and `distributor` with exit 2, before any
+    port is bound, and the message names the key id, never the path."""
+    monkeypatch.setattr("uvicorn.run", lambda *a, **k: pytest.fail("serve must not start"))
+    monkeypatch.setattr("gateway_control.distributor.server.serve", lambda settings: pytest.fail("must not start"))
+    short = tmp_path / "short-kek-name.key"
+    short.write_bytes(b"x" * 31)
+    short.chmod(0o600)
+    config = config_for(database, secrets={"keks": {"kek-a": str(short)}, "active": "kek-a"}, distributor=distributor_section)
+    assert cli.main(["serve", "--config", config]) == 2
+    assert cli.main(["distributor", "--config", config]) == 2
+    err = capsys.readouterr().err
+    assert err.count("secrets.keks.kek-a") == 2 and "short-kek-name" not in err

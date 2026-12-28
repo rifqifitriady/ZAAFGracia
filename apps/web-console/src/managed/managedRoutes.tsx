@@ -1,3 +1,4 @@
+import { lazy, Suspense, type ReactNode } from 'react';
 import { Navigate, type RouteObject } from 'react-router';
 import { ActivityManagedPage } from '../pages/managed/ActivityManagedPage';
 import { MyAccessPage } from '../pages/managed/MyAccessPage';
@@ -12,12 +13,34 @@ import { RolloutsTab } from '../pages/managed/RolloutsTab';
 import { DeploymentSetsPage } from '../pages/managed/DeploymentSetsPage';
 import { SetOverviewPage } from '../pages/managed/SetOverviewPage';
 import { gatewayRoutes } from '../pages/gateways/routes';
+import { PoliciesPage } from '../pages/policies/PoliciesPage';
+import { RoutesPage } from '../pages/routes/RoutesPage';
+import { UpstreamsPage } from '../pages/upstreams/UpstreamsPage';
+import { strings } from '../i18n/strings';
 import { NotFoundPage } from '../pages/NotFoundPage';
 import { PlannedPage } from '../pages/PlannedPage';
 import { plannedItems } from '../shell/nav';
 import { basenameFor, setNameOf } from './discovery';
+import { EditorGate } from './EditorGate';
 import { useManagedEnv } from './ManagedContext';
+import { ManagedTrafficMap } from './ManagedTrafficMap';
 import { ManagedRoot } from './ManagedRoot';
+
+// The same editors as the local console, loaded the same way: each is its own chunk, so the main chunk does not grow.
+const ListenersPage = lazy(() => import('../pages/listeners/ListenersPage').then((m) => ({ default: m.ListenersPage })));
+const ListenerEditorPage = lazy(() => import('../pages/listeners/ListenerEditorPage').then((m) => ({ default: m.ListenerEditorPage })));
+const PolicyEditorPage = lazy(() => import('../pages/policies/PolicyEditorPage').then((m) => ({ default: m.PolicyEditorPage })));
+const RouteEditorPage = lazy(() => import('../pages/routes/RouteEditorPage').then((m) => ({ default: m.RouteEditorPage })));
+const UpstreamEditorPage = lazy(() => import('../pages/upstreams/UpstreamEditorPage').then((m) => ({ default: m.UpstreamEditorPage })));
+
+/** An editor's page: the permission notice for anyone below editor, the page (loaded on demand) for the rest. */
+function editor(element: ReactNode) {
+  return (
+    <EditorGate>
+      <Suspense fallback={<p>{strings.shell.loadingPage}</p>}>{element}</Suspense>
+    </EditorGate>
+  );
+}
 
 function Entry({ setName }: { setName: string | null }) {
   const env = useManagedEnv();
@@ -56,6 +79,19 @@ export function setRoutes(setName: string): RouteObject[] {
       element: <Entry setName={setName} />,
       children: [
         { index: true, element: <SetOverviewPage /> },
+        { path: 'traffic', element: <ManagedTrafficMap /> },
+        { path: 'routes', element: <EditorGate><RoutesPage /></EditorGate> },
+        { path: 'routes/new', element: editor(<RouteEditorPage />) },
+        { path: 'routes/:routeId', element: <EditorGate><RoutesPage /></EditorGate> },
+        { path: 'routes/:routeId/edit', element: editor(<RouteEditorPage />) },
+        { path: 'upstreams', element: <EditorGate><UpstreamsPage /></EditorGate> },
+        { path: 'upstreams/new', element: editor(<UpstreamEditorPage />) },
+        { path: 'upstreams/:upstreamId/edit', element: editor(<UpstreamEditorPage />) },
+        { path: 'policies', element: <EditorGate><PoliciesPage /></EditorGate> },
+        { path: 'policies/new/:kind', element: editor(<PolicyEditorPage />) },
+        { path: 'policies/:policyId/edit', element: editor(<PolicyEditorPage />) },
+        { path: 'reverse-proxy/entrypoints', element: editor(<ListenersPage />) },
+        { path: 'reverse-proxy/entrypoints/:listenerId/edit', element: editor(<ListenerEditorPage />) },
         {
           path: 'configuration',
           element: <ConfigurationLayout />,

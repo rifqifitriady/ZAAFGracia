@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../../api/client';
 import { actionLabel, detailEntries, readAuditPage } from './auditView';
 import { auditItem, fakeManagedApi, meWith, OTHER_SET_ID, SET_ID } from '../../test/fakeManagedApi';
+import { exampleDraftReads } from '../../test/exampleDraft';
 import { renderManaged } from '../../test/renderManaged';
 
 const ROLLOUT = '33333333-3333-4333-8333-333333333333';
@@ -76,9 +77,8 @@ describe('Activity', () => {
     expect(within(rows[2]!).getByText('weird.thing')).toBeInTheDocument();
     expect(within(rows[2]!).getByText('search')).toBeInTheDocument();
     expect(within(rows[2]!).getByText('OK')).toBeInTheDocument();
-    // One argument only: the user's own read carries no options, so no poll mark.
-    expect(api.listAudit.mock.calls).toEqual([[{ set_id: SET_ID, before: undefined, limit: 50 }]]);
-    expect(api.listAudit.mock.calls[0]).toHaveLength(1);
+    // The user's own read carries only the abort signal, so no poll mark.
+    expect(api.listAudit.mock.calls).toEqual([[{ set_id: SET_ID, before: undefined, limit: 50 }, { signal: expect.any(AbortSignal) }]]);
     expect(screen.getByText(/Sign-ins and sign-outs are in your identity provider/)).toBeInTheDocument();
   });
 
@@ -89,22 +89,22 @@ describe('Activity', () => {
     const { user } = renderManaged('/sets/payments/activity', api);
     await screen.findByRole('table');
     await user.selectOptions(screen.getByRole('combobox', { name: 'Show' }), 'all');
-    await waitFor(() => expect(api.listAudit).toHaveBeenLastCalledWith({ before: undefined, limit: 50 }));
+    await waitFor(() => expect(api.listAudit).toHaveBeenLastCalledWith({ before: undefined, limit: 50 }, { signal: expect.any(AbortSignal) }));
     await user.selectOptions(screen.getByRole('combobox', { name: 'Action' }), 'revision.publish');
     await user.selectOptions(screen.getByRole('combobox', { name: 'Result' }), 'ok');
     await user.type(screen.getByRole('textbox', { name: 'Actor' }), ' pat ');
     // Nothing is asked until the filters are applied.
-    expect(api.listAudit).toHaveBeenLastCalledWith({ before: undefined, limit: 50 });
+    expect(api.listAudit).toHaveBeenLastCalledWith({ before: undefined, limit: 50 }, { signal: expect.any(AbortSignal) });
     await user.click(screen.getByRole('button', { name: 'Apply filters' }));
-    await waitFor(() => expect(api.listAudit).toHaveBeenLastCalledWith({ action: 'revision.publish', actor: 'pat', result: 'ok', before: undefined, limit: 50 }));
+    await waitFor(() => expect(api.listAudit).toHaveBeenLastCalledWith({ action: 'revision.publish', actor: 'pat', result: 'ok', before: undefined, limit: 50 }, { signal: expect.any(AbortSignal) }));
     await user.click(await screen.findByRole('button', { name: 'Load more' }));
-    await waitFor(() => expect(api.listAudit).toHaveBeenLastCalledWith({ action: 'revision.publish', actor: 'pat', result: 'ok', before: 2, limit: 50 }));
+    await waitFor(() => expect(api.listAudit).toHaveBeenLastCalledWith({ action: 'revision.publish', actor: 'pat', result: 'ok', before: 2, limit: 50 }, { signal: expect.any(AbortSignal) }));
     expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(4);
     await user.click(screen.getByRole('button', { name: 'Clear filters' }));
-    await waitFor(() => expect(api.listAudit).toHaveBeenLastCalledWith({ before: undefined, limit: 50 }));
+    await waitFor(() => expect(api.listAudit).toHaveBeenLastCalledWith({ before: undefined, limit: 50 }, { signal: expect.any(AbortSignal) }));
     expect(screen.getByRole('textbox', { name: 'Actor' })).toHaveValue('');
     // Every read of the page is the user's own.
-    expect(api.listAudit.mock.calls.every((call) => call.length === 1)).toBe(true);
+    expect(api.listAudit.mock.calls.every((call) => call.length === 2 && call[1].poll === undefined)).toBe(true);
   });
 
   it('goes back to this set when the scope is switched back', async () => {
@@ -113,7 +113,7 @@ describe('Activity', () => {
     await screen.findByRole('table');
     await user.selectOptions(screen.getByRole('combobox', { name: 'Show' }), 'all');
     await user.selectOptions(screen.getByRole('combobox', { name: 'Show' }), 'set');
-    await waitFor(() => expect(api.listAudit).toHaveBeenLastCalledWith({ set_id: SET_ID, before: undefined, limit: 50 }));
+    await waitFor(() => expect(api.listAudit).toHaveBeenLastCalledWith({ set_id: SET_ID, before: undefined, limit: 50 }, { signal: expect.any(AbortSignal) }));
   });
 
   it('reads again on Refresh and on Try again, as the user, and keeps the rows it has when that fails', async () => {
@@ -136,7 +136,7 @@ describe('Activity', () => {
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
     expect(api.listAudit).toHaveBeenCalledTimes(3);
-    expect(api.listAudit.mock.calls.every((call) => call.length === 1)).toBe(true);
+    expect(api.listAudit.mock.calls.every((call) => call.length === 2 && call[1].poll === undefined)).toBe(true);
   });
 
   it('keeps the rows and says so when Load more fails', async () => {
@@ -157,7 +157,7 @@ describe('Activity', () => {
     renderManaged('/activity', api);
     await screen.findByRole('table');
     expect(screen.queryByRole('combobox', { name: 'Show' })).toBeNull();
-    expect(api.listAudit).toHaveBeenCalledWith({ before: undefined, limit: 50 });
+    expect(api.listAudit).toHaveBeenCalledWith({ before: undefined, limit: 50 }, { signal: expect.any(AbortSignal) });
   });
 
   it('treats 403 forbidden as no access, not as an error', async () => {
@@ -337,7 +337,7 @@ describe('Activity', () => {
 
 describe('My access', () => {
   it('shows identity, global role and the role on each set, read-only', async () => {
-    const api = fakeManagedApi({ getMe: async () => meWith('editor', { global_role: 'admin' }) });
+    const api = fakeManagedApi({ ...exampleDraftReads, getMe: async () => meWith('editor', { global_role: 'admin' }) });
     renderManaged('/sets/payments/settings', api);
     expect(await screen.findByRole('heading', { name: 'My access' })).toBeInTheDocument();
     expect(within(screen.getByRole('main')).getByText('Vera Viewer')).toBeInTheDocument();
@@ -485,7 +485,7 @@ describe('Activity: nothing here is polled', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
     expect(api.listAudit).toHaveBeenCalledTimes(2);
-    expect(api.listAudit.mock.calls.every((call) => call.length === 1)).toBe(true);
+    expect(api.listAudit.mock.calls.every((call) => call.length === 2 && call[1].poll === undefined)).toBe(true);
   });
 });
 

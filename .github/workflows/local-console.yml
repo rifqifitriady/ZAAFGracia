@@ -12,6 +12,7 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - "contracts/config/**"
+      - "contracts/diff/**"
       - "examples/standalone/**"
       - ".github/workflows/local-console.yml"
   pull_request:
@@ -24,6 +25,7 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - "contracts/config/**"
+      - "contracts/diff/**"
       - "examples/standalone/**"
       - ".github/workflows/local-console.yml"
   workflow_dispatch:

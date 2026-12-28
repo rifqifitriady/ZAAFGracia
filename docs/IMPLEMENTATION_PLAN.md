@@ -218,7 +218,7 @@ fn path_prefix_obeys_segment_boundary() {
 
 ### C4 — Python external plugin opt-in
 
-**Dekomposisi (spec `docs/design/specs/2026-12-16-python-plugin-c4-design.md` §18):** C4a kontrak, konfigurasi dan tooling statis (plugin.proto + `proto-gen`, schema `plugin_servers`, compile, `check`/`explain`, capability `python_plugins` di control plane); C4b klien runtime Rust; C4c plugin server, SDK dan packaging; C4d integrasi managed dan profil. Rencana C4a: `docs/design/plans/2026-12-16-python-plugin-c4a.md`. C4b (klien runtime Rust, handshake, circuit breaker, validasi output, telemetri, reload, `check --probe-plugins`) selesai; rencana: `docs/design/plans/2026-12-17-python-plugin-c4b.md`. Node managed menolak `plugin_servers` dengan `PLUGIN_MANAGED_UNSUPPORTED` sampai C4d. C4c (plugin server, SDK, loader, limits, watchdog, unit systemd, `install.sh --with-python-plugins`, runbook, E2E dengan server nyata) ditulis menurut `docs/design/plans/2026-12-21-python-plugin-c4c.md`; C4d (integrasi managed, `PATH_NOT_ALLOWED`, profil latensi) dan C4e (pool worker) belum.
+**Dekomposisi (spec `docs/design/specs/2026-12-16-python-plugin-c4-design.md` §18):** C4a kontrak, konfigurasi dan tooling statis (plugin.proto + `proto-gen`, schema `plugin_servers`, compile, `check`/`explain`, capability `python_plugins` di control plane); C4b klien runtime Rust; C4c plugin server, SDK dan packaging; C4d integrasi managed dan profil. Rencana C4a: `docs/design/plans/2026-12-16-python-plugin-c4a.md`. C4b (klien runtime Rust, handshake, circuit breaker, validasi output, telemetri, reload, `check --probe-plugins`) selesai; rencana: `docs/design/plans/2026-12-17-python-plugin-c4b.md`. C4c (plugin server, SDK, loader, limits, watchdog, unit systemd, `install.sh --with-python-plugins`, runbook, E2E dengan server nyata) ditulis menurut `docs/design/plans/2026-12-21-python-plugin-c4c.md`; C4d (integrasi managed, `PATH_NOT_ALLOWED`, profil latensi dan bukti Linux) ditulis menurut `docs/design/plans/2026-12-24-python-plugin-c4d.md`; C4e (pool worker) belum.
 
 **Files:** `python/plugin-server/pyproject.toml`, source plugin server sesuai PROJECT_STRUCTURE, `crates/gateway-runtime/src/python_plugin.rs`, `tests/integration/test_python_plugin.py`.
 
@@ -226,7 +226,7 @@ fn path_prefix_obeys_segment_boundary() {
 
 - [x] Test deadline, queue saturation, malformed output, protected header, plugin crash dan cancelled work.
 - [x] Implementasikan UDS transport, persistent connection, max payload/in-flight/queue.
-- [ ] Plugin process tidak mendapat CP credential: user `gateway-plugin` terpisah, unit ber-hardening (`InaccessiblePaths`, tanpa capability, `AF_UNIX` saja) dan test batas credential (`python/plugin-server/tests/test_linux_boundary.py`, `deploy/tests/plugin-smoke.sh`) ada pada C4c; centang setelah kedua test itu lulus di runner atau VM Linux (lokal macOS hanya melewati).
+- [x] Plugin process tidak mendapat CP credential: user `gateway-plugin` terpisah, unit ber-hardening (`InaccessiblePaths`, tanpa capability, `AF_UNIX` saja) dan test batas credential (`python/plugin-server/tests/test_linux_boundary.py`, `deploy/tests/plugin-smoke.sh`) ada pada C4c; kedua test itu lulus di runner Linux pada commit `a1b38cc` (boundary test sebagai root, amd64; `plugin-smoke.sh` amd64 dan arm64). **Bukti:** `docs/evidence/python-plugin-c4d/README.md`.
 - [x] Uji fail-open hanya untuk optional enrichment; default fail-closed; CPU-heavy process termination terdokumentasi (`docs/runbooks/python-plugins.md`: watchdog 10 s membunuh dan me-restart server yang loop-nya terblokir).
 - [ ] Jalankan E2E dan simpan p95/p99 profil plugin terpisah; breakpoint `feat: add optional external Python plugins`.
 
@@ -321,7 +321,7 @@ Semua checkbox di sini belum selesai. Acuan wajib: [spesifikasi UI/UX](ui/WEB_CO
 
 - [ ] Pisahkan active/desired/draft; pending/partial/NACK/stale dan konflik revision tidak ditampilkan sebagai sukses.
 - [ ] Terapkan admin auth/RBAC/CSRF, audit dan cookie policy; larang token admin di localStorage dan raw secret di tabel/log.
-- [ ] Managed dibagi menurut `docs/design/specs/2026-12-16-console-u3-managed-design.md`: **U3m-a** console server + OIDC + view read-only (sets, fleet state, revisions, rollouts, policy, nodes, activity, My access; plan `plans/2026-12-16-console-u3m-a.md`), **U3m-b** editor + validate + diff + publish, **U3m-c** rollback, kebijakan rollout, buat set, step-up. C3b bukan dependensi.
+- [ ] Managed dibagi menurut `docs/design/specs/2026-12-16-console-u3-managed-design.md`: **U3m-a** console server + OIDC + view read-only (sets, fleet state, revisions, rollouts, policy, nodes, activity, My access; plan `plans/2026-12-16-console-u3m-a.md`), **U3m-b** editor + validate + diff + publish (selesai; plan `plans/2026-12-21-console-u3m-b.md`), **U3m-c** rollback, publish immediate ("Skip canary"), halt, promote, kebijakan rollout dan step-up (buat set sudah ada di U3m-b; plan `plans/2026-12-24-console-u3m-c.md`; kode dan uji otomatisnya ada, uji aksesibilitas manual NFR-11 belum dijalankan, jadi kotak ini belum dicentang). C3b bukan dependensi.
 - [ ] E2E publish/rollback/authz serta restart/outage; screenshot nyata dan bukti browser disimpan terpisah dari konsep.
 
 ### U4 — managed dan Kubernetes operational views
@@ -351,7 +351,7 @@ Semua task berikut **planned**, terpisah dari scope M1. Capability flags membuat
 **Target:** M2-extension. **Depends:** V3/V4/V6+ C1–C3 untuk managed lifecycle. **Files target:** gateway-policy credential/introspection/authz, runtime client-TLS, CP credential metadata/secret provider dan tests.
 
 - [ ] Threat model dan kontrak secret terpisah dari config publik; raw API key hanya creation response, verifier/storage aman, scope/expiry/overlap rotate/revoke dengan propagasi terukur.
-- [ ] CP secret bundle (dipindah dari C3): `Snapshot.secrets` terisi, digest per secret, tanpa secret di disk cache node; sampai saat itu node menolak bundle tidak kosong dengan `SECRETS_UNSUPPORTED`.
+- [x] CP secret bundle (dipindah dari C3): `Snapshot.secrets` terisi, digest per secret, tanpa secret di disk cache node; sampai saat itu node menolak bundle tidak kosong dengan `SECRETS_UNSUPPORTED`. Bukti E2a: bundle secret, referensi sertifikat listener, TLS 1.3 ke distributor, rotasi key dan hardening proses; run CI pertama (PR 26, commit 9f24c51, 28 Desember 2026) lulus di semua workflow, lihat `docs/evidence/credentials-e2a/README.md`.
 - [ ] JWT access-token verification tetap V4; opaque token introspection memakai TLS/trusted endpoint, credentials terpisah, bounded cache+deadline/singleflight dan fail-closed. Uji inactive/expired/outage/cache eviction serta ID/refresh token rejection.
 - [ ] Coarse scopes/claims/roles berasal identity tervalidasi; buang identity header client dan uji cross-tenant deny. Admin role bukan role pengguna API.
 - [ ] Uji client mTLS chain/expiry/wrong CA, mapping identity, cert rotation dan revocation/freshness; long-lived connection handling eksplisit.

@@ -28,6 +28,7 @@ export const managedStrings = {
       unreadable: 'The answer about the nodes could not be read, so the state cannot be confirmed.',
       noRollout: 'The newest rollout of this set is not known yet, so the state cannot be confirmed.',
       inconsistent: 'The set, its rollout and its nodes were read at different times. Waiting for the next update.',
+      outOfDate: 'The last read of the control plane failed, so the console cannot say what the nodes run now.',
       partialPage: 'Only some of the nodes are loaded, so the console cannot confirm that every node runs this revision.',
     },
     unpublished: { label: 'Nothing published', detail: () => 'No revision has been published for this deployment set.' },
@@ -111,7 +112,6 @@ export const managedStrings = {
     allSets: 'All deployment sets',
     roleOnSet: (role: string) => `Your role: ${role}`,
     publish: 'Publish',
-    publishUnavailable: 'Publishing from the console is not available yet.',
     userMenu: 'Account',
     myAccess: 'My access',
     refreshAccess: 'Refresh my access',
@@ -125,8 +125,6 @@ export const managedStrings = {
 
   nav: {
     editNeedsEditor: (role: string) => `Requires editor role. Your role on this set: ${role}.`,
-    editNotYet: 'Editing in the console is not available for managed deployment sets yet.',
-    trafficNotYet: 'The traffic map needs the draft view, which is not available for managed deployment sets yet.',
     explain: 'Explain is not available for managed deployment sets yet.',
     overview: 'Overview',
   },
@@ -134,8 +132,7 @@ export const managedStrings = {
   sets: {
     title: 'Deployment sets',
     new: 'New deployment set',
-    newNotYet: 'Creating a deployment set from the console is not available yet.',
-    createFirst: 'Create the first deployment set through the control-plane API.',
+    createFirst: 'Create the first deployment set with the New deployment set button.',
     search: 'Search deployment sets',
     tableLabel: 'Deployment sets you can see',
     noMatch: 'No deployment set matches the search.',
@@ -188,7 +185,6 @@ export const managedStrings = {
     revisionsTab: 'Revisions',
     rolloutsTab: 'Rollouts',
     policyTab: 'Policy',
-    reviewIntro: 'Publishing from the console is not available yet. Revisions, rollouts and the policy of this set are shown read-only.',
   },
 
   revisions: {
@@ -253,7 +249,7 @@ export const managedStrings = {
       canary: (target: string, baseline: string | null) => `Canary nodes run generation ${target}. Other nodes still run ${baseline === null ? 'their previous revision' : baseline}.`,
       blocked: 'A canary node needs a restart to take this change.',
       halted:
-        'Held. Nothing was reverted: nodes that accepted this generation keep it, nodes that refused keep what they ran. Publish a fix, roll back, or (admin) force-promote.',
+        'Held. Nothing was reverted: nodes that accepted this generation keep it, nodes that refused keep what they ran. Publish a fix, or (admin) roll back or force-promote.',
       promoted: (target: string) => `Every node was told to run generation ${target}.`,
       superseded: 'Replaced by a newer publish or rollback.',
       unknown: 'The control plane reported a state this console does not know.',
@@ -328,8 +324,6 @@ export const managedStrings = {
       'A node without the managed_staleness capability is shown incompatible instead of receiving a limit.',
       'The default is no limit.',
     ],
-    edit: 'Edit policy',
-    editNotYet: 'Editing the policy from the console is not available yet.',
     seconds: (n: number) => `${n} s`,
   },
 

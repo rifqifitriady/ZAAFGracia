@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import unquote_plus, urlencode
 
 import httpx2
 from fastapi import FastAPI, Request
@@ -23,18 +24,16 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from zaaf_console_managed.forward import ALLOW_LIST, ControlPlane, Route
 from zaaf_console_managed.logs import log
-from zaaf_console_managed.oidc import IdpRejected, IdpUnavailable, IdTokenInvalid, OidcClient, pkce_challenge
+from zaaf_console_managed.oidc import IdpRejected, IdpUnavailable, IdTokenInvalid, Identity, OidcClient, pkce_challenge
 from zaaf_console_managed.problems import Problem, install_problem_handlers
 from zaaf_console_managed.ratelimit import ClientRateLimit, client_key
 from zaaf_console_managed.security import SAFE_METHODS, ConsoleSecurity
-from zaaf_console_managed.sessions import LoginStore, Session, SessionStore, TooManySessions
+from zaaf_console_managed.sessions import LoginState, LoginStore, Session, SessionStore, TooManySessions, safe_return_path
 from zaaf_console_managed.settings import Settings
 from zaaf_console_managed.static import mount_static
 
 LOGIN_URL = "/auth/login"
 LOGIN_COOKIE_SECONDS = 600
-# U3m-c turns this into `step_up.window_seconds`; until then it is only reported.
-STEP_UP_WINDOW_SECONDS = 600
 # Every method the route layer takes: the allow-list answers 404 for the ones it does not list, so the
 # framework's own 405 never describes what exists under /api/managed. OPTIONS never gets this far (the
 # security middleware refuses it) and CONNECT is an absolute-form target, which it refuses too.
@@ -43,6 +42,22 @@ MANAGED_PREFIX = "/api/managed"
 POLL_HEADER = "x-zaaf-poll"  # `1` on the SPA's background polls: they do not count as activity
 # The fixed codes of `/signin?error=` (the SPA has the copy; IdP text is never echoed).
 SIGNIN_ERRORS = ("state_invalid", "idp_unavailable", "login_cancelled", "access_denied", "login_failed", "too_many_sessions")
+STEP_UP_MAX_AGE_SECONDS = 60  # spec D5: the IdP's `auth_time` may be at most this old
+STEP_UP_AUTH_TIME_SKEW_SECONDS = 30  # an IdP clock slightly ahead of this server's is not a failure
+# The `?stepup=` values the SPA has copy for (the result of a step-up is a redirect back to the page the person was on).
+STEP_UP_RESULTS = ("ok", "step_up_failed", "idp_unavailable", "login_cancelled", "access_denied")
+
+
+def with_step_up_result(path: str, result: str) -> str:
+    """`path` (already a safe return path) with `stepup=<result>` as the only `stepup` pair of its query, placed before
+    any fragment. A `stepup` the return path already carried (even a percent-encoded name) is dropped, so the page
+    never sees two results."""
+    if result not in STEP_UP_RESULTS:
+        raise ValueError("not a step-up result")
+    base, hash_mark, fragment = path.partition("#")
+    target, _, query = base.partition("?")
+    kept = [pair for pair in query.split("&") if pair and unquote_plus(pair.partition("=")[0]) != "stepup"]
+    return f"{target}?{'&'.join([*kept, f'stepup={result}'])}{hash_mark}{fragment}"
 
 
 def _iso(seconds: float) -> str:
@@ -131,6 +146,38 @@ def create_app(
         clear(response, services.login_cookie, samesite="lax")
         return response
 
+    def step_up_done(request: Request, return_path: str, result: str, reason: str) -> Response:
+        """The end of a step-up: back to the page the person was on, with a fixed result code and no other data. The
+        session is not touched, whatever the result."""
+        subject = getattr(request.state, "subject", None)
+        request_id = getattr(request.state, "request_id", None)
+        if result == "ok":
+            log("step_up", request_id=request_id, subject=subject, code=result)
+        else:
+            log("step_up_failed", level="warn", request_id=request_id, subject=subject, code=result, reason=reason)
+        response = RedirectResponse(with_step_up_result(return_path, result), status_code=302)
+        clear(response, services.login_cookie, samesite="lax")
+        return response
+
+    def recent_authentication(identity: Identity, started_at: float | None = None) -> bool:
+        """Whether the person really authenticated just now (spec D5): the IdP's `auth_time` is at most
+        STEP_UP_MAX_AGE_SECONDS old and at most STEP_UP_AUTH_TIME_SKEW_SECONDS ahead. No `auth_time` is not recent.
+        With `started_at` (when the sign-in request began) it must also not be earlier than that, less the same skew:
+        someone who authenticates for a request authenticates after it started, so an old single sign-on session
+        that happens to be under a minute old does not count."""
+        if identity.auth_time is None:
+            return False
+        if started_at is not None and identity.auth_time < started_at - STEP_UP_AUTH_TIME_SKEW_SECONDS:
+            return False
+        return -STEP_UP_AUTH_TIME_SKEW_SECONDS <= clock() - identity.auth_time <= STEP_UP_MAX_AGE_SECONDS
+
+    def login_cookie_on(response: Response, binder: str) -> Response:
+        response.set_cookie(
+            services.login_cookie, binder, max_age=LOGIN_COOKIE_SECONDS, path="/", secure=settings.secure,
+            httponly=True, samesite="lax",
+        )
+        return response
+
     # --- sign-in -----------------------------------------------------------------------------------
 
     @app.get("/auth/login", include_in_schema=False)
@@ -146,12 +193,57 @@ def create_app(
             url = await oidc.authorization_url(state=pending.state, nonce=pending.nonce, challenge=pkce_challenge(pending.verifier))
         except IdpUnavailable:
             return sign_in_failed(request, "idp_unavailable", "IdpUnavailable")
-        response = RedirectResponse(url, status_code=302)
-        response.set_cookie(
-            services.login_cookie, pending.binder, max_age=LOGIN_COOKIE_SECONDS, path="/", secure=settings.secure,
-            httponly=True, samesite="lax",
-        )
-        return response
+        return login_cookie_on(RedirectResponse(url, status_code=302), pending.binder)
+
+    @app.get("/auth/step-up", include_in_schema=False)
+    async def step_up(request: Request) -> Response:
+        if not settings.step_up.enabled:
+            raise Problem(404, "not_found", "Not found.")
+        return_path = request.query_params.get("return")
+        cookie = request.cookies.get(services.session_cookie)
+        session = services.sessions.get(cookie, touch=False) if cookie else None
+        if session is None:  # nothing to renew: an ordinary sign-in that comes back to the same page
+            return RedirectResponse(f"{LOGIN_URL}?{urlencode({'return': safe_return_path(return_path)})}", status_code=302)
+        wait = services.login_limit.take(client_key(request.client.host if request.client else None))
+        if wait > 0:
+            raise Problem(429, "console_busy", "Too many sign-in attempts. Try again in a moment.",
+                          headers={"Retry-After": str(math.ceil(wait))})
+        request.state.subject = session.subject
+        pending = services.logins.create(return_path, step_up_session=session.id)
+        try:
+            url = await oidc.authorization_url(
+                state=pending.state, nonce=pending.nonce, challenge=pkce_challenge(pending.verifier), step_up=True
+            )
+        except IdpUnavailable:
+            return step_up_done(request, pending.return_path, "idp_unavailable", "IdpUnavailable")
+        return login_cookie_on(RedirectResponse(url, status_code=302), pending.binder)
+
+    async def finish_step_up(request: Request, pending: LoginState, code: str) -> Response:
+        session = services.sessions.get(pending.step_up_session or "", touch=False)
+        if session is None:  # it ended while the person was at the IdP: there is nothing to renew
+            return sign_in_failed(request, "state_invalid", "step_up_session_gone")
+        request.state.subject = session.subject
+        try:
+            _, identity = await oidc.exchange_code(code, pending.verifier, pending.nonce)
+        except IdpUnavailable:
+            return step_up_done(request, pending.return_path, "idp_unavailable", "IdpUnavailable")
+        except IdpRejected:
+            return step_up_done(request, pending.return_path, "step_up_failed", "IdpRejected")
+        except IdTokenInvalid as error:
+            return step_up_done(request, pending.return_path, "step_up_failed", f"id_token_{error.reason}")
+        # The session keeps its own tokens, id and CSRF token: the tokens of this exchange are dropped, so a step-up
+        # can never change who the session belongs to or what it may call.
+        session = services.sessions.get(pending.step_up_session or "", touch=False)  # it may have ended during the exchange
+        if session is None:
+            return sign_in_failed(request, "state_invalid", "step_up_session_gone")
+        if identity.subject != session.subject:
+            return step_up_done(request, pending.return_path, "step_up_failed", "subject_mismatch")
+        if identity.auth_time is None:
+            return step_up_done(request, pending.return_path, "step_up_failed", "auth_time_missing")
+        if not recent_authentication(identity):
+            return step_up_done(request, pending.return_path, "step_up_failed", "auth_time_out_of_range")
+        session.stepped_up_at = clock()
+        return step_up_done(request, pending.return_path, "ok", "ok")
 
     @app.get("/auth/callback", include_in_schema=False)
     async def callback(request: Request) -> Response:
@@ -161,7 +253,12 @@ def create_app(
         pending = services.logins.take(state) if state else None  # used up whatever happens next
         if "error" in query:
             denied = query["error"] == "access_denied"
-            return sign_in_failed(request, "access_denied" if denied else "login_cancelled", "access_denied" if denied else "idp_error")
+            code = "access_denied" if denied else "login_cancelled"
+            reason = "access_denied" if denied else "idp_error"
+            if (pending is not None and pending.step_up_session is not None and binder is not None
+                    and hmac.compare_digest(binder.encode(), pending.binder.encode())):
+                return step_up_done(request, pending.return_path, code, reason)  # the session is still signed in
+            return sign_in_failed(request, code, reason)
         if pending is None:
             return sign_in_failed(request, "state_invalid", "state_unknown")
         if binder is None:
@@ -172,6 +269,8 @@ def create_app(
             return sign_in_failed(request, "state_invalid", "iss_mismatch")
         if not query.get("code"):
             return sign_in_failed(request, "state_invalid", "code_missing")
+        if pending.step_up_session is not None:
+            return await finish_step_up(request, pending, query["code"])
         try:
             tokens, identity = await oidc.exchange_code(query["code"], pending.verifier, pending.nonce)
         except IdpUnavailable:
@@ -187,7 +286,9 @@ def create_app(
         if previous is not None:
             services.sessions.delete(previous)
         try:
-            session = services.sessions.create(identity, tokens)
+            # A sign-in counts as a step-up only when the person really authenticated just now: an IdP that reuses
+            # its own single sign-on session reports an old `auth_time`, and then the first dangerous action asks.
+            session = services.sessions.create(identity, tokens, stepped_up=recent_authentication(identity, pending.created_at))
         except TooManySessions:
             return sign_in_failed(request, "too_many_sessions", "TooManySessions")
         response = RedirectResponse(pending.return_path, status_code=302)
@@ -211,7 +312,9 @@ def create_app(
             "csrf_token": session.csrf_token,
             "expires_at": _iso(absolute_end),
             "idle_expires_at": _iso(min(session.last_seen + settings.session.idle_seconds, absolute_end)),
-            "step_up_until": _iso(session.authenticated_at + STEP_UP_WINDOW_SECONDS),
+            "step_up_until": _iso(
+                session.stepped_up_at + settings.step_up.window_seconds if settings.step_up.enabled else absolute_end
+            ),
         }
 
     @app.post("/api/auth/logout", include_in_schema=False)

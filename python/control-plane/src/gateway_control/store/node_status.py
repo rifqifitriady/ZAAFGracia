@@ -59,7 +59,8 @@ async def accepted(
                cert_not_after = EXCLUDED.cert_not_after, reported_epoch = EXCLUDED.reported_epoch,
                reported_generation = EXCLUDED.reported_generation, reported_sha256 = EXCLUDED.reported_sha256,
                active_epoch = EXCLUDED.active_epoch, active_generation = EXCLUDED.active_generation,
-               active_sha256 = EXCLUDED.active_sha256, compatibility = 'unknown', missing_capabilities = '{}'
+               active_sha256 = EXCLUDED.active_sha256, compatibility = 'unknown', missing_capabilities = '{}',
+               held_reason = NULL
            RETURNING connected_at""",
         (node_id, runtime_version, capabilities, payload_formats, cert_serial, cert_not_after, *reported, *reported,
          node_id, set_id),
@@ -73,7 +74,7 @@ async def accepted(
 
 async def sent(conn: Connection, node_id: str, epoch: int, generation: int) -> None:
     await conn.execute(
-        """UPDATE node_status SET last_sent_epoch = %s, last_sent_generation = %s, last_sent_at = now()
+        """UPDATE node_status SET last_sent_epoch = %s, last_sent_generation = %s, last_sent_at = now(), held_reason = NULL
            WHERE node_id = %s""",
         (epoch, generation, node_id),
     )
@@ -84,6 +85,13 @@ async def compatibility(conn: Connection, node_id: str, missing: list[str]) -> N
         "UPDATE node_status SET compatibility = %s, missing_capabilities = %s WHERE node_id = %s",
         ("incompatible" if missing else "compatible", missing, node_id),
     )
+
+
+async def held(conn: Connection, node_id: str, reason: str | None) -> None:
+    """The distributor did not send the node's desired revision, and why (`secret_revoked`,
+    `secret_provider_missing`, `secret_unavailable` or `tls_version`, the values the column allows).
+    None clears the hold: the node is offered nothing that is held any more."""
+    await conn.execute("UPDATE node_status SET held_reason = %s WHERE node_id = %s", (reason, node_id))
 
 
 async def result(
@@ -147,6 +155,7 @@ class NodeRow:
     last_result_generation: int | None
     last_result_at: datetime | None
     last_errors: list[dict[str, Any]]
+    held_reason: str | None = None
 
 
 _CONNECTED = f"coalesce(s.connected AND s.last_seen_at >= now() - interval '{CONNECTED_WITHIN_SECONDS} seconds', false)"
@@ -157,7 +166,7 @@ SELECT n.node_id, n.description, n.canary, {_CONNECTED} AS connected,
        coalesce(s.compatibility, 'unknown') AS compatibility,
        coalesce(s.missing_capabilities, '{{}}') AS missing_capabilities, s.cert_serial, s.cert_not_after,
        s.active_epoch, s.active_generation, s.active_sha256, r.max_stale_seconds AS active_max_stale_seconds,
-       s.last_result, s.last_result_epoch, s.last_result_generation, s.last_result_at, coalesce(s.last_errors, '[]') AS last_errors
+       s.last_result, s.last_result_epoch, s.last_result_generation, s.last_result_at, coalesce(s.last_errors, '[]') AS last_errors, s.held_reason
 FROM node_identities n LEFT JOIN node_status s ON s.node_id = n.node_id
 LEFT JOIN revisions r ON r.set_id = n.set_id AND r.generation = s.active_generation
 """

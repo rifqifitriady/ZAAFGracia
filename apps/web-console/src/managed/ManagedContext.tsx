@@ -1,4 +1,5 @@
 import { createContext, useContext, type ReactNode } from 'react';
+import type { HoldResult } from './heldDraft';
 import type { ManagedApi } from './ManagedApi';
 import { canAtLeast } from './roles';
 import type { ManagedRole, Me, SetSummary } from './types';
@@ -26,6 +27,8 @@ export interface ManagedSessionValue {
   api: ManagedApi;
   subject: string;
   display: string;
+  /** The CSRF token of this session, sent with every write (`X-CSRF-Token`). Never stored, never put in a URL. */
+  csrfToken: string;
   me: Me;
   sets: SetSummary[];
   /** The deployment set of the URL (`/sets/<name>`); null on the pages outside a set. */
@@ -35,18 +38,31 @@ export interface ManagedSessionValue {
   isGlobalAdmin: boolean;
   /** Refetches `/me` and the set list (after a 403, on focus after 5 minutes, "Refresh my access"). True when the roles were read. */
   refreshAccess: () => Promise<boolean>;
+  /**
+   * How the last "Refresh my access" the person asked for ended, on this address; 'idle' on any other address. It lives in the
+   * root, not in the page, because a promotion from viewer to editor replaces the page while the draft loads.
+   */
+  accessOutcome: 'idle' | 'refreshed' | 'failed';
+  reportAccessOutcome: (outcome: 'refreshed' | 'failed') => void;
   /** The data of the last access refresh failed: shown as stale. */
   accessError: unknown;
   assign: (url: string) => void;
   logout: () => Promise<void>;
+  /** When the last sign-in or step-up stops being recent enough for a dangerous action (ISO time); read at load. */
+  stepUpUntil: string;
+  /**
+   * Saves the unsaved edits in this tab, then goes to the identity provider and comes back to this page (spec D5). When the
+   * edits cannot be kept (`stepUpHold` becomes 'too_large' or 'unavailable') it does not go: the next press does.
+   */
+  startStepUp: () => void;
+  /** What keeping the unsaved edits came to at the last press of `startStepUp`; 'none' until a press found edits that could not be kept. */
+  stepUpHold: HoldResult;
+  /** Forgets `stepUpHold`: the panel calls it when it goes away, so the next dialog starts from what is true then. */
+  clearStepUpHold: () => void;
   canAtLeast: (required: ManagedRole) => boolean;
 }
 
 export const ManagedSessionContext = createContext<ManagedSessionValue | null>(null);
-
-export function useManagedSession(): ManagedSessionValue | null {
-  return useContext(ManagedSessionContext);
-}
 
 /** For managed pages, which only render inside the managed root. */
 export function useRequiredManaged(): ManagedSessionValue {

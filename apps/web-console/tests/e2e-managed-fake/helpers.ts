@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test as base, type Page, type TestInfo } from '@playwright/test';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const CONTROL = 'http://127.0.0.1:8196';
@@ -10,6 +10,8 @@ export const CSP =
 export const PAYMENTS = '11111111-1111-4111-8111-111111111111';
 export const ROLLOUT = '33333333-3333-4333-8333-333333333333';
 export const SHA = 'ab'.repeat(32);
+/** The host the example configuration's first route answers for: what a test types over to make an edit. */
+export const EXAMPLE_HOST = 'api.localhost';
 
 /**
  * Where the evidence screenshots go when ZAAF_E2E_EVIDENCE=1: docs/evidence/console-u3-managed/screenshots/<width>/<name>.png
@@ -27,8 +29,49 @@ export const stack = {
   reset: () => post('/reset'),
   /** Replaces these keys of the fake control plane's data. */
   state: (keys: Record<string, unknown>) => post('/state', keys),
-  idp: (settings: { login_as?: string | null; deny?: string | null; available?: boolean; fail_refresh?: boolean }) => post('/idp', settings),
+  idp: (settings: { login_as?: string | null; deny?: string | null; available?: boolean; fail_refresh?: boolean; auth_time_offset?: number }) => post('/idp', settings),
   controlPlane: (up: boolean) => post('/cp', { up }),
+  /**
+   * Puts the fake control plane in a named state: `editing` (real documents, a draft equal to generation 5), one step of the fleet,
+   * another person's save, publish, halt, force promote or policy edit, an open canary rollout, or the canary node refusing it (`nack`).
+   */
+  scenario: (
+    name: 'editing' | 'advance' | 'other_saves' | 'other_publishes' | 'open_rollout' | 'nack' | 'other_halts' | 'other_promotes' | 'other_policy',
+    set = 'payments',
+  ) => post('/scenario', { name, set }),
+  /** One-shot faults of writes (see the fake stack's docstring). */
+  faults: (list: Record<string, unknown>[]) => post('/state', { write_faults: list }),
+  /** The writes the fake control plane has received, oldest first (documents are reduced to their hash). */
+  calls: async (): Promise<
+    {
+      method: string;
+      path: string;
+      subject: string;
+      if_match: string | null;
+      draft_version: number | null;
+      generation: number | null;
+      reset_draft: boolean | null;
+      mode: string | null;
+      sha: string | null;
+      status: number | null;
+    }[]
+  > => {
+    const response = await fetch(`${CONTROL}/calls`);
+    if (!response.ok) throw new Error(`stack control /calls answered ${response.status}`);
+    return (await response.json()) as never;
+  },
+  /** The id, version and state of the newest rollout of a set (stack control `GET /rollout`). */
+  rollout: async (set = 'payments'): Promise<{ id: string; version: number; state: string }> => {
+    const response = await fetch(`${CONTROL}/rollout?set=${set}`);
+    if (!response.ok) throw new Error(`stack control /rollout answered ${response.status}`);
+    return (await response.json()) as never;
+  },
+  /** The `prompt` and `max_age` of each sign-in request the identity provider received, oldest first. */
+  idpQueries: async (): Promise<{ prompt?: string; max_age?: string }[]> => {
+    const response = await fetch(`${CONTROL}/idp/queries`);
+    if (!response.ok) throw new Error(`stack control /idp/queries answered ${response.status}`);
+    return (await response.json()) as never;
+  },
 };
 
 /** Signs in as `user` through the fake identity provider and lands on `path`. */
@@ -96,6 +139,11 @@ export async function checkAccessible(page: Page) {
     return out.slice(0, 8);
   });
   expect(overflow, `the page scrolls horizontally: ${wide.join(' | ')}`).toBeLessThanOrEqual(1);
+}
+
+/** The example configuration the fake serves as generation 5 and as the draft (examples/standalone/gateway.json). */
+export function readExample(): { spec: { routes: { id: string; hostnames: string[] }[] } } & Record<string, unknown> {
+  return JSON.parse(readFileSync(join(process.cwd(), '..', '..', 'examples', 'standalone', 'gateway.json'), 'utf8')) as never;
 }
 
 export const node = (id: string, over: Record<string, unknown> = {}) => ({

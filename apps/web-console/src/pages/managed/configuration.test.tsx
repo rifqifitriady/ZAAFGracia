@@ -1,8 +1,11 @@
 import { act, cleanup, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../../api/client';
+import { managedStrings } from '../../i18n/managed';
+import { opsStrings } from '../../i18n/managedOps';
 import type { ManagedApi } from '../../managed/ManagedApi';
 import { fakeManagedApi, nodesResponse, revision, SET_ID, setSummary } from '../../test/fakeManagedApi';
+import { exampleDraftReads } from '../../test/exampleDraft';
 import { renderManaged } from '../../test/renderManaged';
 
 const doc = (routes: { id: string }[], extra: Record<string, unknown> = {}) => ({
@@ -27,11 +30,11 @@ const nodesWith = (over: Parameters<typeof desired>[0] = {}): Partial<ManagedApi
 const flag = (call: unknown[]) => (call[call.length - 1] as { poll?: boolean } | undefined)?.poll === true;
 
 describe('Configuration tabs', () => {
-  it('opens on Review & publish, says publishing is not available, and moves between tabs as routes', async () => {
-    const { user, router } = renderManaged('/sets/payments/configuration', fakeManagedApi({}, 'publisher'));
+  it('opens on Review & publish and moves between tabs as routes', async () => {
+    const { user, router } = renderManaged('/sets/payments/configuration', fakeManagedApi({ ...exampleDraftReads }, 'publisher'));
     expect(await screen.findByRole('tab', { name: 'Review & publish', selected: true })).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/sets/payments/configuration/review');
-    expect(await screen.findByText(/Revisions, rollouts and the policy of this set are shown read-only/)).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Publish this draft' })).toBeInTheDocument();
     await user.click(screen.getByRole('tab', { name: 'Revisions' }));
     expect(router.state.location.pathname).toBe('/sets/payments/configuration/revisions');
     expect(await screen.findByRole('table', { name: 'Revisions, newest first' })).toBeInTheDocument();
@@ -40,7 +43,7 @@ describe('Configuration tabs', () => {
   });
 
   it('keeps every tab pointing at a panel that exists after the tab changes', async () => {
-    const { user } = renderManaged('/sets/payments/configuration', fakeManagedApi({}, 'publisher'));
+    const { user } = renderManaged('/sets/payments/configuration', fakeManagedApi({ ...exampleDraftReads }, 'publisher'));
     await screen.findByRole('tab', { name: 'Review & publish', selected: true });
     await user.click(screen.getByRole('tab', { name: 'Revisions' }));
     const tab = await screen.findByRole('tab', { name: 'Revisions', selected: true });
@@ -59,12 +62,12 @@ describe('Configuration tabs', () => {
     expect(screen.getAllByText('Requires publisher role. Your role on this set: viewer.').length).toBeGreaterThan(0);
   });
 
-  it('makes no call to the control plane for the Review tab', async () => {
-    const api = fakeManagedApi({}, 'publisher');
+  it('reads the draft for the Review tab, and no list of revisions', async () => {
+    const api = fakeManagedApi({ ...exampleDraftReads }, 'publisher');
     renderManaged('/sets/payments/configuration/review', api);
     await screen.findByRole('tab', { name: 'Review & publish', selected: true });
+    await waitFor(() => expect(api.getDraft).toHaveBeenCalled());
     expect(api.listRevisions).not.toHaveBeenCalled();
-    expect(api.getRevision).not.toHaveBeenCalled();
   });
 });
 
@@ -87,7 +90,7 @@ describe('Revisions tab', () => {
     expect(within(rows[2]!).queryByText('(Current)', { exact: false })).toBeNull();
     expect(within(rows[2]!).getByText('No limit')).toBeInTheDocument();
     expect(within(rows[2]!).getByRole('link', { name: 'Open revision 4' })).toHaveAttribute('href', '/sets/payments/configuration/revisions/4');
-    expect(api.listRevisions).toHaveBeenCalledWith(expect.any(String), { before: undefined, limit: 50 });
+    expect(api.listRevisions).toHaveBeenCalledWith(expect.any(String), { before: undefined, limit: 50 }, { signal: expect.any(AbortSignal) });
   });
 
   describe('the Current mark needs the generation and the content hash to agree with what the control plane says is desired', () => {
@@ -125,7 +128,14 @@ describe('Revisions tab', () => {
       cleanup();
       expect(await current({ listNodes: async () => Promise.reject(new ApiError(502, 'control_plane_unreachable', 'x', {})) })).toHaveLength(0);
       cleanup();
-      expect(await current({ ...nodesWith(), getSet: async () => Promise.reject(new ApiError(502, 'control_plane_unreachable', 'x', {})) })).toHaveLength(0);
+      // The first read of the set is the draft boundary's, which must succeed for the page to open at all.
+      let reads = 0;
+      const getSet = async () => {
+        reads += 1;
+        if (reads > 1) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
+        return setSummary();
+      };
+      expect(await current({ ...nodesWith(), getSet })).toHaveLength(0);
     });
 
     it('does not mark a revision when the list shows a newer one than the current read knows about', async () => {
@@ -145,7 +155,7 @@ describe('Revisions tab', () => {
       await waitFor(() => expect(screen.getAllByText('(Current)', { exact: false })).toHaveLength(1));
       failing = true;
       await user.click(screen.getByRole('button', { name: 'Refresh' }));
-      await waitFor(() => expect(api.getSet).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(api.getSet).toHaveBeenCalledTimes(3));
       await act(async () => void (await new Promise((resolve) => setTimeout(resolve, 30))));
       expect(screen.queryByText('(Current)', { exact: false })).toBeNull();
       failing = false;
@@ -164,7 +174,8 @@ describe('Revisions tab', () => {
     renderManaged('/sets/payments/configuration/revisions', api);
     await screen.findByRole('table');
     await waitFor(() => expect(api.listNodes).toHaveBeenCalled());
-    expect(api.getSet.mock.calls.map(flag)).toEqual([false]);
+    // The first read of the set is the draft boundary's.
+    expect(api.getSet.mock.calls.map(flag)).toEqual([false, false]);
     // One node is enough: only the `desired` field of the answer is used.
     expect(api.listNodes.mock.calls[0]![1]).toEqual({ limit: 1 });
     expect(api.listNodes.mock.calls.map(flag)).toEqual([false]);
@@ -356,13 +367,14 @@ describe('Revision viewer', () => {
     renderManaged('/sets/payments/configuration/revisions/5', fakeManagedApi({ getRevision: async (_i, g) => ({ ...revision(g), document: 'nope' }) }));
     expect(await screen.findByText('The document of this revision could not be read.')).toBeInTheDocument();
     cleanup();
-    renderManaged('/sets/payments/configuration/revisions/99', fakeManagedApi({ getRevision: async () => Promise.reject(new ApiError(404, 'revision_not_found', 'x', {})) }));
+    renderManaged('/sets/payments/configuration/revisions/99', fakeManagedApi({ getRevision: async (_i, g) => (g === 99 ? Promise.reject(new ApiError(404, 'revision_not_found', 'x', {})) : { ...revision(g), document: { version: 1 } }) }));
     expect(await screen.findByRole('alert')).toHaveTextContent('That revision does not exist.');
     cleanup();
     const malformed = fakeManagedApi();
     renderManaged('/sets/payments/configuration/revisions/0x', malformed);
     expect(await screen.findByRole('alert')).toHaveTextContent('That revision does not exist.');
-    expect(malformed.getRevision).not.toHaveBeenCalled();
+    // Only the draft boundary's read of the current revision.
+    expect(malformed.getRevision.mock.calls.map((c) => c[1])).toEqual([5]);
   });
 
   it('treats a document whose lists hold something other than objects as unreadable instead of crashing', async () => {
@@ -380,8 +392,10 @@ describe('Revision viewer', () => {
   });
 
   it('says so when the current revision cannot be read for the comparison, and still shows the revision', async () => {
+    // The first read of generation 5 is the draft boundary's, which must succeed for the page to open at all.
+    let reads = 0;
     const getRevision: ManagedApi['getRevision'] = async (_id, generation) => {
-      if (generation === 5) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
+      if (generation === 5 && (reads += 1) > 1) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
       return { ...revision(generation), document: doc([{ id: 'r1' }]) };
     };
     renderManaged('/sets/payments/configuration/revisions/4', api({ getRevision }));
@@ -432,11 +446,13 @@ describe('Revision viewer', () => {
     const mock = api();
     const { router } = renderManaged('/sets/payments/configuration/revisions/4', mock);
     await screen.findByText('Routes: 1');
+    // The first read of generation 5 and of the set is the draft boundary's.
     expect(mock.getRevision.mock.calls.map((c) => [c[1], flag(c)])).toEqual([
+      [5, false],
       [4, false],
       [5, false],
     ]);
-    expect(mock.getSet.mock.calls.map(flag)).toEqual([false]);
+    expect(mock.getSet.mock.calls.map(flag)).toEqual([false, false]);
     expect(mock.listNodes.mock.calls.map(flag)).toEqual([false]);
     // The user picks another revision: a read of their own, with no poll mark, whatever the previous key was.
     await router.navigate('/configuration/revisions/3');
@@ -466,7 +482,8 @@ describe('Revision viewer', () => {
     const mock = api({
       getRevision: async (_i, g) => {
         calls += 1;
-        if (calls === 1) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
+        // The first read is the draft boundary's: a viewer who cannot have it keeps the shell, and the page asks for its own revision.
+        if (calls === 2) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
         return { ...revision(g), document: doc([{ id: 'r1' }]) };
       },
     });
@@ -485,8 +502,10 @@ describe('Revision viewer', () => {
 
   it('offers Try again when the current revision cannot be read, as the user\'s own read, and then compares', async () => {
     let failing = true;
+    // The first read of generation 5 is the draft boundary's, which must succeed for the page to open at all.
+    let reads = 0;
     const getRevision: ManagedApi['getRevision'] = async (_id, generation) => {
-      if (generation === 5 && failing) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
+      if (generation === 5 && (reads += 1) > 1 && failing) throw new ApiError(502, 'control_plane_unreachable', 'x', {});
       return { ...revision(generation), document: doc([{ id: 'r1' }]) };
     };
     const mock = api({ getRevision });
@@ -502,10 +521,42 @@ describe('Revision viewer', () => {
     const mock = fakeManagedApi();
     renderManaged('/sets/payments/configuration/revisions/9007199254740993', mock);
     expect(await screen.findByRole('alert')).toHaveTextContent('That revision does not exist.');
-    expect(mock.getRevision).not.toHaveBeenCalled();
+    // Only the draft boundary's read of the current revision.
+    expect(mock.getRevision.mock.calls.map((c) => c[1])).toEqual([5]);
     cleanup();
     const ok = fakeManagedApi();
     renderManaged('/sets/payments/configuration/revisions/999999999999999', ok);
     await waitFor(() => expect(ok.getRevision).toHaveBeenCalledWith(expect.any(String), 999999999999999, expect.anything()));
+  });
+});
+
+describe('Rolling back, per role', () => {
+  const listed = { listRevisions: async () => ({ items: [revision(5), revision(4)], next_before: null }) };
+
+  it.each(['viewer', 'editor', 'publisher'] as const)('a %s sees "Roll back to this revision" on a revision page, disabled, with the requires-admin reason', async (role) => {
+    renderManaged('/sets/payments/configuration/revisions/4', fakeManagedApi({}, role));
+    const button = await screen.findByRole('button', { name: opsStrings.rollback.button });
+    expect(button).toHaveAttribute('aria-disabled', 'true');
+    expect(button).toHaveAccessibleDescription(managedStrings.roles.requires('admin', role));
+  });
+
+  it('an administrator sees it enabled on a revision page', async () => {
+    renderManaged('/sets/payments/configuration/revisions/4', fakeManagedApi({}, 'admin'));
+    const button = await screen.findByRole('button', { name: opsStrings.rollback.buttonOf('4') });
+    expect(button).not.toHaveAttribute('aria-disabled');
+  });
+
+  it('an administrator gets a button on every row of the revision list, and no sentence that says only an administrator can', async () => {
+    renderManaged('/sets/payments/configuration/revisions', fakeManagedApi(listed, 'admin'));
+    expect(await screen.findByRole('button', { name: opsStrings.rollback.buttonOf('5') })).toBeEnabled();
+    expect(screen.getByRole('button', { name: opsStrings.rollback.buttonOf('4') })).toBeEnabled();
+    expect(screen.queryByText(opsStrings.rollback.noRole)).toBeNull();
+  });
+
+  it.each(['viewer', 'publisher'] as const)('a %s gets no button in the revision list and is told who can roll back', async (role) => {
+    renderManaged('/sets/payments/configuration/revisions', fakeManagedApi(listed, role));
+    await screen.findByRole('table', { name: 'Revisions, newest first' });
+    expect(screen.queryByRole('button', { name: /Roll back/ })).toBeNull();
+    expect(screen.getByText(opsStrings.rollback.noRole)).toBeVisible();
   });
 });

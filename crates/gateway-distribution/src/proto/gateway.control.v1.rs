@@ -78,9 +78,10 @@ pub struct Snapshot {
     pub runtime_config_json: ::prost::alloc::vec::Vec<u8>,
     #[prost(string, repeated, tag = "5")]
     pub required_capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Unused until E2 (control-plane secret bundles). Nodes NACK a non-empty
-    /// list with SECRETS_UNSUPPORTED. Listener and upstream TLS material is
-    /// operator-mounted files named in the payload.
+    /// Secret material for this revision, sent only to nodes that list the
+    /// capability secret_bundle and only the secrets the payload references.
+    /// Nodes without the capability NACK a non-empty list with
+    /// SECRETS_UNSUPPORTED. Never log, cache or format a value.
     #[prost(message, repeated, tag = "6")]
     pub secrets: ::prost::alloc::vec::Vec<SecretMaterial>,
     /// Staleness limit of this revision, stored with it at publish time and
@@ -92,9 +93,18 @@ pub struct Snapshot {
     pub max_stale_seconds: u64,
     #[prost(string, tag = "8")]
     pub minimum_runtime_version: ::prost::alloc::string::String,
+    /// SHA-256 over the lines "<secret_id> <version> <sha256 hex>\n" of the
+    /// bundle, sorted by secret_id. Empty if and only if `secrets` is empty.
+    /// Binds the bundle to the snapshot: a node recomputes it from `secrets`.
+    #[prost(bytes = "vec", tag = "9")]
+    pub secrets_sha256: ::prost::alloc::vec::Vec<u8>,
 }
-/// Reserved for E2; never sent before it.
+/// One secret of a bundle. The value is sensitive: the generated Debug is
+/// skipped on purpose and replaced by a redacting one (gateway-distribution).
+/// `sha256` is the SHA-256 of `value`; ids and versions are never reused for
+/// other content.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct SecretMaterial {
     #[prost(string, tag = "1")]
     pub secret_id: ::prost::alloc::string::String,
@@ -102,7 +112,7 @@ pub struct SecretMaterial {
     pub version: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub media_type: ::prost::alloc::string::String,
-    /// Sensitive. In-memory by default; never log or put in plaintext snapshots.
+    /// Sensitive. In memory only on the node; never logged, never on disk.
     #[prost(bytes = "vec", tag = "4")]
     pub value: ::prost::alloc::vec::Vec<u8>,
     /// Runtime payload references this digest/version; verify before activation.

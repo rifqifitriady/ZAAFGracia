@@ -22,15 +22,16 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from gateway_control import nodes, publish, rbac, rollouts, set_policy, validate
+from gateway_control import nodes, publish, rbac, rollouts, secret_api, set_policy, validate
 from gateway_control.audit import AuditEntry, audited, write
 from gateway_control.auth import KeyCache, TokenVerifier
 from gateway_control.logs import log
 from gateway_control.problems import BIGINT_MAX, CLEAN_TEXT_PATTERN, MAX_BODY_BYTES, Problem, install_problem_handlers, problem_response, read_json
 from gateway_control.publish import revision_json
 from gateway_control.rbac import Caller, SetAccess, current_caller, forbidden, meets, set_access
+from gateway_control.secret_keys import FileKeyWrap
 from gateway_control.services import Services, get_services
-from gateway_control.settings import SET_NAME_RE, Settings
+from gateway_control.settings import SET_NAME_RE, Settings, load_keks
 from gateway_control.store import audit as audit_store
 from gateway_control.store import revisions as revisions_store
 from gateway_control.store import sets as sets_store
@@ -114,6 +115,8 @@ def create_app(
         verifier=TokenVerifier(settings.oidc, keys),
         validator=Validator(runner or GatewaydRunner(settings.gatewayd)),
     )
+    if settings.secrets is not None:
+        services.key_wrap = FileKeyWrap(load_keks(settings.secrets), settings.secrets.active)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -138,6 +141,7 @@ def create_app(
     app.include_router(nodes.router)
     app.include_router(set_policy.router)
     app.include_router(rollouts.router)
+    app.include_router(secret_api.router)
     return app
 
 

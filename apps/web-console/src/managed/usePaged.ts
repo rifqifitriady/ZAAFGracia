@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Aborted, type ReadOptions } from './ManagedApi';
 import type { Page } from './types';
 
 interface State<T> {
@@ -38,10 +39,11 @@ const empty = <T,>(key: string): State<T> => ({ key, items: [], next: null, erro
  * `idOf` removes a row that two overlapping pages both carry. A page that brings the cursor it was asked
  * for (or a larger one) ends the list: a server that repeats itself cannot keep "Load more" alive.
  *
- * Every read here is the user's own (opening the page, Load more, Refresh): `load` is called with the cursor
- * only, and the caller sends no poll mark.
+ * Every read here is the user's own (opening the page, Load more, Refresh): `load` is called with the cursor and
+ * `{ signal }`, and the caller passes that signal on and sends no poll mark. The signal is aborted when the
+ * subject changes, on Refresh and at unmount; a read that ends as `Aborted` is not an error.
  */
-export function usePaged<T>(load: (before: number | undefined) => Promise<Page<T>>, key: string, idOf: (item: T) => string | number, cursorOf?: (page: Page<T>) => number | null): Paged<T> {
+export function usePaged<T>(load: (before: number | undefined, read: Required<Pick<ReadOptions, 'signal'>>) => Promise<Page<T>>, key: string, idOf: (item: T) => string | number, cursorOf?: (page: Page<T>) => number | null): Paged<T> {
   const [state, setState] = useState<State<T>>(() => empty<T>(''));
   const [tick, setTick] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -55,6 +57,7 @@ export function usePaged<T>(load: (before: number | undefined) => Promise<Page<T
   const moreOut = useRef(false);
   // A first-page read is out: the cursor still belongs to the list that is being replaced, so "Load more" waits.
   const refreshing = useRef(false);
+  const controller = useRef<AbortController | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -63,7 +66,10 @@ export function usePaged<T>(load: (before: number | undefined) => Promise<Page<T
     moreOut.current = false;
     setLoadingMore(false);
     refreshing.current = true;
-    latest.current.load(undefined).then(
+    controller.current?.abort();
+    const mineController = new AbortController();
+    controller.current = mineController;
+    latest.current.load(undefined, { signal: mineController.signal }).then(
       (page) => {
         if (alive) refreshing.current = false;
         if (alive) setState({ key, items: page.items, next: latest.current.nextOf(page), error: null, moreError: null, updatedAt: Date.now() });
@@ -76,6 +82,7 @@ export function usePaged<T>(load: (before: number | undefined) => Promise<Page<T
     );
     return () => {
       alive = false;
+      mineController.abort();
     };
   }, [key, tick]);
 
@@ -86,7 +93,7 @@ export function usePaged<T>(load: (before: number | undefined) => Promise<Page<T
     moreOut.current = true;
     setLoadingMore(true);
     try {
-      const page = await latest.current.load(cursor);
+      const page = await latest.current.load(cursor, { signal: controller.current?.signal ?? new AbortController().signal });
       if (epoch.current !== mine) return;
       const { idOf: id, nextOf } = latest.current;
       setState((s) => {
@@ -96,6 +103,7 @@ export function usePaged<T>(load: (before: number | undefined) => Promise<Page<T
         return { ...s, items: [...s.items, ...page.items.filter((item) => !seen.has(id(item)))], next: next !== null && next >= cursor ? null : next, moreError: null };
       });
     } catch (error) {
+      if (error instanceof Aborted) return;
       if (epoch.current === mine) setState((s) => (s.key === key ? { ...s, moreError: error } : s));
     } finally {
       // Only the newest list's "Load more" settles the flags: an older one must not free a newer one.

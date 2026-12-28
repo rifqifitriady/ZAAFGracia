@@ -104,4 +104,21 @@ describe('guardManaged', () => {
     expect(h.onSessionEnded).not.toHaveBeenCalled();
     expect(h.onForbidden).not.toHaveBeenCalled();
   });
+
+  it('guards the write calls the same way: a 401 ends the session, a 403 refetches the roles, arguments pass through', async () => {
+    const h = hooks();
+    const base = fakeManagedApi({
+      putDraft: async () => Promise.reject(new ApiError(401, 'session_expired', 'x', {})),
+      publish: async () => Promise.reject(new ApiError(403, 'forbidden', 'x', {})),
+    });
+    const api = guardManaged(base, h);
+    await expect(api.putDraft('csrf', 's', { a: 1 }, 2)).rejects.toMatchObject({ status: 401 });
+    expect(h.onSessionEnded).toHaveBeenCalledTimes(1);
+    expect(base.putDraft).toHaveBeenCalledWith('csrf', 's', { a: 1 }, 2);
+    await expect(api.publish('csrf', 's', { draftVersion: 1, generation: 2 })).rejects.toMatchObject({ status: 403 });
+    expect(h.onForbidden).toHaveBeenLastCalledWith({ poll: false });
+    expect((await api.getDraft('s', { poll: true })).version).toBe(3);
+    expect((await api.validateDraft('csrf', 's')).valid).toBe(true);
+    expect((await api.createSet('csrf', 'x')).name).toBe('x');
+  });
 });

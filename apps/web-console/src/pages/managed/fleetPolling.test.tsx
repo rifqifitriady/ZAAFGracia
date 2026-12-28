@@ -82,7 +82,7 @@ describe('Deployment sets: polling', () => {
     let generation = 5;
     const api = fakeManagedApi({
       listSets: async () => ({ items: [setSummary({ generation })] }),
-      listNodes: async () => nodesResponse([node('a'), node('b')], { desired: { set_id: SET_ID, epoch: 1, generation, content_sha256: SHA } }),
+      listNodes: async () => nodesResponse([node('a'), node('b')], { desired: { set_id: SET_ID, epoch: 1, generation, content_sha256: SHA }, rollout: { id: 'r1', state: 'promoted', mode: 'canary', target_generation: generation, baseline_generation: generation - 1 } }),
       listRollouts: async () => ({ items: [rolloutSummary({ target_generation: generation })], next_before: null }),
     });
     renderManaged('/', api);
@@ -254,7 +254,7 @@ describe('Set overview: polling', () => {
     let generation = 5;
     const api = fakeManagedApi({
       getSet: async () => setSummary({ generation }),
-      listNodes: async () => nodesResponse([node('a'), node('b')], { desired: { set_id: SET_ID, epoch: 1, generation, content_sha256: SHA } }),
+      listNodes: async () => nodesResponse([node('a'), node('b')], { desired: { set_id: SET_ID, epoch: 1, generation, content_sha256: SHA }, rollout: { id: 'r1', state: 'promoted', mode: 'canary', target_generation: generation, baseline_generation: generation - 1 } }),
       listRollouts: async () => ({ items: [rolloutSummary({ target_generation: generation })], next_before: null }),
     });
     renderManaged('/sets/payments/', api);
@@ -281,10 +281,11 @@ describe('Set overview: polling', () => {
     renderManaged('/sets/payments/', api);
     await tick(0);
     const flag = (call: unknown[]) => (call[call.length - 1] as { poll?: boolean } | undefined)?.poll === true;
-    expect(api.getSet.mock.calls.map(flag)).toEqual([false]);
+    // The first read of the set is the draft boundary's, the second the page's own.
+    expect(api.getSet.mock.calls.map(flag)).toEqual([false, false]);
     expect(api.listNodes.mock.calls.map(flag)).toEqual([false]);
     await tick(FLEET_POLL_MS);
-    expect(api.getSet.mock.calls.map(flag)).toEqual([false, true]);
+    expect(api.getSet.mock.calls.map(flag)).toEqual([false, false, true]);
     expect(api.listNodes.mock.calls.map(flag)).toEqual([false, true]);
   });
 

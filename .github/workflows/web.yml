@@ -6,6 +6,7 @@ on:
     paths:
       - 'apps/web-console/**'
       - 'contracts/config/**'
+      - 'contracts/diff/**'
       - 'examples/standalone/**'
       - 'docs/ui/DESIGN_SYSTEM.md'
       - '.github/workflows/web.yml'
@@ -13,6 +14,7 @@ on:
     paths:
       - 'apps/web-console/**'
       - 'contracts/config/**'
+      - 'contracts/diff/**'
       - 'examples/standalone/**'
       - 'docs/ui/DESIGN_SYSTEM.md'
       - '.github/workflows/web.yml'
@@ -45,9 +47,11 @@ jobs:
           cache-dependency-path: apps/web-console/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:types
+      - run: pnpm check:validator
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm test
+      - run: pnpm build
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test:e2e
         env:

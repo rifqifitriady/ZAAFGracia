@@ -11,6 +11,7 @@ import { cleanShort, UntrustedText } from '../../managed/untrusted';
 import card from '../../ui/Card.module.css';
 import view from '../../ui/DataView.module.css';
 import { PageHeader } from '../../ui/PageHeader';
+import { DraftCounts } from './DraftCounts';
 import { localTime } from './format';
 import { roleName } from './roleLabel';
 import { Time } from './Time';
@@ -56,6 +57,7 @@ export function SetOverviewPage() {
         )}
         <UpdatedAgo at={updatedAt} />
       </section>
+      <DraftCounts />
       <section className={card.card} aria-label={t.facts}>
         <dl className={view.facts}>
           <div>

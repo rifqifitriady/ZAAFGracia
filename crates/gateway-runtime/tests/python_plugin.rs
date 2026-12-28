@@ -22,7 +22,7 @@ use gateway_runtime::PythonSet;
 use gateway_runtime::python_plugin::circuit::State;
 use gateway_runtime::python_plugin::client::{PythonPluginClient, VerifyError};
 use gateway_runtime::python_plugin::describe::Bound;
-use gateway_runtime::python_plugin::error::CallError;
+use gateway_runtime::python_plugin::error::{CallError, map_status};
 use gateway_runtime::python_plugin::output::Decision;
 use gateway_runtime::python_plugin::plugin_proto::plugin_service_client::PluginServiceClient;
 use gateway_runtime::python_plugin::plugin_proto::{DescribeRequest, ExecuteRequest, Phase};
@@ -262,14 +262,21 @@ async fn spike_the_grpc_timeout_reaches_the_server_and_expires() {
     request.set_timeout(Duration::from_millis(50));
     let started = Instant::now();
     let status = client.execute(request).await.unwrap_err();
-    // tonic enforces `grpc-timeout` itself and reports it as Cancelled with
-    // the message "Timeout expired" and a source holding `TimeoutExpired`
-    // (not DeadlineExceeded). `error::map_status` classifies this shape as a
-    // timeout before the transport check; a tonic upgrade that changes it
-    // fails here.
-    assert_eq!(status.code(), Code::Cancelled, "{status:?}");
-    assert_eq!(status.message(), "Timeout expired", "{status:?}");
-    assert!(chain_has::<TimeoutExpired>(&status), "{status:?}");
+    // Both sides hold the same 50 ms deadline, so either can end the call.
+    // Usually tonic's own timer fires first and reports Cancelled with the
+    // message "Timeout expired" and a source holding `TimeoutExpired`. On a
+    // busy runner the server's DeadlineExceeded reply can arrive first. Both
+    // shapes must be classified as a timeout; a tonic upgrade that changes
+    // the client-side shape fails here.
+    match status.code() {
+        Code::Cancelled => {
+            assert_eq!(status.message(), "Timeout expired", "{status:?}");
+            assert!(chain_has::<TimeoutExpired>(&status), "{status:?}");
+        }
+        Code::DeadlineExceeded => {}
+        other => panic!("expected a timeout, got {other:?}: {status:?}"),
+    }
+    assert_eq!(map_status(&status), CallError::TIMEOUT, "{status:?}");
     assert!(started.elapsed() < Duration::from_millis(400));
     let event = fake.wait("execute", 5);
     assert!(
