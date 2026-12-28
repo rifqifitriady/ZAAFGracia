@@ -1,0 +1,6 @@
+{
+  "cluster_id": "example",
+  "namespace": "gateway-system",
+  "watch_namespaces": ["gateway-system"],
+  "health": {"address": "0.0.0.0:8472"}
+}
