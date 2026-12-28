@@ -530,7 +530,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let open = listener.local_addr().unwrap();
         assert_eq!(probe(target(open, None, (200, 399))), Ok(()));
-        drop(listener);
-        assert_eq!(probe(target(open, None, (200, 399))), Err(Cause::Connect));
+        // Port 1 is outside the ephemeral range every test listener binds
+        // from, so no test running in parallel can be listening there.
+        // Dropping the listener above and probing its port again would let a
+        // parallel test take that port and accept the probe.
+        let refused: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert_eq!(
+            probe(target(refused, None, (200, 399))),
+            Err(Cause::Connect)
+        );
     }
 }
