@@ -9,6 +9,11 @@
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 python=${1:-"$here/../control-plane/.venv/bin/python"}
+# A relative interpreter path (`.venv/bin/python`) means relative to where the caller stands.
+case $python in
+  /*) ;;
+  */*) python=$(pwd)/$python ;;
+esac
 cd "$here"
 "$python" -m grpc_tools.protoc \
   -Igateway_distributor/proto=../../contracts/proto \

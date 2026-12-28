@@ -31,7 +31,8 @@ def test_the_generated_code_round_trips_a_snapshot() -> None:
 # number, name or type change fails here until this constant is updated on purpose. The file name is
 # part of the serialized descriptor, so K1a's move of the generated code from `gateway_control.proto`
 # to `gateway_distributor.proto` changed this value and nothing on the wire: the core's
-# `tests/test_proto.py` proves the schema equal to the former value (`a4891b61...`).
+# `tests/test_proto.py` proves the schema equal to the former value (`a4891b61...`). Update this
+# constant together with `WIRE_SHA256` in `python/distributor-core/tests/test_proto.py`.
 DESCRIPTOR_SHA256 = "03f290f19e957874b6875831655ed742b96fd6bfa53c4a8e8eeeeaee29f7d4c9"
 
 
