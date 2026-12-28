@@ -16,7 +16,8 @@ from conftest import add_rollout, execute, insert_set, publish_document, registe
 from pki import TestCa
 
 from gateway_control import secret_refs
-from gateway_control.distributor import capabilities, identity, outbox_consumer, plan_cache
+from gateway_control.distributor import capabilities, outbox_consumer, plan_cache
+from gateway_distributor import identity
 from gateway_control.distributor.outbox_consumer import OutboxConsumer
 from gateway_control.distributor.plan_cache import SetPlan, SetSnapshot
 from gateway_control.store import outbox as outbox_store

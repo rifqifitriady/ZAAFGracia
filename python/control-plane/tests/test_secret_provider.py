@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from pki import TestCa
 
 from gateway_control.distributor import server as server_module
-from gateway_control.distributor.identity import REQUIRED_TLS_VERSION, peer_identity
+from gateway_distributor.identity import REQUIRED_TLS_VERSION, peer_identity
 from gateway_control.distributor.plan_cache import SecretOpenError, SetSnapshot
 from gateway_control.secret_digest import secrets_sha256
 from gateway_control.secret_keys import FileKeyWrap, value_aad

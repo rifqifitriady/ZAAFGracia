@@ -24,8 +24,8 @@ import grpc
 from gateway_control import plan
 from gateway_control.distributor import sessions
 from gateway_control.distributor import status as status_writes
-from gateway_control.distributor.health import start as start_health
-from gateway_control.distributor.identity import REQUIRED_TLS_VERSION, IdentityInvalid, PeerIdentity, peer_identity
+from gateway_distributor.health import start as start_health
+from gateway_distributor.identity import REQUIRED_TLS_VERSION, IdentityInvalid, PeerIdentity, peer_identity
 from gateway_control.distributor.outbox_consumer import OutboxConsumer
 from gateway_control.distributor.plan_cache import SecretOpenError, SetPlan, SetSnapshot
 from gateway_control.distributor.rollout_monitor import RolloutMonitor, utc_now

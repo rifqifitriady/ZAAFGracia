@@ -27,7 +27,7 @@ import grpc
 
 from gateway_control import plan
 from gateway_control.distributor import PAYLOAD_FORMAT
-from gateway_control.distributor.identity import PeerIdentity
+from gateway_distributor.identity import PeerIdentity
 from gateway_control.distributor.plan_cache import SetPlan, SetSnapshot
 from gateway_control.problems import storable_text
 from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb

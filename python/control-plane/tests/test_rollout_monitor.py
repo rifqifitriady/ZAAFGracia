@@ -19,7 +19,7 @@ from conftest import RunningDistributor, execute, insert_set, publish_document, 
 from fake_node import GATEWAYD_CAPABILITIES, FakeNode, apply_result, hello
 
 from gateway_control.distributor import outbox_consumer, rollout_monitor
-from gateway_control.distributor.identity import PeerIdentity
+from gateway_distributor.identity import PeerIdentity
 from gateway_control.distributor.plan_cache import SetPlan, SetSnapshot, load_plan
 from gateway_control.distributor.rollout_monitor import RolloutMonitor
 from gateway_control.distributor.sessions import Session, SessionRegistry
