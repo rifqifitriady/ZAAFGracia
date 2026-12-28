@@ -460,16 +460,27 @@ def test_a_hanging_endpoint_is_marked_unhealthy_without_delaying_other_probes(st
 
 
 def test_at_most_64_probes_run_at_once(start_gateway, echo, port):
+    """Counts the connections held open before any probe can time out. The hanging server notices a
+    close only when it reads it, so once a timed-out probe frees its slot and another connects, the
+    server can count both for a moment; no slot is freed inside the window observed here."""
     hang = HangServer()
     try:
-        probe = {"interval_ms": 5000, "timeout_ms": 5000, "unhealthy_threshold": 1, "path": "/healthz"}
+        # The longest interval the config allows; a timeout cannot exceed it. Every endpoint probes
+        # for the first time at a random moment within the interval, and a probe holds its slot for
+        # the whole timeout, so nothing is released before one interval has passed.
+        interval = 30.0
+        probe = {"interval_ms": 30_000, "timeout_ms": 30_000, "unhealthy_threshold": 1, "path": "/healthz"}
         many = [with_health(backend(f"b{i}", hang.address), active=probe) for i in range(100)]
+        # Taken before the gateway starts: a lower bound of the time that has passed since the first probe.
+        before_start = time.monotonic()
         gw = start_gateway(make_config(port, [backend("good", echo().address), *many]))
-        # The first probes start within 5 s and each holds its slot for 5 s, so the bound is
-        # reached in the first round; a second round follows.
-        assert wait_for(lambda: hang.max_open >= 64, timeout=30)
-        time.sleep(6)
-        assert hang.max_open == 64, hang.max_open
+        # By 0.85 intervals about 85 of the 100 endpoints have asked for a probe, so the bound is what
+        # keeps the rest waiting.
+        assert wait_for(lambda: hang.max_open >= 64, timeout=0.8 * interval)
+        time.sleep(max(0.0, before_start + 0.85 * interval - time.monotonic()))
+        observed = hang.max_open
+        assert time.monotonic() < before_start + interval, "the observation came after a probe could have timed out"
+        assert observed == 64, observed
         # The gateway keeps serving while every probe slot is taken.
         with httpx.Client(timeout=10) as client:
             assert get(client, gw, "/api/x").status_code == 200
