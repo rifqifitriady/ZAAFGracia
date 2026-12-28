@@ -78,6 +78,43 @@ def test_only_an_admin_may_touch_secrets(
         assert secret_client.get(f"/api/v1/deployment-sets/{set_id}/secrets", headers=headers).status_code == 403
 
 
+SECRET_ROUTES = [
+    ("secret.list", "GET", "", None),
+    ("secret.create", "POST", "", {"id": "other-key", "kind": "client_secret", "media_type": "application/octet-stream", "value": "z" * 16}),
+    ("secret.version", "POST", "/edge-key/versions", {"media_type": "application/x-pem-file", "value": "ignored"}),
+    ("secret.retire", "POST", "/edge-key/versions/1/retire", None),
+    ("secret.revoke", "POST", "/edge-key/versions/2/revoke", None),
+    ("secret.delete", "DELETE", "/edge-key", None),
+]
+
+
+@pytest.mark.parametrize("group", ["gc-viewers", "gc-editors", "gc-publishers"])
+@pytest.mark.parametrize(("action", "method", "path", "body"), SECRET_ROUTES, ids=[route[0] for route in SECRET_ROUTES])
+def test_every_secret_route_needs_admin_and_a_refusal_changes_nothing(
+    secret_client: TestClient, token_for: Callable[..., dict[str, str]], pems: dict[str, str], database: str,
+    group: str, action: str, method: str, path: str, body: dict[str, Any] | None,
+) -> None:
+    headers = admin(token_for)
+    set_id = create_set(secret_client, headers)
+    base = f"/api/v1/deployment-sets/{set_id}/secrets"
+    create(secret_client, headers, set_id, value=pems["private_key"])
+    added = secret_client.post(f"{base}/edge-key/versions", json={"media_type": "application/x-pem-file", "value": pems["private_key"]}, headers=headers)
+    assert added.status_code == 201, added.text
+    state = "SELECT secret_id, version, retired_at, revoked_at, revoked_by FROM secret_versions WHERE set_id = %s ORDER BY secret_id, version"
+    before = rows(database, state, (set_id,))
+    secrets_before = rows(database, "SELECT secret_id FROM secrets WHERE set_id = %s ORDER BY secret_id", (set_id,))
+    audit_before = rows(database, "SELECT count(*) FROM audit_log WHERE action = %s", (action,))[0][0]
+
+    response = secret_client.request(method, base + path, json=body, headers=token_for("bob", group))
+
+    assert response.status_code == 403, (action, response.text)
+    assert response.json()["code"] == "forbidden" and response.json()["required_role"] == "admin"
+    assert rows(database, state, (set_id,)) == before
+    assert rows(database, "SELECT secret_id FROM secrets WHERE set_id = %s ORDER BY secret_id", (set_id,)) == secrets_before
+    denied = rows(database, "SELECT result, actor FROM audit_log WHERE action = %s ORDER BY id", (action,))
+    assert denied[audit_before:] == [("denied", "bob")], (action, denied)
+
+
 def test_a_second_version_retire_and_revoke(
     secret_client: TestClient, token_for: Callable[..., dict[str, str]], pems: dict[str, str]
 ) -> None:
@@ -283,8 +320,23 @@ def test_a_certificate_holds_certificates_and_nothing_else(pems: dict[str, str])
         with pytest.raises(Problem) as caught:
             check_form("tls_certificate", bad.encode())
         assert caught.value.status == 422 and caught.value.code == "secret_invalid", bad[:20]
-    # A bundle of authorities may carry comments between its certificates; the strict rule is for `tls_certificate`.
-    check_form("ca_bundle", ("# the root\n" + cert).encode())
+
+
+def test_a_ca_bundle_holds_certificates_and_nothing_else(pems: dict[str, str]) -> None:
+    cert, key = pems["certificate"], pems["private_key"]
+    check_form("ca_bundle", cert.encode())
+    check_form("ca_bundle", (cert + "\n" + cert).encode())  # several authorities
+    check_form("ca_bundle", ("\n" + cert + "\n\n").encode())
+    unparsable = "-----BEGIN " + "CERTIFICATE-----\nAAAA\n-----END " + "CERTIFICATE-----\n"
+    other_label = "-----BEGIN " + "X509 CRL-----\nAAAA\n-----END " + "X509 CRL-----\n"
+    bad_values = [
+        cert + key, key + cert, key, other_label, cert + other_label, unparsable, cert + unparsable,
+        "junk\n" + cert, cert + "\njunk", cert + "\n# comment\n" + cert, "# the root\n" + cert, cert + "\x00 bytes", "",
+    ]
+    for bad in bad_values:
+        with pytest.raises(Problem) as caught:
+            check_form("ca_bundle", bad.encode())
+        assert caught.value.status == 422 and caught.value.code == "secret_invalid", bad[:20]
 
 
 def test_a_private_key_is_exactly_one_key_block_and_nothing_else(pems: dict[str, str]) -> None:
@@ -431,7 +483,7 @@ def test_a_value_of_endless_begin_lines_is_refused_quickly(pems: dict[str, str])
         ("-----BEGIN " + "A-----\n").encode() * (1_048_576 // 17),
         (pems["certificate"] + begin * (1_048_000 // len(begin))).encode(),
     ]
-    for kind in ("tls_certificate", "tls_private_key"):
+    for kind in ("tls_certificate", "tls_private_key", "ca_bundle"):
         for value in values:
             started = time.monotonic()
             with pytest.raises(Problem) as caught:
@@ -447,4 +499,6 @@ def test_many_small_blocks_are_checked_in_linear_time(pems: dict[str, str]) -> N
     started = time.monotonic()
     with pytest.raises(Problem):
         check_form("tls_certificate", (block * (1_048_576 // len(block))).encode())
+    with pytest.raises(Problem):
+        check_form("ca_bundle", (block * (1_048_576 // len(block))).encode())
     assert time.monotonic() - started < 2

@@ -90,9 +90,9 @@ def _pem_labels(value: bytes) -> tuple[list[bytes], bool]:
 
 
 def check_form(kind: str, value: bytes) -> None:
-    """The value has the form its kind promises. The error never repeats any part of it. A certificate
-    holds CERTIFICATE blocks and nothing else (a private key next to it would be sent to a node that
-    asked for a certificate); a private key is exactly one key block and nothing else."""
+    """The value has the form its kind promises. The error never repeats any part of it. A certificate and
+    a bundle of authorities hold CERTIFICATE blocks and nothing else (a private key next to them would be
+    stored and sent as public material); a private key is exactly one key block and nothing else."""
     invalid = Problem(422, "secret_invalid", "The value is not valid for this kind of secret.")
     try:
         if kind == "tls_private_key":
@@ -101,10 +101,9 @@ def check_form(kind: str, value: bytes) -> None:
                 raise invalid
             serialization.load_pem_private_key(value, password=None)
         elif kind in ("tls_certificate", "ca_bundle"):
-            if kind == "tls_certificate":
-                labels, extra = _pem_labels(value)
-                if extra or not labels or any(label != b"CERTIFICATE" for label in labels):
-                    raise invalid
+            labels, extra = _pem_labels(value)
+            if extra or not labels or any(label != b"CERTIFICATE" for label in labels):
+                raise invalid
             if not x509.load_pem_x509_certificates(value):
                 raise invalid
         elif kind == "client_secret" and len(value) < MIN_CLIENT_SECRET_BYTES:
