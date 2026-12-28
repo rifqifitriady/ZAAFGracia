@@ -188,11 +188,11 @@ fn path_prefix_obeys_segment_boundary() {
 
 **Consumes:** native schema dan helper validator Rust. **Produces:** Admin API draft/validate/publish contract dengan OIDC/RBAC dan transaksi revision/audit/outbox.
 
-- [ ] Tulis integration tests pada PostgreSQL nyata sementara: editor tidak bisa publish, concurrent publish memakai If-Match memberi satu sukses dan satu 412; konflik domain source ownership tetap 409.
-- [ ] Implementasikan `validate_draft(draft_id: str) -> ValidationResult` dan `publish_draft(draft_id: str, expected_generation: int, actor: Actor) -> Rollout` dengan validation content hash.
-- [ ] Validator helper memakai stdin/stdout JSON, ukuran payload dan deadline; jangan membentuk shell command dari isi config.
-- [ ] `python3 -m pytest python/control-plane/tests -q`; uji crash di sekitar commit/outbox.
-- [ ] Breakpoint `feat: add managed configuration API and revision store`.
+- [x] Tulis integration tests pada PostgreSQL nyata sementara: editor tidak bisa publish, concurrent publish memakai If-Match memberi satu sukses dan satu 412; konflik domain source ownership tetap 409. **Bukti:** `python/control-plane/tests/test_publication.py` (`test_an_editor_cannot_publish`, `test_racing_publishes_have_one_winner_and_no_gap`, `test_simultaneous_publishes_give_one_201`) dan `test_rbac.py`; test source ownership dipindah ke C2 menurut spec C1 §13 dan dijalankan di sana: `test_fencing.py::test_the_first_snapshot_is_applied_and_served` menegaskan 409 `MANAGED_MODE` untuk `POST /v1/reload` pada node managed.
+- [x] Implementasikan `validate_draft(draft_id: str) -> ValidationResult` dan `publish_draft(draft_id: str, expected_generation: int, actor: Actor) -> Rollout` dengan validation content hash. **Bukti:** diimplementasikan sebagai endpoint Admin API (satu draft per set, publish mengembalikan revisi; rollout menyusul di C3) di `python/control-plane/src/gateway_control/validate.py` dan `publish.py`, menurut spec C1 §13; diuji di `test_validate.py`, `test_publication.py` (validasi terikat pada isi dan versi `gatewayd`) dan `test_drafts.py`.
+- [x] Validator helper memakai stdin/stdout JSON, ukuran payload dan deadline; jangan membentuk shell command dari isi config. **Bukti:** `gatewayd check` dijalankan sebagai subproses tanpa shell dengan file sementara privat (bukan stdin, karena `check` hanya membaca `--config`; spec C1 §13), batas ukuran output, timeout, paling banyak empat pemeriksaan bersamaan dan pembersihan direktori sementara; `python/control-plane/tests/test_validate.py`.
+- [x] `python3 -m pytest python/control-plane/tests -q`; uji crash di sekitar commit/outbox. **Bukti:** workflow `control-plane` pada PostgreSQL 17; crash di sekitar commit: `test_publication.py::test_a_publish_whose_backend_dies_publishes_nothing`, `test_a_failure_before_commit_leaves_no_revision_outbox_row_or_notification` dan `test_counts_stay_equal_after_a_stress_run_with_crashes`; outbox: `test_outbox.py`.
+- [x] Breakpoint `feat: add managed configuration API and revision store`. **Bukti:** PR #18 (`Merge pull request #18: C1 control plane foundation`).
 
 ### C2 — mTLS snapshot distribution dan node enrollment
 
@@ -200,10 +200,10 @@ fn path_prefix_obeys_segment_boundary() {
 
 **Consumes:** control.proto, prepared snapshot V6 dan outbox C1. **Produces:** DP-initiated stream, enrollment, ACK/NACK dan convergence state.
 
-- [ ] Test unauthorized deployment set, invalid cert, wrong hash, replay generation, duplicate same revision dan same-generation-different-hash.
-- [ ] Implementasikan Hello → Snapshot → ApplyResult; validate scope dari certificate identity; ACK sesudah aktivasi.
-- [ ] Implementasikan reconnect/backoff, newest-full-snapshot delivery dan epoch fencing yang tidak dapat diubah sendiri oleh DP.
-- [ ] Jalankan E2E distribution+fencing dan uji mixed capability; breakpoint `feat: synchronize authenticated data-plane snapshots`.
+- [x] Test unauthorized deployment set, invalid cert, wrong hash, replay generation, duplicate same revision dan same-generation-different-hash. **Bukti:** `python/control-plane/tests/test_distributor.py` (`test_certificates_outside_the_ca_or_validity_fail_the_handshake`, `test_refusals_end_the_rpc_with_the_spec_status`, `test_a_revision_of_another_set_is_never_recorded_for_this_one`) dan `tests/integration/test_fencing.py` (`test_fencing_rules_against_the_active_revision`, `test_a_duplicate_is_acked_without_a_reload`, `test_envelope_failures_are_nacked`); aturan envelope dan fence juga diuji unit di `crates/gateway-distribution/src/{envelope,fence,client}.rs`.
+- [x] Implementasikan Hello → Snapshot → ApplyResult; validate scope dari certificate identity; ACK sesudah aktivasi. **Bukti:** `crates/gateway-distribution/src/client.rs`, `python/control-plane/src/gateway_control/distributor/`; `tests/integration/test_fencing.py::test_hello_then_the_first_snapshot_and_an_ack_only_once_serving`, `tests/integration/test_distribution.py::test_publish_reaches_three_nodes_within_two_seconds_and_traffic_switches` dan `test_a_node_moved_to_another_set_is_closed` di `test_distributor.py`.
+- [x] Implementasikan reconnect/backoff, newest-full-snapshot delivery dan epoch fencing yang tidak dapat diubah sendiri oleh DP. **Bukti:** `crates/gateway-distribution/src/{backoff,fence}.rs`; `tests/integration/test_distribution.py::test_a_lost_distributor_keeps_the_node_serving_and_it_catches_up_with_the_newest`, `tests/integration/test_fencing.py::test_a_fence_moves_every_connected_node_to_the_new_epoch` dan `test_distributor.py::test_one_snapshot_in_flight_and_only_the_newest_waiting_one_is_sent`.
+- [x] Jalankan E2E distribution+fencing dan uji mixed capability; breakpoint `feat: synchronize authenticated data-plane snapshots`. **Bukti:** `tests/integration/test_distribution.py` dan `test_fencing.py` (workflow `control-plane`), `test_distribution.py::test_mixed_capabilities`; PR #21 (`Merge pull request #21: C2 mTLS snapshot distribution`).
 
 ### C3 — rollout, outage, rollback dan secrets
 
