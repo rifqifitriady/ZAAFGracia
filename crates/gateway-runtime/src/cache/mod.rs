@@ -10,6 +10,7 @@
 pub(crate) mod admission;
 pub(crate) mod eligibility;
 pub(crate) mod key;
+pub(crate) mod route;
 pub(crate) mod store;
 
 /// Why a request did not use the cache. A closed set: it is the `cache_reason`

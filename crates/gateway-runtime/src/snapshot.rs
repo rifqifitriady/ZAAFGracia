@@ -12,6 +12,7 @@ use gateway_config::{
 };
 use gateway_policy::{PolicySet, StateReset};
 
+use crate::cache::route::{self as cache_route, RouteCache};
 use crate::health::{EndpointState, HealthReset, HealthTicket, ProbeTarget, UpstreamHealth};
 use crate::lifecycle::Drain;
 use crate::plugin_step::PluginSet;
@@ -47,6 +48,9 @@ pub struct Snapshot {
     /// Upstream health of every backend with `health` (E3); endpoint states
     /// are shared with other generations by key.
     health: UpstreamHealth,
+    /// The response cache state of every route, in route order (E4); `None`
+    /// for a route that binds no `response_cache` policy.
+    cache: Vec<Option<RouteCache>>,
     /// Set by the generation tracker when this generation must drain.
     drain: Arc<Drain>,
 }
@@ -82,7 +86,7 @@ impl Snapshot {
     /// `TLS_UNAVAILABLE`, `TLS_INVALID` or `ENDPOINT_UNRESOLVED`.
     pub fn prepare(config: CompiledConfig, generation: u64) -> Result<Self, Problem> {
         let policies = PolicySet::new(&bound_policies(&config));
-        Self::build(config, generation, policies, None).map(|(snapshot, _)| snapshot)
+        Self::build(config, generation, policies, None, None).map(|(snapshot, _)| snapshot)
     }
 
     /// Like `prepare`, carrying over the state of unchanged policies from
@@ -97,8 +101,13 @@ impl Snapshot {
     ) -> Result<(Self, Vec<StateReset>, Vec<HealthReset>), Problem> {
         let (policies, resets) =
             PolicySet::carry_over(&bound_policies(&config), Some(previous.policies()));
-        let (snapshot, health_resets) =
-            Self::build(config, generation, policies, Some(previous.health()))?;
+        let (snapshot, health_resets) = Self::build(
+            config,
+            generation,
+            policies,
+            Some(previous.health()),
+            Some(&previous.cache),
+        )?;
         Ok((snapshot, resets, health_resets))
     }
 
@@ -107,6 +116,7 @@ impl Snapshot {
         generation: u64,
         policies: PolicySet,
         previous_health: Option<&UpstreamHealth>,
+        previous_cache: Option<&[Option<RouteCache>]>,
     ) -> Result<(Self, Vec<HealthReset>), Problem> {
         let cas = backend_cas(&config.backends)?;
         let pool_keys = pool_keys(&config.backends, &cas);
@@ -147,6 +157,7 @@ impl Snapshot {
             .collect();
         let (health, health_resets) =
             UpstreamHealth::carry_over(&config, &addresses, &pool_keys, previous_health);
+        let cache = cache_route::prepare_routes(&config, previous_cache);
         Ok((
             Self {
                 generation,
@@ -160,6 +171,7 @@ impl Snapshot {
                 python: None,
                 policies,
                 health,
+                cache,
                 drain: Arc::new(Drain::default()),
             },
             health_resets,
@@ -202,6 +214,13 @@ impl Snapshot {
 
     pub fn health(&self) -> &UpstreamHealth {
         &self.health
+    }
+
+    /// The cache state of route `index`, when it binds a `response_cache` policy.
+    // The request path reads it once the cache is wired into it.
+    #[allow(dead_code)]
+    pub(crate) fn cache(&self, index: usize) -> Option<&RouteCache> {
+        self.cache.get(index).and_then(Option::as_ref)
     }
 
     /// The probe target of every endpoint with `active` health, its state
@@ -384,6 +403,7 @@ impl SnapshotStore {
     }
 
     pub fn new_shared(initial: Arc<Snapshot>) -> Self {
+        cache_route::publish(initial.config(), &initial.cache);
         Self {
             current: ArcSwap::new(initial),
             publish: Mutex::new(()),
@@ -409,6 +429,7 @@ impl SnapshotStore {
                 offered: next.generation,
             });
         }
+        cache_route::publish(next.config(), &next.cache);
         self.current.store(next);
         Ok(())
     }
