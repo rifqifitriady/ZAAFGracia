@@ -544,7 +544,7 @@ def sent(consumer: Consumer) -> list[tuple[int, int, bytes]]:
 def test_after_a_restore_the_restored_history_is_sent_and_a_fence_makes_it_win(
     database: str, make_consumer: Callable[..., Consumer]
 ) -> None:
-    """The reviewer's probe: the cache held generation 3, a restore lost generations 2 and 3, the
+    """The cache held generation 3, a restore lost generations 2 and 3, the
     operator published again and fenced. Every send must carry what `revisions` holds."""
     set_id = insert_set(database, "payments")
     for n in (1, 2, 3):
@@ -594,7 +594,7 @@ def test_a_restore_without_a_publish_is_reconciled_on_the_next_hello_and_pass(
 def test_a_pass_reports_each_replaced_or_dropped_set_once_with_its_final_snapshot(
     database: str, make_consumer: Callable[..., Consumer], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review N1: the streams cancel a pending retry from these reports, so they must carry what
+    """The streams cancel a pending retry from these reports, so they must carry what
     the database holds at the end of the pass, not a claim's read that a stream's lookup overtook."""
     set_id = insert_set(database, "payments")
     sid = UUID(set_id)
@@ -637,7 +637,7 @@ def test_a_pass_reports_each_replaced_or_dropped_set_once_with_its_final_snapsho
 def test_a_lookup_reads_the_document_only_when_the_cached_key_is_stale(
     database: str, make_consumer: Callable[..., Consumer], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review N2: a Hello for a cached set reads only the plan key and reuses the cached plan when it
+    """A Hello for a cached set reads only the plan key and reuses the cached plan when it
     matches, so a reconnect storm does not read and hash every document again.
     A changed key (a publish the pass has not seen, a restore, a fence) still reads `revisions`."""
     set_id = insert_set(database, "payments")
@@ -778,7 +778,7 @@ def test_restore_losing_leaves_the_constraints_enforced(database: str) -> None:
     assert not any(consistency(database).values())
 
 
-# --- the plan: states, later registrations, both documents verified (review of Task 9) -----------
+# --- the plan: states, later registrations, both documents verified ---------------------------
 
 
 @pytest.mark.parametrize("state", ["canary", "blocked", "halted"])
@@ -874,7 +874,7 @@ class RacingConnection:
 def test_a_revision_removed_between_the_two_reads_of_a_plan_is_recoverable(
     database: str, make_consumer: Callable[..., Consumer], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Review 3: a restore committed between the head read and the revisions read is not an
+    """A restore committed between the head read and the revisions read is not an
     internal error; like a digest mismatch, it sends nothing now and the next pass or Hello retries."""
     set_id = insert_set(database, "payments")
     publish_document(database, set_id, doc(1))

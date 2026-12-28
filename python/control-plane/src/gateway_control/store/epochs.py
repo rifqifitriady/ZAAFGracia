@@ -1,7 +1,7 @@
 """`set_epochs` (C2 spec §6, §8): one epoch per deployment set, from 1, raised only by `fence`.
 
 A fence takes nodes' reported epochs into account (a restore can roll the epoch back), but a node
-is not trusted to choose the new epoch freely (review MF1, security M1): a reported epoch more than
+is not trusted to choose the new epoch freely: a reported epoch more than
 `MAX_EPOCH_JUMP` above the current one refuses the fence, and the epoch never passes `EPOCH_MAX`.
 Without these bounds one compromised node could report 2^63-2 and leave its set unable to fence
 for good: the epoch only increases, and the next fence would overflow `bigint`."""

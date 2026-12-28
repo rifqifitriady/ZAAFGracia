@@ -1,6 +1,6 @@
 """`node_status` writes (C2 spec §7.4): on accept, on send, on ApplyResult, on close, and one
 `last_seen_at` statement for every open stream every 30 s. C3 (§9): accept writes only while the
-node is still registered to the stream's set (review L1) and resets the compatibility (review N-6).
+node is still registered to the stream's set and resets the compatibility.
 
 `SEEN_FLUSH_SECONDS` is read at use time, so tests can shorten it.
 

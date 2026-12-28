@@ -59,7 +59,7 @@ def test_reported_revisions_parse_strictly() -> None:
     assert sessions.revision_of(good, mine) == (2, 3, b"x" * 32)
     nothing = (None, None, None)
     assert sessions.revision_of(pb.Revision(snapshot_id=f"{mine}/2/3", epoch="2", generation=3, payload_sha256=b"x"), mine) == nothing
-    # Only a revision of the node's own set counts (review MF1): another set's, or no set prefix.
+    # Only a revision of the node's own set counts: another set's, or no set prefix.
     for snapshot_id in (f"{other}/2/3", f"{mine}x/2/3", str(mine), "s/2/3", ""):
         assert sessions.revision_of(pb.Revision(snapshot_id=snapshot_id, epoch="2", generation=3, payload_sha256=b"x" * 32), mine) == nothing
 
@@ -515,7 +515,7 @@ def test_hello_ack_and_heartbeats_fill_the_status_row(
 def test_a_revision_of_another_set_is_never_recorded_for_this_one(
     start_distributor: Start, connect_node: Connect, database: str, payments: str
 ) -> None:
-    """Review MF1 / N-1: a node moved from `orders` to `payments` reports `orders`' revision until it
+    """A node moved from `orders` to `payments` reports `orders`' revision until it
     restarts. It must not raise `payments`' fence nor show as `payments`' active revision."""
     orders = insert_set(database, "orders")
     publish_document(database, payments, doc(1))
@@ -991,7 +991,7 @@ def test_a_restore_cancels_a_pending_retry_of_a_lost_revision(
     scheduled: list[tuple[str, float]],
     restore: str,
 ) -> None:
-    """Review N1: generation 3 is NACKed for a temporary reason, then a restore loses it. The pass
+    """Generation 3 is NACKed for a temporary reason, then a restore loses it. The pass
     that sees the restore cancels the retry: the database, not the stream, decides what is sent.
     `replaced`: the reconcile finds generation 2; `republished`: the claim installs a new
     generation 2; `dropped`: no revision is left."""
@@ -1027,7 +1027,7 @@ def test_a_restore_cancels_a_pending_retry_of_a_lost_revision(
     assert len(scheduled) == 1
 
 
-# --- stream liveness (owner decision OD2, security review M4) ------------------------------------
+# --- stream liveness (owner decision OD2) ---------------------------------------------------------
 
 
 class NodeProcess:
@@ -1149,7 +1149,7 @@ def test_the_stream_cap_counts_live_handlers_not_only_the_registry(
     assert connect_node(running, "edge-2").ended() == (grpc.StatusCode.RESOURCE_EXHAUSTED, "too_many_streams")
 
 
-# --- gRPC server limits (owner decisions OD2 and OD3, security review M2) ------------------------
+# --- gRPC server limits (owner decisions OD2 and OD3) ---------------------------------
 
 
 def test_the_server_gets_keepalive_handshake_connection_and_rpc_limits(
@@ -1250,7 +1250,7 @@ def test_the_rpc_cap_and_the_connection_age_apply(
     running.wait_open("edge-1")
 
 
-# --- C3: per-node desired revision (spec §4.5, §9) and the accept fixes (review L1, N-6) ----------
+# --- C3: per-node desired revision (spec §4.5, §9) and the accept fixes -------------------------
 
 
 def transition(database: str, set_id: str, generation: int, state: str) -> None:
@@ -1394,7 +1394,7 @@ def test_accept_writes_only_for_a_node_still_registered_to_the_set_and_resets_co
 def test_a_node_moved_to_another_set_between_lookup_and_accept_is_refused(
     start_distributor: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review L1: the registration is read before Hello; a move committed before the accept write
+    """The registration is read before Hello; a move committed before the accept write
     refuses the stream instead of writing a status row for the old set."""
     from gateway_control.distributor import server
 
@@ -1414,7 +1414,7 @@ def test_a_node_moved_to_another_set_between_lookup_and_accept_is_refused(
     assert rows(database, "SELECT count(*) FROM node_status") == [(0,)]
 
 
-# --- the per-node retract rule, nodes outside the plan's cohort (review of Task 9) ----------------
+# --- the per-node retract rule, nodes outside the plan's cohort ---------------------------------
 
 
 def plan_with(state: str, version: int, cohort: tuple[str, ...] = ("edge-1",), epoch: int = 1) -> plan_cache.SetPlan:

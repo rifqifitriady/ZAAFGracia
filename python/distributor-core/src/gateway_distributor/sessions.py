@@ -74,7 +74,7 @@ def revision_of(revision: pb.Revision | None, set_id: UUID) -> tuple[int | None,
     """(epoch, generation, sha) of a node-reported revision; Nones when unset, malformed, or not a
     revision of `set_id` (its `snapshot_id` must start with `<set_id>/`). A node moved to another set
     still reports the old set's revision until it restarts; that revision must neither raise this
-    set's fence (`reported_epoch`) nor show as its active one (review MF1)."""
+    set's fence (`reported_epoch`) nor show as its active one."""
     if revision is None or not revision.snapshot_id.startswith(f"{set_id}/"):
         return (None, None, None)
     epoch = parse_epoch(revision.epoch)
@@ -135,7 +135,7 @@ class Session:
 
     def retract(self, current: SetSnapshot | None) -> None:
         """A pass replaced or dropped the set's cached plan; `current` is this node's desired snapshot
-        now. A pending retry of any other revision is cancelled (review N1): after a restore, the lost
+        now. A pending retry of any other revision is cancelled: after a restore, the lost
         revision is never sent again. A newer `current` reaches the stream as an offer."""
         if self.retry is not None and (current is None or self.retry.key != current.key):
             self.reset_retry()
@@ -166,7 +166,7 @@ class Session:
     def supersede(self) -> None:
         """A newer stream of the node was accepted. The handler task is cancelled directly, not only
         sent a close event: a handler stuck in a write to a peer that stopped reading never reads its
-        events (owner decision OD2, security review M4). It still ends the RPC `ABORTED superseded`.
+        events (owner decision OD2). It still ends the RPC `ABORTED superseded`.
         A handler that is already ending is left to finish."""
         if self.closing is None:
             self.closing = Close(grpc.StatusCode.ABORTED, "superseded")
