@@ -326,6 +326,7 @@ EDGE_DOCUMENTS = {
     "ip_access": {"policies": [{"id": "p", "kind": "ip_access", "allow": ["10.0.0.0/8"]}]},
     "cors": {"policies": [{"id": "p", "kind": "cors", "allow_origins": ["*"], "allow_methods": ["GET"]}]},
     "route_filters": {"routes": [{"id": "r", "filters": [{"type": "url_rewrite", "hostname": "orders.internal"}]}]},
+    "response_cache": {"policies": [{"id": "c", "kind": "response_cache"}]},
 }
 
 
@@ -340,6 +341,19 @@ def test_a_node_without_an_edge_capability_is_incompatible_with_a_document_that_
     node.no_snapshot(2.0)
     assert rows(database, "SELECT compatibility, missing_capabilities FROM node_status WHERE node_id = 'edge-1'") == [
         ("incompatible", [name])
+    ]
+
+
+def test_a_node_without_the_response_cache_is_incompatible_with_a_document_that_only_has_the_store(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    """The store object alone (no cache policy) needs `response_cache` too."""
+    running = start_distributor()
+    node = connect_node(running, capabilities=tuple(c for c in fake_gatewayd_capabilities() if c != "response_cache"))
+    publish_document(database, payments, {**DOCUMENT, "spec": {"response_cache_store": {}}})
+    node.no_snapshot(2.0)
+    assert rows(database, "SELECT compatibility, missing_capabilities FROM node_status WHERE node_id = 'edge-1'") == [
+        ("incompatible", ["response_cache"])
     ]
 
 

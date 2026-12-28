@@ -150,6 +150,27 @@ def test_the_response_cache_requires_its_own_capability() -> None:
     assert capabilities.required_capabilities({"spec": {"policies": [{"id": "j", "kind": "jwt"}]}}) == [*base, "jwt"]
 
 
+def test_policy_shapes_that_are_not_a_response_cache_policy_require_nothing_for_it() -> None:
+    base = ["routing", "managed"]
+    for policies in (
+        [{"id": "c", "kind": ["response_cache"]}],
+        [{"id": "c", "kind": "Response_Cache"}],
+        [{"id": "c", "kind": None}],
+        [{"id": "c"}],
+        [{"kind": 1}],
+        "x",
+        None,
+        5,
+        {"kind": "response_cache"},
+        ["response_cache"],
+        [None, 3, "response_cache"],
+        [[{"id": "c", "kind": "response_cache"}]],
+    ):
+        assert capabilities.required_capabilities({"spec": {"policies": policies}}) == base, policies
+    # A well-formed cache policy next to the malformed entries is still found.
+    mixed = {"spec": {"policies": ["x", None, {"kind": ["response_cache"]}, {"id": "c", "kind": "response_cache"}]}}
+    assert capabilities.required_capabilities(mixed) == [*base, "response_cache"]
+
 def test_plugin_shapes_that_are_not_plugins_require_nothing() -> None:
     base = ["routing", "managed"]
     for plugins in (None, "p", 5, {"id": "a"}, {"kind": "python"}, [], ["x", 3, None], [[{"id": "a"}]]):
