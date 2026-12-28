@@ -502,35 +502,25 @@ impl ProxyHttp for GatewayProxy {
             None => peer_ip(session).map(|ip| ip.to_string()),
         };
         sanitize_forwarding_headers(upstream_request, forwarded_for.as_deref())?;
-        // Again, next to the forwarding headers: nothing a filter, a plugin
-        // or any other code added since step 1b survives (E2b1).
-        identity_headers::strip_reserved(upstream_request);
-        // A JWT policy with `forward_credential: false` keeps the token from
-        // the upstream: removed here, after the identity was taken in
-        // `request_filter` and before the filters and the plugins' header
-        // changes are applied. Plugin input never carried it (it hides
-        // credential headers), so no plugin sees it either way.
-        if ctx
-            .identity
-            .as_ref()
-            .is_some_and(|identity| !identity.forward_credential)
-        {
-            identity_headers::remove_credential(upstream_request);
-        }
-        shape_upstream_request(
-            &ctx.snapshot,
-            ctx.route_index,
-            ctx.rewrite.as_ref(),
-            &ctx.header_mutations,
-            &ctx.request_id,
+        // Shape the request (route filters, plugins' header changes), then
+        // strip the reserved family again, remove the credential of a policy
+        // with `forward_credential: false` and set the identity headers, in
+        // that order: nothing the shaping added survives (E2b1).
+        let dropped = identity_headers::finish_upstream_request(
             upstream_request,
+            ctx.identity.as_ref(),
+            |request| {
+                shape_upstream_request(
+                    &ctx.snapshot,
+                    ctx.route_index,
+                    ctx.rewrite.as_ref(),
+                    &ctx.header_mutations,
+                    &ctx.request_id,
+                    request,
+                )
+            },
         )?;
-        // The identity headers come last, only from the validated identity
-        // of a policy that asked for them.
-        if let Some(identity) = ctx.identity.as_ref().filter(|i| i.forward) {
-            ctx.identity_headers_dropped =
-                identity_headers::set_identity_headers(upstream_request, identity)?;
-        }
+        ctx.identity_headers_dropped = dropped;
         Ok(())
     }
 

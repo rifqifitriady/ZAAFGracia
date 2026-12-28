@@ -46,8 +46,8 @@ pub(crate) fn strip_reserved(request: &mut RequestHeader) -> usize {
 /// Removes the caller's own credential, the `Authorization` header, for a
 /// policy that says `forward_credential: false`: every value, whatever the
 /// case of the name (header names are one key after parsing). Runs after the
-/// identity was taken from the token and before the route's filters and the
-/// plugins' header changes are applied. Other credential headers
+/// identity was taken from the token, on the finished upstream request (see
+/// `finish_upstream_request`). Other credential headers
 /// (`proxy-authorization`, `cookie`) are not this policy's business.
 pub(crate) fn remove_credential(request: &mut RequestHeader) {
     request.remove_header("authorization");
@@ -82,6 +82,27 @@ pub(crate) fn set_identity_headers(request: &mut RequestHeader, identity: &Ident
         }
     }
     Ok(dropped)
+}
+
+/// The last step on the upstream request, after the route's filters and the
+/// plugins' header changes (`shape`) were applied: strip the reserved family
+/// again so nothing they added survives, remove the caller's credential when
+/// the policy says so, then set the identity headers from the validated
+/// identity. Returns how many identity header values were dropped for size.
+pub(crate) fn finish_upstream_request(
+    request: &mut RequestHeader,
+    identity: Option<&Identity>,
+    shape: impl FnOnce(&mut RequestHeader) -> Result<()>,
+) -> Result<u8> {
+    shape(request)?;
+    strip_reserved(request);
+    if identity.is_some_and(|identity| !identity.forward_credential) {
+        remove_credential(request);
+    }
+    match identity.filter(|identity| identity.forward) {
+        Some(identity) => set_identity_headers(request, identity),
+        None => Ok(0),
+    }
 }
 
 #[cfg(test)]
@@ -218,15 +239,141 @@ mod tests {
         );
     }
 
+    /// `count` distinct values of visible ASCII whose space-joined length is exactly `total`.
+    fn values_joined_to(total: usize, count: usize) -> Vec<String> {
+        let chars = total - (count - 1);
+        let base = chars / count;
+        let extra = chars % count;
+        (0..count)
+            .map(|n| {
+                let width = base + usize::from(n < extra);
+                format!("{n:x>width$}")
+            })
+            .collect()
+    }
+
     #[test]
-    fn the_value_at_the_limit_is_kept() {
-        // 2048 bytes: 63 scopes of 31 bytes plus separators fit, one more does not.
-        let scopes: Vec<String> = (0..2048 / 33).map(|n| format!("{n:0>31}")).collect();
+    fn the_value_at_the_limit_is_kept_and_one_byte_more_is_dropped() {
+        let scopes = values_joined_to(MAX_SCOPES_BYTES, 32);
+        assert_eq!(scopes.join(" ").len(), MAX_SCOPES_BYTES);
         let id = identity(json!({"scope": scopes.join(" ")}), "alice");
-        let joined = id.scopes.join(" ");
-        assert!(joined.len() <= MAX_SCOPES_BYTES, "{}", joined.len());
+        // The identity sorts its values; the joined length does not change.
+        assert_eq!(id.scopes.join(" ").len(), MAX_SCOPES_BYTES);
         let mut r = request(&[]);
         assert_eq!(set_identity_headers(&mut r, &id).unwrap(), 0);
         assert!(r.headers.get("x-zaaf-auth-scopes").is_some());
+
+        let over = values_joined_to(MAX_SCOPES_BYTES + 1, 32);
+        let id = identity(json!({"scope": over.join(" ")}), "alice");
+        let mut r = request(&[]);
+        assert_eq!(set_identity_headers(&mut r, &id).unwrap(), 1);
+        assert!(r.headers.get("x-zaaf-auth-scopes").is_none());
+    }
+
+    #[test]
+    fn an_oversize_role_list_is_dropped_whole_and_the_other_headers_stay() {
+        let at_limit = values_joined_to(MAX_ROLES_BYTES, 8);
+        assert_eq!(at_limit.join(" ").len(), MAX_ROLES_BYTES);
+        let id = identity(json!({"scope": "a", "roles": at_limit}), "alice");
+        let mut r = request(&[]);
+        assert_eq!(set_identity_headers(&mut r, &id).unwrap(), 0);
+        assert!(r.headers.get("x-zaaf-auth-roles").is_some());
+
+        let over = values_joined_to(MAX_ROLES_BYTES + 1, 8);
+        let id = identity(json!({"scope": "a", "roles": over}), "alice");
+        let mut r = request(&[]);
+        assert_eq!(set_identity_headers(&mut r, &id).unwrap(), 1);
+        assert!(r.headers.get("x-zaaf-auth-roles").is_none());
+        assert_eq!(
+            r.headers
+                .get("x-zaaf-auth-scopes")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "a"
+        );
+    }
+
+    #[test]
+    fn nothing_the_shaping_adds_survives_and_the_identity_headers_come_last() {
+        let id = identity(
+            json!({"scope": "a", "roles": ["ops"], "tid": "acme"}),
+            "alice",
+        );
+        let mut r = request(&[
+            ("host", "a"),
+            ("authorization", "Bearer placeholder"),
+            ("x_zaaf_auth_consumer", "jwt:client-sent"),
+        ]);
+        let dropped = finish_upstream_request(&mut r, Some(&id), |request| {
+            // What a filter or a plugin could have added, in spellings a client could use.
+            request.append_header("X_ZAAF_AUTH_ROLES", "admin")?;
+            request.append_header("x-zaaf-auth-tenant", "other")?;
+            request.append_header("X-Zaaf_Auth", "1")?;
+            request.append_header("x-request-id", "r-1")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(dropped, 0);
+        let get = |n: &str| r.headers.get(n).map(|v| v.to_str().unwrap().to_string());
+        assert_eq!(get("x-zaaf-auth-roles").as_deref(), Some("ops"));
+        assert_eq!(get("x-zaaf-auth-tenant").as_deref(), Some("acme"));
+        assert_eq!(get("x-zaaf-auth-consumer").as_deref(), Some("jwt:alice"));
+        assert_eq!(
+            names(&r),
+            [
+                "authorization",
+                "host",
+                "x-request-id",
+                "x-zaaf-auth-consumer",
+                "x-zaaf-auth-method",
+                "x-zaaf-auth-roles",
+                "x-zaaf-auth-scopes",
+                "x-zaaf-auth-tenant",
+            ]
+        );
+    }
+
+    #[test]
+    fn without_forwarding_the_family_is_still_stripped_after_the_shaping() {
+        let mut id = identity(json!({}), "alice");
+        id.forward = false;
+        let mut r = request(&[("host", "a")]);
+        finish_upstream_request(&mut r, Some(&id), |request| {
+            request
+                .append_header("x_zaaf_auth_consumer", "jwt:root")
+                .map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(names(&r), ["host"]);
+        // No identity at all (a route without a JWT policy): same.
+        let mut r = request(&[("host", "a")]);
+        finish_upstream_request(&mut r, None, |request| {
+            request
+                .append_header("X-Zaaf-Auth-Method", "jwt")
+                .map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(names(&r), ["host"]);
+    }
+
+    #[test]
+    fn the_credential_is_removed_after_the_shaping_when_the_policy_says_so() {
+        let mut id = identity(json!({}), "alice");
+        id.forward = false;
+        id.forward_credential = false;
+        let mut r = request(&[("host", "a"), ("authorization", "Bearer placeholder")]);
+        finish_upstream_request(&mut r, Some(&id), |request| {
+            request
+                .append_header("Authorization", "Bearer added")
+                .map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(names(&r), ["host"]);
+        // The default keeps it.
+        id.forward_credential = true;
+        let mut r = request(&[("host", "a"), ("authorization", "Bearer placeholder")]);
+        finish_upstream_request(&mut r, Some(&id), |_| Ok(())).unwrap();
+        assert_eq!(names(&r), ["authorization", "host"]);
     }
 }
