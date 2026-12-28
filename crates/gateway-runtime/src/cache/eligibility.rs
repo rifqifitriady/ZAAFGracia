@@ -184,8 +184,18 @@ fn scan(policy: &CompiledCache, request: &Request<'_>) -> Scan {
     let mut scan = Scan::default();
     for (name, value) in request.headers {
         let name = name.as_str();
-        // A header the modifier removes or sets is not the client's: the
-        // upstream gets nothing, or a value that is the same for everyone.
+        // A credential is judged on what the client sent, before the modifier
+        // is looked at: a route that strips `cookie2` or an `x-zaaf-auth-*`
+        // header from the upstream request has still authenticated or
+        // personalised this request, and its answer is not for everyone.
+        match name {
+            "authorization" | "proxy-authorization" => scan.authorization = true,
+            "cookie" | "cookie2" => scan.cookie = true,
+            _ if name.starts_with("x-zaaf-auth") => scan.authorization = true,
+            _ => {}
+        }
+        // Any other header the modifier removes or sets is not the client's:
+        // the upstream gets nothing, or a value that is the same for everyone.
         if let Some(ops) = request.modifier
             && (ops.remove.iter().any(|r| r == name) || ops.set.iter().any(|(s, _)| s == name))
         {
@@ -225,8 +235,6 @@ fn scan(policy: &CompiledCache, request: &Request<'_>) -> Scan {
             }
             "range" | "if-range" => scan.range = true,
             "if-match" | "if-unmodified-since" => scan.precondition = true,
-            "authorization" | "proxy-authorization" => scan.authorization = true,
-            "cookie" | "cookie2" => scan.cookie = true,
             "origin" => {
                 if !policy.route_binds_cors {
                     scan.origin = true;
@@ -260,9 +268,13 @@ fn is_known(policy: &CompiledCache, name: &str) -> bool {
             "range" | "if-range" | "if-match" | "if-unmodified-since" | "authorization"
                 | "proxy-authorization" | "cookie" | "cookie2"
         )
+        || name.starts_with("x-zaaf-auth")
 }
 
 fn has_directive(value: &str, wanted: &str) -> bool {
+    // `header_text` appends a NUL and the hex of a value that is not UTF-8;
+    // the directives are the text before it, wherever the bad byte was.
+    let value = value.split('\0').next().unwrap_or("");
     value.split(',').any(|directive| {
         let name = directive.split('=').next().unwrap_or("").trim();
         name.eq_ignore_ascii_case(wanted)
@@ -453,6 +465,16 @@ mod tests {
                 "override2",
                 vec![host, ("x-method-override", "PUT")],
                 Bypass::MethodOverride,
+            ),
+            (
+                "override3",
+                vec![host, ("x-http-method", "PUT")],
+                Bypass::MethodOverride,
+            ),
+            (
+                "gateway auth header",
+                vec![host, ("x-zaaf-auth-user", "u")],
+                Bypass::Authorization,
             ),
             (
                 "unknown",
@@ -727,5 +749,90 @@ mod tests {
             run(&policy(), &[host, ("cache-control", cc.as_str())]).unwrap_err(),
             Bypass::RequestNoStore
         );
+    }
+
+    fn run_with_modifier(
+        policy: &CompiledCache,
+        list: &[(&str, &str)],
+        ops: &Operations,
+    ) -> Result<Keyed, Bypass> {
+        let list = headers(list);
+        decide(
+            policy,
+            &Request {
+                method: "GET",
+                stream: false,
+                headers: &list,
+                modifier: Some(ops),
+                rewritten_host: None,
+                authority: None,
+                target: "/a",
+            },
+        )
+    }
+
+    #[test]
+    fn a_credential_the_modifier_removes_or_sets_still_bypasses() {
+        let host = ("host", "h");
+        for (name, expected) in [
+            ("authorization", Bypass::Authorization),
+            ("proxy-authorization", Bypass::Authorization),
+            ("x-zaaf-auth-user", Bypass::Authorization),
+            ("x-zaaf-auth", Bypass::Authorization),
+            ("cookie", Bypass::Cookie),
+            ("cookie2", Bypass::Cookie),
+        ] {
+            let removes = Operations {
+                remove: vec![name.into()],
+                set: vec![],
+                add: vec![],
+            };
+            let sets = Operations {
+                remove: vec![],
+                set: vec![(name.into(), "fixed".into())],
+                add: vec![],
+            };
+            for (what, ops) in [("removes", &removes), ("sets", &sets)] {
+                assert_eq!(
+                    run_with_modifier(&policy(), &[host, (name, "secret")], ops).unwrap_err(),
+                    expected,
+                    "the modifier {what} {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_header_the_modifier_removes_that_is_not_a_credential_does_not_bypass() {
+        let ops = Operations {
+            remove: vec!["x-tenant-id".into(), "x-http-method-override".into()],
+            set: vec![],
+            add: vec![],
+        };
+        let list = [("host", "h"), ("x-tenant-id", "7")];
+        assert!(run_with_modifier(&policy(), &list, &ops).is_ok());
+        // Without the modifier the same request does bypass.
+        assert_eq!(run(&policy(), &list).unwrap_err(), Bypass::UnknownHeader);
+    }
+
+    #[test]
+    fn a_bad_byte_before_no_store_does_not_hide_it() {
+        let host = ("host", "h");
+        for raw in [
+            &b"x=\xff, no-store"[..],
+            b"\xff, no-store",
+            b"no-store, x=\xff",
+            b"x=\xff, no-store, y=\xfe",
+            b"max-age=0, \xffno-cache\xff, NO-STORE",
+        ] {
+            let value = header_text(raw);
+            assert_eq!(
+                run(&policy(), &[host, ("cache-control", value.as_str())]).unwrap_err(),
+                Bypass::RequestNoStore,
+                "{raw:?}"
+            );
+        }
+        let fine = header_text(b"x=\xff, max-age=0");
+        assert!(run(&policy(), &[host, ("cache-control", fine.as_str())]).is_ok());
     }
 }
