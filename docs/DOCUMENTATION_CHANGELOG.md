@@ -1,5 +1,9 @@
 # Changelog dokumentasi
 
+## CI: pemindaian image gateway mingguan — 28 Desember 2026
+
+- Workflow `Package` kini juga berjalan setiap Senin pukul 04:37 UTC (sama seperti pemindaian image controller), sehingga temuan baru pada base image atau paket yang terkunci muncul tanpa perubahan kode. Runbook rilis diselaraskan.
+
 ## Rancangan E5 — 28 Desember 2026
 
 - Spec baru `docs/design/specs/2026-12-28-openapi-e5-design.md` (import draft OpenAPI dan validasi skema request), diterima pemilik: OpenAPI 3.0.x dan 3.1.x dalam JSON, subset JSON Schema (kata kunci inti, `allOf`/`anyOf`/`oneOf`, `pattern` dengan batas keras; `format` dilaporkan tanpa ditegakkan), validator terbatas milik proyek, body tervalidasi maksimal 64 KiB (batas buffer Pingora 0.9.1), WebSocket dan gRPC ditolak secara default pada rute tervalidasi, import lewat `gatewayd import openapi` yang hanya menambah. Irisan E5a, E5b1, E5b2, E5c dan E5d; E5e (YAML, import managed) hanya atas permintaan.

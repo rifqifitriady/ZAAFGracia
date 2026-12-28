@@ -48,6 +48,8 @@ on:
       - "tests/integration/conftest.py"
       - ".github/workflows/package.yml"
       - ".github/workflows/release.yml"
+  schedule:
+    - cron: "37 4 * * 1"  # weekly: a new finding in the gateway image base or a locked package shows without a change
   workflow_dispatch:
   workflow_call:
     inputs:
