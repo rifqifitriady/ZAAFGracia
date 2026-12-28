@@ -739,6 +739,7 @@ dependencies = [
  "httparse",
  "libc",
  "openssl",
+ "openssl-probe",
  "pingora",
  "serde_json",
  "tokio",

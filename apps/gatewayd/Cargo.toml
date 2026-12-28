@@ -18,4 +18,5 @@ serde_json.workspace = true
 httparse = "=1.10.1"
 libc = "0.2"
 openssl.workspace = true
+openssl-probe = "0.1.6"
 tokio = { workspace = true, features = ["macros", "rt", "signal"] }
