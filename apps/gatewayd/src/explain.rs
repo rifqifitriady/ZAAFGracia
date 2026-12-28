@@ -2,6 +2,7 @@ use gateway_config::{
     CompiledConfig, CompiledRoute, FailureMode, Operations, PreflightDecision, Problem,
     RequestMeta, has_dot_segment, select_preflight, select_route_match,
 };
+use gateway_runtime::explain_cache;
 use serde_json::{Value, json};
 
 use crate::cli::{ExplainArgs, Output};
@@ -47,6 +48,29 @@ pub fn run(args: &ExplainArgs) -> u8 {
         (None, Some((route, index))) => rewrite_block(route, index, &request),
         _ => None,
     };
+    // The response cache's decision for the request as given; a preflight is
+    // answered by the gateway and never cached.
+    let cache = match (&preflight, selected) {
+        (None, Some((route, _))) => {
+            let (target, host) = match &rewrite {
+                Some(r) => (r.effective_target.clone(), r.effective_host.clone()),
+                None => (
+                    match request.query() {
+                        Some(query) => format!("{}?{query}", request.path()),
+                        None => request.path().to_string(),
+                    },
+                    None,
+                ),
+            };
+            // The proxy sees the Host the client sent; `--host` stands for it.
+            let mut headers = request.headers().to_vec();
+            if !headers.iter().any(|(name, _)| name == "host") {
+                headers.push(("host".to_string(), request.host().to_string()));
+            }
+            explain_cache(route, request.method(), &headers, &target, host.as_deref())
+        }
+        _ => None,
+    };
     let cors_preflight = preflight.as_ref().map(|p| match &p.decision {
         PreflightDecision::Allowed { .. } => json!({
             "policy_id": p.cors.policy_id, "status": 204, "reason": Value::Null,
@@ -79,6 +103,9 @@ pub fn run(args: &ExplainArgs) -> u8 {
                 }
                 if let Some(rewrite) = &rewrite {
                     body["rewrite"] = rewrite.json();
+                }
+                if let Some(cache) = &cache {
+                    body["cache"] = cache.to_json();
                 }
                 body
             }
@@ -123,6 +150,19 @@ pub fn run(args: &ExplainArgs) -> u8 {
                     );
                     if let Some(host) = &rewrite.effective_host {
                         println!("rewrite host: {host}");
+                    }
+                }
+                if let Some(cache) = &cache {
+                    match cache.bypass {
+                        None => println!(
+                            "cache: the request would be looked up (policy `{}`)",
+                            cache.policy_id
+                        ),
+                        Some(reason) => println!(
+                            "cache: the request would not use the cache, {} (policy `{}`)",
+                            reason.replace('_', " "),
+                            cache.policy_id
+                        ),
                     }
                 }
                 for plugin in &route.plugin_ids {
