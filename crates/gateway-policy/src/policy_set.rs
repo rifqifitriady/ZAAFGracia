@@ -32,6 +32,10 @@ pub struct JwksSource {
 #[derive(Debug)]
 struct Prepared {
     fingerprint: u64,
+    /// The fingerprint of the settings that decide which keys a JWT policy
+    /// trusts; the identity fields are left out. Equal to `fingerprint` for
+    /// every other kind.
+    keys_fingerprint: u64,
     state: Arc<PolicyState>,
 }
 
@@ -102,6 +106,22 @@ pub fn policy_fingerprint(policy: &Policy) -> u64 {
     hasher.finish()
 }
 
+/// `policy_fingerprint` without the fields of a `jwt` policy that only decide
+/// what is read from a verified token (`identity`, `allow_any_authenticated`,
+/// `forward_credential`). Changing them leaves the JWKS cache valid.
+fn keys_fingerprint(policy: &Policy) -> u64 {
+    match policy {
+        Policy::Jwt(jwt) => {
+            let mut keys_only = jwt.clone();
+            keys_only.identity = None;
+            keys_only.allow_any_authenticated = None;
+            keys_only.forward_credential = None;
+            policy_fingerprint(&Policy::Jwt(keys_only))
+        }
+        other => policy_fingerprint(other),
+    }
+}
+
 /// A policy whose runtime state a reload rebuilt because its settings
 /// changed. `kind` is `rate_limit` or `jwks`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,13 +180,40 @@ impl PolicySet {
         for policy in policies {
             let id = policy.id().to_string();
             let fingerprint = policy_fingerprint(policy);
+            let keys_fingerprint = keys_fingerprint(policy);
             if let Some(prev) = previous.and_then(|p| p.by_id.get(&id)) {
                 if prev.fingerprint == fingerprint {
                     by_id.insert(
                         id,
                         Prepared {
                             fingerprint,
+                            keys_fingerprint,
                             state: Arc::clone(&prev.state),
+                        },
+                    );
+                    continue;
+                }
+                // Only the identity fields of a `jwt` policy changed: the keys and the
+                // JWKS cache stay, so an edit of what is read from a token cannot
+                // leave the route without keys while the issuer is slow.
+                if prev.keys_fingerprint == keys_fingerprint
+                    && let (Policy::Jwt(jwt), PolicyState::Jwt { rules, source, .. }) =
+                        (policy, prev.state.as_ref())
+                {
+                    let state = PolicyState::Jwt {
+                        rules: rules.clone(),
+                        identity: jwt
+                            .identity
+                            .as_ref()
+                            .map_or_else(IdentityRules::disabled, IdentityRules::from_config),
+                        source: source.clone(),
+                    };
+                    by_id.insert(
+                        id,
+                        Prepared {
+                            fingerprint,
+                            keys_fingerprint,
+                            state: Arc::new(state),
                         },
                     );
                     continue;
@@ -189,6 +236,7 @@ impl PolicySet {
                     id,
                     Prepared {
                         fingerprint,
+                        keys_fingerprint,
                         state: Arc::new(state),
                     },
                 );

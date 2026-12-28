@@ -278,7 +278,9 @@ impl IdentityRules {
         Ok(kept.into())
     }
 
-    /// Sorted, without duplicates, at most `MAX_VALUES`.
+    /// Sorted and without duplicates; the bound of `MAX_VALUES` counts the
+    /// distinct values that remain, so a token that repeats one scope many
+    /// times is not refused for it.
     fn set(&self, mut values: Vec<String>) -> Result<Arc<[String]>, IdentityInvalid> {
         if values.is_empty() {
             return Ok(Arc::clone(&self.empty));
@@ -451,6 +453,46 @@ mod tests {
         let id = extract(&tenant, json!({"tid": "acme"})).expect("identity");
         assert_eq!(&*id.tenant, "acme");
         let id = extract(&tenant, json!({})).expect("identity");
+        assert_eq!(&*id.tenant, "default");
+        // Upper case, a leading digit (the one place a tenant differs from a consumer id), a
+        // space and an empty string are not slugs.
+        for bad in ["Acme", "1acme", "a b", ""] {
+            assert_eq!(
+                extract(&tenant, json!({"tid": bad})),
+                Err(IdentityInvalid),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_value_bound_counts_distinct_values_after_the_duplicates_are_removed() {
+        let defaults = rules(json!({}));
+        let distinct: Vec<String> = (0..=MAX_VALUES).map(|n| format!("s{n}")).collect();
+        assert_eq!(
+            extract(&defaults, json!({ "scp": distinct })),
+            Err(IdentityInvalid)
+        );
+        // Two hundred copies of one scope are one value.
+        let repeated = vec!["s0"; 200];
+        let id = extract(&defaults, json!({ "scp": repeated })).expect("identity");
+        assert_eq!(&*id.scopes, ["s0"]);
+        // Two claims that name the same scopes are unioned before the count.
+        let id =
+            extract(&defaults, json!({ "scope": "a b", "scp": ["b", "c"] })).expect("identity");
+        assert_eq!(&*id.scopes, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_malformed_claim_is_ignored_when_the_policy_reads_none() {
+        let id = IdentityRules::disabled()
+            .extract(
+                "jwt",
+                "alice".into(),
+                &claims(json!({"scope": 5, "scp": {"a": 1}, "tid": 7, "roles": "x"})),
+            )
+            .expect("identity");
+        assert!(id.scopes.is_empty() && id.roles.is_empty() && id.claims.is_empty());
         assert_eq!(&*id.tenant, "default");
     }
 

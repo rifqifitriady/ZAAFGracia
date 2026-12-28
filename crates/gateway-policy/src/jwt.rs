@@ -53,10 +53,20 @@ pub struct Claims {
 
 /// A token that passed every check of `validate`, with the whole claim set
 /// the signature covers, for the identity extraction.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Verified {
     pub subject: String,
     pub claims: Map<String, Value>,
+}
+
+/// The claims are the caller's data: the printed form carries sizes only.
+impl std::fmt::Debug for Verified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Verified")
+            .field("subject_bytes", &self.subject.len())
+            .field("claims", &self.claims.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Returns the token of an `Authorization: Bearer <token>` header. `values`

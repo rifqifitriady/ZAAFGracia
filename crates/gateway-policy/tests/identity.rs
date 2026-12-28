@@ -6,7 +6,9 @@ mod common;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use gateway_config::{JwtAlgorithm, JwtIdentity, JwtPolicy, Policy};
-use gateway_policy::{AuthMethod, Identity, KeySet, Now, PolicySet, Rejection, RequestFacts};
+use gateway_policy::{
+    AuthMethod, Identity, KeySet, Now, PolicySet, Rejection, RequestFacts, Verified,
+};
 use openssl::pkey::{PKey, Private};
 use serde_json::{Value, json};
 
@@ -144,4 +146,117 @@ fn claims_of_a_token_with_a_bad_signature_are_never_read() {
         evaluate(Some(json!({})), &key, &auth),
         Err(Rejection::InvalidToken)
     );
+    // The claims cannot even be read: a bad signature is still a bad token, not a bad identity. An
+    // implementation that read the identity before the signature check would answer `InvalidIdentity`.
+    let auth = bearer(&other, json!({"scope": 5, "tid": "BAD"}));
+    assert_eq!(
+        evaluate(Some(json!({"tenant_claim": "tid"})), &key, &auth),
+        Err(Rejection::InvalidToken)
+    );
+}
+
+#[test]
+fn claims_are_read_only_after_every_other_check_of_the_token_passed() {
+    let key = common::rsa_key(2048);
+    let identity = Some(json!({"tenant_claim": "tid"}));
+    // Genuinely signed, unreadable claims, and one other defect each: the other defect wins.
+    for (defect, name) in [
+        (json!({"exp": NOW - 1_000}), "expired"),
+        (json!({"aud": "billing"}), "wrong audience"),
+        (json!({"iss": "https://other.example.test"}), "wrong issuer"),
+        (json!({"nbf": NOW + 1_000}), "not yet valid"),
+    ] {
+        let mut extra = json!({"scope": 5, "tid": "BAD"});
+        for (k, v) in defect.as_object().unwrap() {
+            extra[k] = v.clone();
+        }
+        let auth = bearer(&key, extra);
+        assert_eq!(
+            evaluate(identity.clone(), &key, &auth),
+            Err(Rejection::InvalidToken),
+            "{name}"
+        );
+    }
+    // Without the defect the same claims are an identity failure.
+    let auth = bearer(&key, json!({"scope": 5, "tid": "BAD"}));
+    assert_eq!(
+        evaluate(identity, &key, &auth),
+        Err(Rejection::InvalidIdentity)
+    );
+}
+
+#[test]
+fn a_malformed_claim_does_not_matter_to_a_policy_without_an_identity_block() {
+    let key = common::rsa_key(2048);
+    let auth = bearer(&key, json!({"scope": 5, "tid": {"x": 1}}));
+    let identity = evaluate(None, &key, &auth).unwrap().unwrap();
+    assert_eq!(identity.subject, "alice");
+    assert!(identity.scopes.is_empty());
+}
+
+#[test]
+fn the_printed_form_of_a_verified_token_carries_no_claim() {
+    let verified = Verified {
+        subject: "alice-secret-subject".into(),
+        claims: json!({"scope": "secret-scope", "dept": "secret-dept"})
+            .as_object()
+            .cloned()
+            .unwrap(),
+    };
+    let printed = format!("{verified:?}");
+    for needle in ["secret-scope", "secret-dept", "alice-secret-subject"] {
+        assert!(!printed.contains(needle), "{printed}");
+    }
+}
+
+#[test]
+fn a_change_of_the_identity_fields_alone_keeps_the_keys_and_applies_the_new_rules() {
+    let key = common::rsa_key(2048);
+    let t0 = Instant::now();
+    let now = Now {
+        monotonic: t0,
+        wall: UNIX_EPOCH + Duration::from_secs(NOW),
+    };
+    let first = PolicySet::new(&[jwt(None)]);
+    for source in first.jwks_sources() {
+        let keys = KeySet::parse(&common::jwks(&[common::jwk(&key, "k1")])).unwrap();
+        source.cache.store(keys, t0);
+    }
+    let auth = bearer(&key, json!({"scope": "orders:read"}));
+    let ask = |set: &PolicySet| {
+        set.evaluate(
+            &["jwt".to_string()],
+            RequestFacts {
+                authorization: &[auth.as_str()],
+                client_ip: None,
+            },
+            now,
+        )
+    };
+    assert!(ask(&first).unwrap().unwrap().scopes.is_empty());
+
+    // An identity block, `allow_any_authenticated` and `forward_credential` are not about the keys.
+    let Policy::Jwt(base) = jwt(None) else {
+        unreachable!()
+    };
+    let mut changed = base.clone();
+    changed.identity = Some(JwtIdentity::default());
+    changed.allow_any_authenticated = Some(true);
+    changed.forward_credential = Some(false);
+    let (second, resets) = PolicySet::carry_over(&[Policy::Jwt(changed)], Some(&first));
+    assert!(resets.is_empty(), "{resets:?}");
+    assert!(std::sync::Arc::ptr_eq(
+        &first.jwks_sources()[0].cache,
+        &second.jwks_sources()[0].cache
+    ));
+    assert_ne!(first.fingerprint("jwt"), second.fingerprint("jwt"));
+    // The cache still holds the keys, and the new rules read the scope.
+    let identity = ask(&second).expect("keys survived").expect("identity");
+    assert_eq!(&*identity.scopes, ["orders:read"]);
+
+    // A change of what decides the keys still resets them.
+    let mut moved = base;
+    moved.audience = "billing".into();
+    let (_, resets) = PolicySet::carry_over(&[Policy::Jwt(moved)], Some(&second));
+    assert_eq!(resets.len(), 1);
 }

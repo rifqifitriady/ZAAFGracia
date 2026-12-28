@@ -694,6 +694,7 @@ pub struct JwtIdentity {
     pub tenant_claim: Option<String>,
     /// Top-level string claims kept for `authorization` rules; nothing else
     /// of the token is kept.
+    /// An empty list is not written back (it is the default).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claims: Vec<String>,
     /// Whether the gateway sets identity headers for the upstream. Absent:

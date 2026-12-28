@@ -42,6 +42,14 @@ fn a_jwt_policy_without_the_new_fields_is_written_back_unchanged() {
 }
 
 #[test]
+fn an_empty_claims_list_is_not_written_back() {
+    // `claims: []` is the default, and an empty list is left out like the other optional lists of the
+    // model; the document keeps its meaning, only the bytes of this one spelling change.
+    let (_, written) = written_back(jwt(json!({ "identity": { "claims": [] } })));
+    assert_eq!(written["spec"]["policies"][0]["identity"], json!({}));
+}
+
+#[test]
 fn the_new_jwt_fields_are_written_back_as_they_were_read() {
     for extra in [
         json!({ "identity": {} }),
