@@ -63,9 +63,9 @@ the parser accepts. An example is `examples/kubernetes/controller-config.json`.
 | `namespace` | Required. The controller's own namespace: where the Lease lives. |
 | `watch_namespaces` | Required. One Gateway informer per namespace, at most 100 and at most `limits.max_gateways`; there is no cluster-wide Gateway read. |
 | `controller_name` | Default `gateway.example.org/controller`. Only classes naming it are ours. |
-| `leader` | `lease_name` (default `zaaf-gracia-controller`), `lease_duration_seconds` 15, `renew_deadline_seconds` 10, `retry_period_seconds` 2. |
+| `leader` | `lease_name` (default `zaaf-gracia-controller`), `lease_duration_seconds` 15, `renew_deadline_seconds` 10, `retry_period_seconds` 2. The config is refused unless `retry_period_seconds` x 1.2 < `renew_deadline_seconds` and `renew_deadline_seconds` + `retry_period_seconds` x 1.2 < `lease_duration_seconds`: a step can come 1.2 retry periods after the last, so this is what keeps leader work from outliving the Lease. |
 | `health.address` | Default `127.0.0.1:8472`. Set `0.0.0.0:8472` in a pod. |
-| `kube` | `api_server` (default from `KUBERNETES_SERVICE_HOST`; plain `http` only for loopback), `token_file`, `ca_file`. |
+| `kube` | `api_server` (default from `KUBERNETES_SERVICE_HOST`; plain `http` only for loopback), `token_file`, `ca_file`. A named `https` `api_server` needs a readable `ca_file` of PEM certificates (the default is the pod's `ca.crt`), or `"ca_file": null` to use the system store; a file that holds no certificate is exit 2. The token is re-read every minute; the CA is read once at start, so a rotated cluster CA needs a restart of the pod. |
 | `limits` | `max_gateways` 500 (shared by all watched namespaces), `max_classes` 100. |
 | `queue` | `workers` 2, `resync_seconds` 600. |
 
@@ -80,6 +80,11 @@ set and the series count is capped at 1024.
 After an API failure an informer is trusted again only when a list has replaced its store, or when an
 event or a bookmark arrives on the resumed watch; a watch that is accepted and stays quiet does not
 count. On a quiet cluster readiness can therefore take up to a minute to return after a short outage.
+
+A routine relist (after a 410 Gone) does not take the process out of rotation: an informer that was synced
+and is listing again stays ready for 15 s, as the design's source-health rule says of a quick relist. The
+store is still not trusted during that time. A relist that takes longer, an informer that never synced,
+and every API failure (`api_unreachable`, `rbac_denied`, ...) are reported at once.
 
 ## What it reads and writes
 
@@ -97,7 +102,9 @@ against a real API server by the `kind` suite of K1d.
 ## Image
 
 `deploy/Dockerfile.controller` is a two-stage build on the Ubuntu 24.04 base pinned by digest. The
-final stage holds the distro's `python3`, the packages of `requirements-runtime.lock`
+final stage first upgrades the packages of the base from the Ubuntu security pocket (the digest pins the
+base, and a pinned base ages, so the scan below would otherwise fail on fixes that are already published) and
+holds the distro's `python3`, the packages of `requirements-runtime.lock`
 (seven on Linux, hash-checked) and the controller; it has no `pip`, no `setuptools` and no test tools, and the CI job
 checks that. The job also scans the built image with Trivy and fails on a high or critical finding that
 has a fix. The process runs as uid 10001, works on a read-only root file system, turns core dumps off and

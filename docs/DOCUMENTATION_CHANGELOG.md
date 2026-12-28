@@ -4,7 +4,7 @@
 
 - Kerangka controller Kubernetes (K1b): `python/controller` (`gateway_controller`: settings, klien REST Kubernetes tipis, informer dengan list/watch/410/relist dan batas store, antrean kunci dengan deduplication dan retry ber-backoff, leader election dengan Lease yang dilepas saat shutdown, health, metrik) dan kontrak `contracts/config/controller-v1alpha1.schema.json` (hanya kunci yang dipakai K1b; `classes` dan `pods` menyusul di K1c). Belum ada reconcile, ledger, class claim, stream node maupun status: itu K1c; manifest dan suite `kind` adalah K1d.
 - `deploy/Dockerfile.controller` (image runtime tanpa pip dan alat uji, base image terpin dengan digest), `examples/kubernetes/controller-config.json` dan `.github/workflows/controller.yml` (test dengan fake API server, build image dan pemindaian image).
-- Status bukti: 155 test dijalankan di macOS dengan Python 3.12 terhadap fake API server. Workflow `controller.yml`, build image, pemindaian image, Python 3.12 dari paket Ubuntu, dan semua perilaku terhadap API server Kubernetes nyata belum dijalankan; lihat `docs/evidence/kubernetes-k1b/README.md`.
+- Status bukti: 173 test dijalankan di macOS dengan Python 3.12 terhadap fake API server. Job `controller` di `controller.yml` lulus di CI Linux pada run pertama; pemindaian image gagal pada temuan base image dan Dockerfile kini meng-upgrade paket base di tahap akhir (belum dijalankan ulang). Perilaku terhadap API server Kubernetes nyata belum dijalankan; lihat `docs/evidence/kubernetes-k1b/README.md`.
 
 ## E2a — 28 Desember 2026
 

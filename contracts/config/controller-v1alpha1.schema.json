@@ -17,6 +17,7 @@
     },
     "leader": {
       "type": "object", "additionalProperties": false,
+      "description": "The controller also refuses a config unless retry_period_seconds x 1.2 < renew_deadline_seconds and renew_deadline_seconds + retry_period_seconds x 1.2 < lease_duration_seconds, so leader work stops before the Lease can be taken.",
       "properties": {
         "lease_name": {"type": "string", "default": "zaaf-gracia-controller"},
         "lease_duration_seconds": {"type": "integer", "minimum": 5, "maximum": 300, "default": 15},

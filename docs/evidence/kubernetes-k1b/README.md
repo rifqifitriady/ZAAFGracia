@@ -20,13 +20,13 @@ python3 -m venv .venv   # this run: uv venv --seed --python 3.12 .venv
 | Date | 28 December 2026 |
 | Host | macOS 27.3 on Apple silicon (arm64), a development machine |
 | Python | CPython 3.12.13 (managed by `uv`); CI uses the Python 3.12 of Ubuntu 24.04 |
-| Tests | 155 passed |
-| Time of the whole suite | 42 to 56 s over four full runs on this machine (the slowest tests start a real process and measure memory of a relist) |
-| Flaky tests seen | none in four full runs |
+| Tests | 173 passed |
+| Time of the whole suite | 42 to 45 s over three full runs on this machine (the slowest tests start a real process and measure memory of a relist) |
+| Flaky tests seen | none in three full runs; across further runs of `test_controller.py` alone, `test_a_namespace_cannot_starve_the_others...` timed out waiting for the give-back about once in ten to fifteen runs, and does so on the code before this change too (cause not found) |
 | `ruff check --select F,E9,B` | clean on the sources and tests (`ruff` 0.17.8 through `uvx`; it is not in the lock) |
 | `check` on the shipped example | `config ok`, exit status 0 |
-| `controller` workflow in CI (tests, `check`) | pending |
-| `image` workflow in CI (build, container checks, package check, Trivy scan) | pending |
+| `controller` job in CI (tests, `check`) | passed on Linux amd64 in the first CI run of the pull request |
+| `image` job in CI (build, container checks, package check, Trivy scan) | build, container checks and package check passed in the first run; the scan failed on four fixed high findings in the base image (libc and the login tools), which the final stage now upgrades; not yet re-run |
 
 Each new test file was run before its sources existed and failed with an import error, and passed once they were added.
 
@@ -35,14 +35,14 @@ Each new test file was run before its sources existed and failed with an import 
 | File | Tests | Covers |
 |---|---|---|
 | `test_logs.py` | 4 | One JSON object per line; the closed field list |
-| `test_settings.py` | 33 | Defaults, bounds, unknown keys (including the K1c keys), errors that name a key and never a value, the namespace limits, the schema file against the parser |
+| `test_settings.py` | 42 | Defaults, bounds, unknown keys (including the K1c keys), errors that name a key and never a value, the namespace limits, the leader timing rule (a combination that lets leader work outlive the Lease is refused), an invalid CA file, the schema file against the parser |
 | `test_health_metrics.py` | 10 | Prometheus text, full-precision counters, closed label sets, the series cap, `/health/live`, `/health/ready`, `/metrics`, the closed reason list, a failing check answered 503, the connection limit |
 | `test_watch_queue.py` | 13 | Deduplication, dirty-while-processing, one worker per key, delays, backoff 1 s to 300 s with jitter, the cap, the worker, the resync |
 | `test_kube.py` | 22 | Paging, token re-read, preconditions, typed errors, watch with bookmarks, 410 as an event and as a status, the read deadline, partial metadata, discovery, wire paths, TLS against the configured CA (and refusal of another CA), proxy variables ignored, redirects refused, a watch line and a list page cut off while they are read, the token absent from every error, a stuck watch never delaying a Lease request |
-| `test_watch.py` | 28 | First list, events, 410 relist with diff and atomic swap, relist rate limit, re-watch, stall, foreign objects, the store cap and overflow, missing CRD (and its removal), 403, 401, unreachable API, a relist request that survives an API error, trust after a failure, the memory of a relist of a large foreign population, the trimmed objects kept for the oldest `retain` only, informers that share list slots, a relist asked for during a list, adaptive page size |
-| `test_leader.py` | 18 | Free Lease, missing Lease, monotonic takeover with a skewed `renewTime`, renew deadline, a hung request cut at the deadline, the age of a renewal, conflicts, release, a failing start hook, a Lease held by another, two replicas |
-| `test_controller.py` | 19 | Readiness reasons, leader-only workers, shutdown with release, the shared cap (fair division, borrowing, give-back, promotion across namespaces), the memory of four namespaces that relist together, the overflow keys and the queue cap, a cancellation during shutdown, pod overflow, the RBAC pin, a busy health address, a failing handler, the queue cap, a dead informer, a failing start hook and a dead worker |
-| `test_main.py` | 8 | `check`, argument errors, `run` outside a cluster, a real process that serves and exits 0 on SIGTERM with the Lease released and a generated token found nowhere in its output, exit 1 when a task dies, core dumps off, TLS verification of the client the process builds, a connection for every informer |
+| `test_watch.py` | 30 | First list, events, 410 relist with diff and atomic swap, relist rate limit, re-watch, stall, foreign objects, the store cap and overflow, missing CRD (and its removal), 403, 401, unreachable API, a relist request that survives an API error, trust after a failure, the memory of a relist of a large foreign population, the trimmed objects kept for the oldest `retain` only, informers that share list slots, a relist asked for during a list, adaptive page size, a floor between watches, unbounded names ignored |
+| `test_leader.py` | 21 | Free Lease, missing Lease, monotonic takeover with a skewed `renewTime`, renew deadline, a hung request cut at the deadline, the age of a renewal, conflicts, release, a failing start hook, a Lease held by another, two replicas, the latest possible stop of leader work for every accepted timing, a failure forgotten while not competing, a release that ends cleanly on an unexpected answer |
+| `test_controller.py` | 22 | Readiness reasons, leader-only workers, shutdown with release, the shared cap (fair division, borrowing, give-back, promotion across namespaces), the memory of four namespaces that relist together, the overflow keys and the queue cap, a cancellation during shutdown, pod overflow, the RBAC pin, a busy health address, a failing handler, the queue cap, a dead informer, a failing start hook and a dead worker, readiness during a routine relist, a standby that queues nothing, an emptied queue after leadership is lost |
+| `test_main.py` | 9 | `check`, argument errors, `run` outside a cluster, a real process that serves and exits 0 on SIGTERM with the Lease released and a generated token found nowhere in its output, exit 1 when a task dies, exit 2 for a CA file that holds no certificate, core dumps off, TLS verification of the client the process builds, a connection for every informer |
 
 ## Breaks to repeat
 
@@ -51,10 +51,10 @@ not been repeated on this branch, so no outcome is recorded here. The table is a
 
 ## Not run
 
-- GitHub Actions: neither `controller.yml` nor any other workflow ran.
+- GitHub Actions: the `controller` job has run once on Linux; the `image` job's scan failed in that run and its re-run is pending.
 - Linux, and the Python 3.12 of Ubuntu 24.04. The hash-checked `pip install` of the lock was run, but into a virtual environment
   made by `uv`, not by `python3 -m venv`.
-- `docker build -f deploy/Dockerfile.controller`, the container checks, the image-content check and the Trivy scan of the `image` job. The pip steps of the
+- `docker build -f deploy/Dockerfile.controller`, the container checks, the image-content check and the Trivy scan of the `image` job, as run locally. The pip steps of the
   Dockerfile were run on the macOS machine against the locks, in environments made by `uv`: the runtime environment held the seven
   packages that install on this platform and the controller, `pip` was absent from it, and none of `pip`, `pytest`, `pluggy`,
   `iniconfig`, `pygments`, `colorama` or `setuptools` could be found by `importlib`; `check` ran from it and printed `config ok`.
