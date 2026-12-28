@@ -39,9 +39,13 @@ const KEY_LABELS = {
   consumer: t.keyConsumer,
 } as const;
 
-/** How many conditions a side of an authorization policy sets. */
-function conditionCount(rule: AuthorizationPolicy['require']): number {
-  return rule === undefined ? 0 : Object.keys(rule).length;
+/** The fields a side of an authorization policy sets, each with its number of entries; "None" for an empty side. */
+function ruleSummary(rule: AuthorizationPolicy['require']): string {
+  if (rule === undefined) return t.none;
+  const fields = Object.entries(rule)
+    .filter((entry): entry is [string, unknown[]] => Array.isArray(entry[1]))
+    .map(([name, entries]) => `${name} (${entries.length})`);
+  return fields.length === 0 ? t.none : fields.join(', ');
 }
 
 function Facts({ policy }: { policy: Policy }) {
@@ -101,11 +105,11 @@ function Facts({ policy }: { policy: Policy }) {
         <>
           <div>
             <dt>{t.requireConditions}</dt>
-            <dd>{t.conditions(conditionCount(policy.require))}</dd>
+            <dd className="mono">{ruleSummary(policy.require)}</dd>
           </div>
           <div>
             <dt>{t.denyConditions}</dt>
-            <dd>{t.conditions(conditionCount(policy.deny))}</dd>
+            <dd className="mono">{ruleSummary(policy.deny)}</dd>
           </div>
         </>
       );

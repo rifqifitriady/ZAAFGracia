@@ -90,11 +90,16 @@ describe('the pages of example mode over the demonstration configuration', () =>
       expect(titles()).toHaveLength(count);
     }
     expect(titles()).toEqual(['shop-cors', 'api-cors', 'search-cors', 'auth-cors']);
-    // An authorization policy is listed with its condition counts and cannot be edited here.
+    // An authorization policy is listed with the fields each side sets and cannot be edited here.
     await user.click(screen.getByRole('radio', { name: /^Authorization 2/ }));
     expect(titles()).toEqual(['orders-read', 'suspended-deny']);
     expect(screen.queryByRole('link', { name: /^Edit orders-read/ })).toBeNull();
     expect(screen.getAllByText(strings.policies.authorizationNote)).toHaveLength(2);
+    const facts = (id: string) => screen.getByRole('heading', { level: 2, name: id }).closest('li')?.textContent ?? '';
+    expect(facts('orders-read')).toContain(`${strings.policies.requireConditions}scopes_any (2)`);
+    expect(facts('orders-read')).toContain(`${strings.policies.denyConditions}${strings.policies.none}`);
+    expect(facts('suspended-deny')).toContain(`${strings.policies.requireConditions}${strings.policies.none}`);
+    expect(facts('suspended-deny')).toContain(`${strings.policies.denyConditions}roles_any (1)`);
   });
 
   it('lists all 21 listeners, with TLS, client IP and HTTP/2 shown per listener', async () => {

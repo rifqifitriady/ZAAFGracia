@@ -20,11 +20,13 @@ defs.policy.oneOf[0].title = 'LocalRateLimitPolicy';
 defs.policy.oneOf[1].title = 'JwtPolicy';
 defs.policy.oneOf[2].title = 'IpAccessPolicy';
 defs.policy.oneOf[3].title = 'CorsPolicy';
-// The E2b1 branches are found by their `kind`, not by their position: another slice may add a policy
-// branch before or after them.
+// The E2b1 branches are found by their `kind`, not by their position in the list.
 const policyBranch = (kind) => defs.policy.oneOf.find((branch) => branch.properties?.kind?.const === kind);
 const authorization = policyBranch('authorization');
 authorization.title = 'AuthorizationPolicy';
+// "require, deny or both" is an anyOf: enforced by Ajv and Rust, left out of the generated type so
+// AuthorizationPolicy stays a plain interface (and a misspelled key is a type error).
+delete authorization.anyOf;
 // `require` and `deny` hold the same rule. They are written out in the branch, not shared through a
 // $ref, so that an error under them keeps its `oneOf` branch and the console can tell whose it is
 // (an ip_access policy also has a `deny`).

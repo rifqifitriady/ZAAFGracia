@@ -69,14 +69,6 @@ export type ClaimName = string;
  * via the `definition` "headerName".
  */
 export type HeaderName = string;
-export type AuthorizationPolicy = {
-  [k: string]: unknown;
-} & {
-  id: string;
-  kind: 'authorization';
-  require?: AuthorizationRequire;
-  deny?: AuthorizationDeny;
-};
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
  * via the `definition` "plugin".
@@ -360,6 +352,12 @@ export interface CorsPolicy {
   expose_headers?: HeaderName[];
   allow_credentials?: boolean;
   max_age_seconds?: number;
+}
+export interface AuthorizationPolicy {
+  id: string;
+  kind: 'authorization';
+  require?: AuthorizationRequire;
+  deny?: AuthorizationDeny;
 }
 export interface AuthorizationRequire {
   /**

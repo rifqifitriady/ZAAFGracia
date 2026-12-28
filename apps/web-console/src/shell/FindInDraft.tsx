@@ -5,7 +5,7 @@ import { useNavigate } from 'react-router';
 import { useDraft } from '../draft/DraftProvider';
 import { strings } from '../i18n/strings';
 import { policyKindLabel } from '../pages/policies/policyKind';
-import { policyEditPath, routePath, upstreamEditPath } from '../paths';
+import { policiesPath, policyEditPath, routePath, upstreamEditPath } from '../paths';
 import styles from './FindInDraft.module.css';
 
 interface Found {
@@ -45,7 +45,8 @@ export function FindInDraft() {
         kind: 'policy' as const,
         id: p.id,
         detail: policyKindLabel(p.kind),
-        href: policyEditPath(p.id),
+        // An authorization policy has no editor: its hit opens the list.
+        href: p.kind === 'authorization' ? policiesPath : policyEditPath(p.id),
       })),
     ],
     [spec],
