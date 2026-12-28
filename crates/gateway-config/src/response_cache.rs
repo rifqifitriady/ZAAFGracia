@@ -16,10 +16,12 @@ pub const DEFAULT_MAX_BODY_BYTES: u64 = 1_048_576;
 pub const DEFAULT_MAX_HEAD_BYTES: u64 = 16_384;
 /// What an entry costs besides its body and head: the entry itself, its slot
 /// in the map and in the eviction ring, and the allocator's bookkeeping. The
-/// store tests measure it with a counting allocator (about 250 bytes) and fail
+/// store tests measure it with a counting allocator (263 to 285 bytes) and fail
 /// when this is below the measured value or more than 10 % above an entry's
-/// real size; the rest is headroom for the map and the ring growing.
-pub const ENTRY_OVERHEAD_BYTES: u64 = 320;
+/// real size. The constant is the largest measured overhead plus 64 bytes of
+/// headroom for the map, the ring and the queue growing, rounded up to a
+/// multiple of 32.
+pub const ENTRY_OVERHEAD_BYTES: u64 = 352;
 
 /// `spec.response_cache_store` with every default resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
