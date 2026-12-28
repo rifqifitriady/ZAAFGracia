@@ -1,4 +1,15 @@
-import { Gauge, Globe, KeyRound, Pencil, Plus, ShieldBan, ShieldCheck, Trash2, type LucideIcon } from 'lucide-react';
+import {
+  Database,
+  Gauge,
+  Globe,
+  KeyRound,
+  Pencil,
+  Plus,
+  ShieldBan,
+  ShieldCheck,
+  Trash2,
+  type LucideIcon,
+} from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router';
 import type { AuthorizationPolicy, Policy } from '../../contract/native-config';
@@ -13,6 +24,7 @@ import { PageHeader } from '../../ui/PageHeader';
 import r from '../../ui/ResourceList.module.css';
 import { Segmented } from '../../ui/Segmented';
 import { policyKindLabel, type PolicyKind } from './policyKind';
+import { RESPONSE_CACHE_DEFAULTS } from './responseCacheDefaults';
 
 const t = strings.policies;
 
@@ -24,6 +36,7 @@ const ICONS: Record<PolicyKind, LucideIcon> = {
   ip_access: ShieldBan,
   cors: Globe,
   authorization: ShieldCheck,
+  response_cache: Database,
 };
 
 /** At most three origins, then "+N more". */
@@ -130,6 +143,23 @@ function Facts({ policy }: { policy: Policy }) {
           </div>
         </>
       );
+    case 'response_cache':
+      return (
+        <>
+          <div>
+            <dt>{t.cacheTtl}</dt>
+            <dd>{t.seconds(policy.ttl?.max_seconds ?? RESPONSE_CACHE_DEFAULTS.maxTtlSeconds)}</dd>
+          </div>
+          <div>
+            <dt>{t.cacheBody}</dt>
+            <dd>{t.bytes(policy.max_body_bytes ?? RESPONSE_CACHE_DEFAULTS.maxBodyBytes)}</dd>
+          </div>
+          <div>
+            <dt>{t.cacheRevision}</dt>
+            <dd>{policy.revision ?? RESPONSE_CACHE_DEFAULTS.revision}</dd>
+          </div>
+        </>
+      );
   }
 }
 
@@ -194,6 +224,7 @@ export function PoliciesPage() {
                 { value: 'ip_access', label: t.filterIpAccess, count: count('ip_access') },
                 { value: 'cors', label: t.filterCors, count: count('cors') },
                 { value: 'authorization', label: t.filterAuthorization, count: count('authorization') },
+                { value: 'response_cache', label: t.filterResponseCache, count: count('response_cache') },
               ]}
             />
           </div>

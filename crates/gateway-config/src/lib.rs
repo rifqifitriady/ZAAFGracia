@@ -15,6 +15,7 @@ mod path;
 mod protected;
 mod python_plugin;
 mod request;
+mod response_cache;
 mod route;
 mod secret;
 mod structure;
@@ -52,6 +53,11 @@ pub use python_plugin::{
     MAX_PLUGIN_HEADER_VALUE_BYTES, MAX_PLUGIN_PATH_BYTES,
 };
 pub use request::{RequestMeta, RequestMetaError};
+pub use response_cache::{
+    CompiledCache, CompiledCacheStore, DEFAULT_FILL_TIMEOUT_MS, DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_ENTRIES, DEFAULT_MAX_FILL_BYTES, DEFAULT_MAX_HEAD_BYTES, DEFAULT_MAX_TOTAL_BYTES,
+    DEFAULT_MAX_TTL_SECONDS, ENTRY_OVERHEAD_BYTES, is_decided_by_cache,
+};
 pub use route::{select_route, select_route_match};
 pub use secret::{
     DuplicateSecret, MAX_SECRET_BYTES, MAX_SECRET_TOTAL_BYTES, MAX_SECRETS, SECRET_MISSING,

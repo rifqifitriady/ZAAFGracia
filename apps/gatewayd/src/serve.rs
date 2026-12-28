@@ -32,7 +32,7 @@ const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced (and a managed node sends in
 /// `Hello`).
-pub(crate) const CAPABILITIES: [&str; 21] = [
+pub(crate) const CAPABILITIES: [&str; 22] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -54,6 +54,7 @@ pub(crate) const CAPABILITIES: [&str; 21] = [
     "python_plugins",
     "jwt_identity",
     "authorization",
+    "response_cache",
 ];
 
 /// Listed by a managed node only: the standalone `/v1/status` never claims
@@ -628,6 +629,7 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
     );
     register_lua_queue_depth(&metrics, &store);
     register_python_server_metrics(&metrics, &store);
+    gateway_runtime::register_cache_metrics(&metrics, &store);
     let hooks = ServerHooks {
         telemetry,
         metrics: Some(metrics),
@@ -1155,12 +1157,13 @@ mod tests {
     }
 
     #[test]
-    fn the_capability_list_is_unique_and_lists_the_identity_names() {
+    fn the_capability_list_is_unique_and_lists_every_name_once() {
         let mut names = CAPABILITIES.to_vec();
-        // The list has no pinned size and no fixed last name: each name has to be there once.
+        // The list has no pinned order: each name has to be there once.
         assert!(names.contains(&"python_plugins"));
         assert!(names.contains(&"jwt_identity"));
         assert!(names.contains(&"authorization"));
+        assert!(names.contains(&"response_cache"));
         let listed = names.len();
         names.sort_unstable();
         names.dedup();
@@ -1194,6 +1197,9 @@ mod tests {
             if let Some(listeners) = case.get("listeners") {
                 document["spec"]["listeners"] = listeners.clone();
                 document["spec"]["routes"][0]["listener_id"] = listeners[0]["id"].clone();
+            }
+            if let Some(store) = case.get("response_cache_store") {
+                document["spec"]["response_cache_store"] = store.clone();
             }
             let native = parse_config(&serde_json::to_vec(&document).unwrap())
                 .unwrap_or_else(|e| panic!("{name}: {e:?}"));

@@ -1,6 +1,9 @@
 import { act, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import schema from '../../../../../contracts/config/native-v1alpha1.schema.json';
+import type { Policy } from '../../contract/native-config';
 import { loadExampleConfig } from '../../draft/example';
+import { strings } from '../../i18n/strings';
 import { renderApp } from '../../test/renderApp';
 import { renderWithDraft } from '../../test/renderWithDraft';
 import { PoliciesPage } from './PoliciesPage';
@@ -235,5 +238,62 @@ describe('Policies filter', () => {
     await user.click(screen.getByRole('radio', { name: 'JWT 0' }));
     expect(screen.getByText('No policies match this filter.')).toBeInTheDocument();
     expect(screen.queryByRole('list')).toBeNull();
+  });
+});
+
+describe('response cache policies', () => {
+  /** The schema's own default for one field of the cache branch, so a drift between the two fails here. */
+  const cacheBranch = schema.$defs.policy.oneOf.find((b) => b.properties.kind.const === 'response_cache')!
+    .properties as unknown as {
+    ttl: { properties: { max_seconds: { default: number } } };
+    max_body_bytes: { default: number };
+    revision: { default: number };
+  };
+
+  function cacheFacts(policy: Policy): Record<string, string> {
+    const draft = loadExampleConfig();
+    draft.spec.policies.push(policy);
+    renderWithDraft(<PoliciesPage />, draft);
+    const card = screen.getByRole('heading', { name: policy.id }).closest('li')!;
+    return Object.fromEntries(
+      Array.from(card.querySelectorAll('dl > div')).map((row) => [
+        row.querySelector('dt')!.textContent,
+        row.querySelector('dd')!.textContent,
+      ]),
+    );
+  }
+
+  it('shows the values that are set', () => {
+    expect(
+      cacheFacts({
+        id: 'set-cache',
+        kind: 'response_cache',
+        ttl: { max_seconds: 120 },
+        max_body_bytes: 2048,
+        revision: 4,
+      }),
+    ).toMatchObject({ 'Longest lifetime': '120 s', 'Largest body': '2048 bytes', Revision: '4' });
+  });
+
+  it('shows the schema defaults for fields that are not set', () => {
+    expect(cacheBranch.ttl.properties.max_seconds.default).toBe(300);
+    expect(cacheBranch.max_body_bytes.default).toBe(1048576);
+    expect(cacheFacts({ id: 'bare-cache', kind: 'response_cache' })).toMatchObject({
+      'Longest lifetime': `${cacheBranch.ttl.properties.max_seconds.default} s`,
+      'Largest body': `${cacheBranch.max_body_bytes.default} bytes`,
+      Revision: String(cacheBranch.revision.default),
+    });
+  });
+
+  it('falls back for a ttl object that leaves out the longest lifetime', () => {
+    expect(cacheFacts({ id: 'short-cache', kind: 'response_cache', ttl: { default_seconds: 30 } })['Longest lifetime']).toBe(
+      `${cacheBranch.ttl.properties.max_seconds.default} s`,
+    );
+  });
+
+  it('says "1 byte" for a body limit of one', () => {
+    expect(strings.policies.bytes(1)).toBe('1 byte');
+    expect(strings.policies.bytes(2)).toBe('2 bytes');
+    expect(cacheFacts({ id: 'tiny-cache', kind: 'response_cache', max_body_bytes: 1 })['Largest body']).toBe('1 byte');
   });
 });

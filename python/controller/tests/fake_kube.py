@@ -356,6 +356,14 @@ class FakeKube:
                     continue
                 remaining = end - loop.time()
                 if remaining <= 0:
+                    # A bookmark says "everything up to this version was delivered". Events that are still
+                    # queued when the deadline passes are written first, in the same step as the bookmark,
+                    # or the client would resume after them and never see them.
+                    while not watcher.queue.empty():
+                        queued = watcher.queue.get_nowait()
+                        if queued is None:
+                            return
+                        writer.write(chunk(trim(queued)))
                     if query.get("allowWatchBookmarks") == "true" and self.bookmark_at_end:
                         bookmark = {"type": "BOOKMARK", "object": {"kind": "PartialObjectMetadata", "apiVersion": "meta.k8s.io/v1", "metadata": {"resourceVersion": str(self.rv)}}}
                         writer.write(chunk(bookmark))

@@ -25,13 +25,16 @@ dependencies = [
 test = [
   "pytest==9.2.0",
 ]
-# Only to regenerate src/gateway_control/proto (scripts/gen_proto.sh); never imported at runtime.
+# Only to regenerate ../distributor-core/src/gateway_distributor/proto (../distributor-core/scripts/gen_proto.sh); never imported at runtime.
 codegen = [
   "grpcio-tools==1.85.4",
 ]
 
 [project.scripts]
-gateway-control = "gateway_control.cli:main"
+gateway-control = "gateway_control_entry:main"
+
+[tool.setuptools]
+py-modules = ["gateway_control_entry"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

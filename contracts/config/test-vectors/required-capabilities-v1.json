@@ -1,5 +1,5 @@
 {
-  "$comment": "Required capabilities for documents that use the E2b1 identity and authorization fields, and for a listener that names its certificate by reference (E2a). The control plane (gateway_control.distributor.capabilities.required_capabilities) must derive exactly `required` for each case, in the order of its NAMES list, and gatewayd must list every name in `required` (its CAPABILITIES, or MANAGED_ONLY_CAPABILITIES for a name only a managed node lists). A case with `listeners` replaces spec.listeners and its route is bound to the first of them. Each case builds a document from `base` with the listed policies bound to route `echo-route`; every document must also pass gateway_config::parse_config and compile. Consumed by python/control-plane/tests/test_outbox_consumer.py and the gatewayd serve tests.",
+  "$comment": "Required capabilities for documents that use the E2b1 identity and authorization fields, the E4a response cache, and for a listener that names its certificate by reference (E2a). The control plane (gateway_control.distributor.capabilities.required_capabilities) must derive exactly `required` for each case, in the order of its NAMES list, and gatewayd must list every name in `required` (its CAPABILITIES, or MANAGED_ONLY_CAPABILITIES for a name only a managed node lists). A case with `listeners` replaces spec.listeners and its route is bound to the first of them; a case with `response_cache_store` sets spec.response_cache_store. Each case builds a document from `base` with the listed policies bound to route `echo-route`; every document must also pass gateway_config::parse_config and compile. Consumed by python/control-plane/tests/test_outbox_consumer.py and the gatewayd serve tests.",
   "version": 1,
   "base": {
     "apiVersion": "gateway.example.org/v1alpha1",
@@ -421,6 +421,86 @@
         "managed",
         "jwt",
         "local_rate_limit",
+        "jwt_identity",
+        "authorization"
+      ]
+    },
+    {
+      "name": "response_cache_policy_and_store",
+      "why": "the response_cache kind and the response_cache_store object are unknown to an older node (E4a)",
+      "response_cache_store": {},
+      "policies": [
+        {
+          "id": "catalog-cache",
+          "kind": "response_cache"
+        }
+      ],
+      "route_policy_ids": [
+        "catalog-cache"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "response_cache"
+      ]
+    },
+    {
+      "name": "response_cache_store_without_a_policy",
+      "why": "the store object alone is a field an older node rejects (E4a)",
+      "response_cache_store": {},
+      "policies": [],
+      "route_policy_ids": [],
+      "required": [
+        "routing",
+        "managed",
+        "response_cache"
+      ]
+    },
+    {
+      "name": "response_cache_with_identity_and_authorization",
+      "why": "the names come back in the order of the control plane's NAMES list, whatever order the document uses them in",
+      "response_cache_store": {},
+      "policies": [
+        {
+          "id": "jwt-orders",
+          "kind": "jwt",
+          "algorithm": "RS256",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+          "refresh_seconds": 300,
+          "max_stale_seconds": 900,
+          "clock_skew_seconds": 30,
+          "identity": {
+            "scope_claims": [
+              "scope"
+            ]
+          }
+        },
+        {
+          "id": "orders-read",
+          "kind": "authorization",
+          "require": {
+            "scopes_any": [
+              "orders:read"
+            ]
+          }
+        },
+        {
+          "id": "catalog-cache",
+          "kind": "response_cache"
+        }
+      ],
+      "route_policy_ids": [
+        "jwt-orders",
+        "orders-read",
+        "catalog-cache"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "jwt",
+        "response_cache",
         "jwt_identity",
         "authorization"
       ]

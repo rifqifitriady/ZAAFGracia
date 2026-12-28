@@ -14,6 +14,14 @@ on:
       - "docs/runbooks/**"
       - "examples/standalone/**"
       - "tests/performance/short_soak.py"
+      - "tests/performance/cache_soak.py"
+      - "tests/integration/cache_upstream.py"
+      - "tests/integration/test_response_cache.py"
+      - "tests/integration/upstreams.py"
+      - "tests/integration/test_cors.py"
+      - "tests/integration/test_ip_access.py"
+      - "tests/integration/test_policy.py"
+      - "tests/integration/conftest.py"
       - ".github/workflows/package.yml"
       - ".github/workflows/release.yml"
   push:
@@ -30,6 +38,14 @@ on:
       - "docs/runbooks/**"
       - "examples/standalone/**"
       - "tests/performance/short_soak.py"
+      - "tests/performance/cache_soak.py"
+      - "tests/integration/cache_upstream.py"
+      - "tests/integration/test_response_cache.py"
+      - "tests/integration/upstreams.py"
+      - "tests/integration/test_cors.py"
+      - "tests/integration/test_ip_access.py"
+      - "tests/integration/test_policy.py"
+      - "tests/integration/conftest.py"
       - ".github/workflows/package.yml"
       - ".github/workflows/release.yml"
   workflow_dispatch:
@@ -124,22 +140,35 @@ jobs:
             --ignore=tests/integration/test_python_plugin_managed.py
       - name: Short soak
         id: soak
+        # The release call passes 600 s; the rest of the step is start-up and the report.
+        timeout-minutes: 25
         env:
           SOAK_SECONDS: ${{ inputs.soak-seconds || 120 }}
         run: |
           mkdir -p dist
           .venv-e2e/bin/python tests/performance/short_soak.py --binary target/release/gatewayd \
             --duration "$SOAK_SECONDS" --rate 200 --report "dist/soak-${{ matrix.arch }}.json"
-      # On success the report and the gateway log ship in the dist artifact
+      - name: Response cache soak
+        id: cache-soak
+        timeout-minutes: 25
+        env:
+          SOAK_SECONDS: ${{ inputs.soak-seconds || 120 }}
+        run: |
+          mkdir -p dist
+          GATEWAYD_BIN="$PWD/target/release/gatewayd" .venv-e2e/bin/python tests/performance/cache_soak.py \
+            --duration "$SOAK_SECONDS" --output "dist/cache-soak-${{ matrix.arch }}.json"
+      # On success the reports and the gateway log ship in the dist artifact
       # below; a failed soak skips that upload, so keep its evidence here.
       - name: Upload soak evidence
-        if: ${{ failure() && steps.soak.conclusion == 'failure' }}
+        if: ${{ failure() && (steps.soak.conclusion == 'failure' || steps.cache-soak.conclusion == 'failure') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: soak-failure-${{ matrix.arch }}
           path: |
             dist/soak-${{ matrix.arch }}.json
             dist/soak-${{ matrix.arch }}-gateway.log
+            dist/cache-soak-${{ matrix.arch }}.json
+            dist/cache-soak-${{ matrix.arch }}-gateway.log
           if-no-files-found: warn
           retention-days: 14
       - name: Package tarball
@@ -158,6 +187,20 @@ jobs:
         run: deploy/tests/plugin-managed-smoke.sh "dist/zaaf-gracia-$VERSION-linux-${{ matrix.arch }}.tar.gz"
       - name: Container test
         run: deploy/tests/container-smoke.sh target/release/gatewayd "zaaf-gracia:$VERSION-${{ matrix.arch }}"
+      # Same scanner, version and settings as the controller image in controller.yml. The image built by
+      # the container test is still in the local daemon; a fixed high or critical finding fails Package
+      # (and so a release). Findings with no upstream fix are not reported.
+      - name: Scan the gateway image for known vulnerabilities (fails on a fixed high or critical finding)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: zaaf-gracia:${{ env.VERSION }}-${{ matrix.arch }}
+          version: v0.70.0
+          scan-type: image
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          ignore-unfixed: "true"
+          exit-code: "1"
+          hide-progress: true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.arch }}

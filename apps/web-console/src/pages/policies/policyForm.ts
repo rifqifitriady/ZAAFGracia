@@ -23,6 +23,8 @@ export function blankPolicy(kind: EditablePolicyKind): Policy {
       return { id: '', kind: 'ip_access', allow: [], deny: [] };
     case 'cors':
       return { id: '', kind: 'cors', allow_origins: [], allow_methods: ['GET'] };
+    case 'response_cache':
+      return { id: '', kind: 'response_cache' };
   }
 }
 
@@ -33,6 +35,7 @@ export const NUMERIC_FIELDS = {
   ip_access: [] as const satisfies (keyof IpAccessPolicy)[],
   cors: ['max_age_seconds'] as const satisfies (keyof CorsPolicy)[],
   authorization: [] as const,
+  response_cache: [] as const,
 };
 
 /** Integer fields that may be left empty: empty text means the key is absent. */
@@ -55,6 +58,9 @@ const BOOLEAN_FIELDS = new Set<string>(['allow_credentials']);
 export type PolicyForm = Record<string, string>;
 
 export function toForm(policy: Policy): PolicyForm {
+  // The cache policy has nested and list fields the form cannot show; only the id is edited and
+  // `fromForm` keeps every other field of the original untouched.
+  if (policy.kind === 'response_cache') return { id: policy.id };
   return Object.fromEntries(
     Object.entries(policy)
       .filter(([k, v]) => isFormValue(k, v))

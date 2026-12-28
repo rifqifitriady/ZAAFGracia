@@ -25,10 +25,12 @@ from conftest import RunningDistributor, execute, insert_set, publish_document, 
 from fake_node import FakeNode, apply_result, heartbeat, hello
 from pki import TestCa
 
-from gateway_control.distributor import outbox_consumer, plan_cache, sessions
+from gateway_control.distributor import outbox_consumer, plan_cache
 from gateway_control.problems import Problem
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.store.drafts import canonical_bytes
+
+from gateway_distributor import sessions
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 
 Start = Callable[..., RunningDistributor]
 Connect = Callable[..., FakeNode]
@@ -57,7 +59,7 @@ def test_reported_revisions_parse_strictly() -> None:
     assert sessions.revision_of(good, mine) == (2, 3, b"x" * 32)
     nothing = (None, None, None)
     assert sessions.revision_of(pb.Revision(snapshot_id=f"{mine}/2/3", epoch="2", generation=3, payload_sha256=b"x"), mine) == nothing
-    # Only a revision of the node's own set counts (review MF1): another set's, or no set prefix.
+    # Only a revision of the node's own set counts: another set's, or no set prefix.
     for snapshot_id in (f"{other}/2/3", f"{mine}x/2/3", str(mine), "s/2/3", ""):
         assert sessions.revision_of(pb.Revision(snapshot_id=snapshot_id, epoch="2", generation=3, payload_sha256=b"x" * 32), mine) == nothing
 
@@ -326,6 +328,7 @@ EDGE_DOCUMENTS = {
     "ip_access": {"policies": [{"id": "p", "kind": "ip_access", "allow": ["10.0.0.0/8"]}]},
     "cors": {"policies": [{"id": "p", "kind": "cors", "allow_origins": ["*"], "allow_methods": ["GET"]}]},
     "route_filters": {"routes": [{"id": "r", "filters": [{"type": "url_rewrite", "hostname": "orders.internal"}]}]},
+    "response_cache": {"policies": [{"id": "c", "kind": "response_cache"}]},
 }
 
 
@@ -340,6 +343,19 @@ def test_a_node_without_an_edge_capability_is_incompatible_with_a_document_that_
     node.no_snapshot(2.0)
     assert rows(database, "SELECT compatibility, missing_capabilities FROM node_status WHERE node_id = 'edge-1'") == [
         ("incompatible", [name])
+    ]
+
+
+def test_a_node_without_the_response_cache_is_incompatible_with_a_document_that_only_has_the_store(
+    start_distributor: Start, connect_node: Connect, database: str, payments: str
+) -> None:
+    """The store object alone (no cache policy) needs `response_cache` too."""
+    running = start_distributor()
+    node = connect_node(running, capabilities=tuple(c for c in fake_gatewayd_capabilities() if c != "response_cache"))
+    publish_document(database, payments, {**DOCUMENT, "spec": {"response_cache_store": {}}})
+    node.no_snapshot(2.0)
+    assert rows(database, "SELECT compatibility, missing_capabilities FROM node_status WHERE node_id = 'edge-1'") == [
+        ("incompatible", ["response_cache"])
     ]
 
 
@@ -513,7 +529,7 @@ def test_hello_ack_and_heartbeats_fill_the_status_row(
 def test_a_revision_of_another_set_is_never_recorded_for_this_one(
     start_distributor: Start, connect_node: Connect, database: str, payments: str
 ) -> None:
-    """Review MF1 / N-1: a node moved from `orders` to `payments` reports `orders`' revision until it
+    """A node moved from `orders` to `payments` reports `orders`' revision until it
     restarts. It must not raise `payments`' fence nor show as `payments`' active revision."""
     orders = insert_set(database, "orders")
     publish_document(database, payments, doc(1))
@@ -663,6 +679,44 @@ def test_a_second_distributor_cannot_share_the_port(start_distributor: Start, ma
             running.call(start())
     finally:
         running.call(second.stop())
+
+
+@pytest.mark.parametrize("how", ["listen_fails", "cancelled"])
+def test_a_start_that_fails_or_is_cancelled_part_way_stops_everything_it_started(
+    start_distributor: Start, make_settings: Callable[..., Any], distributor_section: dict[str, Any], monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """Whatever `start` did before the failure (the pool, the background tasks, the core) is stopped again."""
+    from gateway_control.distributor.server import Distributor, ListenUnavailable
+
+    running = start_distributor()  # only for its event loop and database
+    second = Distributor(make_settings(distributor=distributor_section))
+
+    async def listens_never() -> None:
+        if how == "listen_fails":
+            raise ListenUnavailable("distributor.listen.address")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(second.core, "start", listens_never)
+
+    async def attempt() -> None:
+        task = asyncio.ensure_future(second.start())
+        if how == "cancelled":
+            deadline = asyncio.get_running_loop().time() + 5
+            while not second._tasks:  # the background tasks exist: start is waiting for LISTEN or in the core's start
+                if asyncio.get_running_loop().time() > deadline:
+                    raise AssertionError("start did not reach its background tasks")
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            task.cancel()
+        with pytest.raises(ListenUnavailable if how == "listen_fails" else asyncio.CancelledError):
+            await task
+
+    running.call(attempt())
+
+    async def state() -> tuple[bool, bool, bool]:
+        return second.stopping, all(task.done() for task in second._tasks), second.db._pool.closed
+
+    assert running.call(state()) == (True, True, True)
 
 
 # --- addresses -----------------------------------------------------------------------------------
@@ -954,7 +1008,7 @@ def test_a_restore_cancels_a_pending_retry_of_a_lost_revision(
     scheduled: list[tuple[str, float]],
     restore: str,
 ) -> None:
-    """Review N1: generation 3 is NACKed for a temporary reason, then a restore loses it. The pass
+    """Generation 3 is NACKed for a temporary reason, then a restore loses it. The pass
     that sees the restore cancels the retry: the database, not the stream, decides what is sent.
     `replaced`: the reconcile finds generation 2; `republished`: the claim installs a new
     generation 2; `dropped`: no revision is left."""
@@ -990,7 +1044,7 @@ def test_a_restore_cancels_a_pending_retry_of_a_lost_revision(
     assert len(scheduled) == 1
 
 
-# --- stream liveness (owner decision OD2, security review M4) ------------------------------------
+# --- stream liveness (owner decision OD2) ---------------------------------------------------------
 
 
 class NodeProcess:
@@ -1112,13 +1166,13 @@ def test_the_stream_cap_counts_live_handlers_not_only_the_registry(
     assert connect_node(running, "edge-2").ended() == (grpc.StatusCode.RESOURCE_EXHAUSTED, "too_many_streams")
 
 
-# --- gRPC server limits (owner decisions OD2 and OD3, security review M2) ------------------------
+# --- gRPC server limits (owner decisions OD2 and OD3) ---------------------------------
 
 
 def test_the_server_gets_keepalive_handshake_connection_and_rpc_limits(
     start_distributor: Start, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from gateway_control.distributor import server
+    from gateway_distributor import server
 
     seen: list[dict[str, Any]] = []
     real = grpc.aio.server
@@ -1149,7 +1203,7 @@ def test_the_server_gets_keepalive_handshake_connection_and_rpc_limits(
 def test_a_connection_that_never_starts_tls_is_closed_at_the_handshake_timeout(
     start_distributor: Start, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from gateway_control.distributor import server
+    from gateway_distributor import server
 
     monkeypatch.setattr(server, "HANDSHAKE_TIMEOUT_MS", 300)
     running = start_distributor()
@@ -1170,7 +1224,7 @@ def test_keepalive_cuts_a_paused_node_and_spares_a_live_one(
     """Keepalive cuts a peer that stopped answering at the transport, also where the stream's own
     timers do not (here: idle and heartbeat pushed out of the way). A live node answers the PINGs,
     and neither side calls them too many."""
-    from gateway_control.distributor import server
+    from gateway_distributor import server
 
     monkeypatch.setattr(server, "KEEPALIVE_TIME_MS", 200)
     monkeypatch.setattr(server, "KEEPALIVE_TIMEOUT_MS", 500)
@@ -1193,7 +1247,7 @@ def test_keepalive_cuts_a_paused_node_and_spares_a_live_one(
 def test_the_rpc_cap_and_the_connection_age_apply(
     start_distributor: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from gateway_control.distributor import server
+    from gateway_distributor import server
 
     monkeypatch.setattr(sessions, "MAX_STREAMS", 1)
     monkeypatch.setattr(server, "RPC_HEADROOM", 0)
@@ -1213,7 +1267,7 @@ def test_the_rpc_cap_and_the_connection_age_apply(
     running.wait_open("edge-1")
 
 
-# --- C3: per-node desired revision (spec §4.5, §9) and the accept fixes (review L1, N-6) ----------
+# --- C3: per-node desired revision (spec §4.5, §9) and the accept fixes -------------------------
 
 
 def transition(database: str, set_id: str, generation: int, state: str) -> None:
@@ -1268,8 +1322,13 @@ def test_a_canary_sends_the_target_to_the_cohort_and_the_baseline_to_the_others(
         return (int(snapshot.revision.epoch), snapshot.revision.generation)
 
     assert (applied(canary, "edge-1"), applied(other, "edge-2")) == ((1, 2), (1, 1))
-    rows_sent = rows(database, "SELECT node_id, last_sent_generation FROM node_status ORDER BY node_id")
-    assert rows_sent == [("edge-1", 2), ("edge-2", 1)], "last_sent_* records each node's own desired revision"
+
+    def rows_sent() -> list[tuple[str, int | None]]:
+        return rows(database, "SELECT node_id, last_sent_generation FROM node_status ORDER BY node_id")
+
+    # `last_sent_*` is written after the snapshot is on the wire, so a node can ACK before the row lands.
+    wait_until(lambda: rows_sent() == [("edge-1", 2), ("edge-2", 1)])
+    assert rows_sent() == [("edge-1", 2), ("edge-2", 1)], "last_sent_* records each node's own desired revision"
 
     reacted_to(retracts, lambda: transition(database, payments, 2, "halted"))
     assert retracts[-1][1] == "halted", "the consumer holds the halted plan and has offered it to every stream"
@@ -1357,7 +1416,7 @@ def test_accept_writes_only_for_a_node_still_registered_to_the_set_and_resets_co
 def test_a_node_moved_to_another_set_between_lookup_and_accept_is_refused(
     start_distributor: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review L1: the registration is read before Hello; a move committed before the accept write
+    """The registration is read before Hello; a move committed before the accept write
     refuses the stream instead of writing a status row for the old set."""
     from gateway_control.distributor import server
 
@@ -1377,7 +1436,7 @@ def test_a_node_moved_to_another_set_between_lookup_and_accept_is_refused(
     assert rows(database, "SELECT count(*) FROM node_status") == [(0,)]
 
 
-# --- the per-node retract rule, nodes outside the plan's cohort (review of Task 9) ----------------
+# --- the per-node retract rule, nodes outside the plan's cohort ---------------------------------
 
 
 def plan_with(state: str, version: int, cohort: tuple[str, ...] = ("edge-1",), epoch: int = 1) -> plan_cache.SetPlan:

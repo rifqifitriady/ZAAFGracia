@@ -15,6 +15,9 @@ use crate::python_plugin::{
     CompiledPluginServer, CompiledPythonPlugin, check_owned_conflicts, compile_python_plugin,
     compile_server,
 };
+use crate::response_cache::{
+    self, CompiledCache, CompiledCacheStore, compile_policy, compile_store,
+};
 
 /// Inputs that change how a configuration compiles. Standalone file mode is
 /// the only context in V2; managed and Kubernetes contexts come later.
@@ -47,6 +50,8 @@ pub struct CompiledConfig {
     /// order (C4). A route's `plugin_ids` mixes Lua and Python ids: look an
     /// id up with `python_plugin`.
     pub python_plugins: Vec<CompiledPythonPlugin>,
+    /// `spec.response_cache_store`, defaults resolved (E4).
+    pub cache_store: Option<CompiledCacheStore>,
 }
 
 impl CompiledConfig {
@@ -203,6 +208,8 @@ pub struct CompiledRoute {
     pub cors: Option<Arc<CompiledCors>>,
     /// `None` when the route has no `filters` (E1b).
     pub filters: Option<CompiledFilters>,
+    /// The route's `response_cache` policy (at most one; E4).
+    pub cache: Option<Arc<CompiledCache>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -390,9 +397,11 @@ pub fn compile_config(
                 cors_policies.insert(&c.id, Arc::new(compile_cors(c, &p, &mut problems)));
             }
             Policy::Authorization(a) => authorization::check_values(i, a, &mut problems),
-            Policy::LocalRateLimit(_) | Policy::Jwt(_) => {}
+            Policy::LocalRateLimit(_) | Policy::Jwt(_) | Policy::ResponseCache(_) => {}
         }
     }
+    let cache_store = spec.response_cache_store.as_ref().map(compile_store);
+    response_cache::check(spec, cache_store.as_ref(), &policy_ids, &mut problems);
 
     // Plugin servers and the Python entries that use them (C4).
     let mut plugin_servers = Vec::new();
@@ -508,6 +517,18 @@ pub fn compile_config(
                 .collect(),
             cors: dedup_ids(&r.policy_ids).find_map(|id| cors_policies.get(id).cloned()),
             filters: compile_filters(r, &p, &mut problems),
+            cache: dedup_ids(&r.policy_ids).find_map(|id| {
+                let &index = policy_ids.get(id)?;
+                let Policy::ResponseCache(policy) = &spec.policies[index] else {
+                    return None;
+                };
+                let binds_cors = dedup_ids(&r.policy_ids).any(|other| {
+                    policy_ids
+                        .get(other)
+                        .is_some_and(|&k| matches!(spec.policies[k], Policy::Cors(_)))
+                });
+                Some(Arc::new(compile_policy(policy, binds_cors)))
+            }),
         });
     }
 
@@ -582,6 +603,7 @@ pub fn compile_config(
         order,
         plugin_servers,
         python_plugins,
+        cache_store,
     })
 }
 

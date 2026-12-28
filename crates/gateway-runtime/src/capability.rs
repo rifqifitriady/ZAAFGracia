@@ -4,11 +4,11 @@
 //! not run, so `serve` refuses configurations that bind unavailable
 //! capabilities, and warns about configured values it does not apply yet.
 //! JWT and rate-limit policies, JWT identity and authorization policies, Lua
-//! plugins and Python plugins are enforced by this build; nothing is
-//! unavailable at present, and the refusal seam is kept for the next
-//! capability that a document can ask for before it runs.
+//! plugins and Python plugins are enforced by this build. The response cache
+//! is enforced for public responses only: a `partition` other than `none`
+//! needs the identity work of E2 and is refused until then.
 
-use gateway_config::{CompiledConfig, ListenerProtocol, Policy, Problem};
+use gateway_config::{CachePartition, CompiledConfig, ListenerProtocol, Method, Policy, Problem};
 
 pub const CAPABILITY_UNAVAILABLE: &str = "CAPABILITY_UNAVAILABLE";
 pub const NOT_ENFORCED: &str = "NOT_ENFORCED";
@@ -38,11 +38,24 @@ pub fn unavailable_capabilities(config: &CompiledConfig) -> Vec<Problem> {
 /// runtime since C4b (`python_set.rs`), and a plugin server that cannot be
 /// reached or does not match fails the prepare with `PLUGIN_UNAVAILABLE` or
 /// `PLUGIN_INVALID` instead. What remains is a listener that names its
-/// certificate by secret reference: it needs a managed node, because a
-/// standalone process has no bundle to resolve it from. The seam is shared by
+/// certificate by secret reference, which needs a managed node because a
+/// standalone process has no bundle to resolve it from, and a response cache
+/// partitioned by identity, which waits for E2. The seam is shared by
 /// `serve`, reload and the managed first snapshot, like `admin_warnings`.
 pub fn unavailable_capabilities_in(config: &CompiledConfig, mode: Mode) -> Vec<Problem> {
     let mut problems = Vec::new();
+    for (i, policy) in config.native.spec.policies.iter().enumerate() {
+        let Policy::ResponseCache(cache) = policy else {
+            continue;
+        };
+        if cache.partition.is_some_and(|p| p != CachePartition::None) {
+            problems.push(Problem::new(
+                CAPABILITY_UNAVAILABLE,
+                format!("/spec/policies/{i}/partition"),
+                "this build cannot partition the cache by identity",
+            ));
+        }
+    }
     if mode == Mode::Standalone {
         for (i, listener) in config.listeners.iter().enumerate() {
             let by_reference = listener.tls.as_ref().is_some_and(|tls| {
@@ -205,6 +218,52 @@ fn other_warnings(config: &CompiledConfig) -> Vec<Problem> {
         }
     }
     warnings.extend(plugin_server_warnings(config));
+    warnings.extend(response_cache_warnings(config));
+    warnings
+}
+
+/// The response cache: a store nothing uses, a policy no request can reach, and
+/// credentials that make every request bypass it.
+fn response_cache_warnings(config: &CompiledConfig) -> Vec<Problem> {
+    let spec = &config.native.spec;
+    let mut warnings = Vec::new();
+    if spec.response_cache_store.is_some() && !config.routes.iter().any(|r| r.cache.is_some()) {
+        warnings.push(Problem::new(
+            NOT_ENFORCED,
+            "/spec/response_cache_store",
+            "the store stays empty because no route binds response_cache",
+        ));
+    }
+    for (index, route) in config.routes.iter().enumerate() {
+        let Some(cache) = &route.cache else { continue };
+        let reads = route.matches.iter().any(|m| {
+            m.methods.is_empty()
+                || m.methods
+                    .iter()
+                    .any(|method| matches!(method, Method::GET | Method::HEAD))
+        });
+        if !reads {
+            warnings.push(Problem::new(
+                NOT_ENFORCED,
+                format!("/spec/routes/{index}"),
+                "response_cache never applies: the route does not match GET or HEAD",
+            ));
+        }
+        let authenticated = spec
+            .policies
+            .iter()
+            .any(|p| matches!(p, Policy::Jwt(_)) && route.policy_ids.iter().any(|id| id == p.id()));
+        if authenticated
+            && cache.partition == CachePartition::None
+            && let Some(position) = spec.policies.iter().position(|p| p.id() == cache.policy_id)
+        {
+            warnings.push(Problem::new(
+                NOT_ENFORCED,
+                format!("/spec/policies/{position}/partition"),
+                "requests that carry credentials bypass the cache while partition is none",
+            ));
+        }
+    }
     warnings
 }
 

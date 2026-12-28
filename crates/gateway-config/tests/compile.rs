@@ -50,6 +50,7 @@ fn compiles_every_shipped_example() {
         "gateway-edge.json",
         "gateway-versioning.json",
         "gateway-python.json",
+        "gateway-cache.json",
     ] {
         let path = format!(
             "{}/../../examples/standalone/{name}",

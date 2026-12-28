@@ -127,6 +127,11 @@ struct Inner {
     rate_limited: BTreeMap<String, u64>,
     ip_denied: BTreeMap<String, u64>,
     cors_preflights: BTreeMap<(String, &'static str), u64>,
+    cache_requests: BTreeMap<(String, &'static str), u64>,
+    cache_bypass: BTreeMap<&'static str, u64>,
+    cache_not_stored: BTreeMap<&'static str, u64>,
+    cache_lock_waits: BTreeMap<&'static str, u64>,
+    cache_lock_wait: Option<Histogram>,
     client_ip_fallbacks: BTreeMap<(String, &'static str), u64>,
     plugin_failures: BTreeMap<(String, &'static str), u64>,
     plugin_bypassed: BTreeMap<(String, &'static str), u64>,
@@ -191,6 +196,11 @@ const BUILT_IN: &[&str] = &[
     "plugin_bypassed_total",
     "plugin_rejections_total",
     "plugin_call_seconds",
+    "cache_requests_total",
+    "cache_bypass_total",
+    "cache_not_stored_total",
+    "cache_lock_waits_total",
+    "cache_lock_wait_seconds",
 ];
 
 /// Values read at scrape time. A separate lock: they are copied (cheap
@@ -316,6 +326,11 @@ impl Metrics {
             rate_limited,
             ip_denied,
             cors_preflights,
+            cache_requests,
+            cache_bypass,
+            cache_not_stored,
+            cache_lock_waits,
+            cache_lock_wait,
             client_ip_fallbacks,
             plugin_failures,
             plugin_bypassed,
@@ -397,6 +412,42 @@ impl Metrics {
             )
         {
             *count += 1;
+        }
+        if let Some(cache) = obs.cache {
+            if let Some(count) = slot(
+                cache_requests,
+                (route.clone(), cache.result),
+                || (other(), cache.result),
+                series,
+                || 0,
+            ) {
+                *count += 1;
+            }
+            // The reasons are closed sets, so they carry no route label.
+            if let Some(reason) = cache.reason {
+                let reasons = if cache.result == "bypass" {
+                    &mut *cache_bypass
+                } else {
+                    &mut *cache_not_stored
+                };
+                if let Some(count) = slot(reasons, reason, || reason, series, || 0) {
+                    *count += 1;
+                }
+            }
+            if let Some(wait) = cache.wait {
+                let outcome = match (cache.result, cache.reason) {
+                    (_, Some("lock_retry_limit")) => "retry_limit",
+                    (_, Some("lock_give_up")) => "give_up",
+                    ("hit", _) => "done",
+                    _ => "retry",
+                };
+                if let Some(count) = slot(cache_lock_waits, outcome, || outcome, series, || 0) {
+                    *count += 1;
+                }
+                cache_lock_wait
+                    .get_or_insert_with(|| Histogram::new(&DURATION_BUCKETS))
+                    .observe(wait);
+            }
         }
         if let Some((listener, reason)) = fallback
             && let Some(count) = slot(
@@ -481,6 +532,7 @@ impl Metrics {
             + inner.rate_limited.len()
             + inner.ip_denied.len()
             + inner.cors_preflights.len()
+            + inner.cache_requests.len()
             + inner.plugin_failures.len()
             + inner.plugin_bypassed.len()
             + inner.plugin_rejections.len();
@@ -490,6 +542,7 @@ impl Metrics {
         inner.rate_limited.retain(|r, _| kept(r));
         inner.ip_denied.retain(|r, _| kept(r));
         inner.cors_preflights.retain(|(r, _), _| kept(r));
+        inner.cache_requests.retain(|(r, _), _| kept(r));
         inner.plugin_failures.retain(|(r, _), _| kept(r));
         inner.plugin_bypassed.retain(|(r, _), _| kept(r));
         inner.plugin_rejections.retain(|r, _| kept(r));
@@ -499,6 +552,7 @@ impl Metrics {
             + inner.rate_limited.len()
             + inner.ip_denied.len()
             + inner.cors_preflights.len()
+            + inner.cache_requests.len()
             + inner.plugin_failures.len()
             + inner.plugin_bypassed.len()
             + inner.plugin_rejections.len();
@@ -668,7 +722,8 @@ impl Metrics {
     }
 
     /// Adds a gauge with one label (a configuration id) read at scrape time.
-    /// Returns `false`, and adds nothing, when `name` is already taken (see
+    /// Once the scrape would pass `MAX_SERIES`, the rows that do not fit fold
+    /// into one `_other` row holding their sum. Returns `false`, and adds nothing, when `name` is already taken (see
     /// `register`).
     pub fn register_labelled_gauge(
         &self,
@@ -959,6 +1014,59 @@ impl Metrics {
         );
         labelled_counters(
             &mut out,
+            "cache_requests_total",
+            "Requests on routes that bind response_cache, by route and result.",
+            &inner
+                .cache_requests
+                .iter()
+                .map(|((r, result), v)| {
+                    (
+                        format!("route=\"{}\",result=\"{result}\"", label_value(r)),
+                        *v,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        labelled_counters(
+            &mut out,
+            "cache_bypass_total",
+            "Requests that did not use the cache, by closed reason.",
+            &inner
+                .cache_bypass
+                .iter()
+                .map(|(reason, v)| (format!("reason=\"{reason}\""), *v))
+                .collect::<Vec<_>>(),
+        );
+        labelled_counters(
+            &mut out,
+            "cache_not_stored_total",
+            "Responses the cache did not store, by closed reason.",
+            &inner
+                .cache_not_stored
+                .iter()
+                .map(|(reason, v)| (format!("reason=\"{reason}\""), *v))
+                .collect::<Vec<_>>(),
+        );
+        labelled_counters(
+            &mut out,
+            "cache_lock_waits_total",
+            "Requests that waited behind another fill, by outcome.",
+            &inner
+                .cache_lock_waits
+                .iter()
+                .map(|(outcome, v)| (format!("outcome=\"{outcome}\""), *v))
+                .collect::<Vec<_>>(),
+        );
+        if let Some(wait) = &inner.cache_lock_wait {
+            plain_histogram(
+                &mut out,
+                "cache_lock_wait_seconds",
+                "Time requests spent waiting behind a fill.",
+                wait,
+            );
+        }
+        labelled_counters(
+            &mut out,
             "client_ip_fallbacks_total",
             "Requests whose forwarded client chain was not used, by listener and reason.",
             &inner
@@ -1018,7 +1126,19 @@ impl Metrics {
         let mut rendered = inner.series;
         for source in &sources.labelled {
             header(&mut out, source.name, source.help, source.kind);
-            for (label, value) in (source.read)() {
+            let mut rows = (source.read)();
+            // A scrape-time family has no cap of its own (cached routes, for
+            // one). Once its rows would pass `MAX_SERIES`, the ones that do
+            // not fit fold into one `_other` row holding their sum.
+            if rendered + rows.len() > MAX_SERIES {
+                let keep = MAX_SERIES.saturating_sub(rendered + 1).min(rows.len());
+                let folded: f64 = rows.split_off(keep).iter().map(|(_, v)| *v).sum();
+                match rows.iter_mut().find(|(label, _)| label == OTHER) {
+                    Some((_, value)) => *value += folded,
+                    None => rows.push((OTHER.to_string(), folded)),
+                }
+            }
+            for (label, value) in rows {
                 rendered += 1;
                 let _ = writeln!(
                     out,
@@ -1185,6 +1305,21 @@ fn histograms(
     }
 }
 
+/// A histogram with no label.
+fn plain_histogram(out: &mut String, name: &str, help: &str, h: &Histogram) {
+    header(out, name, help, "histogram");
+    for (bound, count) in h.bounds.iter().zip(&h.counts) {
+        let _ = writeln!(out, "{PREFIX}{name}_bucket{{le=\"{bound}\"}} {count}");
+    }
+    let _ = writeln!(
+        out,
+        "{PREFIX}{name}_bucket{{le=\"+Inf\"}} {}\n{PREFIX}{name}_sum {}\n{PREFIX}{name}_count {}",
+        h.count,
+        Number(h.sum),
+        h.count
+    );
+}
+
 /// Resident memory and open file descriptors, read from `/proc` at scrape
 /// time. Empty where `/proc` does not exist (macOS).
 fn process_metrics() -> Vec<(&'static str, &'static str, f64)> {
@@ -1214,7 +1349,7 @@ fn process_metrics() -> Vec<(&'static str, &'static str, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observation::PythonCall;
+    use crate::observation::{CacheObservation, PythonCall};
 
     fn obs(route: Option<&'static str>, status: u16) -> Observation<'static> {
         Observation {
@@ -1338,6 +1473,92 @@ mod tests {
         assert!(text.contains(
             "gatewayd_requests_total{route=\"_other\",status_class=\"5xx\",error=\"g\"}"
         ));
+    }
+
+    #[test]
+    fn cache_results_reasons_and_waits_have_their_own_families_under_the_cap() {
+        let m = Metrics::new("t");
+        let cached = |route, result, reason, wait: Option<u64>| Observation {
+            cache: Some(CacheObservation {
+                result,
+                reason,
+                age_seconds: None,
+                wait: wait.map(Duration::from_millis),
+            }),
+            ..obs(Some(route), 200)
+        };
+        m.observe(&cached("a", "miss", None, None));
+        m.observe(&cached("a", "hit", None, Some(40)));
+        m.observe(&cached("a", "bypass", Some("authorization"), None));
+        m.observe(&cached("a", "miss", Some("set_cookie"), None));
+        m.observe(&cached("a", "miss", Some("lock_give_up"), Some(900)));
+        m.observe(&obs(Some("b"), 200));
+        let text = m.render();
+        for series in [
+            "gatewayd_cache_requests_total{route=\"a\",result=\"miss\"} 3",
+            "gatewayd_cache_requests_total{route=\"a\",result=\"hit\"} 1",
+            "gatewayd_cache_requests_total{route=\"a\",result=\"bypass\"} 1",
+            "gatewayd_cache_bypass_total{reason=\"authorization\"} 1",
+            "gatewayd_cache_not_stored_total{reason=\"set_cookie\"} 1",
+            "gatewayd_cache_lock_waits_total{outcome=\"done\"} 1",
+            "gatewayd_cache_lock_waits_total{outcome=\"give_up\"} 1",
+            "gatewayd_cache_lock_wait_seconds_count 2",
+        ] {
+            assert!(text.contains(series), "{series}\n{text}");
+        }
+        // A route without a cache has no cache series.
+        assert!(!text.contains("route=\"b\",result="));
+
+        // The route label obeys the series cap like every other family.
+        let m = Metrics::new("t");
+        for i in 0..2 * MAX_SERIES {
+            m.observe(&cached(leak(format!("r{i}")), "hit", None, None));
+        }
+        assert!(m.series() <= MAX_SERIES, "{}", m.series());
+        assert!(
+            m.render()
+                .contains("gatewayd_cache_requests_total{route=\"_other\",result=\"hit\"}")
+        );
+    }
+
+    #[test]
+    fn cache_lock_wait_outcomes_and_every_reason_class_are_counted_and_routes_pruned() {
+        let m = Metrics::new("t");
+        let cached = |route, result, reason, wait: Option<u64>| Observation {
+            cache: Some(CacheObservation {
+                result,
+                reason,
+                age_seconds: None,
+                wait: wait.map(Duration::from_millis),
+            }),
+            ..obs(Some(route), 200)
+        };
+        m.observe(&cached("a", "miss", Some("lock_retry_limit"), Some(5)));
+        m.observe(&cached("a", "miss", Some("lock_give_up"), Some(5)));
+        m.observe(&cached("a", "expired", None, Some(5)));
+        m.observe(&cached("a", "miss", Some("encoding_not_accepted"), None));
+        m.observe(&cached("a", "bypass", Some("authorization"), None));
+        let text = m.render();
+        for series in [
+            "gatewayd_cache_lock_waits_total{outcome=\"retry_limit\"} 1",
+            "gatewayd_cache_lock_waits_total{outcome=\"give_up\"} 1",
+            "gatewayd_cache_lock_waits_total{outcome=\"retry\"} 1",
+            "gatewayd_cache_lock_wait_seconds_count 3",
+            "gatewayd_cache_not_stored_total{reason=\"encoding_not_accepted\"} 1",
+            "gatewayd_cache_bypass_total{reason=\"authorization\"} 1",
+        ] {
+            assert!(text.contains(series), "{series}\n{text}");
+        }
+        assert!(!text.contains("gatewayd_cache_lock_waits_total{outcome=\"done\"}"));
+        // The route family is pruned with the route and the series count
+        // stays consistent; the closed-reason families have no route label.
+        m.retain_routes(&|_| false);
+        let text = m.render();
+        assert!(!text.contains("gatewayd_cache_requests_total{"));
+        assert!(text.contains("gatewayd_cache_bypass_total{reason=\"authorization\"} 1"));
+        // What is left carries no route: 3 lock-wait outcomes, 1 bypass
+        // reason and 3 not-stored reasons (a miss that waited names one).
+        assert_eq!(m.series(), 7);
     }
 
     #[test]
@@ -1998,6 +2219,48 @@ mod tests {
                 let series = line.rsplit_once(' ').unwrap().0;
                 assert!(seen.insert(series.to_string()), "repeated: {line}");
             }
+        }
+    }
+
+    /// A one-label gauge read at scrape time (the cache's bytes per route)
+    /// has as many rows as the reader returns; past the budget the rest fold
+    /// into one `_other` row, so the scrape stays within `MAX_SERIES` and
+    /// nothing is lost from the total.
+    #[test]
+    fn a_labelled_family_past_the_budget_folds_into_other() {
+        for rows_before in [0, MAX_SERIES / 2] {
+            let m = Metrics::new("t");
+            for i in 0..rows_before {
+                m.upstream_probe(leak(format!("b{i}")), "failure", None);
+            }
+            let base = m.series();
+            m.register_labelled_gauge("route_bytes", "Test.", "route", || {
+                (0..2 * MAX_SERIES)
+                    .map(|i| (format!("r{i}"), 2.0))
+                    .collect()
+            });
+            let text = m.render();
+            let rows: Vec<&str> = text
+                .lines()
+                .filter(|l| l.starts_with("gatewayd_route_bytes{"))
+                .collect();
+            assert!(base + rows.len() <= MAX_SERIES, "{base} + {}", rows.len());
+            let total: f64 = rows
+                .iter()
+                .map(|l| l.rsplit_once(' ').unwrap().1.parse::<f64>().unwrap())
+                .sum();
+            assert_eq!(total, 4.0 * MAX_SERIES as f64);
+            assert_eq!(
+                rows.iter()
+                    .filter(|l| l.contains("route=\"_other\""))
+                    .count(),
+                1
+            );
+            let mut seen = std::collections::HashSet::new();
+            assert!(
+                rows.iter()
+                    .all(|l| seen.insert(l.rsplit_once(' ').unwrap().0))
+            );
         }
     }
 

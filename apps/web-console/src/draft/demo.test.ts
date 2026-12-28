@@ -15,7 +15,7 @@ const countBy = <T,>(items: T[], key: (item: T) => string) => {
   for (const item of items) counts.set(key(item), (counts.get(key(item)) ?? 0) + 1);
   return counts;
 };
-const inRange = (n: number) => n >= 20 && n <= 30;
+const inRange = (n: number) => n >= 20 && n <= 35;
 
 /** The kinds the contract lists, read from the schema so a new kind makes this test fail until the demo shows it. */
 const defs = schema.$defs as unknown as Record<string, { oneOf: Array<{ properties: Record<string, { const?: string }> }> }>;
@@ -26,7 +26,7 @@ describe('the demonstration configuration of example mode', () => {
     expect(checkSchema(demo)).toEqual([]);
   });
 
-  it('has 20 to 30 listeners, routes, upstreams and policies, and a few plugins', () => {
+  it('has 20 to 35 listeners, routes, upstreams and policies, and a few plugins', () => {
     expect(inRange(spec.listeners.length)).toBe(true);
     expect(inRange(spec.routes.length)).toBe(true);
     expect(inRange(spec.backends.length)).toBe(true);
@@ -64,7 +64,7 @@ describe('the demonstration configuration of example mode', () => {
 
   it('shows every policy kind and every plugin kind the contract has', () => {
     const policyKinds = kindsOf('policy', 'kind');
-    expect(policyKinds).toEqual(['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization']);
+    expect(policyKinds).toEqual(['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization', 'response_cache']);
     const used = countBy(spec.policies, (p) => p.kind);
     for (const kind of policyKinds) expect(used.get(kind) ?? 0, kind).toBeGreaterThanOrEqual(2);
 

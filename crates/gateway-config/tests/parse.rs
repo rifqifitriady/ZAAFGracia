@@ -20,6 +20,7 @@ fn all_shipped_examples_parse() {
         "gateway-versioning.json",
         "gateway-python.json",
         "gateway-demo.json",
+        "gateway-cache.json",
     ] {
         let path = format!(
             "{}/../../examples/standalone/{name}",

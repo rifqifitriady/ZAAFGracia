@@ -19,12 +19,14 @@ from conftest import add_rollout, execute, insert_set, publish_document, registe
 from pki import TestCa
 
 from gateway_control import secret_refs
-from gateway_control.distributor import capabilities, identity, outbox_consumer, plan_cache
+from gateway_control.distributor import capabilities, outbox_consumer, plan_cache
 from gateway_control.distributor.outbox_consumer import OutboxConsumer
 from gateway_control.distributor.plan_cache import SetPlan, SetSnapshot
 from gateway_control.store import outbox as outbox_store
 from gateway_control.store.drafts import canonical_bytes
 from gateway_control.store.pool import Database
+
+from gateway_distributor import identity
 
 DOCUMENT: dict[str, Any] = {"apiVersion": "gateway.example.org/v1alpha1", "kind": "GatewayConfig", "spec": {"routes": []}}
 
@@ -60,12 +62,15 @@ def _vector_document(vector: dict[str, Any], case: dict[str, Any]) -> dict[str, 
     if "listeners" in case:
         document["spec"]["listeners"] = case["listeners"]
         document["spec"]["routes"][0]["listener_id"] = case["listeners"][0]["id"]
+    if "response_cache_store" in case:
+        document["spec"]["response_cache_store"] = case["response_cache_store"]
     return document
 
 
 def test_required_capabilities_match_the_shared_capability_vector() -> None:
     vector = json.loads(VECTORS.read_text())
     assert len(vector["cases"]) >= 6
+    assert any(case["required"].count("response_cache") for case in vector["cases"])
     for case in vector["cases"]:
         derived = capabilities.required_capabilities(_vector_document(vector, case))
         assert derived == case["required"], case["name"]
@@ -86,6 +91,7 @@ def test_required_capabilities_follow_the_document() -> None:
             "routes": [{"id": "r", "filters": []}],
             "plugins": [{"id": "p"}, {"id": "q", "kind": "python"}],
             "plugin_servers": [{"id": "s"}],
+            "response_cache_store": {},
         }
     }
     assert capabilities.required_capabilities(full, max_stale_seconds=1800) == list(capabilities.NAMES)
@@ -193,9 +199,49 @@ def test_plugin_kinds_require_their_own_capability() -> None:
     # A staleness limit sorts before `python_plugins`: emission order equals `NAMES` order.
     assert capabilities.required_capabilities(python, max_stale_seconds=60) == [*base, "managed_staleness", "python_plugins"]
     # The relative order is what matters; another branch may add names around these.
-    ordered = ("route_filters", "managed_staleness", "python_plugins", "secret_bundle")
+    ordered = ("route_filters", "managed_staleness", "python_plugins", "response_cache", "secret_bundle")
     assert [name for name in capabilities.NAMES if name in ordered] == list(ordered)
 
+
+def test_the_response_cache_requires_its_own_capability() -> None:
+    """E4a: the store object or a `response_cache` policy needs `response_cache`; a node without the name
+    is shown incompatible, never sent a document it would NACK at parse time."""
+    base = ["routing", "managed"]
+    assert capabilities.required_capabilities({"spec": {"response_cache_store": {}}}) == [*base, "response_cache"]
+    assert capabilities.required_capabilities(
+        {"spec": {"policies": [{"id": "c", "kind": "response_cache"}]}}
+    ) == [*base, "response_cache"]
+    # It sorts after `python_plugins` and after the staleness limit: emission order equals `NAMES` order.
+    both = {"spec": {"plugin_servers": [], "response_cache_store": {}}}
+    assert capabilities.required_capabilities(both, max_stale_seconds=60) == [
+        *base, "managed_staleness", "python_plugins", "response_cache",
+    ]
+    # Shapes that are not a store or a policy require nothing.
+    for store in (None, [], "x", 5):
+        assert capabilities.required_capabilities({"spec": {"response_cache_store": store}}) == base, store
+    assert capabilities.required_capabilities({"spec": {"policies": [{"id": "j", "kind": "jwt"}]}}) == [*base, "jwt"]
+
+
+def test_policy_shapes_that_are_not_a_response_cache_policy_require_nothing_for_it() -> None:
+    base = ["routing", "managed"]
+    for policies in (
+        [{"id": "c", "kind": ["response_cache"]}],
+        [{"id": "c", "kind": "Response_Cache"}],
+        [{"id": "c", "kind": None}],
+        [{"id": "c"}],
+        [{"kind": 1}],
+        "x",
+        None,
+        5,
+        {"kind": "response_cache"},
+        ["response_cache"],
+        [None, 3, "response_cache"],
+        [[{"id": "c", "kind": "response_cache"}]],
+    ):
+        assert capabilities.required_capabilities({"spec": {"policies": policies}}) == base, policies
+    # A well-formed cache policy next to the malformed entries is still found.
+    mixed = {"spec": {"policies": ["x", None, {"kind": ["response_cache"]}, {"id": "c", "kind": "response_cache"}]}}
+    assert capabilities.required_capabilities(mixed) == [*base, "response_cache"]
 
 def test_plugin_shapes_that_are_not_plugins_require_nothing() -> None:
     base = ["routing", "managed"]
@@ -608,7 +654,7 @@ def sent(consumer: Consumer) -> list[tuple[int, int, bytes]]:
 def test_after_a_restore_the_restored_history_is_sent_and_a_fence_makes_it_win(
     database: str, make_consumer: Callable[..., Consumer]
 ) -> None:
-    """The reviewer's probe: the cache held generation 3, a restore lost generations 2 and 3, the
+    """The cache held generation 3, a restore lost generations 2 and 3, the
     operator published again and fenced. Every send must carry what `revisions` holds."""
     set_id = insert_set(database, "payments")
     for n in (1, 2, 3):
@@ -658,7 +704,7 @@ def test_a_restore_without_a_publish_is_reconciled_on_the_next_hello_and_pass(
 def test_a_pass_reports_each_replaced_or_dropped_set_once_with_its_final_snapshot(
     database: str, make_consumer: Callable[..., Consumer], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review N1: the streams cancel a pending retry from these reports, so they must carry what
+    """The streams cancel a pending retry from these reports, so they must carry what
     the database holds at the end of the pass, not a claim's read that a stream's lookup overtook."""
     set_id = insert_set(database, "payments")
     sid = UUID(set_id)
@@ -701,7 +747,7 @@ def test_a_pass_reports_each_replaced_or_dropped_set_once_with_its_final_snapsho
 def test_a_lookup_reads_the_document_only_when_the_cached_key_is_stale(
     database: str, make_consumer: Callable[..., Consumer], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review N2: a Hello for a cached set reads only the plan key and reuses the cached plan when it
+    """A Hello for a cached set reads only the plan key and reuses the cached plan when it
     matches, so a reconnect storm does not read and hash every document again.
     A changed key (a publish the pass has not seen, a restore, a fence) still reads `revisions`."""
     set_id = insert_set(database, "payments")
@@ -842,7 +888,7 @@ def test_restore_losing_leaves_the_constraints_enforced(database: str) -> None:
     assert not any(consistency(database).values())
 
 
-# --- the plan: states, later registrations, both documents verified (review of Task 9) -----------
+# --- the plan: states, later registrations, both documents verified ---------------------------
 
 
 @pytest.mark.parametrize("state", ["canary", "blocked", "halted"])
@@ -938,7 +984,7 @@ class RacingConnection:
 def test_a_revision_removed_between_the_two_reads_of_a_plan_is_recoverable(
     database: str, make_consumer: Callable[..., Consumer], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Review 3: a restore committed between the head read and the revisions read is not an
+    """A restore committed between the head read and the revisions read is not an
     internal error; like a digest mismatch, it sends nothing now and the next pass or Hello retries."""
     set_id = insert_set(database, "payments")
     publish_document(database, set_id, doc(1))

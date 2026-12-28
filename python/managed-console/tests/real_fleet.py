@@ -21,7 +21,7 @@ from typing import Any
 from real_stack import REPO_ROOT, RealStack, free_port, gatewayd_binary, variant  # first: it puts the control plane's tests on sys.path
 
 from fake_node import FakeNode, apply_result, hello  # noqa: E402, I001
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb  # noqa: E402
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb  # noqa: E402
 
 
 def wait_for(condition: Callable[[], Any], timeout: float, what: str) -> Any:

@@ -239,6 +239,7 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
             }
             Policy::Cors(cors) => check_cors(&mut c, &p, cors),
             Policy::Authorization(a) => check_authorization(&mut c, &p, a),
+            Policy::ResponseCache(cache) => check_response_cache(&mut c, &p, cache),
         }
     }
 
@@ -252,6 +253,33 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
     }
     for (i, server) in spec.plugin_servers.iter().enumerate() {
         check_plugin_server(&mut c, &format!("/spec/plugin_servers/{i}"), server);
+    }
+    if let Some(store) = &spec.response_cache_store {
+        let p = "/spec/response_cache_store";
+        c.opt_range(
+            &format!("{p}/max_total_bytes"),
+            store.max_total_bytes,
+            1_048_576,
+            17_179_869_184,
+        );
+        c.opt_range(
+            &format!("{p}/max_entries"),
+            store.max_entries,
+            16,
+            10_000_000,
+        );
+        c.opt_range(
+            &format!("{p}/max_fill_bytes"),
+            store.max_fill_bytes,
+            65_536,
+            17_179_869_184,
+        );
+        c.opt_range(
+            &format!("{p}/fill_timeout_ms"),
+            store.fill_timeout_ms,
+            200,
+            60_000,
+        );
     }
     if let Some(root) = &spec.plugin_root {
         c.length("/spec/plugin_root", root, 1, 512);
@@ -533,6 +561,67 @@ fn check_cors(c: &mut Checker, p: &str, cors: &CorsPolicy) {
         0,
         86_400,
     );
+}
+
+/// `kind: response_cache` (E4): ranges, counts and header-name shapes. The
+/// cross-field rules live in `response_cache.rs`.
+fn check_response_cache(c: &mut Checker, p: &str, cache: &ResponseCachePolicy) {
+    if let Some(ttl) = &cache.ttl {
+        c.opt_range(
+            &format!("{p}/ttl/default_seconds"),
+            ttl.default_seconds,
+            1,
+            86_400,
+        );
+        c.opt_range(&format!("{p}/ttl/max_seconds"), ttl.max_seconds, 1, 86_400);
+        c.opt_range(
+            &format!("{p}/ttl/negative_max_seconds"),
+            ttl.negative_max_seconds,
+            0,
+            3_600,
+        );
+    }
+    c.opt_range(
+        &format!("{p}/max_body_bytes"),
+        cache.max_body_bytes,
+        1,
+        67_108_864,
+    );
+    c.opt_range(
+        &format!("{p}/max_head_bytes"),
+        cache.max_head_bytes,
+        1024,
+        65_536,
+    );
+    c.opt_range(
+        &format!("{p}/max_bytes"),
+        cache.max_bytes,
+        1_048_576,
+        17_179_869_184,
+    );
+    c.opt_range(&format!("{p}/revision"), cache.revision, 0, 2_147_483_647);
+    c.header_names(&format!("{p}/vary"), &cache.vary, 0, 8);
+    c.header_names(
+        &format!("{p}/ignore_request_headers"),
+        &cache.ignore_request_headers,
+        0,
+        16,
+    );
+    c.header_names(
+        &format!("{p}/bypass_request_headers"),
+        &cache.bypass_request_headers,
+        0,
+        16,
+    );
+    // Query parameter names are matched byte for byte against the undecoded
+    // query, so they follow the same character rule as the route filters (the
+    // schema's `queryName`): a name with `=` could never match.
+    let params = format!("{p}/bypass_query_params");
+    c.max_items(&params, cache.bypass_query_params.len(), 16);
+    for (j, name) in cache.bypass_query_params.iter().enumerate() {
+        check_query_name(c, &format!("{params}/{j}"), name);
+    }
+    c.unique(&params, &cache.bypass_query_params);
 }
 
 /// Route `filters` (E1b): counts, lengths, patterns, protected names and

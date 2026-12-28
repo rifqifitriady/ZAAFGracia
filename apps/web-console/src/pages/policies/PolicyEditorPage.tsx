@@ -69,6 +69,7 @@ const FIELDS: Record<Policy['kind'], FieldSpec[]> = {
   ],
   // Listed and kept, never edited here: `original` is never an authorization policy.
   authorization: [],
+  response_cache: [],
 };
 
 function withPolicy(config: GatewayConfig, previousId: string | null, policy: Policy): GatewayConfig {
@@ -100,7 +101,8 @@ function PolicyEditor() {
   const original = useMemo(
     () =>
       isNew
-        ? isEditablePolicyKind(kind)
+        ? // A cache policy has no create form: it is added in the configuration file.
+          isEditablePolicyKind(kind) && kind !== 'response_cache'
           ? blankPolicy(kind)
           : undefined
         : draft.spec.policies.find((p) => p.id === policyId && p.kind !== 'authorization'),
@@ -310,6 +312,7 @@ function PolicyEditor() {
           <legend className={f.legend}>{kindLabel}</legend>
           {original.kind === 'local_rate_limit' && <p className={f.help}>{t.perNodeNote}</p>}
           {original.kind === 'cors' && <p className={f.help}>{t.corsNote}</p>}
+          {original.kind === 'response_cache' && <p className={f.help}>{t.cacheNote}</p>}
           <FieldIssues id="policy-issues" issues={policyIssues} />
           <div className={f.row}>
             {renderField({ name: 'id', label: t.id, type: 'text' })}

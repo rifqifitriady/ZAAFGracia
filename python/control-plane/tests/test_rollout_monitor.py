@@ -19,15 +19,16 @@ from conftest import RunningDistributor, execute, insert_set, publish_document, 
 from fake_node import GATEWAYD_CAPABILITIES, FakeNode, apply_result, hello
 
 from gateway_control.distributor import outbox_consumer, rollout_monitor
-from gateway_control.distributor.identity import PeerIdentity
 from gateway_control.distributor.plan_cache import SetPlan, SetSnapshot, load_plan
 from gateway_control.distributor.rollout_monitor import RolloutMonitor
-from gateway_control.distributor.sessions import Session, SessionRegistry
 from gateway_control.problems import Problem
-from gateway_control.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_control.store import rollouts as rollouts_store
 from gateway_control.store.drafts import canonical_bytes
 from gateway_control.store.pool import Database
+
+from gateway_distributor.identity import PeerIdentity
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.sessions import Session, SessionRegistry
 
 DOCUMENT: dict[str, Any] = {"apiVersion": "gateway.example.org/v1alpha1", "kind": "GatewayConfig", "spec": {"routes": []}}
 T0 = dt.datetime(2026, 12, 15, 10, 0, tzinfo=dt.UTC)

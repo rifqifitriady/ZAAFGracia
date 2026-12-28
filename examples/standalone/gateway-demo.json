@@ -1043,7 +1043,8 @@
           ]
         },
         "policy_ids": [
-          "per-ip-public"
+          "per-ip-public",
+          "storefront-cache"
         ],
         "plugin_ids": []
       },
@@ -1800,7 +1801,8 @@
           ]
         },
         "policy_ids": [
-          "per-ip-media"
+          "per-ip-media",
+          "media-cache"
         ],
         "plugin_ids": [],
         "filters": [
@@ -2560,6 +2562,31 @@
         ],
         "allow_credentials": true,
         "max_age_seconds": 300
+      },
+      {
+        "id": "storefront-cache",
+        "kind": "response_cache",
+        "ttl": {
+          "default_seconds": 30,
+          "max_seconds": 120
+        },
+        "max_body_bytes": 524288,
+        "vary": [
+          "accept-language"
+        ]
+      },
+      {
+        "id": "media-cache",
+        "kind": "response_cache",
+        "ttl": {
+          "max_seconds": 3600
+        },
+        "max_body_bytes": 4194304,
+        "max_bytes": 67108864,
+        "bypass_query_params": [
+          "token"
+        ],
+        "revision": 1
       }
     ],
     "plugins": [
@@ -2694,6 +2721,10 @@
           "open_ms": 20000
         }
       }
-    ]
+    ],
+    "response_cache_store": {
+      "max_total_bytes": 134217728,
+      "max_entries": 20000
+    }
   }
 }

@@ -2,8 +2,8 @@ syntax = "proto3";
 
 // Generated code is checked in: Rust in crates/gateway-distribution/src/proto/
 // (cargo run --locked -p proto-gen) and Python in
-// python/control-plane/src/gateway_control/proto/
-// (python/control-plane/scripts/gen_proto.sh). CI regenerates both and fails
+// python/distributor-core/src/gateway_distributor/proto/
+// (python/distributor-core/scripts/gen_proto.sh). CI regenerates both and fails
 // on any difference.
 
 package gateway.control.v1;

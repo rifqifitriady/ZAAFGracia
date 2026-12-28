@@ -110,14 +110,14 @@ describe('checkSchema: E1a contract', () => {
 
 describe('checkSchema: E1a messages', () => {
   it('filters on every policy kind of the schema, in the order of the schema branches', () => {
-    for (const kind of ['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization']) {
+    for (const kind of ['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization', 'response_cache']) {
       expect(POLICY_KINDS).toContain(kind);
     }
     const branches = schema.$defs.policy.oneOf.map((branch) => branch.properties.kind.const);
     expect([...POLICY_KINDS]).toEqual(branches);
   });
 
-  it('reports only the branch of each of the four policy kinds', () => {
+  it('reports only the branch of the policy kind that each policy has', () => {
     const config = loadExampleConfig();
     config.spec.policies.push(
       { id: 'office', kind: 'ip_access', allow: ['10.0.0.0/8'], colour: 'red' } as never,

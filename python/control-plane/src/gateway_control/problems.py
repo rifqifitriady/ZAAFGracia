@@ -12,6 +12,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from gateway_distributor.errors import SourceError
+
 PROBLEM_MEDIA_TYPE = "application/problem+json"
 MAX_BODY_BYTES = 4_194_304
 # Free text that reaches PostgreSQL or the audit log: no C0 control characters (a NUL cannot be
@@ -32,7 +34,10 @@ def storable_text(value: str) -> str:
 M = TypeVar("M", bound=BaseModel)
 
 
-class Problem(Exception):
+class Problem(SourceError):
+    """An error with a stable `code`. It is also what the database layer raises when the database is
+    unavailable, so the distributor core ends a stream with `UNAVAILABLE <code>` (`SourceError`)."""
+
     def __init__(
         self,
         status: int,

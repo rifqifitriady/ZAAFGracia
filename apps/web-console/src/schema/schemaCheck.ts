@@ -42,7 +42,14 @@ export function loadSchemaValidator(): Promise<void> {
 // from that schema's root (`#/oneOf/N/...`); `#/$defs/policy/oneOf/N/...` is the form of an inlined
 // schema. Both oneOf lists therefore look alike and `oneOfKind` tells them apart by the instance path.
 const ONE_OF_BRANCH = /^#(?:\/\$defs\/(?:policy|routeFilter|plugin))?\/oneOf\/(\d+)\//;
-export const POLICY_KINDS = ['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization'] as const;
+export const POLICY_KINDS = [
+  'local_rate_limit',
+  'jwt',
+  'ip_access',
+  'cors',
+  'authorization',
+  'response_cache',
+] as const;
 export const FILTER_TYPES = [
   'url_rewrite',
   'request_header_modifier',

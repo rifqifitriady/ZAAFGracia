@@ -1,8 +1,9 @@
 use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
 use gateway_runtime::{
-    ENDPOINT_UNRESOLVED, METRICS_EXPOSED, NOT_ENFORCED, PLUGIN_PAYLOAD_RISK,
-    PLUGIN_SERVER_CAPACITY, Snapshot, SnapshotStore, StaleGeneration, admin_warnings,
-    startup_warnings, telemetry_warnings, unavailable_capabilities,
+    ENDPOINT_UNRESOLVED, FlushOutcome, METRICS_EXPOSED, NOT_ENFORCED, PLUGIN_PAYLOAD_RISK,
+    PLUGIN_SERVER_CAPACITY, Snapshot, SnapshotStore, StaleGeneration, admin_warnings, cache_status,
+    explain_cache, flush_cache, register_cache_metrics, startup_warnings, telemetry_warnings,
+    unavailable_capabilities,
 };
 use serde_json::{Value, json};
 
@@ -39,6 +40,7 @@ fn every_example_is_servable() {
         "gateway-edge.json",
         "gateway-versioning.json",
         "gateway-python.json",
+        "gateway-cache.json",
     ] {
         let unavailable = unavailable_capabilities(&compile(&example(name)));
         assert!(
@@ -494,4 +496,254 @@ fn a_jwt_route_without_authorization_warns_unless_it_says_it_is_intended() {
 
     // A route without a JWT policy has nothing to authorize.
     assert!(authorization_warnings(&compile(&example("gateway.json"))).is_empty());
+}
+
+#[test]
+fn the_response_cache_example_is_servable_and_warns_about_nothing() {
+    let config = compile(&example("gateway-cache.json"));
+    assert!(unavailable_capabilities(&config).is_empty());
+    assert!(
+        startup_warnings(&config)
+            .iter()
+            .all(|p| !p.pointer.contains("response_cache") && !p.pointer.contains("/partition")),
+        "{:?}",
+        startup_warnings(&config)
+    );
+}
+
+#[test]
+fn a_partition_is_refused_for_a_managed_node_and_for_a_standalone_one() {
+    let mut doc = example("gateway-jwt.json");
+    doc["spec"]["response_cache_store"] = json!({});
+    doc["spec"]["policies"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "cache", "kind": "response_cache", "partition": "tenant"}));
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["jwt-orders", "ip-limit", "cache"]);
+    let config = compile(&doc);
+    for mode in [
+        gateway_runtime::Mode::Standalone,
+        gateway_runtime::Mode::Managed,
+    ] {
+        let refused = gateway_runtime::unavailable_capabilities_in(&config, mode);
+        assert_eq!(
+            refused
+                .iter()
+                .map(|p| (p.code, p.pointer.as_str()))
+                .collect::<Vec<_>>(),
+            [("CAPABILITY_UNAVAILABLE", "/spec/policies/2/partition")],
+            "{mode:?}"
+        );
+    }
+
+    // The same document with the partition none is accepted in both modes.
+    doc["spec"]["policies"][2]["partition"] = json!("none");
+    let config = compile(&doc);
+    for mode in [
+        gateway_runtime::Mode::Standalone,
+        gateway_runtime::Mode::Managed,
+    ] {
+        assert!(gateway_runtime::unavailable_capabilities_in(&config, mode).is_empty());
+    }
+}
+
+#[test]
+fn a_partition_is_refused_and_unreachable_cache_settings_warn() {
+    // Partitions by identity wait for E2.
+    let mut doc = example("gateway-jwt.json");
+    doc["spec"]["response_cache_store"] = json!({});
+    doc["spec"]["policies"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "cache", "kind": "response_cache", "partition": "tenant"}));
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["jwt-orders", "ip-limit", "cache"]);
+    let problems = unavailable_capabilities(&compile(&doc));
+    assert_eq!(
+        problems
+            .iter()
+            .map(|p| (p.code, p.pointer.as_str()))
+            .collect::<Vec<_>>(),
+        [("CAPABILITY_UNAVAILABLE", "/spec/policies/2/partition")]
+    );
+
+    // Credentials make every request bypass the cache while the partition is none.
+    doc["spec"]["policies"][2]["partition"] = json!("none");
+    let warned = startup_warnings(&compile(&doc));
+    assert!(pointers(&warned).contains(&"/spec/policies/2/partition"));
+
+    // A store no route uses.
+    let mut doc = example("gateway-cache.json");
+    doc["spec"]["policies"] = json!([]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!([]);
+    let warned = startup_warnings(&compile(&doc));
+    assert!(pointers(&warned).contains(&"/spec/response_cache_store"));
+
+    // A cached route that cannot match a read.
+    let mut doc = example("gateway-cache.json");
+    doc["spec"]["routes"][0]["matches"][0]["methods"] = json!(["POST"]);
+    let warned = startup_warnings(&compile(&doc));
+    assert!(pointers(&warned).contains(&"/spec/routes/0"));
+}
+
+fn cached_snapshot() -> Snapshot {
+    Snapshot::prepare(compile(&example("gateway-cache.json")), 1).unwrap()
+}
+
+#[test]
+fn status_and_flush_follow_the_routes_of_the_snapshot() {
+    let cached = cached_snapshot();
+    let status = cache_status(&cached).expect("a route caches");
+    assert_eq!(
+        (status.routes.len(), status.entries, status.bytes),
+        (1, 0, 0)
+    );
+    assert_eq!(status.routes[0].route_id, "echo-route");
+    assert_eq!(status.routes[0].policy_id, "catalog-cache");
+    let body = status.to_json();
+    assert_eq!(
+        body.as_object().unwrap().keys().collect::<Vec<_>>(),
+        [
+            "bytes",
+            "entries",
+            "fill_bytes",
+            "fills_in_flight",
+            "max_entries",
+            "max_total_bytes",
+            "routes"
+        ]
+    );
+    assert_eq!(body["routes"][0]["route_id"], "echo-route");
+    assert!(body["max_entries"].as_u64().unwrap() > 0);
+
+    assert_eq!(
+        flush_cache(&cached, Some("missing")),
+        FlushOutcome::UnknownRoute
+    );
+    assert_eq!(
+        flush_cache(&cached, Some("echo-route")),
+        FlushOutcome::Flushed {
+            entries: 0,
+            bytes: 0
+        }
+    );
+    assert_eq!(
+        flush_cache(&cached, None),
+        FlushOutcome::Flushed {
+            entries: 0,
+            bytes: 0
+        }
+    );
+
+    // A generation in which nothing caches has nothing to report or flush,
+    // whatever an earlier generation did.
+    let plain = Snapshot::prepare(compile(&example("gateway-minimal.json")), 2).unwrap();
+    assert!(cache_status(&plain).is_none());
+    assert_eq!(flush_cache(&plain, None), FlushOutcome::NoCache);
+    assert_eq!(
+        flush_cache(&plain, Some("echo-route")),
+        FlushOutcome::UnknownRoute
+    );
+}
+
+#[test]
+fn explain_gives_the_decision_of_the_request_path() {
+    let config = compile(&example("gateway-cache.json"));
+    let route = &config.routes[0];
+    let header = |name: &str, value: &str| vec![(name.to_string(), value.to_string())];
+    let host = header("Host", "api.localhost");
+
+    let plain = explain_cache(route, "GET", &host, "/api/items", None).unwrap();
+    assert_eq!(plain.bypass, None);
+    // The request path needs a host to key on; a request without a `Host`
+    // header (or an authority) bypasses the cache.
+    assert_eq!(
+        explain_cache(route, "GET", &[], "/api/items", None)
+            .unwrap()
+            .bypass,
+        Some("host_mismatch")
+    );
+    assert_eq!(plain.policy_id, "catalog-cache");
+    let json = plain.to_json();
+    assert_eq!(json["lookup"], true);
+    assert_eq!(json["bypass_reason"], Value::Null);
+    assert_eq!(json["default_ttl_seconds"], 60);
+    assert_eq!(json["max_ttl_seconds"], 300);
+    assert_eq!(json["vary"], json!(["accept-language"]));
+
+    // Header names are compared in lower case, like the request path does.
+    let mut credentials = host.clone();
+    credentials.push(("Authorization".to_string(), "Bearer x".to_string()));
+    let with_credentials = explain_cache(route, "GET", &credentials, "/api/items", None).unwrap();
+    assert_eq!(with_credentials.bypass, Some("authorization"));
+    assert_eq!(with_credentials.to_json()["lookup"], false);
+    assert_eq!(
+        explain_cache(route, "POST", &host, "/api/items", None)
+            .unwrap()
+            .bypass,
+        Some("method")
+    );
+    assert_eq!(
+        explain_cache(route, "GET", &host, "/api/items?access_token=1", None)
+            .unwrap()
+            .bypass,
+        Some("query_credential")
+    );
+
+    // A policy the request path never caches for is explained the same way.
+    let mut doc = example("gateway-cache.json");
+    doc["spec"]["policies"][0]["partition"] = json!("tenant");
+    let partitioned = compile(&doc);
+    assert_eq!(
+        explain_cache(&partitioned.routes[0], "GET", &host, "/api/items", None)
+            .unwrap()
+            .bypass,
+        Some("partition_unavailable")
+    );
+
+    // A route without a cache policy has nothing to explain.
+    let plain_config = compile(&example("gateway-minimal.json"));
+    assert!(explain_cache(&plain_config.routes[0], "GET", &[], "/", None).is_none());
+}
+
+#[test]
+fn the_cache_metrics_are_registered_once_and_follow_the_active_snapshot() {
+    let metrics = gateway_telemetry::Metrics::new("test");
+    let store = std::sync::Arc::new(SnapshotStore::new(cached_snapshot()));
+    register_cache_metrics(&metrics, &store);
+    // A second registration is refused by name and adds no second series.
+    register_cache_metrics(&metrics, &store);
+    let text = metrics.render();
+    for family in [
+        "cache_entries",
+        "cache_bytes",
+        "cache_limit_bytes",
+        "cache_limit_entries",
+        "cache_fill_bytes",
+        "cache_fills_in_flight",
+        "cache_route_bytes",
+        "cache_evictions_total",
+        "cache_verifier_mismatch_total",
+    ] {
+        assert_eq!(
+            text.matches(&format!("# TYPE gatewayd_{family} ")).count(),
+            1,
+            "{family}"
+        );
+    }
+    assert!(text.contains("gatewayd_cache_route_bytes{route=\"echo-route\"} 0"));
+    for reason in ["capacity", "route_share", "sweep"] {
+        assert!(
+            text.contains(&format!(
+                "gatewayd_cache_evictions_total{{reason=\"{reason}\"}} 0"
+            )),
+            "{reason}"
+        );
+    }
+
+    // A reload to a configuration without a cache stops the per-route series
+    // without registering anything again.
+    store
+        .publish(Snapshot::prepare(compile(&example("gateway-minimal.json")), 2).unwrap())
+        .unwrap();
+    assert!(!metrics.render().contains("gatewayd_cache_route_bytes{"));
 }

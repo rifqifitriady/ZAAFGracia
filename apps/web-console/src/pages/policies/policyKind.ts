@@ -4,7 +4,14 @@ import { strings } from '../../i18n/strings';
 export type PolicyKind = Policy['kind'];
 
 /** Every policy kind, in the order of the schema's `$defs/policy/oneOf` branches. */
-export const POLICY_KINDS: readonly PolicyKind[] = ['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization'];
+export const POLICY_KINDS: readonly PolicyKind[] = [
+  'local_rate_limit',
+  'jwt',
+  'ip_access',
+  'cors',
+  'authorization',
+  'response_cache',
+];
 
 /**
  * The kinds the console creates and edits. An `authorization` policy is listed and kept as it is in
@@ -33,5 +40,7 @@ export function policyKindLabel(kind: PolicyKind): string {
       return strings.policies.kindCors;
     case 'authorization':
       return strings.policies.kindAuthorization;
+    case 'response_cache':
+      return strings.policies.kindResponseCache;
   }
 }
