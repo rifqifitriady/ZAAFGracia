@@ -30,6 +30,10 @@ mod tls;
 mod weighted;
 
 pub use access_log::{ACCESS_LOG_THREAD, AccessLog};
+pub use cache::admin::{
+    CacheExplain, CacheStatus, FlushOutcome, RouteStatus, cache_maintenance, cache_status,
+    explain_cache, flush_cache, register_cache_metrics,
+};
 pub use capability::{
     CAPABILITY_UNAVAILABLE, METRICS_EXPOSED, NOT_ENFORCED, PLUGIN_PAYLOAD_RISK,
     PLUGIN_SERVER_CAPACITY, admin_warnings, startup_warnings, telemetry_warnings,

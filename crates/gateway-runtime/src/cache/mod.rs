@@ -3,11 +3,7 @@
 //! functions (`eligibility`, `admission`, `key`) so `gatewayd explain` and the
 //! tests use the code the request path runs; `store` is the one stateful part.
 
-// The request path uses every decision function. What is still unused is in
-// `store`: the janitor's sweep and shrink steps, the per-route and fill
-// accessors and counters that the janitor and the status report read.
-#![allow(dead_code)]
-
+pub(crate) mod admin;
 pub(crate) mod admission;
 pub(crate) mod eligibility;
 pub(crate) mod hooks;
