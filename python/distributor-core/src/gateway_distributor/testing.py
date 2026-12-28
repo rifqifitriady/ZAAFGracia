@@ -1,5 +1,5 @@
 """In-memory doubles of the core's interfaces, for the core's own tests and for a host's tests (the
-Kubernetes controller uses them to test its adapter without a cluster). Nothing here is used at runtime."""
+Kubernetes controller will use them to test its adapter without a cluster). Nothing here is used at runtime."""
 
 from __future__ import annotations
 

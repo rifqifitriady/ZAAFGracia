@@ -4,7 +4,7 @@ certificate as the node's identity, the health endpoint, the server options and 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
 import grpc
@@ -19,7 +19,14 @@ from gateway_distributor.server import DistributorCore, ListenConfig, ListenUnav
 from gateway_distributor.testing import MemoryRegistry, MemorySource, MemoryView, RecordingStatus, snapshot_of
 
 
-def listening(tmp_path: Path, pki: Pki, *, port: int = 0, health_port: int = 0) -> tuple[DistributorCore, RecordingStatus]:
+def listening(
+    tmp_path: Path,
+    pki: Pki,
+    *,
+    port: int = 0,
+    health_port: int = 0,
+    ready_reasons: Callable[[], Awaitable[list[str]]] | None = None,
+) -> tuple[DistributorCore, RecordingStatus]:
     cert, key = pki.issue("server", ip="127.0.0.1")
     status = RecordingStatus()
     core = DistributorCore(
@@ -27,6 +34,7 @@ def listening(tmp_path: Path, pki: Pki, *, port: int = 0, health_port: int = 0) 
         source=MemorySource(MemoryView(SET_A, default=snapshot_of(SET_A, 1))),
         registry=MemoryRegistry({"edge-1": SET_A}),
         status=status,
+        ready_reasons=ready_reasons,
     )
     return core, status
 
@@ -75,8 +83,8 @@ def test_a_node_connects_with_its_certificate_and_stop_ends_its_stream(tmp_path:
                 outgoing.put_nowait(apply_result(message.snapshot))
                 await eventually(lambda: "result" in status.names())
                 await core.stop()
-                assert await call.code() == grpc.StatusCode.UNAVAILABLE
-                assert await call.details() == "shutting_down"
+                assert await asyncio.wait_for(call.code(), 5) == grpc.StatusCode.UNAVAILABLE
+                assert await asyncio.wait_for(call.details(), 5) == "shutting_down"
         finally:
             await core.stop()
         assert not core.listening
@@ -96,8 +104,8 @@ def test_a_node_whose_certificate_names_another_node_is_refused(tmp_path: Path) 
                 outgoing: asyncio.Queue[pb.NodeMessage] = asyncio.Queue()
                 call = await stream(channel, outgoing)
                 outgoing.put_nowait(hello("edge-2"))
-                assert await call.code() == grpc.StatusCode.PERMISSION_DENIED
-                assert await call.details() == "node_id_mismatch"
+                assert await asyncio.wait_for(call.code(), 5) == grpc.StatusCode.PERMISSION_DENIED
+                assert await asyncio.wait_for(call.details(), 5) == "node_id_mismatch"
             assert status.events == []
         finally:
             await core.stop()
@@ -108,13 +116,12 @@ def test_a_node_whose_certificate_names_another_node_is_refused(tmp_path: Path) 
 def test_a_host_adds_its_own_reasons_to_readiness(tmp_path: Path) -> None:
     async def scenario() -> None:
         pki = Pki(tmp_path)
-        core, _ = listening(tmp_path, pki)
         down = True
 
         async def reasons() -> list[str]:
             return ["database_unavailable"] if down else []
 
-        core._ready_reasons = reasons
+        core, _ = listening(tmp_path, pki, ready_reasons=reasons)
         await core.start()
         try:
             assert core.health_port
@@ -125,6 +132,21 @@ def test_a_host_adds_its_own_reasons_to_readiness(tmp_path: Path) -> None:
         finally:
             await core.stop()
         assert await core.ready_reasons() == ["listen_unavailable"]
+
+    asyncio.run(scenario())
+
+
+def test_the_reasons_of_a_host_are_not_changed_by_the_core(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        shared: list[str] = ["database_unavailable"]
+
+        async def reasons() -> list[str]:
+            return shared
+
+        core, _ = listening(tmp_path, Pki(tmp_path), ready_reasons=reasons)  # never started: not listening
+        assert await core.ready_reasons() == ["database_unavailable", "listen_unavailable"]
+        assert await core.ready_reasons() == ["database_unavailable", "listen_unavailable"]
+        assert shared == ["database_unavailable"]
 
     asyncio.run(scenario())
 

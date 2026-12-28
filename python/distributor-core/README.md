@@ -1,7 +1,7 @@
 # gateway-distributor: the distributor core
 
-The `ConfigurationService.Connect` stream server that the control plane (`python/control-plane`)
-and the Kubernetes controller (`python/controller`) share. Import name: `gateway_distributor`.
+The `ConfigurationService.Connect` stream server. The control plane (`python/control-plane`) runs on
+it, and the Kubernetes controller (`python/controller`) will (K1c). Import name: `gateway_distributor`.
 It has no database and no knowledge of rollouts or Kubernetes: a host gives it four small
 interfaces and it does the rest.
 

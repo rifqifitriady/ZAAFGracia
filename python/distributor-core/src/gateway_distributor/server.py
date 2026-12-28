@@ -67,6 +67,7 @@ MAX_CONNECTION_AGE_GRACE_MS = 300_000
 # for refusals and supersedes in progress (1100).
 RPC_HEADROOM = 100
 
+
 def server_options() -> list[tuple[str, int]]:
     return [
         ("grpc.max_receive_message_length", RECEIVE_CAP_BYTES),
@@ -83,6 +84,7 @@ def server_options() -> list[tuple[str, int]]:
         ("grpc.max_connection_age_grace_ms", MAX_CONNECTION_AGE_GRACE_MS),
     ]
 
+
 class ListenUnavailable(Exception):
     """The gRPC or the health address could not be bound."""
 
@@ -91,7 +93,6 @@ def grpc_address(host: str, port: int) -> str:
     """A gRPC bind target: an IPv6 literal keeps its brackets (`[::1]:8471`). The settings hold the
     bare host, which is what asyncio wants for the health listener."""
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-
 
 
 @dataclass(frozen=True)
@@ -112,7 +113,7 @@ class DistributorCore:
     """The listeners and the state the stream handlers share. `sessions` may be passed in, so a host
     that must see the open streams before the core exists (the control plane's rollout monitor) shares
     one registry. `immediate_heartbeat` sends the first `Heartbeat` as soon as a stream is accepted
-    instead of after `sessions.HEARTBEAT_SECONDS` (used by the Kubernetes controller, K1 spec §11.1).
+    instead of after `sessions.HEARTBEAT_SECONDS` (meant for the Kubernetes controller, K1 spec §11.1).
     `ready_reasons` is the host's readiness check for the health endpoint (default: only the core's own
     `listen_unavailable`)."""
 
@@ -169,11 +170,16 @@ class DistributorCore:
         self.health_port = self._health.sockets[0].getsockname()[1]
 
     @property
+    def open_streams(self) -> frozenset[asyncio.Task[Any]]:
+        """The handlers of the accepted streams that have not ended yet, as a copy."""
+        return frozenset(self._streams)
+
+    @property
     def listening(self) -> bool:
         return self._server is not None and bool(self.port) and not self.stopping
 
     async def ready_reasons(self) -> list[str]:
-        reasons = await self._ready_reasons() if self._ready_reasons is not None else []
+        reasons = list(await self._ready_reasons()) if self._ready_reasons is not None else []
         if not self.listening:
             reasons.append("listen_unavailable")
         return reasons

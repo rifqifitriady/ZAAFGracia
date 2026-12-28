@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gateway-distributor"
 version = "0.1.0"
-description = "ZAAF Gracia distributor core: the node stream server shared by the control plane and the Kubernetes controller"
+description = "ZAAF Gracia distributor core: the node stream server the control plane runs on and the Kubernetes controller will"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "GPL-3.0-only"

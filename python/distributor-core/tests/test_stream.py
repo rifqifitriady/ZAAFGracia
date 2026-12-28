@@ -56,6 +56,20 @@ def test_a_registered_node_gets_the_sets_snapshot_and_its_result_is_recorded() -
     run(scenario)
 
 
+def test_open_streams_lists_the_handlers_of_the_streams_that_are_open() -> None:
+    async def scenario() -> None:
+        core, _, _, _ = serving(1)
+        assert core.open_streams == frozenset()
+        node = Node(core, "edge-1")
+        node.send(hello("edge-1"))
+        await node.next_snapshot()
+        assert isinstance(core.open_streams, frozenset) and len(core.open_streams) == 1
+        await node.close()
+        await eventually(lambda: not core.open_streams)
+
+    run(scenario)
+
+
 def test_the_source_prefix_of_a_snapshot_names_the_source_in_the_revision() -> None:
     async def scenario() -> None:
         core, source, _, _ = serving()
@@ -297,7 +311,9 @@ def test_no_value_reaches_the_log(capsys: pytest.CaptureFixture[str]) -> None:
         await node.close()
 
     run(scenario)
-    assert VALUE.decode() not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "snapshot_sent" in err, "the log reaches stderr, so its absence of the value means something"
+    assert VALUE.decode() not in err
 
 
 def test_the_snapshot_type_is_the_one_the_hosts_share() -> None:
