@@ -304,6 +304,7 @@ installation. Exit codes:
 | 0 | Stopped by SIGTERM or SIGINT. |
 | 2 | An invalid config file, no `distributor` section, or a distributor file that is unusable (unreadable, a key file whose mode is not 0600 or 0400, a certificate and key that do not match, a CA file that is not PEM). |
 | 3 | The database is unreachable within 10 s or fails during startup, the schema is behind, or the listen or health address cannot be bound. |
+| 4 | The distributor core package is not installed: the command prints one line that names the install command and does nothing else. |
 
 The example listens on every interface (`0.0.0.0:8471`), which nodes on other hosts need. Before
 you do that, restrict the port as described under [Exposing the distributor](#exposing-the-distributor).
