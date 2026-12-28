@@ -3,12 +3,14 @@
 //! functions (`eligibility`, `admission`, `key`) so `gatewayd explain` and the
 //! tests use the code the request path runs; `store` is the one stateful part.
 
-// The request path starts using these in the later tasks of E4a; until then the
-// reason sets and the key are only exercised by their tests.
+// The request path uses every decision function. What is still unused is in
+// `store`: the janitor's sweep and shrink steps, the per-route and fill
+// accessors and counters that the janitor and the status report read.
 #![allow(dead_code)]
 
 pub(crate) mod admission;
 pub(crate) mod eligibility;
+pub(crate) mod hooks;
 pub(crate) mod key;
 pub(crate) mod route;
 pub(crate) mod store;
@@ -34,12 +36,13 @@ pub enum Bypass {
     HostMismatch,
     VaryValueTooLong,
     AcceptEncoding,
+    PartitionUnavailable,
     PredictedUncacheable,
 }
 
 impl Bypass {
     #[cfg(test)]
-    pub const ALL: [Bypass; 17] = [
+    pub const ALL: [Bypass; 18] = [
         Bypass::Method,
         Bypass::Stream,
         Bypass::RequestBody,
@@ -56,6 +59,7 @@ impl Bypass {
         Bypass::HostMismatch,
         Bypass::VaryValueTooLong,
         Bypass::AcceptEncoding,
+        Bypass::PartitionUnavailable,
         Bypass::PredictedUncacheable,
     ];
 
@@ -77,6 +81,7 @@ impl Bypass {
             Bypass::HostMismatch => "host_mismatch",
             Bypass::VaryValueTooLong => "vary_value_too_long",
             Bypass::AcceptEncoding => "accept_encoding",
+            Bypass::PartitionUnavailable => "partition_unavailable",
             Bypass::PredictedUncacheable => "predicted_uncacheable",
         }
     }
@@ -109,10 +114,15 @@ pub enum NotStored {
     StorageError,
     Uncacheable304,
     EncodingNotAccepted,
+    /// A request that waited for a fill that was abandoned or never became
+    /// usable, or whose wait ran out, goes upstream without the cache.
+    LockGiveUp,
+    /// A request that waited behind fills until Pingora's retry limit.
+    LockRetryLimit,
 }
 
 impl NotStored {
-    pub const ALL: [NotStored; 24] = [
+    pub const ALL: [NotStored; 26] = [
         NotStored::Status,
         NotStored::SetCookie,
         NotStored::NoStore,
@@ -137,6 +147,8 @@ impl NotStored {
         NotStored::StorageError,
         NotStored::Uncacheable304,
         NotStored::EncodingNotAccepted,
+        NotStored::LockGiveUp,
+        NotStored::LockRetryLimit,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -165,6 +177,8 @@ impl NotStored {
             NotStored::StorageError => "storage_error",
             NotStored::Uncacheable304 => "uncacheable_304",
             NotStored::EncodingNotAccepted => "encoding_not_accepted",
+            NotStored::LockGiveUp => "lock_give_up",
+            NotStored::LockRetryLimit => "lock_retry_limit",
         }
     }
 
@@ -230,6 +244,8 @@ mod tests {
             "storage_error",
             "uncacheable_304",
             "encoding_not_accepted",
+            "lock_give_up",
+            "lock_retry_limit",
         ] {
             assert!(!NotStored::stable_name(name), "{name}");
         }

@@ -23,6 +23,7 @@ use pingora::{Error, ErrorSource, ErrorType, Result, RetryType};
 use serde_json::json;
 
 use crate::access_log::AccessLog;
+use crate::cache::hooks::{self as cache_hooks, CacheCtx};
 use crate::client_ip::{self, Resolved};
 use crate::cors::{self, CorsState};
 use crate::deadline::{DEADLINE_EXCEEDED, Deadline};
@@ -135,6 +136,8 @@ pub struct RequestCtx {
     /// included): set by `connected_to_upstream`, reset by `upstream_peer`.
     /// Only after that can a client's unfinished body be what failed it.
     upstream_connected: bool,
+    /// What the response cache decided for this request.
+    cache: CacheCtx,
     _stream_guard: Option<StreamGuard>,
     _permit: Option<InFlightPermit>,
 }
@@ -178,6 +181,7 @@ impl RequestCtx {
             retry_peer: None,
             stale_try: false,
             upstream_connected: false,
+            cache: CacheCtx::default(),
             _stream_guard: None,
             _permit: None,
         }
@@ -490,7 +494,15 @@ impl ProxyHttp for GatewayProxy {
             Some(resolved) => resolved.forwarded_for(),
             None => peer_ip(session).map(|ip| ip.to_string()),
         };
-        sanitize_forwarding_headers(upstream_request, forwarded_for.as_deref())?;
+        let cors_bound = ctx
+            .route_index
+            .is_some_and(|i| ctx.snapshot.config().routes[i].cors.is_some());
+        forward_headers(
+            upstream_request,
+            forwarded_for.as_deref(),
+            ctx.cache.enabled,
+            cors_bound,
+        )?;
         shape_upstream_request(
             &ctx.snapshot,
             ctx.route_index,
@@ -501,12 +513,104 @@ impl ProxyHttp for GatewayProxy {
         )
     }
 
+    fn request_cache_filter(&self, session: &mut Session, ctx: &mut RequestCtx) -> Result<()> {
+        let Some(index) = ctx.route_index else {
+            return Ok(());
+        };
+        let snapshot = Arc::clone(&ctx.snapshot);
+        let Some(cache) = snapshot.cache(index) else {
+            return Ok(());
+        };
+        let target = ctx.rewrite.as_ref().map(|r| r.effective.target());
+        let host = ctx.rewrite.as_ref().and_then(|r| r.effective.host.clone());
+        cache_hooks::enable(
+            session,
+            &snapshot.config().routes[index],
+            cache,
+            ctx.stream,
+            target.as_deref(),
+            host.as_deref(),
+            &mut ctx.cache,
+        );
+        Ok(())
+    }
+
+    fn cache_key_callback(
+        &self,
+        _session: &Session,
+        ctx: &mut RequestCtx,
+    ) -> Result<pingora::cache::CacheKey> {
+        let snapshot = Arc::clone(&ctx.snapshot);
+        match ctx.route_index.and_then(|i| snapshot.cache(i)) {
+            Some(cache) => cache_hooks::cache_key(cache, &mut ctx.cache),
+            None => Error::e_explain(ErrorType::InternalError, "cache key without a cached route"),
+        }
+    }
+
+    fn cache_miss(&self, session: &mut Session, ctx: &mut RequestCtx) {
+        cache_hooks::on_miss(session, &ctx.cache);
+    }
+
+    async fn cache_hit_filter(
+        &self,
+        _session: &mut Session,
+        _meta: &pingora::cache::CacheMeta,
+        _hit: &mut pingora::cache::storage::HitHandler,
+        is_fresh: bool,
+        ctx: &mut RequestCtx,
+    ) -> Result<Option<pingora::cache::ForcedFreshness>> {
+        Ok(cache_hooks::hit_filter(&ctx.cache, is_fresh))
+    }
+
+    fn response_cache_filter(
+        &self,
+        session: &Session,
+        resp: &ResponseHeader,
+        ctx: &mut RequestCtx,
+    ) -> Result<pingora::cache::RespCacheable> {
+        let snapshot = Arc::clone(&ctx.snapshot);
+        match ctx.route_index.and_then(|i| snapshot.cache(i)) {
+            Some(cache) => cache_hooks::response_filter(
+                session,
+                resp,
+                cache,
+                &mut ctx.cache,
+                SystemTime::now(),
+            ),
+            None => Ok(pingora::cache::RespCacheable::Uncacheable(
+                pingora::cache::NoCacheReason::NeverEnabled,
+            )),
+        }
+    }
+
+    fn upstream_response_body_filter(
+        &self,
+        session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut RequestCtx,
+    ) -> Result<Option<Duration>> {
+        cache_hooks::body_chunk(session, body, &mut ctx.cache);
+        Ok(None)
+    }
+
+    /// Stale content is never served.
+    fn should_serve_stale(
+        &self,
+        _session: &mut Session,
+        _ctx: &mut RequestCtx,
+        _error: Option<&Error>,
+    ) -> bool {
+        false
+    }
+
     async fn upstream_response_filter(
         &self,
         _session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut RequestCtx,
     ) -> Result<()> {
+        cache_hooks::note_upstream_head(upstream_response, &mut ctx.cache);
         ctx.upstream_status = Some(upstream_response.status.as_u16());
         ctx.upstream_time = ctx.upstream_started.map(|t| t.elapsed());
         // The outcome is fixed at the final head (spec §5): a slow client or
@@ -701,7 +805,7 @@ impl ProxyHttp for GatewayProxy {
                         .and_then(|r| r.effective.host.as_deref()),
                 }
             }),
-            cache: None,
+            cache: cache_hooks::observation(session, &ctx.cache),
         };
         self.telemetry.observe(&obs);
         if let Some(line) = access_line(events::level().into(), &obs) {
@@ -1015,6 +1119,24 @@ fn sanitize_forwarding_headers(
     }
 }
 
+/// The forwarding headers of the upstream request. A request the cache is
+/// enabled for is answered for every caller, so it carries no per-caller
+/// address, and on a route that binds `cors` (where the gateway owns CORS) no
+/// `Origin` either.
+fn forward_headers(
+    request: &mut RequestHeader,
+    forwarded_for: Option<&str>,
+    cache_enabled: bool,
+    cors_bound: bool,
+) -> Result<()> {
+    let caller = if cache_enabled { None } else { forwarded_for };
+    sanitize_forwarding_headers(request, caller)?;
+    if cache_enabled && cors_bound {
+        request.remove_header("origin");
+    }
+    Ok(())
+}
+
 const FORWARDING_HEADERS: [&str; 5] = [
     "forwarded",
     "x-forwarded-for",
@@ -1263,9 +1385,9 @@ fn next_request_id() -> String {
 mod tests {
     use super::{
         H1_HEAD_READ_CONTEXT, RequestCtx, RetryFacts, admit, classify, declares_body,
-        failure_outcome, head_outcome, is_stream_request, no_response_head_bytes, passive_failure,
-        replayable_request, sanitize_forwarding_headers, stale_reuse_retry, stale_signal,
-        tls_sni_is_valid, upload_unfinished,
+        failure_outcome, forward_headers, head_outcome, is_stream_request, no_response_head_bytes,
+        passive_failure, replayable_request, sanitize_forwarding_headers, stale_reuse_retry,
+        stale_signal, tls_sni_is_valid, upload_unfinished,
     };
     use crate::health::{Cause, PassiveOutcome};
     use crate::limits::InFlight;
@@ -1627,6 +1749,34 @@ mod tests {
             assert!(request.headers.get(name).is_none(), "{name}");
         }
         assert_eq!(request.headers.get("x-other").unwrap(), "kept");
+    }
+
+    #[test]
+    fn a_cache_enabled_request_carries_no_caller_address_and_no_origin_on_a_cors_route() {
+        let request = || {
+            let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+            request.append_header("x-forwarded-for", "6.6.6.6").unwrap();
+            request
+                .append_header("origin", "https://a.example")
+                .unwrap();
+            request
+        };
+        let seen = |cache_enabled, cors_bound| {
+            let mut request = request();
+            forward_headers(&mut request, Some("10.1.2.3"), cache_enabled, cors_bound).unwrap();
+            (
+                request
+                    .headers
+                    .get("x-forwarded-for")
+                    .map(|v| v.to_str().unwrap().to_string()),
+                request.headers.contains_key("origin"),
+            )
+        };
+        let caller = Some("10.1.2.3".to_string());
+        assert_eq!(seen(false, false), (caller.clone(), true));
+        assert_eq!(seen(false, true), (caller, true));
+        assert_eq!(seen(true, false), (None, true));
+        assert_eq!(seen(true, true), (None, false));
     }
 
     #[test]

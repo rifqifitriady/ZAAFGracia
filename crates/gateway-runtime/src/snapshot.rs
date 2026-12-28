@@ -217,8 +217,6 @@ impl Snapshot {
     }
 
     /// The cache state of route `index`, when it binds a `response_cache` policy.
-    // The request path reads it once the cache is wired into it.
-    #[allow(dead_code)]
     pub(crate) fn cache(&self, index: usize) -> Option<&RouteCache> {
         self.cache.get(index).and_then(Option::as_ref)
     }
