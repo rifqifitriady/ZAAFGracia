@@ -1,0 +1,559 @@
+"""The stream server of the core (C2 spec §5.2, §7; K1 spec §4.3): gRPC server, stream handling and
+lifecycle of the listeners.
+
+`DistributorCore.start` binds the mTLS gRPC server and the health endpoint; `stop` closes every stream
+with `UNAVAILABLE shutting_down` and waits for each stream's last status write. What happens around
+that (a database, an outbox, rollouts, a Kubernetes watch) belongs to the host, which reaches the core
+through the interfaces of `gateway_distributor.interfaces`.
+
+Each accepted stream is one handler coroutine: it waits on the next node message, its control
+events (new snapshot, close) and its timers in one loop, so it reads the node only as fast as it
+handles messages (gRPC flow control holds the rest) and leaves no task behind when it ends.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import grpc
+
+from gateway_distributor import sessions
+from gateway_distributor.errors import SourceError
+from gateway_distributor.health import start as start_health
+from gateway_distributor.identity import REQUIRED_TLS_VERSION, IdentityInvalid, PeerIdentity, peer_identity
+from gateway_distributor.interfaces import NodeRegistry, SecretProvider, SnapshotSource, StatusSink
+from gateway_distributor.logs import log
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.proto.gateway.control.v1 import control_pb2_grpc as rpc
+from gateway_distributor.sessions import Close, Session, SessionRegistry, missing_for
+from gateway_distributor.snapshot import SecretOpenError, SetSnapshot
+
+RECEIVE_CAP_BYTES = 256 * 1024
+SEND_CAP_BYTES = 8 * 1024 * 1024
+SHUTDOWN_GRACE_SECONDS = 1.0
+
+# gRPC server limits (spec §7.1 constants; decisions OD2 and OD3 of the C2 design). Read at use time, so tests
+# can shorten them.
+# Keepalive: a PING every 20 s, also while no data flows, and no answer within 10 s closes the
+# connection. A paused or half-dead node is then cut even while nothing is written, within the same
+# 30 s as the idle timeout. gatewayd sends no PING of its own, and h2 answers the server's, so
+# neither side sees too many pings. grpcio 1.85 times the PING with `grpc.http2.ping_timeout_ms`
+# (default 60 s): `grpc.keepalive_timeout_ms` alone never cut a peer that stopped answering, so both
+# get the 10 s.
+KEEPALIVE_TIME_MS = 20_000
+KEEPALIVE_TIMEOUT_MS = 10_000
+# A TCP connection must complete the TLS handshake within 5 s instead of gRPC's default 120 s: an
+# unauthenticated peer holding idle connections needs 24 times the rate to hold as many descriptors.
+# A node's connect plus TLS has 10 s in total, but on a working network the
+# handshake takes milliseconds.
+HANDSHAKE_TIMEOUT_MS = 5_000
+# A connection with no RPC for 30 s is closed. A node opens Connect right after its handshake, and an
+# open Connect is never idle (heartbeats every 10 s), so this only cuts connections without a use,
+# within the same 30 s bound as a silent stream.
+MAX_CONNECTION_IDLE_MS = 30_000
+# Every connection is renewed after about 1 h (gRPC adds +-10 % jitter, so a fleet that connected at
+# once spreads over 12 minutes); the stream on it may run 5 more minutes, more than the 120 s apply
+# timeout, then ends and the node reconnects. 1 h is far past the 60 s after which a stream resets
+# the node's backoff, so the reconnect waits only 0.5-1 s, and the resent snapshot is a duplicate
+# the node ACKs without applying it again.
+MAX_CONNECTION_AGE_MS = 3_600_000
+MAX_CONNECTION_AGE_GRACE_MS = 300_000
+# gRPC's own cap on RPCs at once, those still waiting for Hello included: the stream cap plus room
+# for refusals and supersedes in progress (1100).
+RPC_HEADROOM = 100
+
+def server_options() -> list[tuple[str, int]]:
+    return [
+        ("grpc.max_receive_message_length", RECEIVE_CAP_BYTES),
+        ("grpc.max_send_message_length", SEND_CAP_BYTES),
+        # A second distributor on the same address must fail to bind, not share the port.
+        ("grpc.so_reuseport", 0),
+        ("grpc.keepalive_time_ms", KEEPALIVE_TIME_MS),
+        ("grpc.keepalive_timeout_ms", KEEPALIVE_TIMEOUT_MS),
+        ("grpc.http2.ping_timeout_ms", KEEPALIVE_TIMEOUT_MS),
+        ("grpc.http2.max_pings_without_data", 0),
+        ("grpc.server_handshake_timeout_ms", HANDSHAKE_TIMEOUT_MS),
+        ("grpc.max_connection_idle_ms", MAX_CONNECTION_IDLE_MS),
+        ("grpc.max_connection_age_ms", MAX_CONNECTION_AGE_MS),
+        ("grpc.max_connection_age_grace_ms", MAX_CONNECTION_AGE_GRACE_MS),
+    ]
+
+class ListenUnavailable(Exception):
+    """The gRPC or the health address could not be bound."""
+
+
+def grpc_address(host: str, port: int) -> str:
+    """A gRPC bind target: an IPv6 literal keeps its brackets (`[::1]:8471`). The settings hold the
+    bare host, which is what asyncio wants for the health listener."""
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+
+@dataclass(frozen=True)
+class ListenConfig:
+    """Where the core listens: the gRPC address with the server certificate, key and the CA that must
+    have issued the node certificates, and the plain-HTTP health address."""
+
+    host: str
+    port: int
+    health_host: str
+    health_port: int
+    tls_cert_file: Path
+    tls_key_file: Path
+    client_ca_file: Path
+
+
+class DistributorCore:
+    """The listeners and the state the stream handlers share. `sessions` may be passed in, so a host
+    that must see the open streams before the core exists (the control plane's rollout monitor) shares
+    one registry. `ready_reasons` is the host's readiness check for the health endpoint (default: only the core's own
+    `listen_unavailable`)."""
+
+    def __init__(
+        self,
+        listen: ListenConfig,
+        *,
+        source: SnapshotSource,
+        registry: NodeRegistry,
+        status: StatusSink,
+        secrets: SecretProvider | None = None,
+        sessions: SessionRegistry | None = None,
+        ready_reasons: Callable[[], Awaitable[list[str]]] | None = None,
+    ) -> None:
+        self.config = listen
+        self.source = source
+        self.registry = registry
+        self.status = status
+        self.secrets = secrets
+        self.sessions = sessions if sessions is not None else SessionRegistry()
+        self._ready_reasons = ready_reasons
+        self.port: int | None = None
+        self.health_port: int | None = None
+        self.stopping = False
+        # Handlers of accepted streams; `stop` waits for them (their last status write).
+        self._streams: set[asyncio.Task[Any]] = set()
+        self._server: grpc.aio.Server | None = None
+        self._health: asyncio.Server | None = None
+
+    async def start(self) -> None:
+        """Binds the gRPC server and the health endpoint. Raises `ListenUnavailable`; the caller then
+        calls `stop`, which is safe after a partial start."""
+        server = grpc.aio.server(options=server_options(), maximum_concurrent_rpcs=sessions.MAX_STREAMS + RPC_HEADROOM)
+        self._server = server
+        rpc.add_ConfigurationServiceServicer_to_server(_Servicer(self), server)
+        credentials = grpc.ssl_server_credentials(
+            [(self.config.tls_key_file.read_bytes(), self.config.tls_cert_file.read_bytes())],
+            root_certificates=self.config.client_ca_file.read_bytes(),
+            require_client_auth=True,
+        )
+        try:
+            self.port = server.add_secure_port(grpc_address(self.config.host, self.config.port), credentials)
+        except RuntimeError:
+            raise ListenUnavailable("distributor.listen.address") from None
+        await server.start()
+        try:
+            self._health = await start_health(self.config.health_host, self.config.health_port, self.ready_reasons)
+        except OSError:
+            raise ListenUnavailable("distributor.health_address") from None
+        self.health_port = self._health.sockets[0].getsockname()[1]
+
+    @property
+    def listening(self) -> bool:
+        return self._server is not None and bool(self.port) and not self.stopping
+
+    async def ready_reasons(self) -> list[str]:
+        reasons = await self._ready_reasons() if self._ready_reasons is not None else []
+        if not self.listening:
+            reasons.append("listen_unavailable")
+        return reasons
+
+    async def stop(self) -> None:
+        """Closes every stream with `UNAVAILABLE shutting_down`, waits up to the grace period for
+        their handlers, then stops the server (cancelling streams still waiting for Hello) and the
+        health endpoint. Safe to call more than once."""
+        self.stopping = True
+        self.sessions.close_all(grpc.StatusCode.UNAVAILABLE, "shutting_down")
+        if self._streams:
+            await asyncio.wait(list(self._streams), timeout=SHUTDOWN_GRACE_SECONDS)
+        if self._server is not None:
+            await self._server.stop(SHUTDOWN_GRACE_SECONDS)
+        if self._streams:
+            await asyncio.wait(list(self._streams), timeout=SHUTDOWN_GRACE_SECONDS)
+        if self._health is not None:
+            self._health.close()
+            await self._health.wait_closed()
+
+    def close_unregistered(self, streams: Iterable[Session], registered: Mapping[str, UUID]) -> None:
+        """Closes those of `streams` that are no longer registered to the set they were accepted for:
+        `registered` is the registry's answer for their nodes (a node missing from it is not
+        registered). The host passes the sessions it captured before it asked its registry, so an answer
+        read while an older stream was open never closes a newer stream of the same node. The host calls
+        this on a registry change and on its periodic re-check."""
+        for session in streams:
+            if registered.get(session.node_id) != session.set_id:
+                session.close(grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")
+
+
+async def _refuse(context: grpc.aio.ServicerContext, code: grpc.StatusCode, details: str, peer: PeerIdentity | None) -> None:
+    log(
+        "stream_refused",
+        level="warn",
+        code=details,
+        node_id=peer.node_id if peer else None,
+        serial=peer.serial if peer else None,
+        peer=context.peer(),
+    )
+    await context.abort(code, details)
+
+
+class _Servicer(rpc.ConfigurationServiceServicer):
+    def __init__(self, distributor: DistributorCore) -> None:
+        self.d = distributor
+
+    async def Connect(self, request_iterator: AsyncIterator[pb.NodeMessage], context: grpc.aio.ServicerContext) -> None:  # type: ignore[override]  # noqa: N802 (gRPC method name)
+        await _connect(self.d, request_iterator, context)
+
+
+async def _connect(d: DistributorCore, request_iterator: AsyncIterator[pb.NodeMessage], context: grpc.aio.ServicerContext) -> None:
+    """The checks of spec §5.2 in order, then the stream. Every refusal and every close ends the RPC
+    through `context.abort` (which raises `grpc.aio.AbortError`)."""
+    try:
+        peer = peer_identity(context.auth_context())
+    except IdentityInvalid:
+        return await _refuse(context, grpc.StatusCode.UNAUTHENTICATED, "identity_invalid", None)
+    try:
+        set_id = await d.registry.registered_set(peer.node_id)
+    except SourceError as error:  # e.g. database_unavailable or database_timeout; the node backs off
+        return await _refuse(context, grpc.StatusCode.UNAVAILABLE, error.code, peer)
+    if set_id is None:
+        return await _refuse(context, grpc.StatusCode.PERMISSION_DENIED, "node_not_registered", peer)
+    messages = aiter(request_iterator)
+    try:
+        first = await asyncio.wait_for(_next(messages), sessions.HELLO_TIMEOUT_SECONDS)
+    except TimeoutError:
+        return await _refuse(context, grpc.StatusCode.INVALID_ARGUMENT, "hello_timeout", peer)
+    except StopAsyncIteration:
+        return await _refuse(context, grpc.StatusCode.INVALID_ARGUMENT, "hello_required", peer)
+    if not first.HasField("hello"):
+        return await _refuse(context, grpc.StatusCode.INVALID_ARGUMENT, "hello_required", peer)
+    if first.hello.node_id != peer.node_id:
+        return await _refuse(context, grpc.StatusCode.PERMISSION_DENIED, "node_id_mismatch", peer)
+    if d.stopping:
+        return await _refuse(context, grpc.StatusCode.UNAVAILABLE, "shutting_down", peer)
+    if _live_others(d, peer.node_id) >= sessions.MAX_STREAMS:
+        return await _refuse(context, grpc.StatusCode.RESOURCE_EXHAUSTED, "too_many_streams", peer)
+    # No await between the checks above and `add`: the stream count and the registry stay consistent.
+    handler = asyncio.current_task()
+    session = Session(peer.node_id, set_id, peer, first.hello, context.peer(), task=handler)
+    older = d.sessions.add(session)
+    if older is not None:
+        older.supersede()
+    if handler is not None:
+        d._streams.add(handler)
+    code = "node_closed"
+    opened = False  # a stream refused at the accept write logs `stream_refused` only, never `stream_closed`
+    try:
+        try:
+            registered = await d.status.accepted(session)
+        except SourceError as error:  # e.g. database_unavailable or database_timeout; the node backs off
+            return await _refuse(context, grpc.StatusCode.UNAVAILABLE, error.code, peer)
+        if not registered:
+            return await _refuse(context, grpc.StatusCode.PERMISSION_DENIED, "node_not_registered", peer)
+        opened = True
+        log("stream_opened", node_id=peer.node_id, set_id=set_id, serial=peer.serial, peer=context.peer())
+        await context.send_initial_metadata(())
+        await _run(d, session, messages, context)
+    except Close as close:
+        code = close.details
+        session.closing = close
+        await _end(context, close)
+    except asyncio.CancelledError:
+        superseded = session.closing
+        if superseded is None or handler is None or handler.cancelling() > 1:
+            code = "cancelled"  # the node cancelled the RPC, or the server stopped
+            raise
+        handler.uncancel()  # cancelled by `Session.supersede` alone: end with its status
+        code = superseded.details
+        await _end(context, superseded)
+    except grpc.aio.AbortError:
+        raise
+    except SourceError as error:
+        code = error.code
+        session.closing = Close(grpc.StatusCode.UNAVAILABLE, error.code)
+        await _end(context, session.closing)
+    except Exception as error:
+        # Never the message: it can carry node-supplied text. gRPC ends the RPC with UNKNOWN.
+        code = "internal_error"
+        log("stream_failed", level="error", node_id=peer.node_id, reason=type(error).__name__)
+        raise
+    finally:
+        d.sessions.remove(session)
+        try:
+            await d.status.closed(session)
+        except Exception as error:  # noqa: BLE001 - startup marks every node disconnected again
+            log("status_write_failed", level="error", node_id=session.node_id, reason=type(error).__name__)
+        if opened:
+            log("stream_closed", node_id=peer.node_id, code=code)
+        if handler is not None:
+            d._streams.discard(handler)
+
+
+def _live_others(d: DistributorCore, node_id: str) -> int:
+    """Live stream handlers (decision OD2 of the C2 design), without the node's current stream, which a new
+    stream supersedes. A superseded handler that has not ended yet still counts."""
+    older = d.sessions.by_node.get(node_id)
+    return len(d._streams) - (1 if older is not None and older.task in d._streams else 0)
+
+
+async def _end(context: grpc.aio.ServicerContext, close: Close) -> None:
+    """Ends the RPC with `close`'s status (`context.abort` raises `grpc.aio.AbortError`). When the
+    peer stopped reading, the status waits behind the unsent data: after `CLOSE_TIMEOUT_SECONDS` the
+    handler ends as cancelled, and gRPC cancels the call, which drops that data."""
+    try:
+        await asyncio.wait_for(context.abort(close.code, close.details), sessions.CLOSE_TIMEOUT_SECONDS)
+    except TimeoutError:
+        raise asyncio.CancelledError from None
+
+
+async def _write(context: grpc.aio.ServicerContext, message: pb.ControlMessage) -> None:
+    """`context.write` with the write deadline (decision OD2 of the C2 design). Without it, a node that stops
+    reading holds its handler, and the snapshot it was sent, for as long as the connection lives."""
+    try:
+        await asyncio.wait_for(context.write(message), sessions.WRITE_TIMEOUT_SECONDS)
+    except TimeoutError:
+        raise Close(grpc.StatusCode.UNAVAILABLE, "write_timeout") from None
+
+
+async def _next(messages: AsyncIterator[pb.NodeMessage]) -> pb.NodeMessage:
+    return await anext(messages)
+
+
+async def _offer(d: DistributorCore, session: Session, snapshot: SetSnapshot, context: grpc.aio.ServicerContext) -> float | None:
+    """Sends `snapshot` now (returns its apply deadline), keeps it as the waiting one, or drops it
+    for an incompatible node. A snapshot not newer than one this stream already had is ignored."""
+    if not session.is_new(snapshot):
+        await _release(d, session, snapshot)
+        return None
+    session.newest = (snapshot.epoch, snapshot.generation)
+    session.reset_retry()  # a newer revision replaces a pending retry (D3)
+    missing = missing_for(snapshot, session.hello)
+    if missing != session.missing:  # only a change is written, never one write per offer
+        await d.status.compatibility(session, missing)
+        session.missing = missing
+    if missing:
+        session.waiting = None  # the newest generation supersedes an older waiting one
+        return None
+    if session.in_flight is not None:
+        session.waiting = snapshot
+        return None
+    return await _send(d, session, snapshot, context)
+
+
+async def _hold(d: DistributorCore, session: Session, snapshot: SetSnapshot, reason: str) -> None:
+    await d.status.held(session, reason)
+    session.held = snapshot.key
+
+
+async def _release(d: DistributorCore, session: Session, snapshot: SetSnapshot) -> None:
+    """The offer is not newer than what this stream had, so nothing is sent. A hold written for another
+    revision is out of date when the node's desired one changed (a halted rollout puts it back on its
+    baseline, which it already runs): it is cleared unless that revision is held too."""
+    if session.held is None or session.held == snapshot.key:
+        return
+    if await _held(d, session, snapshot):
+        return
+    await d.status.held(session, None)
+    session.held = None
+
+
+async def _held(d: DistributorCore, session: Session, snapshot: SetSnapshot) -> bool:
+    """True when `snapshot` is not to be sent for a reason about secrets: it pins a revoked version, it
+    carries secrets on a stream that is not TLS 1.3, or it needs the bundle and this distributor has no
+    provider. The node keeps what it runs and
+    `node_status.held_reason` says why. A newer revision (or a rollback) that does not have the problem
+    replaces the hold: it is an ordinary offer."""
+    if d.secrets is None:
+        if "secret_bundle" not in snapshot.required:
+            return False
+        await _hold(d, session, snapshot, "secret_provider_missing")
+        log(
+            "snapshot_held",
+            level="error",
+            node_id=session.node_id,
+            set_id=session.set_id,
+            snapshot_id=snapshot.snapshot_id,
+            reason="secret_provider_missing",
+        )
+        return True
+    if not snapshot.pins:
+        return False
+    if session.peer.tls_version != REQUIRED_TLS_VERSION:  # also when the version is unknown: fail closed
+        await _hold(d, session, snapshot, "tls_version")
+        log(
+            "snapshot_held",
+            level="warn",
+            node_id=session.node_id,
+            set_id=session.set_id,
+            snapshot_id=snapshot.snapshot_id,
+            reason="tls_version",
+        )
+        return True
+    revoked = await d.secrets.revoked(snapshot)
+    if not revoked:
+        return False
+    await _hold(d, session, snapshot, "secret_revoked")
+    for pin in revoked[:20]:
+        log(
+            "snapshot_held",
+            level="warn",
+            node_id=session.node_id,
+            set_id=session.set_id,
+            snapshot_id=snapshot.snapshot_id,
+            reason="secret_revoked",
+            secret_id=pin.secret_id,
+            secret_version=pin.version,
+        )
+    return True
+
+
+async def _send(d: DistributorCore, session: Session, snapshot: SetSnapshot, context: grpc.aio.ServicerContext) -> float | None:
+    """Writes `snapshot` and returns its apply deadline; None when it was held back or cannot be built."""
+    if await _held(d, session, snapshot):
+        return None
+    failed: tuple[str, int] | None = None
+    try:
+        message = snapshot.message(d.secrets.open_value if d.secrets is not None else None)
+    except SecretOpenError as error:
+        failed = (error.secret_id, error.version)
+    if failed is not None:
+        # Outside the handler: while it runs, the traceback keeps the frame that built the message, and
+        # with it the values of the pins opened before the one that failed, for the whole database round trip.
+        await _hold(d, session, snapshot, "secret_unavailable")
+        log(
+            "secret_open_failed",
+            level="error",
+            node_id=session.node_id,
+            set_id=session.set_id,
+            snapshot_id=snapshot.snapshot_id,
+            secret_id=failed[0],
+            secret_version=failed[1],
+        )
+        return None
+    await _write(context, message)
+    session.in_flight = snapshot
+    session.held = None
+    await d.status.sent(session, snapshot)
+    log("snapshot_sent", node_id=session.node_id, set_id=session.set_id, snapshot_id=snapshot.snapshot_id)
+    return asyncio.get_running_loop().time() + sessions.APPLY_TIMEOUT_SECONDS
+
+
+async def _result(d: DistributorCore, session: Session, result: pb.ApplyResult, context: grpc.aio.ServicerContext) -> tuple[bool, float | None]:
+    """(matched, apply deadline). Not matched: another snapshot id, ignored. Matched: the deadline
+    of the waiting snapshot when it was sent now, else None."""
+    in_flight = session.in_flight
+    if in_flight is None or result.attempted_snapshot_id != in_flight.snapshot_id:
+        log("apply_result_unexpected", level="warn", node_id=session.node_id, snapshot_id=result.attempted_snapshot_id[:128])
+        return (False, None)
+    await d.status.result(session, in_flight, result)
+    ack = result.status == pb.APPLY_STATUS_ACK
+    log(
+        "apply_result",
+        level="info" if ack else "warn",
+        node_id=session.node_id,
+        snapshot_id=in_flight.snapshot_id,
+        status="ack" if ack else "nack",
+        error_codes=sorted({e.code[:64] for e in result.errors})[:20],
+    )
+    session.in_flight = None
+    waiting, session.waiting = session.waiting, None
+    if waiting is not None:
+        return (True, await _send(d, session, waiting, context))
+    # D3: the stream's loop sends it again when `retry_at` comes; nothing here waits.
+    if ack:
+        session.reset_retry()
+    elif sessions.is_temporary(result):
+        session.schedule_retry(in_flight, asyncio.get_running_loop().time())
+    else:
+        session.retry = None  # permanent: never sent again on this stream
+    return (True, None)
+
+
+async def _cancel(*tasks: asyncio.Future[Any] | None) -> None:
+    """Cancels the pending ones and collects every outcome, so a read that ended (the node closed its
+    side) while the handler was busy elsewhere never logs "Task exception was never retrieved"."""
+    present = [task for task in tasks if task is not None]
+    for task in present:
+        task.cancel()
+    await asyncio.gather(*present, return_exceptions=True)
+
+
+async def _run(d: DistributorCore, session: Session, messages: AsyncIterator[pb.NodeMessage], context: grpc.aio.ServicerContext) -> None:
+    """Returns when the node ends the stream; raises Close for every other end. The timers are
+    checked on every turn, so a node that keeps sending cannot hold them off."""
+    loop = asyncio.get_running_loop()
+    reading: asyncio.Task[pb.NodeMessage] | None = None
+    waiting: asyncio.Task[tuple[str, Any]] | None = None
+    try:
+        apply_deadline: float | None = None
+        # The node's own desired snapshot from the set's view (C3 §9); none offers nothing.
+        current = await d.source.current(session.set_id)
+        snapshot = current.desired(session.node_id) if current is not None else None
+        if snapshot is not None:
+            apply_deadline = await _offer(d, session, snapshot, context)
+        now = loop.time()
+        next_beat, idle_deadline, sequence = now + sessions.HEARTBEAT_SECONDS, now + sessions.IDLE_TIMEOUT_SECONDS, 0
+        expiry = now + session.seconds_to_expiry()
+        while True:
+            now = loop.time()
+            if now >= expiry:
+                raise Close(grpc.StatusCode.UNAUTHENTICATED, "certificate_expired")
+            if apply_deadline is not None and now >= apply_deadline:
+                raise Close(grpc.StatusCode.DEADLINE_EXCEEDED, "apply_timeout")
+            if now >= idle_deadline:
+                raise Close(grpc.StatusCode.UNAVAILABLE, "heartbeat_timeout")
+            if now >= next_beat:
+                sequence += 1
+                await _write(context, pb.ControlMessage(heartbeat=pb.Heartbeat(sequence=sequence)))
+                next_beat = now + sessions.HEARTBEAT_SECONDS
+            if session.retry is not None and session.in_flight is None and now >= session.retry_at:
+                retry, session.retry = session.retry, None
+                apply_deadline = await _send(d, session, retry, context)
+            if waiting is None:
+                waiting = asyncio.create_task(session.events.get())
+            if reading is None:
+                reading = asyncio.create_task(_next(messages))
+            retry_at = session.retry_at if session.retry is not None and session.in_flight is None else float("inf")
+            deadline = min(next_beat, idle_deadline, expiry, retry_at, apply_deadline if apply_deadline is not None else float("inf"))
+            await asyncio.wait({waiting, reading}, timeout=max(0.0, deadline - loop.time()), return_when=asyncio.FIRST_COMPLETED)
+            # Control events first: a close or a snapshot is never starved by a chatty node.
+            if waiting.done():
+                kind, value = waiting.result()
+                waiting = None
+                if kind == "close":
+                    raise value
+                offered = session.take_offer()
+                if offered is not None:
+                    sent = await _offer(d, session, offered, context)
+                    apply_deadline = sent if sent is not None else apply_deadline
+            if reading.done():
+                done, reading = reading, None
+                try:
+                    message = done.result()
+                except StopAsyncIteration:
+                    return  # the node closed its side
+                # Any message from the node resets the idle timer.
+                idle_deadline = loop.time() + sessions.IDLE_TIMEOUT_SECONDS
+                session.seen = True
+                if message.HasField("hello"):
+                    raise Close(grpc.StatusCode.INVALID_ARGUMENT, "unexpected_hello")
+                if message.HasField("apply_result"):
+                    matched, sent = await _result(d, session, message.apply_result, context)
+                    if matched:
+                        apply_deadline = sent
+    finally:
+        await _cancel(waiting, reading)
