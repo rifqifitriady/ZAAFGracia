@@ -1,5 +1,14 @@
 # Changelog dokumentasi
 
+## E4a — 28 Desember 2026
+
+- Cache respons lokal opt-in untuk jawaban publik `GET` dan `HEAD`: objek `response_cache_store` dan policy `response_cache`, batas byte dan entri yang ketat untuk satu proses (overhead tetap 352 byte per entri), daftar header request yang diizinkan (selain itu cache dilewati), tanpa cache untuk request yang membawa identitas, satu permintaan upstream untuk banyak miss bersamaan, revalidasi, flush rute atau seluruh store lewat `POST /v1/cache/flush` (lazy: entri tak terjangkau seketika, hitungan turun setelah sweep sekitar satu detik), objek `cache` pada `/v1/status`, metrik `gatewayd_cache_*`, field access log `cache*` dan blok `cache` pada `gatewayd explain`.
+- Keputusan pemilik 28 Desember 2026: jawaban dengan `Content-Encoding` yang tidak diterima request tidak disimpan (`encoding_not_accepted`; token `Accept-Encoding` yang tidak dikenal diabaikan untuk kunci); 304 revalidasi dinilai setelah response header modifier route, yang berjalan sekali; entri basi dihapus bila origin menjawab 200 yang tidak dapat disimpan karena sifat jawabannya (alasan sesaat mempertahankannya).
+- Kapabilitas baru `response_cache` (daftar `CAPABILITIES` kini 20 nama; control plane meminta nama itu untuk dokumen yang memuat store atau policy). `partition` selain `none` ditolak dengan `CAPABILITY_UNAVAILABLE` sampai E2.
+- Fitur `cache` Pingora diaktifkan; dependensi baru `httpdate` pada `gateway-runtime`.
+- Diselaraskan: OPERATIONS (bagian Response cache, tabel metrik dan access log, batas admin socket, batasan), README, ACCEPTANCE_MATRIX (FR-37 sebagian), IMPLEMENTATION_PLAN (E4), ADR-021, spec E4 (7.1, 7.2, 7.4, 7.6, 10.1, 10.3 dan baris V7 mengikuti yang dibangun), contoh `gateway-cache.json` dan `gateway-demo.json` (29 policy).
+- Status bukti: unit, kontrak Pingora, E2E lokal, test managed dengan PostgreSQL lokal dan soak 40 dan 70 detik dijalankan di macOS (build debug). Belum dijalankan: CI Linux (termasuk rss/fd soak dan pengukuran ulang overhead entri), benchmark (`oha` belum terpasang, jadi tidak ada angka performa) dan soak 24 jam.
+
 ## U3-managed, bagian b — 24 Desember 2026
 
 - Console managed kini bisa mengedit draft (editor yang sama dengan console lokal, autosave dengan `If-Match`), validasi dengan `gatewayd` control plane, review diff pointer terhadap revisi saat ini, publish canary-only, "Use as draft", "Compare with draft" dan "New deployment set" (global admin). Console server menambah lima route ke allow-list (buat set, baca dan simpan draft, validate, publish). Rollback, publish immediate, halt, promote, kebijakan rollout dan step-up (U3m-c) belum ada.
