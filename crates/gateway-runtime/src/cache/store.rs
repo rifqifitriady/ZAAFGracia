@@ -36,6 +36,9 @@ const MIN_FILL_CAPACITY: u64 = 4096;
 
 type Key = HashBinary;
 
+#[cfg(test)]
+type CommitObserver = Box<dyn Fn(&ResponseCacheStore) + Send + Sync>;
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -60,8 +63,10 @@ pub(crate) struct RouteState {
     max_bytes: AtomicU64,
     bytes: AtomicU64,
     entries: AtomicU64,
-    /// Insertion order of this route's entries; touched only inside the commit
-    /// section, and only when `max_bytes` is set.
+    /// Insertion order of this route's entries, always kept so a share set
+    /// later (a hot reload) can evict what was committed before it; touched
+    /// only inside the commit section and compacted so it never holds many more
+    /// slots than the route has entries.
     queue: Mutex<VecDeque<(Key, u64)>>,
     retired: AtomicBool,
 }
@@ -92,6 +97,11 @@ impl RouteState {
 
     pub(crate) fn is_retired(&self) -> bool {
         self.retired.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn queue_len(&self) -> usize {
+        lock(&self.queue).len()
     }
 }
 
@@ -148,6 +158,10 @@ pub(crate) struct ResponseCacheStore {
     epochs: AtomicU64,
     sweep_requested: AtomicBool,
     pub(crate) counters: Counters,
+    /// Called inside the commit section right after a commit added its entry
+    /// to the totals, so a test can look at the totals at that instant.
+    #[cfg(test)]
+    after_commit_changes: Mutex<Option<CommitObserver>>,
 }
 
 /// What a flush removed from reach, counted at the time of the epoch change.
@@ -178,6 +192,8 @@ impl ResponseCacheStore {
             epochs: AtomicU64::new(1),
             sweep_requested: AtomicBool::new(false),
             counters: Counters::default(),
+            #[cfg(test)]
+            after_commit_changes: Mutex::new(None),
         };
         store.set_limits(limits);
         store
@@ -372,12 +388,41 @@ impl ResponseCacheStore {
         }
     }
 
+    /// Adds a committed entry to its route's queue and drops the slots of
+    /// entries that are gone, so the queue never holds many more slots than the
+    /// route has entries. Inside the commit section.
+    fn track_in_route(&self, route: &RouteState, key: Key, seq: u64) {
+        let mut queue = lock(&route.queue);
+        queue.push_back((key, seq));
+        let live = usize::try_from(route.entries.load(Ordering::Acquire)).unwrap_or(usize::MAX);
+        if queue.len() > live.saturating_mul(2).saturating_add(64) {
+            queue.retain(|(key, seq)| {
+                self.shard(key)
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(key)
+                    .is_some_and(|e| e.seq == *seq)
+            });
+        }
+    }
+
     /// Inserts `entry`, evicting to fit. Everything that changes the totals
     /// goes through here. `Err` leaves the store unchanged except for what was
-    /// already evicted.
-    fn insert(&self, mut entry: Entry, dropped: &mut Vec<Arc<Entry>>) -> Result<(), NotStored> {
+    /// already evicted. With `expected_seq` the commit is refused unless the
+    /// key still holds the entry with that sequence.
+    fn insert(
+        &self,
+        mut entry: Entry,
+        dropped: &mut Vec<Arc<Entry>>,
+        expected_seq: Option<u64>,
+    ) -> Result<(), NotStored> {
         let mut commit = lock(&self.commit);
-        if entry.route.epoch() != entry.route_epoch || self.store_epoch() != entry.store_epoch {
+        // A route no generation holds any more publishes nothing, and a fill
+        // that started before a flush finds its key changed.
+        if entry.route.is_retired()
+            || entry.route.epoch() != entry.route_epoch
+            || self.store_epoch() != entry.store_epoch
+        {
             return Err(NotStored::Flushed);
         }
         let max_total = self.max_total.load(Ordering::Acquire);
@@ -393,6 +438,11 @@ impl ResponseCacheStore {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&hash)
             .map(|e| e.seq);
+        // An update of an entry that was replaced or removed since it was read
+        // must not undo that.
+        if expected_seq.is_some() && existing != expected_seq {
+            return Err(NotStored::Flushed);
+        }
         if let Some(seq) = existing
             && let Some(removed) = self.remove_exact(&hash, seq)
         {
@@ -415,15 +465,17 @@ impl ResponseCacheStore {
         self.entries.fetch_add(1, Ordering::AcqRel);
         route.bytes.fetch_add(cost, Ordering::AcqRel);
         route.entries.fetch_add(1, Ordering::AcqRel);
+        #[cfg(test)]
+        if let Some(observe) = lock(&self.after_commit_changes).as_ref() {
+            observe(self);
+        }
         self.shard(&hash)
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(hash, Arc::new(entry));
         let shard = Self::shard_index(&hash);
         commit.rings[shard].push_back((hash, seq));
-        if route.max_bytes.load(Ordering::Acquire) > 0 {
-            lock(&route.queue).push_back((hash, seq));
-        }
+        self.track_in_route(&route, hash, seq);
         // Replaced keys leave stale ring items; compact when they pile up.
         let live = self
             .shard(&hash)
@@ -628,7 +680,7 @@ impl FillAccount {
         if cap == 0
             && let Some(expected) = expected
         {
-            return expected.max(len);
+            return expected.max(len).min(max_body.max(len));
         }
         len.max(cap.saturating_mul(2))
             .max(MIN_FILL_CAPACITY)
@@ -740,7 +792,7 @@ impl HandleMiss for Miss {
             cost,
         };
         let mut dropped = Vec::new();
-        let result = self.store.insert(entry, &mut dropped);
+        let result = self.store.insert(entry, &mut dropped, None);
         drop(dropped);
         match result {
             Ok(()) => Ok(MissFinishType::Created(size)),
@@ -755,6 +807,11 @@ impl HandleMiss for Miss {
         }
     }
 }
+
+/// The sequence of the entry a `CacheMeta` was read from, carried in the
+/// meta's extensions from the lookup to `update_meta`.
+#[derive(Clone, Copy)]
+struct EntryVersion(u64);
 
 struct Hit {
     body: Option<Bytes>,
@@ -795,7 +852,10 @@ impl Storage for ResponseCacheStore {
             return Ok(None);
         };
         match CacheMeta::deserialize(&entry.internal, &entry.header) {
-            Ok(meta) => {
+            Ok(mut meta) => {
+                // Pingora hands this meta (its extensions included) back to
+                // `update_meta`, which uses it to see what the head belongs to.
+                meta.extensions_mut().insert(EntryVersion(entry.seq));
                 let hit: HitHandler = Box::new(Hit {
                     body: Some(entry.body.clone()),
                 });
@@ -872,6 +932,24 @@ impl Storage for ResponseCacheStore {
         let Some(old) = self.find(key) else {
             return Ok(false);
         };
+        // The head was made for the entry that was read at lookup; if the key
+        // holds another one now (or the version is unknown) there is nothing
+        // to update.
+        let read = meta.extensions().get::<EntryVersion>().map(|v| v.0);
+        if read != Some(old.seq) {
+            return Ok(false);
+        }
+        self.replace_head(&old, meta)
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync + 'static) {
+        self
+    }
+}
+
+impl ResponseCacheStore {
+    /// Gives `old` the head `meta` describes and keeps its body.
+    fn replace_head(&self, old: &Arc<Entry>, meta: &CacheMeta) -> Result<bool> {
         let (internal, header) = meta.serialize()?;
         let head_cost = (internal.len() + header.len()) as u64;
         let entry = Entry {
@@ -889,13 +967,9 @@ impl Storage for ResponseCacheStore {
             cost: old.cost - old.head_cost + head_cost,
         };
         let mut dropped = Vec::new();
-        let result = self.insert(entry, &mut dropped);
+        let result = self.insert(entry, &mut dropped, Some(old.seq));
         drop(dropped);
         Ok(result.is_ok())
-    }
-
-    fn as_any(&self) -> &(dyn Any + Send + Sync + 'static) {
-        self
     }
 }
 
@@ -1164,6 +1238,25 @@ mod tests {
         assert_eq!(FillAccount::grown(0, 10, Some(7), 1 << 20), 10);
     }
 
+    #[test]
+    fn a_declared_length_never_reserves_more_than_max_body_bytes() {
+        assert_eq!(FillAccount::grown(0, 10, Some(1 << 33), 10_000), 10_000);
+        assert_eq!(
+            FillAccount::grown(0, 20_000, Some(5), 10_000),
+            20_000,
+            "bytes already received are never cut"
+        );
+        let store = leak(Limits {
+            max_fill_bytes: 1 << 40,
+            ..limits(1 << 20, 100)
+        });
+        let account = FillAccount::new(store, 10_000);
+        account.expect_length(Some(1 << 33));
+        account.charge(100).unwrap();
+        assert_eq!(account.capacity(), 10_000);
+        assert_eq!(store.fill_bytes(), 10_000);
+    }
+
     #[tokio::test]
     async fn totals_never_pass_the_limits_whatever_is_committed() {
         let store = leak(limits(20_000, 12));
@@ -1369,7 +1462,7 @@ mod tests {
         fill(store, &route, "/a", b"12345").await.unwrap();
         let (before, _) = store.audit();
         let key = lookup_key(store, &route, "/a");
-        let mut longer = meta(60);
+        let (mut longer, _hit) = store.lookup(&key, &span()).await.unwrap().unwrap();
         longer
             .response_header_mut()
             .append_header("x-extra", "y".repeat(500))
@@ -1409,6 +1502,271 @@ mod tests {
                 .unwrap(),
             PurgeOutcome::NotFound
         );
+    }
+
+    // ---- the route queue ----------------------------------------------------
+
+    #[tokio::test]
+    async fn the_route_queue_stays_bounded_by_the_routes_live_entries() {
+        // Ten entries fit; the shares are never reached, so nothing pops the
+        // queue, yet it must not keep a slot for every commit that was evicted.
+        let store = leak(limits(1 << 20, 10));
+        let shared = store.new_route([1; 16], Some(1 << 30));
+        let unshared = store.new_route([2; 16], None);
+        for i in 0..2_000 {
+            // Each route is compacted by its own commits; the other route's
+            // capacity evictions can thin it in between, but never past the
+            // store's entry limit.
+            for route in [&shared, &unshared] {
+                fill(store, route, &format!("/{i}"), b"x").await.unwrap();
+                let live = route.entries() as usize;
+                assert!(
+                    route.queue_len() <= 2 * live + 64,
+                    "{} slots for {live} entries after commit {i}",
+                    route.queue_len()
+                );
+            }
+            assert!(shared.queue_len() <= 2 * 10 + 64);
+            assert!(unshared.queue_len() <= 2 * 10 + 64);
+        }
+        assert!(
+            unshared.queue_len() >= unshared.entries() as usize,
+            "a route without a share is tracked too, for a share set later"
+        );
+        // The same key over and over leaves only superseded slots behind.
+        for _ in 0..2_000 {
+            fill(store, &shared, "/same", b"x").await.unwrap();
+        }
+        assert!(shared.queue_len() <= 2 * shared.entries() as usize + 64);
+        store.audit();
+    }
+
+    #[tokio::test]
+    async fn a_share_set_after_entries_exist_brings_the_route_under_it() {
+        let store = leak(limits(1 << 20, 1000));
+        let route = store.new_route([1; 16], None);
+        let other = store.new_route([2; 16], None);
+        fill(store, &other, "/o", &[1; 100]).await.unwrap();
+        for i in 0..8 {
+            fill(store, &route, &format!("/s{i}"), &[2; 100])
+                .await
+                .unwrap();
+        }
+        let share = 3 * (OVERHEAD + 600);
+        assert!(route.bytes() > share, "the route starts over the share");
+        route.set_max_bytes(Some(share));
+        fill(store, &route, "/s8", &[2; 100]).await.unwrap();
+        assert!(route.bytes() <= share, "{} over {share}", route.bytes());
+        assert!(hit(store, &route, "/s0").await.is_none(), "oldest is gone");
+        assert!(hit(store, &route, "/s8").await.is_some(), "newest is kept");
+        assert!(hit(store, &other, "/o").await.is_some());
+        assert!(store.counters.evicted_share.load(Ordering::Relaxed) >= 5);
+        store.audit();
+        // Without a share the route may grow again.
+        route.set_max_bytes(None);
+        for i in 0..8 {
+            fill(store, &route, &format!("/t{i}"), &[2; 100])
+                .await
+                .unwrap();
+        }
+        assert!(route.bytes() > share);
+        store.audit();
+    }
+
+    // ---- hits ---------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_hit_shares_the_stored_body_and_copies_nothing() {
+        let store = leak(limits(100_000, 100));
+        let route = store.new_route([1; 16], None);
+        fill(store, &route, "/a", b"hello").await.unwrap();
+        let stored = store
+            .find(&lookup_key(store, &route, "/a"))
+            .unwrap()
+            .body
+            .as_ptr();
+        let first = hit(store, &route, "/a").await.unwrap();
+        let second = hit(store, &route, "/a").await.unwrap();
+        assert_eq!(first, Bytes::from_static(b"hello"));
+        assert_eq!(first.as_ptr(), stored, "the first hit is the stored buffer");
+        assert_eq!(second.as_ptr(), stored, "so is every later one");
+        drop(first);
+        let third = hit(store, &route, "/a").await.unwrap();
+        assert_eq!(third.as_ptr(), stored);
+    }
+
+    // ---- update_meta --------------------------------------------------------
+
+    #[tokio::test]
+    async fn update_meta_does_not_overwrite_a_fill_committed_after_the_lookup() {
+        let store = leak(limits(1 << 20, 100));
+        let route = store.new_route([1; 16], None);
+        fill(store, &route, "/a", b"old body").await.unwrap();
+        let key = lookup_key(store, &route, "/a");
+        let (read_earlier, _hit) = store.lookup(&key, &span()).await.unwrap().unwrap();
+        // A second writer commits a fresh body for the key.
+        fill(store, &route, "/a", b"new body").await.unwrap();
+        assert!(
+            !store
+                .update_meta(&key, &read_earlier, &span())
+                .await
+                .unwrap(),
+            "the head belongs to a body that is gone"
+        );
+        assert_eq!(
+            hit(store, &route, "/a").await.unwrap(),
+            Bytes::from_static(b"new body")
+        );
+        store.audit();
+    }
+
+    #[tokio::test]
+    async fn update_meta_does_not_bring_back_an_entry_removed_after_the_lookup() {
+        let store = leak(limits(1 << 20, 100));
+        let route = store.new_route([1; 16], None);
+        fill(store, &route, "/a", b"body").await.unwrap();
+        let key = lookup_key(store, &route, "/a");
+        let (read_earlier, _hit) = store.lookup(&key, &span()).await.unwrap().unwrap();
+        assert!(store.remove(&key.combined_bin()));
+        assert!(
+            !store
+                .update_meta(&key, &read_earlier, &span())
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.audit(), (0, 0), "nothing was resurrected");
+        // The same after a flush: the entry is unreachable but not yet swept.
+        fill(store, &route, "/b", b"body").await.unwrap();
+        let key = lookup_key(store, &route, "/b");
+        let (read_earlier, _hit) = store.lookup(&key, &span()).await.unwrap().unwrap();
+        store.flush_all();
+        assert!(
+            !store
+                .update_meta(&key, &read_earlier, &span())
+                .await
+                .unwrap()
+        );
+        store.sweep_begin();
+        store.sweep_step();
+        assert_eq!(store.audit(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn the_commit_of_a_new_head_refuses_an_entry_that_changed_since_it_was_read() {
+        // The window between reading the entry and committing its new head.
+        let store = leak(limits(1 << 20, 100));
+        let route = store.new_route([1; 16], None);
+        let newer_head = meta(120);
+        fill(store, &route, "/a", b"old body").await.unwrap();
+        let key = lookup_key(store, &route, "/a");
+        let read = store.find(&key).unwrap();
+        fill(store, &route, "/a", b"new body").await.unwrap();
+        assert!(!store.replace_head(&read, &newer_head).unwrap());
+        assert_eq!(
+            hit(store, &route, "/a").await.unwrap(),
+            Bytes::from_static(b"new body")
+        );
+        let read = store.find(&key).unwrap();
+        assert!(store.remove(&key.combined_bin()));
+        assert!(!store.replace_head(&read, &newer_head).unwrap());
+        assert_eq!(store.audit(), (0, 0), "a removed entry stays removed");
+        // An entry nobody touched is updated.
+        fill(store, &route, "/a", b"body").await.unwrap();
+        let read = store.find(&key).unwrap();
+        assert!(store.replace_head(&read, &newer_head).unwrap());
+        assert_eq!(
+            hit(store, &route, "/a").await.unwrap(),
+            Bytes::from_static(b"body")
+        );
+        store.audit();
+    }
+
+    #[tokio::test]
+    async fn update_meta_without_the_version_read_at_lookup_changes_nothing() {
+        let store = leak(limits(1 << 20, 100));
+        let route = store.new_route([1; 16], None);
+        fill(store, &route, "/a", b"body").await.unwrap();
+        let key = lookup_key(store, &route, "/a");
+        let (before, _) = store.audit();
+        assert!(!store.update_meta(&key, &meta(60), &span()).await.unwrap());
+        assert_eq!(store.audit().0, before);
+    }
+
+    // ---- commits and limits -------------------------------------------------
+
+    #[tokio::test]
+    async fn a_commit_for_a_retired_route_is_refused() {
+        let store = leak(limits(1 << 20, 100));
+        let route = store.new_route([1; 16], None);
+        fill(store, &route, "/kept", b"abc").await.unwrap();
+        let account = FillAccount::new(store, 1 << 20);
+        account.expect_length(Some(3));
+        account.charge(3).unwrap();
+        let key = fill_key(store, &route, "/a", &account);
+        let mut miss = store
+            .get_miss_handler(&key, &meta(60), &span())
+            .await
+            .unwrap();
+        miss.write_body(Bytes::from_static(b"abc"), true)
+            .await
+            .unwrap();
+        route.retire();
+        assert!(miss.finish().await.is_err());
+        assert_eq!(account.refusal(), Some(NotStored::Flushed));
+        assert_eq!(store.counters.commit_refused.load(Ordering::Relaxed), 1);
+        assert_eq!(store.entries(), 1, "only the earlier entry is held");
+        // The janitor sweeps what the route held before it was retired.
+        store.request_sweep();
+        assert!(store.sweep_pending());
+        store.sweep_begin();
+        assert_eq!(store.sweep_step(), 1);
+        assert_eq!(store.audit(), (0, 0));
+        assert_eq!(store.counters.evicted_swept.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn remove_takes_one_entry_out_of_the_totals() {
+        let store = leak(limits(1 << 20, 100));
+        let route = store.new_route([1; 16], None);
+        fill(store, &route, "/a", b"12345").await.unwrap();
+        fill(store, &route, "/b", b"12345").await.unwrap();
+        let hash = lookup_key(store, &route, "/a").combined_bin();
+        assert!(store.remove(&hash));
+        assert!(!store.remove(&hash), "nothing is left under the key");
+        assert_eq!(store.entries(), 1);
+        assert_eq!(route.entries(), 1);
+        assert!(hit(store, &route, "/a").await.is_none());
+        assert!(hit(store, &route, "/b").await.is_some());
+        assert_eq!(store.counters.purged.load(Ordering::Relaxed), 1);
+        store.audit();
+    }
+
+    #[tokio::test]
+    async fn totals_are_within_the_limits_at_the_instant_a_commit_changes_them() {
+        // The room is made before the entry is added, so no sampler can ever
+        // see the totals above a limit; the hook looks at the exact instant
+        // right after the commit added its entry.
+        let store = leak(limits(6_000, 5));
+        let seen = Arc::new(AtomicU64::new(0));
+        *lock(&store.after_commit_changes) = Some(Box::new({
+            let seen = Arc::clone(&seen);
+            move |store: &ResponseCacheStore| {
+                let limits = store.limits();
+                assert!(store.bytes() <= limits.max_total_bytes, "bytes over");
+                assert!(store.entries() <= limits.max_entries, "entries over");
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        let route = store.new_route([1; 16], Some(3_000));
+        let other = store.new_route([2; 16], None);
+        for i in 0..60 {
+            let _ = fill(store, &route, &format!("/{i}"), &[1; 300]).await;
+            let _ = fill(store, &other, &format!("/{i}"), &[1; 900]).await;
+        }
+        assert!(seen.load(Ordering::Relaxed) >= 60);
+        assert!(store.counters.evicted_capacity.load(Ordering::Relaxed) > 0);
+        assert!(store.counters.evicted_share.load(Ordering::Relaxed) > 0);
+        store.audit();
     }
 
     // ---- accounting against the real heap ---------------------------------
