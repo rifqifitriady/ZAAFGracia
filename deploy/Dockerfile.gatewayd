@@ -25,10 +25,14 @@
 #   stderr (`docker logs`).
 FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
-# The base image is pinned by digest; libssl3t64 is left unpinned on purpose so
-# each release build picks up Ubuntu's security fixes for OpenSSL.
+# The digest pins the base, and a pinned base ages: `upgrade` takes the fixes Ubuntu has published for
+# the packages the base already holds (libc, login, passwd) since that digest was made, so a fixed
+# finding in the base cannot reach the image. The upgrade comes first so that the added packages are
+# the current ones too. libssl3t64 is left unpinned on purpose, so each release build also picks up
+# Ubuntu's security fixes for OpenSSL.
 # hadolint ignore=DL3008
 RUN apt-get update \
+ && apt-get -y upgrade --no-install-recommends \
  && apt-get install -y --no-install-recommends ca-certificates libssl3t64 \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 gateway \

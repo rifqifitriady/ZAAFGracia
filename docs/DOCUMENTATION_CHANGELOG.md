@@ -1,5 +1,10 @@
 # Changelog dokumentasi
 
+## Image gateway: upgrade paket base — 28 Desember 2026
+
+- `deploy/Dockerfile.gatewayd`: tahap akhir kini menjalankan `apt-get upgrade` dari pocket keamanan Ubuntu sebelum memasang `ca-certificates` dan `libssl3t64`, dengan alasan dan gaya komentar yang sama seperti `deploy/Dockerfile.controller` (base image tetap terpin dengan digest, daftar apt tetap dihapus). Sebabnya: pemindaian image controller menemukan temuan HIGH yang sudah punya perbaikan di base yang sama (libc6/libc-bin, login/passwd), dan image gateway memakai digest dan paket yang sama.
+- Hanya `Dockerfile.gatewayd` dan `Dockerfile.controller` yang ada di `deploy/`; tidak ada Dockerfile lain. Tidak ada tes yang menegaskan daftar paket atau ukuran image: `deploy/tests/container-smoke.sh` (langkah "Container test" di `package.yml`) memeriksa uid, kesehatan, reload dan shutdown. Belum ada workflow yang memindai image gateway.
+- Status bukti: Docker tidak dijalankan secara lokal; bukti satu-satunya adalah langkah "Container test" di CI untuk amd64 dan arm64.
 ## K1b — 28 Desember 2026
 
 - Kerangka controller Kubernetes (K1b): `python/controller` (`gateway_controller`: settings, klien REST Kubernetes tipis, informer dengan list/watch/410/relist dan batas store, antrean kunci dengan deduplication dan retry ber-backoff, leader election dengan Lease yang dilepas saat shutdown, health, metrik) dan kontrak `contracts/config/controller-v1alpha1.schema.json` (hanya kunci yang dipakai K1b; `classes` dan `pods` menyusul di K1c). Belum ada reconcile, ledger, class claim, stream node maupun status: itu K1c; manifest dan suite `kind` adalah K1d.
