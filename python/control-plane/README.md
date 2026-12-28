@@ -286,7 +286,7 @@ notification is only a wake-up. No outbox row is ever deleted.
 ## Distributor (C2)
 
 `gateway-control distributor --config FILE` runs beside `serve`, with the same config file and
-database (schema version 3: run `gateway-control migrate` first). Run exactly one distributor per
+database (the schema is at version 4: run `gateway-control migrate` first). Run exactly one distributor per
 installation. Exit codes:
 
 | Code | Meaning |
@@ -539,8 +539,9 @@ key id, never the path. The directory around the file is not checked.
 A version listing shows `version`, `media_type`, `sha256_prefix` (the first 8 hex digits of the value's SHA-256;
 `null` for kind `client_secret`), `created_by`, `created_at`, `retired_at` and `revoked_at`. `value` is a JSON string
 (PEM text), at most 1 MiB (1,048,576 bytes) as UTF-8. The form of the value is checked: a certificate holds
-certificate blocks and nothing else, a private key is one unencrypted private-key block, a CA bundle parses as
-certificates, and a client secret has at least 16 bytes. A version in a path is ASCII digits without a leading zero.
+certificate blocks and nothing else, a private key is one unencrypted private-key block, a CA bundle holds
+certificate blocks and nothing else (no key block, no text between or around them), and a client secret has at
+least 16 bytes. A version in a path is ASCII digits without a leading zero.
 
 **Problems.**
 
@@ -554,6 +555,7 @@ certificates, and a client secret has at least 16 bytes. A version in a path is 
 | 422 | `secret_invalid` | the value does not have the form its kind needs |
 | 422 | `secret_too_large` | the value is over 1,048,576 bytes |
 | 422 | `secret_unavailable` | publish or rollback: a referenced secret has no usable version; `errors[]` has one entry per reference, `SECRET_REVOKED` or `SECRET_MISSING`, at the reference's pointer (a rollback names `/secrets/<id>`) |
+| 422 | `secret_kind_mismatch` | publish: a reference names a secret of another kind (`certificate_ref` needs a `tls_certificate`, `private_key_ref` a `tls_private_key`); `errors[]` has `SECRET_KIND_MISMATCH` at the reference's pointer |
 | 422 | `secrets_too_large` | publish: the referenced secrets exceed what one snapshot carries (64 secrets, 3 MiB in total) |
 | 503 | `secrets_not_configured` | no `secrets` section |
 | 503 | `secret_busy` | publish: a change to a referenced secret was still running; `Retry-After: 1` |
@@ -620,6 +622,18 @@ that one for a set published before C3. An API instance still running the C2 cod
 writes a revision without a rollout row: its outbox row is never delivered and the distributor
 re-fans it on every pass. Do not run old and new API instances side by side.
 
+## Upgrading from C3 (migration 0004)
+
+Apply migration 0004 (`gateway-control migrate`) and then restart **every** API instance (`serve`) and the
+distributor; they refuse to start on a schema that is not at the latest migration, but a process that is
+already running keeps running. **Take a backup before `migrate`:** there is no down-migration, and a C3 binary
+refuses a database at schema 0004 (`migration_unknown`), so going back to C3 means restoring the backup. The
+migration adds the tables for secrets, their versions and the versions each revision pins, and the
+`held_reason` column of the node status; revisions published before it pin nothing. Secrets are used only
+after the `secrets` section is added to the configuration (see Secrets above): without it the secret endpoints
+answer 503. Upgrade the control plane, and any TLS terminator in front of the distributor, before the nodes: a
+node of this release connects with TLS 1.3 as its minimum.
+
 ## The nodes view
 
 `GET /api/v1/deployment-sets/{id}/nodes?after=&limit=` (viewer) returns:
@@ -648,7 +662,7 @@ the default role (readiness and promotion are, in `test_rollout.py`).
 
 ## Development and tests
 
-Tests need PostgreSQL 17 and a release `gatewayd`; none are skipped.
+Tests need PostgreSQL 17 and a release `gatewayd`. One test is skipped where it cannot run: the check that a Linux process clears its dumpable flag skips on other systems (macOS).
 
 ```sh
 cargo build --release --locked -p gatewayd            # from the repository root
@@ -670,7 +684,8 @@ end-to-end tests run a real `gatewayd --managed`, `gateway-control serve` and `d
 .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r ../../tests/integration/requirements.lock
 cd ../.. && GATEWAYD_BIN=$PWD/target/release/gatewayd \
   python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py \
-    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py
+    tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py \
+    tests/integration/test_secret_bundle.py
 ```
 
 `tests/integration/test_cp_outage_30min.py` runs a 30-minute outage on a schedule (`nightly.yml`); run it
